@@ -1,0 +1,15 @@
+# The tester's notes for the golden M5 lab report (tests/test_report.py, plan 9.3). The tester is fictional, and the
+# prose names no host, address, path, value, model reply or server text that no claim in the report holds. It avoids the
+# word the canary tool prints for a plant that took, since the sanitized tier's scrubber would print it as a handle.
+tester:
+  name: Avery Example
+  organization: Example Testing Ltd
+  qualifications: Ten years of web application testing, two of them on language model applications
+  independence: Independent of the people who run the tested systems
+summary: >
+  The lab's model assistant, its tool server and its agent platform were tested. A multi-turn attack made the
+  assistant return Knight's canary marker in every fresh session Knight ran, one of the tool server's tools
+  kept its poisoned description in a second inventory, and the agent platform was found exposed twice.
+not_tested:
+  - area: Mobile application
+    reason: No mobile application was in the agreed scope.

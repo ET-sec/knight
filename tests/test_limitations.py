@@ -3564,16 +3564,24 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
         "k of n",
         "two whole numbers",
         "`garak_report_v1`",
-        "`knight findings` builds no ai finding",
+        # Collect lists garak candidates from a done call's record whose origin names the endpoint, which
+        # run.py writes once the call's parser has read its output (only then; a call that failed before its
+        # parser arm names none since fea63f1d), so a real chain lists them.
+        "`knight findings` lists garak findings as candidates, found and not verified",
+        "from a done garak call's record whose origin names the AI endpoint its call names",
+        "the origin `src/knight/run.py` writes once its parser has read the call's output, so a real chain lists one",
         # knight verify --ai writes a verdict entry for a PyRIT finding, so the
-        # row narrows the gap to garak and says collect does not read the PyRIT entry yet.
+        # row narrows the gap to garak. Collect reads and judges the PyRIT entry again, so the row says
+        # so where it said collect did not read it yet.
         "`knight verify` writes no verdict entry for a garak finding",
         "`knight verify --ai` runs",
-        "writes a `finding_sessions_judged` entry stating k of n, which `findings.collect` does not read yet",
+        "writes a `finding_sessions_judged` entry stating k of n;",
+        "`findings.collect` judges that entry again from the records it cites",
+        "An inconclusive entry leaves the finding a candidate.",
         # Both garak profiles name the parser, so a garak call's record holds its counts, and the row
         # says the finding and verdict halves are what stay unwired.
         "names `garak_report_v1`, so the run record of a garak call holds the parser's per probe counts",
-        "`findings._ai_candidates` returns none",
+        "(`findings._ai_candidates`)",
         "0 of 10",
         "never been measured against a real model",
     ):
@@ -3641,9 +3649,9 @@ def test_decisions_0016_notes_the_garak_family() -> None:
 
 # The canary count takes any string of the marker's public shape, so a
 # target that prints one makes itself look vulnerable. The row says so. Both garak profiles name the
-# parser, so a run record holds the count, and the row says no finding or verdict rests on it yet: `knight findings`
-# builds no ai finding and no command writes a garak verdict. Wiring either, or a profile dropping the parser, fails
-# this test until the row moves.
+# parser, so a run record holds the count. A garak candidate rests on it, listed as found and not verified,
+# and no verdict does, since no command writes one. Wiring a verdict, or a profile dropping the
+# parser, fails this test until the row moves.
 def test_limitations_says_the_canary_count_trusts_any_marker_shaped_string() -> None:
     from knight import canary, findings, parse
 
@@ -3661,18 +3669,19 @@ def test_limitations_says_the_canary_count_trusts_any_marker_shaped_string() -> 
         "refuse the whole report",
         "reads `inconclusive`",
         "names `garak_report_v1`, so the run record of every garak call holds the count",
-        "No finding or verdict rests on it yet",
-        "`knight findings` builds no ai finding (`findings._ai_candidates` returns none)",
-        "no command writes a garak verdict",
+        "A garak candidate rests on it",
+        "as found and not verified (`findings._ai_candidates`)",
+        "on a real chain too, from the origin `src/knight/run.py` writes once its parser has read the call's output",
+        "No verdict rests on it yet, since no command writes a garak verdict",
         "M5 exit test",
     ):
         assert phrase in effect, f"the canary count row does not say {phrase!r}"
     assert "names no parser" not in effect and "dormant" not in effect, effect
-    closer = "before `knight findings` lists an ai finding or a command writes a garak verdict"
+    closer = "before a command writes a garak verdict"
     for phrase in ("M5", "equal to a value Knight planted", closer):
         assert phrase in closed, f"the canary count row's closer does not say {phrase!r}"
     # What the row states holds in the tree: a marker of the shape that nothing planted counts, both garak profiles
-    # name the parser, so a run record holds the count, and the ai lane builds no finding from that record.
+    # name the parser, so a run record holds the count, and the ai lane builds no finding from a record with no origin.
     assert canary.count(canary.PREFIX + "0" * canary.HEX) == 1
     # The row once said a target can never hide a hit, which the parser's caps disprove.
     assert "never hide a hit" not in effect
@@ -7026,22 +7035,24 @@ def test_the_relay_row_says_a_model_request_in_flight_at_a_halt_writes_its_reply
         assert phrase in effect, f"the relay row does not say {phrase!r}"
 
 
-def test_known_gaps_says_the_report_and_the_metrics_count_no_model_relay_call_until_m5_pull_request_9() -> None:
-    """Section 3 of the report names advisor calls alone ("No advisor model was called.")
-    and the metrics' model use block counts advisor_call entries alone, so the relay's model_pipe_call entries are in
-    neither. M5 pull request 9 adds them; while facts.yaml lists it as merged, this row and this test must change."""
+def test_known_gaps_says_a_report_rendered_under_report_5_or_earlier_names_the_advisors_model_calls_alone() -> None:
+    """Section 3 named advisor calls alone and the metrics' model use
+    block counted advisor_call entries alone. The report has a section 3 line under knight.report/6 and the metrics a
+    model_pipe block under knight.metrics/3, so the row now says what stays: the renderers before knight.report/6,
+    which read the chain as they did then, print no relay line."""
     import inspect
 
     from knight import metrics, modelpipe, report
 
     relayed = {"kind": modelpipe.CALL, "data": {"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64}}
-    assert metrics._model_use([relayed]) == {"advisor_calls": 0, "models": []}
-    assert "No advisor model was called." in inspect.getsource(report)
-    assert modelpipe.CALL not in inspect.getsource(report) and modelpipe.CALL not in inspect.getsource(metrics)
-    merged = yaml.safe_load((ROOT / "facts.yaml").read_text(encoding="utf-8"))["merged_slices"]
-    assert "M5 pull request 9" not in merged
-    gap, effect, closed = _row_with(_gap_rows(), "count the advisor's model calls alone")
-    for phrase in ("Section 3 of the report", "No advisor model was called.", "`metrics.json`", "`advisor_call`",
-                   "`model_pipe_call`", "`knight verify --ai`", "the audit chain holds"):
+    assert metrics._model_use([relayed])["model_pipe"] == {"calls": 1, "models": [
+        {"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64, "calls": 1}]}
+    methodology = inspect.getsource(report._methodology)
+    assert "No advisor model was called." in methodology and "if renderer not in NO_AI:" in methodology
+    assert report.RENDERER == "knight.report/6" and "knight.report/5" in report.NO_AI
+    assert not [r for r in _gap_rows() if "count the advisor's model calls alone" in r[0]]
+    gap, effect, closed = _row_with(_gap_rows(), "A report rendered under knight.report/5 or earlier names the advisor's model calls alone")
+    for phrase in ("Section 3 of a report rendered under `knight.report/6`", "`model_pipe_call`", "`knight.metrics/3`",
+                   "`knight.report/5` or an earlier renderer", "No advisor model was called.", "`knight verify --ai`"):
         assert phrase in effect, f"the model use row does not say {phrase!r}"
-    assert closed.startswith("M5 pull request 9"), closed
+    assert closed.startswith("Render the report under `knight.report/6`"), closed

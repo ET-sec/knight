@@ -77,6 +77,12 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
         validate(value, schema["if"], root, where, probe)
         if not probe and "then" in schema:
             validate(value, schema["then"], root, where, errors)
+    if "not" in schema:
+        # The finding schema's ai verdict rules use it inside an `if`, to say "found by any work but PyRIT's red_teaming".
+        held: list[str] = []
+        validate(value, schema["not"], root, where, held)
+        if not held:
+            errors.append(f"{where}: holds what the schema says it must not")
     kinds = {
         "object": dict,
         "array": list,

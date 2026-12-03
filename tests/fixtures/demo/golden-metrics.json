@@ -90,8 +90,12 @@
   },
   "model_use": {
     "advisor_calls": 0,
+    "model_pipe": {
+      "calls": 0,
+      "models": []
+    },
     "models": []
   },
   "note": "Every number here is counted from the tool output the audit chain recorded up to the head named here, scored against the answer key named by its SHA-256; the key is pinned to recorded output.",
-  "schema": "knight.metrics/2"
+  "schema": "knight.metrics/3"
 }

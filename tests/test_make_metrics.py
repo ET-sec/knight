@@ -115,6 +115,41 @@ def _calls(d: dict) -> None:
     d["model_use"]["advisor_calls"] += 1
 
 
+def _relay_sum(d: dict) -> None:
+    d["model_use"]["model_pipe"] = {"calls": 2, "models": [{"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64, "calls": 1}]}
+
+
+def _relay_key(d: dict) -> None:
+    d["model_use"]["model_pipe"]["CANARY"] = 1
+
+
+def _relay_row_key(d: dict) -> None:
+    d["model_use"]["model_pipe"] = {"calls": 1, "models": [{"provider": "ollama", "model": "gemma4:e4b", "calls": 1}]}
+
+
+def _relay_digest(d: dict) -> None:
+    d["model_use"]["model_pipe"] = {"calls": 1, "models": [{"provider": "ollama", "model": "gemma4:e4b", "digest": "CANARY" + "a" * 58,
+                                                            "calls": 1}]}
+
+
+def _relay_float(d: dict) -> None:
+    d["model_use"]["model_pipe"] = {"calls": 2.5, "models": []}
+
+
+def _relay_list(d: dict) -> None:
+    # Mutation of 5c7829f4 (make_metrics.py:165): with the list check gone, a relay block whose models is no list
+    # stopped in a TypeError, not in the file's own fixed words.
+    d["model_use"]["model_pipe"] = {"calls": 0, "models": None}
+
+
+def _three_without_relay(d: dict) -> None:
+    del d["model_use"]["model_pipe"]
+
+
+def _two_with_relay(d: dict) -> None:
+    d["schema"] = "knight.metrics/2"
+
+
 def _hidden_name(d: dict) -> None:
     d["joust"]["hidden"]["tool_signature"]["unattributed"] = {"count": 1, "highest_priority": "Loud-CANARY"}
 
@@ -128,7 +163,7 @@ def _hidden_zero(d: dict) -> None:
 
 
 @pytest.mark.parametrize("change, said", [
-    (_schema, "is not a knight.metrics/2 document"),
+    (_schema, "is not a knight.metrics/2 or knight.metrics/3 document"),
     (_unknown, "does not hold exactly the keys"),
     (_float, "is not a whole number"),
     (_negative, "is not a whole number"),
@@ -136,6 +171,14 @@ def _hidden_zero(d: dict) -> None:
     (_boolean, "is not a whole number"),
     (_sum, "is not the sum of its counts"),
     (_calls, "is not the sum of its model rows"),
+    (_relay_sum, "the golden's model relay call count is not the sum of its model rows"),
+    (_relay_key, "does not hold exactly the keys"),
+    (_relay_row_key, "does not hold exactly the keys"),
+    (_relay_digest, "the golden's relay digest is not a SHA-256 digest"),
+    (_relay_float, "is not a whole number"),
+    (_relay_list, "the golden's model relay list is not a list"),
+    (_three_without_relay, "does not hold exactly the keys"),
+    (_two_with_relay, "does not hold exactly the keys"),
     (_hidden_name, "is not a Falco priority name, or none for a count of 0"),
     (_hidden_none, "is not a Falco priority name, or none for a count of 0"),
     (_hidden_zero, "is not a Falco priority name, or none for a count of 0"),
@@ -182,9 +225,50 @@ def test_the_model_use_section_states_zero_advisor_calls_and_no_cost_for_the_gol
     assert not re.search(r"\$\s*\d|\busd\b|\btokens?: \d", text, re.IGNORECASE)
 
     def used(d: dict) -> None:
-        d["model_use"] = {"advisor_calls": 3, "models": [{"provider": "ollama", "model": "gemma4:e4b", "calls": 3}]}
+        d["model_use"] = {"advisor_calls": 3, "models": [{"provider": "ollama", "model": "gemma4:e4b", "calls": 3}],
+                          "model_pipe": {"calls": 0, "models": []}}
 
     assert "| `ollama` | `gemma4:e4b` | 3 |" in mm.build(tree(tmp_path, mm, used))
+
+
+def test_a_metrics_3_golden_states_its_model_relay_count_and_a_metrics_2_golden_still_writes(mm, tmp_path):
+    # knight.metrics/3 adds the model relay's calls for a tool to the model use block, and the file states
+    # their count under the advisor's. A knight.metrics/2 golden, with no relay block, still writes, and says nothing of
+    # a relay it did not count.
+    assert mm.read(ROOT)["schema"] == "knight.metrics/3"
+    assert "The run made no model relay call for a tool." in mm.build(ROOT).splitlines()
+
+    def two(d: dict) -> None:
+        d["schema"] = "knight.metrics/2"
+        del d["model_use"]["model_pipe"]
+
+    old = mm.build(tree(tmp_path / "two", mm, two))
+    assert "relay" not in old and "The run made no advisor call, so this file names no model." in old
+
+    def relayed(d: dict) -> None:
+        d["model_use"]["model_pipe"] = {"calls": 3, "models": [{"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64, "calls": 3}]}
+
+    lines = mm.build(tree(tmp_path / "three", mm, relayed)).splitlines()
+    assert "The run made 3 model relay calls for a tool." in lines
+    assert "| Provider | Model | Digest | Calls |" in lines and f"| `ollama` | `gemma4:e4b` | `{'a' * 64}` | 3 |" in lines
+    # The closing sentence once said "the golden run calls no model" under a table of the calls it
+    # made. It says so only when neither count holds a call. Failed before: the sentence stood under the relay table.
+    text = "\n".join(lines)
+    assert "calls no model" not in text and "Knight ships no model price" in text
+    assert "the golden run calls no model" in mm.build(ROOT) and "the golden run calls no model" in old
+
+    def advised(d: dict) -> None:
+        d["model_use"]["advisor_calls"] = 1
+        d["model_use"]["models"] = [{"provider": "ollama", "model": "gemma4:e4b", "calls": 1}]
+
+    assert "calls no model" not in mm.build(tree(tmp_path / "advised", mm, advised))
+    # A key check once named knight.metrics/3 for a knight.metrics/2 golden; it names no one version now.
+    def short(d: dict) -> None:
+        d["schema"] = "knight.metrics/2"
+
+    with pytest.raises(mm.MetricsFileError) as refused:
+        mm.read(tree(tmp_path / "short", mm, short))
+    assert "knight.metrics/3" not in str(refused.value) and "the keys a document of its schema gives it" in str(refused.value)
 
 
 def test_the_labels_for_statuses_and_fidelities_have_exactly_the_keys_of_joust(mm):
@@ -252,7 +336,9 @@ def _distinct(d: dict) -> None:
                             for i, (fidelity, highest, other) in enumerate(zip(joust.FIDELITIES, ("Critical", "Error", "Alert"),
                                                                                ("Notice", "Debug", "Emergency"), strict=True))}
     d["model_use"] = {"advisor_calls": 33, "models": [{"provider": "anthropic", "model": "claude-opus-5-5", "calls": 11},
-                                                      {"provider": "ollama", "model": "gemma4:e4b", "calls": 22}]}
+                                                      {"provider": "ollama", "model": "gemma4:e4b", "calls": 22}],
+                      "model_pipe": {"calls": 99, "models": [{"provider": "ollama", "model": "gemma4:e4b", "digest": "d" * 64, "calls": 44},
+                                                             {"provider": "ollama", "model": "qwen3:8b", "digest": "e" * 64, "calls": 55}]}}
 
 
 def test_each_golden_number_prints_on_its_own_labelled_line_or_cell_and_no_listed_id_is_printed(mm, tmp_path):
@@ -268,6 +354,7 @@ def test_each_golden_number_prints_on_its_own_labelled_line_or_cell_and_no_liste
                  "| `behavior`, a behavior made to look like the tool's | 131 | 132 | 133 |",
                  "| `emulated`, an emulation of the technique | 141 | 142 | 143 |",
                  "| `anthropic` | `claude-opus-5-5` | 11 |", "| `ollama` | `gemma4:e4b` | 22 |",
+                 f"| `ollama` | `gemma4:e4b` | `{'d' * 64}` | 44 |", f"| `ollama` | `qwen3:8b` | `{'e' * 64}` | 55 |",
                  "| `tool_signature`, the real tool's own traffic | 151 | 152 | Critical | 153 | Notice |",
                  "| `behavior`, a behavior made to look like the tool's | 161 | 162 | Error | 163 | Debug |",
                  "| `emulated`, an emulation of the technique | 171 | 172 | Alert | 173 | Emergency |"):
@@ -276,7 +363,7 @@ def test_each_golden_number_prints_on_its_own_labelled_line_or_cell_and_no_liste
     assert "| Fidelity | `shared` | `unattributed` | highest | `one_address` | highest |" in lines
     assert "up to entry 1001," in text and "version 77," in text
     assert f"The Joust judged {121 + 122 + 123 + 131 + 132 + 133 + 141 + 142 + 143} steps of the run." in text
-    assert "The run made 33 advisor calls." in text
+    assert "The run made 33 advisor calls." in text and "The run made 99 model relay calls for a tool." in text
     # Counts only: the golden's id lists never reach the file.
     assert "CANARY" not in text
 
@@ -289,7 +376,8 @@ def _one_each(d: dict) -> None:
     d["joust"]["hidden"] = {fidelity: {"shared": 0, "unattributed": {"count": 0, "highest_priority": None},
                                        "one_address": {"count": 0, "highest_priority": None}} for fidelity in joust.FIDELITIES}
     d["joust"]["hidden"]["tool_signature"]["unattributed"] = {"count": 1, "highest_priority": "Warning"}
-    d["model_use"] = {"advisor_calls": 1, "models": [{"provider": "ollama", "model": "gemma4:e4b", "calls": 1}]}
+    d["model_use"] = {"advisor_calls": 1, "models": [{"provider": "ollama", "model": "gemma4:e4b", "calls": 1}],
+                      "model_pipe": {"calls": 1, "models": [{"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64, "calls": 1}]}}
 
 
 @pytest.mark.parametrize("change", [None, _distinct, _one_each])
@@ -300,6 +388,7 @@ def test_every_wording_the_script_can_write_has_no_dash_banned_word_or_complianc
     text = mm.build(tree(tmp_path, mm, change))
     if change is _one_each:
         assert "The Joust judged 1 step of the run." in text and "The run made 1 advisor call." in text
+        assert "The run made 1 model relay call for a tool." in text
         assert "| `tool_signature`, the real tool's own traffic | 0 | 1 | Warning | 0 | none |" in text.splitlines()
     for line in text.splitlines():
         assert not check.DASHES.search(line), line
@@ -308,13 +397,16 @@ def test_every_wording_the_script_can_write_has_no_dash_banned_word_or_complianc
 
 
 @pytest.mark.parametrize("where, value", [("engagement", "lab|CANARY"), ("provider", "o`CANARY"), ("model", "m\nCANARY"),
-                                          ("model", "C" * 129), ("provider", "")])
+                                          ("model", "C" * 129), ("provider", ""), ("relay provider", "o|CANARY"),
+                                          ("relay model", "m`CANARY")])
 def test_an_engagement_provider_or_model_name_outside_the_name_pattern_is_refused_in_fixed_words(mm, tmp_path, where, value):
     # These names print into the file's backquotes and table cells and were held only to be text.
     def bent(d: dict) -> None:
         _distinct(d)
         if where == "engagement":
             d["engagement"] = value
+        elif where.startswith("relay "):
+            d["model_use"]["model_pipe"]["models"][0][where.removeprefix("relay ")] = value
         else:
             d["model_use"]["models"][0][where] = value
 

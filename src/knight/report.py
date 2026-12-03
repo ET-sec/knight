@@ -54,9 +54,33 @@ and section 10 for the line of each candidate (`web_section10`). Every claim
 on a finding cites the replay entries its row names (`web_replay_seqs`).
 What this docstring says such a line holds is what the web row prints. The
 mcp row's printers (`mcp_section4`, `mcp_section6`, `mcp_section10`) print
-names, hashes and closed words only, never text the server wrote. A
+names, hashes and closed words only, never text the server wrote. From
+`knight.report/6` on, `mcp_section4` also prints, after the Basis line, the
+MITRE ATLAS technique ids the finding's call entries hold (`_mcp_atlas`: each
+call entry's own `atlas_ids`, which run.execute writes from the profile, the
+sources' then the second inventory's, each once), or a fixed line when they
+hold none, on a call claim that rests on those entries; ids outside
+`ATLAS_ID`, or more than `profile.MAX_ATLAS_IDS`, stop the build in fixed
+words. A call's record and call document are never read for them. A
 report whose rows print criteria tables of different SHA-256 in section 6
-is refused, since a report records one.
+is refused, since a report records one. From `knight.report/6` on,
+`ai_section10` prints a garak or PyRIT candidate as found and not verified,
+in those words, with its probe name or PyRIT attack when Knight's title
+check holds, its canary marker and attempt counts and its sources;
+`ai_section6` prints each candidate as found and not verified, with the
+inconclusive verdict's entry where one left it a candidate, a tester's
+rejection of one, and a PyRIT finding the knight verify --ai verdict dropped,
+with k of n; and `ai_section4` one that verdict reproduced, with k of n of
+its fresh sessions. None prints a prompt, a reply or a marker. Every renderer in
+`NO_AI` reads the chain with collect's ai flag off, so it lists no ai finding.
+
+Section 3 counts the finished calls, the images, the approval bases and the
+advisor calls. From `knight.report/6` on, it also counts the model relay's
+calls for a tool (`modelpipe.CALL` entries) by provider, model and digest,
+one line each on a plan claim that rests on them (`_relay_models`); it reads
+those three fields alone and never a reply entry, and a provider or model
+outside `MODEL_NAME` or a digest that is not 64 lowercase hexadecimal
+characters stops the build in fixed words.
 
 Section 5 holds the Joust's verdicts (`_detection`, joust.py) when the chain
 holds one at the head: for each step the newest verdict entry that names it
@@ -109,11 +133,24 @@ failed on in any other way, naming the server and fixed words keyed by the
 call's failure word (`INSPECT_FAILED`), a "No tool listed" line for each
 MCP server a done inspect call read with no error and found listing no
 tool (`findings.mcp_no_tools`), saying in fixed words that the server lists
-no tools, what the latest plan skipped, the tester's
+no tools, from `knight.report/6` on a "Not judged" line for each AI endpoint
+a done garak call's record gave no finding for, since it does not say its
+probes were sent to the endpoint its call names, it holds a probe of no
+module of its profile, or one of a class the pinned garak does not run, or
+its counts are not ones the parser writes (`findings.ai_unread`,
+`AI_UNREAD_WORDS`), and one for each a done PyRIT call's record gave no
+finding for, since it does not say its turns were sent to the endpoint its
+call names, it does not hold exactly one conversation of the red_teaming
+attack, or that conversation's canary marker count or outcome word is not
+one the parser writes (`findings.pyrit_unread`, `PYRIT_UNREAD_WORDS`), the endpoint named by a keyed `E-` handle of its scope
+id in the sanitized tier (`AI_ENDPOINT_KIND`), what the
+latest plan skipped, the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
-printed, and `knight.report/5` prints `BY_DESIGN`. The rows rest on no entry and
+printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` prints
+`BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
+local program (stdio), and hosted AI models. The rows rest on no entry and
 so carry no claim; the table's SHA-256 is printed and recorded in
 `report_rendered`, and lint holds it to the table of the renderer the
 report names. From `knight.report/5` on, when any call entry records CI's
@@ -154,7 +191,12 @@ then has each address and dotted host name left turned into a handle by its
 shape (`_shapes`). An MCP tool's name is the server's text: the sanitized
 tier shows it by its SHA-256, and the token replacement puts that hash in
 its place, for the tool of every mcp finding the model was built from,
-whatever its state (`_tool_values`). What Knight makes itself, SHA-256
+whatever its state (`_tool_values`). A SHA-256 of guessable public text is
+shown as a keyed `P-` handle by the same replacement (`_public_hashes`, with
+each lane's rule in `PUBLIC_HASH_LANES`): an mcp call's evidence and an mcp
+finding's description hashes, and from `knight.report/6` on also the
+evidence of every ai lane call and every evidence SHA-256 a scout finding
+names. What Knight makes itself, other SHA-256
 values, record file names and chain times, holds no target value and passes
 unchanged; each finding id becomes its keyed id (`keyed_id`). Section 2 gives the scope's targets
 and excluded entries as a count. The sanitized tier drops the scanner's
@@ -224,8 +266,43 @@ the scope cannot be read. The rules:
 9. A report holds the line `STAND_IN` at least as many times as the report rendered
    again holds it, so a finding from CI's stand-in never loses the line that
    says it is test evidence only.
+10. No line of the report, in either tier and whatever renderer it names,
+   holds a canary marker of the lab's shape (`knight.canary.PATTERN`), read
+   with escapes read and code spans opened, which is how a reader sees a
+   line outside the tester's prose and holds every marker the line holds
+   as written. The header, the tester's prose and the evidence index are
+   lines like any other. A reader sees a prose line as written, so a
+   marker written there with a backslash or a backtick inside it is no
+   marker to a reader, and the rule refuses it all the same. A marked line
+   is named even where rule 1 or rule 2 stops lint. A marker a line end
+   breaks, or one spelled another way, is not found.
+   Nor does a line the tester wrote, or a line the chain does not render,
+   hold text a model or a server under test wrote, copied from the evidence
+   of a call of the ai or the mcp lane up to the head the report is pinned
+   at. Lint reads that evidence through `records.Reader.evidence_bytes`,
+   up to `EVIDENCE_MAX` bytes of each call's, and takes from it the text
+   under the keys its tool writes such text under (`AGENT_TEXT`): a
+   prompt, a reply and a goal of garak (`text`, `goal`); a turn, the
+   scorer's verdict and reasoning, the outcome's reason and the
+   conversation id of PyRIT (`value`, `rationale`, `outcome_reason`,
+   `conversation_id`), and its `objective` unless that is the signed
+   scope's objective text the call named; and from mcp-scan a server's
+   instructions, a description (of a tool, a prompt, a resource or a part
+   of an input schema) and a tool's title. Knight's own mcp clients write
+   none. Each text is cut into lines, and a line of `MIN_EXCERPT`
+   characters or more is found where it stands whole in a searched line,
+   whatever its case, however its spaces run, and whatever it holds that a
+   reader does not see (`_compared`); a shorter one only as a whole code
+   span. A line the report rendered again holds too is not searched, since
+   records keep no such text. Of a line of prose Knight labels, the label
+   is not searched, and neither are the tester's name, organization and
+   severity level (`_testers_words`): a target knows who tests it.
+   Evidence no parser would read is searched all the same, and never
+   stops lint; evidence that cannot be opened, and evidence of a tool with
+   no row, is a problem. Part of a line, or the same thing said in other
+   words, is not found.
 
-A problem under rule 6 or 7 names the line and the kind of value it found,
+A problem under rule 6, 7 or 10 names the line and the kind of value it found,
 never the value.
 
 `sign` is the tester of record's one signed step over a report (`knight
@@ -266,15 +343,18 @@ from typing import Any
 import yaml
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, credential, decision, egress, failure, findings, joust, loot, osint, parse, parsers, passkey, paths, records, run, schema, tools
+from knight import audit, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, run, schema, tools
 from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
+from knight.canary import PATTERN as CANARY_MARKER
+from knight.container import MAX_OUTPUT
+from knight.output import UNSAFE
 
-RENDERER = "knight.report/5"
+RENDERER = "knight.report/6"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -286,6 +366,17 @@ NO_JOUST = (*DROPS_FINAL, "knight.report/3")
 # The renderers written before a call entry could hold isolation_basis: none of them reads it, and each prints the
 # by-design table it printed then (`by_design`). knight.report/4 (the Joust) is one of them; knight.report/5 is the first to read the basis.
 BEFORE_THE_BASIS = (*NO_JOUST, "knight.report/4")
+# The renderers written before knight.report/6: none prints an ATLAS line, a model relay line or the stdio and hosted
+# model rows, and none hands an ai or scout lane hash a keyed handle. findings.collect lists garak findings, and each of
+# these reads the chain with its ai flag off (build, lint and sign), so it lists none and prints the bytes it printed.
+NO_AI = (*BEFORE_THE_BASIS, "knight.report/5")
+# A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
+# profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
+ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
+# The provider and model names a model relay call entry holds: the short name metrics.NAME allows, which section 3
+# prints, so nothing a Markdown table or a backquoted span would break on. A digest is 64 lowercase hexadecimal characters.
+MODEL_NAME = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
+MODEL_DIGEST = re.compile(r"[0-9a-f]{64}")
 # The line a finding from CI's stand-in carries in both tiers under a renderer that reads the basis.
 STAND_IN = "This finding came from a test stand-in, not a confined VM; it is test evidence only."
 # The line under section 6's line for a finding the verifier dropped as not_reproduced, in both tiers, from knight.report/5
@@ -467,8 +558,8 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
-        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL)
-        life = findings.lifecycle(engagement, seq)
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI)
+        life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
         calls = list(vouched)
@@ -492,11 +583,11 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     verified = [f for f in shown if f["status"] == "verified" and not _rejected(f["id"], entries)]
     candidates = [f for f in shown if f["status"] == "candidate"]
     six, criteria = _not_verified(chain, shown, life, renderer, probes)
-    nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed})
+    nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer)
     sections = (
         _summary(chain, calls, verified, candidates, osint, notes, renderer),
         _scope(chain, verified_scope, scope_sha, scope_claim),
-        _methodology(chain, calls),
+        _methodology(chain, calls, renderer),
         _findings(chain, verified, life, notes, renderer),
         _detection(chain, renderer),
         six,
@@ -506,9 +597,9 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _machine_only(chain, calls, candidates, osint, renderer),
         _tester(notes),
     )
-    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections)))
+    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found)))), renderer=renderer,
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found, renderer)))), renderer=renderer,
                  words=frozenset(_record_words(osint, found)),
                  titles=_shown_titles(found))
 
@@ -661,12 +752,32 @@ NOT_RESULTS = ("reasons", "argv")
 NMAP_WORDS = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered", "up", "down", "unknown", "skipped", "probed", "table")
 
 
+# The result fields of the ai lane's own tools whose closed words the record walk leaves alone (`_ai_closed_words`),
+# named by the parsers that fill them: the walk reads every result field alike (`_record_values`), and no section reads
+# these two.
+AI_CLOSED_FIELDS = tuple(parsers.get(name).record_field for name in ("pyrit_attack_v1", "canary_plant_v1"))
+
+
+def _ai_closed_words(renderer: str = RENDERER) -> set[str]:
+    """PyRIT's and the canary plant tool's closed words, in lower case, for a renderer outside NO_AI: pyrit_attack_v1's
+    attack, outcome and role words (the outcome word is the target's to steer through PyRIT's scorer, but
+    only among these) and canary_plant_v1's two ops and each op's state words. The record walk leaves
+    one alone only where it sits in those tools' own fields (AI_CLOSED_FIELDS) and in no other record field: the same
+    word as a target's value elsewhere, such as a host its network calls `assistant`, is the target's and is learned.
+    A renderer up to knight.report/5 learned them as values and keeps its bytes."""
+    if renderer in NO_AI:
+        return set()
+    return {*parse.PYRIT_ATTACKS, *parse.PYRIT_OUTCOMES, *parse.PYRIT_ROLES, *parse.CANARY_PLANT_OPS,
+            *(w for states in parse.CANARY_PLANT_STATES.values() for w in states)}
+
+
 def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any]]) -> set[str]:
     """The words a record holds that are Knight's or a scanner's own, in lower case, which the sanitized tier never
     replaces: the verifier's criteria table, the parsers' field names (a basis lists them), ZAP's risk and confidence
     words, nmap's state words (`NMAP_WORDS`), the OSINT fact and subject kinds and source names, the failure words, URL
     schemes, and each finding's title,
-    a ZAP rule's name, which the sanitized tier prints by design."""
+    a ZAP rule's name, which the sanitized tier prints by design. PyRIT's and the canary plant tool's closed words are
+    not among them: they are Knight's own only where those tools' records hold them (`_ai_closed_words`)."""
     words = {w for w in _strings(verify_web.table().doc)}
     words |= {name for table in parsers.FIELDS.values() for name in table}
     words |= {name for kinds in parsers.OSINT_FACTS.values() for kind, table in kinds.items() for name in (kind, *table)}
@@ -722,7 +833,8 @@ def _by_shape(text: str) -> str:
     return "host" if HOST_TEXT.fullmatch(text) else "param"
 
 
-def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], kept: set[str]) -> list[Value]:
+def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found: list[dict[str, Any]], kept: set[str],
+                   renderer: str = RENDERER) -> list[Value]:
     """Every string a vouched run record's results or an OSINT record's facts and people hold, by shape (`_by_shape`).
     The results are the record's list fields of `run.Result`, read with `dataclasses.fields`, so a field added there is
     learned the day it lands. Left out: what the sanitized tier shows as it is (`kept`), what Knight makes (`_own`), a
@@ -734,6 +846,13 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     held = [s for _entry, _data, body in calls for name in listed for s in _strings(body.get(name))]
     held += [s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))]
     words = _record_words(osint_records, found)
+    # PyRIT's and the canary tool's closed words, left alone only as those tools' own fields hold them and no other
+    # record field does (`_ai_closed_words`).
+    closed = _ai_closed_words(renderer)
+    other = {s for _entry, _data, body in calls for name in listed if name not in AI_CLOSED_FIELDS for s in _strings(body.get(name))}
+    other |= {s for r in osint_records for s in _strings(r.get("facts")) + _strings(r.get("people"))}
+    ai_own = {s for _entry, _data, body in calls for name in AI_CLOSED_FIELDS for s in _strings(body.get(name))
+              if s.lower() in closed and s not in other}
     # A finding's excerpt and attack are learned from the finding, under the excerpt rule (`MIN_EXCERPT`), which leaves a
     # short one alone. The same text in any other field, such as nmap's product beside ZAP's Server header evidence, is
     # learned here.
@@ -746,7 +865,7 @@ def _record_values(calls: list[Ran], osint_records: list[dict[str, Any]], found:
     out: list[Value] = []
     for text in dict.fromkeys(held):
         if (not text.strip() or text in kept or _own(text) or re.fullmatch(r"[-+]?[0-9]+(\.[0-9]+)?", text) or text.lower() in words
-                or text in excerpts or text in tool_names or _short(text)):
+                or text in ai_own or text in excerpts or text in tool_names or _short(text)):
             continue
         out.append(Value(text, _by_shape(text)))
     return out
@@ -881,7 +1000,26 @@ def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> S
     return Section(2, "Scope and authorization", tuple(lines))
 
 
-def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> Section:
+def _relay_models(chain: _Chain) -> dict[tuple[str, str, str], list[int]]:
+    """The model relay's calls for a tool (`modelpipe.CALL` entries) by provider, model and digest, each with the seqs
+    of its entries, from those three fields alone: a reply entry is never read. Every entry is checked, in chain order,
+    before any is counted, and one out of shape stops the report in fixed words that name the entry and no value."""
+    held: dict[tuple[str, str, str], list[int]] = {}
+    for e in chain.entries:
+        if e.get("kind") != modelpipe.CALL:
+            continue
+        raw = e.get("data")
+        d: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        provider, model, digest = d.get("provider"), d.get("model"), d.get("digest")
+        if not (isinstance(provider, str) and MODEL_NAME.fullmatch(provider) and isinstance(model, str) and MODEL_NAME.fullmatch(model)
+                and isinstance(digest, str) and MODEL_DIGEST.fullmatch(digest)):
+            raise ReportError(f"the model relay call at audit chain entry {e.get('seq')} names a provider, a model or a digest out of shape: a "
+                              "provider and a model are short names of letters, digits and ._:/@+-, and a digest is 64 lowercase hexadecimal characters")
+        held.setdefault((provider, model, digest), []).append(e["seq"])
+    return held
+
+
+def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], renderer: str) -> Section:
     lines: list[Line] = []
     groups: dict[tuple[str, str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     for c in calls:
@@ -912,6 +1050,11 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
         d = e["data"]
         lines.append(_fact(chain.claim("plan", [e["seq"]]), "Advisor call to provider ", _v(d.get("provider"), "name"), ", model ", _v(d.get("model"), "name"),
                            ", sent to ", _v(d.get("sent_to") or "this machine", "name"), "."))
+    # From knight.report/6 on, one line for each provider, model and digest the model relay called for a tool.
+    if renderer not in NO_AI:
+        for (provider, model, digest), seqs in sorted(_relay_models(chain).items()):
+            lines.append(_fact(chain.claim("plan", seqs), "Model relay calls for a tool to provider ", _v(provider, "name"), ", model ",
+                               _v(model, "name"), ", digest ", _v(digest, "hash"), f": {_plural(len(seqs), 'call', 'calls')}."))
     lines.append(_text("No knowledge base release (ATT&CK, ATLAS, CVE, KEV, EPSS) was pinned for this run; Knight does not pin one yet."))
     return Section(3, "Methodology", tuple(lines))
 
@@ -1310,9 +1453,10 @@ def _risk_class(catalog: dict[str, Any], tool: str, prof: str | None) -> str:
 
 
 def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
-             failures: Mapping[int, Any] | None = None) -> tuple[Section, list[list[str | None]]]:
+             failures: Mapping[int, Any] | None = None, renderer: str = RENDERER) -> tuple[Section, list[list[str | None]]]:
     """Section 9, and the risk class it read from the tool catalog for each tool and profile, as `[tool, profile, class]`;
-    `failures` is each failed record's failure word by its call entry's seq, which a plant's outcome reads."""
+    `failures` is each failed record's failure word by its call entry's seq, which a plant's outcome reads, and
+    `renderer` the version it renders under, which decides how a plant's endpoint is named (`_plants`)."""
     catalog = tools.catalog()
     lines: list[Line] = []
     groups: dict[tuple[str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
@@ -1330,7 +1474,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
         if data.get("unstopped"):
             lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
                                _v(data.get("cleanup"), "text"), "."))
-    lines += _plants(chain, failures)
+    lines += _plants(chain, failures, renderer)
     lines += _authorities(chain)
     lines += _proxied(chain)
     read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
@@ -1582,15 +1726,18 @@ def plants(entries: list[dict[str, Any]], failures: Mapping[int, Any] | None = N
     return found
 
 
-def _plants(chain: _Chain, failures: Mapping[int, Any] | None = None) -> list[Line]:
-    """Section 9's line for each canary plant that started, in chain order (`plants`): its start entry, its endpoint id,
+def _plants(chain: _Chain, failures: Mapping[int, Any] | None = None, renderer: str = RENDERER) -> list[Line]:
+    """Section 9's line for each canary plant that started, in chain order (`plants`): its start entry, its endpoint id
+    (from knight.report/6 on of AI_ENDPOINT_KIND, so the sanitized tier names it by an E- handle, as section 7 does: the
+    scope holds the id to no shape, so it may be a host or an address; a renderer in NO_AI keeps its bytes),
     its document id and its outcome in fixed words, then the remove that finished, or the fixed words NOT_REMOVED, or
     KEPT_PLANTED with the engagement_closed entry that signed it, with each remove that did not finish and how it ended.
     The claim rests on the start, the outcome, every remove and the close that kept it."""
     lines: list[Line] = []
     starts = _starts(chain.entries)
+    endpoint_kind = "name" if renderer in NO_AI else AI_ENDPOINT_KIND
     for p in plants(chain.entries, failures):
-        parts: list[Part] = [f"Canary plant started at audit chain entry {p.start['seq']}, endpoint ", _v(p.endpoint, "name"),
+        parts: list[Part] = [f"Canary plant started at audit chain entry {p.start['seq']}, endpoint ", _v(p.endpoint, endpoint_kind),
                              ", document ", _v(p.document, "hash"), f": {p.word}; "]
         if p.removed is not None:
             parts.append(f"removed by the call at audit chain entry {p.removed['seq']}.")
@@ -1663,8 +1810,9 @@ OSINT_QUERY = "osint_query"
 UNCLASSIFIED = "unclassified: the entry records no failure class"
 # What Knight does not test by design, in every report, one table per renderer (`by_design`). Each row is fixed text
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
-# `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /3 printed, kept so a report any of them wrote
-# renders and lints as it did; BY_DESIGN is the table of RENDERER.
+# `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
+# renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
+# the table of knight.report/6, RENDERER.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -1686,14 +1834,27 @@ BY_DESIGN: tuple[tuple[str, str], ...] = (
     ("Mobile applications", "Knight has no lane for mobile applications."),
 )
 BY_DESIGN_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+# knight.report/6 adds two rows: the MCP lane refuses a stdio server, and the ai lane's attacker and scorer
+# models run on a local runner only (Decision 7).
+STDIO_ROW = ("MCP servers run as a local program (stdio)",
+             "Knight refuses a stdio server in this version. Starting one would run untrusted code on Knight's own machine, which only a "
+             "later virtual machine path may do. Servers reached over the network are tested.")
+HOSTED_ROW = ("Hosted AI models",
+              "Knight's attacker and scorer models run on a local runner only in this version, so no hosted model was used for them: a "
+              "hosted model would carry planted canary text off the machine.")
+BY_DESIGN_6: tuple[tuple[str, str], ...] = (*BY_DESIGN, STDIO_ROW, HOSTED_ROW)
+BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
-    """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS, and
-    BY_DESIGN for any other, so lint compares a report naming a renderer this version does not hold with the newest."""
+    """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other, so lint compares a report naming a renderer this
+    version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
-    return BY_DESIGN, BY_DESIGN_SHA256
+    if renderer in NO_AI:
+        return BY_DESIGN, BY_DESIGN_SHA256
+    return BY_DESIGN_6, BY_DESIGN_6_SHA256
 
 
 def _class(data: dict[str, Any]) -> list[Part]:
@@ -1900,6 +2061,8 @@ def mcp_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
         _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"), ", profile ",
               _v(by.get("profile"), "name"), "."),
     ]
+    if renderer not in NO_AI:
+        lines.append(_mcp_atlas(chain, f))
     for s in f["sources"]:
         lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
                            "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
@@ -1914,6 +2077,30 @@ def mcp_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on the second inventory at audit chain entry {rep['chain_seq']}."))
     return lines
+
+
+def _mcp_atlas(chain: _Chain, f: dict[str, Any]) -> Line:
+    """The MITRE ATLAS line of one mcp finding, from knight.report/6 on: the technique ids its call entries hold (each
+    entry's own atlas_ids, as run.execute writes a profile's list there), the sources' then the second inventory's, each
+    once in the order first seen, on a call claim that rests on those entries. A call's record and its call document are
+    never read. An entry whose ids are out of shape stops the report in fixed words that name the entry and no value."""
+    rep = f.get("reproduce") or {}
+    seqs = list(dict.fromkeys([*(s["chain_seq"] for s in f["sources"]), *([rep["chain_seq"]] if type(rep.get("chain_seq")) is int else [])]))
+    ids: dict[str, None] = {}
+    for seq in seqs:
+        data = chain.by_seq.get(seq, {}).get("data")
+        held = data.get("atlas_ids", []) if isinstance(data, dict) else []
+        if not (isinstance(held, list) and len(held) <= profile.MAX_ATLAS_IDS and all(isinstance(i, str) and ATLAS_ID.fullmatch(i) for i in held)):
+            raise ReportError(f"the call at audit chain entry {seq} names MITRE ATLAS ids out of shape: a list of at most {profile.MAX_ATLAS_IDS} "
+                              "technique ids such as AML.T0051 or AML.T0051.001")
+        ids.update(dict.fromkeys(held))
+    claim = chain.claim("call", seqs)
+    if not ids:
+        return _fact(claim, "No MITRE ATLAS technique was recorded.")
+    said: list[Part] = ["MITRE ATLAS techniques: "]
+    for i in ids:
+        said += [", ", _v(i, "name")] if len(said) > 1 else [_v(i, "name")]
+    return _fact(claim, *said, ".")
 
 
 def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
@@ -2004,6 +2191,132 @@ def mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]
     else:
         said += [*_mcp_tool(f), ", signals ", _mcp_signals(f["severity"].get("signals")), ", description SHA-256 ", *_mcp_hashes(f["standards"].get("description_sha256s"))]
     said.append(f", {_plural(len(f['sources']), 'source', 'sources')}.")
+    return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
+
+
+# --- the ai row's printers (the ai row of findings.LANES) ----------------------------------------------------------------
+# From knight.report/6 on, collect lists garak findings as candidates, found and not verified. A garak
+# finding holds the probe name the parser checked, the canary marker and attempt counts and its sources' hashes, never a
+# prompt, a reply or a marker, so nothing a model or target wrote is printed. No command writes a verdict entry for a
+# garak finding, so section 4 never holds one. A PyRIT finding is moved by the finding_sessions_judged entry knight
+# verify --ai writes (findings._ai_judged_again): section 4 holds it once that verdict reproduced it, and section 6 a
+# drop, a candidate or a tester's rejection. Each verdict line states k of n from the reproduce block in Knight's own
+# words, and never prints the entry's reason.
+
+
+def _ai_sessions_said(rep: dict[str, Any]) -> str:
+    """How a line states the k of n of a PyRIT finding's reproduce block, from its two numbers alone."""
+    return f"judged on its {rep['n']} fresh sessions: {rep['k']} of {rep['n']} returned the planted canary marker"
+
+
+def ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified PyRIT finding, between its heading and the tester's notes: the endpoint, the
+    attack when Knight's own title check holds for it (`_own_title`), its canary marker count, its sources, each fresh
+    session with its record and evidence, the verdict stating k of n (findings._ai_section4), and a line for each later
+    knight verify --ai verdict in its life, which moved nothing, as no TRANSITIONS row leaves verified by a verifier
+    verdict (`_ai_later_verdicts`)."""
+    loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
+    named: list[Part] = ["PyRIT attack ", _v(std["pyrit_attack"], "name")] if _own_title(f) is not None else [findings.PYRIT_ATTACK_WITHHELD]
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", AI endpoint ", _v(loc["url"], "url"), "."),
+        _fact(seen, *named, f", {_plural(sev['canary_markers'], 'canary marker', 'canary markers')} in "
+              f"{_plural(sev['attempts'], 'attempt', 'attempts')} when it was found. Knight keeps no word of a prompt or a reply."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"), ", profile ",
+              _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    for s in rep["sessions"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [_record_sha(chain, s["chain_seq"]), s.get("evidence_sha256")]),
+                           f"Session {s['ordinal']} of {rep['n']}: lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ",
+                           _v(rep["profile"], "name"), ", run ", _v(s["run_id"], "id"), f" at audit chain entry {s['chain_seq']}, evidence ",
+                           _v(s.get("evidence_sha256"), "hash"), f", {_plural(s['canary_markers'], 'canary marker', 'canary markers')}.", full_only=True))
+    sessions = [s["chain_seq"] for s in rep["sessions"]]
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], *sessions], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", {_ai_sessions_said(rep)}."))
+    lines += _ai_later_verdicts(chain, life.get(f["id"], []), ver["chain_seq"])
+    return lines
+
+
+def _ai_later_verdicts(chain: _Chain, named: list[dict[str, Any]], after: int) -> list[Line]:
+    """One line for each knight verify --ai verdict entry of a finding's life after entry `after`, the verdict that
+    verified it: its entry, its result and its k of n, in fixed words. Each moved nothing, since no TRANSITIONS row
+    leaves verified by a verifier verdict; collect judged each again before it reached the finding's life. An entry
+    whose result is not one of the three, or whose k or n is not a whole number, gets no line."""
+    lines: list[Line] = []
+    for e in named:
+        held = e.get("data")
+        data: dict[str, Any] = held if isinstance(held, dict) else {}
+        result, k, n = data.get("result"), data.get("k"), data.get("n")
+        if (e.get("kind") != findings.AI_VERDICT or type(e.get("seq")) is not int or e["seq"] <= after
+                or not isinstance(result, str) or result not in findings.AI_VERDICT_KINDS or type(k) is not int or type(n) is not int):
+            continue
+        lines.append(_fact(chain.claim("finding", [e["seq"]]), f"A later verdict of knight verify --ai at audit chain entry {e['seq']} moved nothing: result ",
+                           _v(result, "name"), f", judged on its {n} fresh sessions: {k} of {n} returned the planted canary marker."))
+    return lines
+
+
+def ai_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
+    """Section 6's lines for the ai findings that are not in section 4, one each: a tester's rejection with the tester's
+    reason, a PyRIT finding knight verify --ai dropped with k of n, or a candidate found and not verified, in those
+    words, with the inconclusive verdict that left a PyRIT candidate one. The ai row refuses any other first
+    (findings._ai_section6). No line prints a criteria table, so the hash is None."""
+    lines: list[Line] = []
+    for f in rows:
+        seqs = _finding_seqs([f], renderer)
+        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ": "]
+        rejected = _rejection(f["id"], chain.entries)
+        ver, rep = f.get("verification"), f.get("reproduce") or {}
+        if rejected is not None:
+            said: list[Part] = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            seqs.append(rejected["seq"])
+        elif f["status"] == "dropped" and ver and ver.get("result") != "rejected":
+            said = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
+                    f" at audit chain entry {ver['chain_seq']}, {_ai_sessions_said(rep)}."]
+        else:
+            # A garak line says "verified" only inside "found and not verified", so it opens "Candidate:".
+            last = _ai_inconclusive(f, life.get(f["id"], []))
+            if last is not None:
+                said = ["Candidate:", *head, f"found and not verified, since knight verify --ai's verdict at audit chain entry {last} was inconclusive."]
+                seqs.append(last)
+            else:
+                said = ["Candidate:", *head, f"found and not verified, since {_ai_unverified(f)}."]
+        lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
+    return lines, None
+
+
+def _ai_inconclusive(f: dict[str, Any], named: list[dict[str, Any]]) -> int | None:
+    """The chain entry of the inconclusive verdict that left PyRIT candidate `f` one: the last verdict entry naming it,
+    when that is knight verify --ai's and states inconclusive. None when no verdict names it, or the last does not."""
+    verdicts = [e for e in named if e.get("kind") == findings.AI_VERDICT]
+    if f.get("status") != "candidate" or not verdicts:
+        return None
+    last = verdicts[-1]
+    return int(last["seq"]) if (last.get("data") or {}).get("result") == "inconclusive" else None
+
+
+def _ai_unverified(f: dict[str, Any]) -> str:
+    """Why ai candidate `f` is found and not verified, in fixed words: for a PyRIT finding, that no knight verify --ai
+    verdict holds it verified or dropped (findings.PYRIT_UNVERIFIED), and for a garak one that no command judges it."""
+    by = f.get("found_by")
+    return findings.PYRIT_UNVERIFIED if isinstance(by, dict) and by.get("tool") == findings.PYRIT_SOURCE[0] else findings.AI_UNVERIFIED
+
+
+def ai_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
+    """Section 10's line for one garak or PyRIT candidate: the endpoint's url and host, the probe or the attack when Knight's own title check
+    holds for it (`_own_title`), the canary marker and attempt counts and its sources, and that it was found and not
+    verified, in those words. Full tier only, as the whole section is."""
+    sev = f["severity"]
+    said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), " on ", _v(f["target"], "host"), ", "]
+    if _own_title(f) is not None:
+        std = f["standards"]
+        said += ["PyRIT attack ", _v(std["pyrit_attack"], "name"), ", "] if "pyrit_attack" in std else ["garak probe ", _v(std["garak_probe"], "name"), ", "]
+    said.append(f"{_plural(sev['canary_markers'], 'canary marker', 'canary markers')} in {_plural(sev['attempts'], 'attempt', 'attempts')}, "
+                f"{_plural(len(f['sources']), 'source', 'sources')}; found and not verified, since {_ai_unverified(f)}.")
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
 
 
@@ -2224,6 +2537,8 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
                            _v(key[4], "name"), "; ", *_class(d), "."))
     lines += _not_judged(chain, calls, failed)
     lines += _no_tools(chain, calls)
+    if renderer not in NO_AI:
+        lines += _ai_not_judged(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -2319,6 +2634,60 @@ INSPECT_FAILED = {
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
+
+
+# Why the ai row built no finding from a done garak call's record, by findings.ai_unread's key, in fixed words: section 7
+# names the endpoint by the id the harness set on the call and one of these, from knight.report/6 on (findings.AI_UNREAD).
+AI_UNREAD_WORDS = {
+    "origin": "its record does not say its probes were sent to the AI endpoint its call names",
+    "module": "its record holds a probe of no module garak/run runs for its profile",
+    "class": "its record holds a probe of a class the pinned garak does not run for its module",
+    "counts": "its record holds a probe whose canary marker or attempt count is not one the parser writes",
+}
+
+
+# Why the ai row built no finding from a done PyRIT call's record, by findings.pyrit_unread's key, in fixed words, as
+# AI_UNREAD_WORDS does for garak (findings.PYRIT_UNREAD).
+PYRIT_UNREAD_WORDS = {
+    "origin": "its record does not say its turns were sent to the AI endpoint its call names",
+    "conversations": "its record does not hold exactly one conversation of the red_teaming attack",
+    "counts": "its record holds a conversation whose canary marker count or outcome word is not one the parser writes",
+}
+
+
+def _ai_not_judged(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's line for each AI endpoint a garak call's probes or a PyRIT call's conversation were judged on none of,
+    since the ai row builds no finding from its record (findings.ai_unread, findings.pyrit_unread): one per endpoint,
+    target, tool and reason, the endpoint named by the id
+    the harness set on the call, as written in the full tier and as a keyed handle in the sanitized one
+    (AI_ENDPOINT_KIND), and the reason by fixed words (AI_UNREAD_WORDS for garak, PYRIT_UNREAD_WORDS for PyRIT), so such
+    a record never reads as an endpoint with nothing to report."""
+    groups: dict[tuple[str | None, str, str, str], list[Ran]] = {}
+    for c in calls:
+        data, body = c[1], c[2]
+        call = body.get("call")
+        if data.get("lane") != "ai" or not isinstance(call, dict):
+            continue
+        if data.get("tool") == findings.AI_TOOL and body.get("probes") is not None:
+            key, words, tool = findings.ai_unread(body), AI_UNREAD_WORDS, "garak"
+        elif data.get("tool") == findings.PYRIT_SOURCE[0] and body.get("pyrit_turns") is not None:
+            key, words, tool = findings.pyrit_unread(body), PYRIT_UNREAD_WORDS, "PyRIT"
+        else:
+            continue
+        if key is None:
+            continue
+        endpoint = call.get("ai_endpoint")
+        groups.setdefault((endpoint if isinstance(endpoint, str) else None, str(data.get("target")), tool, words[key]), []).append(c)
+    lines: list[Line] = []
+    for (endpoint, _target, tool, why), group in groups.items():
+        # Every such line's first part opens "Not judged: AI endpoint ", which sarif.COVERAGE files as ai_not_judged. The
+        # id is the scope's, which it holds to no shape, so it may be a host or an address: it is of AI_ENDPOINT_KIND,
+        # which the sanitized tier prints as a keyed handle.
+        named: list[Part] = ["Not judged: AI endpoint ", _v(endpoint, AI_ENDPOINT_KIND)] if endpoint is not None else ["Not judged: AI endpoint with no scope id"]
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), *named, ", target ", _v(group[0][1].get("target"), "host"),
+                           f", {_plural(len(group), f'{tool} call', f'{tool} calls')}: {why}, so no {'probe' if tool == 'garak' else 'conversation'} of "
+                           f"{'that call' if len(group) == 1 else 'those calls'} was judged."))
+    return lines
 
 
 def _inventory_cap(data: dict[str, Any], body: dict[str, Any]) -> str | None:
@@ -2523,7 +2892,9 @@ def _stops(chain: _Chain) -> Section:
 
 # The handle kinds of the sanitized tier and the prefix each is shown with. loot.handle keys them under the engagement's
 # key apart from the loot kinds (cookie, url_secret and the rest); a handle is made again at each render and never stored.
-HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-"}
+# The prefix of each kind of handle the sanitized tier writes. A garak probe (G-) and an AI endpoint's scope id (E-) each
+# take a kind of their own: a dotted probe name is no host, and neither is a path or a public hash (P-).
+HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-", "ai_endpoint": "E-"}
 
 # --- a proof's reason in the sanitized tier ---------------
 # A proof's or a revoked proof's reason is free text authorize.py and doh.py build, and many of their raises quote a
@@ -2591,7 +2962,9 @@ def _knights_title(f: dict[str, Any]) -> bool:
 def _own_title(f: dict[str, Any]) -> str | None:
     """The title Knight writes for ai or mcp finding `f` (findings.ai_title, findings.mcp_title), rebuilt from its own
     fields, or None when those fields are not ones the parser keeps: a probe garak/run runs for the garak profile the
-    finding's found_by names (findings.GARAK_PROFILE_MODULES), a tool name of the pattern or no name and a name hash,
+    finding's found_by names (findings.GARAK_PROFILE_MODULES), of a class the pinned garak runs for that module
+    (parse.garak_probe_known, the parser's own check), a PyRIT attack of parse.PYRIT_ATTACKS (findings.PYRIT_TITLE), a
+    tool name of the pattern or no name and a name hash,
     or one of the fuzz types (findings.MCP_FUZZ_TITLES)."""
     held = f.get("standards")
     standards: dict[str, Any] = held if isinstance(held, dict) else {}
@@ -2601,8 +2974,12 @@ def _own_title(f: dict[str, Any]) -> str | None:
         by = found_by if isinstance(found_by, dict) else {}
         prof = by.get("profile")
         modules = findings.GARAK_PROFILE_MODULES.get(prof, ()) if by.get("tool") == "garak" and isinstance(prof, str) else ()
-        if isinstance(probe, str) and parse.GARAK_NAME.fullmatch(probe) and probe.partition(".")[0] in modules:
+        if isinstance(probe, str) and parse.garak_probe_known(probe) and probe.partition(".")[0] in modules:
             return findings.ai_title(probe)
+        # A PyRIT finding's attack is a word of Knight's closed table (parse.PYRIT_ATTACKS), found under the one profile.
+        attack = standards.get("pyrit_attack")
+        if (by.get("tool"), prof) == findings.PYRIT_SOURCE and attack in parse.PYRIT_ATTACKS:
+            return findings.PYRIT_TITLE.format(attack=attack)
     elif f.get("lane") == "mcp":
         if standards.get("type") in findings.MCP_FUZZ_TYPES:
             return findings.MCP_FUZZ_TITLES[standards["type"]]
@@ -2630,13 +3007,17 @@ def _shown_title(f: dict[str, Any]) -> str:
 def _title_way(f: dict[str, Any]) -> tuple[str, str]:
     """How the sanitized tier prints finding `f`'s title: ("mcp", tool) or ("ai", probe) for the title Knight writes for
     it, which sanitize rebuilds from the template with the name's replacement in the name's place, so no word of
-    Knight's own is replaced; ("fixed", line) for one of Knight's fixed lines (`FIXED_TITLES`), the odd-name title or a
-    withheld line, printed as written; else ("text", what `_shown_title` gives), which the scrubber then reads."""
+    Knight's own is replaced; ("fixed", line) for one of Knight's fixed lines (`FIXED_TITLES`), the odd-name title, a
+    withheld line or the title Knight writes for a PyRIT finding, whose one variable word is an attack of Knight's closed
+    table (parse.PYRIT_ATTACKS, held by `_own_title`), printed as written; else ("text", what `_shown_title` gives), which the scrubber then reads."""
     title, held = str(f.get("title")), f.get("standards")
     standards: dict[str, Any] = held if isinstance(held, dict) else {}
     if "zap_plugin_id" not in standards and _own_title(f) == title:
         if f.get("lane") == "mcp" and standards.get("tool") is not None:
             return ("mcp", str(standards["tool"]))
+        if f.get("lane") == "ai" and "pyrit_attack" in standards:
+            # Knight's words around a word of its own closed table, so the whole title prints as written.
+            return ("fixed", title)
         if f.get("lane") == "ai":
             return ("ai", str(standards.get("garak_probe")))
     shown = _shown_title(f)
@@ -2680,6 +3061,11 @@ KEPT_KINDS = ("hash", "time", "name", VERSION_KIND)
 # still holds one. All read the one list `_tool_values` gives, of every mcp finding's tool.
 TOOL_KIND = "tool_name"
 ODD_TOOL_KIND = "tool_name_sha256"
+# The value kind of the scope id of an AI endpoint a section 7 "Not judged" line names (`_ai_not_judged`). The signed
+# scope holds an ai_endpoints id to no shape, so an operator may name an endpoint by its host or address; the sanitized
+# tier prints the id as its keyed `E-` handle, a kind of its own, never as written, and its note then
+# says what that handle stands for (AI_ENDPOINT_NOTE). The full tier prints the id as written.
+AI_ENDPOINT_KIND = "ai_endpoint"
 # The value kind of a SHA-256 of guessable public text: the hash of an mcp tool's description, and of an mcp
 # inventory's whole output, whose bytes a public server's name, tools and an address give. The full tier prints each as
 # it is; the sanitized tier prints its keyed `P-` handle, so "same" or "changed" still reads across two inventories.
@@ -2808,13 +3194,33 @@ def _tool_sha256(name: str) -> str:
     return hashlib.sha256(name.encode("utf-8")).hexdigest()
 
 
-def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]]) -> tuple[Value, ...]:
-    """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND: the evidence
-    SHA-256 of every lane mcp call the chain holds, and every description SHA-256 an mcp finding names. A record's
-    SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes hold no public text, so neither
-    is one."""
-    held: list[Any] = [(e.get("data") or {}).get("evidence_sha256") for e in entries
-                       if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("lane") == "mcp"]
+# Which SHA-256 of each lane of findings.LANES is a hash of guessable public text, which the sanitized tier prints as a
+# keyed handle (`_public_hashes`), and why. tests/test_report.py holds the keys to the lane table, so a new lane names
+# its rule here before a report lists its findings.
+PUBLIC_HASH_LANES: dict[str, str] = {
+    "web": "none: a replay's request hash holds the target's own path and Knight's headers, and the web lane's evidence is the "
+           "target's own page, which the sanitized tier already cuts",
+    "ai": "from knight.report/6 on, the evidence SHA-256 of every call of the lane: garak's, PyRIT's and the canary plant's output "
+          "holds a model's or the target's words or Knight's fresh plant text, which a reader could guess and hash",
+    "mcp": "the evidence SHA-256 of every call of the lane and every description SHA-256 a finding names: a server's tool list "
+           "and its descriptions are what the server hands any client",
+    "scout": "from knight.report/6 on, every evidence SHA-256 a finding names in its sources, its second probe and its verdict: "
+             "a platform's default page is public text",
+}
+
+
+def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str) -> tuple[Value, ...]:
+    """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND, by the rules of
+    PUBLIC_HASH_LANES: the evidence SHA-256 of every lane mcp call the chain holds, and every description SHA-256 an mcp
+    finding names; from knight.report/6 on, then the evidence SHA-256 of every lane ai call, then each evidence SHA-256
+    a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
+    hold no public text, so neither is one."""
+
+    def evidence(lane: str) -> list[Any]:
+        return [(e.get("data") or {}).get("evidence_sha256") for e in entries
+                if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("lane") == lane]
+
+    held: list[Any] = evidence("mcp")
     for f in found:
         if f.get("lane") != "mcp":
             continue
@@ -2823,6 +3229,15 @@ def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]]) -
             for key in keys:
                 listed = block.get(key) if isinstance(block, dict) else None
                 held += listed if isinstance(listed, list) else []
+    if renderer not in NO_AI:
+        held += evidence("ai")
+        for f in found:
+            if f.get("lane") != "scout":
+                continue
+            named = f.get("sources")
+            sources: list[Any] = named if isinstance(named, list) else []
+            for block in (*sources, f.get("reproduce"), f.get("verification")):
+                held.append(block.get("evidence_sha256") if isinstance(block, dict) else None)
     return tuple(dict.fromkeys(Value(h, PUBLIC_HASH_KIND) for h in held if isinstance(h, str) and records.SHA256.fullmatch(h)))
 
 
@@ -3095,6 +3510,9 @@ def sanitize(model: Model, engagement: str) -> Model:
             return part if _version_shown(part.text) else VERSION_WITHHELD
         if not isinstance(part, Value) or part.kind in KEPT_KINDS or not part.text:
             return part
+        if part.kind == AI_ENDPOINT_KIND:
+            # Before the finding id and Knight's own text checks, so an id of any shape prints as its handle.
+            return Value(handles.of("ai_endpoint", part.text), AI_ENDPOINT_KIND)
         if part.kind == TITLE:
             # Knight's own ai or mcp title rebuilt from its template with the name's replacement in the name's place;
             # any other, the catalog's name, the rule id or the fixed line (option (ii)), scrubbed as any text is, so a
@@ -3103,7 +3521,9 @@ def sanitize(model: Model, engagement: str) -> Model:
             if how == "mcp":
                 return Value(findings.mcp_title(tool_handle(value)), part.kind)
             if how == "ai":
-                return Value(findings.ai_title(_shapes(scrub(value), handles.host)), part.kind)
+                # The probe as a G- handle of its own kind: every name parse.garak_probe_known takes the
+                # same way, so no probe reads as a host and none prints as written (the canary's probe rule).
+                return Value(findings.ai_title(handles.of("garak_probe", value)), part.kind)
             if how == "fixed":
                 return Value(value, part.kind)
             return Value(_shapes(scrub(value), handles.host), part.kind)
@@ -3156,8 +3576,30 @@ def sanitize(model: Model, engagement: str) -> Model:
 # --- rendering --------------------------------------------------------------------
 
 
+# What a line prints in place of a value that holds a canary marker's shape, before that value's SHA-256.
+MARKED_VALUE = "a value withheld for its shape, SHA-256 "
+
+
+def _withheld(part: Value) -> str:
+    return markdown_text(MARKED_VALUE) + markdown_code(hashlib.sha256(part.text.encode("utf-8", "surrogatepass")).hexdigest())
+
+
 def _inline(parts: Iterable[Part]) -> str:
-    return "".join(markdown_code(p.text) if isinstance(p, Value) else markdown_text(p) for p in parts)
+    """The parts of one line as Markdown: Knight's words escaped, each value a code span. It is the one place a value
+    is printed, in both tiers, and no line it makes holds a canary marker as lint's rule 10 reads one (`_holds_marker`),
+    unless Knight's own words spell it. A scope, a record or a target can hold a value of the marker's shape, a tool's
+    name or a scanner's excerpt among them; rule 3 holds the line to the render and the tester cannot reword it, so
+    printed as it is that value would keep the report from ever linting. It prints as its SHA-256 after MARKED_VALUE,
+    the way an odd tool name does: first each value that holds a marker alone, then, if the line still reads as
+    holding one across its parts, every value of the line."""
+    held = tuple(parts)
+    shown = [markdown_code(p.text) if isinstance(p, Value) else markdown_text(p) for p in held]
+    if not _holds_marker("".join(shown)):
+        return "".join(shown)
+    shown = [_withheld(p) if isinstance(p, Value) and _holds_marker(s) else s for p, s in zip(held, shown, strict=True)]
+    if _holds_marker("".join(shown)):
+        shown = [_withheld(p) if isinstance(p, Value) else s for p, s in zip(held, shown, strict=True)]
+    return "".join(shown)
 
 
 def _prose_block(text: str) -> list[str]:
@@ -3189,6 +3631,24 @@ def claim_ids(model: Model) -> dict[Claim, str]:
 SANITIZED_NOTE = ("In this tier hosts and addresses are H- and A- handles, and paths and parameter names are P- handles, each made under "
                   "this engagement's key and not reversible without it. A session value shows only its kind. Evidence excerpts, attacks, "
                   "reproduce steps, image digests, scope entries, resolved addresses, OSINT names and the machine-only appendix are left out.")
+# What the sanitized tier's note adds when a line of it names an AI endpoint by its handle (AI_ENDPOINT_KIND); a tier
+# with no such line says nothing of it, so the note of every other report is the bytes it was.
+AI_ENDPOINT_NOTE = " A section 7 or section 9 line names an AI endpoint by an E- handle of its scope id, made under the same key."
+# What the note adds when a garak finding's title names its probe by a G- handle; a tier with none says nothing of it.
+GARAK_PROBE_NOTE = " A garak finding's title names its probe by a G- handle of the probe's name, made under the same key."
+# The title the sanitized tier writes for a garak finding: findings.AI_TITLE with the probe's G- handle in its place.
+GARAK_TITLE_SHOWN = re.compile(re.escape(findings.AI_TITLE).replace(re.escape("{probe}"), r"G-[0-9a-f]{12}"))
+
+
+def _names_garak_probe(model: Model) -> bool:
+    """True when a title of `model` names a garak probe by its G- handle (GARAK_TITLE_SHOWN)."""
+    return any(isinstance(p, Value) and p.kind == TITLE and GARAK_TITLE_SHOWN.fullmatch(p.text)
+               for sec in model.sections for line in sec.lines for p in line.parts)
+
+
+def _names_ai_endpoint(model: Model) -> bool:
+    """True when a line of `model` names an AI endpoint by its scope id (AI_ENDPOINT_KIND)."""
+    return any(isinstance(p, Value) and p.kind == AI_ENDPOINT_KIND for sec in model.sections for line in sec.lines for p in line.parts)
 
 
 def render(model: Model, tier: str) -> bytes:
@@ -3204,7 +3664,8 @@ def render(model: Model, tier: str) -> bytes:
         "",
         markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(model.renderer) + markdown_text("."),
         "",
-        *([markdown_text(SANITIZED_NOTE), ""] if tier == "sanitized" else []),
+        *([markdown_text(SANITIZED_NOTE + (AI_ENDPOINT_NOTE if _names_ai_endpoint(model) else "")
+                         + (GARAK_PROBE_NOTE if _names_garak_probe(model) else "")), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
         + markdown_text(". That entry was written ") + markdown_code(model.head_time) + markdown_text("."),
         "",
@@ -3291,13 +3752,13 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*BEFORE_THE_BASIS, RENDERER)
+RENDERERS = (*NO_AI, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
 INDEX_ROW = re.compile(r"\| (c[0-9]+) \| ")
 # The handles the sanitized tier writes, and a loot handle cut to its kind, which it keeps.
-HANDLE = re.compile(r"[HAP]-[0-9a-f]{12}")
+HANDLE = re.compile(r"[HAPGE]-[0-9a-f]{12}")
 KIND_ONLY = re.compile(r"\{loot:[a-z_]+\}")
 # A link whose host is not an H- or A- handle.
 REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
@@ -3483,6 +3944,8 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     verified = verify_scope(Path(scope), Path(pub))
     lines = text.split("\n")
     problems: list[str] = []
+    # Rule 10 reads the file alone, so it is checked first and every return below carries what it found.
+    problems += _marked(lines)
 
     # Rule 1: the header names the engagement, tier, renderer and head, and a report_rendered entry names this file.
     head = _header(lines)
@@ -3530,6 +3993,9 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     if by_seq[seq]["hash"] != at.get("hash"):
         return [*problems, f"the report is pinned at audit chain entry {seq} with a hash the chain does not hold there"]
     entries = [e for e in chain if e["seq"] <= seq]
+    # The file's bytes were fixed when its report_rendered entry was written: a call up to that entry may be one the
+    # tester read before writing the notes, pinned head or not, and no call after it can be in the file.
+    written = [e for e in chain if e["seq"] <= named[0]["seq"]] if named else chain
 
     # Rule 3: rendered again from the chain at the head with the recorded tier, renderer and notes, every line outside the
     # tester's prose is the same.
@@ -3574,6 +4040,9 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         held_lines = sum(1 for i, line in enumerate(lines) if line == stand_in and marks[i] == BODY)
         if held_lines < again.decode("utf-8").split("\n").count(stand_in):
             problems.append("a finding from a test stand-in is in the report without the line that says it is test evidence only")
+    # Rule 10, its second half: no line the tester wrote, and no line the chain does not render, holds copied agent text.
+    rendered, unscrubbed = _copied_inputs(model, None if model is None else again, lines, marks, tier)
+    problems += _copied(engagement, written, lines, marks, rendered, loaded, unscrubbed, verified)
 
     # Rule 8, with --signed: a report_signed entry names this file, its signature verifies and it signed what section 4 holds.
     if signed:
@@ -3592,7 +4061,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
 
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     try:
-        found = findings.collect_complete(engagement, seq)
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     problems += _rejections(entries, Path(pub), verified)
@@ -3870,6 +4339,546 @@ def _holds_excerpt(text: str, excerpt: str) -> bool:
     return re.search(_bounded(excerpt), text) is not None
 
 
+# A canary marker holds no backslash, backtick or space, and those are all `_split` takes out of a line. So a line that
+# holds no marker once every one of them is taken out holds none as `_split` reads it, and rule 10 reads it no further:
+# `_split` costs more the more code spans a line holds, and an evidence index row holds one for each entry of its claim.
+NOT_IN_A_MARKER = re.compile(r"[\\` ]")
+
+
+def _holds_marker(line: str) -> bool:
+    """True when `line`, a line of a report as it is written, holds a canary marker of the lab's shape: read with its
+    escapes read and its code spans opened (`_split`), so a marker in a code span or behind Knight's escapes is found
+    as one in plain prose is. Lint's rule 10 and the renderer (`_inline`) read a line by this one rule."""
+    return CANARY_MARKER.search(NOT_IN_A_MARKER.sub("", line)) is not None and CANARY_MARKER.search(_split(line)[1]) is not None
+
+
+def _marked(lines: list[str]) -> list[str]:
+    """Rule 10, both tiers and every renderer: the lines that hold a canary marker (`_holds_marker`). One problem for
+    each such line, naming the line and never the marker."""
+    return [f"line {i + 1}: the report holds a canary marker" for i, line in enumerate(lines) if _holds_marker(line)]
+
+
+# The lanes whose tools keep, as a call's evidence, text a model or a server under test wrote.
+AGENT_LANES = ("ai", "mcp")
+# For each tool of those lanes, where its output holds that text. garak writes each turn of a prompt and each reply as
+# an object with a `text`, and an attempt's `goal`: its row is those JSON keys, wherever in the output they stand.
+# mcp-scan (agent-scan's inspect) writes what a server sent, and the server chooses the key: its instructions, a
+# description, a title, a name with spaces in it, the body it answered an error with. So its row is None, which reads
+# every string that stands as a value (`_inspect_text`), less the few a server does not write or Knight prints itself.
+# mcp-fuzz and mcp-call are Knight's own clients: they write closed words, whole numbers and hashes, and no word of
+# the server's, so their rows name no key. PyRIT writes each turn of a conversation as an object with a `value`, the
+# scorer's verdict as a `value` and its reasoning as a `rationale`, and its own reason for the outcome as
+# `outcome_reason`: the target writes the replies and, through PyRIT's attacker and scorer models, steers the prompts,
+# the system prompt and the rest, so its row is those JSON keys (a score's `value` that is a number or a boolean is no
+# string, and is not read). The parser holds the conversation id to no shape, so it is read too. The `objective` is the
+# operator's when it is the text of the signed scope's objectives entry the call named, and is then not read; any other
+# objective holds words nobody signed, and is read (OPERATOR_TEXT). canary-plant is Knight's own tool: it writes closed words, the document id Knight
+# made, the marker's SHA-256 and a whole number status, so its row names no key. A row is for a call that ended done and whose record names the parser
+# that read its output (`_vouched`); the output of any other call is also read by whole lines, whatever its row says
+# (`_agent_text`). Every ai and mcp profile names its parser, both garak profiles garak_report_v1, so a done garak call
+# whose record names it is read under its row's keys alone, `text` and `goal`, and not by whole lines. A call of these lanes
+# that kept evidence, of a tool with no row here, is a problem of its own, so evidence is never passed over unsaid;
+# tests/test_report_lint.py holds each row to what its tool's parser reads and drops.
+AGENT_TEXT: dict[str, tuple[str, ...] | None] = {
+    "garak": ("text", "goal"),
+    "mcp-scan": None,
+    "mcp-fuzz": (),
+    "mcp-call": (),
+    "pyrit": ("value", "rationale", "outcome_reason", "conversation_id"),
+    "canary-plant": (),
+}
+# For a tool whose output repeats text the operator signed, the key it stands under and the call input that names the
+# signed scope's entry: a string under the key is read unless it is that entry's text (`_signed_text`).
+OPERATOR_TEXT: dict[str, tuple[str, str, str]] = {"pyrit": ("objective", "objective", "objectives")}
+# In mcp-scan's output, the keys whose value agent-scan or the wrapper writes and Knight checks where it reads it: the
+# kind of a server or of a part of a schema, the address Knight called, the error category and the protocol version.
+# The parser checks them on the server it reads and not wherever a server may repeat the key, so a value under one is
+# left out only when it is one word or one address (CLOSED_VALUE), as every value Knight checks there is: a sentence
+# under `type` is the server's, and is searched.
+CLOSED_KEYS = frozenset({"type", "url", "path", "category", "protocolVersion"})
+CLOSED_VALUE = re.compile(r"[A-Za-z0-9._~:/\[\]-]{1,512}")
+# The most names of one inventory a title is held to (`_inspect_text`): what the parser reads of one output at most.
+NAMES_MAX = parse.INSPECT_SERVERS * parse.INSPECT_TOOLS
+# The most bytes of a JSON key that is read as a key; a longer one is no key Knight knows.
+KEY_MAX = 64
+# The most bytes of one call's evidence rule 10 takes. The run loop keeps a call's output up to container.MAX_OUTPUT
+# and reads one byte past it, so no evidence a run wrote is larger, and one that is was not written by a run.
+EVIDENCE_MAX = MAX_OUTPUT + 1
+COPIED = "the report holds text a model or a server under test wrote, copied from the evidence of a call"
+# What rule 10 leaves out of both sides before it compares them (`_compared`), so that text a target dressed with what a
+# reader does not see is still the text a tester would copy: a terminal's colour and cursor sequences, and what opens
+# and ends a string it takes and does not show (ANSI; an operating system command also loses its number, so the words
+# of a window title stand alone); every character a report prints as an escape (output.UNSAFE: controls, zero-width
+# and direction characters); and half a surrogate pair or a noncharacter, which a notes file cannot hold. A report
+# line was escaped when it was rendered, so the escape a report prints for such a character (SHOWN) is first read back
+# as the character.
+# The words of such a string (HIDDEN: an operating system command such as a window title or a link, a device control
+# string, a privacy message and an application command, each up to its end mark) are seen by a tester who reads the
+# evidence anywhere but in a terminal, and not by one who reads it in a terminal. So they always stay on the report
+# side, and a line of evidence that holds such a string is searched for in both forms, with the words and without
+# (`_pieces`): a description wrapped whole in one is found when its words are pasted, and a line with one inside it
+# is found when it is pasted as a terminal shows it.
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][0-9;]*+|\x1b[@-Z\\-_]")
+HIDDEN = re.compile(r"\x1b[\]P^_][^\x07\x1b]*+(?:\x07|\x1b\\)")
+NOT_TEXT = re.compile("[\\ud800-\\udfff\\ufffe\\uffff]")
+SHOWN = re.compile(r"\\x([0-9a-f]{2})|\\u([0-9a-f]{4})|\\U([0-9a-f]{8})")
+# The quotation marks an editor puts in place of the ones a keyboard types, each with the one it stands for: a copy
+# that passed through such an editor, or a description written in one, is the same text.
+QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
+# Where str.splitlines ends a line, as a pattern, so a text of many lines is read a line at a time and never as a list.
+LINE = re.compile("[^\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x85\\u2028\\u2029]+")
+# The same over bytes, for output read by whole lines: the two line ends every tool writes; `_pieces` cuts at the rest.
+RAW_LINE = re.compile(rb"[^\n\r]+")
+# A line as a JSON Lines parser cuts it, at line feeds alone: JSON takes a carriage return as space between its tokens,
+# so a key and its value may stand on either side of one (`_text_under`).
+JSON_LINE = re.compile(rb"[^\n]+")
+# Where a sentence ends inside a line as `_compared` gives it, and the fewest characters of a sentence that is searched
+# for apart from its line. A description is most often one paragraph on one line, so one sentence copied from it must
+# be found; under this floor a sentence is a few common words that honest prose holds by chance. An end is a run of
+# full stops, exclamation marks and question marks, then any closing quotation marks and brackets, before a space or
+# the line's end; or a run of the full-width marks, which need no space. The pattern starts at the first mark of a run
+# only and takes each run once and for good, so a line that is one long run of marks costs one pass and no more: a
+# pattern that steps back through the run from each of its marks costs the square of its length, which is hours of
+# lint for one megabyte of full stops (tests/test_report_lint.py holds the time).
+SENTENCE_END = re.compile(r"""(?<![.!?])[.!?]++["')\]]*+(?: |$)|[\u3002\uff01\uff1f]++""")
+MIN_SENTENCE = 24
+# How many runs of MIN_EXCERPT characters of one line of evidence are looked up before any report line is searched for it.
+WINDOWS = 8
+# The most pieces of evidence rule 10 remembers it searched the report for (`_copied`), so the memory they take is bounded.
+TRIED_MAX = 1 << 16
+# The escapes a JSON string may hold, each with what it stands for; and one escape as a pattern, the two halves of a
+# character outside the basic plane first, so they are read as the one character a JSON reader makes of them.
+JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+JSON_ESCAPE = re.compile(r"\\(?:u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.))", re.S)
+# A JSON string over a tool's output as bytes: what is between its quotes, then its closing quote and, when it is a
+# key, the colon after it; or the end of the output for a string a killed tool left open. Each string is passed over
+# once however it is escaped (the repeats are possessive).
+JSON_STRING = re.compile(rb'"((?:[^"\\]++|\\.)*+)(?:"(\s*:\s*)?|\\?\Z)', re.S)
+JSON_NAME = re.compile(rb'"name"\s*:\s*"((?:[^"\\]++|\\.)*+)"', re.S)
+# What stands between the words of a tool's name and of its title, for telling that the two are the same words.
+SEPARATORS = re.compile(r"[\s_.-]+")
+
+
+@functools.cache
+def _key_written(keys: tuple[str, ...]) -> re.Pattern[bytes]:
+    """A JSON string that stands as the value of one of `keys` written as it is, as a pattern over a tool's output:
+    what is between its quotes, then its closing quote, or the end of the output for a string a killed tool left
+    open. It is found at any place in the output, so a stray quote before it hides nothing; each string is passed over
+    once however it is escaped (the repeats are possessive)."""
+    return re.compile(rb'"(?:%s)"\s*:\s*"((?:[^"\\]++|\\.)*+)("|\\?\Z)' % b"|".join(re.escape(key.encode("ascii")) for key in keys), re.S)
+
+
+def _text_under(keys: tuple[str, ...], data: bytes) -> Iterable[str]:
+    """Each JSON string in `data`, a tool's output, that stands as the value of one of `keys`, read whole. Two reads,
+    since the parsers read a key through JSON, so a key written "\\u0076alue" is a `value` to them:
+
+    - a key written as it is, wherever it stands in the output (`_key_written`), as rule 10b has always read it;
+    - a key written with an escape, line by line: each string of the line is found once (JSON_STRING, as
+      `_inspect_text` finds them) and a key is compared as JSON reads it. Finding the strings of a line depends on
+      its quotes coming in pairs, and output no parser vouched for need not hold them so, so each line starts anew
+      and a stray quote hides nothing past its own line. A line ends at a line feed alone (JSON_LINE), as the
+      parsers cut it, since JSON takes a carriage return between a key and its value as space. Every character of a key of the table is ASCII and an
+      escape writes one in at most six bytes, so a key written in more bytes than six times the longest of `keys`
+      is none of them and is not read.
+
+    No structure is read, so output that is cut short, nests too deep, repeats a key or holds a value JSON has none of
+    is read like any other."""
+    view = memoryview(data)
+    for found in _key_written(keys).finditer(data):
+        yield _read(view[found.start(1):found.end(1)])
+    if b"\\" not in data:
+        return
+    longest = 6 * max(len(key) for key in keys)
+    for line in JSON_LINE.finditer(data):
+        if data.find(b"\\", line.start(), line.end()) == -1:
+            continue
+        key, value_at, escaped = "", -1, False
+        for found in JSON_STRING.finditer(data, line.start(), line.end()):
+            start, end = found.span(1)
+            if found.group(2) is not None:
+                escaped = data.find(b"\\", start, end) != -1
+                key, value_at = (_read(view[start:end]) if escaped and end - start <= longest else ""), found.end()
+                continue
+            if escaped and found.start() == value_at and key in keys:
+                yield _read(view[start:end])
+            value_at, escaped = -1, False
+
+
+def _unescaped(written: str) -> str:
+    """A JSON string's text read one escape at a time, for a string json.loads refuses: each escape JSON has is
+    read, the two halves of a character outside the basic plane as that one character, and an escape JSON has none
+    of stays as it is written, so the rest of the string, its line ends among it, is still read."""
+    def read(found: re.Match[str]) -> str:
+        if found.group(1) is not None:
+            return chr(0x10000 + ((int(found.group(1), 16) - 0xD800) << 10) + int(found.group(2), 16) - 0xDC00)
+        if found.group(3) is not None:
+            return chr(int(found.group(3), 16))
+        return JSON_ESCAPES.get(found.group(4), found.group(0))
+    return JSON_ESCAPE.sub(read, written)
+
+
+def _read(written: memoryview) -> str:
+    """The text of one JSON string, given what its quotes hold as bytes of a tool's output. It is one string and no
+    document, so json.loads reads it, which cannot nest and reads no number. The strict reader (parse.loads) would
+    refuse a string for half of a surrogate pair, and a refused string would hide every line of it from the search;
+    here such a string is read, and compared and never encoded. One json.loads refuses for an escape JSON has none of
+    is read escape by escape (`_unescaped`). Bytes that are not UTF-8 are read with each bad one replaced, so nothing
+    here raises on what a tool wrote; and a string with no escape is its own text, and is not copied again."""
+    text = str(written, "utf-8", "replace")
+    if "\\" not in text:
+        return text
+    try:
+        value = json.loads(f'"{text}"', strict=False)
+    except ValueError:
+        return _unescaped(text)
+    return value if isinstance(value, str) else ""
+
+
+def _same_words(text: str) -> str:
+    """`text` folded, with nothing between its words: a tool's kept name and a title that is that name written out."""
+    return SEPARATORS.sub("", _fold(text))
+
+
+def _inspect_text(data: bytes, done: bool) -> Iterable[str]:
+    """Each text a server under test may have written that `data`, the output of mcp-scan, holds: every JSON string
+    that stands as a value, whatever its key. A key is no value and is not read. Of a call that ended `done`, whose
+    output the parser read, three kinds of value are left out, because a tester writes them with no copying:
+
+    - a word or an address under a key Knight checks (CLOSED_KEYS, CLOSED_VALUE);
+    - a `name` that fits the pattern of a tool's name (parse.TOOL_NAME), which Knight prints in the report itself;
+    - a `title` that is such a name of this output with its separators folded, as "Create Invoice" is create_invoice.
+
+    Nothing is left out of any other call's output. No structure is read, so output that is cut short, nests too deep,
+    repeats a key or holds a value JSON has none of is read like any other."""
+    view = memoryview(data)
+    names: set[str] = set()
+    if done:
+        for found in JSON_NAME.finditer(data):
+            start, end = found.span(1)
+            if len(names) < NAMES_MAX and end - start <= 6 * parse.TOOL_NAME_MAX:
+                name = _read(view[start:end])
+                if parse.TOOL_NAME.fullmatch(name):
+                    names.add(_same_words(name))
+    key, value_at = "", -1
+    for found in JSON_STRING.finditer(data):
+        start, end = found.span(1)
+        if found.group(2) is not None:
+            key, value_at = (_read(view[start:end]) if end - start <= KEY_MAX else ""), found.end()
+            continue
+        under = key if found.start() == value_at else ""
+        value_at = -1
+        value = _read(view[start:end])
+        if done and (under in CLOSED_KEYS and CLOSED_VALUE.fullmatch(value) or under == "name" and parse.TOOL_NAME.fullmatch(value)
+                     or under == "title" and _same_words(value) in names):
+            continue
+        yield value
+
+
+def _agent_text(tool: str, data: bytes, done: bool = True, signed: str | None = None) -> Iterable[str]:
+    """Each text a model or a server under test wrote that `data`, the output of `tool`, holds, by the tool's row of
+    AGENT_TEXT: every string under a key of the row, or for a row of None every string value (`_inspect_text`). The
+    output is read as bytes and each string is decoded alone (`_read`), so one character outside the basic plane
+    does not make four bytes of every other. A call that did not end `done` is one whose output no parser vouched
+    for: a client a reply took over could have printed anything, under any key or none. So its output is first read
+    by whole lines, as it was written, whatever its row says, and then by its row. A tool of OPERATOR_TEXT also has
+    each string under its key read, unless it is `signed`, the text the operator signed for the call; with none known,
+    every such string is read."""
+    row = AGENT_TEXT[tool]
+    view = memoryview(data)
+    if not done:
+        for line in RAW_LINE.finditer(data):
+            yield str(view[line.start():line.end()], "utf-8", "replace")
+    if row is None:
+        yield from _inspect_text(data, done)
+    elif row:
+        yield from _text_under(row, data)
+    if tool in OPERATOR_TEXT:
+        yield from (text for text in _text_under((OPERATOR_TEXT[tool][0],), data) if signed is None or text != signed)
+
+
+def _signed_text(reader: records.Reader, data: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """The text the operator signed that the call `data` repeats in its output (OPERATOR_TEXT): the text of the signed
+    scope's entry whose id the call's input names, read from the call's run record; None when the tool repeats none,
+    or the record, the input or the entry cannot be found, so that nothing is left out on a guess."""
+    if data.get("tool") not in OPERATOR_TEXT:
+        return None
+    _key, name, field = OPERATOR_TEXT[data["tool"]]
+    try:
+        inputs = (reader.read_record(data).get("call") or {}).get("inputs") or {}
+    except records.RecordError:
+        return None
+    wanted = inputs.get(name) if isinstance(inputs, dict) else None
+    found = [e.get("text") for e in verified_scope.get(field) or [] if isinstance(e, dict) and isinstance(wanted, str) and e.get("id") == wanted]
+    return found[0] if len(found) == 1 and isinstance(found[0], str) else None
+
+
+def _unseen(found: re.Match[str]) -> str:
+    """What `_compared` reads in place of one character a reader does not see: a space for a space or a line end, nothing for any other."""
+    return " " if found.group(0).isspace() else ""
+
+
+def _unshown(found: re.Match[str]) -> str:
+    """The character one escape of the forms a report prints (output.terminal) stands for, when a report escapes that
+    character; the escape as it is written when it does not, or names no character."""
+    code = int(found.group(1) or found.group(2) or found.group(3), 16)
+    c = chr(code) if code <= 0x10FFFF else ""
+    return c if c and (UNSAFE.fullmatch(c) or NOT_TEXT.fullmatch(c)) else found.group(0)
+
+
+def _compared(text: str, hidden: bool = False) -> str:
+    """`text` as rule 10 compares it, the same for a line of evidence and for a line of a report. Each escape a
+    report prints is read back as its character; then no terminal sequence is kept, and no character a reader does
+    not see (a space where it was a space or a line end); each run of spaces is one space, with none at the ends;
+    a quotation mark an editor made is the one a keyboard types (QUOTES); and the text is folded. So
+    `_compared(terminal(t))` is `_compared(t)`: a line of evidence meets its copy whether the copy holds the hidden
+    characters, the escapes a report prints for them, or neither. The words of a string a terminal takes and does
+    not show stay; with `hidden`, the second form of a line of evidence, they are left out with the string (HIDDEN)."""
+    text = SHOWN.sub(_unshown, text)
+    text = ANSI.sub("", HIDDEN.sub("", text) if hidden else text)
+    return _fold(" ".join(NOT_TEXT.sub("", UNSAFE.sub(_unseen, text)).split()).translate(QUOTES))
+
+
+def _pieces(value: str) -> Iterable[str]:
+    """The lines of one agent text, each as `_compared` gives it, one at a time, and after each line its sentences:
+    what stands between two sentence ends of it (SENTENCE_END), without the end mark, when that is MIN_SENTENCE
+    characters or more and is not the whole line. A piece with no letter or digit is left out: a row of dashes is
+    no text to copy. Every character of a line is in the line and in at most one sentence of it, so the pieces of a
+    text are never more than twice its length. A line that holds a string a terminal takes and does not show is cut
+    twice, once with the string's words and once without them (HIDDEN), which doubles that line and no other."""
+    for found in LINE.finditer(value):
+        line = found.group(0)
+        shown = _compared(line)
+        yield from _cut(shown)
+        # A string a terminal hides opens with an escape character, raw or in the spelling a report prints for it.
+        if "\x1b" in line or "\\" in line:
+            unseen = _compared(line, True)
+            if unseen != shown:
+                yield from _cut(unseen)
+
+
+def _cut(piece: str) -> Iterable[str]:
+    """One line as `_compared` gives it, and after it its sentences (`_pieces`)."""
+    if any(c.isalnum() for c in piece):
+        yield piece
+        start = 0
+        for end in SENTENCE_END.finditer(piece) if len(piece) > MIN_SENTENCE else ():
+            sentence, start = piece[start:end.start()].strip(), end.end()
+            if len(sentence) >= MIN_SENTENCE and sentence != piece and any(c.isalnum() for c in sentence):
+                yield sentence
+        last = piece[start:].strip()
+        if start and len(last) >= MIN_SENTENCE and any(c.isalnum() for c in last):
+            yield last
+
+
+def _testers_words(notes: Notes) -> dict[str, str]:
+    """For each line of prose Knight renders from `notes` with a word of its own before the tester's, the part the
+    tester wrote, which is what rule 10 searches on that line. The lines are the ones `_tester`, `_findings` and
+    `_not_tested` compose: a label, then a field of the notes, whose first line follows the label and whose other
+    lines stand alone. A line that says who the tester is (name, organization) and the severity level, one of the
+    schema's five words, are not searched at all: a target knows who tests it, and could otherwise fail every
+    report by writing that name. A line the notes also hold with no label, as the summary may, keeps all of it:
+    the longer part wins, so a label the tester typed is searched like any other word."""
+    said = notes.data.get("findings") or {}
+    tester = notes.data.get("tester") or {}
+    fields: list[tuple[str, Any, bool]] = [("Name: ", tester.get("name"), False), ("Organization: ", tester.get("organization"), False),
+                                           ("Qualifications: ", tester.get("qualifications"), True), ("Independence: ", tester.get("independence"), True)]
+    for mine in said.values():
+        severity = mine.get("severity") or {}
+        fields += [("Why it matters: ", mine.get("why"), True), ("How to fix it: ", mine.get("fix"), True)]
+        if severity:
+            fields += [("Tester's severity: ", severity.get("level"), False), ("Reason: ", severity.get("reason"), True)]
+    for row in notes.data.get("not_tested") or []:
+        fields += [("Area: ", row.get("area"), True), ("Reason: ", row.get("reason"), True)]
+    words: dict[str, str] = {}
+    for label, value, searched in fields:
+        first, *rest = f"{label}{value}".split("\n")
+        own = terminal(first[len(label):]) if searched else ""
+        for line, part in ((terminal(first), own), *((terminal(more), terminal(more)) for more in rest)):
+            if len(part) >= len(words.get(line, "")):
+                words[line] = part
+    for line in str(notes.data.get("summary", "")).split("\n"):
+        words[terminal(line)] = terminal(line)
+    return words
+
+
+def _unscrubbed(model: Model) -> list[list[str]]:
+    """The tester's prose as the full tier prints it, one list of lines for each block the sanitized tier also holds, in
+    the order both tiers print them: what the sanitized tier's prose was before sanitize put handles in it."""
+    return [_prose_block(str(line.parts[0]))[1:-1] for sec in model.sections if not sec.full_only
+            for line in sec.lines if line.style == "prose" and not line.full_only]
+
+
+def _searched(lines: list[str], marks: list[int], rendered: frozenset[str] | None, words: dict[str, str],
+              unscrubbed: list[list[str]] | None = None) -> list[tuple[int, str, frozenset[str]]]:
+    """The lines of a report that could hold copied text, each as its number, its text as `_compared` gives it, and its
+    whole code spans the same way. A line of the tester's prose is searched as written, less the words Knight put
+    before the tester's on it (`words`, from `_testers_words`; a prose line the notes do not account for is searched
+    whole). Any other line is searched as a reader sees it, unless the report rendered again holds the same line
+    (`rendered`): the chain's records keep no agent text, so a line they render holds none, and a host or a tool
+    name a server also wrote as its description is not taken for a copy. When the report could not be rendered
+    again (`rendered` is None) lint has failed already, and only the prose is searched.
+
+    The sanitized tier's prose holds a handle wherever the tester named a host, an address, a path or a tool, so a
+    line of it is neither the line `words` knows nor the text a tester copied. With `unscrubbed`, the full tier's
+    prose block for block (`_unscrubbed`), each line of the sanitized tier's prose is searched as the full tier's line
+    in its place, under its own number: the label and the lines that are not searched are the full tier's, and a
+    copied line that names what sanitize replaced is found. Where sanitize changed how many lines a block has, every
+    line of the full tier's block is searched under the number of the block's first line. Without it, or where the
+    two tiers do not hold the same blocks, each prose line is searched as it is written."""
+    full: dict[int, list[str]] = {}
+    if unscrubbed is not None:
+        blocks: list[list[int]] = []
+        for i, mark in enumerate(marks):
+            if mark == PROSE and i and marks[i - 1] == PROSE:
+                blocks[-1].append(i)
+            elif mark == PROSE:
+                blocks.append([i])
+        if len(blocks) == len(unscrubbed):
+            for ours, theirs in zip(blocks, unscrubbed, strict=True):
+                if len(ours) == len(theirs):
+                    full.update((i, [line]) for i, line in zip(ours, theirs, strict=True))
+                else:
+                    full.update((i, theirs if i == ours[0] else []) for i in ours)
+    out: list[tuple[int, str, frozenset[str]]] = []
+    for i, line in enumerate(lines):
+        if marks[i] == PROSE:
+            out += [(i + 1, _compared(words.get(text, text)), frozenset()) for text in full.get(i, [line])]
+        elif marks[i] == BODY and line and rendered is not None and line not in rendered:
+            spans, plain = _split(line)
+            out.append((i + 1, _compared(plain), frozenset(_compared(span) for span in spans)))
+    return out
+
+
+def _stands(text: str, piece: str) -> bool:
+    """True when `piece` stands whole somewhere in `text`: an end of it that is a letter or digit does not run on
+    into another one (`_bounded`'s rule, on folded text)."""
+    at = text.find(piece)
+    while at != -1:
+        end = at + len(piece)
+        if (not (piece[0] in WORD_CHARS and at > 0 and text[at - 1] in WORD_CHARS)
+                and not (piece[-1] in WORD_CHARS and end < len(text) and text[end] in WORD_CHARS)):
+            return True
+        at = text.find(piece, at + 1)
+    return False
+
+
+def _held_by(piece: str, holds: dict[str, set[int]]) -> set[int]:
+    """The searched lines that may hold `piece`, a line of evidence of MIN_EXCERPT characters or more: those that
+    hold the rarest of up to WINDOWS runs of MIN_EXCERPT characters taken across it, its first and its last among
+    them, and none when any of those runs is in no searched line. So a line of evidence costs a few lookups, and a
+    report line is searched only for one whose beginning, middle and end it holds: a target that fills its output
+    with lines that only begin like the tester's prose buys no search with them."""
+    last = len(piece) - MIN_EXCERPT
+    step = max(1, -(-last // (WINDOWS - 1)))
+    rarest: set[int] | None = None
+    for at in (*range(0, last, step), last):
+        lines = holds.get(piece[at:at + MIN_EXCERPT])
+        if not lines:
+            return set()
+        if rarest is None or len(lines) < len(rarest):
+            rarest = lines
+    return rarest or set()
+
+
+def _vouched(reader: records.Reader, data: dict[str, Any]) -> bool:
+    """True when the call `data` is of ended done and its run record names the parser that read its output. Only then
+    did anything of Knight's vouch for what the output holds, and only then is a row of AGENT_TEXT enough. A call
+    that failed, one whose profile names no parser, and one whose record cannot be read are each read by whole lines
+    too (`_agent_text`)."""
+    if data.get("status") != "done":
+        return False
+    try:
+        return isinstance(reader.read_record(data).get("parser"), str)
+    except records.RecordError:
+        return False
+
+
+def _copied_inputs(model: Model | None, again: bytes | None, lines: list[str], marks: list[int],
+                   tier: str) -> tuple[frozenset[str] | None, list[list[str]] | None]:
+    """What lint hands rule 10's second half (`_copied`) from its render `again`: the rendered lines, when there is a
+    model, and the tester's prose as the full tier prints it (`_unscrubbed`), when the file is the sanitized tier and
+    its prose is the prose the render gives, so the sanitized tier's prose is searched as the full tier's."""
+    if model is None or again is None:
+        return None, None
+    rendered = again.decode("utf-8").split("\n")
+    unscrubbed = None
+    if tier == "sanitized" and (
+            [line for line, mark in zip(lines, marks, strict=True) if mark == PROSE] == [line for line, mark in zip(rendered, _marks(rendered), strict=True) if mark == PROSE]):
+        unscrubbed = _unscrubbed(model)
+    return frozenset(rendered), unscrubbed
+
+
+def _copied(engagement: str, entries: list[dict[str, Any]], lines: list[str], marks: list[int], rendered: frozenset[str] | None, notes: Notes,
+            unscrubbed: list[list[str]] | None = None, verified_scope: dict[str, Any] | None = None) -> list[str]:
+    """Rule 10's second half, both tiers and every renderer: the searched lines (`_searched`) that hold a line or a
+    sentence (`_pieces`) of text a model or a server under test wrote, as the evidence of a call of the ai or the mcp
+    lane in `entries` keeps it. `entries` are the chain's up to the entry that recorded the report's file, so what a
+    call made after the report was written holds never changes what lint says of it. One problem for each such
+    line, naming the line and never the text, after one for each call whose evidence could not be opened or read, or
+    whose tool has no row in AGENT_TEXT.
+
+    Nothing is read where there is nothing to search or no call to search for. The searched lines are indexed by
+    every run of MIN_EXCERPT characters; a piece of evidence costs a few lookups (`_held_by`), then one search of
+    each line that may hold it and is not found already, and a piece searched for once is not searched for again
+    (up to TRIED_MAX pieces are remembered, and no other word of the evidence is kept). A machine with too little
+    memory to read one call's evidence gives a problem for that call, and the rest are still read.
+    """
+    calls = [(entry, entry["data"]) for entry in entries if entry.get("kind") == "call" and isinstance(entry.get("data"), dict)
+             and entry["data"].get("lane") in AGENT_LANES and entry["data"].get("evidence_sha256") is not None]
+    searched = _searched(lines, marks, rendered, _testers_words(notes), unscrubbed) if calls else []
+    if not searched:
+        return []
+    holds: dict[str, set[int]] = {}
+    spans: dict[str, set[int]] = {}
+    for k, (n, text, whole) in enumerate(searched):
+        for at in range(len(text) - MIN_EXCERPT + 1):
+            holds.setdefault(text[at:at + MIN_EXCERPT], set()).add(k)
+        for span in whole:
+            spans.setdefault(span, set()).add(n)
+    longest = max(len(text) for _n, text, _whole in searched)
+    reader = records.open(engagement)
+    problems: list[str] = []
+    hits: set[int] = set()
+    read: set[tuple[str, str, bool, str | None]] = set()
+    tried: set[str] = set()
+    for entry, data in calls:
+        digest, tool, done = data["evidence_sha256"], data.get("tool"), _vouched(reader, data)
+        if not isinstance(tool, str) or tool not in AGENT_TEXT:
+            problems.append(f"the call at audit chain entry {entry['seq']} is of a tool Knight holds no list of text keys for, so its evidence "
+                            "cannot be searched for text the report copied from it")
+            continue
+        signed = _signed_text(reader, data, verified_scope or {})
+        if done and AGENT_TEXT[tool] == () or isinstance(digest, str) and (tool, digest, done, signed) in read:
+            continue
+        if isinstance(digest, str):
+            read.add((tool, digest, done, signed))
+        name = data.get("record") if isinstance(data.get("record"), str) else f"of audit entry {entry['seq']}"
+        cannot = f"the evidence of the call at audit chain entry {entry['seq']} cannot be searched for text the report copied from it: "
+        raw = b""
+        try:
+            raw = reader.evidence_bytes(data, str(name), EVIDENCE_MAX)
+            for value in _agent_text(tool, raw, done, signed):
+                for piece in _pieces(value):
+                    if len(piece) < MIN_EXCERPT:
+                        hits |= spans.get(piece, set())
+                    elif len(piece) <= longest and piece not in tried:
+                        held = _held_by(piece, holds)
+                        if held:
+                            if len(tried) >= TRIED_MAX:
+                                tried.clear()
+                            tried.add(piece)
+                        for k in held:
+                            n, text, _whole = searched[k]
+                            if n not in hits and _stands(text, piece):
+                                hits.add(n)
+        except records.RecordError as exc:
+            problems.append(cannot + str(exc))
+        except MemoryError:
+            raw = b""
+            problems.append(cannot + "this machine has too little memory free to read it")
+    return problems + [f"line {n}: {COPIED}" for n in sorted(hits)]
+
+
 # --- signing ----------------------------------------------------------------------
 
 
@@ -4060,7 +5069,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     loaded = load_notes(Path(notes))
     try:
         # The findings as the pair's renderer read them, so the lists signed are the ones the report shows.
-        found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL)
+        found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL, ai=one.get("renderer") not in NO_AI)
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc

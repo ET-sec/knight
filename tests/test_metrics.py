@@ -347,7 +347,7 @@ def test_the_committed_chain_scores_verified_10_dropped_0_candidates_5_no_false_
         "joust": {"steps": 27, "by_fidelity": {"tool_signature": {"alerted": 1, "logged_silent": 1, "invisible": 25},
                                                "behavior": ZERO, "emulated": ZERO},
                   "hidden": dict.fromkeys(joust.FIDELITIES, NONE_HIDDEN)},
-        "model_use": {"advisor_calls": 0, "models": []},
+        "model_use": {"advisor_calls": 0, "models": [], "model_pipe": {"calls": 0, "models": []}},
         "note": metrics.NOTE,
     }
 
@@ -375,7 +375,7 @@ def test_metrics_bytes_are_canonical_and_name_the_head_and_the_key_hash():
     assert json.loads(raw) == doc
     # The same document built in another key order gives the same bytes.
     assert metrics.render(dict(reversed(list(doc.items())))) == raw
-    assert doc["schema"] == "knight.metrics/2" and doc["chain_head"] == HEAD
+    assert doc["schema"] == "knight.metrics/3" and doc["chain_head"] == HEAD
     assert doc["answer_key"] == {"sha256": hashlib.sha256(_key_path().read_bytes()).hexdigest(), "version": 1}
     assert HEAD["hash"].encode() in raw and key.sha256.encode() in raw
     assert "recorded" in doc["note"] and doc["note"] == metrics.NOTE
@@ -444,7 +444,7 @@ def test_a_superseded_verdict_is_not_counted_and_its_successor_is(home):  # noqa
 def test_a_chain_with_no_verdict_scores_zero_steps_and_zero_in_every_count():
     doc = metrics.score([], [], metrics.load_key(_key_path()), HEAD)
     assert doc["joust"] == {"steps": 0, "by_fidelity": dict.fromkeys(joust.FIDELITIES, ZERO), "hidden": dict.fromkeys(joust.FIDELITIES, NONE_HIDDEN)}
-    assert doc["model_use"] == {"advisor_calls": 0, "models": []}
+    assert doc["model_use"] == {"advisor_calls": 0, "models": [], "model_pipe": {"calls": 0, "models": []}}
     assert metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[{"seq": 1, "kind": "call", "data": {}}])["joust"]["steps"] == 0
 
 
@@ -573,7 +573,8 @@ def test_advisor_calls_are_counted_by_provider_and_model_from_advisor_call_entri
         last = _advisor_call(provider, model)
     scored = metrics.compute(demo_build.ENGAGEMENT, metrics.load_key(_key_path()), last["seq"])
     assert scored["model_use"] == {"advisor_calls": 3, "models": [{"provider": "anthropic", "model": "claude-opus-5-5", "calls": 1},
-                                                                   {"provider": "ollama", "model": "gemma4:e4b", "calls": 2}]}
+                                                                   {"provider": "ollama", "model": "gemma4:e4b", "calls": 2}],
+                                   "model_pipe": {"calls": 0, "models": []}}
     assert report.ADVISOR_CALL == "advisor_call"
 
 
@@ -584,6 +585,33 @@ def test_a_provider_or_model_string_outside_the_name_pattern_is_refused_and_quot
     with pytest.raises(metrics.MetricsError, match="names a provider or a model that is not a short name") as caught:
         metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[call])
     assert "CANARY" not in str(caught.value) and "ANARY" not in str(caught.value)
+
+
+def test_the_relays_calls_are_counted_by_provider_model_and_digest_in_a_metrics_3_document(home, monkeypatch):  # noqa: F811 - a fixture
+    # knight.metrics/3 counts the model relay's calls (model_pipe_call entries, as the harness
+    # writes them through modelpipe.Pipe) by provider, model and digest, beside the advisor calls, sorted. Its replies
+    # are not read, so a call whose model was not called counts all the same.
+    from test_modelpipe import PIN
+    from test_report import relay_calls
+
+    _installed(home)
+    relay_calls(monkeypatch, 2, engagement=demo_build.ENGAGEMENT)
+    (last,) = relay_calls(monkeypatch, 1, engagement=demo_build.ENGAGEMENT, model="qwen3:8b", digest="b" * 64)
+    scored = metrics.compute(demo_build.ENGAGEMENT, metrics.load_key(_key_path()), last["seq"])
+    assert scored["schema"] == "knight.metrics/3"
+    assert scored["model_use"] == {"advisor_calls": 0, "models": [], "model_pipe": {"calls": 3, "models": [
+        {"provider": "ollama", "model": "gemma4:e4b", "digest": PIN, "calls": 2},
+        {"provider": "ollama", "model": "qwen3:8b", "digest": "b" * 64, "calls": 1}]}}
+
+
+@pytest.mark.parametrize("field, value", [("provider", "<CANARY>"), ("model", "gemma CANARY"), ("model", None), ("digest", "CANARY" + "a" * 58),
+                                          ("digest", "A" * 64), ("digest", 7)])
+def test_a_relay_call_whose_provider_model_or_digest_is_out_of_shape_is_refused_and_quoted_nowhere(field, value):
+    good = {"call_id": "c" * 32, "provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64}
+    call = {"seq": 9, "kind": "model_pipe_call", "data": {**good, field: value}}
+    with pytest.raises(metrics.MetricsError, match="a model relay call entry names a provider, a model or a digest out of shape") as caught:
+        metrics.score([], [], metrics.load_key(_key_path()), HEAD, entries=[call])
+    assert "CANARY" not in str(caught.value) and "AAAA" not in str(caught.value)
 
 
 def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdicts_and_advisor_calls(home):  # noqa: F811 - a fixture
@@ -603,7 +631,7 @@ def test_the_metrics_read_the_chain_only_up_to_the_head_they_are_given_for_verdi
     assert after["joust"]["by_fidelity"]["behavior"]["invisible"] == before["joust"]["by_fidelity"]["behavior"]["invisible"] + 1
 
 
-@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5"])
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6"])
 def test_compute_reads_a_drop_a_later_scan_reported_again_as_the_renderer_it_is_given_does(home, renderer):  # noqa: F811 - a fixture
     from test_findings import ENGAGEMENT, csp_at_root, replay, scan, verdict
 
@@ -650,3 +678,23 @@ def test_compute_refuses_a_finding_of_another_lane_by_name_before_it_reads_a_web
         metrics.compute(ENGAGEMENT, key, at)
     assert str(err.value) == (f"the metrics of {ENGAGEMENT} score only findings of lane 'web' against the ZAP answer key, "
                               "and the engagement holds findings of lane 'no-such-lane'")
+
+
+# metrics.compute reads the findings as report.sign reads them
+# for the renderer it is given, so under knight.report/5 a garak candidate is not read at all and under /6 it is, and the
+# metrics refuse it by lane, as they refuse any finding the ZAP answer key cannot score. Dropping the ai flag at
+# metrics.compute fails this test: the /5 read would list the garak candidate and refuse it too.
+def test_compute_reads_a_garak_candidate_under_report_6_alone(home):  # noqa: F811  # a fixture
+    from test_findings import ENGAGEMENT, garak_scan, scan
+
+    scan()
+    garak_scan()
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    key = metrics.load_key(_key_path())
+    assert {f["lane"] for f in findings.collect(ENGAGEMENT, at)} == {"web", "ai"}
+    five = metrics.compute(ENGAGEMENT, key, at, renderer="knight.report/5")
+    assert five["findings"]["candidate"] == len(findings.collect(ENGAGEMENT, at, ai=False))
+    with pytest.raises(metrics.MetricsError) as err:
+        metrics.compute(ENGAGEMENT, key, at, renderer="knight.report/6")
+    assert str(err.value) == (f"the metrics of {ENGAGEMENT} score only findings of lane 'web' against the ZAP answer key, "
+                              "and the engagement holds findings of lane 'ai'")

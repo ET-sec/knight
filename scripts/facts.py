@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import json
 import os
 import re
@@ -58,6 +59,11 @@ FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
 # research reports, the lessons log and the decision records.
 SKIP_PARTS = {"research", "decisions", "node_modules"}
 SKIP_FILES = {"docs/lessons.md"}
+# The rendered report goldens: the report renderer writes them and the golden tests hold their bytes, so they carry no
+# markers. They are scanned like every other file, but a copy a fact's `untagged` pattern finds in one is checked by
+# value against the fact instead of refused for lacking a marker, a marker in one is refused, and --write and --tag
+# change nothing in it (owner, option G).
+RENDERED = "tests/fixtures/report/golden-*.md"
 
 WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
          "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
@@ -181,6 +187,13 @@ def prose_files() -> list[Path]:
 
 def rel(p: Path) -> str:
     return str(p.relative_to(ROOT))
+
+
+def rendered(where: str) -> bool:
+    """True for a rendered report golden: a file directly in RENDERED's folder whose name RENDERED's pattern matches."""
+    folder, _, name = where.rpartition("/")
+    want_folder, _, want_name = RENDERED.rpartition("/")
+    return folder == want_folder and fnmatch.fnmatchcase(name, want_name)
 
 
 # ---------------------------------------------------------------- sources
@@ -401,11 +414,15 @@ def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> st
     line_of = lambda i: text.count("\n", 0, i) + 1  # noqa: E731
     mask = prose_mask(text)
     edits: list[tuple[int, int, str]] = []
+    golden = rendered(where)
     for m in LOOSE.finditer(text):
         if not MARKER.fullmatch(m.group(0)):
             errors.append(f"{where}:{line_of(m.start())}: malformed marker {m.group(0)!r}; write <!--fact:name-->")
     for m in MARKER.finditer(text):
         name, at = m.group(1), f"{where}:{line_of(m.start())}"
+        if golden:  # the renderer writes no marker, so one here was put in by hand; --write never rewrites past it
+            errors.append(f"{at}: marker {name} sits in a rendered report golden, which the renderer writes with no marker")
+            continue
         if name not in facts:
             errors.append(f"{at}: marker names no fact: {name}")
             continue
@@ -437,6 +454,11 @@ def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> st
                     continue
                 vend = index[m.end(1) - 1] + 1
                 if not mask[vend - 1] or in_inline_code(text, vend):
+                    continue
+                if golden:  # a rendered golden's copy is checked by value; nothing marks or rewrites it
+                    if not same(fact, m.group(1)):
+                        errors.append(f"{where}:{line_of(vend)}: says {m.group(1)} for {name}, "
+                                      f"{describe(fact['source'])} holds {render(fact, m.group(1))}")
                     continue
                 found.setdefault(vend, set()).add(name)
                 after = MARKER.match(text, vend)

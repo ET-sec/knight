@@ -1,12 +1,14 @@
 """Write METRICS.md from the golden run's metrics document, or check that the committed one is what it would write.
 
-The one input is tests/fixtures/demo/golden-metrics.json, the `knight.metrics/2` document `knight demo` writes for the
-recorded lab engagement (src/knight/metrics.py), and the one output is METRICS.md at the repository root. Every number
+The one input is tests/fixtures/demo/golden-metrics.json, the `knight.metrics/3` document `knight demo` writes for the
+recorded lab engagement (src/knight/metrics.py), and the one output is METRICS.md at the repository root. A
+`knight.metrics/2` golden, which holds no model relay block, is still read. Every number
 in the file is read from the golden; the prose is the fixed template below. The script imports the standard library
 alone, since the repo-checks job that runs scripts/check_repo.py installs no runtime, and it reads no clock, no
 environment and no network, so one golden gives one set of bytes. Besides the golden it reads the bytes of
 lab/answer-key.yaml, and refuses a golden that names another key's Secure Hash Algorithm 256 (SHA-256) digest, and one
-whose engagement, provider or model name is not the short name src/knight/metrics.py NAME allows. The file prints
+whose engagement, provider or model name is not the short name src/knight/metrics.py NAME allows, or whose model relay
+digest is not a SHA-256 digest. The file prints
 counts only: no finding id, service id, port or address from the golden's lists.
 
     python scripts/make_metrics.py           writes METRICS.md
@@ -31,7 +33,10 @@ ANSWER_KEY = ("lab", "answer-key.yaml")
 OUTPUT = "METRICS.md"
 # Copies of names the script cannot import (src/knight/metrics.py SCHEMA, src/knight/demo.py ANSWER_KEY and ALERTS);
 # tests/test_make_metrics.py holds each equal to its source.
-SCHEMA = "knight.metrics/2"
+SCHEMA = "knight.metrics/3"
+# The schemas the script reads: knight.metrics/2, whose model use block holds the advisor calls alone, and SCHEMA, which
+# adds the model relay's calls for a tool.
+SCHEMAS = ("knight.metrics/2", SCHEMA)
 ALERTS = "falco-alerts.jsonl"
 COMMAND = "python scripts/make_metrics.py"
 # The one shape of the engagement, provider and model names the file prints, a copy of src/knight/metrics.py NAME:
@@ -85,7 +90,7 @@ def _name(value: object, where: str) -> str:
 
 def _keys(value: object, keys: set[str], where: str) -> dict:
     if not isinstance(value, dict) or set(value) != keys:
-        raise MetricsFileError(f"the golden's {where} does not hold exactly the keys a {SCHEMA} document gives it")
+        raise MetricsFileError(f"the golden's {where} does not hold exactly the keys a document of its schema gives it")
     return value
 
 
@@ -97,7 +102,7 @@ def _hex(value: object, where: str) -> str:
 
 
 def read(root: Path) -> dict:
-    """The golden under `root`, checked against the shape of a `knight.metrics/2` document and its answer key."""
+    """The golden under `root`, checked against the shape of a document of one of SCHEMAS and its answer key."""
     try:
         doc = json.loads(root.joinpath(*GOLDEN).read_bytes())
         key = root.joinpath(*ANSWER_KEY).read_bytes()
@@ -105,8 +110,8 @@ def read(root: Path) -> dict:
         raise MetricsFileError(f"the golden or the answer key cannot be read ({type(exc).__name__})") from exc
     _keys(doc, {"schema", "engagement", "chain_head", "answer_key", "findings", "false_positives", "coverage", "joust", "model_use",
                 "note"}, "document")
-    if doc["schema"] != SCHEMA:
-        raise MetricsFileError(f"the golden is not a {SCHEMA} document")
+    if doc["schema"] not in SCHEMAS:
+        raise MetricsFileError(f"the golden is not a {' or '.join(SCHEMAS)} document")
     _name(doc["engagement"], "engagement")
     _text(doc["note"], "note")
     head = _keys(doc["chain_head"], {"seq", "hash"}, "chain head")
@@ -142,7 +147,8 @@ def read(root: Path) -> dict:
             tally = _keys(held[key], {"count", "highest_priority"}, "Joust hidden count")
             if not (tally["highest_priority"] is None if _count(tally["count"], "Joust hidden count") == 0 else tally["highest_priority"] in PRIORITIES):
                 raise MetricsFileError("the golden's Joust hidden count's highest priority is not a Falco priority name, or none for a count of 0")
-    use = _keys(doc["model_use"], {"advisor_calls", "models"}, "model use block")
+    relay = doc["schema"] == SCHEMA
+    use = _keys(doc["model_use"], {"advisor_calls", "models", *(["model_pipe"] if relay else [])}, "model use block")
     if not isinstance(use["models"], list):
         raise MetricsFileError("the golden's model list is not a list")
     calls = 0
@@ -153,6 +159,19 @@ def read(root: Path) -> dict:
         calls += _count(row["calls"], "model call count")
     if _count(use["advisor_calls"], "advisor call count") != calls:
         raise MetricsFileError("the golden's advisor call count is not the sum of its model rows")
+    if relay:
+        pipe = _keys(use["model_pipe"], {"calls", "models"}, "model relay block")
+        if not isinstance(pipe["models"], list):
+            raise MetricsFileError("the golden's model relay list is not a list")
+        calls = 0
+        for row in pipe["models"]:
+            row = _keys(row, {"provider", "model", "digest", "calls"}, "model relay row")
+            _name(row["provider"], "relay provider")
+            _name(row["model"], "relay model")
+            _hex(row["digest"], "relay digest")
+            calls += _count(row["calls"], "model relay call count")
+        if _count(pipe["calls"], "model relay call count") != calls:
+            raise MetricsFileError("the golden's model relay call count is not the sum of its model rows")
     return doc
 
 
@@ -229,10 +248,22 @@ def build(root: Path) -> str:
         lines += [f"The run made {use['advisor_calls']} advisor {'call' if use['advisor_calls'] == 1 else 'calls'}.", "",
                   "| Provider | Model | Calls |", "|---|---|---|",
                   *(f"| `{row['provider']}` | `{row['model']}` | {row['calls']} |" for row in use["models"])]
+    if "model_pipe" in use:
+        pipe = use["model_pipe"]
+        lines.append("")
+        if pipe["calls"] == 0:
+            lines.append("The run made no model relay call for a tool.")
+        else:
+            lines += [f"The run made {pipe['calls']} model relay {'call' if pipe['calls'] == 1 else 'calls'} for a tool.", "",
+                      "| Provider | Model | Digest | Calls |", "|---|---|---|---|",
+                      *(f"| `{row['provider']}` | `{row['model']}` | `{row['digest']}` | {row['calls']} |" for row in pipe["models"])]
+    # The run calls no model only when neither count holds a call.
+    called = use["advisor_calls"] or ("model_pipe" in use and use["model_pipe"]["calls"])
     lines += [
         "",
-        "This file holds no cost, no token count and no advisor evaluation result: the golden run calls no model, and Knight "
-        "ships no model price. The advisor evaluation results, from a separate benchmark run, are in "
+        "This file holds no cost, no token count and no advisor evaluation result: "
+        + ("Knight ships no model price." if called else "the golden run calls no model, and Knight ships no model price.")
+        + " The advisor evaluation results, from a separate benchmark run, are in "
         "[docs/models.md](docs/models.md) and [config/models.toml](config/models.toml).",
     ]
     return "\n".join(lines) + "\n"

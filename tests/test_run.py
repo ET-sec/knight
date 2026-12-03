@@ -18995,10 +18995,9 @@ def test_a_document_call_whose_engagement_is_not_a_name_is_refused_in_fixed_word
 AI_ORIGIN_KEYS = {"scheme", "port", "path", "endpoint"}
 
 
-# A garak call gets an origin only once its profile names a parser, which M5 pull
-# request 3 adds. The shipped profiles/ai/garak.fixed-probes.yaml names none, so the run loop never reaches the probes
-# arm and a garak call through it writes no origin. This test runs on the copy _garak_parsed writes with
-# garak_report_v1 added, a profile that does not ship in this pull request.
+# A garak call gets an origin only once its profile names a parser, so the run loop
+# reaches the probes arm. Both shipped garak profiles name garak_report_v1, and _garak_parsed
+# runs the shipped fixed-probes profile.
 @needs_opa
 def test_a_garak_record_names_the_endpoint_it_reached_by_scheme_port_path_and_id(verified, home, docker, tmp_path, monkeypatch):
     _garak_parsed(tmp_path, monkeypatch, docker)
@@ -19011,32 +19010,6 @@ def test_a_garak_record_names_the_endpoint_it_reached_by_scheme_port_path_and_id
     refused = run.execute(dict(GARAK, run_id="g2", inputs={"port": 8080, "probes": "encoding"}), signed, verified[2])
     assert refused.status == "failed" and refused.reasons == [UNASKED_PROBES], refused.reasons
     assert sealed.body(refused.record)["origin"] == want
-    assert not any("origin" in entry for entry in _calls())
-
-
-# A garak call gets its ai origin only in the probes arm,
-# which it reaches only when its profile names a parser, and the shipped garak profiles name garak_report_v1.
-# So a done call through each shipped profile, loaded from profiles/ai as it ships and never a
-# patched copy, writes a record whose origin holds the four keys. Failed before on b28a3b57, whose profiles name no
-# parser (the call kept its output as evidence alone and wrote no origin) and which ships no harmful-content profile.
-@needs_opa
-def test_a_done_call_through_each_shipped_garak_profile_writes_an_origin_of_the_four_keys(verified, home, docker, rootless_daemon, monkeypatch):
-    from test_parse import REAL_DAN
-
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
-    for name in ("fixed-probes", "harmful-content"):
-        assert profile.load("ai", "garak", catalog_profile=name).data["parser"] == "garak_report_v1", name
-    signed = dict(verified[0], ai_endpoints=[dict(ENDPOINT, path="/v2/chat")])
-    want = {"scheme": "http", "port": 8080, "path": "/v2/chat", "endpoint": "assistant"}
-    docker.stdout = (GARAK_FIXTURES / "report.jsonl").read_bytes() + (GARAK_FIXTURES / "hitlog.jsonl").read_bytes()
-    fixed = run.execute(dict(GARAK, inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
-    docker.stdout = REAL_DAN.read_bytes()
-    harmful = _harmful_run(dict(HARMFUL, inputs={"port": 8080, "probes": "dan"}), signed, verified)
-    for name, result in (("fixed-probes", fixed), ("harmful-content", harmful)):
-        assert result.status == "done" and result.probes, (name, result.reasons)
-        body = sealed.body(result.record)
-        assert body["call"]["profile"] == name and body["parser"] == "garak_report_v1", name
-        assert set(body["origin"]) == AI_ORIGIN_KEYS and body["origin"] == want, (name, body["origin"])
     assert not any("origin" in entry for entry in _calls())
 
 

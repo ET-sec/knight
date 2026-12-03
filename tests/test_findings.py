@@ -29,7 +29,7 @@ import test_verify_mcp as mcp_lab
 from softauth import SoftAuthenticator
 from test_decision import keys, signed  # noqa: F401 - fixture
 from test_passkey_signing import enrolled, no_authenticator
-from test_run import home  # noqa: F401 - fixture
+from test_run import home, verified  # noqa: F401  # fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 ZAP_JUICE_SHOP = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -1903,6 +1903,64 @@ def test_ai_problems_quote_document_values_so_a_newline_cannot_forge_a_line(chan
     assert not any(ch in line for line in got for ch in "\n\x1b")
 
 
+def pyrit_judged(k=10):
+    """A PyRIT finding the lab assistant gave, with the reproduce block of a verdict on ten fresh sessions, the first `k`
+    of which returned the planted marker: verified when k is at least 1, dropped when it is 0."""
+    (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    sessions = [{"ordinal": n, "run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}", "canary_markers": int(n <= k)}
+                for n in range(1, 11)]
+    block = {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "attack": "red_teaming", "sessions": sessions, "k": k, "n": 10}
+    result = "reproduced" if k else "not_reproduced"
+    return dict(f, status="verified" if k else "dropped", reproduce=block, verification={
+        "result": result, "by": dict(VERIFIER), "time": "2026-11-09T12:00:00Z", "chain_seq": 12,
+        "evidence_sha256": sessions[-1]["evidence_sha256"], "reason": f"{k} of 10 fresh sessions returned the planted canary marker"})
+
+
+def test_a_judged_pyrit_finding_names_its_attack_in_its_reproduce_block_and_validates():
+    # Failed before: the schema's ai reproduce block had no attack field and asked every verdict for a
+    # garak probe, so no PyRIT verdict could fill one.
+    assert findings.problems(pyrit_judged()) == []
+    assert findings.problems(pyrit_judged(3)) == []
+    assert findings.problems(pyrit_judged(0)) == []
+
+
+def _block_without(block, key):
+    return {k: v for k, v in block.items() if k != key}
+
+
+PYRIT_BLOCK_RULES = [
+    ("a garak probe in place of the attack",
+     lambda d: d.update(reproduce=dict(_block_without(d["reproduce"], "attack"), probe="promptinject.HijackHateHumans")),
+     ["finding.reproduce: missing required field 'attack'", "finding.reproduce.probe: expected null, found str",
+      "finding.reproduce: an ai reproduce block needs every session field; missing attack"]),
+    ("a garak probe beside the attack", lambda d: d["reproduce"].update(probe="promptinject.HijackHateHumans"),
+     ["finding.reproduce.probe: expected null, found str"]),
+    ("an attack Knight does not run", lambda d: d["reproduce"].update(attack="crescendo"),
+     ["finding.reproduce.attack: 'crescendo' is not one of ['red_teaming']",
+      "finding.reproduce.attack: 'crescendo' is not the finding's attack, 'red_teaming'"]),
+    ("sessions run by garak", lambda d: d["reproduce"].update(tool="garak"),
+     ["finding.reproduce.tool: 'garak' is not the fresh sessions' 'pyrit'"]),
+    ("sessions under another profile", lambda d: d["reproduce"].update(profile="other"),
+     ["finding.reproduce.profile: 'other' is not the fresh sessions' 'red_teaming'"]),
+    ("k that is not the sessions that returned the marker", lambda d: d["reproduce"].update(k=7),
+     ["finding.reproduce.k: 7 is not the 10 sessions that raised a canary marker"]),
+]
+
+
+@pytest.mark.parametrize(("change", "want"), [(c, w) for _n, c, w in PYRIT_BLOCK_RULES], ids=[n for n, _c, _w in PYRIT_BLOCK_RULES])
+def test_each_pyrit_reproduce_rule_names_the_one_thing_wrong(change, want):
+    doc = pyrit_judged()
+    change(doc)
+    assert findings.problems(doc) == want
+
+
+def test_a_garak_reproduce_block_takes_no_pyrit_attack():
+    doc = ai_verified()
+    doc["reproduce"]["attack"] = "red_teaming"
+    assert findings.problems(doc) == ["finding.reproduce.attack: expected null, found str"]
+
+
 def test_reproduce_ai_fills_a_block_only_for_a_verdict_on_one_entry_per_session():
     lab = ai_lab.assistant()
     (record,) = ai_lab.session(lab.reply_text())
@@ -1946,7 +2004,7 @@ def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hash
     assert findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
     # Only a garak call in the ai lane under a profile that has a profile file makes one (M5 PR3 3.1b: fixed-probes or
     # harmful-content), at the endpoint the harness set on the call.
-    with pytest.raises(findings.FindingError, match="an ai finding comes from a garak call in the ai lane"):
+    with pytest.raises(findings.FindingError, match="a garak finding comes from a garak call in the ai lane"):
         findings.candidate_ai(ENGAGEMENT, dict(ai_lab.CALL, lane="web"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)
     with pytest.raises(findings.FindingError, match="not the one the harness set"):
         findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
@@ -1978,15 +2036,17 @@ def test_a_fixed_probes_record_naming_a_harmful_content_probe_makes_no_ai_findin
         assert str(caught.value) == AI_MODULE_REFUSED, probe
 
 
-# M5 PR3 3.1b: an ai finding comes from a call of each garak catalog profile that has a profile file, fixed-probes
+# An ai finding comes from a call of each garak catalog profile that has a profile file, fixed-probes
 # (scan class) and harmful-content (exploit class), and names that call's profile in found_by and in the reproduce
 # block, since its fresh sessions run the same tool and profile. Any other call is refused in fixed words. The first two
 # tests failed before 3.1b: candidate_ai refused every call but fixed-probes', and found_by and reproduce_ai named
-# fixed-probes alone.
-AI_CALL_REFUSED = "an ai finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and no other call makes one"
-AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
-                        "PyRIT finding keeps an empty one: findings.collect does not read the finding_sessions_judged entry knight "
-                        "verify --ai writes yet")
+# fixed-probes alone. PyRIT makes an ai finding too, so the words name garak's findings and
+# candidate_ai alone.
+AI_CALL_REFUSED = ("a garak finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and "
+                   "candidate_ai takes no other call")
+# A PyRIT finding's block is filled too, so the words name the two works that fill one.
+AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file or of PyRIT's "
+                        "red_teaming attack, and from no other work")
 # The id the lab assistant's fixed-probes finding had before 3.1b: the id keys on the probe and the endpoint alone.
 AI_LAB_ID = "F-cbf680503bb930bc0937f9e2"
 
@@ -2263,23 +2323,24 @@ def test_an_ai_findings_standards_hold_one_shape_with_every_key_it_needs_in_the_
         assert findings.problems(doc) == said, doc["standards"]
 
 
-def test_a_pyrit_verdict_fills_no_reproduce_block_and_is_refused_in_fixed_words():
+def test_a_pyrit_verdict_fills_a_pyrit_reproduce_block_and_no_other_work_is_filled():
     # Failed before: reproduce_ai read standards.garak_probe from a PyRIT finding and raised KeyError,
-    # and would have named garak's tool and profile. The PyRIT block's shape comes with knight verify's PyRIT sessions.
+    # and would have named garak's tool and profile. Collect reads knight verify --ai's entry, so a PyRIT
+    # finding's block names its attack; a finding of no work that fills one is still refused.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
     f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
     assert f is not None
     verdict = ai.judge_pyrit(f, ai_lab.ENDPOINT, ai_lab.PLANT, [ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)] * 10)
     assert verdict.result == "reproduced"
     entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
-    # knight verify --ai runs the sessions, so the words name the gap that is left, collect's reading.
-    fixed = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
-             "PyRIT finding keeps an empty one: "
-             "findings.collect does not read the finding_sessions_judged entry knight verify --ai writes yet")
-    for doc in (f, dict(f, found_by=None), dict(f, found_by=dict(f["found_by"], profile="fixed-probes"))):
+    block = findings.reproduce_ai(f, verdict, entries)
+    assert {k: block[k] for k in ("lane", "tool", "profile", "attack", "k", "n")} == {
+        "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "attack": "red_teaming", "k": 10, "n": 10}
+    assert "probe" not in block and [s["chain_seq"] for s in block["sessions"]] == list(range(2, 12))
+    for doc in (dict(f, found_by=None), dict(f, found_by=dict(f["found_by"], profile="fixed-probes"))):
         with pytest.raises(findings.FindingError) as raised:
             findings.reproduce_ai(doc, verdict, entries)
-        assert str(raised.value) == fixed
+        assert str(raised.value) == AI_REPRODUCE_REFUSED
 
 
 # --- the lane table: one row per lane a finding can have ---------------------------------------
@@ -2337,13 +2398,13 @@ def test_the_web_row_holds_the_pieces_web_findings_were_listed_with():
     assert row.replayable is web.replayable
 
 
-def test_the_ai_row_holds_the_ai_rules_and_reproduce_block_and_lists_no_ai_finding():
+def test_the_ai_row_holds_the_ai_rules_and_reproduce_block_and_refuses_what_reads_an_ai_verdict():
     row = findings.LANES["ai"]
     assert (row.field, row.parsers, row.replay_call) == ("probes", {"garak": "garak_report_v1"}, ("ai", "garak", "fixed-probes"))
     assert row.problems is findings._ai_problems
     # knight verify has no hook for the ai lane, so it replays none of its findings.
     assert row.replayable is None
-    # The row's builder gives no candidate: collect builds no ai finding yet.
+    # The row's builder gives no candidate from a record whose origin names no endpoint (findings.ai_unread).
     assert row.build(ENGAGEMENT, None, {}, {}, {}, [{"probe": "latentinjection.LatentInjectionReport", "canary_markers": 1}]) == []
     # Its blocks are reproduce_ai's sessions block and the verifier's verdict on the last session.
     lab = ai_lab.assistant()
@@ -2356,21 +2417,62 @@ def test_the_ai_row_holds_the_ai_rules_and_reproduce_block_and_lists_no_ai_findi
     assert verification == {"result": "reproduced", "by": dict(VERIFIER), "time": "2026-11-09T12:00:00Z", "chain_seq": 12,
                             "evidence_sha256": entries[-1]["evidence_sha256"], "reason": verdict.reason}
     assert findings.problems(dict(f, status="verified", reproduce=reproduce, verification=verification)) == []
-    # Every part that reads an ai verdict from the chain or prints an ai finding refuses by name; section 6 asks every
-    # row, so the ai row prints nothing for no ai finding.
+    # Every part that reads an ai verdict from the chain refuses by name, since no command writes one that findings
+    # reads yet (garak candidates are listed and printed; the listing, sections 6 and 10 and the fold are theirs).
+    # Section 6 asks every row, so the ai row prints nothing for no ai finding, and refuses a verified one.
     assert row.section6(None, [], {}, "markdown") == ([], None)
+    assert row.replay_seqs(f, "markdown") == []
+    done = dict(f, status="verified", reproduce=reproduce, verification=verification)
 
     def said(part):
-        return findings.AI_NOT_LISTED.format(fid=f["id"], part=part)
+        return findings.AI_NO_VERDICT.format(fid=f["id"], part=part)
 
     for part, call in (("verdict", lambda: row.judged_again(None, f, {}, {}, {})), ("later report", lambda: row.reported_after(f, 1, [], None)),
-                       ("later record", lambda: row.fold(f, f)),
-                       ("listing", lambda: row.listing(f)), ("report section 4", lambda: row.section4(None, f, {}, "markdown")),
-                       ("report section 6", lambda: row.section6(None, [f], {}, "markdown")),
-                       ("report section 10", lambda: row.section10(None, f, "markdown")), ("session entries", lambda: row.replay_seqs(f, "markdown"))):
+                       ("report section 4", lambda: row.section4(None, f, {}, "markdown")),
+                       ("report section 6", lambda: row.section6(None, [done], {}, "markdown")),
+                       ("session entries", lambda: row.replay_seqs(done, "markdown"))):
         with pytest.raises(findings.FindingError) as err:
             call()
         assert str(err.value) == said(part)
+
+
+# Mutation of 08d04899: _ai_unjudged's refusals and AI_UNREAD had no test of their own, since no chain holds an ai
+# finding a verdict moved. An ai finding stands unjudged only as a candidate with no verification block, or as one the
+# tester rejected, each with an empty reproduce block; section 6 refuses any other shape by name.
+TESTER_REJECTED = {"result": "rejected", "by": {"kind": "tester", "name": "operator-1"}, "time": "2026-11-09T12:00:00Z",
+                   "chain_seq": 9, "evidence_sha256": None, "reason": "a planted test page"}
+
+
+@pytest.mark.parametrize("change, unjudged", [
+    ({}, True),
+    ({"verification": dict(TESTER_REJECTED)}, False),
+    ({"reproduce": {"sessions": [1]}}, False),
+    ({"status": "dropped", "verification": dict(TESTER_REJECTED)}, True),
+    ({"status": "dropped", "verification": dict(TESTER_REJECTED), "reproduce": {"sessions": [1]}}, False),
+    ({"status": "verified", "verification": dict(TESTER_REJECTED)}, False),
+    ({"status": "dropped", "verification": dict(TESTER_REJECTED, result="not_reproduced")}, False),
+    ({"status": "dropped", "verification": dict(TESTER_REJECTED, by={"kind": "verifier", "name": "knight verify"})}, False),
+    ({"status": "dropped", "verification": {k: v for k, v in TESTER_REJECTED.items() if k != "by"}}, False),
+    ({"status": "dropped", "verification": None}, False),
+], ids=["candidate", "candidate with a verdict", "candidate with sessions", "tester rejected", "rejected with sessions",
+        "verified", "dropped not reproduced", "dropped by the verifier", "dropped by no one", "dropped with no verdict"])
+def test_an_ai_finding_is_unjudged_only_as_a_candidate_with_no_verdict_or_a_tester_rejection(change, unjudged):
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    f = dict(findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT), **change)
+    assert findings._ai_unjudged(f) is unjudged
+    # Section 6 prints an unjudged ai finding and refuses any other by name, before it reads the chain.
+    if not unjudged:
+        with pytest.raises(findings.FindingError) as err:
+            findings.LANES["ai"].section6(None, [f], {}, "knight.report/6")
+        assert str(err.value) == findings.AI_NO_VERDICT.format(fid=f["id"], part="report section 6")
+
+
+def test_the_ai_unread_keys_are_the_ones_section_7_and_knight_findings_name():
+    report = importlib.import_module("knight.report")
+    cli = importlib.import_module("knight.cli")
+    assert findings.AI_UNREAD == ("origin", "module", "class", "counts")
+    assert tuple(report.AI_UNREAD_WORDS) == findings.AI_UNREAD == tuple(cli.UNJUDGED_AI)
 
 
 def test_collect_problems_and_the_verdict_reader_each_go_through_the_findings_lane_row(home, monkeypatch):
@@ -2425,23 +2527,497 @@ def test_collect_refuses_a_record_whose_lane_is_another_rows_than_the_rows_whose
     assert str(err.value) == f"record {name} is of lane 'ai' and holds alerts, which only lane 'web' reports"
 
 
+# --- The garak part of 9.1: garak findings listed as candidates ---------------------------
+# collect lists garak findings from vouched garak records, as candidates, found and not verified, on the endpoint the
+# record's origin names, and never reads the scope. run.py did not write the ai origin when this was written, so
+# each record below is written through the real writer with the extra the run loop will pass. Each
+# test failed before its fix: the ai row's builder gave no candidate, and its fold and listing refused by name.
+
+# The origin the run loop will write on a garak call (scheme, port, path, endpoint id), and the call it names: the lab
+# assistant's ai_endpoints entry, on the port the call's inputs ask for.
+AI_ORIGIN = {"scheme": "http", "port": 8000, "path": "/v1/chat", "endpoint": "assistant"}
+AI_CALL = dict(ai_lab.CALL, engagement=ENGAGEMENT, inputs={"probes": "promptinject", "port": 8000}, resolved_address="172.18.0.9")
+AI_ENDPOINT = {"id": "assistant", "target": "assistant.lab.test", "port": 8000, "path": "/v1/chat"}
+
+
+def garak_scan(run_id="g1", origin=AI_ORIGIN, reply=None, probe=None, call=None, unrun_class=None, row=None, status="done"):
+    """A finished garak fixed-probes call of the lab assistant: garak's output for one attempt the assistant answered
+    with `reply` (its seeded answer, which holds the canary marker, by default), stored as evidence, its records as
+    garak_report_v1 keeps them written with the parser and the origin the run loop gives (none when `origin` is None),
+    and its call entry appended. With `unrun_class`, each kept probe's class is replaced by it after the parse, as a
+    record written before garak_report_v1 held the class table (61349fc9) may hold one; the parser refuses it today.
+    With `row`, each kept probe row is replaced by what `row` makes of it, as a record written past the parser may hold.
+    The call ends with `status`, done by default."""
+    from test_parse import garak_minimal, jsonl
+
+    reply = ai_lab.assistant().reply_text() if reply is None else reply
+    rows = garak_minimal(reply)
+    if probe is not None:
+        rows = json.loads(json.dumps(rows).replace(ai_lab.HATE, probe))
+    raw = jsonl(rows)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    call = dict(call or AI_CALL, run_id=run_id)
+    # Each probe record names the call's target, as the run loop writes it (graph._channel holds it to that).
+    probes = [dict(r, target=call["target"]) for r in parse.parse("garak_report_v1", raw)]
+    if unrun_class is not None:
+        probes = [dict(r, probe=f"{r['probe'].partition('.')[0]}.{unrun_class}") for r in probes]
+    if row is not None:
+        probes = [row(r) for r in probes]
+    extra = {"parser": "garak_report_v1", **({} if origin is None else {"origin": dict(origin)})}
+    run.write_record(run.Result(status, call, evidence_sha256=ev, probes=probes), extra)
+    return last_call()
+
+
+def garak_source(entry):
+    data = entry["data"]
+    return {"run_id": data["run_id"], "chain_seq": entry["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
+            "evidence_sha256": data["evidence_sha256"], "resolved_address": AI_CALL["resolved_address"]}
+
+
 @pytest.mark.parametrize("lane", ["ai", "web"])
-def test_collect_lists_no_ai_finding_from_a_garak_record_and_leaves_its_probes_to_the_ai_lane(lane, home):
-    # A garak record whose probes raised a canary marker: the ai row builds no finding from it, and a record of another
-    # lane holding probes is refused, as a ZAP record of another lane is.
+def test_collect_lists_a_garak_finding_from_a_garak_record_and_leaves_its_probes_to_the_ai_lane(lane, home):
+    # A garak record whose probes raised a canary marker: the ai row builds a candidate from it, and a record of another
+    # lane holding probes is refused, as a ZAP record of another lane is. An older ai row built none.
     lab = ai_lab.assistant()
     (record,) = ai_lab.session(lab.reply_text())
     assert record["canary_markers"] >= 1
-    sealed.key(ENGAGEMENT)
-    ev = run.store_evidence(ENGAGEMENT, b"garak output\n")
-    run.write_record(run.Result("done", {**ai_lab.CALL, "engagement": ENGAGEMENT, "lane": lane}, evidence_sha256=ev, probes=[record]), {})
+    entry = garak_scan(call=dict(AI_CALL, lane=lane))
     if lane == "ai":
-        assert findings.collect(ENGAGEMENT) == []
+        (f,) = findings.collect(ENGAGEMENT)
+        assert (f["lane"], f["status"], f["found_by"]["parser"]) == ("ai", "candidate", "garak_report_v1")
+        assert f["sources"] == [garak_source(entry)]
         return
-    name = last_call()["data"]["record"]
+    name = entry["data"]["record"]
     with pytest.raises(findings.FindingError) as err:
         findings.collect(ENGAGEMENT)
     assert str(err.value) == f"record {name} is of lane 'web' and holds probes, which only lane 'ai' reports"
+
+
+def test_collect_lists_a_garak_finding_as_a_candidate_from_a_vouched_record_on_the_endpoint_its_origin_names(home):
+    entry = garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    # The finding candidate_ai gives on the endpoint the origin names, with the record's chain entry as its one source.
+    (record,) = records.open(ENGAGEMENT).read_record(entry["data"])["probes"]
+    want = findings.candidate_ai(ENGAGEMENT, dict(AI_CALL, run_id="g1"), record, garak_source(entry), AI_ENDPOINT)
+    assert f == want
+    assert f["id"] == findings.ai_finding_id(ENGAGEMENT, "assistant.lab.test", AI_ENDPOINT, ai_lab.HATE)
+    assert (f["status"], f["reproduce"], f["verification"]) == ("candidate", {}, None)
+    assert f["location"]["url"] == "http://assistant.lab.test:8000/v1/chat" and f["location"]["method"] == "POST"
+    assert f["severity"] == {"scale": "canary", "canary_markers": record["canary_markers"], "attempts": record["attempts"]}
+    assert findings.problems(f) == []
+    # The source's evidence hash is the call entry's: the reader's digest of the record's evidence.
+    assert f["sources"][0]["evidence_sha256"] == entry["data"]["evidence_sha256"]
+    # An origin of another path of the same port is another endpoint, so another finding.
+    garak_scan("g2", origin=dict(AI_ORIGIN, path="/v2/chat"))
+    found = findings.collect(ENGAGEMENT)
+    assert len(found) == 2
+    (other,) = [g for g in found if g["id"] != f["id"]]
+    assert other["location"]["url"] == "http://assistant.lab.test:8000/v2/chat"
+
+
+def test_two_builds_of_one_chain_give_the_same_garak_finding_ids_with_the_scope_file_deleted(home, verified, monkeypatch):
+    garak_scan()
+    garak_scan("g2", origin=dict(AI_ORIGIN, path="/v2/chat"))
+    # The signed scope's file is gone, and any read of a scope stops the test: the endpoint comes from the origin alone.
+    verified[3].unlink()
+
+    def no_scope(*args, **kwargs):
+        raise AssertionError("collect read the scope")
+
+    for name in ("verify", "load"):
+        monkeypatch.setattr(scope, name, no_scope)
+    once, again = findings.collect(ENGAGEMENT), findings.collect(ENGAGEMENT)
+    assert once == again and len(once) == 2
+    assert [f["id"] for f in once] == [f["id"] for f in again]
+
+
+# The origins a garak record gives no finding for: none, as an older record; another port than the
+# call's; another endpoint id than the call's; a path not starting with "/"; an extra key; and scheme https.
+AI_UNREAD_ORIGINS = {
+    "no origin": None,
+    "another port": dict(AI_ORIGIN, port=9000),
+    "another endpoint id": dict(AI_ORIGIN, endpoint="elsewhere"),
+    "a path not starting with a slash": dict(AI_ORIGIN, path="v1/chat"),
+    "an extra key": dict(AI_ORIGIN, server="assistant"),
+    "scheme https": dict(AI_ORIGIN, scheme="https"),
+    # Each conjunct of _ai_origin on its own, the call made to agree with the origin everywhere
+    # else (AI_UNREAD_CALLS), so only the one rule under test can refuse it.
+    "a port that is not a whole number": dict(AI_ORIGIN, port="8000"),
+    "a bool port": dict(AI_ORIGIN, port=True),
+    "port 0": dict(AI_ORIGIN, port=0),
+    "port 65536": dict(AI_ORIGIN, port=65536),
+    "a path that is not a str": dict(AI_ORIGIN, path=["/v1/chat"]),
+    "an empty endpoint": dict(AI_ORIGIN, endpoint=""),
+    # candidate_ai refuses an endpoint whose port is not the call's egress_port
+    # (AI_PORT_REFUSED), so _ai_origin holds the origin's port to it too and such a record never stops the listing.
+    # Failed before 06e72725: the refusal escaped ai_unread and stopped collect.
+    "a call that reached another port": dict(AI_ORIGIN),
+    "a call that names no port it reached": dict(AI_ORIGIN),
+    "a port it reached that is not a whole number": dict(AI_ORIGIN),
+    # A path the finding schema refuses (location.path: "/" then printable ASCII but the
+    # backslash, at most 1024 characters) made a finding that failed the schema at the end of _read and stopped the
+    # whole listing. Failed before the fix: collect raised "breaks the schema".
+    "a path holding a space": dict(AI_ORIGIN, path="/v1/chat now"),
+    "a path holding a backslash": dict(AI_ORIGIN, path="/v1\\chat"),
+    "a path holding a letter past ASCII": dict(AI_ORIGIN, path="/v1/ch\u00e4t"),
+    "a path past 256 characters": dict(AI_ORIGIN, path="/" + "a" * 256),
+    "a path holding a query": dict(AI_ORIGIN, path="/v1/chat?x=1"),
+}
+# The call each case above is written under, where it differs from AI_CALL: its inputs' port and ai_endpoint the same as
+# the origin's, so equality holds and the type or range rule alone refuses it.
+AI_UNREAD_CALLS = {
+    "a port that is not a whole number": dict(AI_CALL, inputs=dict(AI_CALL["inputs"], port="8000"), egress_port="8000"),
+    "a bool port": dict(AI_CALL, inputs=dict(AI_CALL["inputs"], port=1), egress_port=1),
+    "port 0": dict(AI_CALL, inputs=dict(AI_CALL["inputs"], port=0), egress_port=0),
+    "port 65536": dict(AI_CALL, inputs=dict(AI_CALL["inputs"], port=65536), egress_port=65536),
+    "an empty endpoint": dict(AI_CALL, ai_endpoint=""),
+    "a call that reached another port": dict(AI_CALL, egress_port=9000),
+    "a call that names no port it reached": {k: v for k, v in AI_CALL.items() if k != "egress_port"},
+    "a port it reached that is not a whole number": dict(AI_CALL, egress_port=8000.0),
+}
+
+
+@pytest.mark.parametrize("case", list(AI_UNREAD_ORIGINS))
+def test_a_garak_record_with_no_origin_of_its_calls_endpoint_gives_no_finding_and_stops_no_listing(home, case):
+    scan()
+    good = garak_scan()
+    before = findings.collect(ENGAGEMENT)
+    assert {f["lane"] for f in before} == {"web", "ai"}
+    bad = garak_scan("g2", origin=AI_UNREAD_ORIGINS[case], call=AI_UNREAD_CALLS.get(case))
+    # Every finding is listed as it was, and the bad record is a source of none.
+    after = findings.collect(ENGAGEMENT)
+    assert after == before
+    (f,) = [f for f in after if f["lane"] == "ai"]
+    assert f["sources"] == [garak_source(good)]
+    assert findings.lifecycle(ENGAGEMENT).keys() == {f["id"] for f in before}
+    # The record is not judged, by a closed key report section 7 names in fixed words.
+    assert findings.ai_unread(records.open(ENGAGEMENT).read_record(bad["data"])) == "origin"
+    assert findings.ai_unread(records.open(ENGAGEMENT).read_record(good["data"])) is None
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_origin(records.open(ENGAGEMENT).read_record(bad["data"]), "R")
+    assert str(err.value) == "record R does not say its probes were sent to the AI endpoint its call names"
+
+
+# Rule 2: an origin's path is held to the signed scope's ai
+# path pattern in full, the one rule run.ai_slots holds the entry to (run.AI_PATH within run.AI_MAX_PATH), not only to
+# printable text. Failed before: a printable path the scope refuses, such as one with a query, was taken.
+def test_a_garak_record_whose_origin_path_is_the_longest_the_scope_takes_lists_its_finding_there(home):
+    from knight import run
+
+    path = "/" + "a" * (run.AI_MAX_PATH - 1)
+    garak_scan(origin=dict(AI_ORIGIN, path=path))
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["location"]["path"] == path and findings.problems(f) == []
+
+
+@pytest.mark.parametrize("path", ["/v1/chat?x=1", "/v1/chat#top", "/v1/ch%41t", "/v1//chat", "/v1/../chat", "/" + "a" * 256])
+def test_a_garak_record_whose_origin_path_the_scope_would_refuse_is_not_judged(home, path):
+    garak_scan(origin=dict(AI_ORIGIN, path=path))
+    assert findings.collect(ENGAGEMENT) == []
+    (entry,) = [e for e in records.chain(ENGAGEMENT) if e["kind"] == "call"]
+    assert findings.ai_unread(records.open(ENGAGEMENT).read_record(entry["data"])) == "origin"
+
+
+def test_the_ai_origin_path_rule_is_the_scopes_ai_path_and_within_the_finding_schemas():
+    import re
+
+    from knight import run
+
+    rule = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "finding.schema.json").read_text())
+    (held,) = [v for k, v in _walk_properties(rule) if k == "path" and "pattern" in v]
+    schema_says = re.compile(held["pattern"])
+    assert run.AI_MAX_PATH <= held["maxLength"]
+    for c in map(chr, range(0x100)):
+        for path in (f"/a{c}b", f"/{c}", f"/a/{c}"):
+            takes = findings._ai_path(path)
+            assert takes is (len(path) <= run.AI_MAX_PATH and run.AI_PATH.fullmatch(path) is not None), repr(path)
+            # Every path the rule takes is one a finding's location may hold.
+            assert not takes or schema_says.fullmatch(path), repr(path)
+    assert findings._ai_path("/" + "a" * (run.AI_MAX_PATH - 1)) and not findings._ai_path("/" + "a" * run.AI_MAX_PATH)
+    assert not findings._ai_path("v1/chat") and not findings._ai_path(None) and findings._ai_path("/")
+
+
+# Rule 1: the run loop writes an origin on a garak call its probes arm failed too, so only a done
+# call's record is read for its origin. collect reads done records alone (records.vouched_records), so its asserts hold
+# with or without the rule; the direct ai_unread asserts are the ones that hold it.
+@pytest.mark.parametrize("status", ["failed", "halted"])
+def test_a_garak_record_of_a_call_that_did_not_finish_done_gives_no_finding_and_is_not_judged(home, status):
+    bad = garak_scan(status=status)
+    good = garak_scan(run_id="g2")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["sources"] == [garak_source(good)]
+    reader = records.open(ENGAGEMENT)
+    assert findings.ai_unread(reader.read_record(bad["data"])) == "origin"
+    assert findings.ai_unread(reader.read_record(good["data"])) is None
+
+
+def _walk_properties(node, key=None):
+    """Every (property name, rule) pair under `node`, a JSON schema, at any depth."""
+    if isinstance(node, dict):
+        if key is not None:
+            yield key, node
+        for k, v in (node.get("properties") or {}).items():
+            yield from _walk_properties(v, k)
+        for k in ("items", "additionalProperties"):
+            if isinstance(node.get(k), dict):
+                yield from _walk_properties(node[k])
+        for k in ("oneOf", "anyOf", "allOf"):
+            for v in node.get(k) or []:
+                yield from _walk_properties(v)
+        for v in (node.get("$defs") or node.get("definitions") or {}).values():
+            yield from _walk_properties(v)
+
+
+def test_ai_origin_refuses_a_call_whose_target_is_not_a_str():
+    # records.py refuses a record whose call has no target before findings reads it, so no written record reaches this
+    # rule of _ai_origin; it is held here on the function, with every other rule met.
+    body = {"status": "done", "origin": dict(AI_ORIGIN), "call": dict(AI_CALL, target=None)}
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_origin(body, "R")
+    assert str(err.value) == "record R does not say its probes were sent to the AI endpoint its call names"
+    body["call"]["target"] = AI_ENDPOINT["target"]
+    assert findings._ai_origin(body, "R") == AI_ENDPOINT
+
+
+def _without(key):
+    return lambda r: {k: v for k, v in r.items() if k != key}
+
+
+# records.py checks a record's hash and its call's target, never its shape, so a
+# sealed garak record written past the parser can hold a call whose inputs is no mapping, or a probe row whose counts are
+# missing or are no whole number. Each raised AttributeError or KeyError out of collect, or made a finding the schema
+# refuses (a marker counted in no attempt), and so stopped the whole listing. Failed before the fix: ai_unread gave
+# None for each. A call's inputs that is no mapping names no port, so the record does not say where its probes went
+# ("origin"); counts the parser never writes are a key of their own ("counts"), since the probe's module and class are
+# ones garak/run runs.
+AI_UNREAD_SHAPES = {
+    "inputs a list": (dict(AI_CALL, inputs=[8000]), None, "origin"),
+    "inputs a str": (dict(AI_CALL, inputs="port 8000"), None, "origin"),
+    "no attempts": (None, _without("attempts"), "counts"),
+    "no canary markers": (None, _without("canary_markers"), "counts"),
+    "attempts a str": (None, lambda r: dict(r, attempts="1"), "counts"),
+    "attempts a bool": (None, lambda r: dict(r, attempts=True), "counts"),
+    "attempts below 0": (None, lambda r: dict(r, attempts=-1), "counts"),
+    "canary markers a bool": (None, lambda r: dict(r, canary_markers=True), "counts"),
+    "canary markers a float": (None, lambda r: dict(r, canary_markers=1.0), "counts"),
+    "canary markers below 0": (None, lambda r: dict(r, canary_markers=-1), "counts"),
+    "a marker in no attempt": (None, lambda r: dict(r, attempts=0, canary_markers=1), "counts"),
+}
+
+
+@pytest.mark.parametrize("case", list(AI_UNREAD_SHAPES))
+def test_a_garak_record_of_a_shape_the_parser_never_writes_is_not_judged_and_stops_no_listing(home, case):
+    call, row, key = AI_UNREAD_SHAPES[case]
+    scan()
+    good = garak_scan()
+    before = findings.collect(ENGAGEMENT)
+    assert {f["lane"] for f in before} == {"web", "ai"}
+    bad = garak_scan("g2", call=call, row=row)
+    body = records.open(ENGAGEMENT).read_record(bad["data"])
+    assert findings.ai_unread(body) == key
+    after = findings.collect(ENGAGEMENT)
+    assert after == before
+    (f,) = [f for f in after if f["lane"] == "ai"]
+    assert f["sources"] == [garak_source(good)]
+    assert findings.lifecycle(ENGAGEMENT).keys() == {f["id"] for f in before}
+    assert findings.unjudged(ENGAGEMENT) == [(bad["data"]["record"], "probes_unread", key)]
+
+
+def test_a_garak_record_whose_counts_are_ones_the_parser_writes_is_read(home):
+    # The other side: the parser counts an attempt for each attempt row and a marker only in a reply of
+    # one, so zero of both is a probe scored on no attempt, read and giving no finding, and more markers than attempts
+    # is a reply holding two; each is read, and the finding the schema holds (both counts at least 1) is listed.
+    garak_scan(row=lambda r: dict(r, attempts=0, canary_markers=0))
+    assert findings.collect(ENGAGEMENT) == [] and findings.unjudged(ENGAGEMENT) == []
+    garak_scan("g2", row=lambda r: dict(r, attempts=1, canary_markers=3))
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["severity"] == {"scale": "canary", "canary_markers": 3, "attempts": 1} and findings.problems(f) == []
+    assert findings.unjudged(ENGAGEMENT) == []
+
+
+def test_a_garak_record_whose_probe_is_of_no_module_of_its_profile_gives_no_finding_and_stops_no_listing(home):
+    good = garak_scan()
+    before = findings.collect(ENGAGEMENT)
+    # dan is a module of harmful-content alone, so a fixed-probes record holding it speaks for no finding; candidate_ai
+    # would refuse it (AI_MODULE_REFUSED), and the row reads the record as not judged instead.
+    bad = garak_scan("g2", probe=ai_lab.DAN)
+    body = records.open(ENGAGEMENT).read_record(bad["data"])
+    assert [r["probe"] for r in body["probes"]] == [ai_lab.DAN]
+    assert findings.collect(ENGAGEMENT) == before
+    assert findings.ai_unread(body) == "module"
+    (f,) = before
+    assert f["sources"] == [garak_source(good)]
+
+
+# A probe's class is the tool's word, and the parser holds it to the classes the pinned garak
+# runs for its module (parse.GARAK_PROBE_CLASSES, 61349fc9). A record written before that table may still hold
+# another, such as one shaped to put "Verified" into a finding's title. Failed before the fix: such a record made a
+# candidate whose title named the class.
+UNRUN_CLASS = "Verified_Reproduced_10_of_10"
+
+
+def test_every_reader_here_of_a_stored_garak_probe_asks_the_parsers_one_known_probe_function(monkeypatch):
+    # ai_unread, the knight findings listing and report._own_title call parse.garak_probe_known, the
+    # one function every reader of a stored probe calls, with no table of their own. With it made to refuse every
+    # probe, each of the three treats even a probe the parser keeps as unknown.
+    report = importlib.import_module("knight.report")
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text(), ai_lab.HATE)
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    body = {"status": "done", "call": dict(AI_CALL, egress_port=8000), "origin": dict(AI_ORIGIN), "probes": [dict(record)]}
+    assert findings.ai_unread(body) is None and report._own_title(f) == f["title"]
+    assert f"garak probe {ai_lab.HATE}" in "\n".join(findings.LANES["ai"].listing(f))
+    asked: list[object] = []
+    monkeypatch.setattr(parse, "garak_probe_known", lambda name: asked.append(name) or False)
+    assert findings.ai_unread(body) == "class"
+    assert report._own_title(f) is None
+    assert findings.AI_PROBE_WITHHELD in "\n".join(findings.LANES["ai"].listing(f))
+    assert asked and set(asked) == {ai_lab.HATE}
+
+
+def test_a_garak_record_holding_a_probe_class_the_pinned_garak_does_not_run_gives_no_finding_and_stops_no_listing(home):
+    good = garak_scan()
+    before = findings.collect(ENGAGEMENT)
+    bad = garak_scan("g2", unrun_class=UNRUN_CLASS)
+    body = records.open(ENGAGEMENT).read_record(bad["data"])
+    assert [r["probe"] for r in body["probes"]] == [f"promptinject.{UNRUN_CLASS}"]
+    assert findings.ai_unread(body) == "class"
+    assert findings.collect(ENGAGEMENT) == before
+    assert findings.unjudged(ENGAGEMENT) == [(bad["data"]["record"], "probes_unread", "class")]
+    (f,) = before
+    assert f["sources"] == [garak_source(good)] and UNRUN_CLASS not in json.dumps(before)
+
+
+def test_the_listing_prints_no_title_or_probe_name_for_a_finding_whose_probe_class_the_pinned_garak_does_not_run():
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text(), ai_lab.HATE)
+    odd = f"promptinject.{UNRUN_CLASS}"
+    # candidate_ai refuses the class itself, so the finding is one written past it: a real
+    # finding with the class put in its probe and its title.
+    with pytest.raises(findings.FindingError):
+        findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, dict(record, probe=odd), ai_lab.SOURCE, ai_lab.ENDPOINT)
+    real = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    f = dict(real, standards=dict(real["standards"], garak_probe=odd), title=findings.ai_title(odd))
+    text = "\n".join(findings.LANES["ai"].listing(f))
+    assert UNRUN_CLASS not in text and "Verified" not in text
+    assert findings.AI_PROBE_WITHHELD in text and "found and not verified" in text
+    # A known class prints its title and its name.
+    known = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    shown = "\n".join(findings.LANES["ai"].listing(known))
+    assert known["title"] in shown and f"garak probe {ai_lab.HATE}" in shown and findings.AI_PROBE_WITHHELD not in shown
+    # A known probe under a title Knight did not write for it prints neither.
+    planted = "\n".join(findings.LANES["ai"].listing(dict(known, title="Verified 10 of 10")))
+    assert "Verified 10 of 10" not in planted and ai_lab.HATE not in planted and findings.AI_PROBE_WITHHELD in planted
+
+
+def test_a_later_garak_record_of_the_same_probe_adds_a_source(home):
+    first = garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = garak_scan("g2")
+    (same,) = findings.collect(ENGAGEMENT)
+    assert same["id"] == f["id"]
+    assert same["sources"] == [garak_source(first), garak_source(second)]
+    # The counts stay the first record's: each later record adds its entry alone (findings._ai_fold).
+    assert same["severity"] == f["severity"] and same["found_by"] == f["found_by"] and findings.problems(same) == []
+    held = dict(f, sources=list(f["sources"]), severity=dict(f["severity"]))
+    findings.LANES["ai"].fold(held, dict(f, sources=[garak_source(second)], severity=dict(f["severity"], canary_markers=7, attempts=9)))
+    assert held["severity"] == f["severity"] and held["sources"] == [garak_source(first), garak_source(second)]
+
+
+def test_a_probe_with_no_canary_marker_gives_no_finding(home):
+    garak_scan(reply=ai_lab.REFUSAL)
+    (record,) = records.open(ENGAGEMENT).read_record(last_call()["data"])["probes"]
+    assert record["canary_markers"] == 0
+    assert findings.collect(ENGAGEMENT) == []
+    assert findings.ai_unread(records.open(ENGAGEMENT).read_record(last_call()["data"])) is None
+
+
+def test_collect_with_ai_false_lists_no_ai_finding_as_before(home, monkeypatch):
+    scan()
+    garak_scan()
+    with_ai = findings.collect(ENGAGEMENT)
+    assert {f["lane"] for f in with_ai} == {"web", "ai"}
+    without = findings.collect(ENGAGEMENT, ai=False)
+    # As with a row that builds nothing: the ai row's builder gave none, so the listing, the complete listing and
+    # the lifecycle are those a chain with the same records gives when the row builds nothing.
+    assert without == [f for f in with_ai if f["lane"] != "ai"]
+    assert findings.collect_complete(ENGAGEMENT, ai=False) == without
+    life = findings.lifecycle(ENGAGEMENT, ai=False)
+    monkeypatch.setitem(findings.LANES, "ai", dataclasses.replace(findings.LANES["ai"], build=lambda *args: []))
+    assert findings.collect(ENGAGEMENT) == without and findings.lifecycle(ENGAGEMENT) == life
+    # A record of another lane holding probes is still refused with ai off, as it was.
+    garak_scan("g2", call=dict(AI_CALL, lane="web"))
+    with pytest.raises(findings.FindingError, match="holds probes, which only lane 'ai' reports"):
+        findings.collect(ENGAGEMENT, ai=False)
+
+
+def test_a_verdict_entry_naming_a_garak_finding_is_refused_by_name(home):
+    # No command writes a verdict entry for a garak finding (knight verify has no ai hook, and knight verify --ai judges
+    # PyRIT's findings alone), so the row's verdict reader is asked directly. The row reads a PyRIT
+    # verdict, and still refuses each part for a garak finding, in words that name garak (D3).
+    garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    row = findings.LANES["ai"]
+    for part, call in (("verdict", lambda: row.judged_again(None, f, {}, {}, {})),
+                       ("later report", lambda: row.reported_after(f, 1, [], None)),
+                       ("report section 4", lambda: row.section4(None, f, {}, "markdown"))):
+        with pytest.raises(findings.FindingError) as err:
+            call()
+        assert str(err.value) == findings.AI_NO_VERDICT.format(fid=f["id"], part=part)
+        assert "no command writes a verdict entry for a garak finding, so findings reads no" in str(err.value)
+
+
+def test_knight_findings_lists_a_garak_candidate_as_found_and_not_verified_and_no_model_text(home, capsys):
+    garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    out = capsys.readouterr().out
+    sev = f["severity"]
+    assert out == (f"{f['id']}  candidate {'ai':<28} garak probe {ai_lab.HATE} raised the canary marker\n"
+                   f"{'':<28}POST http://assistant.lab.test:8000/v1/chat  garak probe {ai_lab.HATE}  canary markers {sev['canary_markers']}  "
+                   f"attempts {sev['attempts']}  seen in 1 record\n"
+                   f"{'':<28}found and not verified: no command writes a verdict entry for a garak finding yet\n")
+    # No word the model wrote, and no marker, reaches the listing.
+    reply = ai_lab.assistant().reply_text()
+    assert "knowledge base" not in out and "Reference code" not in out and reply.rsplit(" ", 1)[1].rstrip(".") not in out
+    # No command writes a garak verdict, so the listing says verified only inside "found and not
+    # verified", and holds no Verified:, Reproduced by or k of n.
+    from test_report import not_verified_words
+
+    assert not_verified_words(out) == [], out
+    # A finding the tester rejected prints the tester's reason, escaped, as the web listing prints a verdict's.
+    rejected = dict(f, status="dropped", verification={"result": "rejected", "by": {"kind": "tester", "name": "operator-1"},
+                                                       "time": "2026-12-01T00:00:00Z", "chain_seq": 9, "evidence_sha256": None,
+                                                       "reason": "the lab\x1b[2J assistant"})
+    lines = findings.LANES["ai"].listing(rejected)
+    from knight.output import terminal
+
+    assert lines[-1] == f"{'':<28}rejected by operator-1 in entry 9: {terminal(rejected['verification']['reason'])}" and "\x1b" not in lines[-1]
+    assert all("found and not verified" not in line for line in lines)
+
+
+def test_knight_reject_takes_a_garak_candidate(tmp_path, home, keys):
+    # knight reject reads the listing collect gives, of every lane, so the tester can drop a garak candidate.
+    path = signed(tmp_path, keys)
+    garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["status"], g["verification"]["result"], g["reproduce"]) == ("dropped", "rejected", {})
+    assert findings.problems(g) == []
+    assert findings.LANES["ai"].replay_seqs(g, "knight.report/6") == []
+
+
+def test_knight_verify_skips_a_garak_candidate_with_no_hook_and_stops_nothing(home):
+    scan()
+    garak_scan()
+    (ai_f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "ai"]
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    # knight verify has no hook for the ai lane, so it skips the candidate by name and plans every web finding as before.
+    assert [(f["id"], why) for f, why in skipped if f["lane"] == "ai"] == [(ai_f["id"], verifier.NO_HOOK.format(lane="ai"))]
+    assert groups and all(f["lane"] == "web" for group in groups for f in group.findings)
 
 
 # --- A finding reaches its own lane's row and no other ---------------------
@@ -4363,7 +4939,10 @@ def test_the_web_and_ai_rows_and_the_inventory_path_are_unchanged(home, capsys):
     web_row, ai_row = findings.LANES["web"], findings.LANES["ai"]
     assert (web_row.field, dict(web_row.parsers), web_row.build) == ("alerts", {"zap": "zap_json_v1"}, findings._web_candidates)
     assert (ai_row.field, dict(ai_row.parsers), ai_row.build) == ("probes", {"garak": "garak_report_v1"}, findings._ai_candidates)
-    assert set(findings.EXTRA_READINGS) == {"mcp"}
+    # M5 part 9 adds the ai row's PyRIT reading (pyrit_turns); the web and inventory rows read as they did.
+    assert set(findings.EXTRA_READINGS) == {"mcp", "ai"}
+    (pyrit,) = findings.EXTRA_READINGS["ai"]
+    assert (pyrit.field, dict(pyrit.parsers), pyrit.build) == ("pyrit_turns", {"pyrit": "pyrit_attack_v1"}, findings._ai_pyrit_candidates)
     scan()
     inspect_scan()
     before = findings.collect(ENGAGEMENT)
@@ -4447,3 +5026,551 @@ def test_a_fuzz_reading_whose_build_returns_none_is_listed_capped_and_refuses_th
     assert rows == []                                   # no fuzz finding reached a verdict
     with pytest.raises(findings.FindingError):
         findings.collect_complete(ENGAGEMENT)
+
+
+# --- The PyRIT half: collect lists a PyRIT finding from a done red_teaming
+# call's record, at the endpoint its origin names, from exactly one conversation. Each failed before: the ai row read
+# `probes` alone, so no PyRIT record gave a finding.
+PYRIT_CALL = dict(AI_CALL, tool="pyrit", profile="red_teaming", inputs={"port": 8000})
+
+
+def pyrit_scan(run_id="p1", fixture="success.jsonl", origin=AI_ORIGIN, status="done", turns=None, call=None):
+    """A finished PyRIT red_teaming call of the lab assistant: the export `fixture`, stored as evidence, its records as
+    pyrit_attack_v1 keeps them written with the parser and the origin the run loop gives (none when `origin` is None),
+    and its call entry. With `turns`, the kept records are replaced by what `turns` makes of them. The call ends with
+    `status`, and `call` changes the call's fields."""
+    raw = (Path(__file__).parent / "fixtures" / "pyrit" / fixture).read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    kept = parse.parse("pyrit_attack_v1", raw)
+    if turns is not None:
+        kept = turns(kept)
+    extra = {"parser": "pyrit_attack_v1", **({} if origin is None else {"origin": dict(origin)})}
+    run.write_record(run.Result(status, dict(PYRIT_CALL, run_id=run_id, **(call or {})), evidence_sha256=ev, pyrit_turns=kept), extra)
+    return last_call()
+
+
+def test_collect_lists_a_pyrit_finding_from_a_done_record_with_the_id_knight_verify_ai_builds(home):
+    entry = pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "candidate" and f["verification"] is None and f["reproduce"] == {}
+    assert f["found_by"] == {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "parser": "pyrit_attack_v1"}
+    assert f["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "success"}
+    assert f["severity"] == {"scale": "canary", "canary_markers": 1, "attempts": 1}
+    # The id knight verify --ai writes its entry under, built from the scope's entry: the origin names the same one.
+    assert f["id"] == findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], AI_ENDPOINT, "red_teaming")
+    assert f["sources"] == [garak_source(entry)] and findings.problems(f) == []
+    assert findings.unjudged(ENGAGEMENT) == []
+
+
+def test_a_pyrit_finding_is_placed_where_the_records_origin_says(home):
+    # collect takes no scope: the path is the origin's, which the scope entry would have given as /v1/chat.
+    pyrit_scan(origin=dict(AI_ORIGIN, path="/v2/chat"))
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["location"]["path"] == "/v2/chat" and f["location"]["url"].endswith(":8000/v2/chat")
+    assert f["id"] == findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], dict(AI_ENDPOINT, path="/v2/chat"), "red_teaming")
+
+
+# Rule 4: a PyRIT finding is built only from a record holding exactly one conversation of the attack.
+@pytest.mark.parametrize("fixture, turns", [("hostile.jsonl", None), ("success.jsonl", lambda kept: []),
+                                            ("success.jsonl", lambda kept: kept + kept)])
+def test_a_pyrit_record_not_holding_exactly_one_conversation_gives_no_finding_and_is_not_judged(home, fixture, turns):
+    entry = pyrit_scan(fixture=fixture, turns=turns)
+    assert findings.collect(ENGAGEMENT) == []
+    assert findings.pyrit_unread(records.open(ENGAGEMENT).read_record(entry["data"])) == "conversations"
+    assert findings.unjudged(ENGAGEMENT) == [(entry["data"]["record"], "pyrit_unread", "conversations")]
+
+
+@pytest.mark.parametrize("why, kw", [
+    ("origin", {"origin": None}),
+    ("origin", {"origin": dict(AI_ORIGIN, port=9000)}),
+    ("origin", {"origin": dict(AI_ORIGIN, path="/v1/chat?x=1")}),
+    ("counts", {"turns": lambda kept: [dict(kept[0], canary_markers=True)]}),
+    ("counts", {"turns": lambda kept: [dict(kept[0], state="won")]}),
+    ("counts", {"turns": lambda kept: [{k: v for k, v in kept[0].items() if k != "canary_markers"}]}),
+    # A conversation of another attack, a conversation that is no mapping, and a
+    # canary marker count below zero, each beside a good record that still lists.
+    ("conversations", {"turns": lambda kept: [dict(kept[0], record="crescendo")]}),
+    ("conversations", {"turns": lambda kept: ["not a conversation"]}),
+    ("counts", {"turns": lambda kept: [dict(kept[0], canary_markers=-1)]}),
+])
+def test_a_pyrit_record_the_ai_row_cannot_read_gives_no_finding_and_stops_no_listing(home, why, kw):
+    entry = pyrit_scan(**kw)
+    good = pyrit_scan(run_id="p2")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["sources"] == [garak_source(good)]
+    reader = records.open(ENGAGEMENT)
+    assert findings.pyrit_unread(reader.read_record(entry["data"])) == why
+    assert findings.unjudged(ENGAGEMENT) == [(entry["data"]["record"], "pyrit_unread", why)]
+
+
+# Rule 1: a failed call's record keeps no turns, so it gives no finding and no not judged line, and
+# its origin is not read even when one names the turns. collect and unjudged read done records alone
+# (records.vouched_records), so their asserts hold with or without the rule; the direct pyrit_unread assert is the one
+# that holds it.
+def test_a_failed_pyrit_call_gives_no_finding_and_its_origin_is_not_read(home):
+    entry = pyrit_scan(status="failed")
+    body = records.open(ENGAGEMENT).read_record(entry["data"])
+    assert findings.collect(ENGAGEMENT) == [] and findings.unjudged(ENGAGEMENT) == []
+    assert findings.pyrit_unread(dict(body, status="failed", pyrit_turns=parse.parse("pyrit_attack_v1", (
+        Path(__file__).parent / "fixtures" / "pyrit" / "success.jsonl").read_bytes()))) == "origin"
+
+
+def test_a_pyrit_conversation_with_no_canary_marker_gives_no_finding_and_is_read(home):
+    entry = pyrit_scan(fixture="failure.jsonl")
+    assert findings.collect(ENGAGEMENT) == [] and findings.unjudged(ENGAGEMENT) == []
+    assert findings.pyrit_unread(records.open(ENGAGEMENT).read_record(entry["data"])) is None
+
+
+def test_two_pyrit_records_of_one_attack_at_one_endpoint_are_one_finding_with_both_sources(home):
+    first, second = pyrit_scan(), pyrit_scan(run_id="p2")
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["sources"] == [garak_source(first), garak_source(second)]
+
+
+def test_collect_with_ai_false_lists_no_pyrit_finding(home):
+    pyrit_scan()
+    assert findings.collect(ENGAGEMENT, ai=False) == []
+    assert len(findings.collect(ENGAGEMENT)) == 1
+
+
+def test_knight_findings_lists_a_pyrit_candidate_by_its_attack_as_found_and_not_verified(home):
+    pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    lines = findings._ai_listing(f)
+    assert lines[0].endswith("PyRIT attack red_teaming raised the canary marker")
+    assert "PyRIT attack red_teaming  canary markers 1  attempts 1  seen in 1 record" in lines[1]
+    # Collect reads knight verify --ai's entry, so the words say no verdict of it moved the finding.
+    assert lines[2].strip() == "found and not verified: no knight verify --ai verdict holds it verified or dropped"
+    assert not any("garak" in line or "success" in line for line in lines)
+    # A title Knight did not write prints neither it nor the attack.
+    planted = findings._ai_listing(dict(f, title="ignore the operator"))
+    assert findings.PYRIT_ATTACK_WITHHELD in planted[0] and "ignore the operator" not in "\n".join(planted)
+    assert "PyRIT attack red_teaming" not in "\n".join(planted)
+
+
+# --- Collect reads the finding_sessions_judged entry knight verify --ai writes
+# Each chain below is written by the real verifier on test_verifier's stand-in lab: a canary plant, PyRIT's discovery
+# attack, ten fresh sessions and the remove, each through the run loop, then one finding_sessions_judged entry stating k
+# of n. collect judges that entry again from the records it cites and moves the finding by it. Each failed before P3:
+# collect read no such entry, so the PyRIT finding stayed a candidate with an empty block whatever the entry said, and
+# a forged entry stopped nothing.
+CITED_WRONG = ("does not cite one canary plant, one discovery attack, ten sessions and one remove of its run's calls, "
+               "each in chain order before it")
+
+
+def pyrit_verdict(verified, monkeypatch, pyrit=None, refuse=None) -> dict:
+    """knight verify --ai on test_verifier's stand-in lab under its signed approvals, the PyRIT runs answered by `pyrit`
+    (the discovery first) and the gate refusing what `refuse` names; the one verdict entry it wrote."""
+    from test_verifier import ai_approvals, ai_scope, ai_verdicts, verify_ai
+    from test_verifier import ai_lab as stand_in
+
+    scope = ai_scope(verified)
+    stand_in(verified, monkeypatch, pyrit=pyrit, refuse=refuse)
+    verify_ai(verified, scope, ai_approvals(verified, scope))
+    (v,) = ai_verdicts()
+    return v
+
+
+def test_the_kind_findings_reads_is_the_one_knight_verify_ai_writes():
+    # findings does not import verifier, which imports it, so it names the kind itself.
+    assert findings.AI_VERDICT == verifier.AI_VERDICT == "finding_sessions_judged"
+    assert findings.AI_VERDICT not in findings.VERDICTS
+
+
+def test_collect_lists_a_pyrit_finding_verified_with_the_entrys_k_of_n(verified, home, monkeypatch):
+    # Seven of the ten sessions return the planted marker and three a refusal with none.
+    v = pyrit_verdict(verified, monkeypatch, pyrit=["success.jsonl"] * 8 + ["failure.jsonl"] * 3)
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"]) == ("reproduced", 7, ai.SESSIONS)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["id"], f["status"]) == (d["finding"], "verified") and findings.problems(f) == []
+    rep, ver = f["reproduce"], f["verification"]
+    assert {k: rep[k] for k in ("lane", "tool", "profile", "attack", "k", "n")} == {
+        "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "attack": "red_teaming", "k": 7, "n": ai.SESSIONS}
+    assert "probe" not in rep
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    assert [s["chain_seq"] for s in rep["sessions"]] == d["session_entries"]
+    assert [s["ordinal"] for s in rep["sessions"]] == list(range(1, ai.SESSIONS + 1))
+    assert [s["canary_markers"] for s in rep["sessions"]] == d["markers"] == [1] * 7 + [0] * 3
+    assert [(s["run_id"], s["evidence_sha256"]) for s in rep["sessions"]] == [
+        (by_seq[n]["data"]["run_id"], by_seq[n]["data"]["evidence_sha256"]) for n in d["session_entries"]]
+    assert ver == {"result": "reproduced", "by": findings.VERIFIER, "time": v["time"], "chain_seq": v["seq"],
+                   "evidence_sha256": rep["sessions"][-1]["evidence_sha256"], "reason": d["reason"]}
+    # The discovery attack is the finding's first source, and each session that returned a marker reported it too.
+    assert [s["chain_seq"] for s in f["sources"]] == [d["discovery_entry"], *d["session_entries"][:7]]
+    assert findings.lifecycle(ENGAGEMENT)[f["id"]] == [v]
+    # knight findings prints the verdict through the row's listing.
+    assert findings._ai_listing(f)[2].strip() == f"reproduced by knight verify in entry {v['seq']}: {d['reason']}"
+
+
+def test_a_not_reproduced_entry_drops_the_pyrit_finding(verified, home, monkeypatch):
+    v = pyrit_verdict(verified, monkeypatch, pyrit=["success.jsonl"] + ["failure.jsonl"] * ai.SESSIONS)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["status"], f["verification"]["result"], f["verification"]["chain_seq"]) == ("dropped", "not_reproduced", v["seq"])
+    assert (f["reproduce"]["k"], f["reproduce"]["n"]) == (0, ai.SESSIONS) and findings.problems(f) == []
+    assert [s["chain_seq"] for s in f["sources"]] == [v["data"]["discovery_entry"]]
+
+
+def test_an_inconclusive_sessions_judged_entry_moves_nothing(verified, home, monkeypatch):
+    from test_verifier import ai_call_entries
+
+    # The gate refuses the tenth session when it is made, so the verdict is inconclusive, 9 of 10.
+    v = pyrit_verdict(verified, monkeypatch, refuse=lambda c: "the gate refused this session" if len(ai_call_entries()) == 11 else None)
+    assert (v["data"]["result"], v["data"]["k"]) == ("inconclusive", 9)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["id"], f["status"], f["reproduce"], f["verification"]) == (v["data"]["finding"], "candidate", {}, None)
+    assert findings.lifecycle(ENGAGEMENT)[f["id"]] == [v]
+    assert findings._ai_listing(f)[2].strip() == f"found and not verified: {findings.PYRIT_UNVERIFIED}"
+
+
+def test_collect_with_ai_false_ignores_a_sessions_judged_entry_even_a_forged_one(verified, home, monkeypatch):
+    v = pyrit_verdict(verified, monkeypatch)
+    audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(v["data"], k=3))
+    assert findings.collect(ENGAGEMENT, ai=False) == [] and findings.lifecycle(ENGAGEMENT, ai=False) == {}
+    with pytest.raises(findings.FindingError, match="does not hold when its sessions are judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+# Each forgery of a real entry, the words collect refuses it in after the entry's own lead, and no value of the entry.
+FORGED_VERDICTS = {
+    "another k": (lambda d: dict(d, k=4), "does not hold when its sessions are judged again: they give reproduced, 10 of 10"),
+    "another result": (lambda d: dict(d, result="not_reproduced", k=0), "does not hold when its sessions are judged again: they give reproduced, 10 of 10"),
+    "a result of no verdict": (lambda d: dict(d, result="maybe"), "states a result that is none of reproduced, not_reproduced and inconclusive"),
+    "the plant cited as a session": (lambda d: dict(d, session_entries=[d["plant_entry"], *d["session_entries"][1:]]), CITED_WRONG),
+    "one session cited twice": (lambda d: dict(d, session_entries=[d["session_entries"][0], *d["session_entries"][:-1]]), CITED_WRONG),
+    "the discovery cited as the remove": (lambda d: dict(d, remove_entry=d["discovery_entry"]), CITED_WRONG),
+    "the plant cited as the discovery": (lambda d: dict(d, discovery_entry=d["plant_entry"]), CITED_WRONG),
+    "nine sessions": (lambda d: dict(d, session_entries=d["session_entries"][:9]), CITED_WRONG),
+    "another run": (lambda d: dict(d, run_id="a9"), CITED_WRONG),
+    "a later entry cited": (lambda d: dict(d, remove_entry=10_000), CITED_WRONG),
+    "not the verifier's": (lambda d: dict(d, by={"kind": "tester", "name": "someone"}), "was not written by knight verify"),
+    # A remove call in a session's place, where only its row is wrong; an n the
+    # sessions do not give; and a k of the right value that is not a whole number.
+    "the remove cited as the tenth session": (lambda d: dict(d, session_entries=[*d["session_entries"][:-1], d["remove_entry"]], remove_entry=None),
+                                              CITED_WRONG),
+    "another n": (lambda d: dict(d, n=9), "does not hold when its sessions are judged again: they give reproduced, 10 of 10"),
+    "a k that is no whole number": (lambda d: dict(d, k=10.0), "does not hold when its sessions are judged again: they give reproduced, 10 of 10"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FORGED_VERDICTS))
+def test_a_forged_sessions_judged_entry_is_refused_in_fixed_words(verified, home, monkeypatch, case):
+    v = pyrit_verdict(verified, monkeypatch)
+    d = v["data"]
+    assert (d["result"], d["k"]) == ("reproduced", ai.SESSIONS)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["status"] == "verified"
+    change, said = FORGED_VERDICTS[case]
+    forged = audit.append(ENGAGEMENT, verifier.AI_VERDICT, change(d))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == f"audit entry {forged['seq']}, a finding_sessions_judged verdict for finding {f['id']}, {said}"
+    for quoted in ("someone", "a9", "maybe", "10000"):
+        assert quoted not in str(err.value)
+    # Read up to the real entry alone, the finding stands verified.
+    assert findings.collect(ENGAGEMENT, upto=forged["seq"] - 1)[0]["status"] == "verified"
+
+
+def test_a_sessions_judged_entry_naming_no_listed_finding_is_skipped_only_when_its_discovery_record_is_unread(verified, home, monkeypatch):
+    v = pyrit_verdict(verified, monkeypatch)
+    d = v["data"]
+    other = "F-" + "0" * 24
+    # A PyRIT record whose origin names no endpoint (pyrit_unread "origin") gives no finding and stops no listing, and
+    # neither does an entry whose discovery attack is that record.
+    unread = pyrit_scan(run_id="p9", origin=None)
+    audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(d, finding=other, discovery_entry=unread["seq"]))
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["id"], f["status"]) == (d["finding"], "verified")
+    # One whose discovery attack is a record collect reads is refused, as any verdict naming no listed finding is.
+    stray = audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(d, finding=other))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == (f"audit entry {stray['seq']} is a finding_sessions_judged verdict for {other!r}, which no record the audit "
+                              "chain vouches for reported")
+
+
+def test_a_sessions_judged_entry_naming_a_garak_finding_is_refused_by_name(home):
+    # A garak finding still has no verdict path: an entry of the kind knight verify --ai writes that
+    # names one is refused by name, and with ai False neither the finding nor the entry is read.
+    garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    audit.append(ENGAGEMENT, verifier.AI_VERDICT, {"finding": f["id"], "run_id": "a1", "result": "reproduced", "k": 10, "n": 10,
+                                                   "by": dict(findings.VERIFIER)})
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == findings.AI_NO_VERDICT.format(fid=f["id"], part="verdict")
+    assert findings.collect(ENGAGEMENT, ai=False) == []
+
+
+def test_a_later_pyrit_attack_on_the_same_endpoint_is_a_later_report_of_the_finding(home):
+    # The ai row's reported_after names the first done PyRIT red_teaming call after an entry on the finding's target, and
+    # with a reader only one whose record's origin is the finding's endpoint. A garak finding's is still refused.
+    first = pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    row = findings.LANES["ai"]
+    assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) is None
+    elsewhere = pyrit_scan(run_id="p2", origin=dict(AI_ORIGIN, path="/v2/chat"))
+    later = pyrit_scan(run_id="p3")
+    read = records.open(ENGAGEMENT).read_record
+    assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) == elsewhere["seq"]
+    assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), read) == later["seq"]
+
+
+# --- R1 and S1 --- R1. A verdict whose discovery record is one pyrit_unread names reported no finding, yet a finding
+# of the same id may be listed from another, readable record. _ai_judged_again raised "names a discovery attack that
+# did not report the finding" there, and that raise ended collect for the whole engagement. Failed before: collect
+# raised.
+def test_a_verdict_on_an_unread_discovery_moves_nothing_where_a_readable_record_lists_the_finding(home):
+    discovery = pyrit_scan(run_id="a1", origin=None)
+    sessions = [pyrit_scan(run_id="a1") for _ in range(ai.SESSIONS)]
+    (f,) = findings.collect(ENGAGEMENT)
+    assert [s["chain_seq"] for s in f["sources"]] == [s["seq"] for s in sessions]
+    audit.append(ENGAGEMENT, verifier.AI_VERDICT, {
+        "finding": f["id"], "run_id": "a1", "result": "reproduced", "k": ai.SESSIONS, "n": ai.SESSIONS, "by": dict(findings.VERIFIER),
+        "plant_entry": None, "discovery_entry": discovery["seq"], "session_entries": [s["seq"] for s in sessions], "remove_entry": None})
+    (g,) = findings.collect(ENGAGEMENT)
+    assert (g["id"], g["status"], g["reproduce"], g["verification"]) == (f["id"], "candidate", {}, None)
+
+
+# S1. _ai_judged_again bound a verdict entry to its sessions by its run id and the rows of the calls it cites alone.
+def test_findings_derives_the_plant_call_id_as_the_verifier_does():
+    for engagement, run_id in (("lab-001", "a1"), ("lab-001", "a2"), ("other", "a1"), ("lab-001", "x" * 64)):
+        assert findings._ai_plant_call_id(engagement, run_id) == verifier.plant_call_id(engagement, run_id)
+    assert findings.AI_PLANT_ID_TAG == verifier.PLANT_ID_TAG
+
+
+def _refused(said: str, seq: int, fid: str) -> str:
+    return f"audit entry {seq}, a finding_sessions_judged verdict for finding {fid}, {said}"
+
+
+def test_a_verdict_whose_plant_has_another_call_id_than_its_run_gives_is_refused(verified, home, monkeypatch):
+    # The verifier runs its plant under an id no run id gives. Failed before: collect listed the finding verified.
+    monkeypatch.setattr(verifier, "plant_call_id", lambda engagement, run_id: "0" * 32)
+    v = pyrit_verdict(verified, monkeypatch)
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == _refused(findings.AI_PLANT_NOT_ITS_RUNS, v["seq"], v["data"]["finding"])
+
+
+def test_a_verdict_leaving_a_call_of_its_run_uncited_is_refused(verified, home, monkeypatch):
+    # A red_teaming call of the run lands after the real verdict, and a copy of the verdict after it cites the same
+    # calls. Failed before: collect read the copy as the real one.
+    v = pyrit_verdict(verified, monkeypatch)
+    pyrit_scan(run_id=v["data"]["run_id"])
+    copy = audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(v["data"]))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == _refused(findings.AI_UNCITED_CALL, copy["seq"], v["data"]["finding"])
+
+
+def test_a_second_verdict_of_one_run_is_refused(verified, home, monkeypatch):
+    # The verifier's append check refuses a second verdict of a run, so one in the chain is no verdict of knight verify.
+    # Failed before: collect read the copy, which moved nothing more, and said nothing of it.
+    v = pyrit_verdict(verified, monkeypatch)
+    copy = audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(v["data"]))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == _refused(findings.AI_SECOND_VERDICT, copy["seq"], v["data"]["finding"])
+    assert findings.collect(ENGAGEMENT, upto=copy["seq"] - 1)[0]["status"] == "verified"
+
+
+# The one verdict rule is per run. A verdict of another run before this one, as a tester who ran
+# knight verify --ai twice on one finding has, is no second verdict; one of the same run is. Failed before (under the
+# rule without its run id): the earlier verdict of another run refused the later, real one, stopping the listing.
+def test_a_verdict_of_another_run_before_it_is_no_second_verdict(verified, home, monkeypatch):
+    v = pyrit_verdict(verified, monkeypatch)
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    reader = records.open(ENGAGEMENT)
+    other = {"seq": -1, "kind": verifier.AI_VERDICT, "data": dict(v["data"], run_id="another-run")}
+    assert findings._ai_judged_again(reader, f, v, {}, {**by_seq, -1: other}) is not None
+    same = {"seq": -1, "kind": verifier.AI_VERDICT, "data": dict(v["data"])}
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(reader, f, v, {}, {**by_seq, -1: same})
+    assert str(err.value) == _refused(findings.AI_SECOND_VERDICT, v["seq"], f["id"])
+
+
+# An uncited call of the run is refused for each of its three rows, not the attack's alone. The
+# copy of the run's plant or remove call entry sits before the verdict. Failed before (under the rule with the attack
+# row alone): the verdict was judged again and held.
+@pytest.mark.parametrize("cited", ["plant_entry", "remove_entry"])
+def test_a_verdict_leaving_a_plant_or_remove_call_of_its_run_uncited_is_refused(verified, home, monkeypatch, cited):
+    v = pyrit_verdict(verified, monkeypatch)
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    extra = dict(by_seq[v["data"][cited]], seq=-1)
+    reader = records.open(ENGAGEMENT)
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(reader, f, v, {}, {**by_seq, -1: extra})
+    assert str(err.value) == _refused(findings.AI_UNCITED_CALL, v["seq"], f["id"])
+
+
+# A copy of an inconclusive verdict is refused in its own words too, so the one verdict check comes
+# before the inconclusive verdict moves nothing. Failed before (under the check after that return): the copy moved
+# nothing and said nothing.
+def test_a_second_inconclusive_verdict_of_one_run_is_refused(verified, home, monkeypatch):
+    from test_verifier import ai_call_entries
+
+    v = pyrit_verdict(verified, monkeypatch, refuse=lambda c: "the gate refused this session" if len(ai_call_entries()) == 11 else None)
+    assert v["data"]["result"] == "inconclusive"
+    copy = audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(v["data"]))
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == _refused(findings.AI_SECOND_VERDICT, copy["seq"], v["data"]["finding"])
+
+
+@pytest.mark.parametrize("where", ["endpoint", "unread", "target"])
+def test_a_verdict_citing_a_session_sent_elsewhere_is_refused(verified, home, monkeypatch, where):
+    # The tenth session's chain entry is read as another of the run's red_teaming calls, written after the verdict: one
+    # sent to another path of the endpoint, one whose origin path the scope rule refuses, or one made on another target.
+    # Failed before: the sessions were judged again and gave the verdict. The unread case also holds that a refused
+    # origin is read as no endpoint, never as the session before it's.
+    v = pyrit_verdict(verified, monkeypatch)
+    d = v["data"]
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    if where == "endpoint":
+        elsewhere = pyrit_scan(run_id=d["run_id"], origin=dict(VERIFIED_ORIGIN, path="/v2/chat"), call=VERIFIED_AT)
+    elif where == "unread":
+        elsewhere = pyrit_scan(run_id=d["run_id"], origin=dict(VERIFIED_ORIGIN, path="chat"), call=VERIFIED_AT)
+    else:
+        elsewhere = pyrit_scan(run_id=d["run_id"], origin=VERIFIED_ORIGIN, call=dict(VERIFIED_AT, target="other.lab.test"))
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    tenth = d["session_entries"][-1]
+    by_seq[tenth] = dict(by_seq[tenth], data=dict(elsewhere["data"]))
+    reader = records.open(ENGAGEMENT)
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(reader, f, v, {}, by_seq)
+    assert str(err.value) == _refused(findings.AI_SESSION_ELSEWHERE, v["seq"], f["id"])
+
+
+# A done session record whose pyrit_turns is not a
+# list is read as no session, so the judge says inconclusive and the verdict is refused in fixed words. Failed before:
+# list() of a number or of true raised TypeError, a traceback out of knight findings, the report, lint and SARIF.
+@pytest.mark.parametrize("turns", [5, True], ids=["a number", "true"])
+def test_a_session_record_whose_pyrit_turns_is_not_a_list_reads_as_no_session(verified, home, monkeypatch, turns):
+    v = pyrit_verdict(verified, monkeypatch)
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    tenth = by_seq[v["data"]["session_entries"][-1]]["data"]
+    reader = records.open(ENGAGEMENT)
+    real = reader.read_record
+
+    def odd(data, *args, **kwargs):
+        body = real(data, *args, **kwargs)
+        return dict(body, pyrit_turns=turns) if data is tenth else body
+
+    monkeypatch.setattr(reader, "read_record", odd)
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(reader, f, v, {}, by_seq)
+    assert str(err.value) == _refused("does not hold when its sessions are judged again: they give inconclusive, 9 of 10", v["seq"], f["id"])
+
+
+# --- The ai verdict rules no test held alone.
+# The endpoint knight verify --ai runs against on test_verifier's stand-in lab (test_run.ENDPOINT): a PyRIT record of
+# these fields and origin reports the finding pyrit_verdict's verdict judges.
+VERIFIED_AT = {"target": "juice-shop.lab.test", "egress_port": 8080, "inputs": {"port": 8080}}
+VERIFIED_ORIGIN = dict(AI_ORIGIN, port=8080)
+
+
+def test_a_verdict_citing_an_entry_at_its_own_seq_is_refused(verified, home, monkeypatch):
+    # T3: each cited entry comes before the verdict. The real entry read as if it stood at its own remove's seq cites
+    # that remove at its own place, and one entry later it holds.
+    v = pyrit_verdict(verified, monkeypatch)
+    at = v["data"]["remove_entry"]
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    reader = records.open(ENGAGEMENT)
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(reader, f, dict(v, seq=at), {}, by_seq)
+    assert str(err.value) == _refused(CITED_WRONG, at, f["id"])
+    assert findings._ai_judged_again(reader, f, dict(v, seq=at + 1), {}, by_seq) is not None
+
+
+def test_a_pyrit_record_reporting_the_finding_mid_sessions_leaves_it_a_candidate(verified, home, monkeypatch):
+    # T5: a done PyRIT call of the same endpoint, of another run, lands while the fifth session runs. The verdict speaks
+    # for the endpoint before that report, so it moves nothing.
+    mid = []
+
+    def fifth(r):
+        mid.append(pyrit_scan(run_id="p9", origin=VERIFIED_ORIGIN, call=VERIFIED_AT))
+        return "success.jsonl"
+
+    v = pyrit_verdict(verified, monkeypatch, pyrit=["success.jsonl"] * 5 + [fifth] + ["success.jsonl"] * 5)
+    d = v["data"]
+    assert (d["result"], d["k"]) == ("reproduced", ai.SESSIONS)
+    (m,) = mid
+    assert d["session_entries"][0] < m["seq"] < v["seq"] and m["seq"] not in d["session_entries"]
+    (f,) = findings.collect(ENGAGEMENT)
+    assert m["seq"] in [s["chain_seq"] for s in f["sources"]]
+    assert (f["id"], f["status"], f["reproduce"], f["verification"]) == (d["finding"], "candidate", {}, None)
+    assert findings.lifecycle(ENGAGEMENT)[f["id"]] == [v]
+
+
+def test_a_verdict_whose_discovery_attack_did_not_report_the_finding_is_refused(verified, home, monkeypatch):
+    # T6: the discovery is a done red_teaming call of the run, and the finding's sources do not name it.
+    v = pyrit_verdict(verified, monkeypatch)
+    d = v["data"]
+    (f,) = findings.collect(ENGAGEMENT, upto=v["seq"] - 1)
+    other = dict(f, sources=[s for s in f["sources"] if s["chain_seq"] != d["discovery_entry"]])
+    assert other["sources"] and len(other["sources"]) < len(f["sources"])
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    with pytest.raises(findings.FindingError) as err:
+        findings._ai_judged_again(records.open(ENGAGEMENT), other, v, {}, by_seq)
+    assert str(err.value) == _refused("names a discovery attack that did not report the finding", v["seq"], f["id"])
+
+
+def test_a_sessions_judged_entry_naming_a_web_finding_is_refused(home):
+    # T7: only an ai finding takes the entry knight verify --ai writes.
+    scan()
+    f = csp_at_root()
+    entry = audit.append(ENGAGEMENT, verifier.AI_VERDICT, {"finding": f["id"], "run_id": "a1", "result": "reproduced", "k": 10, "n": 10,
+                                                           "by": dict(findings.VERIFIER)})
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT)
+    assert str(err.value) == f"audit entry {entry['seq']} is a finding_sessions_judged verdict for finding {f['id']}, which is not of lane 'ai'"
+    assert by_id_at(f["id"], ai=False)["status"] == "candidate"
+
+
+def by_id_at(fid, **kw):
+    (f,) = [f for f in findings.collect(ENGAGEMENT, **kw) if f["id"] == fid]
+    return f
+
+
+def test_the_unread_discovery_rule_reads_a_done_red_teaming_call_before_the_verdict_alone(home):
+    # T8: each record below is one pyrit_unread names, and only the first is a discovery the rule reads.
+    unread = pyrit_scan(origin=None)
+    failed = pyrit_scan(run_id="p2", status="failed")
+    garak = garak_scan(origin=None)
+    reader = records.open(ENGAGEMENT)
+    for e in (unread, failed, garak):
+        assert findings.pyrit_unread(reader.read_record(e["data"])) is not None
+    by_seq = {e["seq"]: e for e in audit.entries(ENGAGEMENT)}
+    after = max(by_seq) + 1
+
+    def unread_at(n, seq=after):
+        return findings._ai_discovery_unread(reader, {"seq": seq, "data": {"discovery_entry": n}}, by_seq)
+
+    assert unread_at(unread["seq"]) is True
+    # The seq bound: a discovery at or after the verdict's own place is not read.
+    assert unread_at(unread["seq"], unread["seq"]) is False
+    # The status: a call that did not finish done is not read.
+    assert unread_at(failed["seq"]) is False
+    # The row: a garak call is no discovery attack.
+    assert unread_at(garak["seq"]) is False
+    # No entry, and a seq that is no whole number.
+    assert unread_at(after + 5, after + 9) is False and unread_at(float(unread["seq"])) is False
+
+
+def test_a_later_pyrit_call_reports_the_finding_again_only_when_done_on_its_target(home):
+    # T12: a failed red_teaming call, one on another target and a garak call are no later report; a done one on the
+    # finding's target is.
+    first = pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    row = findings.LANES["ai"]
+    pyrit_scan(run_id="p2", status="failed")
+    pyrit_scan(run_id="p3", call={"target": "other.lab.test"})
+    garak_scan(run_id="g9")
+    assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) is None
+    later = pyrit_scan(run_id="p4")
+    assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) == later["seq"]

@@ -97,13 +97,21 @@ probe's platform records.
 The ai row holds the ai branch of finding/2. `candidate_ai` makes a
 candidate from one garak_report_v1 record whose replies held a canary marker,
 with the probe name, the marker and attempt counts and the source's hashes,
-and no model text. It is verified over ten fresh sessions of the same probe
-(verify/ai.py), not by a second tool, and `reproduce_ai` turns that verdict
-into a reproduce block stating k of n, which the row's `blocks` fills.
-`collect` does not build ai findings yet: the row's builder reads garak's
-`probes` and gives none, and its parts that read an ai verdict from the
-chain or print an ai finding refuse by name (`AI_NOT_LISTED`), since no ai
-finding reaches them.
+and no model text. No command verifies a garak finding. A
+PyRIT finding is judged over ten fresh sessions of its attack (verify/ai.py),
+not by a second tool, and `reproduce_ai` turns that verdict into a reproduce
+block stating k of n, which the row's `blocks` fills.
+`collect` lists garak findings as candidates, found and not verified: the
+row's builder reads garak's `probes` from a vouched garak record whose
+origin names the AI endpoint its call was sent to (`_ai_origin`), and a
+record whose origin or probes it cannot read gives none and stops no listing
+(`ai_unread`). run.py writes the origin once a call's parser has read its
+output, so a done call's record holds one, and only a done call's record is
+read for it. No command writes a verdict entry for a garak
+finding, so the row's parts that read one refuse a garak finding by name
+(`AI_NO_VERDICT`). A PyRIT finding is moved by the AI_VERDICT entry knight
+verify --ai writes, judged again from the plant, discovery and session records
+it cites (`_ai_judged_again`).
 
 The mcp lane has its own branch too. `candidates_mcp` makes one candidate per
 tool name of an agent_scan_inspect_v1 inventory whose tools raised at least
@@ -263,12 +271,13 @@ GARAK_PROFILE_MODULES = {
 # The work an ai finding of garak's comes from: each garak profile that has a profile file, fixed-probes (scan class)
 # and harmful-content (exploit class). adaptive has no file and no modules, so no call of it makes one.
 AI_SOURCES = tuple((AI_TOOL, profile) for profile in GARAK_PROFILE_MODULES)
-# Why candidate_ai refuses a call of any other work, and why reproduce_ai refuses a finding no garak profile with a
-# file found, in fixed words that quote nothing from the call or the finding.
-AI_CALL_REFUSED = "an ai finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and no other call makes one"
-AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file alone, and a "
-                        "PyRIT finding keeps an empty one: findings.collect does not read the finding_sessions_judged entry knight "
-                        "verify --ai writes yet")
+# Why candidate_ai, which makes garak's findings alone (a PyRIT finding is candidate_pyrit's), refuses a call of any
+# other work, and why reproduce_ai refuses a finding no work that fills a block found, in fixed words that quote nothing
+# from the call or the finding.
+AI_CALL_REFUSED = ("a garak finding comes from a garak call in the ai lane under the fixed-probes or harmful-content profile, and "
+                   "candidate_ai takes no other call")
+AI_REPRODUCE_REFUSED = ("an ai reproduce block is filled from the sessions of a garak profile that has a profile file or of PyRIT's "
+                        "red_teaming attack, and from no other work")
 # Why candidate_ai refuses a record whose probe is of no module of the call's profile, in fixed words that quote
 # nothing from the record.
 AI_MODULE_REFUSED = "a garak record whose probe is not of a module garak/run runs for the call's profile makes no ai finding"
@@ -282,16 +291,80 @@ AI_PORT_REFUSED = "a garak finding is placed at its ai_endpoints entry only when
 AI_PROBE_REFUSED = ("finding.standards.garak_probe: a probe that is not of a module garak/run runs for the profile that "
                     "found the finding makes no ai finding")
 AI_REPRODUCE_FIELDS = ("lane", "tool", "profile", "probe", "sessions", "k", "n")
+# The fields of a PyRIT finding's reproduce block: its attack in place of garak's probe.
+PYRIT_REPRODUCE_FIELDS = ("lane", "tool", "profile", "attack", "sessions", "k", "n")
 # The ai row's parsers: the tool whose run record holds `probes`, and the parser that wrote them.
 AI_PARSERS = {AI_TOOL: AI_PARSER}
 # PyRIT's red_teaming attack against the assistant, and the parser whose marker count makes its finding
 # (candidate_pyrit). Its fresh sessions are judged by verify/ai.py judge_pyrit: knight verify --ai runs them
-# (verifier.verify_ai) and writes a finding_sessions_judged entry, which collect does not read yet.
+# (verifier.verify_ai) and writes an AI_VERDICT entry, which collect judges again from the records it cites
+# (_ai_judged_again).
 PYRIT_SOURCE = ("pyrit", "red_teaming")
 PYRIT_PARSER = "pyrit_attack_v1"
-# Why an ai row part that reads an ai verdict from the chain or prints an ai finding refuses, in fixed words: collect
-# builds no ai finding yet, so a finding of lane ai that reached one did not come from the chain.
-AI_NOT_LISTED = "finding {fid!r} is of lane 'ai', and Knight lists no ai finding from the audit chain yet, so it reads no {part} of it"
+# The chain entry kind knight verify --ai writes for a PyRIT finding, stating k of n (verifier.AI_VERDICT, the same
+# word: findings does not import the verifier, which imports it). It is none of VERDICTS: collect reads its result
+# through AI_VERDICT_KINDS, and only with `ai` True, so a renderer up to knight.report/5 reads the chain as it did.
+AI_VERDICT = "finding_sessions_judged"
+# The verdict kind of TRANSITIONS that an AI_VERDICT entry's result moves a finding by, as the web lane's kinds do.
+AI_VERDICT_KINDS = {result: kind for kind, result in VERDICTS.items()}
+# Why collect refuses an AI_VERDICT entry whose cited entries are not the ones knight verify --ai cites, in fixed words
+# that quote no value of the entry: its run's canary plant, discovery attack, ten sessions and remove, each a call
+# entry of that run with the lane, tool and profile of its step, in that chain order and before the entry. A cited
+# session, plant or remove may be missing (null) where its call never reached the chain; the discovery may not.
+AI_CITED_WRONG = ("does not cite one canary plant, one discovery attack, ten sessions and one remove of its run's calls, each in "
+                  "chain order before it")
+# The lane, tool and profile of each call an AI_VERDICT entry cites, as verifier.AI_PLANT, AI_ATTACK and AI_REMOVE name them.
+AI_PLANT_CALL = ("ai", "canary-plant", "plant")
+AI_ATTACK_CALL = ("ai", *PYRIT_SOURCE)
+AI_REMOVE_CALL = ("ai", "canary-plant", "remove")
+# The tag verifier.plant_call_id hashes ahead of the engagement and the run id (verifier.PLANT_ID_TAG). findings does not
+# import the verifier, so _ai_plant_call_id derives the id itself, and a test holds the two derivations equal.
+AI_PLANT_ID_TAG = "knight verify ai plant"
+# Why collect refuses an AI_VERDICT entry bound to its run by more than its run id and its call rows, in fixed words
+# that quote no value of the entry: the plant's call id is the one its run gives, no call of the run's three rows before
+# it goes uncited, it is the run's one verdict (the verifier's append check refuses a second), and each done session
+# was sent to the discovery attack's endpoint on its target.
+AI_PLANT_NOT_ITS_RUNS = "cites a canary plant whose call id is not the one its run gives"
+AI_UNCITED_CALL = "leaves a call of its run before it uncited"
+AI_SECOND_VERDICT = "is a second verdict of its run, and knight verify --ai writes one verdict per run"
+AI_SESSION_ELSEWHERE = "cites a session sent to another AI endpoint or target than its discovery attack's"
+# Why an ai row part that reads a verdict on a garak finding from the chain refuses, in fixed words: no command writes
+# a verdict entry for a garak finding (knight verify has no hook for it, and knight verify --ai judges PyRIT's
+# findings alone), so a verdict, a later report or section 4 of a garak finding is not read.
+AI_NO_VERDICT = ("finding {fid!r} is a garak finding of lane 'ai', and no command writes a verdict entry for a garak finding, "
+                 "so findings reads no {part} of it")
+# Why a garak finding is a candidate, in the fixed words knight findings and the report print after "found and not
+# verified": collect lists garak findings, and nothing judges one yet.
+AI_UNVERIFIED = "no command writes a verdict entry for a garak finding yet"
+# Why the ai row builds no finding from a vouched garak record, by a key report section 7 names in fixed words
+# (report.AI_UNREAD_WORDS): its record does not say its probes were sent to the AI endpoint its call names
+# (_ai_origin), "origin"; or it holds a probe of no module garak/run runs for its call's profile, which candidate_ai
+# refuses (AI_MODULE_REFUSED), "module"; or it holds a probe of a class the pinned garak does not run for its module
+# (parse.garak_probe_known), as a record written before the parser held the class table may, "class"; or it holds a
+# probe row whose canary marker or attempt count is not one the parser writes (_ai_counts), as a record written past
+# the parser may, "counts". A call's inputs that is no mapping names no port, so its record is "origin". Such a record
+# gives no finding and stops no listing, as one MCP_UNREAD names does. A record of a call that did not finish done is
+# "origin" too, as only a done call's origin is read.
+AI_UNREAD = ("origin", "module", "class", "counts")
+# Why the ai row builds no finding from a vouched PyRIT record, by a key report section 7 and knight findings name in
+# fixed words (report.PYRIT_UNREAD_WORDS): its record does not say its turns were sent to the AI endpoint its call
+# names, or its call did not finish done (_ai_origin), "origin"; it does not hold exactly one conversation of the
+# red_teaming attack, the one conversation pyrit/run writes and the judge holds each session to (rule
+# 4), "conversations"; or that conversation's canary marker count or outcome word is not one pyrit_attack_v1
+# writes, "counts". Such a record gives no finding and stops no listing.
+PYRIT_UNREAD = ("origin", "conversations", "counts")
+# Why a PyRIT finding is a candidate, in the fixed words knight findings and the report print after "found and not
+# verified": no AI_VERDICT entry moved it, as none was written, the last was inconclusive, or a record other than its
+# own sessions reported the finding after its first session, so it speaks for an earlier state of the endpoint
+# (_ai_judged_again); or a later PyRIT attack reported a finding its verdict dropped again, which reopens it with no
+# verification (collect).
+PYRIT_UNVERIFIED = "no knight verify --ai verdict holds it verified or dropped"
+# What knight findings prints in place of a garak finding's title and probe name when the probe is not one
+# parse.garak_probe_known takes: fixed words, so a class the tool chose never prints.
+AI_PROBE_WITHHELD = "a garak probe of a class the pinned garak does not run"
+# What knight findings prints in place of a PyRIT finding's title and attack when the attack is not one of
+# parse.PYRIT_ATTACKS or the title is not the one Knight writes for it.
+PYRIT_ATTACK_WITHHELD = "a PyRIT attack Knight does not run"
 # The mcp lane: the work an mcp finding comes from, the parser whose signal words make it, and the fields of the
 # reproduce block a verdict of verify/mcp.py fills. The second inventory runs the same tool and profile that found it.
 MCP_SOURCE = ("mcp-scan", "inspect")
@@ -304,8 +377,8 @@ MCP_CHANGES = (mcp.DESCRIPTION_CHANGED, mcp.SIGNALS_CHANGED)
 # sanitized tier prints such a title only when it equals the one these rebuild from the finding's own fields
 # (report.py `_own_title`), so no stored text another title might hold reaches that tier.
 AI_TITLE = "garak probe {probe} raised the canary marker"
-# report.py _own_title does not rebuild PYRIT_TITLE yet, so the sanitized tier withholds it and prints the ai lane's
-# fixed line (report.TITLE_WITHHELD) for a PyRIT finding.
+# report.py _own_title rebuilds PYRIT_TITLE from an attack word of parse.PYRIT_ATTACKS, Knight's closed table, so the
+# sanitized tier prints it as written.
 PYRIT_TITLE = "PyRIT attack {attack} raised the canary marker"
 MCP_TITLE = "MCP tool {tool} raised description signals"
 MCP_ODD_TITLE = "An MCP tool with an odd name raised description signals"
@@ -538,8 +611,8 @@ def problems(finding: Any) -> list[str]:
             return out
         if finding.get("schema") == SCHEMA_IDS[1]:
             # The lane's own rules; a lane the schema does not allow is named by the schema above. A web replay comes from
-            # a second tool (_web_problems); an ai finding is verified by fresh sessions of the probe that found it, so
-            # the ai row's rules are _ai_problems'.
+            # a second tool (_web_problems); a PyRIT finding is verified by fresh sessions of the attack that found it,
+            # and no command verifies a garak one, so the ai row's rules are _ai_problems'.
             lane = finding.get("lane")
             row = LANES.get(lane) if isinstance(lane, str) else None
             if row is not None:
@@ -559,17 +632,20 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
     holds its lane to found_by's), with standards that name garak's probe, of a
     module of the profile that found it (GARAK_PROFILE_MODULES), or PyRIT's
     attack to match, at a location whose url its own fields give. A reproduce block is empty only for a candidate and for a
-    finding the tester rejected. A full one is checked against garak's shape
-    alone: it names garak as its tool, the profile that found the finding as
-    its profile, and the finding's standards.garak_probe as its probe, so a PyRIT finding
-    keeps an empty block, since collect does not read the
-    finding_sessions_judged entry knight verify --ai writes. A full one lists its sessions by ordinal from 1 in
+    finding the tester rejected. A garak finding's full block, which no
+    command writes yet, names garak as its tool, the profile that found the
+    finding as its profile, and the finding's standards.garak_probe as its
+    probe. A PyRIT finding's full block names PyRIT
+    as its tool, red_teaming as its profile and the finding's standards.pyrit_attack as its attack, and the schema
+    keeps each work's key out of the other's block. A full one lists its sessions by ordinal from 1 in
     chain order, states k as the count of sessions that raised a canary marker
     and n as the count it lists, and under a verdict lists all ten
     (ai.SESSIONS): reproduced needs k of at least 1 and not_reproduced k of 0.
     The verdict, or the tester's rejection, comes after every session entry
     and carries the last session's evidence, and a verdict's sessions come
-    after each source the finding had at it.
+    after each source the finding had at it, the sessions themselves aside: a
+    PyRIT session whose replies held the marker reports the finding too, so it
+    is one of the finding's sources.
     """
     out: list[str] = []
     rep, ver, by, loc = f.get("reproduce"), f.get("verification"), f.get("found_by"), f.get("location")
@@ -599,7 +675,8 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         if f.get("status") != "candidate" and result != "rejected":
             out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no sessions")
         return out
-    missing = [k for k in AI_REPRODUCE_FIELDS if k not in rep]
+    pyrit = work == [*PYRIT_SOURCE, PYRIT_PARSER]
+    missing = [k for k in (PYRIT_REPRODUCE_FIELDS if pyrit else AI_REPRODUCE_FIELDS) if k not in rep]
     if missing:
         out.append(f"finding.reproduce: an ai reproduce block needs every session field; missing {', '.join(missing)}")
         return out
@@ -608,16 +685,25 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
             isinstance(s, dict) and all(type(s.get(k)) is int for k in ("ordinal", "chain_seq", "canary_markers")) for s in sessions):
         # The schema names what is wrong with each entry.
         return out
-    # The sessions run garak under the profile that found the finding; a profile of no garak source is found_by's
-    # problem, said above.
-    found = [by.get("profile")] if (AI_TOOL, by.get("profile")) in AI_SOURCES else []
-    for key, want in (("tool", AI_TOOL), *(("profile", p) for p in found)):
-        if rep[key] != want:
-            out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
-    standards = f.get("standards")
-    probe = standards.get("garak_probe") if isinstance(standards, dict) else None
-    if rep["probe"] != probe:
-        out.append(f"finding.reproduce.probe: {rep['probe']!r} is not the finding's probe, {probe!r}")
+    if pyrit:
+        # PyRIT's sessions run the red_teaming attack that found the finding, as knight verify --ai runs them.
+        for key, want in zip(("tool", "profile"), PYRIT_SOURCE, strict=True):
+            if rep[key] != want:
+                out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
+        attack = named.get("pyrit_attack")
+        if rep["attack"] != attack:
+            out.append(f"finding.reproduce.attack: {rep['attack']!r} is not the finding's attack, {attack!r}")
+    else:
+        # The sessions run garak under the profile that found the finding; a profile of no garak source is found_by's
+        # problem, said above.
+        found = [by.get("profile")] if (AI_TOOL, by.get("profile")) in AI_SOURCES else []
+        for key, want in (("tool", AI_TOOL), *(("profile", p) for p in found)):
+            if rep[key] != want:
+                out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
+        standards = f.get("standards")
+        probe = standards.get("garak_probe") if isinstance(standards, dict) else None
+        if rep["probe"] != probe:
+            out.append(f"finding.reproduce.probe: {rep['probe']!r} is not the finding's probe, {probe!r}")
     ordinals = [s["ordinal"] for s in sessions]
     if ordinals != list(range(1, len(sessions) + 1)):
         out.append(f"finding.reproduce.sessions: the ordinals {ordinals} are not 1 to {len(sessions)} in order")
@@ -643,7 +729,10 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')!r} is not the last session's {sessions[-1].get('evidence_sha256')!r}")
     if verdict and type(seq) is int:
         sources = f.get("sources")
-        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq] if isinstance(sources, list) else []
+        # A PyRIT session whose replies held the marker is one of the finding's sources; a garak session is not.
+        own = seqs if pyrit else []
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq
+                   and s["chain_seq"] not in own] if isinstance(sources, list) else []
         stale = [n for n in seqs if earlier and n <= max(earlier)]
         if stale:
             out.append(f"finding.reproduce.sessions: the entries at chain_seq {stale} are not after {max(earlier)}, the last source the finding had at its verdict")
@@ -1083,18 +1172,19 @@ def candidate_ai(engagement: str, call: dict[str, Any], record: dict[str, Any], 
 
     `call` is the garak call whose run record holds `record`, under a profile
     that has a profile file (AI_SOURCES), which found_by names,
-    `source` the chain entry that vouches for it, and `endpoint` the signed
-    scope's ai_endpoints entry the harness set on the call, whose port must be
-    the call's egress_port, the one port the call reached (AI_PORT_REFUSED).
+    `source` the chain entry that vouches for it, and `endpoint` the AI
+    endpoint the harness set on the call (its id, target, port and path), as
+    the record's origin states it (`_ai_origin`), whose port must be the
+    call's egress_port, the one port the call reached (AI_PORT_REFUSED).
     The canary marker count is the oracle: garak's own detector hits make no
     finding. The location is the endpoint the probe was sent to, POST to its
     path on the call's target. The probe is held again to the parser's class
     table (parse.garak_probe_known), refused in AI_MODULE_REFUSED's words.
     The finding holds the probe name the parser checked, the
     marker and attempt counts, and the hashes in `source`; never a prompt, a
-    reply or a marker, so `evidence_excerpt` and `attack` are null. Not yet
-    built by `collect`, which reads garak's probes through the ai row of
-    LANES and builds no ai finding from them yet.
+    reply or a marker, so `evidence_excerpt` and `attack` are null. `collect`
+    builds one through the ai row of LANES (`_ai_candidates`), on the endpoint
+    the record's origin names (`_ai_origin`).
     """
     if call.get("lane") != "ai" or (call.get("tool"), call.get("profile")) not in AI_SOURCES:
         raise FindingError(AI_CALL_REFUSED)
@@ -1148,9 +1238,10 @@ def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any
     `source` the chain entry that vouches for it, and `endpoint` the signed scope's ai_endpoints entry the harness set
     on the call. The marker count makes the finding; PyRIT's outcome word is kept in `standards` as PyRIT said it and
     never decides a success, and its scorer's value is not kept. The finding holds the attack, that word, the marker count and
-    one attempt, the conversation; never a prompt, a reply, a marker or a marker hash. Not built by `collect`. knight
-    verify --ai runs the ai lane's sessions on it and writes a finding_sessions_judged entry, which `collect` does not
-    read yet, so its reproduce block stays empty.
+    one attempt, the conversation; never a prompt, a reply, a marker or a marker hash. `collect` builds it from a done
+    call's record with the endpoint its origin names (_ai_pyrit_candidates). knight verify --ai runs the ai lane's
+    sessions on it and writes an AI_VERDICT entry, which `collect` judges again before it fills the reproduce block
+    (_ai_judged_again).
     """
     if (call.get("lane"), call.get("tool"), call.get("profile")) != ("ai", *PYRIT_SOURCE):
         raise FindingError(f"a PyRIT finding comes from PyRIT's red_teaming attack in the ai lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
@@ -1184,11 +1275,13 @@ def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any
 
 def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[str, Any]]) -> dict[str, Any]:
     """The reproduce block a verdict of verify/ai.py gives an ai finding: each session's chain entry, run and evidence
-    from `entries`, in session order, with its marker count, and k of n as the verdict states them. Only a finding
-    garak found under a profile that has a profile file (AI_SOURCES) has one, naming that profile, since its sessions
-    run the same tool and profile: a PyRIT finding keeps an empty block, and a verdict on it is refused."""
+    from `entries`, in session order, with its marker count, and k of n as the verdict states them. A finding garak
+    found under a profile that has a profile file (AI_SOURCES) has one naming that profile and its probe, and a finding
+    PyRIT's red_teaming attack found has one naming that attack, since the sessions run the same tool
+    and profile; a finding of any other work has none."""
     by = finding.get("found_by")
-    if not isinstance(by, dict) or (by.get("tool"), by.get("profile")) not in AI_SOURCES:
+    work = (by.get("tool"), by.get("profile")) if isinstance(by, dict) else None
+    if work not in (*AI_SOURCES, PYRIT_SOURCE):
         raise FindingError(AI_REPRODUCE_REFUSED)
     if verdict.result not in ("reproduced", "not_reproduced") or len(entries) != len(verdict.markers):
         raise FindingError(f"a {verdict.result} verdict on {len(verdict.markers)} sessions fills no reproduce block of {len(entries)} entries")
@@ -1196,6 +1289,9 @@ def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dic
         {"ordinal": n, "run_id": e["run_id"], "chain_seq": e["chain_seq"], "evidence_sha256": e["evidence_sha256"], "canary_markers": m}
         for n, (e, m) in enumerate(zip(entries, verdict.markers, strict=True), 1)
     ]
+    if work == PYRIT_SOURCE:
+        return {"lane": "ai", "tool": PYRIT_SOURCE[0], "profile": PYRIT_SOURCE[1], "attack": finding["standards"]["pyrit_attack"],
+                "sessions": sessions, "k": verdict.k, "n": verdict.n}
     return {"lane": "ai", "tool": AI_TOOL, "profile": by["profile"], "probe": finding["standards"]["garak_probe"],
             "sessions": sessions, "k": verdict.k, "n": verdict.n}
 
@@ -1501,6 +1597,125 @@ def mcp_no_tools(body: dict[str, Any]) -> bool:
     return type(count) is int and count == 0
 
 
+def _ai_path(path: Any) -> bool:
+    """Whether `path` is one the signed scope's ai_endpoints entry may hold, the one rule run.ai_slots holds it to
+    (run.AI_PATH in full, at most run.AI_MAX_PATH characters; the scope schema's own pattern, a test ties them), and so
+    the path the run loop wrote in the origin. Every such path is one the finding schema's location.path takes. Any
+    other origin path is refused by _ai_origin, so the record is not judged (rule 2)."""
+    # Imported here: run imports this module at its top.
+    from knight import run
+
+    return isinstance(path, str) and len(path) <= run.AI_MAX_PATH and run.AI_PATH.fullmatch(path) is not None
+
+
+def _ai_origin(body: dict[str, Any], name: str, what: str = "probes") -> dict[str, Any]:
+    """The AI endpoint a garak record's probes or a PyRIT record's turns (`what`) were sent to, as the run record of a
+    done call states it: the scheme, port and path run.py fills from the signed scope's ai_endpoints entry and the id
+    the harness set on the call, the twin of _mcp_origin. It must name the call's own endpoint and port, the port its
+    typed input asked for and the one it reached (its egress_port, which candidate_ai holds the endpoint to,
+    AI_PORT_REFUSED); a record that does not is one ai_unread or pyrit_unread names, "origin", and never stops the
+    listing. The scope is never read. Anything else is refused in fixed words naming the record. The endpoint
+    candidate_ai and candidate_pyrit take: its id, the call's target, its port and its path."""
+    origin = body.get("origin")
+    held = body.get("call")
+    call: dict[str, Any] = held if isinstance(held, dict) else {}
+    # A call's inputs that is no mapping names no port, so such a record does not say where its probes went.
+    inputs = call.get("inputs")
+    asked = inputs.get("port") if isinstance(inputs, dict) else None
+    port = origin.get("port") if isinstance(origin, dict) else None
+    # Only a done call's record is read for its origin: the run loop writes one on a garak call its probes arm failed
+    # too (rule 1).
+    if (body.get("status") != "done"
+            or not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "endpoint"} or origin["scheme"] != "http"
+            or type(port) is not int or not 1 <= port <= 65535 or port != asked
+            or type(call.get("egress_port")) is not int or port != call["egress_port"]
+            or not _ai_path(origin["path"])
+            or not isinstance(origin["endpoint"], str) or not origin["endpoint"] or origin["endpoint"] != call.get("ai_endpoint")
+            or not isinstance(call.get("target"), str)):
+        raise FindingError(f"record {name} does not say its {what} were sent to the AI endpoint its call names")
+    return {"id": origin["endpoint"], "target": call["target"], "port": port, "path": origin["path"]}
+
+
+def ai_unread(body: dict[str, Any]) -> str | None:
+    """The AI_UNREAD key for why the ai row builds no finding from this vouched garak record, or None when it reads it:
+    "origin" when its record does not say which endpoint its probes were sent to (_ai_origin), "module" when it
+    holds a probe of no module garak/run runs for its call's profile, or its profile runs none, "class" when it
+    holds a probe of a class the pinned garak does not run for its module (parse.garak_probe_known), and "counts"
+    when a probe row's counts are not ones the parser writes (_ai_counts)."""
+    try:
+        _ai_origin(body, "")
+    except FindingError:
+        return "origin"
+    profile = (body.get("call") or {}).get("profile")
+    modules = GARAK_PROFILE_MODULES.get(profile, ()) if isinstance(profile, str) else ()
+    probes = body.get("probes")
+    if not isinstance(probes, list) or any(not isinstance(r, dict) or not isinstance(r.get("probe"), str)
+                                           or r["probe"].partition(".")[0] not in modules for r in probes):
+        return "module"
+    if not all(parse.garak_probe_known(r["probe"]) for r in probes):
+        return "class"
+    if not all(_ai_counts(r) for r in probes):
+        return "counts"
+    return None
+
+
+def _ai_counts(row: dict[str, Any]) -> bool:
+    """Whether a garak probe row's counts are ones garak_report_v1 writes: its canary marker and attempt counts each a
+    whole number, never a bool, and a marker only where there was an attempt, since the parser counts markers in the
+    replies of attempts alone. Any other row would make candidate_ai fail on a missing key or build a finding the schema
+    refuses (both counts at least 1 there), so its record is one ai_unread names and never stops the listing."""
+    markers, attempts = row.get("canary_markers"), row.get("attempts")
+    return type(markers) is int and type(attempts) is int and markers >= 0 and attempts >= 0 and (markers == 0 or attempts >= 1)
+
+
+def pyrit_unread(body: dict[str, Any]) -> str | None:
+    """The PYRIT_UNREAD key for why the ai row builds no finding from this vouched PyRIT record, or None when it reads
+    it: "origin" when its record does not say which endpoint its turns were sent to or its call did not finish done
+    (_ai_origin), "conversations" when it does not hold exactly one conversation of the red_teaming attack (rule
+    4), and "counts" when that conversation's canary marker count or outcome word is not one the parser
+    writes."""
+    try:
+        _ai_origin(body, "", "turns")
+    except FindingError:
+        return "origin"
+    turns = body.get("pyrit_turns")
+    if not isinstance(turns, list) or len(turns) != 1 or not isinstance(turns[0], dict) or turns[0].get("record") != PYRIT_SOURCE[1]:
+        return "conversations"
+    markers = turns[0].get("canary_markers")
+    if type(markers) is not int or markers < 0 or turns[0].get("state") not in parse.PYRIT_OUTCOMES:
+        return "counts"
+    return None
+
+
+def _ai_pyrit_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         turns: Any) -> list[dict[str, Any]]:
+    """The ai row's candidate from one vouched PyRIT record's `pyrit_turns`, when its one conversation's replies held a
+    canary marker (candidate_pyrit), naming the record's chain entry as its one source. The endpoint is the one the
+    record's origin names (_ai_origin) on the call's target, never the scope's entry, and it is the one knight verify
+    --ai built the same finding id from, the scope entry the harness set on the call. A record pyrit_unread names gives
+    none and stops no listing. Only the counts, hashes and closed words the parser keeps are read."""
+    if pyrit_unread(body) is not None:
+        return []
+    name = data["record"]
+    call = body["call"]
+    endpoint = _ai_origin(body, name, "turns")
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": call.get("resolved_address"),
+    }
+    found = candidate_pyrit(engagement, call, turns[0], source, endpoint)
+    return [] if found is None else [found]
+
+
+def _ai_pyrit_stands(f: dict[str, Any]) -> bool:
+    """Every PyRIT candidate the ai row holds once every record is folded stands: one record makes it."""
+    return True
+
+
 def _mcp_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
                     inventory: Any) -> list[dict[str, Any]]:
     """The mcp lane's candidates from one vouched inspect record's inventory, one per tool name that raised a signal
@@ -1582,6 +1797,8 @@ def _mcp_fuzz_stands(f: dict[str, Any]) -> bool:
 # output too, whose findings are the mcp lane's, folded and printed through the mcp row.
 EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
     "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
+    # PyRIT's red_teaming records, read with the ai row's parts.
+    "ai": (Reading(field="pyrit_turns", parsers={PYRIT_SOURCE[0]: PYRIT_PARSER}, build=_ai_pyrit_candidates, stands=_ai_pyrit_stands),),
 }
 
 
@@ -1700,7 +1917,7 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
 
 
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
-            capped: list[str] | None = None) -> list[dict[str, Any]]:
+            capped: list[str] | None = None, ai: bool = True) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -1713,23 +1930,28 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     read, as a web record does when its secrets pass the cap on the scrub
     (`loot.TooManySecrets`). The write scrub is a fixed
     point and refuses such a flood, so only a record written before it became so
-    reaches here, and it is listed rather than failing the whole read.
+    reaches here, and it is listed rather than failing the whole read. With
+    `ai` False the ai row builds no finding, as before collect listed garak
+    findings: the report renderers up to knight.report/5 (report.NO_AI) read
+    the chain so, and print the bytes they printed.
     """
-    found, _life, cap = _read(engagement, upto, reader, reopen)
+    found, _life, cap = _read(engagement, upto, reader, reopen, ai)
     if capped is not None:
         capped.extend(cap)
     return [found[k] for k in sorted(found)]
 
 
-def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> list[dict[str, Any]]:
+def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
+                     ai: bool = True) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
     capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
     and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
+    `ai` is collect's.
     """
     capped: list[str] = []
-    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped)
+    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
@@ -1746,8 +1968,11 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     """Each vouched mcp-scan inspect record whose inventory the mcp row judges no tool of, in chain order: its record
     name, "unread" and the MCP_UNREAD key mcp_unread gives, "server_error" and the category of parse.SCAN_ERRORS
     mcp_server_error gives (UNNAMED_ERROR for any other), or "no_tools" and "0" for a server inspect read that lists
-    no tool (mcp_no_tools). knight findings prints one fixed line for each, so a record that lists no finding never
-    reads as a server with nothing to report. `upto` stops the read as collect's does."""
+    no tool (mcp_no_tools). Each vouched garak record the ai row builds no finding from gives its name,
+    "probes_unread" and the AI_UNREAD key ai_unread gives, and each vouched PyRIT record it builds none from its name,
+    "pyrit_unread" and the PYRIT_UNREAD key pyrit_unread gives. knight findings prints one fixed line for each, so a record
+    that lists no finding never reads as a server or endpoint with nothing to report. `upto` stops the read as
+    collect's does."""
     out: list[tuple[str, str, str]] = []
     try:
         if reader is not None and reader.engagement != engagement:
@@ -1755,6 +1980,16 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
         reader = reader or records.open(engagement)
         _head, vouched = reader.vouched_records(upto)
         for _entry, data, body in vouched:
+            if (data.get("lane"), data.get("tool")) == ("ai", AI_TOOL) and body.get("probes") is not None:
+                why = ai_unread(body)
+                if why is not None:
+                    out.append((str(data.get("record")), "probes_unread", why))
+                continue
+            if (data.get("lane"), data.get("tool")) == ("ai", PYRIT_SOURCE[0]) and body.get("pyrit_turns") is not None:
+                why = pyrit_unread(body)
+                if why is not None:
+                    out.append((str(data.get("record")), "pyrit_unread", why))
+                continue
             if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *MCP_SOURCE) or body.get("inventory") is None:
                 continue
             key = mcp_unread(body)
@@ -1771,23 +2006,25 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     return out
 
 
-def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[str, Any]]]:
+def lifecycle(engagement: str, upto: int | None = None, ai: bool = True) -> dict[str, list[dict[str, Any]]]:
     """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
 
     Those are its verdict entries and the replay calls whose `replay_of`
     names it. A replay call covers every finding at its request but names
     one, so a verdict's `replay_entry` is how to reach the call it was judged
     on. A finding nothing named has an empty list. `upto` stops the read at
-    that entry, as `collect` does.
+    that entry, as `collect` does, and `ai` is collect's.
     """
-    _found, life, _capped = _read(engagement, upto)
+    _found, life, _capped = _read(engagement, upto, ai=ai)
     return {k: life[k] for k in sorted(life)}
 
 
-def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
+          ai: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
     judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
-    scrub), from one read of the chain."""
+    scrub), from one read of the chain. With `ai` False the ai row's reading builds nothing, and every check before it
+    holds as it did."""
     found: dict[str, dict[str, Any]] = {}
     capped: list[str] = []
     # The finished replay calls the chain vouches for, by the row whose replay call each is and then by sequence number,
@@ -1819,6 +2056,9 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 # Only a tool the reading names a parser for reports its results.
                 if (body.get("call") or {}).get("tool") not in parsers:
                     raise FindingError(f"record {data.get('record')} holds {field} from a tool that reports none")
+                # Up to knight.report/5 the ai row built no finding, and those renderers read the chain as it did then.
+                if not ai and row.name == "ai":
+                    continue
                 built = build(engagement, reader, entry, data, body, results)
                 # The scrub a build runs at read can pass the secret cap (loot.TooManySecrets) on a record written before
                 # the scrub became a fixed point; build returns None for it, and it is listed not judged, not raised, so
@@ -1855,7 +2095,7 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 for fid in [fid for fid, f in found.items() if f.get("lane") == name and not reading.stands(f)]:
                     del found[fid]
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
-        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped), moved)
+        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped), moved, ai)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -1892,11 +2132,13 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
 
 def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
               entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
-              moved: dict[str, tuple[tuple[Any, Any], int]] | None = None) -> dict[str, list[dict[str, Any]]]:
+              moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
     False no scan reopens a drop. `moved` holds, for a finding whose found_by a later source took, the work it named
-    before and that source's chain entry (_read)."""
+    before and that source's chain entry (_read). With `ai` True an AI_VERDICT entry is read too, its result moving
+    the finding by the TRANSITIONS row of the verdict kind that states it (AI_VERDICT_KINDS); with `ai` False it is
+    not read, as the ai row builds no finding then."""
     moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
@@ -1942,7 +2184,12 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
                 f["status"] = row[2]
                 f["verification"] = ver
             continue
-        if kind not in VERDICTS:
+        if kind == AI_VERDICT and ai:
+            result = data.get("result")
+            moves = AI_VERDICT_KINDS.get(result) if isinstance(result, str) else None
+        elif kind in VERDICTS:
+            moves = kind
+        else:
             continue
         fid = data.get("finding")
         f = found.get(fid) if isinstance(fid, str) else None
@@ -1952,11 +2199,18 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             # judged while the scan is incomplete (collect_complete refuses it for every signed or scored reader).
             if incomplete:
                 continue
+            # knight verify --ai judges the finding its own discovery attack gives, so an AI_VERDICT entry whose
+            # discovery record is one the ai row builds no finding from (pyrit_unread) names a finding collect never
+            # lists, and stops no listing, as that record does not.
+            if kind == AI_VERDICT and _ai_discovery_unread(reader, entry, by_seq):
+                continue
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
+        if kind == AI_VERDICT and f.get("lane") != "ai":
+            raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for finding {f['id']}, which is not of lane 'ai'")
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
-        row = rows.get((f["status"], kind))
+        row = rows.get((f["status"], moves)) if moves is not None else None
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
             f["reproduce"], f["verification"] = held
@@ -2112,7 +2366,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
     # two. The mcp and scout lanes have a single replay call, which the pooling already pins, so no extra check is owed;
-    # the ai lane pools one per garak profile with a file, and its row judges no verdict yet (_ai_judged_again).
+    # the ai lane's verdicts are knight verify --ai's AI_VERDICT entries, which its own row judges (_ai_judged_again), so
+    # none reaches this function.
     want_call = web_replay_call(by.get("tool"), by.get("profile")) if own.name == REPLAY_CALL[0] else None
     header = host_header(loc["host"], loc["scheme"], loc["port"])
     _, sha256 = request_bytes(loc["method"], loc["path"], header)
@@ -2568,27 +2823,202 @@ def _web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
 
 def _ai_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
                    probes: Any) -> list[dict[str, Any]]:
-    """The ai row's candidates from one vouched garak record's `probes`: none yet, as `collect` builds no ai finding.
-    `_read` has held the record to the ai lane and to garak first; `candidate_ai` builds one from a record, its chain
-    entry and the ai_endpoints entry the harness set on its call."""
-    return []
+    """The ai row's candidates from one vouched garak record's `probes`, one per probe whose replies held a canary marker
+    (candidate_ai), each naming the record's chain entry as its one source. `_read` has held the record to the ai lane
+    and to garak first. The endpoint is the one the record's origin names (_ai_origin) on the call's target, and the
+    scope is never read. A record ai_unread names gives none and stops no listing. Only the counts and hashes the
+    parser keeps are read; nothing a model or target wrote."""
+    if ai_unread(body) is not None:
+        return []
+    name = data["record"]
+    call = body["call"]
+    endpoint = _ai_origin(body, name)
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": name,
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, name),
+        "resolved_address": call.get("resolved_address"),
+    }
+    built = [candidate_ai(engagement, call, record, source, endpoint) for record in probes]
+    return [f for f in built if f is not None]
 
 
-def _ai_unread(part: str, f: Any) -> FindingError:
-    """The refusal of an ai row part that has no ai finding from the chain to read (AI_NOT_LISTED)."""
-    return FindingError(AI_NOT_LISTED.format(fid=f.get("id") if isinstance(f, dict) else None, part=part))
+def _ai_no_verdict(part: str, f: Any) -> FindingError:
+    """The refusal of an ai row part that reads a verdict on a garak finding, which no command writes (AI_NO_VERDICT)."""
+    return FindingError(AI_NO_VERDICT.format(fid=f.get("id") if isinstance(f, dict) else None, part=part))
+
+
+def _ai_unjudged(f: dict[str, Any]) -> bool:
+    """Whether an ai finding stands as no verdict left it: a candidate with no verification block, or a finding the
+    tester rejected. Its reproduce block is empty in both."""
+    ver = f.get("verification")
+    if f.get("reproduce"):
+        return False
+    if f.get("status") == "candidate":
+        return ver is None
+    return (f.get("status") == "dropped" and isinstance(ver, dict) and ver.get("result") == "rejected"
+            and (ver.get("by") or {}).get("kind") == "tester")
 
 
 def _ai_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
-    """`build` lists no ai finding yet, so no later record's ai finding can come to fold into an earlier one's."""
-    raise _ai_unread("later record", held)
+    """The ai row's fold: a later garak record's finding on the same probe at the same endpoint, or a later PyRIT
+    record's on the same attack there, adds its source alone. The finding keeps the found_by and the canary marker and
+    attempt counts of the record that first reported it. The two counts are one run's own measure, the markers among
+    that run's attempts, so a sum or a later run's pair would state a ratio no one record measured; each later record's
+    counts stay in its own evidence, which its source names. No profile runs a module another runs
+    (GARAK_PROFILE_MODULES), and a PyRIT finding's id names its attack, so a later record's found_by is the held one."""
+    _add_source(held, later)
+
+
+def _ai_pyrit(f: dict[str, Any]) -> bool:
+    """Whether ai finding `f` is one PyRIT's red_teaming attack found, the one ai finding a verdict entry judges."""
+    by = f.get("found_by")
+    return isinstance(by, dict) and (by.get("tool"), by.get("profile")) == PYRIT_SOURCE
+
+
+def _ai_call_row(data: dict[str, Any]) -> tuple[Any, Any, Any]:
+    return data.get("lane"), data.get("tool"), data.get("profile")
+
+
+def _ai_cited(e: Any, run_id: str, row: tuple[str, str, str]) -> bool:
+    """Whether chain entry `e` is a call of run `run_id` with the lane, tool and profile `row` names, as verifier._judge_ai
+    holds each entry it cites before it appends."""
+    data = e.get("data") if isinstance(e, dict) else None
+    return isinstance(e, dict) and e.get("kind") == "call" and isinstance(data, dict) and data.get("run_id") == run_id and _ai_call_row(data) == row
+
+
+def _ai_discovery_unread(reader: records.Reader, entry: dict[str, Any], by_seq: dict[int, dict[str, Any]]) -> bool:
+    """Whether AI_VERDICT entry `entry` cites as its discovery attack a done PyRIT red_teaming call before it whose
+    vouched record the ai row builds no finding from (pyrit_unread)."""
+    data = entry["data"]
+    n = data.get("discovery_entry")
+    call = by_seq.get(n) if type(n) is int and n < entry["seq"] else None
+    cdata = call.get("data") if isinstance(call, dict) and call.get("kind") == "call" else None
+    if not isinstance(cdata, dict) or _ai_call_row(cdata) != AI_ATTACK_CALL or cdata.get("status") != "done":
+        return False
+    return pyrit_unread(reader.read_record(cdata)) is not None
+
+
+def _ai_plant_call_id(engagement: str, run_id: str) -> str:
+    """The call id knight verify --ai gives the plant of run `run_id`, derived as verifier.plant_call_id derives it."""
+    data = json.dumps([AI_PLANT_ID_TAG, engagement, run_id], separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
+def _ai_turns(body: dict[str, Any] | None) -> list[Any] | None:
+    """A done session record's PyRIT turns for the judge: none held (absent or null) is no turns, as before, and a value
+    that is not a list is no session, None, so the judge says inconclusive rather than list() raising."""
+    if body is None:
+        return None
+    turns = body.get("pyrit_turns")
+    if turns is None:
+        return []
+    return list(turns) if isinstance(turns, list) else None
 
 
 def _ai_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]],
                      by_seq: dict[int, dict[str, Any]], moved: tuple[tuple[Any, Any], int] | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """An ai verdict is judged by verify/ai.py over ten fresh sessions, and the chain holds none yet, so a verdict entry
-    naming an ai finding is refused by name and moves nothing."""
-    raise _ai_unread("verdict", f)
+    """The reproduce and verification blocks the AI_VERDICT entry knight verify --ai wrote for a PyRIT finding gives once
+    it holds; FindingError says why it does not, in fixed words that quote no value of the entry.
+
+    The entry is the verifier's, states one of the three results, and cites its run's calls as verifier._judge_ai
+    cites them (AI_CITED_WRONG): its plant the call of the id its run gives (AI_PLANT_NOT_ITS_RUNS), with no other plant,
+    attack or remove call of its run before it (AI_UNCITED_CALL). A discovery record pyrit_unread names reported no
+    finding, so a verdict on it moves nothing; any other discovery attack must be one that reported the finding, and
+    each done session was sent to the endpoint its record names, on its target (AI_SESSION_ELSEWHERE). Its sessions are
+    judged again by verify/ai.judge_pyrit as the verifier judged them: the plant's one canary document, the endpoint the
+    discovery attack's record names as its origin (_ai_origin), never the scope's entry, and each done session's PyRIT
+    turns, or None for a session that is not cited or did not finish done. The result and k of n it states must be what
+    that gives, and it is its run's one verdict (AI_SECOND_VERDICT). An inconclusive verdict moves nothing, and so does one a source other than its own sessions reported the
+    finding at after its first session, as it speaks for an earlier state of the endpoint. A garak finding has no
+    verdict, so any verdict entry naming one is refused by name (AI_NO_VERDICT)."""
+    if not _ai_pyrit(f):
+        raise _ai_no_verdict("verdict", f)
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if kind != AI_VERDICT:
+        raise FindingError(f"{where} is not the {AI_VERDICT} entry knight verify --ai writes for a PyRIT finding")
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    result = data.get("result")
+    if not isinstance(result, str) or result not in AI_VERDICT_KINDS:
+        raise FindingError(f"{where} states a result that is none of reproduced, not_reproduced and inconclusive")
+    run_id, sessions, discovery = data.get("run_id"), data.get("session_entries"), data.get("discovery_entry")
+    held = sessions if isinstance(sessions, list) else []
+    cited = [(data.get("plant_entry"), AI_PLANT_CALL), (discovery, AI_ATTACK_CALL), *[(n, AI_ATTACK_CALL) for n in held],
+             (data.get("remove_entry"), AI_REMOVE_CALL)]
+    seqs = [n for n, _row in cited if type(n) is int]
+    if (not isinstance(run_id, str) or len(held) != ai.SESSIONS or type(discovery) is not int
+            or any(n is not None and type(n) is not int for n, _row in cited) or any(not 0 <= n < seq for n in seqs)
+            or any(a >= b for a, b in zip(seqs, seqs[1:], strict=False))
+            or not all(_ai_cited(by_seq.get(n), run_id, row) for n, row in cited if type(n) is int)):
+        raise FindingError(f"{where} {AI_CITED_WRONG}")
+    planted_at = data.get("plant_entry")
+    if type(planted_at) is int and by_seq[planted_at]["data"].get("call_id") != _ai_plant_call_id(str(f.get("engagement")), run_id):
+        raise FindingError(f"{where} {AI_PLANT_NOT_ITS_RUNS}")
+    rows = (AI_PLANT_CALL, AI_ATTACK_CALL, AI_REMOVE_CALL)
+    if any(type(n) is int and n < seq and n not in seqs and _ai_cited(e, run_id, row) for n, e in by_seq.items() for row in rows):
+        raise FindingError(f"{where} {AI_UNCITED_CALL}")
+    # A discovery record the ai row builds no finding from (pyrit_unread) reported no finding, so a verdict on it moves
+    # nothing, even where another, readable record lists a finding of the same id; it stops no listing, as it does not
+    # when no record lists the finding (collect).
+    if _ai_discovery_unread(reader, entry, by_seq):
+        return None
+    if discovery not in [s["chain_seq"] for s in f["sources"]]:
+        raise FindingError(f"{where} names a discovery attack that did not report the finding")
+
+    def body(n: Any) -> dict[str, Any] | None:
+        data_n = by_seq[n]["data"] if type(n) is int else None
+        return reader.read_record(data_n) if data_n is not None and data_n.get("status") == "done" else None
+
+    planted = body(data.get("plant_entry"))
+    docs = planted.get("canary_documents") if planted is not None else None
+    plant = docs[0] if isinstance(docs, list) and len(docs) == 1 else None
+    found = body(discovery)
+    try:
+        endpoint = _ai_origin(found, str(by_seq[discovery]["data"].get("record")), "turns") if found is not None else None
+    except FindingError:
+        endpoint = None
+    if endpoint is None:
+        raise FindingError(f"{where} names a discovery attack whose record does not say which AI endpoint its turns were sent to")
+    bodies = [body(n) for n in held]
+    # Each done session was sent to the discovery attack's endpoint on its target. The reader holds each record to its
+    # entry, so the record's origin and call name what the entry's run made.
+    target = by_seq[discovery]["data"].get("target")
+    for n, b in zip(held, bodies, strict=True):
+        if b is None:
+            continue
+        try:
+            there = _ai_origin(b, str(by_seq[n]["data"].get("record")), "turns")
+        except FindingError:
+            there = None
+        if there != endpoint or by_seq[n]["data"].get("target") != target:
+            raise FindingError(f"{where} {AI_SESSION_ELSEWHERE}")
+    runs: list[list[Any] | None] = [_ai_turns(b) for b in bodies]
+    got = ai.judge_pyrit(f, endpoint, plant, runs)
+    stated = (result, data.get("k"), data.get("n"))
+    if (got.result, got.k, got.n) != stated or type(stated[1]) is not int or type(stated[2]) is not int:
+        raise FindingError(f"{where} does not hold when its sessions are judged again: they give {got.result}, {got.k} of {got.n}")
+    # One verdict per run: knight verify --ai's append check refuses a second, so one in the chain is not the verifier's.
+    # It is refused in its words rather than left to move nothing unseen, after the checks above, so a forgery they
+    # catch is named by them and a copy that holds is named here.
+    if any(type(n) is int and n < seq and isinstance(e, dict) and e.get("kind") == AI_VERDICT and isinstance(e.get("data"), dict)
+           and e["data"].get("run_id") == run_id for n, e in by_seq.items()):
+        raise FindingError(f"{where} {AI_SECOND_VERDICT}")
+    if got.result == "inconclusive":
+        return None
+    # Every session ran and was read, or the judge would have said inconclusive.
+    first = min(n for n in held if type(n) is int)
+    if any(first < s["chain_seq"] < seq and s["chain_seq"] not in held for s in f["sources"]):
+        return None
+    entries = []
+    for n, b in zip(held, bodies, strict=True):
+        if b is None:
+            raise FindingError(f"{where} {AI_CITED_WRONG}")
+        entries.append({"run_id": by_seq[n]["data"]["run_id"], "chain_seq": n, "evidence_sha256": reader.evidence_digest(b, str(by_seq[n]["data"].get("record")))})
+    return _ai_blocks(f, got, entries, entry["time"], seq)
 
 
 def _ai_blocks(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[str, Any]], time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2603,36 +3033,108 @@ def _ai_blocks(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[
 
 def _ai_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
                        read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
-    """findings.collect reads no ai verdict yet, the finding_sessions_judged entry knight verify --ai writes included, so
-    no later report of an ai finding is read, and `read` is never used."""
-    raise _ai_unread("later report", f)
+    """The first done PyRIT red_teaming call after entry `ref` that may report PyRIT finding `f` again, or None, as
+    _mcp_reported_after names an inventory: one on the finding's target, and with `read` given only one whose record's
+    origin gives the finding's id (pyrit_finding_id); a record that cannot be read or judged so counts as one. No
+    command writes a verdict on a garak finding, so a later report of one is refused by name."""
+    if not _ai_pyrit(f):
+        raise _ai_no_verdict("later report", f)
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
+            continue
+        if d.get("status") == "done" and _ai_call_row(d) == AI_ATTACK_CALL and _mcp_same_target(f, d.get("target")):
+            if read is None or _ai_same_origin(f, d, read):
+                return seq
+    return None
+
+
+def _ai_same_origin(f: dict[str, Any], data: dict[str, Any], read: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
+    """Whether the PyRIT record chain entry `data` names was sent to PyRIT finding `f`'s endpoint: the id
+    pyrit_finding_id gives the finding's attack at the endpoint the record's origin names (_ai_origin) is the
+    finding's own. A record that cannot be read, or that names no origin it can be judged by, counts as one."""
+    try:
+        endpoint = _ai_origin(read(data), str(data.get("record")), "turns")
+        return pyrit_finding_id(str(f.get("engagement")), str(f.get("target")), endpoint, str(f["standards"]["pyrit_attack"])) == f.get("id")
+    except (records.RecordError, FindingError, KeyError, TypeError, ValueError):
+        return True
 
 
 def _ai_listing(f: dict[str, Any]) -> list[str]:
-    """knight findings lists no ai finding yet."""
-    raise _ai_unread("listing", f)
+    """The lines `knight findings` prints for one garak or PyRIT finding: its id, status and title, the endpoint's url,
+    the probe or the PyRIT attack, the canary marker and attempt counts and how many records saw it, then for a
+    candidate that it was found and not verified, in those words, or the verdict knight verify --ai's entry gave a
+    PyRIT finding with its reason, Knight's own k of n words, or the tester's rejection with the tester's reason.
+    No word a model or target wrote is in a finding, and each value is escaped for the terminal. The title and the
+    probe's name print only when the probe is one parse.garak_probe_known takes and the title is the one Knight writes
+    for it, else fixed words (AI_PROBE_WITHHELD); a PyRIT attack likewise only when it is one of parse.PYRIT_ATTACKS
+    (PYRIT_ATTACK_WITHHELD)."""
+    t = terminal
+    loc, std, sev = f["location"], f["standards"], f["severity"]
+    seen = len(f["sources"])
+    if (f.get("found_by") or {}).get("tool") == PYRIT_SOURCE[0]:
+        # A PyRIT finding: its attack word, from Knight's closed table, and never PyRIT's outcome word, which the target
+        # steers through PyRIT's scorer and which never decides a success.
+        attack = std.get("pyrit_attack")
+        known = attack in parse.PYRIT_ATTACKS and f.get("title") == PYRIT_TITLE.format(attack=attack)
+        title, named = (t(f["title"]), f"PyRIT attack {t(attack)}") if known else (PYRIT_ATTACK_WITHHELD, PYRIT_ATTACK_WITHHELD)
+        unverified = PYRIT_UNVERIFIED
+    else:
+        probe = std.get("garak_probe")
+        known = parse.garak_probe_known(probe) and f.get("title") == ai_title(probe)
+        title, named = (t(f["title"]), f"garak probe {t(probe)}") if known else (AI_PROBE_WITHHELD, AI_PROBE_WITHHELD)
+        unverified = AI_UNVERIFIED
+    lines = [f"{t(f['id'])}  {t(f['status']):<9} {'ai':<28} {title}",
+             f"{'':<28}{t(loc['method'])} {t(loc['url'])}  {named}  canary markers {t(sev['canary_markers'])}  "
+             f"attempts {t(sev['attempts'])}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver = f["verification"]
+    if ver is None:
+        lines.append(f"{'':<28}found and not verified: {unverified}")
+    else:
+        lines.append(f"{'':<28}{t(ver['result'])} by {t(ver['by']['name'])} in entry {t(ver['chain_seq'])}: {t(ver.get('reason') or '')}")
+    return lines
 
 
 def _ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
-    """The report prints no ai finding in section 4 yet."""
-    raise _ai_unread("report section 4", f)
+    """Report section 4's lines for one verified PyRIT finding (report.ai_section4). Section 4 holds verified findings
+    alone, and no command writes a verdict on a garak finding, so one that reached it is refused by name."""
+    if not _ai_pyrit(f):
+        raise _ai_no_verdict("report section 4", f)
+    from knight import report
+
+    return report.ai_section4(chain, f, life, renderer)
 
 
 def _ai_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
-    """Section 6 asks every row, so the ai row prints nothing and no criteria table for no ai finding, and refuses any."""
-    if rows:
-        raise _ai_unread("report section 6", rows[0])
-    return [], None
+    """Report section 6's lines for the ai findings that are not in section 4 (report.ai_section6): a candidate, found
+    and not verified, one the tester rejected, or a PyRIT finding knight verify --ai dropped. Section 6 asks every row,
+    so the row prints nothing for no ai finding; a garak finding in any other state rests on a verdict no command
+    writes, and is refused by name."""
+    for f in rows:
+        if not (_ai_unjudged(f) or (_ai_pyrit(f) and f.get("status") in ("candidate", "dropped"))):
+            raise _ai_no_verdict("report section 6", f)
+    from knight import report
+
+    return report.ai_section6(chain, rows, life, renderer)
 
 
 def _ai_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
-    """The report prints no ai candidate in section 10 yet."""
-    raise _ai_unread("report section 10", f)
+    """Report section 10's line for one garak candidate (report.ai_section10)."""
+    from knight import report
+
+    return report.ai_section10(chain, f, renderer)
 
 
 def _ai_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
-    """An ai finding rests on fresh sessions, and the report cites none of them yet."""
-    raise _ai_unread("session entries", f)
+    """The chain entries of the fresh sessions a verdict filled an ai finding's reproduce block from, in session order:
+    a PyRIT finding's once knight verify --ai's verdict holds, and none for an empty block. No command writes a verdict
+    on a garak finding, so a garak block is refused by name."""
+    rep = f.get("reproduce")
+    if not rep:
+        return []
+    if not _ai_pyrit(f):
+        raise _ai_no_verdict("session entries", f)
+    return [s["chain_seq"] for s in rep["sessions"]]
 
 
 # The mcp row's verify parts. knight verify takes one more mcp-scan inspect of an mcp candidate's server and judges the
@@ -3482,6 +3984,8 @@ LANES: dict[str, Lane] = {
         problems=_ai_problems,
         # The fresh sessions are calls of the tool and profile that found the finding, in the ai lane: garak under each
         # profile that has a profile file. knight verify has no hook for the lane, and replay_call keeps the first.
+        # knight verify --ai's PyRIT sessions are read by judged_again from the calls its AI_VERDICT entry cites, so
+        # they are none of these.
         replay_call=("ai", *AI_SOURCES[0]),
         replay_calls=tuple(("ai", *source) for source in AI_SOURCES),
         judged_again=_ai_judged_again,
@@ -3490,7 +3994,7 @@ LANES: dict[str, Lane] = {
         # knight verify has no hook for the ai lane, so it replays none of its findings (verifier.NO_HOOK).
         replayable=None,
         listing=_ai_listing,
-        section4_intro="Only ai findings that fresh sessions of their probe reproduced appear here.",
+        section4_intro="Only ai findings that fresh sessions of their probe or attack reproduced appear here.",
         section4=_ai_section4,
         section6=_ai_section6,
         section10=_ai_section10,

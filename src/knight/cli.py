@@ -2969,8 +2969,32 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
-# How knight findings names an inspect record whose inventory it judges no tool of, by findings.unjudged's kind.
-UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_tools": "tools listed"}
+# How knight findings names a record it judges nothing of, by findings.unjudged's kind: an inspect record whose
+# inventory it judges no tool of, a garak record whose probes it does not read, and a PyRIT record whose conversation it
+# does not read.
+UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_tools": "tools listed", "probes_unread": "probes unread",
+            "pyrit_unread": "conversation unread"}
+# Why a garak record's probes were not read, by findings.AI_UNREAD's key, in fixed words in place of the key.
+UNJUDGED_AI = {
+    "origin": "the record does not say which AI endpoint its probes were sent to",
+    "module": "the record holds a probe of no module its profile runs",
+    "class": "the record holds a probe of a class the pinned garak does not run",
+    "counts": "the record holds a probe whose canary marker or attempt count is not one the parser writes",
+}
+
+
+# Why a PyRIT record's conversation was not read, by findings.PYRIT_UNREAD's key, in fixed words in place of the key.
+UNJUDGED_PYRIT = {
+    "origin": "the record does not say which AI endpoint its turns were sent to",
+    "conversations": "the record does not hold exactly one conversation of the red_teaming attack",
+    "counts": "the record holds a conversation whose canary marker count or outcome word is not one the parser writes",
+}
+
+
+def _unjudged_why(kind: str, key: str) -> str:
+    if kind == "probes_unread":
+        return UNJUDGED_AI[key]
+    return UNJUDGED_PYRIT[key] if kind == "pyrit_unread" else t(key)
 
 
 def _findings(args: argparse.Namespace) -> int:
@@ -2984,7 +3008,7 @@ def _findings(args: argparse.Namespace) -> int:
     # (findings.unjudged), or a web record whose secrets pass the cap when scrubbed at read (findings.collect's capped, a
     # record written before the scrub became a fixed point). The name is Knight's own; never a word of the output. Beside
     # --json they go to stderr, so stdout stays the finding records alone.
-    unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {t(key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
+    unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {_unjudged_why(kind, key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
     unjudged += [f"not judged: record {t(name)}: secrets capped" for name in capped]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))

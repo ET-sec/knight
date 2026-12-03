@@ -58,4 +58,6 @@ A status alone can hide alerts: a step can read `invisible` while an alert fired
 
 The run made no advisor call, so this file names no model.
 
+The run made no model relay call for a tool.
+
 This file holds no cost, no token count and no advisor evaluation result: the golden run calls no model, and Knight ships no model price. The advisor evaluation results, from a separate benchmark run, are in [docs/models.md](docs/models.md) and [config/models.toml](config/models.toml).

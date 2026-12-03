@@ -143,6 +143,90 @@ def test_inline_code_takes_no_marker_and_is_not_scanned(repo):
     assert facts.run() == ["README.md:1: marker ttl sits inside inline code or an HTML tag, where it shows"]
 
 
+# A rendered report golden holds the renderer's copies of facts with no marker,
+# since the renderer writes none and the golden test holds its bytes. Each copy a fact's pattern finds there is checked
+# by value against the fact instead. Failed before: every such copy was refused as an unmarked copy.
+GOLDEN = "tests/fixtures/report/golden-lab-full.md"
+
+
+def put(repo: Path, rel: str, text: str) -> Path:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    gitrepo.stage(repo, rel)
+    return p
+
+
+def test_a_rendered_golden_whose_copies_hold_the_facts_values_passes_and_is_never_rewritten(repo):
+    text = "It expires after 10 minutes and needs Three required checks.\n"
+    p = put(repo, GOLDEN, text)
+    assert facts.run() == []
+    assert facts.run(fix=True) == [] and facts.run(tag=True) == []
+    assert p.read_text() == text
+
+
+def test_a_rendered_golden_whose_copy_differs_from_the_fact_fails_naming_the_file_line_and_fact(repo):
+    p = put(repo, GOLDEN, "# Report\n\nIt expires after 12 minutes.\n")
+    want = [f"{GOLDEN}:3: says 12 for ttl, `src/a.py` `TTL` holds 10"]
+    assert facts.run() == want
+    # --write and --tag never put a value or a marker into the golden: the renderer's bytes are the golden test's.
+    assert facts.run(fix=True) == want and facts.run(tag=True) == want
+    assert p.read_text() == "# Report\n\nIt expires after 12 minutes.\n"
+
+
+def test_a_rendered_golden_goes_stale_when_its_facts_value_moves(repo):
+    put(repo, GOLDEN, "It expires after 10 minutes.\n")
+    assert facts.run() == []
+    (repo / "src/a.py").write_text((repo / "src/a.py").read_text().replace("TTL = 10", "TTL = 11"))
+    gitrepo.stage(repo, "src/a.py")
+    assert facts.run(fix=True) == [f"{GOLDEN}:1: says 10 for ttl, `src/a.py` `TTL` holds 11"]
+
+
+@pytest.mark.parametrize("rel", ["README.md", "docs/report.md", "tests/fixtures/report/notes-lab.md",
+                                 "tests/fixtures/report/old/golden-lab-full.md", "tests/fixtures/golden-lab-full.md",
+                                 "tests/fixtures/report/golden.md", "tests/fixtures/report/Golden-lab-full.md",
+                                 "x/tests/fixtures/report/golden-lab-full.md"])
+def test_a_file_outside_the_rendered_glob_is_judged_as_before(repo, rel):
+    put(repo, rel, "It expires after 10 minutes.\n")
+    want = [] if not rel.endswith(".md") else [f"{rel}:1: unmarked copy of ttl ('expires after 10 minutes'); add <!--fact:ttl--> after the value"]
+    assert facts.run() == want
+    put(repo, rel, "It expires after 10<!--fact:ttl--> minutes.\n")
+    assert facts.run() == []
+
+
+def test_the_rendered_glob_is_one_constant_naming_the_report_goldens():
+    assert facts.RENDERED == "tests/fixtures/report/golden-*.md"
+    assert [facts.rendered(n) for n in ("tests/fixtures/report/golden-m5-lab-full.md", "tests/fixtures/report/golden-.md",
+                                        "tests/fixtures/report/notes-m5-lab.yaml", "tests/fixtures/report/a/golden-x.md",
+                                        "golden-x.md")] == [True, True, False, False, False]
+    # Every real golden it names is one a report test renders, none hand written: the lab pairs of knight.report/3 and /5
+    # (test_report's golden lab test), the M5 pair (test_report's M5_PAIR) and the joust pair (test_report_joust's
+    # JOUST_GOLDEN). A new file of the pattern fails here until a test renders it and joins the list.
+    real = sorted(n for n in facts.tracked.files(REPO) if facts.rendered(n))
+    assert real == [f"tests/fixtures/report/golden-{n}.md" for n in (
+        "lab-5-full", "lab-5-sanitized", "lab-full", "lab-joust-full", "lab-joust-sanitized", "lab-sanitized",
+        "m5-lab-full", "m5-lab-sanitized")]
+
+
+# The error states the fact's value in the form the copy wrote it, a word with its case or digits.
+# Failed before (under render without the copy): both said "holds three".
+def test_a_rendered_golden_word_copy_is_reported_in_the_copys_own_form(repo):
+    put(repo, GOLDEN, "Needs Four required checks and 4 required checks.\n")
+    held = facts.describe({"count": "required_ci_jobs"})
+    assert facts.run() == [f"{GOLDEN}:1: says Four for jobs, {held} holds Three", f"{GOLDEN}:1: says 4 for jobs, {held} holds 3"]
+
+
+# The renderer writes no marker, so a marker in a rendered golden is refused, and --write never
+# rewrites a value in one. Failed before: --write turned the marked 12 into 10 in the golden's bytes.
+def test_a_marker_in_a_rendered_golden_is_refused_and_never_rewritten(repo):
+    text = "It expires after 12<!--fact:ttl--> minutes.\n"
+    p = put(repo, GOLDEN, text)
+    want = f"{GOLDEN}:1: marker ttl sits in a rendered report golden, which the renderer writes with no marker"
+    assert want in facts.run()
+    assert want in facts.run(fix=True)
+    assert p.read_text() == text
+
+
 def test_markers_where_they_would_show_are_refused(repo):
     write(repo, "```\nx 10<!--fact:ttl--> y\n```\n~~~\nexpires after 12 minutes\n~~~\n<a title=\"10<!--fact:ttl-->\">x</a>\n")
     assert facts.run() == ["README.md:2: marker ttl sits inside a fenced code block, where it shows",

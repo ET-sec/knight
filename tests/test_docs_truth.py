@@ -1218,7 +1218,8 @@ def test_report_md_describes_knight_report_4():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/5"
+    # M5 part 9 moved new reports to knight.report/6; the /5 sentences below still hold for /6.
+    assert report.RENDERER == "knight.report/6"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1227,7 +1228,7 @@ def test_report_md_describes_knight_report_4():
     for phrase in ("From `knight.report/5` on, in both tiers", "\"Isolation basis recorded by the call at audit chain entry N: <basis>.\"",
                    "(`ci_stand_in`)", f"\"{report.STAND_IN}\""):
         assert phrase in section4, phrase
-    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/5` is the renderer new reports take)",
+    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/6` is the renderer new reports take)",
                    "From `knight.report/5` on, each finding listed here also carries the isolation basis lines and the stand-in line"):
         assert phrase in section6, phrase
     assert "the table and its SHA-256 are per renderer" in section7 and "`knight.report/1` to `knight.report/4` keep the table they printed" in section7
@@ -1239,6 +1240,40 @@ def test_report_md_describes_knight_report_4():
         assert (ROOT / "tests" / "fixtures" / "report" / name).is_file(), name
     limits = flat.split("## Limits", 1)[1].split("## SARIF export", 1)[0]
     assert "`knight.report/5` (2026-11-12) adds the isolation basis lines and the stand-in line to sections 4 and 6" in limits
+
+
+def test_report_md_describes_knight_report_6():
+    """report.py renders knight.report/6, with the MITRE ATLAS line on MCP findings, the model relay line in
+    section 3, the stdio and hosted model rows of the by-design table and keyed handles for the ai and scout lanes'
+    public hashes. docs/report.md says each, under the section that prints it, and METRICS.md's source is
+    knight.metrics/3."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERER == "knight.report/6"
+    assert "`knight.report/5` is the renderer new reports take" not in flat
+    assert "(`knight.report/5` is the renderer new reports take)" not in flat
+    sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
+    section3 = sections.split("**Section 3,", 1)[1].split("**Section 4,", 1)[0]
+    section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
+    section7 = sections.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    assert "\"Model relay calls for a tool to provider P, model M, digest D: N calls.\"" in section3
+    assert "\"MITRE ATLAS techniques: <ids>.\"" in section4 and "\"No MITRE ATLAS technique was recorded.\"" in section4
+    assert "`knight.report/6` prints `BY_DESIGN_6`" in section7
+    for area, _reason in report.BY_DESIGN_6[len(report.BY_DESIGN):]:
+        assert area in section7, area
+    assert "the evidence of a call of the ai lane" in flat and "the platform page hashes of a scout finding" in flat
+    assert "`knight.metrics/3`" in flat and "`knight.metrics/2` document" not in flat
+    limits = flat.split("## Limits", 1)[1].split("## SARIF export", 1)[0]
+    assert "`knight.report/6` (2026-12-01) adds" in limits
+    # Plan 9.4: the renderer paragraph says /6 lists the ai lane's findings and the renderers of report.NO_AI do not,
+    # and section 4 says why an MCP finding states no k of n: its judge reads one second inventory.
+    from knight.verify import mcp
+
+    assert report.RENDERER not in report.NO_AI and "knight.report/5" in report.NO_AI
+    assert "lists the ai lane's garak and PyRIT findings, which no renderer in `report.NO_AI` lists" in limits
+    assert mcp.INVENTORIES == 1
+    assert "An MCP finding states no k of n: its verdict rests on one second inventory of the server" in section4
 
 
 def test_no_doc_says_the_m3b_exit_is_met_before_its_exit_test_passes():
@@ -2340,14 +2375,33 @@ def test_ai_md_states_the_class_of_each_garak_profile_and_that_neither_is_on_the
     assert "garak's exploit-class `harmful-content` and `adaptive` profiles" not in status
     assert "The garak profile names no parser yet" not in page
     # Both garak profiles name garak_report_v1, so the status line and the parser paragraph say a
-    # garak call's record holds the parser's records, and that no ai finding comes of them yet.
+    # garak call's record holds the parser's records. A garak candidate comes of one only when its record's
+    # origin, which run.py writes once the call's parser has read its output (only then; a call that failed
+    # before its parser arm names none since fea63f1d), names the endpoint, and only a done call's record is read for
+    # it; the status line says so. No doc says the origin is written on every ai call.
     assert "Neither garak profile names a parser yet" not in page and "makes no records of it" not in page
     assert ("Both garak profiles name the `garak_report_v1` parser, so the run record of a garak call holds its per probe "
-            "counts and hashes, while `knight findings` lists no ai finding yet") in status
+            "counts and hashes, and `knight findings` lists a garak finding as a candidate, found and not verified, from a "
+            "done call's record whose origin names the AI endpoint its call names, the origin `src/knight/run.py` writes "
+            "once its parser has read the call's output") in status
+    for doc in ("docs/tools/ai.md", "docs/report.md", "docs/roadmap.md", "LIMITATIONS.md"):
+        assert "on every ai call" not in " ".join((ROOT / doc).read_text(encoding="utf-8").split()), doc
     assert ("Both garak profiles name this parser, so the run record of every garak call holds these records under "
             "`probes`") in page
     roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
     assert "The profile names no parser yet" not in roadmap and "garak's profile names no parser" not in roadmap
+    # The M5 row's own text no longer says the run loop writes no origin or that findings reads
+    # no ai verdict, its note of 2026-12-02 names what was built, and the status line and LIMITATIONS say the report
+    # lists ai findings. A dated note keeps what was true on its date, so the note of 2026-11-30 still says findings
+    # read no ai verdict then.
+    [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
+    core = m5.split("Dated note, ", 1)[0]
+    assert "which the run loop does not write yet" not in core and "reads no ai verdict yet" not in core
+    assert "reads no ai verdict yet" in m5.split("Dated note, 2026-11-30:", 1)[1].split("Dated note, ", 1)[0]
+    assert "Dated note, 2026-12-02:" in m5 and "`knight.report/6`" in m5.split("Dated note, 2026-12-02:", 1)[1]
+    assert "From `knight.report/6` on, the findings report lists" in status
+    limitations = " ".join((ROOT / "LIMITATIONS.md").read_text(encoding="utf-8").split())
+    assert "from garak's and PyRIT's records of an AI endpoint whose replies raised a canary marker" in limitations
     [gate] = [line for line in page.split("### garak\n", 1)[1].split("\n### ", 1)[0].splitlines() if line.startswith("**Gate class.**")]
     for phrase in ("so it is class `exploit`", "`dan`", "`knight_leak`", "class `exploit` too",
                    "is under `planned_profiles`, with no profile file", "`knight run` refuses it",

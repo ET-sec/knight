@@ -63,7 +63,7 @@ identifiers only (`_gap`): its rule, the scope entry that covers its place
 (`UNNAMED` when none does), the line's status text without the chain entry
 number a planner line cites, the Knight names on its line (lane, tool, profile,
 failure class, failure word, OSINT source and subject kind, MCP server scope
-id) and the reason codes of the chain entries it rests on. No reason text and
+id, an AI endpoint's scope id and its line's tool) and the reason codes of the chain entries it rests on. No reason text and
 no raw target, subject or skip text goes in, hashed or not, since a SHA-256 of
 a short free text such as an address is reversed by guessing; so two gaps
 that differ only in reason text, or in a target the scope does not name, share
@@ -112,7 +112,9 @@ INCONCLUSIVE = "finding_replay_inconclusive"
 # Section 7's fact lines by the fixed text they start with: the coverage rule, the result kind and whether the line
 # names a target in its first host value. An OSINT query's subject is never a scope target, so it names no place. An MCP
 # server's line (report._not_judged, report._no_tools) names the call's target, which the scope's targets cover as a web
-# call's does; the server's scope id is a name on the line, so the primary fingerprint holds it.
+# call's does; the server's scope id is a name on the line, so the primary fingerprint holds it. An AI endpoint's line
+# (report._ai_not_judged) opens "Not judged: " too, so its longer opening comes first and it is never filed as an MCP one;
+# the endpoint's scope id is a name on it, as the server's is.
 COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Target ", "target_not_finished", "open", True),
     ("Refused: ", "refused", "open", True),
@@ -120,6 +122,7 @@ COVERAGE: tuple[tuple[str, str, str, bool], ...] = (
     ("Failed: ", "failed", "open", True),
     ("Outcome unknown: ", "abandoned", "open", True),
     ("OSINT query ", "osint_unfinished", "open", False),
+    ("Not judged: AI endpoint ", "ai_not_judged", "open", True),
     ("Not judged: ", "mcp_not_judged", "open", True),
     ("No tool listed: ", "mcp_no_tools", "open", True),
     ("Skipped by the planner", "planner_skipped", "notApplicable", True),
@@ -133,6 +136,7 @@ COVERAGE_TEXT = {
     "osint_unfinished": "An open source intelligence (OSINT) query did not finish.",
     "mcp_not_judged": "A Model Context Protocol (MCP) server's tools were not judged; section 7 says why.",
     "mcp_no_tools": "A Model Context Protocol (MCP) server lists no tools, so Knight had no tool of it to judge.",
+    "ai_not_judged": "An artificial intelligence (AI) endpoint's garak probes or PyRIT conversations were not judged; section 7 says why.",
     "planner_skipped": "The planner skipped this area.",
     "by_design": "Knight does not test this area by design.",
     "not_tested": "The report's section 7 lists this as not tested.",
@@ -292,17 +296,30 @@ def _codes(claim: report.Claim, chain: dict[int, Any]) -> list[str]:
     return sorted(found)
 
 
-def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any]) -> dict[str, Any] | None:
-    """The coverage result for one section 7 line, None for a line that is not a gap (the heading text, the tester's prose)."""
+def _tools(claim: report.Claim, chain: dict[int, Any]) -> list[str]:
+    """The tools of the call entries a line's claim names, sorted, each a fixed identifier (REASON_CODE)."""
+    found = set()
+    for seq, _sha in claim.entries:
+        data = chain.get(seq)
+        tool = data.get("tool") if isinstance(data, dict) else None
+        if isinstance(tool, str) and REASON_CODE.fullmatch(tool):
+            found.add(tool)
+    return sorted(found)
+
+
+def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any], design: tuple[tuple[tuple[str, str], ...], str]) -> dict[str, Any] | None:
+    """The coverage result for one section 7 line, None for a line that is not a gap (the heading text, the tester's prose).
+    `design` is the by-design table the model's renderer printed and its SHA-256 (`report.by_design`)."""
     first = line.parts[0] if line.parts and isinstance(line.parts[0], str) else ""
     if line.style == "text":
-        for area, reason in report.BY_DESIGN:
+        rows, table = design
+        for area, reason in rows:
             if first == f"By design: {area}: {reason}":
                 return {"ruleId": "knight/coverage/by_design", "kind": "notApplicable", "level": "none",
                         "message": {"text": f"Not tested by design: {area}: {reason}"},
                         "partialFingerprints": {PRIMARY: _sha256({"rule": "knight/coverage/by_design", "area": area}),
                                                 CLASS: _sha256({"rule": "knight/coverage/by_design"})},
-                        "properties": {"by_design_sha256": report.BY_DESIGN_SHA256}}
+                        "properties": {"by_design_sha256": table}}
         return None
     if line.style != "fact" or line.claim is None:
         return None
@@ -314,7 +331,13 @@ def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any]) -> d
     hosts = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "host"]
     entry = _named(sc, hosts[0]) if places and hosts else None
     rule = f"knight/coverage/{name}"
-    labels = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "name"]
+    # An AI endpoint's scope id is a name here, as it was before the report gave it a kind of its own for the sanitized
+    # tier's handle (report.AI_ENDPOINT_KIND), so its fingerprint is the one it was.
+    labels = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind in ("name", report.AI_ENDPOINT_KIND)]
+    # An AI endpoint's line names its tool in words alone (report._ai_not_judged writes one line per endpoint, target, tool and reason), so the tool
+    # of the call entries it rests on joins the names: a garak line and a PyRIT line on one endpoint are two alerts.
+    if name == "ai_not_judged":
+        labels += _tools(line.claim, chain)
     out: dict[str, Any] = {"ruleId": rule, "kind": kind, "level": "none", "message": {"text": COVERAGE_TEXT[name]}}
     if entry is not None:
         out["locations"] = [{"logicalLocations": [{"fullyQualifiedName": entry, "kind": "resource"}]}]
@@ -397,8 +420,10 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         raise SarifError("the scope is not the one the report model was built under")
     seq = model.head["seq"]
     try:
-        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq)}
-        life = findings.lifecycle(model.engagement, seq)
+        # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
+        ai = model.renderer not in report.NO_AI
+        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai)}
+        life = findings.lifecycle(model.engagement, seq, ai=ai)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:
         raise SarifError(str(exc)) from exc
@@ -434,8 +459,9 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
             continue
         rules.setdefault(rule_id(f), _finding_rule(f))
         out.append(_finding_result(verified_scope, f, "open", verdicts[-1]))
+    design = report.by_design(model.renderer)
     for line in _section(model, 7).lines:
-        result = _coverage(verified_scope, line, chain)
+        result = _coverage(verified_scope, line, chain, design)
         if result is not None:
             name = result["ruleId"].removeprefix("knight/coverage/")
             rules.setdefault(result["ruleId"], _coverage_rule(name))

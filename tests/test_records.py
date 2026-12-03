@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import tracemalloc
 from pathlib import Path
 
@@ -1245,3 +1246,287 @@ def test_a_tool_key_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_is
             refused_by()
         assert str(refused.value) == words
     assert tool_key_file().read_bytes() == before
+
+
+# --- Reader.evidence_bytes: sealed evidence read back, for report lint alone ----------------------------------------
+
+OTHER = "agent-ba9876543210"
+
+
+def kept(data: bytes, engagement: str = ENGAGEMENT) -> dict:
+    """`data` kept as evidence of `engagement`, its key made first; the body a record of it would hold."""
+    sealed.key(engagement)
+    return {"evidence_sha256": records.store_evidence(engagement, data)}
+
+
+def refusal(read) -> str:
+    with pytest.raises(records.RecordError) as caught:
+        read()
+    return str(caught.value)
+
+
+def test_evidence_bytes_returns_the_stored_bytes_once_they_match_their_hash():
+    body = kept(NMAP)
+    reader = records.open(ENGAGEMENT)
+    got = reader.evidence_bytes(body, "r.json", len(NMAP))
+    assert type(got) is bytes and got == NMAP == sealed.evidence_bytes(ENGAGEMENT, body["evidence_sha256"])
+    # A cap with room to spare reads the same bytes, and so does no evidence at all under a cap of nothing.
+    assert reader.evidence_bytes(body, "r.json", parse.MAX_INPUT) == NMAP
+    assert reader.evidence_bytes(kept(b""), "r.json", 0) == b""
+    # Evidence that fills a whole number of chunks, the shape whose last chunk is a full one.
+    for size in (evidence.CHUNK, 2 * evidence.CHUNK, 2 * evidence.CHUNK + 1):
+        data = bytes(range(256)) * (size // 256) + b"x" * (size % 256)
+        assert reader.evidence_bytes(kept(data), "r.json", size) == data
+
+
+def break_evidence(how: str) -> dict:
+    """A body naming evidence the reader must refuse, broken as `how` says."""
+    body = kept(NMAP)
+    digest = body["evidence_sha256"]
+    path = sealed.evidence_file(ENGAGEMENT, digest)
+    if how == "missing":
+        path.unlink()
+    elif how == "other bytes":
+        sealed.write_evidence(ENGAGEMENT, digest, NMAP + b" ")
+    elif how == "one changed byte":
+        blob = bytearray(path.read_bytes())
+        blob[-1] ^= 0x01
+        path.unlink()
+        path.write_bytes(bytes(blob))
+    elif how == "cut":
+        blob = path.read_bytes()
+        path.unlink()
+        path.write_bytes(blob[:-1])
+    elif how == "another engagement":
+        blob = sealed.blob(OTHER, records.EVIDENCE, NMAP)
+        path.unlink()
+        path.write_bytes(blob)
+    elif how == "another kind":
+        blob = sealed.blob(ENGAGEMENT, records.RUN, NMAP)
+        path.unlink()
+        path.write_bytes(blob)
+    elif how == "not sealed":
+        path.unlink()
+        path.write_bytes(NMAP)
+    elif how == "a directory":
+        path.unlink()
+        path.mkdir()
+    else:
+        body = {"evidence_sha256": how}
+    return body
+
+
+BROKEN = ["missing", "other bytes", "one changed byte", "cut", "another engagement", "another kind", "not sealed", "a directory"]
+NO_DIGEST = ["../../etc/passwd", "A" * 64, "a" * 63, "a" * 65, "", None, 7, ["a" * 64]]
+
+
+@pytest.mark.parametrize("how", [*BROKEN, *NO_DIGEST], ids=[*BROKEN, "a path", "capitals", "63 digits", "65 digits", "empty", "none", "a number", "a list"])
+def test_evidence_bytes_refuses_what_evidence_digest_refuses_in_the_same_words(how):
+    # The bytes come back only after the check evidence_digest makes: whatever that refuses, this refuses, and says the
+    # same, so no evidence a claim could not rest on is ever handed to a caller.
+    body = break_evidence(how) if isinstance(how, str) and how in BROKEN else {"evidence_sha256": how}
+    if how in NO_DIGEST:
+        sealed.key(ENGAGEMENT)
+    reader = records.open(ENGAGEMENT)
+    said = refusal(lambda: reader.evidence_digest(body, "r.json"))
+    assert refusal(lambda: reader.evidence_bytes(body, "r.json", parse.MAX_INPUT)) == said
+    assert "r.json" in said
+
+
+def test_evidence_bytes_takes_a_cap_from_its_caller_and_refuses_a_larger_file(monkeypatch):
+    data = b"k" * 1000
+    body = kept(data)
+    digest = body["evidence_sha256"]
+    stored = sealed.evidence_file(ENGAGEMENT, digest).stat().st_size
+    reader = records.open(ENGAGEMENT)
+    opened = spy(monkeypatch, "_open")
+    # Every read of the stored file is watched, on the paths that return as on those that refuse: each call reads it
+    # once, and asks for no more than the bound and one byte, or than the file holds and one byte when that is less.
+    sizes = watch_reads(monkeypatch, sealed.evidence_file(ENGAGEMENT, digest))
+    assert stored < records.sealed_bound(999) and reader.evidence_bytes(body, "r.json", 1000) == data and len(opened) == 1
+    # One byte past the cap: the sealed file is within what a capped one could take, so it is opened, then refused.
+    larger = f"evidence {digest} cited by record r.json holds more than 999 bytes, the most its reader takes"
+    assert refusal(lambda: reader.evidence_bytes(body, "r.json", 999)) == larger and len(opened) == 2
+    # Far past the cap: refused in the same words before anything is opened, and no more of the file is taken than a
+    # capped one could hold, plus the one byte that shows it is larger.
+    assert stored > records.sealed_bound(10) + 1
+    assert refusal(lambda: reader.evidence_bytes(body, "r.json", 10)) == larger.replace("999", "10") and len(opened) == 2
+    assert sizes == [stored + 1, stored + 1, records.sealed_bound(10) + 1]
+    # A cap far past what any machine holds asks for no more than the file and one byte, so it reserves no such room.
+    for huge in (2 ** 40, sys.maxsize, 2 ** 70):
+        assert reader.evidence_bytes(body, "r.json", huge) == data
+    assert sizes[3:] == [stored + 1] * 3 and len(opened) == 5
+    # evidence_digest reads the file whole, as it always did: the cap is the new method's alone.
+    assert reader.evidence_digest(body, "r.json") == digest and sizes[6:] == [-1] and len(opened) == 6
+
+
+class Watched:
+    """A file opened for reading that notes the size of each read asked of it."""
+
+    def __init__(self, handle, sizes: list) -> None:
+        self.handle, self.sizes = handle, sizes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.handle.close()
+
+    def read(self, size: int = -1) -> bytes:
+        self.sizes.append(size)
+        return self.handle.read(size)
+
+    def fileno(self) -> int:
+        return self.handle.fileno()
+
+
+def watch_reads(monkeypatch, watched: Path) -> list:
+    """Note the size of every read of `watched` made through Path.open, which Path.read_bytes goes through too."""
+    real, sizes = Path.open, []
+
+    def opened(self, *args, **kwargs):
+        handle = real(self, *args, **kwargs)
+        return Watched(handle, sizes) if self == watched else handle
+
+    monkeypatch.setattr(Path, "open", opened)
+    return sizes
+
+
+def test_the_bound_on_a_sealed_file_is_exact_at_its_edge(monkeypatch):
+    # A stored file of exactly the bound is opened (and here fails its seal); one byte more is refused as too large
+    # before it is opened. So no file a capped plaintext could seal to is turned away unread.
+    body = kept(NMAP)
+    digest = body["evidence_sha256"]
+    path = sealed.evidence_file(ENGAGEMENT, digest)
+    reader = records.open(ENGAGEMENT)
+    bound = records.sealed_bound(len(NMAP))
+    opened = spy(monkeypatch, "_open")
+    for size, words in ((bound, "no longer matches its hash, or was not sealed for this engagement"),
+                        (bound + 1, f"holds more than {len(NMAP)} bytes, the most its reader takes")):
+        path.unlink()
+        path.write_bytes(b"\0" * size)
+        assert words in refusal(lambda: reader.evidence_bytes(body, "r.json", len(NMAP))), size
+    assert len(opened) == 1
+
+
+def chunks(size: int) -> int:
+    """How many chunks evidence.Writer seals for a plaintext of `size` bytes: one for none, and a full last one."""
+    return max(1, -(-size // evidence.CHUNK))
+
+
+@pytest.mark.parametrize("size", [0, 1, evidence.CHUNK - 1, evidence.CHUNK, evidence.CHUNK + 1, 47 * evidence.CHUNK, 1000 * evidence.CHUNK - 1,
+                                  parse.MAX_INPUT, 64 * 1024 * 1024 + 1])
+def test_the_bound_counts_a_tag_for_every_chunk_and_the_longest_head(size):
+    # Worked from the format, with nothing sealed: the longest header (a kind of 32 bytes, an engagement id of 128),
+    # the hybrid suite's sealed key, the plaintext, and one tag for each chunk of it. The rounding in SEALED_HEAD is
+    # under 47 tags, so a bound that forgot the tags would pass every sealed size a test can afford and refuse a real
+    # run's 16 MiB of output.
+    longest = max(kem.enc_length() for kem in evidence._KEMS.values())
+    assert longest == evidence._KEMS[evidence.HYBRID].enc_length() == 1120 and set(evidence._KEMS) == {evidence.HYBRID, evidence.X25519}
+    head = len(evidence.Header("e" * 128, "k" * 32).encode(evidence.HYBRID)) + longest + evidence._SEALED_KEY
+    assert head == 168 + 1120 + 48 <= records.SEALED_HEAD < head + 47 * evidence.TAG
+    assert records.sealed_bound(size) >= size + chunks(size) * evidence.TAG + head
+    assert records.sealed_bound(size) - size - records.SEALED_HEAD == (size // evidence.CHUNK + 1) * evidence.TAG
+
+
+@pytest.mark.parametrize("engagement", [ENGAGEMENT, "e" * 128])
+@pytest.mark.parametrize("size", [0, 1, evidence.CHUNK - 1, evidence.CHUNK, evidence.CHUNK + 1, 3 * evidence.CHUNK, 64 * evidence.CHUNK])
+def test_no_sealed_file_of_a_capped_plaintext_is_past_the_bound(engagement, size):
+    # The bound has room for the longest header and for the hybrid suite's sealed key, the larger of the two suites.
+    # 64 chunks is past what the rounding in SEALED_HEAD alone would cover, so the tags are counted here on a real file.
+    data = b"z" * size
+    body = kept(data, engagement)
+    stored = sealed.evidence_file(engagement, body["evidence_sha256"]).stat().st_size
+    assert stored <= records.sealed_bound(size) and stored > size + chunks(size) * evidence.TAG
+    assert size < 64 * evidence.CHUNK or stored > size + records.SEALED_HEAD
+    assert records.open(engagement).evidence_bytes(body, "r.json", size) == data
+
+
+@pytest.mark.parametrize("limit", [-1, True, False, 1.0, None, "10"])
+def test_evidence_bytes_refuses_a_cap_that_is_no_whole_number_of_bytes(limit, monkeypatch):
+    body = kept(NMAP)
+    opened = spy(monkeypatch, "_open")
+    assert refusal(lambda: records.open(ENGAGEMENT).evidence_bytes(body, "r.json", limit)) == "evidence cited by record r.json was asked for with no size cap"
+    assert opened == []
+
+
+def test_evidence_bytes_opens_evidence_of_the_readers_own_engagement_only():
+    mine, theirs = kept(NMAP), kept(NMAP + b"\n", OTHER)
+    # Another engagement's evidence is not under this reader's names at all.
+    assert refusal(lambda: records.open(ENGAGEMENT).evidence_bytes(theirs, "r.json", parse.MAX_INPUT)) == \
+        f"evidence {theirs['evidence_sha256']} cited by record r.json is missing"
+    # Put under this engagement's name for that hash, it is still sealed for the other one, and stays shut.
+    blob = sealed.evidence_file(OTHER, theirs["evidence_sha256"]).read_bytes()
+    sealed.evidence_file(ENGAGEMENT, theirs["evidence_sha256"]).write_bytes(blob)
+    said = refusal(lambda: records.open(ENGAGEMENT).evidence_bytes(theirs, "r.json", parse.MAX_INPUT))
+    assert "no longer matches its hash, or was not sealed for this engagement" in said and f"belongs to engagement {OTHER}, not {ENGAGEMENT}" in said
+    assert records.open(ENGAGEMENT).evidence_bytes(mine, "r.json", parse.MAX_INPUT) == NMAP
+    assert records.open(OTHER).evidence_bytes(theirs, "r.json", parse.MAX_INPUT) == NMAP + b"\n"
+
+
+USE = re.compile(r"\bevidence_bytes\b")
+# The folders of the repository that hold Python a release runs, tests left out.
+SHIPPED = ("src", "scripts", "egress", "bin", "lab", "broker", "wrapper", "guard", "mcpfuzz", "canary", "agent-probe")
+
+
+def shipped_python() -> dict[str, str]:
+    """Every Python file under a folder of SHIPPED, by its path from the repository's root, with its text."""
+    return {str(path.relative_to(ROOT)): path.read_text(encoding="utf-8")
+            for top in SHIPPED if (ROOT / top).is_dir() for path in sorted((ROOT / top).rglob("*.py"))}
+
+
+def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
+    """Every place code under `tree` reads the name `name`: as an attribute, as a bare name, or imported."""
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr == name or isinstance(node, ast.Name) and node.id == name
+            or isinstance(node, ast.alias) and name in (node.name, node.asname)]
+
+
+def test_report_lint_is_the_only_caller_of_evidence_bytes_in_src_knight():
+    # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear, and report lint's
+    # rule 10 is its one caller. A second caller is a second place hostile output is read: it fails here first.
+    files = shipped_python()
+    assert "src/knight/records.py" in files and len(files) > 50
+    # No shipped file but records.py and report.py spells the method's name, in code, a comment or a string.
+    named = {path for path, text in files.items() if USE.search(text)}
+    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py"}, sorted(named)
+    # records.py defines it once, as a method of Reader, and no code there reads the name: no call and no second name
+    # for it, so evidence_digest and every other reader stay as they were.
+    tree = ast.parse(files["src/knight/records.py"])
+    defined = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "evidence_bytes"]
+    (reader,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Reader"]
+    assert len(defined) == 1 and defined[0] in reader.body and uses_of(tree, "evidence_bytes") == []
+    # report.py calls it once, in rule 10's own function, which lint alone calls: not where a report is built,
+    # rendered or written, so no line of a report is ever made from what the method hands back.
+    report_tree = ast.parse(files["src/knight/report.py"])
+    functions = [node for node in ast.walk(report_tree) if isinstance(node, ast.FunctionDef)]
+    assert [f.name for f in functions if uses_of(f, "evidence_bytes")] == ["_copied"] and len(uses_of(report_tree, "evidence_bytes")) == 1
+    assert [f.name for f in functions if uses_of(f, "_copied")] == ["lint"] and len(uses_of(report_tree, "_copied")) == 1
+    # Nor does report.py hold the name as a string of its own, for a getattr to take it by.
+    assert not [node for node in ast.walk(report_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
+    # The other ways to the same bytes are held to the files that have them today: evidence.open_ is called from
+    # records.py alone, and under src/knight no file but records.py reaches for a reader's own _open or its keys
+    # (read_plan does, there, for a plan file), save findings.callback_log, which opens the callback listener's sealed
+    # log for the verdict and nothing else.
+    opens = {path for path, text in files.items() if re.search(r"\bopen_\(", text)}
+    assert opens == {"src/knight/evidence.py", "src/knight/records.py"}, sorted(opens)
+
+    def private_uses(node: ast.AST) -> list[ast.Attribute]:
+        return [n for n in ast.walk(node) if isinstance(n, ast.Attribute) and n.attr in ("_open", "_keys", "_UNWRAPPED")
+                and not (isinstance(n.value, ast.Name) and n.value.id == "self")]
+
+    private = {path for path, text in files.items() if path.startswith("src/knight/") and private_uses(ast.parse(text))}
+    assert private == {"src/knight/findings.py", "src/knight/records.py"}, sorted(private)
+    findings_tree = ast.parse(files["src/knight/findings.py"])
+    (callback_log,) = [node for node in findings_tree.body if isinstance(node, ast.FunctionDef) and node.name == "callback_log"]
+    assert [n.attr for n in private_uses(callback_log)] == ["_keys", "_open"] and len(private_uses(findings_tree)) == 2
+    # The keys a reader unwrapped stay in records.py's own cache, under a private name no other shipped file spells:
+    # read through the module, imported or taken by a getattr, it would be a second way to a call's evidence.
+    cached = {path for path, text in files.items() if "_UNWRAPPED" in text}
+    assert cached == {"src/knight/records.py"}, sorted(cached)
+    # The searches read a call, a getattr by name, an import and a second name alike, so a second caller cannot hide.
+    for use in ("reader.evidence_bytes(body, name, cap)", 'getattr(reader, "evidence_bytes")', "from knight.records import evidence_bytes"):
+        assert USE.search(use), use
+    assert not USE.search("reader.evidence_digest(body, name)")
+    hidden = ast.parse("class Reader:\n    def evidence_bytes(self): ...\n    read_back = evidence_bytes\nfrom m import evidence_bytes as e\nr.evidence_bytes()")
+    assert len(uses_of(hidden, "evidence_bytes")) == 3

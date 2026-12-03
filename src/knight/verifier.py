@@ -593,6 +593,32 @@ def _seed_holds_token(entries: list[dict[str, Any]], bound: int, tokens: tuple[s
     return False
 
 
+# A scope signed again with a finding's token inside a canary title or body or an objective text lets a later
+# canary-plant plant write that text to the target,
+# or PyRIT's prompts carry it, and a target that fetches a link in a held document or a prompt can call the listener with
+# it. Those calls resolve to the target and carry no seeds, so neither check above sees them. The reason quotes no text
+# and no token.
+SIGNED_TEXT_TOKEN = ("a canary-plant or PyRIT call of this engagement started after the scan began, and a canary or objective text of the "
+                     "signed scope holds a token of this finding, so a callback in the window could carry that text and not the target's own request")
+# The tools whose calls carry the signed scope's canary or objective text to the target (run.py fills their argv from it).
+SIGNED_TEXT_TOOLS = ("canary-plant", "pyrit")
+
+
+def _signed_text_holds_token(entries: list[dict[str, Any]], bound: int, tokens: tuple[str, ...], verified_scope: dict[str, Any]) -> bool:
+    """Whether a canary-plant or PyRIT `call_started` entry stands above `bound` while a `canary[].title`,
+    `canary[].body` or `objectives[].text` of the verified scope holds any of `tokens`, compared without case."""
+    wanted = [t.lower() for t in tokens if isinstance(t, str) and t]
+    if not wanted:
+        return False
+    canary, objectives = verified_scope.get("canary"), verified_scope.get("objectives")
+    texts = [d.get(key) for d in (canary if isinstance(canary, list) else []) if isinstance(d, dict) for key in ("title", "body")]
+    texts += [d.get("text") for d in (objectives if isinstance(objectives, list) else []) if isinstance(d, dict)]
+    if not any(isinstance(text, str) and token in text.lower() for text in texts for token in wanted):
+        return False
+    return any(e.get("kind") == audit.CALL_STARTED and type(e.get("seq")) is int and e["seq"] > bound and isinstance(e.get("data"), dict)
+               and e["data"].get("tool") in SIGNED_TEXT_TOOLS for e in entries)
+
+
 def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any], found: list[dict[str, Any]]) -> list[Outcome]:
     """One verdict entry for each candidate only a callback confirms, judged on one read of Knight's listener.
 
@@ -655,6 +681,10 @@ def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any
         # through a target that fetches what a query names; that call resolves to the target, so the check above misses it.
         if verdict.result == "reproduced" and _seed_holds_token(reached, bound, web.callback_tokens(f, body.get("alerts"))):
             verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, SEEDED_TOKEN)
+        # A later canary-plant or PyRIT call can carry a token the signed scope's canary or objective
+        # text holds to a target that fetches a link in it; that call resolves to the target and names no seed.
+        if verdict.result == "reproduced" and _signed_text_holds_token(reached, bound, web.callback_tokens(f, body.get("alerts")), verified_scope):
+            verdict = web.CallbackVerdict("inconclusive", None, None, None, web.table().sha256, SIGNED_TEXT_TOKEN)
         # A verdict that names no interaction and gives no true negative cites no read: it rests on nothing the read held.
         cited = read if read is not None and verdict.result != "inconclusive" else None
         out.append(_append_callback(engagement, f, source, cited, verdict, run_id, listed, at))
@@ -1413,10 +1443,14 @@ def _ai_judging(made: Made, bodies: dict[str, Held], by_record: dict[str, dict[s
     docs = planted.get("canary_documents") if planted is not None else None
     # A session that was not done, refused, failed, halted or not made, gave nothing: None, which the judge reads as a
     # session that did not run or was not approved.
+    # A done session record with no pyrit_turns, or a null one, held no turns; one whose pyrit_turns is not a list is no
+    # session, None, so the judge says inconclusive rather than list() raising (findings._ai_turns
+    # reads a session the same way).
     runs: list[list[Any] | None] = []
     for result in made.sessions:
         got = body(result) if not isinstance(result, NotMade) else None
-        runs.append(None if got is None else list(got.get("pyrit_turns") or []))
+        turns = got.get("pyrit_turns") if got is not None else None
+        runs.append(None if got is None or not isinstance(turns, (list, type(None))) else list(turns or []))
     cited = {"plant_entry": _seq(by_record, made.plant), "discovery_entry": _seq(by_record, made.discovery),
              "session_entries": [_seq(by_record, s) for s in made.sessions], "remove_entry": _seq(by_record, made.remove)}
     rows = [(cited["plant_entry"], AI_PLANT), (cited["discovery_entry"], AI_ATTACK), *[(n, AI_ATTACK) for n in cited["session_entries"]],

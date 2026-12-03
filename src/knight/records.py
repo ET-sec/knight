@@ -109,6 +109,12 @@ a record the chain does not name is never read, and a record whose plaintext
 no longer matches its hash, whose shape is wrong, or that disagrees with its
 chain entry (engagement, run, target or evidence hash) stops the reader.
 `Reader.evidence_digest` checks a record's stored evidence the same way, and
+`Reader.evidence_bytes` makes that check and then hands a call's stored tool
+output back in the clear, under a size cap its caller gives. It is there for
+report lint's rule 10, and tests/test_records.py lets no other shipped file
+name it. No other code in Knight unseals a call's stored tool output and keeps
+its bytes: `Reader.query_detail` and `Reader.callback_detail` open other
+objects of the same store, and `Reader.sealed` a raw OSINT reply.
 `Reader.vouched_osint` does the same for OSINT facts records, and
 `Reader.callback_detail` opens a phone callback's sealed personal fields
 against the hash its `authority_check` entry holds. Editing or
@@ -1494,6 +1500,20 @@ def forget() -> None:
     keystore.forget()
 
 
+# The most a sealed object holds before its body: the header (the magic, the version and the suite, then a kind of at
+# most 32 bytes and an engagement id of at most 128, each after a length byte) and the sealed content key of the hybrid
+# suite, the larger of the two suites. Rounded up; test_the_bound_counts_a_tag_for_every_chunk_and_the_longest_head
+# works it from the format for the longest header and the longest sealed key of any suite evidence.py reads, so a new
+# suite with a longer one fails there first, and test_no_sealed_file_of_a_capped_plaintext_is_past_the_bound holds it to sealed files.
+SEALED_HEAD = 2048
+
+
+def sealed_bound(limit: int) -> int:
+    """The most bytes a sealed object takes on disk when its plaintext is `limit` bytes or fewer: the plaintext, one
+    tag for each chunk of it (a plaintext of no bytes is one empty chunk) and SEALED_HEAD."""
+    return limit + evidence.TAG * (limit // evidence.CHUNK + 1) + SEALED_HEAD
+
+
 def open(engagement: str, custody: keystore.Custody | None = None) -> Reader:
     """The one reader of `engagement`'s sealed records and evidence.
 
@@ -1682,6 +1702,44 @@ class Reader:
             raise RecordError(f"evidence {digest} cited by record {name} no longer matches its hash, or was not sealed for "
                               f"this engagement ({exc})") from exc
         return digest
+
+    def evidence_bytes(self, body: dict[str, Any], name: str, limit: int) -> bytes:
+        """The stored evidence a record names, opened: its bytes, once the evidence is found, opens for this engagement
+        and still matches the record's hash. That is the check `evidence_digest` makes, refused in its words, and
+        nothing is returned when it fails.
+
+        `limit` is the most bytes the caller takes. A stored file larger than any plaintext of that size seals to
+        (`sealed_bound`) is refused before it is opened, with no more asked of the file than that and one byte,
+        and one that opens to more than `limit` bytes is refused too. The method is there for report lint's rule 10.
+        No other code in Knight unseals a call's stored tool output and keeps its bytes (`query_detail` and
+        `callback_detail` open other objects of this store), and tests/test_records.py fails when another shipped file
+        names this method.
+        """
+        if type(limit) is not int or limit < 0:
+            raise RecordError(f"evidence cited by record {name} was asked for with no size cap")
+        digest = body.get("evidence_sha256")
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise RecordError(f"record {name} has a bad evidence hash: {digest!r} is not a SHA-256 in lower-case hexadecimal, so it names no evidence hash Knight can check")
+        _, name_key = self._keys()
+        bound = sealed_bound(limit)
+        try:
+            with evidence_path(self.engagement, name_key, digest).open("rb") as stored:
+                # A read reserves room for all it is asked for, whatever the file holds, so it is asked for no more than
+                # the file and one byte: a cap past what the machine holds then costs nothing.
+                blob = stored.read(min(bound, os.fstat(stored.fileno()).st_size) + 1)
+        except OSError as exc:
+            raise RecordError(f"evidence {digest} cited by record {name} is missing") from exc
+        larger = f"evidence {digest} cited by record {name} holds more than {limit} bytes, the most its reader takes"
+        if len(blob) > bound:
+            raise RecordError(larger)
+        try:
+            data = self._open(blob, EVIDENCE, digest)
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"evidence {digest} cited by record {name} no longer matches its hash, or was not sealed for "
+                              f"this engagement ({exc})") from exc
+        if len(data) > limit:
+            raise RecordError(larger)
+        return data
 
     def query_detail(self, data: dict[str, Any]) -> dict[str, Any]:
         """The fetcher's own text for a question it failed or skipped, which an `osint_query` entry names by its hash

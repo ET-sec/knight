@@ -180,10 +180,12 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     assert refused["data"]["record_sha256"] in opened[1]["properties"]["sha256"]
     # The by-design table is one not-applicable result per row, from Knight's fixed table and its hash.
     design = [r for r in cover if r["kind"] == "notApplicable"]
-    assert [r["ruleId"] for r in design] == ["knight/coverage/by_design"] * len(report.BY_DESIGN)
-    for r, (area, reason) in zip(design, report.BY_DESIGN, strict=True):
+    # The table of the default renderer, the one the model was built with (knight.report/6).
+    rows, sha = report.by_design(report.RENDERER)
+    assert [r["ruleId"] for r in design] == ["knight/coverage/by_design"] * len(rows)
+    for r, (area, reason) in zip(design, rows, strict=True):
         assert r["message"]["text"] == f"Not tested by design: {area}: {reason}"
-        assert r["properties"] == {"by_design_sha256": report.BY_DESIGN_SHA256}
+        assert r["properties"] == {"by_design_sha256": sha}
         assert "locations" not in r
     # The tester's own rows are prose from the notes, never a chain entry, so none becomes a result.
     row = yaml.safe_load(NOTES.read_text())["not_tested"][0]
@@ -207,6 +209,20 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     # The refused target is one the scope does not name, so the result names no place.
     assert refusal["ruleId"] == "knight/coverage/refused" and "locations" not in refusal
     assert [r["kind"] for r in finding_results(doc)] == ["fail", "open"] and of(doc, f)["kind"] == "fail"
+
+
+def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
+    # knight.report/6 prints two more by-design rows than /5. The document gives one not-applicable result
+    # per row of the table the model's own renderer printed, with that table's hash: /6's seven rows, /5's five, and the
+    # table /1 to /4 printed for a model of one of them.
+    scan()
+    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6"):
+        model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+        rows, sha = report.by_design(renderer)
+        design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
+        assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
+        assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
+    assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):
@@ -529,9 +545,11 @@ def test_a_finding_on_a_target_the_scope_does_not_name_raises_and_a_decoy_gets_n
     with pytest.raises(error, match="does not name"):
         sarif()._finding_result({**sc, "excluded": ["juice-shop.lab.test"]}, f, "fail", v)
     # The same section 7 lines name the scope target under the signed scope and no place once a decoy entry covers it.
-    (seven,) = [s for s in model_of(signed).sections if s.number == 7]
-    named = [r for r in (sarif()._coverage(sc, line, {}) for line in seven.lines) if r is not None and r["kind"] == "open"]
-    hidden = [r for r in (sarif()._coverage(decoy, line, {}) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    model = model_of(signed)
+    (seven,) = [s for s in model.sections if s.number == 7]
+    design = report.by_design(model.renderer)
+    named = [r for r in (sarif()._coverage(sc, line, {}, design) for line in seven.lines) if r is not None and r["kind"] == "open"]
+    hidden = [r for r in (sarif()._coverage(decoy, line, {}, design) for line in seven.lines) if r is not None and r["kind"] == "open"]
     assert [r["ruleId"] for r in named] == [r["ruleId"] for r in hidden] == ["knight/coverage/refused"]
     assert all("locations" in r for r in named) and not any("locations" in r for r in hidden)
 
@@ -839,8 +857,12 @@ def test_sarif_verifier_and_metrics_refuse_an_incomplete_scan(home, signed, monk
 OTHER_LANE_RULE = "knight/other_lane_findings"
 # The bytes knight ci writes for two fixtures, each SHA-256 in them replaced by its order of first appearance (since a
 # chain's hashes move with its timestamps), as the older code wrote them.
+# The documents of a knight.report/5 model, which knight.report/6 leaves byte equal, and of a knight.report/6 model, whose
+# section 7 holds two more by-design rows and the hash of their table.
 WEB_ONLY = {"verified_csp": "b0ad89fef397bb6dacfc1c0ac7ca03b4f40ace1066ec6fb137032a47220a4d8e",
             "mixed": "9f1d55723b22506c8e5ccd0a152c0509674b5d6f17dcd30a5e72449d9095397e"}
+WEB_ONLY_6 = {"verified_csp": "24ca0832e885fed30db79e53274661f11f0277c2fffda187a7b2578f32d9108d",
+              "mixed": "8f9cd8861bf67b5dc7d5b21c3f9b5adac19db0d98b8bab2197449fa40a2b9230"}
 
 
 def normal_bytes(doc):
@@ -877,8 +899,10 @@ def without_other_lanes(doc):
 def test_with_no_other_lane_the_web_sarif_is_byte_for_byte_what_it_was(home, signed, fixture):
     # A guard, not a fix: it passed before the change and must still pass after.
     verified_csp() if fixture == "verified_csp" else mixed()
+    five = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer="knight.report/5")
+    assert hashlib.sha256(normal_bytes(sarif().document(five, scope.verify(*signed)))).hexdigest() == WEB_ONLY[fixture]
     doc = document(signed)
-    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY[fixture]
+    assert hashlib.sha256(normal_bytes(doc)).hexdigest() == WEB_ONLY_6[fixture]
     assert set(doc["runs"][0]["properties"]) == {"head", "scope_sha256"} and other_lane_results(doc) == []
 
 
@@ -1091,3 +1115,135 @@ def test_an_mcp_not_judged_fingerprint_holds_fixed_identifiers_and_no_error_cate
     text = json.dumps(doc)
     for value in ("server_startup", "server_http_error", "the server answered inspect with an error", "the server lists no tools"):
         assert value not in text and hashlib.sha256(value.encode()).hexdigest() not in text, value
+
+
+# --- An AI endpoint's "Not judged" line is a coverage result of its own ---
+# report._ai_not_judged's line opens "Not judged: " as an MCP server's does, so the coverage table in sarif.py filed it
+# as mcp_not_judged with the MCP text. The tests below failed before their fix: the rule was knight/coverage/mcp_not_judged.
+
+AI_RULE = "knight/coverage/ai_not_judged"
+
+
+# No test held the line for a call that names no ai_endpoint, "Not judged: AI
+# endpoint with no scope id", which must file as ai_not_judged and never as mcp_not_judged.
+@pytest.mark.parametrize("why", ["origin", "module", "no scope id"])
+def test_an_ai_endpoint_section_7_names_not_judged_is_an_ai_not_judged_result_and_no_mcp_one(verified, home, why):
+    import test_findings
+
+    good = test_findings.garak_scan()
+    if why == "no scope id":
+        bad = test_findings.garak_scan("g2", call={k: v for k, v in test_findings.AI_CALL.items() if k != "ai_endpoint"})
+    else:
+        bad = test_findings.garak_scan("g2", origin=None) if why == "origin" else test_findings.garak_scan("g2", probe=test_findings.ai_lab.DAN)
+    assert findings.ai_unread(records_of(bad)) == ("origin" if why == "no scope id" else why)
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert model.renderer not in report.NO_AI
+    doc = sarif().document(model, verified[0])
+    # The results that rest on the bad record's call entry, but for a scope target's own line, which rests on every call.
+    on_bad = [r for r in coverage_results(doc) if {"seq": bad["seq"], "hash": bad["hash"]} in r["properties"].get("chain_entries", [])
+              and r["ruleId"] != "knight/coverage/target_not_finished"]
+    assert [x["ruleId"] for x in on_bad] == [AI_RULE], [(x["ruleId"], x["message"]) for x in on_bad]
+    (r,) = on_bad
+    assert r["ruleId"] == AI_RULE and (r["kind"], r["level"]) == ("open", "none")
+    assert r["message"]["text"] == sarif().COVERAGE_TEXT["ai_not_judged"]
+    assert "Model Context Protocol" not in r["message"]["text"]
+    assert "knight/coverage/mcp_not_judged" not in {x["ruleId"] for x in results(doc)}
+    rules = doc["runs"][0]["tool"]["driver"]["rules"]
+    assert rules[r["ruleIndex"]] == {"id": AI_RULE, "name": "AiNotJudged", "shortDescription": {"text": sarif().COVERAGE_TEXT["ai_not_judged"]}}
+    # The endpoint's scope id is a name on the line, so the primary fingerprint holds it and no reason word; a call
+    # that names no endpoint gives no name, and its status is the whole first part. The call's tool is a name too.
+    names, status = ([], "Not judged: AI endpoint with no scope id") if why == "no scope id" else (["assistant"], "Not judged: AI endpoint ")
+    names = [*names, "garak"]
+    assert r["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(
+        {"rule": AI_RULE, "target": sarif()._named(verified[0], good["data"]["target"]) or sarif().UNNAMED, "names": names,
+         "status": status, "reason_codes": []})
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
+    # The good record's candidate is counted with the other lanes, never as a finding result.
+    assert doc["runs"][0]["properties"]["other_lanes"] == {"ai": {"findings": 1, "verified": 0}}
+
+
+# Mutation of d227d88b (sarif.py:125, the ai_not_judged row's names flag True to False): no test's scope listed the
+# garak call's target, so no result could name a location either way. With the target listed, the result names the
+# scope target entry that covers it, as an MCP server's not judged result does.
+def test_an_ai_endpoint_not_judged_result_names_the_scope_target_as_its_location(verified, home):
+    import test_findings
+
+    listed = dict(verified[0], targets=[*verified[0]["targets"], "assistant.lab.test"])
+    test_findings.garak_scan(origin=None)
+    model = report.build(ENGAGEMENT, listed, None, report.load_notes(NOTES))
+    doc = sarif().document(model, listed)
+    (r,) = [x for x in coverage_results(doc) if x["ruleId"] == AI_RULE]
+    assert r["locations"] == [{"logicalLocations": [{"fullyQualifiedName": "assistant.lab.test", "kind": "resource"}]}]
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
+
+
+#  report._ai_not_judged writes a line for a PyRIT record Knight could not
+# read too, and sarif.COVERAGE files it as ai_not_judged. The rule's text named garak probes alone, and the primary held
+# no tool, so a garak line and a PyRIT line on one endpoint folded into one alert. Failed before: the text named garak
+# alone, and the two primaries were equal.
+def test_a_pyrit_not_judged_line_is_an_ai_not_judged_result_whose_text_names_pyrit(verified, home):
+    import test_findings
+
+    bad = test_findings.pyrit_scan(fixture="hostile.jsonl")
+    doc = sarif().document(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), verified[0])
+    (r,) = [x for x in coverage_results(doc) if {"seq": bad["seq"], "hash": bad["hash"]} in x["properties"].get("chain_entries", [])
+            and x["ruleId"] != "knight/coverage/target_not_finished"]
+    assert r["ruleId"] == AI_RULE and r["message"]["text"] == sarif().COVERAGE_TEXT["ai_not_judged"]
+    assert "garak probes" in r["message"]["text"] and "PyRIT conversations" in r["message"]["text"]
+    assert r["partialFingerprints"]["knight/primary/v1"] == sarif()._sha256(
+        {"rule": AI_RULE, "target": sarif().UNNAMED, "names": ["assistant", "pyrit"], "status": "Not judged: AI endpoint ", "reason_codes": []})
+    assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
+
+
+def test_a_garak_and_a_pyrit_not_judged_line_on_one_endpoint_are_two_alerts(verified, home):
+    import test_findings
+
+    garak = test_findings.garak_scan(origin=None)
+    pyrit = test_findings.pyrit_scan("p2", fixture="hostile.jsonl")
+    doc = sarif().document(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), verified[0])
+    ai = [x for x in coverage_results(doc) if x["ruleId"] == AI_RULE]
+    assert len(ai) == 2
+    by = {e["seq"]: x["partialFingerprints"] for x in ai for e in (garak, pyrit)
+          if {"seq": e["seq"], "hash": e["hash"]} in x["properties"]["chain_entries"]}
+    assert by[garak["seq"]]["knight/primary/v1"] != by[pyrit["seq"]]["knight/primary/v1"]
+    # The class fingerprint groups them: the same rule on the same scope target.
+    assert by[garak["seq"]]["knight/class/v1"] == by[pyrit["seq"]]["knight/class/v1"]
+
+
+# sarif.py:305 `and` read as `or` lived, since every test's call entry named a tool
+# of the fixed identifier shape. A tool that is not a string, or a string of another shape, puts no name in the
+# fingerprint. Failed before (under that mutant): the odd string joined the names and a number raised TypeError.
+def test_only_a_tool_of_the_fixed_identifier_shape_is_a_fingerprint_name():
+    from knight import report
+
+    chain = {1: {"tool": "garak"}, 2: {"tool": "Not A Tool"}, 3: {"tool": 5}, 4: "no entry", 5: {"tool": "pyrit"}}
+    claim = report.Claim(kind="call", entries=tuple((seq, "0" * 64) for seq in (1, 2, 3, 4, 5, 6)), sha256=())
+    assert sarif()._tools(claim, chain) == ["garak", "pyrit"]
+
+
+def records_of(entry):
+    from knight import records
+
+    return records.open(ENGAGEMENT).read_record(entry["data"])
+
+
+# sarif.document reads the findings as the model's renderer read them, so a /5 model over a chain
+# holding a garak candidate counts no ai lane and a /6 one does. Dropping the ai flag at sarif.document fails this test.
+def test_sarif_reads_a_garak_candidate_under_report_6_alone(verified, home, monkeypatch):
+    import test_findings
+
+    from test_report import spy_ai
+
+    test_findings.garak_scan()
+    seen = spy_ai(monkeypatch)
+    five = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer="knight.report/5")
+    seen.clear()
+    doc = sarif().document(five, verified[0])
+    assert seen and set(seen) == {False}, seen
+    assert "other_lanes" not in doc["runs"][0]["properties"]
+    six = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer="knight.report/6")
+    seen.clear()
+    doc = sarif().document(six, verified[0])
+    assert seen and set(seen) == {True}, seen
+    assert doc["runs"][0]["properties"]["other_lanes"] == {"ai": {"findings": 1, "verified": 0}}
+

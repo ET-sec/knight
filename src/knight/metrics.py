@@ -5,11 +5,12 @@ fixed words that quote nothing the file holds, a field version 1 does not
 define, a field it lacks, a value of the wrong type, an empty list, a list
 that repeats an item and any version but 1. `score` is pure: it takes the
 findings and the graph's service nodes as the chain held them at the head,
-the key and the head, and returns a `knight.metrics/2` document. `compute`
+the key and the head, and returns a `knight.metrics/3` document. `compute`
 is the thin reader in front of it: it reads `findings.collect`, as
 `report.sign` reads it for the report renderer it is given, and
 `graph.build` at the head it is given, and the chain entries up to it (the
-`finding_rejected`, `joust_verdict` and `advisor_call` entries), and writes
+`finding_rejected`, `joust_verdict`, `advisor_call` and `model_pipe_call`
+entries), and writes
 nothing to the chain. The key is a ZAP answer key, so
 `compute` refuses, naming the lane, an engagement that holds a finding of
 any lane but web. `render` gives the document's
@@ -60,8 +61,13 @@ the chain, or whose data `joust.write` would not write, stops the scoring in
 fixed words, as section 5 of the report stops the build. The model use block counts the `advisor_call` entries by the
 provider and the model each names; a provider or model that is not a short
 name of letters, digits and `._:/@+-` stops the scoring in fixed words that
-quote neither. The document carries no cost, token count or advisor
-evaluation result.
+quote neither. Its `model_pipe` block, new in `knight.metrics/3`, counts the
+model relay's calls for a tool (the `model_pipe_call` entries,
+`modelpipe.CALL`) by the provider, model and digest each names, sorted; a
+provider or model outside the same short name, or a digest that is not 64
+lowercase hexadecimal characters, stops the scoring in fixed words that quote
+none of them. A relay reply entry is never read. The document carries no
+cost, token count or advisor evaluation result.
 """
 
 from __future__ import annotations
@@ -76,10 +82,10 @@ from typing import Any
 
 import yaml
 
-from knight import findings, graph, joust, parse, records, report, sarif
+from knight import findings, graph, joust, modelpipe, parse, records, report, sarif
 from knight.naming import GraphError
 
-SCHEMA = "knight.metrics/2"
+SCHEMA = "knight.metrics/3"
 KEY_VERSION = 1
 # The chain entry that drops a verified finding, the kind report.sign reads for the same purpose.
 REJECTED = findings.REJECTED
@@ -96,6 +102,8 @@ SCORED = ("zap", "baseline")
 HIDDEN = ("unattributed", "one_address")
 # A provider or model name the model use block carries: operator-configured text, so only these characters.
 NAME = re.compile(r"[A-Za-z0-9._:/@+-]{1,128}")
+# The digest of a model the relay called, as the harness config pins it: 64 lowercase hexadecimal characters.
+DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class MetricsError(ValueError):
@@ -252,25 +260,37 @@ def _joust(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _model_use(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    """The model use block: the `advisor_call` entries among `entries`, counted by the provider and model each names."""
+    """The model use block: the `advisor_call` entries among `entries`, counted by the provider and model each names,
+    and in `model_pipe` the model relay's `model_pipe_call` entries, counted by the provider, model and digest each
+    names."""
     calls: dict[tuple[str, str], int] = {}
+    relayed: dict[tuple[str, str, str], int] = {}
     for e in entries:
-        if e.get("kind") != report.ADVISOR_CALL:
-            continue
-        data = e.get("data")
-        provider, model = (data.get("provider"), data.get("model")) if isinstance(data, dict) else (None, None)
-        if not all(isinstance(name, str) and NAME.fullmatch(name) for name in (provider, model)):
-            raise MetricsError("an advisor call entry names a provider or a model that is not a short name of letters, digits and ._:/@+-")
-        calls[(provider, model)] = calls.get((provider, model), 0) + 1
+        data = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if e.get("kind") == report.ADVISOR_CALL:
+            provider, model = data.get("provider"), data.get("model")
+            if not all(isinstance(name, str) and NAME.fullmatch(name) for name in (provider, model)):
+                raise MetricsError("an advisor call entry names a provider or a model that is not a short name of letters, digits and ._:/@+-")
+            calls[(provider, model)] = calls.get((provider, model), 0) + 1
+        elif e.get("kind") == modelpipe.CALL:
+            provider, model, digest = data.get("provider"), data.get("model"), data.get("digest")
+            if not (all(isinstance(name, str) and NAME.fullmatch(name) for name in (provider, model))
+                    and isinstance(digest, str) and DIGEST.fullmatch(digest)):
+                raise MetricsError("a model relay call entry names a provider, a model or a digest out of shape: a provider and a model are "
+                                   "short names of letters, digits and ._:/@+-, and a digest is 64 lowercase hexadecimal characters")
+            relayed[(provider, model, digest)] = relayed.get((provider, model, digest), 0) + 1
     return {"advisor_calls": sum(calls.values()),
-            "models": [{"provider": provider, "model": model, "calls": n} for (provider, model), n in sorted(calls.items())]}
+            "models": [{"provider": provider, "model": model, "calls": n} for (provider, model), n in sorted(calls.items())],
+            "model_pipe": {"calls": sum(relayed.values()),
+                           "models": [{"provider": provider, "model": model, "digest": digest, "calls": n}
+                                      for (provider, model, digest), n in sorted(relayed.items())]}}
 
 
 def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], key: Key, head: dict[str, Any],
           rejected: Iterable[str] = (), entries: Iterable[dict[str, Any]] = ()) -> dict[str, Any]:
-    """The `knight.metrics/2` document for the findings `found` and the graph's service nodes `services`, as the chain
+    """The `knight.metrics/3` document for the findings `found` and the graph's service nodes `services`, as the chain
     held them at `head`, against `key`; `rejected` holds the ids the `finding_rejected` entries up to `head` name, and
-    `entries` the chain's entries up to `head`, read for the Joust's verdicts and the advisor calls."""
+    `entries` the chain's entries up to `head`, read for the Joust's verdicts, the advisor calls and the model relay's calls."""
     read = list(entries)
     at = _head(head)
     named = set(rejected)
@@ -341,7 +361,7 @@ def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER)
         raise MetricsError("the metrics are read at one audit chain entry, named by its whole sequence number")
     try:
         head, entries = records.counted(engagement, at)
-        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL)
+        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc

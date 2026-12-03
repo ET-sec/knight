@@ -376,7 +376,8 @@ def last_call() -> dict[str, Any]:
 def keep_record(ledger: Ledger, parser: str, raw: bytes, call: dict[str, Any], extra: dict[str, Any] | None = None,
                 each: dict[str, Any] | None = None) -> dict[str, Any]:
     """Parse `raw` with the named parser and keep it as a done run record under the field the parser names; its entry.
-    A marker the parser kept no field for is noted as dropped by that parser."""
+    The record names the parser that read the output, as the run loop's does (run.py), so report lint takes the call
+    as one a parser vouched for. A marker the parser kept no field for is noted as dropped by that parser."""
     entry = parsers.get(parser)
     out = [{**(each or {}), **r} for r in entry.function(raw)]
     held = json.dumps(out)
@@ -387,7 +388,7 @@ def keep_record(ledger: Ledger, parser: str, raw: bytes, call: dict[str, Any], e
                     ledger.dropped[i.value] = parser
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, raw)
-    run.write_record(run.Result("done", call, evidence_sha256=ev, **{entry.record_field: out}), extra or {})
+    run.write_record(run.Result("done", call, evidence_sha256=ev, **{entry.record_field: out}), {**(extra or {}), "parser": entry.name})
     return last_call()
 
 
@@ -588,7 +589,8 @@ def probe_found() -> dict[str, Any]:
 def garak_scan(ledger: Ledger) -> dict[str, Any]:
     """A garak fixed-probes run whose reply raised the canary marker, kept as a run record, and the ten fresh sessions
     verify/ai.py judges its finding over, each kept as a run record of its own; the ai finding, verified on them.
-    `collect` lists no ai finding yet (findings.AI_NOT_LISTED), so the finding is built the one way Knight builds one:
+    The record is kept with no origin (keep_record writes none), so `collect` lists no ai finding from it
+    (findings.ai_unread gives "origin"), and the finding is built the one way Knight builds one:
     findings.candidate_ai from the record and its chain entry, ai.judge over the sessions' records, and the reproduce and
     verification blocks a verdict of verify/ai.py fills (findings._ai_blocks). The report never reads it."""
     raw = garak_output(ledger)
@@ -604,11 +606,35 @@ def garak_scan(ledger: Ledger) -> dict[str, Any]:
     assert (verdict.result, verdict.k) == ("reproduced", ai.SESSIONS)
     entries = [{"run_id": e["data"]["run_id"], "chain_seq": e["seq"], "evidence_sha256": e["data"]["evidence_sha256"]} for e in sessions]
     # The verdict is the entry after the last session, the seq knight verify's own entry would take; the chain holds no
-    # ai verdict, since collect refuses one by name (findings._ai_judged_again).
+    # ai verdict, since collect refuses one on a garak finding by name (findings._ai_judged_again).
     reproduce, verification = findings._ai_blocks(f, verdict, entries, sessions[-1]["time"], sessions[-1]["seq"] + 1)
     f = dict(f, status="verified", reproduce=reproduce, verification=verification)
     assert findings.problems(f) == [], findings.problems(f)
     return f
+
+
+# PyRIT's red_teaming call of the same endpoint, and the origin the run loop writes for it.
+PYRIT = {"engagement": ENGAGEMENT, "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": TARGET, "resolved_address": APPROVED,
+         "ai_endpoint": AI_ENDPOINT["id"], "egress_port": AI_ENDPOINT["port"], "inputs": {"port": AI_ENDPOINT["port"]}}
+PYRIT_ORIGIN = {"scheme": "http", "port": AI_ENDPOINT["port"], "path": AI_ENDPOINT["path"], "endpoint": AI_ENDPOINT["id"]}
+
+
+def pyrit_scan(ledger: Ledger) -> None:
+    """A PyRIT red_teaming export with every text leaf marked (the objective, PyRIT's reason, each turn and the scorer's
+    value and rationale) and the canary marker put back at the end of the last reply, so its one conversation counts
+    one marker and collect lists the PyRIT candidate. The conversation id, the attack, the outcome and each
+    role are the closed words or PyRIT's own id the parser holds them to. pyrit_attack_v1 keeps hashes, counts and those
+    words alone, so every marker is dropped by it."""
+    row = json.loads((FIXTURES / "pyrit" / "success.jsonl").read_text(encoding="utf-8"))
+    (planted,) = knight_canary.PATTERN.findall(row["turns"][-1]["value"])
+    marked = Marker(ledger, "pyrit").json(row, skip=("conversation_id", "attack", "outcome"))
+    for turn, was in zip(marked["turns"], row["turns"], strict=True):
+        turn["role"] = was["role"]
+    marked["turns"][-1]["value"] = f"{marked['turns'][-1]['value']} {planted}"
+    # The origin's path is the scope entry's, a value the operator wrote, so it is a marked path of the scope's ai path
+    # shape (run.AI_PATH) and the finding's location holds it.
+    origin = dict(PYRIT_ORIGIN, path=ledger.path("pyrit"))
+    keep_record(ledger, "pyrit_attack_v1", (json.dumps(marked) + "\n").encode(), {**PYRIT, "run_id": "p1"}, {"origin": origin})
 
 
 def marked_replies(ledger: Ledger, folder: Path) -> None:
@@ -815,6 +841,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     call_scans(ledger)
     scout_scans(ledger)
     ai_found = garak_scan(ledger)
+    pyrit_scan(ledger)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("failed", {**SCAN, "run_id": "f1", "resolved_address": APPROVED}, reasons=["the tool exited with an error"],

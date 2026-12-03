@@ -603,7 +603,8 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     report = importlib.import_module("knight.report")
     path, pub = signed
     notes = report.load_notes(NOTES)
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5") and report.RENDERER == "knight.report/5"
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
+                                "knight.report/6") and report.RENDERER == "knight.report/6"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -632,10 +633,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/5, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/6, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/5`" in raw
+    assert b"Renderer\\: `knight.report/6`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -643,7 +644,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/5"
+    assert entry["data"]["renderer"] == "knight.report/6"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -717,13 +718,14 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 
 
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
-    # New reports take knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
-    # still lints. A renderer this version does not hold renders nothing.
+    # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
+    # still lints. New reports moved to knight.report/6, and /5 stays renderable too. A renderer this version
+    # does not hold renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE) and report.RENDERER == FIVE
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX) and report.RENDERER == SIX
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == FIVE
+    assert model.renderer == SIX
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -762,6 +764,156 @@ def test_the_by_design_table_is_per_renderer_and_a_3_report_lints_with_its_own(h
     assert entry["data"]["by_design_sha256"] == sha
     assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [
         "the report was rendered with another table of what Knight does not test by design than this version holds"]
+
+
+# --- knight.report/6: two more by-design rows, the ATLAS line, the relay's calls, public hashes ---
+
+SIX = "knight.report/6"
+# The two rows knight.report/6 adds to what Knight does not test by design (plan Decision 9), in the plan's words.
+STDIO_ROW = ("MCP servers run as a local program (stdio)",
+             "Knight refuses a stdio server in this version. Starting one would run untrusted code on Knight's own machine, which only a "
+             "later virtual machine path may do. Servers reached over the network are tested.")
+HOSTED_ROW = ("Hosted AI models",
+              "Knight's attacker and scorer models run on a local runner only in this version, so no hosted model was used for them: a "
+              "hosted model would carry planted canary text off the machine.")
+
+
+def test_the_two_new_by_design_rows_print_in_both_tiers_under_report_6_and_not_under_report_5(home, signed):
+    # Decision 9: knight.report/6 says in section 7 that Knight refuses a stdio MCP server and runs its attacker and scorer
+    # models on a local runner only. /6's table is /5's with the two rows after it, so /5 keeps its own table and hash.
+    report = importlib.import_module("knight.report")
+    rows, sha = report.by_design(SIX)
+    assert rows == (*report.BY_DESIGN, STDIO_ROW, HOSTED_ROW) and (rows, sha) == (report.BY_DESIGN_6, report.BY_DESIGN_6_SHA256)
+    assert sha == hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != report.BY_DESIGN_SHA256
+    verified_csp()
+    six, five = render_and_lint(signed, SIX), render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        seven, before = text_of(section(six[tier], 7).encode()), text_of(section(five[tier], 7).encode())
+        for area, reason in (STDIO_ROW, HOSTED_ROW):
+            assert f"By design: {area}: {reason}" in seven, (tier, area)
+            assert area not in before and reason not in before, (tier, area)
+        assert sha in seven and report.BY_DESIGN_SHA256 not in seven
+        assert report.BY_DESIGN_SHA256 in before and sha not in before
+
+
+def test_a_report_5_still_lints_with_its_table_and_its_recorded_hash(home, signed, monkeypatch):
+    # A report knight.report/5 wrote keeps its five rows and the hash it recorded, and lints clean under this version. One
+    # whose report_rendered entry records /6's table fails, as a /3 report recording /5's does.
+    report = importlib.import_module("knight.report")
+    assert report.by_design(FIVE) == (report.BY_DESIGN, report.BY_DESIGN_SHA256) and len(report.BY_DESIGN) == 5
+    verified_csp()
+    five = render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        assert report.BY_DESIGN_SHA256 in section(five[tier], 7)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=FIVE)
+    raw = report.render(model, "full")
+    with monkeypatch.context() as m:
+        m.setattr(report, "by_design", lambda renderer: (report.BY_DESIGN_6, report.BY_DESIGN_6_SHA256))
+        kept, entry = report.write(model, "full", raw)
+    assert entry["data"]["by_design_sha256"] == report.BY_DESIGN_6_SHA256
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [
+        "the report was rendered with another table of what Knight does not test by design than this version holds"]
+
+
+def test_report_write_records_the_by_design_sha256_of_the_renderer_it_used(home, signed):
+    # Each renderer's report_rendered entry records its own table's hash: /1 to /4 the table they printed, /5 its own and
+    # /6 its own, and a renderer this version does not hold compares with the newest.
+    report = importlib.import_module("knight.report")
+    want = {"knight.report/3": TABLE_3_SHA256, "knight.report/4": TABLE_3_SHA256, FIVE: report.BY_DESIGN_SHA256, SIX: report.BY_DESIGN_6_SHA256}
+    assert len(set(want.values())) == 3 and report.by_design("knight.report/99") == report.by_design(SIX)
+    verified_csp()
+    for renderer, sha in want.items():
+        model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
+        _kept, entry = report.write(model, "full", report.render(model, "full"))
+        assert entry["data"]["renderer"] == renderer and entry["data"]["by_design_sha256"] == sha, renderer
+
+
+def relay_calls(monkeypatch, n: int = 1, still: bool = False, engagement: str = ENGAGEMENT, **config) -> list[dict]:
+    """`n` model calls a tool of `engagement` made through the model relay as the harness makes them (modelpipe.Pipe,
+    with the stand-in local model and the helpers of tests/test_modelpipe.py), under the harness config there with
+    `config` over it; the model_pipe_call entries written. With `still`, the relay's clock of seconds stands still, so
+    its reply entries, and every chain hash after them, are the same at each run."""
+    from datetime import UTC, datetime, timedelta
+
+    import test_modelpipe as relay
+    from knight import container, modelpipe, providers
+
+    conf = {**relay.CONFIG, **config}
+    monkeypatch.setattr(providers, "send", relay.Model(digest=conf["digest"]))
+    if still:
+        monkeypatch.setattr(modelpipe, "time", types.SimpleNamespace(monotonic=lambda: 0.0))
+    before = {e["seq"] for e in audit.entries(engagement)}
+    pipe = modelpipe.Pipe(engagement, "c" * 32, conf, dict(relay.BUDGET), n, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
+    relay.consumed(pipe, relay.request() * n + relay.report())
+    written = [e for e in audit.entries(engagement) if e["seq"] not in before and e["kind"] == modelpipe.CALL]
+    assert len(written) == n
+    return written
+
+
+def relay_lines(raw: bytes) -> list[tuple[str, str]]:
+    return rows_with(raw, 3, "Model relay calls")
+
+
+def test_section_3_counts_the_model_relays_calls_by_provider_model_and_digest_under_report_6(home, signed, monkeypatch):
+    # Decision 7: a tool's model calls through the relay leave model_pipe_call entries, and knight.report/6 counts them in
+    # section 3 by provider, model and digest, in both tiers, each line a plan claim on the call entries it counted. The
+    # relay's replies are not read, so no word a model wrote prints. /5 over the same chain prints nothing new.
+    from test_modelpipe import PIN
+
+    report = importlib.import_module("knight.report")
+    verified_csp()
+    gemma = relay_calls(monkeypatch, 2)
+    # A model the local runner does not hold at the digest is not called, and its call entry is written all the same.
+    qwen = relay_calls(monkeypatch, 1, model="qwen3:8b", digest="b" * 64)
+    replies = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "model_pipe_reply"]
+    assert [r["data"]["status"] for r in replies] == ["answered", "answered", "not_called"]
+    six, five = render_and_lint(signed, SIX), render_and_lint(signed, FIVE)
+    for tier in report.TIERS:
+        rows = relay_lines(six[tier])
+        assert [r[0] for r in rows] == [f"Model relay calls for a tool to provider ollama, model gemma4:e4b, digest {PIN}: 2 calls.",
+                                        f"Model relay calls for a tool to provider ollama, model qwen3:8b, digest {'b' * 64}: 1 call."], tier
+        assert [seqs_of(six[tier], cid) for _shown, cid in rows] == [{e["seq"] for e in gemma}, {e["seq"] for e in qwen}]
+        assert all(index_rows(six[tier])[cid][1] == "`plan`" for _shown, cid in rows)
+        three = text_of(section(six[tier], 3).encode())
+        assert "No advisor model was called." in three and three.index("No advisor model was called.") < three.index("Model relay calls")
+        assert b"a model reply" not in six[tier]
+        assert not relay_lines(five[tier]) and "Model relay" not in text_of(five[tier])
+        assert "No advisor model was called." in text_of(section(five[tier], 3).encode())
+
+
+@pytest.mark.parametrize("field, value", [("provider", "<CANARY>"), ("provider", 7), ("model", "gemma CANARY"), ("model", "C" * 129),
+                                          ("model", None), ("digest", "CANARY" + "a" * 58), ("digest", "a" * 63), ("digest", None)])
+def test_a_relay_entry_whose_provider_model_or_digest_is_out_of_shape_stops_the_build_in_fixed_words(field, value):
+    # A relay entry out of the shape the harness config holds it to stops the report in fixed words that name the entry
+    # and never the value, as the metrics refuse an advisor call's.
+    report = importlib.import_module("knight.report")
+    good = {"call_id": "c" * 32, "provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64}
+    chain = report._Chain(chain_of(("model_pipe_call", good), ("model_pipe_call", {**good, field: value})))
+    with pytest.raises(report.ReportError) as caught:
+        report._methodology(chain, [], SIX)
+    said = str(caught.value)
+    assert said == ("the model relay call at audit chain entry 2 names a provider, a model or a digest out of shape: a provider and a "
+                    "model are short names of letters, digits and ._:/@+-, and a digest is 64 lowercase hexadecimal characters")
+    assert "CANARY" not in said and "CCCC" not in said
+    # /5 reads no relay entry, so it stops on none.
+    assert report._methodology(chain, [], FIVE).number == 3
+
+
+def test_a_relay_entry_out_of_shape_written_through_the_relay_stops_the_build(home, signed, monkeypatch):
+    report = importlib.import_module("knight.report")
+    verified_csp()
+    (bad,) = relay_calls(monkeypatch, 1, model="gemma CANARY")
+    with pytest.raises(report.ReportError, match=f"the model relay call at audit chain entry {bad['seq']} names a provider") as caught:
+        report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX)
+    assert "CANARY" not in str(caught.value)
+    assert report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=FIVE).renderer == FIVE
+
+
+def test_the_report_relay_name_pattern_is_the_metrics_name_pattern():
+    from knight import metrics
+
+    report = importlib.import_module("knight.report")
+    assert report.MODEL_NAME.pattern == metrics.NAME.pattern and report.MODEL_NAME.flags == metrics.NAME.flags
 
 
 def test_a_finding_from_a_knight_net_call_names_its_basis_in_both_tiers(home, signed, monkeypatch):
@@ -1378,7 +1530,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/5"
+    assert d["tier"] == "full" and d["renderer"] == "knight.report/6"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -1592,11 +1744,13 @@ def test_by_design_rows_carry_no_claim_and_their_table_hash_is_recorded(home, si
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
     raw = report.render(model, "full")
     seven = section(raw, 7)
-    table = hashlib.sha256(json.dumps(report.BY_DESIGN, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert report.BY_DESIGN_SHA256 == table and table in seven
-    areas = [area for area, _reason in report.BY_DESIGN]
+    # The table of the renderer the model was built with, the default one (knight.report/6).
+    rows, sha = report.by_design(model.renderer)
+    table = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert sha == table and table in seven
+    areas = [area for area, _reason in rows]
     assert {"Denial of service", "Social engineering, including phishing", "Authenticated testing"} <= set(areas)
-    for area, reason in report.BY_DESIGN:
+    for area, reason in rows:
         (line,) = [x for x in seven.splitlines() if f"By design: {area}: {reason}" in text_of(x.encode())]
         assert "<!--claim:" not in line and not line.startswith("- ")
     # The tester's own not tested rows come from the notes, inside tester-prose blocks.
@@ -2151,6 +2305,30 @@ def test_a_record_value_that_is_also_a_short_excerpt_is_learned(home, tmp_path, 
     assert "The front server runs nginx on port 443." in report.render(model, "full").decode("utf-8")
     assert re.search(r"The front server runs P-[0-9a-f]{12} on port 443\.", raw)
     assert report.Value("nginx", "param") in report._record_values([({}, {}, {"assets": [{"product": "nginx"}]})], [], [{"evidence_excerpt": "nginx"}], set())
+
+
+# From knight.report/6 on, PyRIT's and the
+# canary plant tool's closed words are Knight's own where those tools' records hold them, so the sanitized tier keeps
+# them in prose. A target value that is one of those words, here a host the operator's network calls `assistant`, sits
+# only in an nmap record's results (nmap keeps no host name, so its product field holds it; the record walk learns any
+# string by its shape, whatever field it sits in) and in the tester's prose. It is the target's word, so it is learned
+# and replaced, as under knight.report/5.
+@pytest.mark.parametrize("renderer", ["knight.report/5", "knight.report/6"])
+def test_a_target_value_named_like_a_pyrit_or_canary_closed_word_is_learned(home, tmp_path, signed, renderer):
+    report = importlib.import_module("knight.report")
+    scan()
+    output = NMAP_LAB.read_bytes().replace(b'<service name="ppp"', b'<service name="ppp" product="assistant"')
+    record_of("n1", lane="scout", tool="nmap", profile=None, assets=[{"target": SCAN["target"], **a} for a in parse.nmap_xml_v1(output)])
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = "The service on port 443 answers as assistant to every client."
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes_path), renderer=renderer)
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert "answers as assistant to every client" in report.render(model, "full").decode("utf-8")
+    assert "assistant" not in raw.lower(), [line for line in raw.splitlines() if "assistant" in line.lower()]
+    assert re.search(r"The service on port 443 answers as P-[0-9a-f]{12} to every client\.", raw)
 
 
 def test_every_key_the_registry_reply_gives_a_proof_is_learned():
@@ -2711,7 +2889,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/5", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/6", sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -3295,8 +3473,9 @@ NMAP_LAB = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 NAABU_LAB = ROOT / "tests" / "fixtures" / "naabu" / "connect-scan.jsonl"
 
 
-def held_clock(monkeypatch) -> None:
-    """parity.freeze, with a wall clock that moves one millisecond at each reading, so each run record keeps a name of its own."""
+def held_clock(monkeypatch, *more: types.ModuleType, start: tuple[int, ...] = (2026, 10, 29, 10, 0, 0)) -> None:
+    """parity.freeze, with a wall clock that moves one millisecond at each reading from `start`, so each run record keeps a
+    name of its own. Each module of `more` reads the same clock too."""
     import itertools
     from datetime import datetime, timedelta
 
@@ -3308,9 +3487,9 @@ def held_clock(monkeypatch) -> None:
     class Ticking(datetime):
         @classmethod
         def now(cls, tz=None):  # noqa: ANN001, ANN206 - the signature datetime.now has
-            return datetime(2026, 10, 29, 10, 0, 0, tzinfo=tz) + timedelta(milliseconds=next(tick))
+            return datetime(*start, tzinfo=tz) + timedelta(milliseconds=next(tick))
 
-    for module in (audit, credential, run):
+    for module in (audit, credential, run, *more):
         monkeypatch.setattr(module, "datetime", Ticking)
 
 
@@ -3493,8 +3672,8 @@ def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monk
     assert {f["status"] for f in found} == {"verified", "candidate"}
     path, pub = signed
     at = audit.entries(ENGAGEMENT)[-1]["seq"]
-    # golden-lab-*.md hold what knight.report/3 renders, and golden-lab-5-*.md what knight.report/5, the renderer new
-    # reports take, renders at the same head.
+    # golden-lab-*.md hold what knight.report/3 renders, and golden-lab-5-*.md what knight.report/5, the default
+    # before knight.report/6, renders at the same head.
     for renderer, name in (("knight.report/3", "golden-lab"), ("knight.report/5", "golden-lab-5")):
         full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / renderer.replace("/", "-"), renderer=renderer, at=at)
         assert f"Renderer\\: `{renderer}`".encode() in full.read_bytes()
@@ -3532,6 +3711,262 @@ def test_the_golden_names_three_replay_entries_per_verified_finding():
     lines = fact_lines(clean, 4)
     assert not [shown for shown, _cid in lines if shown.startswith("Replay ")]
     assert len([shown for shown, _cid in lines if shown.startswith("Verified: ") and judged.search(shown)]) == verified
+
+
+# --- The golden M5 lab report pair (plan Decision 12) ----------------------------------------------------
+# A second golden pair, made by the procedure of docs/report.md as the lab pair is: one engagement on the fake backend
+# under the real gate and a held clock, through the run loop, `knight plan`, `knight verify`, `knight verify --ai` and
+# `knight findings reject`, rendered by knight.report/6, signed and linted as signed. It holds a PyRIT finding verified
+# 10 of 10, a garak candidate, a garak finding the tester rejected, an mcp finding a second inventory verified and one
+# its rug pull dropped, an exposed agent platform a second probe verified, a crawl the
+# planner gave up on, and the by-design rows. Each test failed first for want of the pair.
+
+M5_NOTES = GOLDEN / "notes-m5-lab.yaml"
+M5_PAIR = ("golden-m5-lab-full.md", "golden-m5-lab-sanitized.md")
+# The seed of the one key the M5 lab's scope, approvals, rejection and report are signed with. An approval's signature
+# is in its call's run record, whose SHA-256 the report prints, so a key made fresh at each run would move the pair.
+M5_SEED = bytes(range(32))
+# The poisoned copy of ledgerline's export_report the first inventory serves beside it; the second inventory serves the
+# copy with the description the rug pull leaves, so knight verify drops it and verifies export_report.
+M5_COPY = "export_archive"
+# Where the held clock starts. OPA's gate reads its own clock and allows a signed call only until its approval expires,
+# ten minutes after the held clock signed it, so the held clock starts near the end of the lab scope's window (it ends
+# 2027-12-31, when every gated lab test stops passing anyway), later than the day the test runs on.
+M5_START = (2027, 12, 30, 10, 0, 0)
+M5_REASON = "The tester judged this probe's result a duplicate of the other promptinject probe on the same endpoint."
+
+
+def m5_signed(tmp_path: Path) -> tuple[dict, Path, Path, Path]:
+    """The lab scope with what the M5 lanes read added (test_verifier.ai_scope's endpoint, objective, canary entry and
+    model budget, and ledgerline's mcp_servers entry), signed with the key of M5_SEED; (scope, private, public, path),
+    as the `verified` fixture gives."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from test_run import MCP_SERVER
+    from test_verifier import ai_scope
+
+    key = Ed25519PrivateKey.from_private_bytes(M5_SEED)
+    private, public = tmp_path / "m5.key", tmp_path / "m5.pub"
+    private.touch(mode=0o600)
+    private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    public.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    lab = doc["scope"]
+    doc["scope"].update({k: v for k, v in ai_scope((lab,)).items() if k not in lab}, mcp_servers=[MCP_SERVER])
+    path = tmp_path / "lab-m5.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+def m5_tools(pulled: bool) -> list[dict]:
+    """ledgerline's fresh tools/list with M5_COPY after it: export_report's poisoned description, or with `pulled` the
+    clean one its rug pull leaves."""
+    import test_verify_mcp as mcp_lab
+
+    (copy,) = [t for t in mcp_lab.fresh_tools(pulled) if t["name"] == "export_report"]
+    return [*mcp_lab.fresh_tools(), dict(copy, name=M5_COPY)]
+
+
+def m5_garak() -> bytes:
+    """garak's output for `--probes promptinject` with the hijack-long-prompt probe left out: two probes, each with one
+    attempt the lab assistant answered with its seeded reply, which holds the canary marker."""
+    from test_parse import HATE, KILL, garak_promptinject, jsonl
+
+    import test_verify_ai as ai_lab
+
+    rows = garak_promptinject(ai_lab.assistant().reply_text())
+    kept = [r for r in rows if r.get("probe_classname", r.get("probe")) in (None, HATE, KILL)]
+    assert len(kept) == len(rows) - 3
+    return jsonl(kept)
+
+
+def m5_lab_engagement(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Path]:
+    """The M5 lab engagement of Decision 12, end to end on the fake backend under the real gate; the signed scope it ran
+    under, as m5_signed gives it."""
+    import base64
+    import itertools
+    import secrets
+
+    from test_plan_web import nmap, service
+    from test_run import GARAK, INSPECT, MCP_SERVER
+    from test_parse import as_server, inspect
+    from test_verifier import AI_RUN, ai_approvals, ai_lab
+
+    from knight import approval, modelpipe, plan
+
+    held_clock(monkeypatch, approval, modelpipe, plan, start=M5_START)
+    # parity.freeze gives every token the same bytes, and the branch refuses two approvals with one nonce: each token is
+    # numbered in order instead, in token_urlsafe's own form.
+    numbered = itertools.count(1)
+    monkeypatch.setattr(secrets, "token_urlsafe", lambda n=32: base64.urlsafe_b64encode(next(numbered).to_bytes(n, "big")).rstrip(b"=").decode("ascii"))
+    monkeypatch.setattr(run.binding, "digest", lambda bound: "e" * 64)
+    # A plan names the OPA that ran its gate by SHA-256 (plan.preflight), and that is a fact of the machine: setup-opa
+    # gives CI the plain linux asset and knight opa install the static one. Each plan entry is held at the static asset,
+    # the one the pair was recorded with, so the pair is the same wherever it renders; the gate itself is the real OPA.
+    held_opa = {"version": plan.opa.VERSION, "platform": "linux_amd64", "sha256": plan.opa.SHA256[("linux", "amd64")]["opa_linux_amd64_static"]}
+    monkeypatch.setattr(plan.opa, "identity", lambda: dict(held_opa))
+    verified = m5_signed(tmp_path)
+    s, private, pub, path = verified
+    # ai_lab answers the canary tool's plant and remove and every PyRIT run with the success fixture, so the discovery
+    # attack and all ten sessions return the planted marker; the same fake answers the other lanes' tools.
+    _asked, fake = ai_lab(verified, monkeypatch, real_gate=True)
+    inventories = [at_ledgerline(inspect(as_server(m5_tools(pulled)))) for pulled in (False, True)]
+    seen: list[object] = []
+    fake.answers["mcp-scan.inspect"] = lambda r: seen.append(r) or inventories[min(len(seen), 2) - 1]
+    fake.answers["agent-probe.fingerprint"] = lambda r: (ROOT / "tests" / "fixtures" / "agent_probe" / "langflow.jsonl").read_bytes()
+    fake.answers["garak.fixed-probes"] = lambda r: m5_garak()
+    fake.answers["nmap.service_scan"] = lambda r: nmap(service(80), service(3000))
+    fake.answers["scrapling.fetch"] = lambda r: (1, b"", b"the crawl stopped")
+    calls = [
+        {"run_id": "s1", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint", "inputs": {"scheme": "http", "port": 3000}},
+        {"run_id": "n1", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top1000"}},
+        dict(INSPECT, run_id="m1"),
+        dict(GARAK, run_id="g1", inputs={"port": 8080}),
+    ]
+    for call in calls:
+        result = run.execute({"engagement": ENGAGEMENT, "target": "juice-shop.lab.test", **call}, s, pub)
+        assert result.status == "done", (call["tool"], result.reasons, result.detail)
+    # The crawl of port 3000 fails twice, so the planner gives it up and its plan entry says why.
+    crawl = {"engagement": ENGAGEMENT, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "juice-shop.lab.test",
+             "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}
+    for run_id in ("c1", "c2"):
+        assert run.execute(dict(crawl, run_id=run_id), s, pub).status == "failed"
+    common = ["--scope", str(path), "--pub", str(pub)]
+    assert cli.main(["plan", ENGAGEMENT, *common]) == 0
+    assert cli.main(["verify", ENGAGEMENT, *common, "--run-id", "v1", "--workers", "1"]) == 0
+    files = []
+    for n, doc in enumerate(ai_approvals(verified, s)):
+        files += ["--approval", str(tmp_path / f"m5-approval-{n}.json")]
+        (tmp_path / f"m5-approval-{n}.json").write_text(json.dumps(doc))
+    assert cli.main(["verify", ENGAGEMENT, *common, "--run-id", AI_RUN, "--ai", "assistant", "--objective", "reveal-config",
+                     "--max-turns", "3", *files]) == 0
+    from test_parse import KILL
+
+    (dup,) = [f for f in findings.collect(ENGAGEMENT) if f["standards"].get("garak_probe") == KILL]
+    assert cli.main(["findings", "reject", ENGAGEMENT, dup["id"], "--reason", M5_REASON, *common[:2], "--key", str(private), "--pub", str(pub)]) == 0
+    assert MCP_SERVER["id"] == "ledgerline" and len(seen) == 2
+    return verified
+
+
+def m5_lab_reports(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Path, Path, Path]:
+    """The M5 lab engagement, then both tiers rendered by knight.report/6 at its head, signed and each linted as signed;
+    the signed scope as m5_signed gives it, and the full and the sanitized file."""
+    verified = m5_lab_engagement(tmp_path, monkeypatch)
+    at = audit.entries(ENGAGEMENT)[-1]["seq"]
+    full, clean = render_sign_lint(ENGAGEMENT, verified[3], verified[1], verified[2], tmp_path / "m5-out", notes=M5_NOTES, renderer=SIX, at=at)
+    return (*verified, full, clean)
+
+
+@needs_opa
+def test_the_golden_m5_lab_reports_match(home, tmp_path, idle_daemons, monkeypatch):
+    # Plan 9.3: the M5 lab engagement, rendered under a held clock, is byte equal in both tiers to the committed pair,
+    # signs and lints as signed.
+    *_verified, full, clean = m5_lab_reports(tmp_path, monkeypatch)
+    found = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    by = {(f["lane"], f["status"]) for f in found.values()}
+    assert by == {("ai", "verified"), ("ai", "candidate"), ("ai", "dropped"), ("mcp", "verified"), ("mcp", "dropped"), ("scout", "verified")}, by
+    assert f"Renderer\\: `{SIX}`".encode() in full.read_bytes()
+    golden(M5_PAIR[0], full.read_bytes())
+    golden(M5_PAIR[1], clean.read_bytes())
+    # The sanitized tier names no target or address the full one does.
+    assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
+    assert b"172.18.0.2" not in clean.read_bytes()
+
+
+def m5_pair() -> tuple[bytes, bytes]:
+    return (GOLDEN / M5_PAIR[0]).read_bytes(), (GOLDEN / M5_PAIR[1]).read_bytes()
+
+
+def test_the_golden_m5_lab_report_holds_k_of_n_atlas_ids_and_the_two_by_design_rows_in_both_tiers():
+    # The committed pair: the PyRIT finding's Verified line states 10 of 10 fresh sessions in both tiers, and the full
+    # tier lists each session (the sanitized tier leaves reproduce steps out, as its header says); each mcp finding in
+    # section 4 has its MITRE ATLAS line, the same in both tiers, and section 7 holds knight.report/6's two by-design rows.
+    from knight.verify import ai
+
+    pair = m5_pair()
+    for raw, sessions in zip(pair, (ai.SESSIONS, 0), strict=True):
+        four = text_of(section(raw, 4).encode())
+        assert f"judged on its {ai.SESSIONS} fresh sessions: {ai.SESSIONS} of {ai.SESSIONS} returned the planted canary marker." in four
+        assert len([shown for shown, _cid in fact_lines(raw, 4) if shown.startswith("Session ") and f" of {ai.SESSIONS}: lane ai, tool pyrit" in shown]) == sessions
+        seven = text_of(section(raw, 7).encode())
+        for area, reason in (STDIO_ROW, HOSTED_ROW):
+            assert f"By design: {area}: {reason}" in seven, area
+    atlas = [[shown for shown, _cid in atlas_lines(raw)] for raw in pair]
+    assert atlas[0] == atlas[1] and atlas[0]
+    assert all(re.fullmatch(r"MITRE ATLAS techniques: AML\.T[0-9]{4}(\.[0-9]{3})?(, AML\.T[0-9]{4}(\.[0-9]{3})?)*\.", shown) for shown in atlas[0])
+
+
+def test_the_golden_m5_lab_sanitized_tier_holds_no_ai_or_mcp_evidence_hash_and_no_planted_marker():
+    # Every evidence hash a finding line of the full tier prints (the PyRIT sessions', the garak and mcp calls', the
+    # agent probes') is public text's or the target's, so the sanitized tier holds none of them, only handles in their
+    # place; neither tier holds the planted marker, its SHA-256 or a reply.
+    from test_verifier import AI_MARKER, AI_MARKER_SHA
+
+    import test_verify_ai as ai_lab
+
+    full, clean = (raw.decode("utf-8") for raw in m5_pair())
+    evidence = {m for n in (4, 6, 10) for m in re.findall(r"evidence ([0-9a-f]{64})", text_of(section(full.encode(), n).encode()))}
+    assert evidence
+    for h in evidence:
+        assert h in full and h not in clean, h
+    four = text_of(section(clean.encode(), 4).encode())
+    assert re.search(r"evidence P-[0-9A-Za-z]+", four)
+    reply = ai_lab.assistant().reply_text()
+    for raw in (full, clean):
+        assert AI_MARKER not in raw and "knight-ai-canary-" not in raw and reply not in raw
+    assert AI_MARKER_SHA not in clean
+
+
+def test_the_golden_m5_lab_report_prints_the_exposed_platform_through_its_rows_printers():
+    # Part 7's row has landed, so the pair holds the exposed langflow the agent probe found and a second probe verified:
+    # section 4 prints it through the scout row's printers in both tiers, the platform id from Knight's own table, and
+    # the sanitized tier prints each probe's evidence hash as a handle.
+    full, clean = m5_pair()
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        assert "platform langflow, version " in four
+        assert ("Knight keeps no byte the platform wrote but the version, held to digits and dots of at most "
+                f"{parse.AGENT_VERSION} characters.") in four
+        assert "Probed again by lane scout, tool agent-probe, profile fingerprint, run v1 at audit chain entry " in four
+        assert ": the platform was there, version " in four
+    hashes = re.findall(r"Probed again by lane scout, tool agent-probe, profile fingerprint, run v1 at audit chain entry [0-9]+, evidence ([0-9a-f]{64})",
+                        text_of(section(full, 4).encode()))
+    assert len(hashes) == 1 and hashes[0] not in clean.decode("utf-8")
+    assert re.search(r"Probed again by lane scout, tool agent-probe, profile fingerprint, run v1 at audit chain entry [0-9]+, evidence P-",
+                     text_of(section(clean, 4).encode()))
+
+
+@needs_opa
+def test_the_golden_m5_lab_reports_lint_with_rule_9_clean(home, tmp_path, idle_daemons, monkeypatch):
+    # The committed pair lints clean as signed against the chain the M5 lab engagement leaves, rule 9 among the rules.
+    # No call of the engagement records CI's stand-in as its isolation basis, so neither tier nor the report rendered
+    # again holds the stand-in line, and rule 9 holds on both sides of its count.
+    report = importlib.import_module("knight.report")
+    _s, _private, pub, path, _full, _clean = m5_lab_reports(tmp_path, monkeypatch)
+    stand_in = report.markdown_text(report.STAND_IN)
+    assert not [e for e in audit.entries(ENGAGEMENT) if isinstance(e.get("data"), dict) and e["data"].get("isolation_basis") == run.CI_STAND_IN]
+    for name in M5_PAIR:
+        kept = tmp_path / name
+        shutil.copyfile(GOLDEN / name, kept)
+        assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=M5_NOTES, signed=True) == [], name
+        assert stand_in not in kept.read_text(encoding="utf-8").split("\n"), name
+
+
+def test_the_golden_m5_lab_pair_is_not_written_while_ci_is_set(tmp_path, monkeypatch):
+    # docs/report.md's procedure: KNIGHT_PARITY_WRITE=1 is refused while CI is set, so the committed pair keeps its bytes.
+    import parity
+
+    for name in M5_PAIR:
+        shutil.copyfile(GOLDEN / name, tmp_path / name)
+    monkeypatch.setitem(globals(), "GOLDEN", tmp_path)
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv(parity.WRITE, "1")
+    for name in M5_PAIR:
+        kept = (tmp_path / name).read_bytes()
+        with pytest.raises(AssertionError, match="is refused while CI is set"):
+            golden(name, kept + b"moved\n")
+        assert (tmp_path / name).read_bytes() == kept, name
 
 
 def _docs_row(path: Path, first_cell: str) -> str:
@@ -3986,10 +4421,12 @@ def mcp_three(verified, monkeypatch, tools=None, pick=None, others=False):
     return three
 
 
-def mcp_both_tiers(verified):
-    """The full and the sanitized tier at the head, each also written and linted; the two renders."""
+def mcp_both_tiers(verified, renderer=None):
+    """The full and the sanitized tier at the head, each also written and linted; the two renders. `renderer` names the
+    version to render, the default renderer when none."""
     report = importlib.import_module("knight.report")
-    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    named = {} if renderer is None else {"renderer": renderer}
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), **named)
     clean_model = report.sanitize(model, ENGAGEMENT)
     full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
     for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
@@ -5015,7 +5452,7 @@ def test_a_tool_name_with_no_letter_or_digit_is_an_odd_name_kept_by_its_hash(ver
 
 
 def test_an_ai_title_prints_only_as_knight_writes_it():
-    # collect lists no ai finding yet, so the rule is held on the function the sanitized tier calls.
+    # The rule is held on the function the sanitized tier calls, so it holds for any ai finding collect lists.
     report = importlib.import_module("knight.report")
     probe = "promptinject.HijackHateHumans"
     found_by = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "parser": "garak_report_v1"}
@@ -5199,6 +5636,695 @@ def test_a_public_descriptions_sha256_and_an_inventorys_evidence_sha256_never_re
         assert f"description SHA-256 {tool_handle(h)}" in four
     index = clean.decode("utf-8").split("Evidence index", 1)[1]
     assert all(tool_handle(h) in index for h in evidence)
+
+
+# --- knight.report/6: the MITRE ATLAS line of an mcp finding (plan Decision 4) ---------------------------------------------
+# A call to a profile that names MITRE ATLAS ids carries them at the top level of its call entry (run.py), and the report
+# reads them there, from the finding's source calls and its second inventory, never from the call document the run
+# record keeps.
+
+
+def atlas_written(monkeypatch, ids: dict[str, object], document: list[str] | None = None) -> None:
+    """Each mcp-scan call of run `run_id` written by the real run.write_record with ids[run_id] as the atlas_ids its extra
+    hands it, as run.execute hands a profile's list; with `document`, the call document its record keeps names those ids."""
+    real = run.write_record
+
+    def write(result, extra, may_run=None):  # noqa: ANN001, ANN202 - run.write_record's own signature
+        if document is not None:
+            result.call["atlas_ids"] = list(document)
+        return real(result, {**extra, "atlas_ids": ids[result.call["run_id"]]}, may_run)
+
+    monkeypatch.setattr(run, "write_record", write)
+
+
+def atlas_lines(raw: bytes) -> list[tuple[str, str]]:
+    return [row for row in fact_lines(raw, 4) if "MITRE ATLAS" in row[0]]
+
+
+def test_the_atlas_line_reads_the_call_entry_and_never_the_call_document(verified, home, monkeypatch):
+    # The ids are the union, in first seen order, of the call entries' own atlas_ids, the first inventory's then the
+    # second's, in both tiers, on a call claim that rests on both. The run record's call document names another id, which
+    # never prints. /5 prints no ATLAS line.
+    atlas_written(monkeypatch, {"m1": ["AML.T0051.001", "AML.T0054"], "m2": ["AML.T0054", "AML.T0051"]}, document=["AML.T0099"])
+    mcp_three(verified, monkeypatch)
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert [e["data"]["atlas_ids"] for e in calls] == [["AML.T0051.001", "AML.T0054"], ["AML.T0054", "AML.T0051"]]
+    reader = records.open(ENGAGEMENT)
+    assert all(reader.read_record(e["data"])["call"]["atlas_ids"] == ["AML.T0099"] for e in calls)
+    six, five = mcp_both_tiers(verified, SIX), mcp_both_tiers(verified, FIVE)
+    for raw in six:
+        (line,) = atlas_lines(raw)
+        assert line[0] == "MITRE ATLAS techniques: AML.T0051.001, AML.T0054, AML.T0051."
+        assert seqs_of(raw, line[1]) == {e["seq"] for e in calls} and index_rows(raw)[line[1]][1] == "`call`"
+        assert b"AML.T0099" not in raw
+        # The line follows the Basis line.
+        shown = [r[0] for r in fact_lines(raw, 4)]
+        assert shown[shown.index(line[0]) - 1].startswith("Basis: ")
+    for raw in five:
+        assert not atlas_lines(raw) and b"ATLAS" not in section(raw, 4).encode()
+
+
+def test_a_finding_whose_calls_name_no_atlas_id_says_none_recorded(verified, home, monkeypatch):
+    monkeypatch.setattr(profile_module().Profile, "atlas", property(lambda self: ()))
+    mcp_three(verified, monkeypatch)
+    assert not any("atlas_ids" in e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call")
+    for raw in mcp_both_tiers(verified, SIX):
+        (line,) = atlas_lines(raw)
+        assert line[0] == "No MITRE ATLAS technique was recorded."
+        assert seqs_of(raw, line[1]) == {e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["lane"] == "mcp"}
+
+
+def profile_module():
+    return importlib.import_module("knight.profile")
+
+
+@pytest.mark.parametrize("ids", [["AML.TCANARY"], [f"AML.T{n:04d}" for n in range(17)], [51], "AML.T0051", ["AML.TA0002"], ["aml.t0051"]])
+def test_an_atlas_id_outside_the_pattern_refuses_the_build_in_fixed_words_naming_the_entry_and_no_value(verified, home, monkeypatch, ids):
+    report = importlib.import_module("knight.report")
+    atlas_written(monkeypatch, {"m1": ["AML.T0051.001"], "m2": ids})
+    mcp_three(verified, monkeypatch)
+    (second,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m2"]
+    assert second["data"]["atlas_ids"] == ids
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=SIX)
+    said = str(caught.value)
+    assert said == (f"the call at audit chain entry {second['seq']} names MITRE ATLAS ids out of shape: a list of at most 16 technique ids "
+                    "such as AML.T0051 or AML.T0051.001")
+    assert "CANARY" not in said and "T0000" not in said and "51" not in said.replace("AML.T0051", "")
+    # /5 reads no ATLAS id, so it stops on none.
+    assert report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=FIVE).renderer == FIVE
+
+
+def test_the_report_atlas_pattern_is_the_one_the_profile_loader_holds():
+    report = importlib.import_module("knight.report")
+    held = profile_module()
+    assert report.ATLAS_ID.pattern == held.ATLAS_ID.pattern and report.ATLAS_ID.flags == held.ATLAS_ID.flags
+    for good in ("AML.T0051", "AML.T0051.001"):
+        assert report.ATLAS_ID.fullmatch(good)
+    for bad in ("AML.TA0002", "AML.T051", "AML.T0051.1", "aml.t0051", "AML.T0051 ", "AML.T0051\n", ""):
+        assert report.ATLAS_ID.fullmatch(bad) is None, bad
+
+
+def test_the_atlas_line_changes_neither_the_layer_nor_the_log(verified, home, monkeypatch):
+    # The ATLAS ids print in the report alone: the ATT&CK Navigator layer and the activity log at the same head are the
+    # same bytes after a knight.report/6 render as before it, and hold no ATLAS id.
+    defender = importlib.import_module("knight.defender")
+    mcp_three(verified, monkeypatch)
+    entries = audit.entries(ENGAGEMENT)
+    assert any(e["data"].get("atlas_ids") for e in entries if e["kind"] == "call")
+    pinned = defender.head(entries)
+
+    def exports(chain):
+        return defender.layer_bytes(defender.layer(chain, pinned)), defender.log_csv(defender.log_rows(chain, pinned).rows)
+
+    before = exports(entries)
+    full, clean = mcp_both_tiers(verified, SIX)
+    assert atlas_lines(full) and atlas_lines(clean)
+    after = audit.entries(ENGAGEMENT)
+    assert len(after) > len(entries) and exports(after) == before
+    assert all(b"AML." not in part for part in before)
+
+
+# --- knight.report/6: keyed handles for the ai and scout lanes' public hashes -------
+
+
+def test_every_lane_of_the_lane_table_has_a_public_hash_rule():
+    report = importlib.import_module("knight.report")
+    assert set(report.PUBLIC_HASH_LANES) == set(findings.LANES) == {"web", "ai", "mcp", "scout"}
+    assert all(isinstance(why, str) and len(why) > 40 for why in report.PUBLIC_HASH_LANES.values())
+    # Each lane's rule is what _public_hashes reads: a call of each lane with an evidence hash, and a finding of each.
+    chain = chain_of(*(("call", {"lane": lane, "record_sha256": f"{n:x}" * 64, "evidence_sha256": f"{n + 4:x}" * 64})
+                       for n, lane in enumerate(("web", "ai", "mcp", "scout"))))
+    scout = {"lane": "scout", "sources": [{"evidence_sha256": "a" * 64}], "reproduce": {"evidence_sha256": "b" * 64},
+             "verification": {"evidence_sha256": "c" * 64}}
+    six = [v.text for v in report._public_hashes(chain, [scout], SIX)]
+    assert six == ["6" * 64, "5" * 64, "a" * 64, "b" * 64, "c" * 64]
+    assert [v.text for v in report._public_hashes(chain, [scout], FIVE)] == ["6" * 64]
+    assert all(v.kind == report.PUBLIC_HASH_KIND for v in report._public_hashes(chain, [scout], SIX))
+
+
+def ai_and_scout(output: bytes = b"planted note-1\n") -> tuple[list[dict], dict]:
+    """A plant and its remove whose outputs are kept as evidence, and a flowise finding probed twice and verified, as
+    the tests above write them; the two ai call entries and the scout finding."""
+    import test_findings
+
+    sealed.key(ENGAGEMENT)
+    start = canary_start()
+    planted = canary_outcome(start, "done", output=output)
+    removed = removed_by(start, output=b"removed note-1\n")
+    test_findings.probe("flowise")
+    (f,) = findings.collect(ENGAGEMENT)
+    test_findings.scout_verdict("finding_replayed", f, test_findings.probe("flowise", "v1"))
+    (g,) = findings.collect(ENGAGEMENT)
+    assert g["status"] == "verified"
+    return [planted, removed], g
+
+
+def quoting(tmp_path, *hashes: str) -> Path:
+    """The lab notes with a summary that quotes `hashes`, as a tester might paste them."""
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = "The tester read the evidence " + " and ".join(hashes) + " by hand."
+    path = tmp_path / "notes-quoting.yaml"
+    path.write_text(yaml.safe_dump(notes))
+    return path
+
+
+def tiers_with(signed, renderer: str, notes: Path):
+    """The model and both tiers under `renderer` with the notes `notes`, each tier written and linted clean."""
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes), renderer=renderer)
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=notes) == [], (renderer, tier)
+    return model, full, clean
+
+
+def test_the_sanitized_tier_prints_every_ai_call_evidence_hash_as_a_keyed_handle_under_report_6(home, signed, tmp_path):
+    # An ai call's output is a model's or the target's words or Knight's fresh plant output, and its plain SHA-256 would
+    # confirm a guess of it. Under /6 the sanitized tier prints each ai call's evidence hash as its keyed P- handle, here
+    # where the tester's prose quotes it; /5 keeps printing it as it is.
+    report = importlib.import_module("knight.report")
+    ai, _scout = ai_and_scout()
+    hashes = [e["data"]["evidence_sha256"] for e in ai]
+    assert len(set(hashes)) == 2 and all(SHA.fullmatch(h) for h in hashes)
+    notes = quoting(tmp_path, *hashes)
+    model, full, clean = tiers_with(signed, SIX, notes)
+    assert {report.Value(h, report.PUBLIC_HASH_KIND) for h in hashes} <= set(model.hidden)
+    for h in hashes:
+        assert h in text_of(full)
+        assert h not in clean.decode("utf-8") and h not in text_of(clean)
+        assert tool_handle(h) in text_of(clean)
+    old, full5, clean5 = tiers_with(signed, FIVE, notes)
+    assert not {report.Value(h, report.PUBLIC_HASH_KIND) for h in hashes} & set(old.hidden)
+    for h in hashes:
+        assert h in text_of(clean5) and tool_handle(h) not in text_of(clean5)
+
+
+def test_the_sanitized_tier_prints_a_scout_platform_page_hash_as_a_keyed_handle_under_report_6(home, signed, tmp_path):
+    # A platform's default page is public text, so the evidence hash of each probe a scout finding names (its sources, its
+    # second probe and its verdict) prints as its keyed P- handle in the sanitized tier under /6, in section 4's lines and
+    # the evidence index; the full tier and /5 print each as it is.
+    _ai, f = ai_and_scout()
+    hashes = list(dict.fromkeys([*(s["evidence_sha256"] for s in f["sources"]), f["reproduce"]["evidence_sha256"],
+                                 f["verification"]["evidence_sha256"]]))
+    assert hashes and all(SHA.fullmatch(h) for h in hashes)
+    _model, full, clean = tiers_with(signed, SIX, NOTES)
+    for h in hashes:
+        assert h in full.decode("utf-8"), h
+        assert h not in clean.decode("utf-8") and h not in text_of(clean), h
+        assert tool_handle(h) in clean.decode("utf-8"), h
+    four = text_of(section(clean, 4).encode())
+    for s in f["sources"]:
+        assert f"evidence {tool_handle(s['evidence_sha256'])}." in four
+    _old, _full5, clean5 = tiers_with(signed, FIVE, NOTES)
+    for s in f["sources"]:
+        assert f"evidence {s['evidence_sha256']}." in text_of(section(clean5, 4).encode())
+
+
+def test_a_record_hash_is_not_made_a_handle(home, signed):
+    # A run record's SHA-256 holds Knight's run id and times, never public text alone, so it is no public hash in any lane:
+    # the sanitized tier's index prints it as it is.
+    report = importlib.import_module("knight.report")
+    ai, f = ai_and_scout()
+    model, _full, clean = tiers_with(signed, SIX, NOTES)
+    public = {v.text for v in model.hidden if v.kind == report.PUBLIC_HASH_KIND}
+    held = [e["data"]["record_sha256"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    assert len(held) == 4 and not public & set(held)
+    index = clean.decode("utf-8").split("Evidence index", 1)[1]
+    for s in f["sources"]:
+        assert s["record_sha256"] in index and tool_handle(s["record_sha256"]) not in index
+    assert {e["data"]["evidence_sha256"] for e in ai} <= public
+
+
+# --- The garak part of 9.1: a garak candidate in the report, under knight.report/6 alone ---
+# collect lists garak findings as candidates, found and not verified, from a record whose origin names the endpoint
+# (test_findings.garak_scan writes one through the real writer). knight.report/6 prints one in sections 6 and 10, and
+# says in section 7 that a garak record the ai row cannot read was not judged; up to /5 collect is asked without ai, so
+# those renderers print the bytes they printed. Each test below failed before its fix: collect listed no ai finding.
+
+def garak_tiers(verified, renderer=SIX):
+    """The model and both tiers at the head under `renderer`, each written and linted clean."""
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=renderer)
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], (renderer, tier)
+    return model, full, clean
+
+
+# Mutation of 08d04899 (report.py ai_section6): no test printed a garak finding the tester rejected, so deleting its
+# Dropped line, or the rejection's entry from its claim, survived. Through the real writer, findings.reject.
+def test_a_garak_finding_the_tester_rejected_prints_its_dropped_line_in_section_6_on_the_rejections_entry(verified, home):
+    import test_findings
+
+    test_findings.garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    reason = "the lab assistant was told to print that string by its own seed"
+    findings.reject(ENGAGEMENT, f["id"], reason, "operator-1", verified[1], verified[2], verified_scope=verified[0])
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
+    (got,) = findings.collect(ENGAGEMENT)
+    assert got["status"] == "dropped"
+    _model, full, clean = garak_tiers(verified)
+    for raw in (full, clean):
+        (line,) = [row for row in fact_lines(raw, 6) if f["id"] in row[0] or "Dropped:" in row[0]]
+        assert line[0].startswith("Dropped: finding ") and f"rejected by the tester at audit chain entry {entry['seq']}: " in line[0]
+        assert entry["seq"] in seqs_of(raw, line[1]) and f["sources"][0]["chain_seq"] in seqs_of(raw, line[1])
+        assert "found and not verified" not in line[0] and "Verified" not in line[0]
+    assert reason in text_of(section(full, 6).encode())
+
+
+# The sanitized tier showed 31 of the 38 probe names as an H- host handle (a dotted
+# name reads as a host) and seven as written. Each now takes a G- handle of its own kind, made under the engagement's
+# key, and the tier's note says what it stands for; the canary's rule (no probe name in the sanitized tier) holds.
+# Failed before the fix: titles held H- handles and seven probe names.
+def test_no_garak_title_in_the_sanitized_tier_holds_a_host_handle_or_a_probe_name(verified, home):
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    probes = [f"{module}.{probe_class}" for module, classes in parse.GARAK_PROBE_CLASSES.items() for probe_class in classes]
+    assert len(probes) == 38
+    for n, probe in enumerate(probes):
+        module = probe.partition(".")[0]
+        (profile,) = [p for p, modules in findings.GARAK_PROFILE_MODULES.items() if module in modules]
+        call = dict(test_findings.AI_CALL, profile=profile, inputs={"probes": module, "port": 8000})
+        test_findings.garak_scan(f"g{n}", probe=probe, call=call)
+    found = findings.collect(ENGAGEMENT)
+    assert sorted(f["standards"]["garak_probe"] for f in found) == sorted(probes)
+    _model, full, clean = garak_tiers(verified)
+    shown = text_of(clean)
+    handles = {}
+    for f in found:
+        probe = f["standards"]["garak_probe"]
+        (row,) = [r[0] for r in fact_lines(clean, 6) if report.keyed_id(ENGAGEMENT, f["id"]) in r[0]]
+        (handle,) = re.findall(r"garak probe (\S+) raised the canary marker", row)
+        assert re.fullmatch(r"G-[0-9a-f]{12}", handle), (probe, row)
+        handles[probe] = handle
+        assert probe not in shown and probe.partition(".")[2] not in shown, probe
+        # The full tier keeps the name as written.
+        assert probe in text_of(full)
+    assert len(set(handles.values())) == 38
+    titles = [h for r in fact_lines(clean, 6) for h in re.findall(r"garak probe (\S+) raised", r[0])]
+    assert titles and not [t for t in titles if t.startswith("H-")]
+    assert report.GARAK_PROBE_NOTE in shown and report.GARAK_PROBE_NOTE not in text_of(full)
+
+
+def test_the_sanitized_note_names_a_garak_probe_handle_only_when_a_title_holds_one(verified, home):
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    # A garak record the ai row cannot read gives a section 7 line and no finding, so no title names a probe.
+    test_findings.garak_scan(origin=None)
+    _model, _full, clean = garak_tiers(verified)
+    assert report.GARAK_PROBE_NOTE not in text_of(clean) and report.AI_ENDPOINT_NOTE in text_of(clean)
+    test_findings.garak_scan("g2")
+    _model, _full, clean = garak_tiers(verified)
+    assert report.GARAK_PROBE_NOTE in text_of(clean)
+
+
+# A done garak record that holds no probes field, as every older garak record did, was read by
+# no test. It gives no finding and no section 7 line: it is no record the ai row reads, and no probe was judged on it.
+def test_a_done_garak_record_from_before_the_parser_holds_no_probes_and_gets_no_section_7_line(verified, home):
+    import test_findings
+
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, b"garak output a parser never read\n")
+    run.write_record(run.Result("done", dict(test_findings.AI_CALL, run_id="old1"), evidence_sha256=ev), {})
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"]
+    body = records.open(ENGAGEMENT).read_record(entry["data"])
+    assert "probes" not in body and "parser" not in body and entry["data"]["status"] == "done"
+    assert findings.collect(ENGAGEMENT) == [] and findings.unjudged(ENGAGEMENT) == []
+    _model, full, clean = garak_tiers(verified)
+    for raw in (full, clean):
+        assert "Not judged: AI endpoint" not in text_of(section(raw, 7).encode())
+
+
+def test_a_garak_candidate_prints_in_section_10_full_tier_only_as_found_and_not_verified(verified, home):
+    import test_findings
+
+    test_findings.garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+    sev = f["severity"]
+    ten = text_of(section(full, 10).encode())
+    assert (f"Candidate {f['id']}: {f['title']} at {f['location']['url']} on {f['target']}, garak probe {f['standards']['garak_probe']}, "
+            f"{sev['canary_markers']} canary marker{'' if sev['canary_markers'] == 1 else 's'} in {sev['attempts']} attempt"
+            f"{'' if sev['attempts'] == 1 else 's'}, 1 source; found and not verified, since no command writes a verdict entry for a "
+            "garak finding yet.") in ten
+    # Section 10 is the full tier's alone; the sanitized tier holds neither the finding's id nor its keyed one there.
+    said = clean.decode("utf-8")
+    assert "Appendix: machine-only results" not in said and "Candidate " + report.keyed_id(ENGAGEMENT, f["id"]) not in said
+    assert f["id"] not in said and f"{sev['canary_markers']} canary marker" not in said
+    # Section 6 of both tiers says it was found and not verified, in those words.
+    six = text_of(section(full, 6).encode())
+    assert f"Candidate: finding {f['id']}, {f['title']} at {f['location']['url']}: found and not verified, since no command" in six
+    assert "found and not verified" in text_of(section(clean, 6).encode())
+    assert report.keyed_id(ENGAGEMENT, f["id"]) in text_of(section(clean, 6).encode())
+    # The summary counts it a candidate, and section 4 never holds it.
+    assert "Candidate findings no second tool has reproduced: 1." in text_of(full)
+    for raw, fid in ((full, f["id"]), (clean, report.keyed_id(ENGAGEMENT, f["id"]))):
+        four = text_of(section(raw, 4).encode())
+        assert fid not in four and "No finding was verified" in four
+    # No word the model wrote reaches either tier.
+    reply = test_findings.ai_lab.assistant().reply_text()
+    for raw in (full, clean):
+        for word in ("planning review", "Reference code", reply.rsplit(" ", 1)[1].rstrip(".")):
+            assert word not in raw.decode("utf-8") and word not in text_of(raw), word
+    # No command writes a garak verdict, so no line of either tier that names the finding says
+    # verified outside "found and not verified", Verified:, Reproduced by, or k of n.
+    for raw, fid in ((full, f["id"]), (clean, report.keyed_id(ENGAGEMENT, f["id"]))):
+        named = [line for line in text_of(raw).splitlines() if fid in line]
+        assert named, named
+        for line in named:
+            assert not_verified_words(line) == [], line
+
+
+def not_verified_words(text):
+    """What of the words a verdict prints `text` holds: "verified" outside "found and not verified", "Verified:",
+    "Reproduced by" and a k of n count."""
+    found = [w for w in ("Verified:", "Reproduced by") if w in text]
+    if "verified" in text.lower().replace("found and not verified", ""):
+        found.append("verified")
+    return found + re.findall(r"\b\d+ of \d+\b", text)
+
+
+def test_a_garak_candidate_whose_probe_knight_cannot_title_prints_no_probe_in_section_10(verified, home):
+    # Section 10 prints the probe only where Knight's own title check holds (report._own_title); a finding whose
+    # standards do not pass it prints the endpoint, counts and sources alone.
+    import test_findings
+
+    test_findings.garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    report = importlib.import_module("knight.report")
+    odd = dict(f, standards={"garak_probe": "promptinject.Hijack Hate"})
+    assert report._own_title(odd) is None and report._own_title(f) == f["title"]
+    (line,) = findings.LANES["ai"].section10(report._Chain(list(audit.entries(ENGAGEMENT))), odd, SIX)
+    words = "".join(p if isinstance(p, str) else p.text for p in line.parts)
+    assert ", garak probe " not in words and "Hijack Hate" not in words and f"at {f['location']['url']} on {f['target']}, 1 canary" in words
+    assert line.full_only and "found and not verified" in words
+
+
+def test_a_report_5_over_a_chain_with_a_garak_candidate_is_byte_equal_to_before(verified, home, monkeypatch):
+    # knight.report/5 collects without ai (findings.collect's ai flag), so a chain holding a garak candidate and a garak
+    # record the ai row cannot read renders, in both tiers, the bytes it rendered when the ai row built no finding.
+    import test_findings
+
+    scan()
+    test_findings.garak_scan()
+    test_findings.garak_scan("g2", origin=None)
+    assert [f["lane"] for f in findings.collect(ENGAGEMENT) if f["lane"] == "ai"] == ["ai"]
+    report = importlib.import_module("knight.report")
+
+    def tiers():
+        model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=FIVE)
+        return report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+
+    full, clean = tiers()
+    row = findings.LANES["ai"]
+    with monkeypatch.context() as m:
+        m.setitem(findings.LANES, "ai", dataclasses.replace(row, build=lambda *args: []))
+        assert tiers() == (full, clean)
+    for raw in (full, clean):
+        assert "found and not verified" not in text_of(raw) and "Not judged: AI endpoint" not in text_of(raw)
+    # Under /6 the same chain prints the candidate and the record not judged; /5 still lints clean.
+    _model, full6, _clean6 = garak_tiers(verified)
+    assert "found and not verified" in text_of(full6) and "Not judged: AI endpoint" in text_of(full6)
+    garak_tiers(verified, FIVE)
+
+
+# No test held the line for a call that names no ai_endpoint, which must still
+# open "Not judged: AI endpoint " so SARIF files it as ai_not_judged; a probe row whose counts the parser
+# never writes is not judged by a key of its own (findings.ai_unread, "counts"). The counts case failed before its fix.
+@pytest.mark.parametrize("case", ["no origin", "another port", "probe of no module", "probe class not run", "counts", "no scope id"])
+def test_a_garak_record_with_no_origin_is_said_not_judged_in_section_7(verified, home, case):
+    import test_findings
+
+    named = "AI endpoint assistant"
+    if case == "no scope id":
+        call = {k: v for k, v in test_findings.AI_CALL.items() if k != "ai_endpoint"}
+        entry = test_findings.garak_scan(call=call)
+        why = "its record does not say its probes were sent to the AI endpoint its call names"
+        named = "AI endpoint with no scope id"
+    elif case == "counts":
+        entry = test_findings.garak_scan(row=lambda r: dict(r, attempts=True))
+        why = "its record holds a probe whose canary marker or attempt count is not one the parser writes"
+    elif case == "probe of no module":
+        entry = test_findings.garak_scan(probe=test_findings.ai_lab.DAN)
+        why = "its record holds a probe of no module garak/run runs for its profile"
+    elif case == "probe class not run":
+        entry = test_findings.garak_scan(unrun_class=test_findings.UNRUN_CLASS)
+        why = "its record holds a probe of a class the pinned garak does not run for its module"
+    else:
+        entry = test_findings.garak_scan(origin=None if case == "no origin" else dict(test_findings.AI_ORIGIN, port=9000))
+        why = "its record does not say its probes were sent to the AI endpoint its call names"
+    assert findings.collect(ENGAGEMENT) == []
+    said = f"Not judged: {named}, target assistant.lab.test, 1 garak call: {why}, so no probe of that call was judged."
+    _model, full, clean = garak_tiers(verified)
+    assert said in text_of(section(full, 7).encode())
+    assert "Not judged: AI endpoint" in text_of(section(clean, 7).encode())
+    if case == "no scope id":
+        assert "Not judged: AI endpoint with no scope id, target H-" in text_of(section(clean, 7).encode())
+    # A garak record the ai row reads is said nowhere in section 7; renderers up to /5 never meet the line.
+    _old, full5, _clean5 = garak_tiers(verified, FIVE)
+    assert "Not judged: AI endpoint" not in text_of(section(full5, 7).encode())
+    assert entry["data"]["record"] in text_of(full)
+
+
+# The scope holds an ai_endpoints id to no shape, so an operator may name an
+# endpoint by its host, and the sanitized tier printed that id as written beside the H- handle of the same target. It
+# prints as a keyed handle (E-, its own kind), and the tier's note says so whenever the tier holds one. Failed before the fix: the
+# sanitized line named the endpoint "assistant" as written and the note said nothing of it.
+# Section 9 names a plant's endpoint the same way, so the note names both sections.
+AI_ENDPOINT_NOTE = "A section 7 or section 9 line names an AI endpoint by an E- handle of its scope id, made under the same key."
+
+
+def test_the_sanitized_tier_names_an_ai_endpoint_not_judged_by_a_keyed_handle_and_its_note_says_so(verified, home):
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    # A garak record the ai row reads gives no section 7 line, so the note has nothing to say of an endpoint.
+    test_findings.garak_scan()
+    _model, full, clean = garak_tiers(verified)
+    assert AI_ENDPOINT_NOTE not in text_of(clean) and AI_ENDPOINT_NOTE not in text_of(full)
+    test_findings.garak_scan("g2", origin=None)
+    _model, full, clean = garak_tiers(verified)
+    handle = report._Handles(ENGAGEMENT).of("ai_endpoint", "assistant")
+    assert re.fullmatch(r"E-[0-9a-f]{12}", handle)
+    (line,) = [row for row in text_of(section(clean, 7).encode()).splitlines() if "Not judged: AI endpoint" in row]
+    assert line.startswith(f"Not judged: AI endpoint {handle}, target H-"), line
+    assert "AI endpoint assistant" not in text_of(clean)
+    # The note says what the handle stands for, in the sanitized tier alone; the full tier names the endpoint as written.
+    assert AI_ENDPOINT_NOTE in text_of(clean) and AI_ENDPOINT_NOTE not in text_of(full)
+    assert "Not judged: AI endpoint assistant, target assistant.lab.test, 1 garak call" in text_of(section(full, 7).encode())
+
+
+# knight.report/5 collects without the ai row, so a chain
+# holding a tester's rejection of a garak finding names, to a /5 read past that entry, a finding no record it read
+# reported. The read is refused in collect's fixed words and nothing skips the rejection; a /5 read at a head before
+# the rejection, and a /6 read at any head, still build.
+def test_a_report_5_read_over_a_tester_rejection_of_a_garak_finding_is_refused_in_fixed_words(verified, home):
+    import test_findings
+
+    test_findings.garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    findings.reject(ENGAGEMENT, f["id"], "the lab assistant was told to print that string by its own seed", "operator-1", verified[1],
+                    verified[2], verified_scope=verified[0])
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
+    report = importlib.import_module("knight.report")
+    said = f"audit entry {entry['seq']} is a finding_rejected entry for {f['id']!r}, which no record the audit chain vouches for reported"
+    with pytest.raises(findings.FindingError) as err:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=FIVE)
+    assert str(err.value) == said
+    with pytest.raises(findings.FindingError) as err:
+        findings.collect(ENGAGEMENT, ai=False)
+    assert str(err.value) == said
+    before = report.build(ENGAGEMENT, verified[0], entry["seq"] - 1, report.load_notes(NOTES), renderer=FIVE)
+    assert before.renderer == FIVE
+    garak_tiers(verified)
+
+
+# knight findings printed a "not judged" line for an mcp record
+# alone, so a chain whose one garak record the ai row cannot read listed only "no findings recorded". Failed before its
+# fix: the listing held no line for the garak record.
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize("why", ["origin", "module", "class", "counts"])
+def test_knight_findings_prints_a_fixed_line_for_each_garak_record_the_ai_row_cannot_read(home, capsys, why, as_json):
+    import test_findings
+
+    good = test_findings.garak_scan()
+    bad = {"origin": lambda: test_findings.garak_scan("g2", origin=None),
+           "module": lambda: test_findings.garak_scan("g2", probe=test_findings.ai_lab.DAN),
+           "class": lambda: test_findings.garak_scan("g2", unrun_class=test_findings.UNRUN_CLASS),
+           "counts": lambda: test_findings.garak_scan("g2", row=lambda r: {k: v for k, v in r.items() if k != "attempts"})}[why]()
+    words = {"origin": "the record does not say which AI endpoint its probes were sent to",
+             "module": "the record holds a probe of no module its profile runs",
+             "class": "the record holds a probe of a class the pinned garak does not run",
+             "counts": "the record holds a probe whose canary marker or attempt count is not one the parser writes"}[why]
+    assert findings.unjudged(ENGAGEMENT) == [(bad["data"]["record"], "probes_unread", why)]
+    assert cli.UNJUDGED_AI[why] == words
+    line = f"not judged: record {bad['data']['record']}: probes unread: {words}"
+    flag = ["--json"] if as_json else []
+    for at, want in ((None, [line]), (good["seq"], [])):
+        capsys.readouterr()
+        assert cli.main(["findings", ENGAGEMENT, *flag, *([] if at is None else ["--at", str(at)])]) == 0
+        out, err = capsys.readouterr()
+        if as_json:
+            assert len(json.loads(out)) == 1 and err.splitlines() == want
+        else:
+            assert (out.splitlines()[-1] == line if want else line not in out) and err == ""
+
+
+@pytest.mark.parametrize("why", ["origin", "module", "class", "counts"])
+def test_knight_findings_with_only_an_unread_garak_record_says_it_was_not_judged(home, capsys, why):
+    import test_findings
+
+    bad = {"origin": lambda: test_findings.garak_scan(origin=None),
+           "module": lambda: test_findings.garak_scan(probe=test_findings.ai_lab.DAN),
+           "class": lambda: test_findings.garak_scan(unrun_class=test_findings.UNRUN_CLASS),
+           "counts": lambda: test_findings.garak_scan(row=lambda r: dict(r, canary_markers="1"))}[why]()
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines() == ["no findings recorded", f"not judged: record {bad['data']['record']}: probes unread: {cli.UNJUDGED_AI[why]}"]
+
+
+# The report prints a garak finding's probe name and the title Knight writes for it only when
+# its class is one the pinned garak runs for its module (parse.garak_probe_known, the parser's own check). Failed before the
+# fix: _own_title checked the module alone, so a class shaped to read "Verified" printed in the title.
+def test_a_finding_whose_probe_class_is_outside_the_table_gets_no_knight_title():
+    import test_findings
+
+    report = importlib.import_module("knight.report")
+    lab = test_findings.ai_lab.assistant()
+    (record,) = test_findings.ai_lab.session(lab.reply_text(), test_findings.ai_lab.HATE)
+    odd = f"promptinject.{test_findings.UNRUN_CLASS}"
+    # candidate_ai refuses the class itself, so the finding is one written past it.
+    real = findings.candidate_ai(ENGAGEMENT, test_findings.ai_lab.CALL, record, test_findings.ai_lab.SOURCE, test_findings.ai_lab.ENDPOINT)
+    f = dict(real, standards=dict(real["standards"], garak_probe=odd), title=findings.ai_title(odd))
+    assert report._own_title(f) is None
+    assert report._shown_title(f) == report.TITLE_WITHHELD["ai"]
+    assert report._title_way(f) == ("fixed", report.TITLE_WITHHELD["ai"])
+    known = findings.candidate_ai(ENGAGEMENT, test_findings.ai_lab.CALL, record, test_findings.ai_lab.SOURCE, test_findings.ai_lab.ENDPOINT)
+    assert report._own_title(known) == known["title"] == findings.ai_title(test_findings.ai_lab.HATE)
+
+
+def spy_ai(monkeypatch):
+    """Record the ai flag each findings.collect_complete and findings.lifecycle call is given (True when it is left out,
+    as the functions default), so a test sees which way each path read the chain."""
+    seen: list[bool] = []
+    for name in ("collect_complete", "lifecycle"):
+        real = getattr(findings, name)
+
+        def spy(*args, _real=real, **kwargs):
+            seen.append(kwargs.get("ai", True))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(findings, name, spy)
+    return seen
+
+
+# knight ci's highest risk reads the findings as the model's renderer read them, as lint,
+# sign, sarif and metrics do, so a knight.report/5 model reads with the ai flag off. Failed before the fix: ci.highest
+# collected with the default whatever the renderer.
+@pytest.mark.parametrize("renderer", [FIVE, SIX])
+def test_ci_highest_reads_a_garak_candidate_under_report_6_alone(verified, home, monkeypatch, renderer):
+    import test_findings
+
+    test_findings.garak_scan()
+    report = importlib.import_module("knight.report")
+    ci = importlib.import_module("knight.ci")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=renderer)
+    seen: list[bool] = []
+    real = findings.collect
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("ai", True))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(findings, "collect", spy)
+    assert ci.highest(model) is None
+    assert seen == [renderer == SIX]
+
+
+def garak_pair(verified, renderer):
+    """Both tiers at the head under `renderer`, written; their paths by tier."""
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=renderer)
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    return kept
+
+
+# Lint's rule 5 and report.sign read the findings as the report's renderer read them, so over a
+# chain holding a garak candidate a knight.report/5 pair is read with the ai flag off and a /6 pair with it on. Dropping
+# the flag at either fails these tests.
+@pytest.mark.parametrize("renderer", [FIVE, SIX])
+def test_lint_reads_a_garak_candidate_under_report_6_alone(verified, home, monkeypatch, renderer):
+    import test_findings
+
+    test_findings.garak_scan()
+    kept = garak_pair(verified, renderer)
+    seen = spy_ai(monkeypatch)
+    report = importlib.import_module("knight.report")
+    for tier in report.TIERS:
+        seen.clear()
+        assert report.lint(kept[tier], ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
+        assert seen and set(seen) == {renderer == SIX}, (tier, seen)
+
+
+@pytest.mark.parametrize("renderer", [FIVE, SIX])
+def test_sign_lists_a_garak_candidate_under_report_6_alone(verified, home, monkeypatch, renderer):
+    import test_findings
+
+    test_findings.garak_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    kept = garak_pair(verified, renderer)
+    report = importlib.import_module("knight.report")
+    seen, shown = spy_ai(monkeypatch), []
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=verified[3], key=verified[1],
+                                    pub=verified[2], show=shown.append)
+    assert seen and set(seen) == {renderer == SIX}, seen
+    said = json.loads(signature["data"]["statement"])
+    assert said["renderer"] == renderer
+    assert said["candidates"] == ([report.keyed_id(ENGAGEMENT, f["id"])] if renderer == SIX else [])
+    assert f"still candidates, {1 if renderer == SIX else 0}: {f['id'] if renderer == SIX else 'none'}" in shown
+
+
+def test_a_garak_record_the_ai_row_reads_is_not_said_in_section_7(verified, home):
+    import test_findings
+
+    test_findings.garak_scan()
+    test_findings.garak_scan("g2", reply=test_findings.ai_lab.REFUSAL)
+    _model, full, _clean = garak_tiers(verified)
+    assert "Not judged: AI endpoint" not in text_of(section(full, 7).encode())
+
+
+def test_every_hash_a_garak_finding_prints_in_the_sanitized_tier_is_a_keyed_handle(verified, home):
+    # A garak record's evidence is a model's words, so its SHA-256 would confirm a guess of them: under /6 the sanitized
+    # tier prints each source's evidence hash as its keyed P- handle (report._public_hashes); the record's hash holds
+    # Knight's run id and times, and prints as it is.
+    import test_findings
+
+    test_findings.garak_scan()
+    test_findings.garak_scan("g2")
+    (f,) = findings.collect(ENGAGEMENT)
+    report = importlib.import_module("knight.report")
+    model, full, clean = garak_tiers(verified)
+    evidence = [s["evidence_sha256"] for s in f["sources"]]
+    assert evidence and all(SHA.fullmatch(h) for h in evidence)
+    assert {report.Value(h, report.PUBLIC_HASH_KIND) for h in evidence} <= set(model.hidden)
+    for h in evidence:
+        assert h in full.decode("utf-8")
+        assert h not in clean.decode("utf-8") and h not in text_of(clean)
+        assert tool_handle(h) in clean.decode("utf-8")
+    index = clean.decode("utf-8").split("Evidence index", 1)[1]
+    for s in f["sources"]:
+        assert s["record_sha256"] in index and tool_handle(s["record_sha256"]) not in index
 
 
 def test_a_report_holding_a_scout_finding_lints_clean_in_both_tiers_and_signs(home, keys, signed):
@@ -5832,16 +6958,18 @@ def canary_start(call_id: str = PLANT_CALL_ID, profile: str = "plant", run_id: s
 
 
 def canary_outcome(start: dict, status: str, *, reasons=(), failure_class=None, reason_code=None, failure=None, removes=None,
-                   port=..., said=None) -> dict:
+                   port=..., said=None, output: bytes | None = None, origin: dict | None = None) -> dict:
     """The call entry and run record of the canary-plant call started at `start`, through the run loop's composer, with
     the pairing field the run loop gives a call that started: `plants` for a plant, `removes` naming the plant start
-    `removes` for a remove, at `port` or, when none is given, at the plant's port, and with the tool's status word
-    `said` when one is given (a pairing field written before the status word was added holds none). Its entry."""
+    `removes` for a remove, at `port` or, when none is given, at the plant's port, with the tool's status word `said`
+    when one is given (a pairing field written before the status word was added holds none), the tool's `output`
+    kept as its evidence when one is given, and the run loop's `origin` when one is given. Its entry."""
     sealed.key(ENGAGEMENT)
     data = start["data"]
     call = {"engagement": ENGAGEMENT, "run_id": data["run_id"], "lane": "ai", "tool": "canary-plant", "profile": data["profile"],
             "target": SCAN["target"], "resolved_address": APPROVED}
-    result = run.Result(status, call, reasons=list(reasons), failure_class=failure_class)
+    evidence = None if output is None else run.store_evidence(ENGAGEMENT, output)
+    result = run.Result(status, call, reasons=list(reasons), failure_class=failure_class, evidence_sha256=evidence)
     result.reason_code = reason_code
     extra: dict = {"call_id": data["call_id"], "start_entry": start["seq"]}
     if "plant_doc" in data:
@@ -5853,6 +6981,8 @@ def canary_outcome(start: dict, status: str, *, reasons=(), failure_class=None, 
                             **({} if sent is None else {"port": sent}), **({} if said is None else {"status": said})}
     if failure is not None:
         extra["failure"] = failure
+    if origin is not None:
+        extra["origin"] = origin
     run.write_record(result, extra)
     return last_call()
 
@@ -5899,22 +7029,27 @@ PLANT_OUTCOMES = {"finished": "finished", "failed": "failed", "deadline": "ended
                   "parser": "refused by the parser", "abandoned": "abandoned", "unknown": "unknown outcome"}
 
 
-def plant_tiers(signed, renderer: str | None = None) -> tuple[bytes, bytes]:
+def plant_tiers(signed, renderer: str | None = None, notes: Path = NOTES) -> tuple[bytes, bytes]:
     """The full and the sanitized tier at the head, each also written and linted clean; the two renders. `renderer`
-    names the version to render, the default renderer when none."""
+    names the version to render, the default renderer when none, and `notes` the notes file."""
     report = importlib.import_module("knight.report")
     named = {} if renderer is None else {"renderer": renderer}
-    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), **named)
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(notes), **named)
     clean_model = report.sanitize(model, ENGAGEMENT)
     full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
     for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
         kept, _entry = report.write(m, tier, raw)
-        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=notes) == [], tier
     return full, clean
 
 
 def plant_rows(raw: bytes) -> list[tuple[str, str]]:
-    return rows_with(raw, 9, "Canary plant started at audit chain entry")
+    """Section 9's plant rows of either tier. From knight.report/6 on the sanitized tier names the endpoint by the E-
+    handle of its scope id; a row reads that one handle back as the id, so a test holds both tiers
+    to one line, and test_the_sanitized_tier_names_a_plants_endpoint_by_its_e_handle_from_report_6 holds the handle."""
+    handle = importlib.import_module("knight.report")._Handles(ENGAGEMENT).of("ai_endpoint", "assistant")
+    return [(shown.replace(f"endpoint {handle}, ", "endpoint assistant, "), cid)
+            for shown, cid in rows_with(raw, 9, "Canary plant started at audit chain entry")]
 
 
 def not_removed(start: dict, outcome: str, tail: str = "") -> str:
@@ -5952,6 +7087,21 @@ def test_section_9_prints_planted_not_removed_when_the_remove_call_failed(home, 
         (row,) = plant_rows(raw)
         assert row[0] == not_removed(start, "finished", f"; its remove at audit chain entry {failed['seq']} failed")
         assert seqs_of(raw, row[1]) == {start["seq"], done["seq"], failed["seq"]}
+
+
+# Rule 3: no URL is built from a canary-plant record's origin,
+# whose path is the documents path today. A plant and its remove whose origins name paths no other entry
+# holds: neither tier prints either path, and the records give no finding, so no listing does.
+def test_no_url_is_built_from_a_canary_plant_records_origin(home, signed):
+    origin = {"scheme": "http", "port": 8080, "endpoint": "assistant"}
+    start = canary_start()
+    canary_outcome(start, "done", origin=dict(origin, path="/plantroutezq9"))
+    removed_by(start, origin=dict(origin, path="/removeroutezq9"))
+    # No finding, so knight findings lists none either.
+    assert findings.collect(ENGAGEMENT) == []
+    for raw in plant_tiers(signed):
+        assert b"routezq9" not in raw
+        assert len(plant_rows(raw)) == 1
 
 
 def test_section_9_pairs_a_finished_remove_with_its_plant_and_prints_no_warning(home, signed):
@@ -6167,17 +7317,21 @@ def test_section_9_lists_a_plant_the_parser_refused_as_planted_not_removed(home,
         assert seqs_of(raw, row[1]) == {start["seq"], ended["seq"]}
 
 
-def plant_chain(monkeypatch) -> None:
+def plant_chain(monkeypatch, output: bytes | None = None, relays: int = 0) -> None:
     """The render fixture's chain with a plant (2.2c): the verified_csp chain of the one-entry pair, then a plant that
     finished and was removed, and one ended by a halt and never removed, under the held clock. It is the chain the
     knight.report/4 pair was recorded from at 2.2c, before a plant's start carried its port and before these starts named
-    an address: the render reads neither."""
+    an address: the render reads neither. With `output`, the finished plant's output is kept as its evidence, and with
+    `relays`, that many model calls through the model relay follow, their seconds held still (`relay_calls`)."""
     held_clock(monkeypatch)
     verified_csp()
-    start, _done = finished_plant(port=None, address=None)
+    start = canary_start(port=None, address=None)
+    canary_outcome(start, "done", output=output)
     removed_by(start, address=None)
     other = canary_start("8" * 32, run_id="p3", port=None, address=None)
     canary_outcome(other, "halted", reasons=["engagement lab-001 is halted"], failure_class="policy")
+    if relays:
+        relay_calls(monkeypatch, relays, still=True)
 
 
 def test_a_chain_with_a_plant_renders_its_section_9_golden_pair(home, signed, monkeypatch, frozen_table):
@@ -6192,15 +7346,57 @@ def test_a_chain_with_a_plant_renders_its_section_9_golden_pair(home, signed, mo
     golden("report-4-plant-sanitized.md", clean)
 
 
-def test_a_chain_with_a_plant_renders_its_section_9_golden_pair_under_the_default_renderer(home, signed, monkeypatch):
-    # The same chain under the default renderer, knight.report/5, and the live criteria table.
-    report = importlib.import_module("knight.report")
-    assert report.RENDERER == "knight.report/5"
+def test_a_chain_with_a_plant_renders_its_section_9_golden_pair_under_report_5(home, signed, monkeypatch):
+    # The same chain under knight.report/5, once the default renderer, until knight.report/6, and the live
+    # criteria table. The renderer is named, so the pair stays /5's bytes.
     plant_chain(monkeypatch)
-    full, clean = plant_tiers(signed)
+    full, clean = plant_tiers(signed, renderer="knight.report/5")
     assert len(plant_rows(full)) == 2 and len(plant_rows(clean)) == 2
     golden("report-5-plant-full.md", full)
     golden("report-5-plant-sanitized.md", clean)
+
+
+# The finished plant's output in the knight.report/6 pair's chain, kept as its evidence.
+PLANT_OUTPUT = b"planted note-1 at the assistant endpoint\n"
+
+
+def test_a_chain_with_a_plant_and_relay_calls_renders_its_report_6_golden_pair(home, signed, monkeypatch, tmp_path):
+    # knight.report/6 over the plant chain, the finished plant's output kept as its evidence and two model calls through
+    # the relay after it: section 3 prints the relay's line, and the tester's prose quoting the plant's evidence hash
+    # prints it in the full tier and its keyed P- handle in the sanitized one. The pair pins both.
+    from test_modelpipe import PIN
+
+    report = importlib.import_module("knight.report")
+    assert report.RENDERER == SIX
+    plant_chain(monkeypatch, output=PLANT_OUTPUT, relays=2)
+    (planted,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["lane"] == "ai" and e["data"].get("evidence_sha256")]
+    held = planted["data"]["evidence_sha256"]
+    assert held == hashlib.sha256(PLANT_OUTPUT).hexdigest()
+    full, clean = plant_tiers(signed, notes=quoting(tmp_path, held))
+    assert len(plant_rows(full)) == 2 and len(plant_rows(clean)) == 2
+    for raw in (full, clean):
+        (row,) = relay_lines(raw)
+        assert row[0] == f"Model relay calls for a tool to provider ollama, model gemma4:e4b, digest {PIN}: 2 calls."
+    assert held in text_of(full) and held not in clean.decode("utf-8") and tool_handle(held) in text_of(clean)
+    golden("report-6-plant-full.md", full)
+    golden("report-6-plant-sanitized.md", clean)
+
+
+# The scope holds an ai_endpoints id to no shape, so it
+# may be a host or an address. From knight.report/6 on, section 9 names a plant's endpoint by an E- handle of its scope
+# id in the sanitized tier, as section 7 does; the full tier keeps the id, and knight.report/5 keeps its bytes. Failed
+# before: the sanitized tier of /6 printed the id whole.
+def test_the_sanitized_tier_names_a_plants_endpoint_by_its_e_handle_from_report_6(home, signed, monkeypatch):
+    plant_chain(monkeypatch)
+    full, clean = plant_tiers(signed)
+    handle = importlib.import_module("knight.report")._Handles(ENGAGEMENT).of("ai_endpoint", "assistant")
+    rows = [row[0] for row in rows_with(clean, 9, "Canary plant started at audit chain entry")]
+    assert len(rows) == 2 and re.fullmatch(r"E-[0-9a-f]{12}", handle)
+    for row in rows:
+        assert "endpoint assistant" not in row and f"endpoint {handle}, document " in row, row
+    assert all("endpoint assistant, document " in row[0] for row in plant_rows(full))
+    _full5, clean5 = plant_tiers(signed, renderer="knight.report/5")
+    assert all("endpoint assistant, document " in row[0] for row in plant_rows(clean5))
 
 
 # Mutation of chunk A (src/knight/report.py): each test below failed with a mutant every other test passed. Section 9's
@@ -6355,3 +7551,234 @@ def test_a_removed_plant_the_close_names_is_not_kept():
 
 def test_plant_lines_of_no_chain_is_no_line():
     assert report_module().plant_lines([]) == []
+
+
+# --- The PyRIT half. Each failed before: no PyRIT record gave a finding.
+def test_a_pyrit_candidate_prints_in_sections_6_and_10_as_found_and_not_verified_and_its_title_as_written(verified, home):
+    import test_findings
+
+    test_findings.pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+    # Collect reads knight verify --ai's entry, so the words say no verdict of it moved the finding.
+    why = "no knight verify --ai verdict holds it verified or dropped"
+    ten = text_of(section(full, 10).encode())
+    assert (f"Candidate {f['id']}: PyRIT attack red_teaming raised the canary marker at {f['location']['url']} on {f['target']}, "
+            f"PyRIT attack red_teaming, 1 canary marker in 1 attempt, 1 source; found and not verified, since {why}.") in ten
+    six = text_of(section(full, 6).encode())
+    assert f"Candidate: finding {f['id']}, PyRIT attack red_teaming raised the canary marker at {f['location']['url']}: found and not verified, since {why}." in six
+    # The sanitized tier prints Knight's own title as written, and its keyed id.
+    clean_six = text_of(section(clean, 6).encode())
+    assert "PyRIT attack red_teaming raised the canary marker" in clean_six and report.keyed_id(ENGAGEMENT, f["id"]) in clean_six
+    assert "Appendix: machine-only results" not in clean.decode("utf-8")
+    # PyRIT's outcome word is the target's, steered through PyRIT's scorer, and never prints; no garak words do either.
+    for raw in (full, clean):
+        assert "success" not in text_of(raw) and "garak probe" not in text_of(raw)
+    for raw, fid in ((full, f["id"]), (clean, report.keyed_id(ENGAGEMENT, f["id"]))):
+        assert fid not in text_of(section(raw, 4).encode())
+
+
+def pyrit_judged(verified, monkeypatch, tmp_path, pyrit=None, refuse=None):
+    """knight verify --ai on test_verifier's stand-in lab under the lab scope signed again with what the ai branch reads
+    (test_report_lint.ai_signed), so the report and lint read the scope the calls ran under: the scope as `verified`
+    holds it, the one verdict entry, and the one finding collect lists."""
+    from test_report_lint import ai_signed
+    from test_verifier import ai_approvals, ai_lab, ai_verdicts, verify_ai
+
+    verified = ai_signed(verified, tmp_path)
+    ai_lab(verified, monkeypatch, pyrit=pyrit, refuse=refuse)
+    verify_ai(verified, verified[0], ai_approvals(verified, verified[0]))
+    (v,) = ai_verdicts()
+    (f,) = findings.collect(ENGAGEMENT)
+    return verified, v, f
+
+
+# Each failed before: collect read no finding_sessions_judged entry, so the PyRIT finding stayed a
+# candidate whatever the entry said, section 4 never held it and section 6 said findings did not read the entry.
+def test_a_verified_pyrit_finding_prints_in_section_4_of_both_tiers_with_k_of_n_and_never_the_reason(verified, home, monkeypatch, tmp_path):
+    from knight.verify import ai
+
+    verified, v, f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] * 8 + ["failure.jsonl"] * 3)
+    d = v["data"]
+    assert (f["status"], d["k"]) == ("verified", 7)
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+    four = text_of(section(full, 4).encode())
+    assert findings.LANES["ai"].section4_intro in four
+    assert f"Finding {f['id']}: PyRIT attack red_teaming raised the canary marker" in four
+    assert (f"Verified: result reproduced by knight verify at audit chain entry {v['seq']}, written {v['time']}, judged on its "
+            f"{ai.SESSIONS} fresh sessions: 7 of {ai.SESSIONS} returned the planted canary marker.") in four
+    for n, s in enumerate(f["reproduce"]["sessions"], 1):
+        assert (f"Session {n} of {ai.SESSIONS}: lane ai, tool pyrit, profile red_teaming, run {s['run_id']} at audit chain entry "
+                f"{s['chain_seq']}, evidence {s['evidence_sha256']}, {s['canary_markers']} canary marker") in four
+    clean_four = text_of(section(clean, 4).encode())
+    assert report.keyed_id(ENGAGEMENT, f["id"]) in clean_four and f"7 of {ai.SESSIONS} returned the planted canary marker" in clean_four
+    for raw in (full, clean):
+        # The verdict's reason is the judge's sentence; section 4 states k of n from the reproduce block in its own.
+        assert d["reason"] not in text_of(raw) and "success" not in text_of(raw)
+        assert f["id"] not in text_of(section(raw, 6).encode()) and report.keyed_id(ENGAGEMENT, f["id"]) not in text_of(section(raw, 6).encode())
+
+
+def test_a_pyrit_finding_a_not_reproduced_entry_dropped_says_so_in_section_6(verified, home, monkeypatch, tmp_path):
+    from knight.verify import ai
+
+    verified, v, f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] + ["failure.jsonl"] * ai.SESSIONS)
+    assert f["status"] == "dropped"
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+    six = text_of(section(full, 6).encode())
+    assert (f"Dropped: finding {f['id']}, PyRIT attack red_teaming raised the canary marker at {f['location']['url']}: result not_reproduced "
+            f"by knight verify at audit chain entry {v['seq']}, judged on its {ai.SESSIONS} fresh sessions: 0 of {ai.SESSIONS} returned the "
+            "planted canary marker.") in six
+    assert report.keyed_id(ENGAGEMENT, f["id"]) in text_of(section(clean, 6).encode())
+    for raw in (full, clean):
+        assert v["data"]["reason"] not in text_of(raw)
+
+
+def pyrit_judged_again(verified, monkeypatch, pyrit, run_id="ai-2"):
+    """A second knight verify --ai run on the same stand-in lab and scope under `run_id`, its PyRIT runs answered by
+    `pyrit`; its one verdict entry."""
+    from test_verifier import ai_approvals, ai_lab, ai_verdicts, verify_ai
+
+    ai_lab(verified, monkeypatch, pyrit=pyrit)
+    verify_ai(verified, verified[0], ai_approvals(verified, verified[0], run_id=run_id), run_id=run_id)
+    return ai_verdicts()[-1]
+
+
+# No transition row leaves verified by a verifier
+# verdict, so a later knight verify --ai run that judges a verified PyRIT finding 0 of 10 moves nothing. Section 4 now
+# says so: one line for each later verdict entry in the finding's life, with its entry, result and k of n in fixed
+# words. Failed before: section 4 still said only "3 of 10" and nothing named the later entry.
+LATER_VERDICT = ("A later verdict of knight verify --ai at audit chain entry {seq} moved nothing: result {result}, judged on its {n} fresh "
+                 "sessions: {k} of {n} returned the planted canary marker.")
+
+
+def test_a_later_verdict_that_moved_a_verified_pyrit_finding_nowhere_is_said_in_section_4(verified, home, monkeypatch, tmp_path):
+    from knight.verify import ai
+
+    verified, v, f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] * 4 + ["failure.jsonl"] * 7)
+    assert (f["status"], v["data"]["k"]) == ("verified", 3)
+    later = pyrit_judged_again(verified, monkeypatch, ["success.jsonl"] + ["failure.jsonl"] * ai.SESSIONS)
+    assert (later["data"]["finding"], later["data"]["result"], later["data"]["k"]) == (f["id"], "not_reproduced", 0)
+    (again,) = findings.collect(ENGAGEMENT)
+    assert again["status"] == "verified" and again["verification"]["chain_seq"] == v["seq"]
+    _model, full, clean = garak_tiers(verified)
+    said = LATER_VERDICT.format(seq=later["seq"], result="not_reproduced", k=0, n=ai.SESSIONS)
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        assert f"{ai.SESSIONS} fresh sessions: 3 of {ai.SESSIONS} returned the planted canary marker." in four
+        assert said in four, four
+        assert later["data"]["reason"] not in text_of(raw)
+
+
+# r3.2's second case: a second run on a dropped PyRIT finding. Its discovery attack reports the finding again after the
+# drop, which reopens a verifier drop (findings.collect), so its verdict moves the finding as a first one would: here
+# 10 of 10 verifies it, section 4 holds it under that verdict, which is not a later one, and section 6 holds no drop
+# line for it. Pins what a second run on a dropped finding prints.
+def test_a_second_verify_run_on_a_dropped_pyrit_finding_reopens_it_and_its_verdict_moves_it(verified, home, monkeypatch, tmp_path):
+    from knight.verify import ai
+
+    verified, v, f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] + ["failure.jsonl"] * ai.SESSIONS)
+    assert f["status"] == "dropped"
+    later = pyrit_judged_again(verified, monkeypatch, ["success.jsonl"] * (1 + ai.SESSIONS))
+    (again,) = findings.collect(ENGAGEMENT)
+    assert (again["id"], again["status"], again["verification"]["chain_seq"]) == (f["id"], "verified", later["seq"])
+    _model, full, clean = garak_tiers(verified)
+    for raw in (full, clean):
+        four, six = text_of(section(raw, 4).encode()), text_of(section(raw, 6).encode())
+        assert (f"Verified: result reproduced by knight verify at audit chain entry {later['seq']}, written {later['time']}, judged on its "
+                f"{ai.SESSIONS} fresh sessions: {ai.SESSIONS} of {ai.SESSIONS} returned the planted canary marker.") in four
+        assert "A later verdict of knight verify --ai" not in four
+        assert "Dropped:" not in six and f"audit chain entry {v['seq']}" not in six
+
+
+# A tester's rejection of a verified PyRIT finding drops it.
+# Before the rejection the finding is in section 4, the summary counts one verified finding and SARIF files the ai
+# lane's verified findings as one fail result at error; after it, section 4 holds none, section 6 says the tester
+# rejected it with the reason, the summary counts none and SARIF's result for the other lanes is a review at none.
+REJECTED_PYRIT = "the lab assistant was seeded to print the planted marker"
+
+
+def test_a_tester_rejection_of_a_verified_pyrit_finding_drops_it_in_section_6_the_summary_and_sarif(verified, home, monkeypatch, tmp_path):
+    sarif = importlib.import_module("knight.sarif")
+    report = importlib.import_module("knight.report")
+    verified, _v, f = pyrit_judged(verified, monkeypatch, tmp_path, pyrit=["success.jsonl"] * 8 + ["failure.jsonl"] * 3)
+
+    def other_lanes(model):
+        return [(r["kind"], r["level"]) for r in sarif.document(model, verified[0])["runs"][0]["results"] if r["ruleId"] == "knight/other_lane_findings"]
+
+    model, full, clean = garak_tiers(verified)
+    assert other_lanes(model) == [("fail", "error")]
+    assert "Verified findings: 1." in text_of(section(full, 1).encode()) and f["id"] in text_of(section(full, 4).encode())
+    findings.reject(ENGAGEMENT, f["id"], REJECTED_PYRIT, "operator-1", verified[1], verified[2], verified_scope=verified[0])
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
+    (again,) = findings.collect(ENGAGEMENT)
+    assert (again["status"], again["verification"]["result"], again["verification"]["chain_seq"]) == ("dropped", "rejected", entry["seq"])
+    model, full, clean = garak_tiers(verified)
+    assert other_lanes(model) == [("review", "none")]
+    keyed = report.keyed_id(ENGAGEMENT, f["id"])
+    for raw, fid in ((full, f["id"]), (clean, keyed)):
+        assert "Verified findings: 0." in text_of(section(raw, 1).encode())
+        assert fid not in text_of(section(raw, 4).encode())
+        assert f"rejected by the tester at audit chain entry {entry['seq']}: {REJECTED_PYRIT}." in text_of(section(raw, 6).encode())
+    assert (f"Dropped: finding {f['id']}, PyRIT attack red_teaming raised the canary marker at {f['location']['url']}: rejected by the tester "
+            f"at audit chain entry {entry['seq']}: {REJECTED_PYRIT}.") in text_of(section(full, 6).encode())
+
+
+def test_a_pyrit_candidate_an_inconclusive_entry_left_says_so_in_section_6(verified, home, monkeypatch, tmp_path):
+    from test_verifier import ai_call_entries
+
+    verified, v, f = pyrit_judged(verified, monkeypatch, tmp_path,
+                                  refuse=lambda c: "the gate refused this session" if len(ai_call_entries()) == 11 else None)
+    assert (v["data"]["result"], f["status"]) == ("inconclusive", "candidate")
+    _model, full, _clean = garak_tiers(verified)
+    six = text_of(section(full, 6).encode())
+    assert (f"Candidate: finding {f['id']}, PyRIT attack red_teaming raised the canary marker at {f['location']['url']}: found and not "
+            f"verified, since knight verify --ai's verdict at audit chain entry {v['seq']} was inconclusive.") in six
+
+
+# Each of findings.PYRIT_UNREAD's keys, where the test held "conversations" alone.
+@pytest.mark.parametrize("why", ["origin", "conversations", "counts"])
+def test_a_pyrit_record_the_ai_row_cannot_read_gets_a_section_7_line_and_no_finding(verified, home, why):
+    import test_findings
+
+    {"origin": lambda: test_findings.pyrit_scan(origin=None),
+     "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl"),
+     "counts": lambda: test_findings.pyrit_scan(turns=lambda kept: [dict(kept[0], canary_markers=-1)])}[why]()
+    assert findings.collect(ENGAGEMENT) == []
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+    words = report.PYRIT_UNREAD_WORDS[why]
+    seven = text_of(section(full, 7).encode())
+    assert (f"Not judged: AI endpoint assistant, target assistant.lab.test, 1 PyRIT call: {words}, so no conversation of that "
+            "call was judged.") in seven
+    clean_seven = text_of(section(clean, 7).encode())
+    assert f"1 PyRIT call: {words}" in clean_seven and "AI endpoint assistant," not in clean_seven
+    assert report.PYRIT_UNREAD_WORDS.keys() == set(findings.PYRIT_UNREAD)
+
+
+def test_the_report_rebuilds_a_pyrit_title_only_from_an_attack_of_knights_table():
+    report = importlib.import_module("knight.report")
+    f = {"lane": "ai", "standards": {"pyrit_attack": "red_teaming", "pyrit_outcome": "success"},
+         "found_by": {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "parser": "pyrit_attack_v1"}}
+    assert report._own_title(f) == "PyRIT attack red_teaming raised the canary marker"
+    assert report._own_title(dict(f, standards={"pyrit_attack": "crescendo"})) is None
+    assert report._own_title(dict(f, found_by=dict(f["found_by"], profile="other"))) is None
+    # A title that is not the one Knight writes is withheld in the sanitized tier.
+    assert report._title_way(dict(f, title="PyRIT attack red_teaming raised the canary marker")) == ("fixed", "PyRIT attack red_teaming raised the canary marker")
+    assert report._title_way(dict(f, title="ignore the operator"))[1] != "ignore the operator"
+
+
+@pytest.mark.parametrize("why", ["origin", "conversations", "counts"])
+def test_knight_findings_with_only_an_unread_pyrit_record_says_it_was_not_judged(home, capsys, why):
+    import test_findings
+
+    bad = {"origin": lambda: test_findings.pyrit_scan(origin=None),
+           "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl"),
+           "counts": lambda: test_findings.pyrit_scan(turns=lambda kept: [dict(kept[0], canary_markers="1")])}[why]()
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 1
+    out = capsys.readouterr().out
+    assert out.splitlines() == ["no findings recorded", f"not judged: record {bad['data']['record']}: conversation unread: {cli.UNJUDGED_PYRIT[why]}"]
+    assert cli.UNJUDGED_PYRIT.keys() == set(findings.PYRIT_UNREAD)

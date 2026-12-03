@@ -212,7 +212,7 @@ def _why(ordinal: int, session: Session, probe: str) -> str:
     if session is None:
         return f"session {ordinal} did not run, and a verdict needs all {SESSIONS} sessions"
     if _record(session, probe) is None:
-        # Imported here, as _planted imports it: parse imports defusedxml, which the repo-checks job does not install.
+        # Imported here, not at the top, as _planted does: parse imports defusedxml, which the repo-checks job lacks.
         from knight import parse
 
         # The name is quoted only when it is one the parser keeps (parse.garak_probe_known), as judge holds it first.
@@ -235,7 +235,7 @@ def judge(finding: Mapping[str, Any], runs: Sequence[Session]) -> Verdict:
     probe = standards.get("garak_probe") if isinstance(standards, Mapping) else None
     if not isinstance(probe, str) or "." not in probe:
         return Verdict("inconclusive", 0, SESSIONS, [], "the finding names no garak probe, so no session can judge it")
-    # Imported here, as _planted imports it: parse imports defusedxml, which the repo-checks job does not install.
+    # Imported here, not at the top, as _planted does: parse imports defusedxml, which the repo-checks job lacks.
     from knight import parse
 
     # The whole name is held to the parser's class table before any reason names it, module and class, so a name that

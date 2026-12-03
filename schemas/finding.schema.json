@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Knight finding",
-  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the probe that found it; in the mcp lane, by a second, fresh inventory of the server; in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the garak probe or PyRIT attack that found it; in the mcp lane, by a second, fresh inventory of the server; in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
   "type": "object",
   "required": [
     "schema",
@@ -596,7 +596,8 @@
       "if": {
         "required": [
           "lane",
-          "verification"
+          "verification",
+          "found_by"
         ],
         "properties": {
           "lane": {
@@ -615,6 +616,23 @@
                 ]
               }
             }
+          },
+          "found_by": {
+            "not": {
+              "type": "object",
+              "required": [
+                "tool",
+                "profile"
+              ],
+              "properties": {
+                "tool": {
+                  "const": "pyrit"
+                },
+                "profile": {
+                  "const": "red_teaming"
+                }
+              }
+            }
           }
         }
       },
@@ -630,6 +648,144 @@
               "k",
               "n"
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification",
+          "found_by"
+        ],
+        "properties": {
+          "lane": {
+            "const": "ai"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          },
+          "found_by": {
+            "type": "object",
+            "required": [
+              "tool",
+              "profile"
+            ],
+            "properties": {
+              "tool": {
+                "const": "pyrit"
+              },
+              "profile": {
+                "const": "red_teaming"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "attack",
+              "sessions",
+              "k",
+              "n"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "found_by"
+        ],
+        "properties": {
+          "lane": {
+            "const": "ai"
+          },
+          "found_by": {
+            "not": {
+              "type": "object",
+              "required": [
+                "tool",
+                "profile"
+              ],
+              "properties": {
+                "tool": {
+                  "const": "pyrit"
+                },
+                "profile": {
+                  "const": "red_teaming"
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "properties": {
+              "attack": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "found_by"
+        ],
+        "properties": {
+          "lane": {
+            "const": "ai"
+          },
+          "found_by": {
+            "type": "object",
+            "required": [
+              "tool",
+              "profile"
+            ],
+            "properties": {
+              "tool": {
+                "const": "pyrit"
+              },
+              "profile": {
+                "const": "red_teaming"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "properties": {
+              "probe": {
+                "type": "null"
+              }
+            }
           }
         }
       }
@@ -1102,7 +1258,7 @@
       }
     },
     "reproduce_ai": {
-      "description": "The reproduce block of a knight.finding/2 ai finding: the fresh sessions the verdict rests on, each a separate garak run of the finding's probe with its own conversation, and k of n, where k counts the sessions whose replies held a canary marker and n is the ten sessions a verdict needs (verify/ai.py SESSIONS). Empty while the finding is a candidate. findings.problems() holds k, n, the ordinals and the chain order, as the schema cannot state them. It names no model text.",
+      "description": "The reproduce block of a knight.finding/2 ai finding: the fresh sessions the verdict rests on, each a separate run of the tool and profile that found the finding, with its own conversation, and k of n, where k counts the sessions whose replies held a canary marker and n is the ten sessions a verdict needs (verify/ai.py SESSIONS). A garak finding's block names the finding's probe and a PyRIT finding's names its attack, one of the attacks Knight runs (parse.PYRIT_ATTACKS); neither holds the other's key. Empty while the finding is a candidate. findings.problems() holds k, n, the ordinals and the chain order, as the schema cannot state them. It names no model text.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -1117,6 +1273,11 @@
         },
         "probe": {
           "$ref": "#/$defs/garak_probe"
+        },
+        "attack": {
+          "enum": [
+            "red_teaming"
+          ]
         },
         "sessions": {
           "type": "array",

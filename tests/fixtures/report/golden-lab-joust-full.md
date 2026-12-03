@@ -1,6 +1,6 @@
 # Findings report for engagement `lab-001`
 
-Tier\: full\. Renderer\: `knight.report/5`\.
+Tier\: full\. Renderer\: `knight.report/6`\.
 
 As of audit chain entry 95\, hash `47c079514d35f533520f498920b38b0187171ec127037905f1f4bd23045a7968`\. That entry was written `2026-10-29T10:00:03.028000Z`\.
 
@@ -270,7 +270,7 @@ Area: Mobile application
 Reason: No mobile application was in the agreed scope.
 ```
 
-Not tested by design\, from Knight\'s fixed table with SHA\-256 `83042cf7012f961267107b6271fc22698bfa1b80137dfe9f1c4b0dda986d9f94`\. These rows rest on no audit chain entry\, so they carry no claim\.
+Not tested by design\, from Knight\'s fixed table with SHA\-256 `add80e9d45115f535fd3792ca19cf403bfb5dc1fdf507fa95162c27ee36e34bb`\. These rows rest on no audit chain entry\, so they carry no claim\.
 
 By design\: Denial of service\: No Knight profile floods or exhausts a target\.
 
@@ -281,6 +281,10 @@ By design\: Exploit class web work\: ZAP\'s active scan runs\, under a signed ap
 By design\: Authenticated testing\: This version of Knight holds no account on a target\; every web call ran without logging in\.
 
 By design\: Mobile applications\: Knight has no lane for mobile applications\.
+
+By design\: MCP servers run as a local program \(stdio\)\: Knight refuses a stdio server in this version\. Starting one would run untrusted code on Knight\'s own machine\, which only a later virtual machine path may do\. Servers reached over the network are tested\.
+
+By design\: Hosted AI models\: Knight\'s attacker and scorer models run on a local runner only in this version\, so no hosted model was used for them\: a hosted model would carry planted canary text off the machine\.
 
 ## 8\. Stops and incidents
 

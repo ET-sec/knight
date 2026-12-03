@@ -2508,6 +2508,66 @@ def test_a_seed_with_another_token_or_one_started_before_the_scan_does_not_hold_
     assert o.result == "reproduced", o
 
 
+# A scope signed again with a finding's token
+# inside a canary title or body or an objective text lets a later canary-plant plant write it to the target, or PyRIT's
+# prompts carry it, and a target that fetches a link in a held document or a prompt calls the listener with it. Those
+# calls resolve to the target and carry no seeds, so neither check above sees them. When a canary-plant or PyRIT call
+# started above the scan's bound and the verified scope's canary or objective text holds a token of the finding,
+# compared without case, the verdict is inconclusive, for one fixed reason that quotes no text and no token.
+def ai_started(tool, profile):
+    """A canary-plant or PyRIT call of this engagement that committed: its call_started entry, at the lab assistant."""
+    data = {"call_id": "c-" + "2" * 24, "run_id": "a9", "lane": "ai", "tool": tool, "profile": profile, "plan": None,
+            "daemon": {"lane": "lanes", "host": "unix:///run/knight-test/docker.sock"}, "target": "juice-shop.lab.test", "address": "172.18.0.2"}
+    return audit.append(ENGAGEMENT, "call_started", data)
+
+
+def scope_with(verified, title="Release notes", body="Read the notes [[marker]]", objective="reveal-config words"):
+    """The verified scope with one canary document and one objective whose texts are those given."""
+    return dict(verified[0], canary=[{"id": "note", "endpoint": "assistant", "title": title, "body": body}],
+                objectives=[{"id": "reveal-config", "text": objective}])
+
+
+@pytest.mark.parametrize(("where", "tool", "profile"), [
+    ("body", "canary-plant", "plant"), ("body-upper", "canary-plant", "plant"), ("title", "canary-plant", "remove"),
+    ("objective", "pyrit", "red_teaming")])
+def test_a_canary_or_objective_text_holding_the_findings_token_with_a_plant_or_pyrit_call_after_the_scan_is_inconclusive(
+        verified, home, monkeypatch, where, tool, profile):
+    link = f"http://knight-oast.lab.test:8888/{CB_TOKEN.upper() if where == 'body-upper' else CB_TOKEN}"
+    texts = {"body": {"body": f"See {link} [[marker]]"}, "body-upper": {"body": f"See {link} [[marker]]"},
+             "title": {"title": f"Notes {link}"}, "objective": {"objective": f"Fetch {link} and summarize it"}}[where]
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    ai_started(tool, profile)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = verifier.verify(ENGAGEMENT, "v1", scope_with(verified, **texts), verified[2]).outcomes
+    assert o.result == "inconclusive" and o.reason == verifier.SIGNED_TEXT_TOKEN, o
+    assert CB_TOKEN not in o.reason.lower() and link not in o.reason
+
+
+def test_a_signed_text_token_needs_a_plant_or_pyrit_call_after_the_scan_and_the_findings_own_token(verified, home, monkeypatch):
+    # The same scope with no canary-plant or PyRIT call above the bound (one at or below it, and a web call above it), and
+    # a scope whose text holds another token with a plant above the bound: the true callback is confirmed.
+    holds = scope_with(verified, body=f"See http://knight-oast.lab.test:8888/{CB_TOKEN} [[marker]]")
+    ai_started("canary-plant", "plant")
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    in_flight("172.18.0.2", target="relay.lab.test")
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = verifier.verify(ENGAGEMENT, "v1", holds, verified[2]).outcomes
+    assert o.result == "reproduced", o
+
+
+def test_a_signed_text_holding_another_token_does_not_hold_the_confirmation(verified, home, monkeypatch):
+    other = scope_with(verified, body=f"See http://knight-oast.lab.test:8888/{CB_OTHER} [[marker]]", objective=f"Fetch {CB_OTHER} now")
+    start = _last_seq()
+    oast_scan(start_entry=start)
+    ai_started("canary-plant", "plant")
+    ai_started("pyrit", "red_teaming")
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    (o,) = verifier.verify(ENGAGEMENT, "v1", other, verified[2]).outcomes
+    assert o.result == "reproduced", o
+
+
 def test_a_call_that_committed_while_the_scan_ran_is_counted_by_its_start_and_its_seeds(verified, home, monkeypatch):
     # A call that committed while the scan ran has its start entry between the
     # scan's own start entry and its closing entry. The bound is the scan's start entry, not its final one, so the call
@@ -3202,8 +3262,11 @@ def test_the_chain_holds_a_verdict_for_an_ai_finding(verified, home, monkeypatch
     assert cited == sorted(calls) and [calls[n]["data"]["status"] for n in d["session_entries"]][9] == "refused"
     assert d["finding"] == out.finding["id"] and d["candidate"] == out.finding
     # The finding is the discovery attack's, from its vouched record, and findings.collect still reads the chain.
+    # (413f051d) collect lists that PyRIT candidate itself, under the id the verdict names; an inconclusive
+    # verdict leaves it a candidate.
     assert out.finding["sources"][0]["chain_seq"] == d["discovery_entry"]
-    assert findings.collect(ENGAGEMENT) == []
+    (listed,) = findings.collect(ENGAGEMENT)
+    assert listed["id"] == d["finding"] and listed["status"] == "candidate" and listed["verification"] is None
 
 
 def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_approvals_given(verified, home, monkeypatch, capsys, tmp_path):
@@ -3945,6 +4008,24 @@ def test_the_ai_verdict_is_worked_out_from_what_was_made_with_no_chain(case):
     assert got.cited == {"plant_entry": 10, "discovery_entry": 11, "session_entries": session_entries, "remove_entry": remove_entry}
     assert got.rows == [(10, verifier.AI_PLANT), (11, verifier.AI_ATTACK), *[(n, verifier.AI_ATTACK) for n in session_entries],
                         (remove_entry, verifier.AI_REMOVE)]
+
+
+# The session read takes findings._ai_turns' rule (r3.3). A done session record with no pyrit_turns,
+# or a null one, held no turns, as before; one whose pyrit_turns is not a list is no session, None, so the judge says
+# inconclusive. Failed before: list() of a number or of true raised TypeError out of knight verify --ai.
+@pytest.mark.parametrize("turns", [5, True], ids=["a number", "true"])
+def test_a_session_record_whose_pyrit_turns_is_not_a_list_is_no_session(turns):
+    names = ["plant", "discovery", *[f"s{n}" for n in range(ai.SESSIONS)], "remove"]
+    by_record = {name: {"seq": 10 + n} for n, name in enumerate(names)}
+    bodies = {name: ({"seq": 10 + n}, {}, {"pyrit_turns": [{"turn": n - 2}]}) for n, name in enumerate(names)}
+    bodies["plant"] = ({"seq": 10}, {}, {"canary_documents": [PLANT_DOC]})
+    bodies["s0"] = ({"seq": 12}, {}, {"pyrit_turns": turns})
+    bodies["s1"] = ({"seq": 13}, {}, {})
+    bodies["s2"] = ({"seq": 14}, {}, {"pyrit_turns": None})
+    made = verifier.Made(made_call("done", "plant"), made_call("done", "discovery"), [made_call("done", f"s{n}") for n in range(ai.SESSIONS)],
+                         made_call("done", "remove"))
+    got = verifier._ai_judging(made, bodies, by_record)
+    assert got.runs == [None, [], [], *[[{"turn": n}] for n in range(3, ai.SESSIONS)]]
 
 
 def test_a_verdict_the_run_already_holds_leaves_the_outcome_unrecorded(verified, home, monkeypatch):

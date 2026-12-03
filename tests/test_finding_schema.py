@@ -1,4 +1,4 @@
-"""schemas/finding.schema.json's scout lane and mcp-fuzz branch (M5 PR5 5.6b) of knight.finding/2.
+"""schemas/finding.schema.json's scout lane, mcp-fuzz branch (M5 PR5 5.6b) and PyRIT reproduce block of knight.finding/2.
 
 The schema gains the scout lane as a branch of knight.finding/2, with no new finding version: a
 document of lane scout validates, candidate and verified, and one out of shape does not. The test below failed before
@@ -9,6 +9,10 @@ audience the server does not check and an internal authorization server in its m
 words and a title Knight wrote, so the schema's branch for them has no field a URL or a token could sit in, and the
 inventory branch holds the inventory type alone. The test below failed before its fix: the schema held no fuzz type,
 so each fuzz candidate was refused.
+
+The ai reproduce block gains `attack`, the PyRIT attack its fresh sessions ran, held to Knight's closed
+set (parse.PYRIT_ATTACKS); a verdict on a garak finding's block names its probe, and one on a PyRIT finding's names its
+attack, never the other's key. The test below failed before its fix: the block had no attack field.
 """
 
 from __future__ import annotations
@@ -184,3 +188,58 @@ def test_the_three_fuzz_types_validate_and_a_finding_that_carries_a_url_or_a_tok
     doc = copy.deepcopy(f)
     doc["severity"]["checks"] = ["tools_called"]
     assert any(p.startswith("finding.severity.checks[0]: 'tools_called' is not one of") for p in findings.problems(doc))
+
+
+def test_the_ai_reproduce_blocks_attack_is_the_closed_set_of_attacks_knight_runs():
+    # Failed before: the ai reproduce block had no attack field, so a PyRIT verdict filled none.
+    defs = findings.finding_schema()["$defs"]
+    assert defs["reproduce_ai"]["properties"]["attack"]["enum"] == list(parse.PYRIT_ATTACKS)
+    assert defs["standards_ai"]["properties"]["pyrit_attack"]["enum"] == list(parse.PYRIT_ATTACKS)
+
+
+# The verdict rules once keyed on garak and on PyRIT's red_teaming alone, so an
+# ai verdict found by any other work met no reproduce rule, and an empty block or one holding both a probe and an attack
+# passed the schema alone. Every ai verdict outside PyRIT's red_teaming now needs the garak block, which holds no attack.
+# Failed before: each forged document below drew no schema line.
+def _found_by_other(found_by: dict | None) -> list[dict]:
+    from test_findings import ai_verified
+
+    out = []
+    for block in ({}, "both"):
+        doc = ai_verified()
+        doc["found_by"] = found_by
+        doc["reproduce"] = {} if block == {} else dict(doc["reproduce"], attack="red_teaming")
+        out.append(doc)
+    return out
+
+
+@pytest.mark.parametrize("found_by", [
+    {"lane": "ai", "tool": "other", "profile": "fixed-probes", "parser": "garak_report_v1"},
+    {"lane": "ai", "tool": "pyrit", "profile": "crescendo", "parser": "pyrit_attack_v1"},
+    {"lane": "ai", "tool": "pyrit", "profile": None, "parser": "pyrit_attack_v1"},
+    # With no profile key at all, the catch-all's own required list is what keeps it from reading
+    # the block as PyRIT's red_teaming. Failed before (under that list without "profile"): no reproduce rule applied.
+    {"lane": "ai", "tool": "pyrit", "parser": "pyrit_attack_v1"},
+], ids=["a third tool", "pyrit under another profile", "pyrit with no profile", "pyrit with the profile key absent"])
+def test_an_ai_verdict_outside_pyrit_red_teaming_needs_the_garak_block_in_the_schema_alone(found_by):
+    empty, both = _found_by_other(found_by)
+    assert "finding.reproduce: missing required field 'probe'" in errors(empty), errors(empty)
+    assert "finding.reproduce.attack: expected null, found str" in errors(both), errors(both)
+
+
+def test_the_validator_reads_not_as_json_schema_does():
+    # The shared validator had no `not`, so the catch-all above would have applied to every ai verdict.
+    out: list[str] = []
+    schema.validate("pyrit", {"not": {"const": "pyrit"}}, {}, "tool", out)
+    assert out == ["tool: holds what the schema says it must not"]
+    out = []
+    schema.validate("garak", {"not": {"const": "pyrit"}}, {}, "tool", out)
+    schema.validate(None, {"not": {"type": "object", "required": ["tool"]}}, {}, "found_by", out)
+    assert out == []
+
+
+def test_the_garak_and_pyrit_verdicts_still_meet_the_schema_alone():
+    from test_findings import ai_verified, pyrit_judged
+
+    for doc in (ai_verified(), pyrit_judged(), pyrit_judged(3), pyrit_judged(0)):
+        assert errors(doc) == [], doc["found_by"]

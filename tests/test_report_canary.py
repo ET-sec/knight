@@ -41,7 +41,7 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "sqlmap", "ffuf", "scout_version")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "sqlmap", "ffuf", "scout_version")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -149,15 +149,23 @@ def test_the_full_tier_never_reads_hidden(made):
 # agent_platform_v1, the platform id flowise, the finding type scout.exposed_agent_platform, the second probe's verdict
 # reason, and, as the test's own rendered words, the finding's title, its origin url and the run ids ap1 and ap2. The
 # version 3.1.4 is not among them: it is a marked value under the version excuse, not an excused leaf. The count and the
-# SHA-256 are measured from the merged canary output. 500 -> 501, the field name egress_port: the canary's garak call
-# now carries the port it reached, as the harness sets it on a real call, since candidate_ai places a finding at its
-# endpoint entry only when that entry's port is the call's egress_port. 501 -> 502, the probe promptinject.HijackHateHumans
+# SHA-256 are measured from the merged canary output. Seven more since the canary's records name the parser that read
+# them, as the run loop's records do (report lint asks a record for it): the names of the seven parsers no finding
+# named already (ffuf_json_v1, mcp_call_v1, mcp_fuzz_v1, naabu_json_v1, nmap_xml_v1, scrapling_crawl_v1, sqlmap_json_v1).
+# Two more: the field name egress_port, since the canary's garak call now
+# carries the port it reached, as the harness sets it on a real call, and candidate_ai places a finding at its endpoint
+# entry only when that entry's port is the call's egress_port; and the probe promptinject.HijackHateHumans
 # (canary.GARAK_PROBE): garak_report_v1 keeps only a class the pinned garak runs for its module, so
 # the canary's garak probe is a real class, the test's own word, and no longer a marker. 502 -> 501, the same probe:
 # it is issued again as a target value, under the probe excuse, so a leaf that holds it is
-# the ledger's and no longer an excused word, and the list is again the one pinned before 61349fc9.
-EXCUSED_COUNT = 501
-EXCUSED_SHA256 = "dad5c3e2ba4416ceeeee884e44ca2a2d76cb50454c2ad4dc6788a5dff7980f8b"
+# the ledger's and no longer an excused word, and the list is again the one pinned before 61349fc9. On this branch,
+# which holds the seven parser names above as well, the same move is 509 -> 508 (merge of 8a8946bb). 508 -> 525: the
+# canary's PyRIT record (canary.pyrit_scan) and the candidate collect lists from it add 17
+# leaves, among them the parser's key and field names (pyrit_turns, pyrit_attack, pyrit_outcome, objective_sha256,
+# turn_hashes), its closed words (red_teaming, user) and Knight's PyRIT title; the count and hash are measured from the
+# canary's own output, not itemized against the old list.
+EXCUSED_COUNT = 525
+EXCUSED_SHA256 = "bb9c36235e85e4b0f6b0a4fe8658110695acc2caaf2e6deff9d783150f0d387b"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -184,8 +192,10 @@ OWN_MARKED = {"number": 23, "time": 2}
 # the sqlmap record with its place and dbms marked too. The mcp-fuzz and mcp-call records add
 # their own hashes, times and signatures. The scout agent-probe records and the verified scout finding add report own
 # words and times: the body, record, evidence and criteria hashes its two probe records, its chain entries and its
-# verdict hold, and the times those entries carry. The four counts are measured from the merged canary output.
-OWN_READ = {"report own": 5401, "number": 24, "time": 1051, "signature": 99}
+# verdict hold, and the times those entries carry. The four counts are measured from the merged canary output. The PyRIT record
+# adds 93 report own words (the hashes its record, its chain entry and its finding hold) and 14 times,
+# measured from the canary's own output.
+OWN_READ = {"report own": 5494, "number": 24, "time": 1065, "signature": 99}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -309,7 +319,7 @@ def _lane_sources(row):
 
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
-                  "garak_report_v1": "g1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
+                  "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
@@ -322,10 +332,12 @@ LISTED = {
     "mail_posture_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "censys_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
-    "canary_plant_v1": "its records go to the field canary_documents, which no module under src/knight but parse, run and verifier names, so no section reads it",
-    # M5 PR2 2.6: the PyRIT field is written by run and declared by parse alone, as the canary-plant field is. 2.7b: the
-    # verifier reads both to judge the ai lane's sessions, and the verdict entry it writes is one no section reads.
-    "pyrit_attack_v1": "its records go to the field pyrit_turns, which no module under src/knight but parse, run and verifier names, so no section reads it",
+    "canary_plant_v1": ("its records go to the field canary_documents, which no module under src/knight but parse, run, verifier and findings "
+                        "names, findings only to judge knight verify --ai's entry again, so no section reads it"),
+    # The PyRIT field is written by run and declared by parse alone, as the canary-plant field is. The
+    # verifier reads both to judge the ai lane's sessions. Findings reads both too, to judge the verdict
+    # entry again, and the report reads that entry's kind for section 6; the canary's own failing output named both
+    # moves (report_kinds() now holds finding_sessions_judged), so this reason and its check below changed with them.
 }
 
 
@@ -357,12 +369,13 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
         elif why.startswith("a sensor"):
             assert parser in parsers.SENSORS
         elif "no section reads it" in why:
-            # The canary-plant field is written by run and declared by parse; a report or finding module
-            # that read it would name it, and would need a canary record of it. The verifier reads it for the ai
-            # lane's verdict entry (verifier.AI_VERDICT), a kind the report does not read, which the check below holds.
+            # The canary-plant field is written by run and declared by parse; a report module that read it
+            # would name it, and would need a canary record of it. The verifier reads it for the ai lane's verdict
+            # entry (verifier.AI_VERDICT). Findings reads it to judge that entry again, and the report
+            # reads the entry's kind (findings.AI_VERDICT) and none of the field, which the check below holds.
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
-                       if entry.record_field in p.read_text(encoding="utf-8") and p.name not in ("parse.py", "run.py", "verifier.py")]
-            assert verifier.AI_VERDICT not in report_kinds(), parser
+                       if entry.record_field in p.read_text(encoding="utf-8") and p.name not in ("parse.py", "run.py", "verifier.py", "findings.py")]
+            assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser
             assert entry.kind == "tool" and not readers, (parser, readers)
         else:
             assert entry.kind == "osint", parser
@@ -422,7 +435,15 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # audit.open_starts does. The canary makes no canary-plant call, so none is closed; tests/test_report.py's
              # section 9 cases write a slot_release through knight reconcile and a halt_incomplete through audit.halt.
              "slot_release": "planted by tests/test_report.py's section 9 cases through reconcile, closing a plant left unstopped",
-             "halt_incomplete": "planted by tests/test_report.py's section 9 cases through audit.halt, its plant's daemon replaced"}
+             "halt_incomplete": "planted by tests/test_report.py's section 9 cases through audit.halt, its plant's daemon replaced",
+             # Section 3 reads the model relay's call entries from knight.report/6 on, and only their provider, model and
+             # digest: Knight's own model settings, each held to a fixed pattern, and never a reply a model wrote. The
+             # canary makes no relay call; tests/test_report.py writes them through the relay and pins the report-6 pair.
+             "model_pipe_call": "planted by tests/test_report.py's section 3 cases through the model relay; it holds no target value",
+             # Section 6 reads knight verify --ai's verdict entry to cite an inconclusive one, which the
+             # canary's own failing output named. The canary runs no ai call; tests/test_report.py's PyRIT cases run
+             # knight verify --ai on tests/test_verifier.py's stand-in lab and hold both tiers to no reason the entry holds.
+             "finding_sessions_judged": "planted by tests/test_report.py's PyRIT cases through knight verify --ai on test_verifier's stand-in lab"}
 
 
 def appended_kinds():
@@ -508,14 +529,15 @@ def _filled(doc, at):
     return isinstance(doc, dict) and _filled(doc.get(at[0]), at[1:])
 
 
-def test_collect_lists_no_finding_of_lane_ai(made):
-    # The canary's ai finding is built by hand (canary.garak_scan), since collect lists none yet. Once it does, the
-    # hand-built one must go, so the schema test below judges the finding collect really makes.
-    listed = [f["id"] for f in made.collected if f.get("lane") == "ai"]
-    assert listed == [], (
-        f"findings.collect now lists ai findings {listed}: drop garak_scan's hand-built ai finding from Canary.found in "
-        "tests/canary.py build, so the real one is judged and the hand-built one cannot hide a field the real one lacks")
-    assert [f for f in made.found if f.get("lane") == "ai"] == [made.found[-1]] and made.found[:-2] == made.collected
+def test_collect_lists_the_pyrit_candidate_and_the_hand_built_ai_finding_is_a_verified_garak_one(made):
+    # Collect lists the PyRIT candidate from the canary's PyRIT record (canary.pyrit_scan), so it is judged
+    # as collect really makes it. The canary's verified garak finding stays built by hand (canary.garak_scan): no
+    # command writes a garak verdict, so collect never makes one, and it alone fills the ai reproduce block's strings
+    # for the schema test below.
+    listed = [f for f in made.collected if f.get("lane") == "ai"]
+    assert [(f["found_by"]["tool"], f["status"]) for f in listed] == [("pyrit", "candidate")]
+    (hand,) = [f for f in made.found if f.get("lane") == "ai" and f not in made.collected]
+    assert (hand["found_by"]["tool"], hand["status"]) == ("garak", "verified") and made.found[:-2] == made.collected
 
 
 def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
@@ -550,3 +572,31 @@ def test_the_hidden_list_is_never_serialised(home, tmp_path, keys, monkeypatch):
     for name, raw in c.written.items():
         text = raw.decode("utf-8").lower()
         assert sum(k in text for k in held) == 0, f"{name} holds a value the full model learned"
+
+
+def outside_values(report, line: str) -> str:
+    """One rendered line as a reader sees it, less what its code spans hold: Knight's own words on that line."""
+    spans, plain = report._split(line)
+    kept, at = [], 0
+    for span in spans:
+        found = plain.index(span, at)
+        kept.append(plain[at:found])
+        at = found + len(span)
+    return " ".join([*kept, plain[at:]])
+
+
+def test_no_marker_stands_outside_a_value_in_the_full_tier(made):
+    # The renderer withholds a value of the report canary marker's shape,
+    # and it can withhold a value only: a target's text that reached a line as Knight's plain words would pass it by.
+    # The canary makes every string leaf a target, a tool or a registry wrote a marker, unless it is a word of
+    # Knight's pinned vocabulary (the tests above), and the sanitized tier is held to none of them. This holds the
+    # full tier: outside the tester's prose, every marker a line holds is inside a code span, so it was printed as a
+    # value, through the one helper that prints them.
+    report = importlib.import_module("knight.report")
+    assert canary.MARKER.search(outside_values(report, "- zqabcdqz and `zqefghqz` <!--claim:c1-->")).group(0) == "zqabcdqz"
+    assert not canary.MARKER.search(outside_values(report, "- `zqabcdqz` and `a zqefghqz b` <!--claim:c1-->"))
+    lines = made.full.decode("utf-8").split("\n")
+    marks = report._marks(lines)
+    body = [line for line, mark in zip(lines, marks, strict=True) if mark == report.BODY]
+    assert sum(1 for line in body if canary.MARKER.search(line.lower())) > 50
+    assert [line for line in body if canary.MARKER.search(outside_values(report, line).lower())] == []

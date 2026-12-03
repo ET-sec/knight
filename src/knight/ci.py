@@ -756,7 +756,9 @@ def highest(model: report.Model) -> str | None:
     none."""
     seq = model.head["seq"]
     capped: list[str] = []
-    verified = [f for f in findings.collect(model.engagement, seq, capped=capped) if f["status"] == "verified"]
+    # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
+    verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI)
+                if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
         # missing, so the scan is incomplete and knight ci refuses to attest it rather than pass a job silently.
