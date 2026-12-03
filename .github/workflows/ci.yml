@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The unit tests, split four ways so each part runs on a runner of its own. Each shard names its test modules,
+  # The unit tests, split five ways so each part runs on a runner of its own. Each shard names its test modules,
   # and every tracked test module is in exactly one list (scripts/check_repo.py check_shards); a new module goes on
   # one of them, the shard whose summed module seconds are lowest. The lists were balanced by the seconds each
   # module took in CI run 41973563931 (the `knight-shard seconds` lines, every test's phases summed across workers):
@@ -34,8 +34,14 @@ jobs:
   # took ten modules, one more moved, and every shard's limit went from 30 minutes to 45. They were chosen by each
   # module's slowest seconds in runs 46540025582, 46533079617 and 46502122036, with new and grown modules at their seconds
   # on the developer's machine times 1.09, the ratio of those slowest seconds to
-  # that machine's over 28 modules that had not changed. That put each shard at about 32 minutes, 12 under its limit. The shard count and limit are one of the shapes scripts/check_repo.py SHARD_SHAPES
-  # holds; check_shards took the new shape on main first, since the workflow guard judges each pull request with main's copy
+  # that machine's over 28 modules that had not changed. That put each shard at about 32 minutes, 12 under its limit.
+  # On 2026-12-03 full runs drew runners 1.15 to 1.67 times as slow as the last green run's on
+  # the same modules, and unit-3 and unit-4 were cut at 45 minutes, so a fifth shard took a share of every list and
+  # every shard's limit went to 60. The five lists were balanced largest first by each module's
+  # slowest seconds in runs 46990731998, 47052376918 and 47052380391, unit-3's modules at the green run's seconds
+  # times 1.15 since the other two runs cut it: about 4114 summed seconds each, about 37 minutes on those slow runners
+  # and 24 to 34 on the green run's. The shard count and limit are one of the shapes scripts/check_repo.py SHARD_SHAPES holds;
+  # check_shards took the new shape on main first, since the workflow guard judges each pull request with main's copy
   # of scripts/audit_workflows.py, which runs check_shards. Each shard
   # has the setup the tests need: the pinned OPA checked against its hash for the tests that run the gate, and Semgrep in an
   # environment of its own for tests/test_semgrep.py. The shards are not required checks: the policy job needs them
@@ -52,7 +58,7 @@ jobs:
   unit-1:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       collected: ${{ steps.pytest.outputs.collected }}
     steps:
@@ -75,7 +81,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 1 of 4
+      - name: Python unit tests, shard 1 of 5
         id: pytest
         env:
           PYTHONPATH: src
@@ -83,67 +89,60 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
-          tests/injection/test_m2_exit.py
-          tests/live/test_halt_live.py
-          tests/live/test_tools_install_live.py
-          tests/test_advisor_plan.py
-          tests/test_anchor_real.py
-          tests/test_check_repo_anchor.py
-          tests/test_check_repo_docker.py
-          tests/test_check_repo_lab_list.py
-          tests/test_check_repo_models.py
-          tests/test_check_repo_shards.py
-          tests/test_ci.py
-          tests/test_cli_datastatus.py
-          tests/test_cli_tools.py
-          tests/test_crawler.py
-          tests/test_credential.py
-          tests/test_daemons.py
-          tests/test_datastatus.py
-          tests/test_dockerargv.py
-          tests/test_docs_truth.py
-          tests/test_doctor.py
-          tests/test_doh.py
-          tests/test_es2_exit.py
-          tests/test_findings.py
-          tests/test_githooks.py
-          tests/test_graph_failures.py
+          tests/live/test_egress_live.py
+          tests/live/test_ipv6_live.py
+          tests/live/test_m5_agents_live.py
+          tests/live/test_net_isolation_live.py
+          tests/live/test_witness_live.py
+          tests/live/test_zap_oast_live.py
+          tests/property/test_gate_properties.py
+          tests/test_audit.py
+          tests/test_audit_workflows.py
+          tests/test_binding.py
+          tests/test_broker.py
+          tests/test_check_images_arch.py
+          tests/test_check_repo_catalog.py
+          tests/test_check_repo_go.py
+          tests/test_check_repo_opa.py
+          tests/test_check_repo_parsers.py
+          tests/test_conftest_import_guard.py
+          tests/test_defender_subset.py
+          tests/test_events.py
+          tests/test_finding_schema.py
           tests/test_graph_web.py
-          tests/test_images.py
-          tests/test_intake.py
-          tests/test_keystore.py
-          tests/test_keystore_closed.py
-          tests/test_lab.py
+          tests/test_guard_checks.py
+          tests/test_knightd_crash.py
           tests/test_limitations.py
-          tests/test_m3_exit.py
           tests/test_mode.py
-          tests/test_notes.py
-          tests/test_observe.py
-          tests/test_opa.py
-          tests/test_osint.py
-          tests/test_parity.py
-          tests/test_passkey_signing.py
-          tests/test_paths_volatile.py
+          tests/test_nuclei_templates.py
+          tests/test_output.py
+          tests/test_parse.py
           tests/test_pins.py
           tests/test_plan.py
           tests/test_plan_frozen.py
-          tests/test_plan_web.py
-          tests/test_profile.py
-          tests/test_ranges.py
-          tests/test_replay.py
-          tests/test_sched.py
-          tests/test_sched_scenarios.py
-          tests/test_semgrep.py
-          tests/test_semgrep_timeout.py
-          tests/test_supply_consent.py
+          tests/test_report_isolation_basis.py
+          tests/test_report_reason_sites.py
+          tests/test_sandbox.py
+          tests/test_sarif.py
+          tests/test_seal_after_close.py
+          tests/test_status_stuck.py
+          tests/test_supply_install.py
           tests/test_supply_lock.py
-          tests/test_supply_trust.py
+          tests/test_supply_toolset.py
+          tests/test_tokens.py
+          tests/test_toolkey.py
+          tests/test_tools.py
+          tests/test_unstopped_line.py
+          tests/test_verify.py
+          tests/test_verify_ai.py
+          tests/test_verify_mcp.py
+          tests/test_verify_scout.py
           tests/test_zap.py
 
   unit-2:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       collected: ${{ steps.pytest.outputs.collected }}
     steps:
@@ -166,265 +165,7 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 2 of 4
-        id: pytest
-        env:
-          PYTHONPATH: src
-          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
-          KNIGHT_SHARD_COUNT: "1"
-        run: >-
-          python -m pytest -q -n auto --dist worksteal --durations=30
-          tests/injection/test_channels.py
-          tests/injection/test_channels_pipeline.py
-          tests/injection/test_injection.py
-          tests/injection/test_pipeline.py
-          tests/injection/test_required_checks.py
-          tests/live/test_crash_points_live.py
-          tests/live/test_egress_live.py
-          tests/live/test_guard_counts_live.py
-          tests/live/test_ipv6_live.py
-          tests/live/test_isolation_live.py
-          tests/live/test_joust_live.py
-          tests/live/test_memory_record_live.py
-          tests/live/test_oast_live.py
-          tests/live/test_witness_live.py
-          tests/live/test_zap_oast_live.py
-          tests/property/test_decide_properties.py
-          tests/test_advisor.py
-          tests/test_agent_scan_image.py
-          tests/test_anchor.py
-          tests/test_approval.py
-          tests/test_approvals_v2_exit.py
-          tests/test_audit_workflows.py
-          tests/test_authenticator.py
-          tests/test_canary_plant.py
-          tests/test_check_repo_catalog.py
-          tests/test_check_repo_datamap.py
-          tests/test_check_repo_evidence.py
-          tests/test_check_repo_go.py
-          tests/test_check_repo_home.py
-          tests/test_check_repo_opa.py
-          tests/test_check_repo_quality.py
-          tests/test_cli_knightd.py
-          tests/test_close.py
-          tests/test_commitsvc.py
-          tests/test_confine.py
-          tests/test_container_egress.py
-          tests/test_control.py
-          tests/test_decide.py
-          tests/test_decision.py
-          tests/test_egress_authority.py
-          tests/test_egress_proxy.py
-          tests/test_eventlog.py
-          tests/test_events.py
-          tests/test_evidence.py
-          tests/test_facts.py
-          tests/test_finding_schema.py
-          tests/test_grype_environment.py
-          tests/test_guard_checks.py
-          tests/test_ledgerapi.py
-          tests/test_ledgerline.py
-          tests/test_livemods.py
-          tests/test_loot.py
-          tests/test_m1_exit.py
-          tests/test_m3b_exit.py
-          tests/test_m3b_state_change.py
-          tests/test_mcp_call_profiles.py
-          tests/test_mcp_call_tool.py
-          tests/test_mcp_fuzz.py
-          tests/test_mcp_fuzz_surface.py
-          tests/test_nuclei_templates.py
-          tests/test_osint_keys.py
-          tests/test_parser_registry.py
-          tests/test_passkey_browser.py
-          tests/test_plan_caps.py
-          tests/test_plan_inputs_inclusion.py
-          tests/test_plan_weights.py
-          tests/test_preflight.py
-          tests/test_pyrit_image.py
-          tests/test_queue_rows.py
-          tests/test_queuestore.py
-          tests/test_reconcile.py
-          tests/test_report_canary.py
-          tests/test_report_isolation_basis.py
-          tests/test_report_reason_sites.py
-          tests/test_rules_ai_mcp.py
-          tests/test_rules_registry.py
-          tests/test_sandbox.py
-          tests/test_schedjournal.py
-          tests/test_scope.py
-          tests/test_seal_after_close.py
-          tests/test_status_stuck.py
-          tests/test_supply_fetch.py
-          tests/test_supply_install.py
-          tests/test_supply_toolset.py
-          tests/test_tool_freshness.py
-          tests/test_wire.py
-          tests/test_wrapper_live.py
-          tests/test_wrapper_vectors.py
-
-  unit-3:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    outputs:
-      collected: ${{ steps.pytest.outputs.collected }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
-        with:
-          version: 1.22.0
-      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
-        run: |
-          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
-          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
-          echo "$want  $(command -v opa)" | sha256sum --check --strict -
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: pip install --require-hashes -r requirements-dev.txt
-      - name: Install Semgrep in an environment of its own (version and hashes pinned)
-        run: |
-          python -m venv "$RUNNER_TEMP/semgrep"
-          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 3 of 4
-        id: pytest
-        env:
-          PYTHONPATH: src
-          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
-          KNIGHT_SHARD_COUNT: "1"
-        run: >-
-          python -m pytest -q -n auto --dist worksteal --durations=30
-          tests/injection/test_advisor_attacks.py
-          tests/live/test_broker_live.py
-          tests/live/test_m5_agents_live.py
-          tests/live/test_m5_canary_exit.py
-          tests/live/test_m5_exit.py
-          tests/live/test_m5_harmful_exit.py
-          tests/live/test_m5_proxy_exit.py
-          tests/live/test_modelpipe_live.py
-          tests/live/test_net_isolation_live.py
-          tests/test_changelog.py
-          tests/property/test_gate_properties.py
-          tests/test_addresses.py
-          tests/test_admission.py
-          tests/test_advisor_channels.py
-          tests/test_advisor_eval.py
-          tests/test_agent_probe.py
-          tests/test_agents_lab.py
-          tests/test_assistant.py
-          tests/test_audit.py
-          tests/test_batch.py
-          tests/test_binding.py
-          tests/test_broker.py
-          tests/test_callback.py
-          tests/test_check_images_arch.py
-          tests/test_check_python_cleanup.py
-          tests/test_check_quickstart.py
-          tests/test_check_repo_attack.py
-          tests/test_check_repo_authorization.py
-          tests/test_check_repo_knightd.py
-          tests/test_check_repo_metrics.py
-          tests/test_check_repo_parsers.py
-          tests/test_check_repo_supply.py
-          tests/test_check_repo_workflow_audit.py
-          tests/test_cli_dry_run.py
-          tests/test_cli_sched.py
-          tests/test_conftest_import_guard.py
-          tests/test_conftest_umask.py
-          tests/test_consult.py
-          tests/test_container.py
-          tests/test_deadman.py
-          tests/test_defender_layer.py
-          tests/test_defender_log.py
-          tests/test_defender_subset.py
-          tests/test_demo.py
-          tests/test_dispatch.py
-          tests/test_doh_live.py
-          tests/test_estimate.py
-          tests/test_frames.py
-          tests/test_frames_exit.py
-          tests/test_gate.py
-          tests/test_gate_metadata.py
-          tests/test_gate_oast.py
-          tests/test_graph.py
-          tests/test_graph_channels.py
-          tests/test_guard.py
-          tests/test_holder.py
-          tests/test_home.py
-          tests/test_joust_blind.py
-          tests/test_joust_cli.py
-          tests/test_joust_match.py
-          tests/test_joust_parse.py
-          tests/test_knightd.py
-          tests/test_knightd_approval.py
-          tests/test_knightd_crash.py
-          tests/test_locked_policy.py
-          tests/test_m5_canary_controls.py
-          tests/test_make_metrics.py
-          tests/test_metrics.py
-          tests/test_migrate.py
-          tests/test_modelpipe.py
-          tests/test_mutation_edges.py
-          tests/test_nuclei_idle.py
-          tests/test_oast.py
-          tests/test_output.py
-          tests/test_packaging.py
-          tests/test_parse.py
-          tests/test_passkey.py
-          tests/test_plan_v2.py
-          tests/test_records.py
-          tests/test_rules_hashing.py
-          tests/test_run.py
-          tests/test_run_egress.py
-          tests/test_runsc.py
-          tests/test_sarif.py
-          tests/test_seccomp.py
-          tests/test_semgrepignore.py
-          tests/test_shardcount.py
-          tests/test_tokens.py
-          tests/test_tool_attach_edges.py
-          tests/test_toolkey.py
-          tests/test_tools.py
-          tests/test_trust.py
-          tests/test_unstopped_line.py
-          tests/test_verifier.py
-          tests/test_verify.py
-          tests/test_verify_ai.py
-          tests/test_verify_mcp.py
-          tests/test_verify_scout.py
-          tests/test_vm_wrappers.py
-          tests/test_witness.py
-
-  unit-4:
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    outputs:
-      collected: ${{ steps.pytest.outputs.collected }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
-        with:
-          version: 1.22.0
-      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
-        run: |
-          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
-          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
-          echo "$want  $(command -v opa)" | sha256sum --check --strict -
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: pip install --require-hashes -r requirements-dev.txt
-      - name: Install Semgrep in an environment of its own (version and hashes pinned)
-        run: |
-          python -m venv "$RUNNER_TEMP/semgrep"
-          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
-      - name: Python unit tests, shard 4 of 4
+      - name: Python unit tests, shard 2 of 5
         id: pytest
         env:
           PYTHONPATH: src
@@ -433,15 +174,315 @@ jobs:
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/injection/test_advisor_exit.py
-          tests/test_authorize.py
-          tests/test_check_repo_sensors.py
-          tests/test_check_repo_tracked.py
-          tests/test_livelab.py
+          tests/injection/test_m2_exit.py
+          tests/live/test_guard_counts_live.py
+          tests/live/test_joust_live.py
+          tests/live/test_m5_canary_exit.py
+          tests/live/test_m5_proxy_exit.py
+          tests/live/test_memory_record_live.py
+          tests/live/test_tools_install_live.py
+          tests/test_advisor_eval.py
+          tests/test_agents_lab.py
+          tests/test_anchor_real.py
+          tests/test_approvals_v2_exit.py
+          tests/test_canary_plant.py
+          tests/test_check_repo_authorization.py
+          tests/test_check_repo_docker.py
+          tests/test_container_egress.py
+          tests/test_credential.py
+          tests/test_decide.py
+          tests/test_defender_layer.py
+          tests/test_doctor.py
+          tests/test_eventlog.py
+          tests/test_evidence.py
+          tests/test_graph_failures.py
+          tests/test_guard.py
+          tests/test_home.py
+          tests/test_images.py
+          tests/test_joust_match.py
+          tests/test_knightd.py
+          tests/test_loot.py
+          tests/test_m1_exit.py
+          tests/test_mcp_call_tool.py
+          tests/test_mcp_fuzz.py
+          tests/test_migrate.py
+          tests/test_osint.py
+          tests/test_passkey.py
+          tests/test_passkey_browser.py
+          tests/test_passkey_signing.py
+          tests/test_paths_volatile.py
+          tests/test_plan_caps.py
+          tests/test_plan_v2.py
           tests/test_pump.py
+          tests/test_queue_rows.py
+          tests/test_queuestore.py
+          tests/test_ranges.py
+          tests/test_report_canary.py
+          tests/test_rules_ai_mcp.py
+          tests/test_rules_hashing.py
+          tests/test_seccomp.py
+          tests/test_semgrep.py
+          tests/test_semgrep_timeout.py
+          tests/test_tool_attach_edges.py
+          tests/test_vm_wrappers.py
+          tests/test_workflow_guard.py
+
+  unit-3:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 3 of 5
+        id: pytest
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
+        run: >-
+          python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/injection/test_advisor_attacks.py
+          tests/injection/test_required_checks.py
+          tests/live/test_isolation_live.py
+          tests/live/test_m5_exit.py
+          tests/live/test_oast_live.py
+          tests/test_admission.py
+          tests/test_advisor_plan.py
+          tests/test_authenticator.py
+          tests/test_changelog.py
+          tests/test_check_quickstart.py
+          tests/test_check_repo_attack.py
+          tests/test_check_repo_datamap.py
+          tests/test_check_repo_home.py
+          tests/test_check_repo_models.py
+          tests/test_check_repo_sensors.py
+          tests/test_check_repo_shards.py
+          tests/test_check_repo_workflow_audit.py
+          tests/test_ci.py
+          tests/test_cli_dry_run.py
+          tests/test_cli_knightd.py
+          tests/test_cli_sched.py
+          tests/test_cli_tools.py
+          tests/test_close.py
+          tests/test_confine.py
+          tests/test_datastatus.py
+          tests/test_decision.py
+          tests/test_doh_live.py
+          tests/test_egress_authority.py
+          tests/test_estimate.py
+          tests/test_frames_exit.py
+          tests/test_gate_oast.py
+          tests/test_grype_environment.py
+          tests/test_holder.py
+          tests/test_joust_cli.py
+          tests/test_livemods.py
+          tests/test_make_metrics.py
+          tests/test_mcp_fuzz_surface.py
+          tests/test_notes.py
+          tests/test_nuclei_idle.py
+          tests/test_oast.py
+          tests/test_parity.py
+          tests/test_parser_registry.py
+          tests/test_plan_inputs_inclusion.py
+          tests/test_preflight.py
+          tests/test_report_lint.py
+          tests/test_rules_registry.py
+          tests/test_runsc.py
+          tests/test_semgrepignore.py
+          tests/test_supply_fetch.py
+          tests/test_witness.py
+
+  unit-4:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 4 of 5
+        id: pytest
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
+        run: >-
+          python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/injection/test_channels_pipeline.py
+          tests/live/test_crash_points_live.py
+          tests/live/test_halt_live.py
+          tests/live/test_m5_harmful_exit.py
+          tests/live/test_modelpipe_live.py
+          tests/property/test_decide_properties.py
+          tests/test_advisor.py
+          tests/test_agent_probe.py
+          tests/test_anchor.py
+          tests/test_assistant.py
+          tests/test_callback.py
+          tests/test_check_python_cleanup.py
+          tests/test_check_repo_metrics.py
+          tests/test_check_repo_tracked.py
+          tests/test_commitsvc.py
+          tests/test_conftest_umask.py
+          tests/test_consult.py
+          tests/test_container.py
+          tests/test_control.py
+          tests/test_deadman.py
+          tests/test_demo.py
+          tests/test_dispatch.py
+          tests/test_dockerargv.py
+          tests/test_docs_truth.py
+          tests/test_egress_proxy.py
+          tests/test_es2_exit.py
+          tests/test_findings.py
+          tests/test_gate_metadata.py
+          tests/test_graph_channels.py
+          tests/test_keystore.py
+          tests/test_keystore_closed.py
+          tests/test_ledgerline.py
+          tests/test_m3b_exit.py
+          tests/test_m3b_state_change.py
+          tests/test_m5_canary_controls.py
+          tests/test_mcp_call_profiles.py
+          tests/test_modelpipe.py
+          tests/test_mutation_edges.py
+          tests/test_observe.py
+          tests/test_osint_keys.py
+          tests/test_plan_web.py
+          tests/test_plan_weights.py
+          tests/test_pyrit_image.py
+          tests/test_reconcile.py
+          tests/test_replay.py
+          tests/test_schedjournal.py
+          tests/test_shardcount.py
+          tests/test_supply_consent.py
+          tests/test_tool_freshness.py
+          tests/test_trust.py
+          tests/test_verifier.py
+
+  unit-5:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      collected: ${{ steps.pytest.outputs.collected }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
+        with:
+          version: 1.22.0
+      - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
+        run: |
+          want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
+          test "$(printf '%s\n' "$want" | grep -cE '^[0-9a-f]{64}$')" -eq 1
+          echo "$want  $(command -v opa)" | sha256sum --check --strict -
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      - name: Python unit tests, shard 5 of 5
+        id: pytest
+        env:
+          PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
+          KNIGHT_SHARD_COUNT: "1"
+        run: >-
+          python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/injection/test_channels.py
+          tests/injection/test_injection.py
+          tests/injection/test_pipeline.py
+          tests/live/test_broker_live.py
+          tests/test_addresses.py
+          tests/test_advisor_channels.py
+          tests/test_agent_scan_image.py
+          tests/test_approval.py
+          tests/test_authorize.py
+          tests/test_batch.py
+          tests/test_check_repo_anchor.py
+          tests/test_check_repo_evidence.py
+          tests/test_check_repo_knightd.py
+          tests/test_check_repo_lab_list.py
+          tests/test_check_repo_quality.py
+          tests/test_check_repo_supply.py
+          tests/test_cli_datastatus.py
+          tests/test_crawler.py
+          tests/test_daemons.py
+          tests/test_defender_log.py
+          tests/test_doh.py
+          tests/test_facts.py
+          tests/test_frames.py
+          tests/test_gate.py
+          tests/test_githooks.py
+          tests/test_graph.py
+          tests/test_intake.py
+          tests/test_joust_blind.py
+          tests/test_joust_parse.py
+          tests/test_knightd_approval.py
+          tests/test_lab.py
+          tests/test_ledgerapi.py
+          tests/test_livelab.py
+          tests/test_locked_policy.py
+          tests/test_m3_exit.py
+          tests/test_metrics.py
+          tests/test_opa.py
+          tests/test_packaging.py
+          tests/test_profile.py
+          tests/test_records.py
           tests/test_report.py
           tests/test_report_joust.py
-          tests/test_report_lint.py
-          tests/test_workflow_guard.py
+          tests/test_run.py
+          tests/test_run_egress.py
+          tests/test_sched.py
+          tests/test_sched_scenarios.py
+          tests/test_scope.py
+          tests/test_supply_trust.py
+          tests/test_wire.py
+          tests/test_wrapper_live.py
+          tests/test_wrapper_vectors.py
 
   # The required check that stands for the unit test shards. It needs them and runs whatever they ended in, since a
   # job skipped because a job it needs failed reports a skipped check, which GitHub counts as passed; its first step
@@ -453,7 +494,7 @@ jobs:
   # folded suite, then runs `python scripts/facts.py --check` (pipeline rule 60); a single pull request leaves both
   # alone. The step `--check` prints on a mismatch is the reference.
   policy:
-    needs: [unit-1, unit-2, unit-3, unit-4]
+    needs: [unit-1, unit-2, unit-3, unit-4, unit-5]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -465,16 +506,19 @@ jobs:
           RESULT_UNIT_2: ${{ needs.unit-2.result }}
           RESULT_UNIT_3: ${{ needs.unit-3.result }}
           RESULT_UNIT_4: ${{ needs.unit-4.result }}
+          RESULT_UNIT_5: ${{ needs.unit-5.result }}
           COLLECTED_UNIT_1: ${{ needs.unit-1.outputs.collected }}
           COLLECTED_UNIT_2: ${{ needs.unit-2.outputs.collected }}
           COLLECTED_UNIT_3: ${{ needs.unit-3.outputs.collected }}
           COLLECTED_UNIT_4: ${{ needs.unit-4.outputs.collected }}
+          COLLECTED_UNIT_5: ${{ needs.unit-5.outputs.collected }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             test "$RESULT_UNIT_1" = skipped || { echo "unit-1 ended $RESULT_UNIT_1 on a pull request, where every unit test shard is skipped"; exit 1; }
             test "$RESULT_UNIT_2" = skipped || { echo "unit-2 ended $RESULT_UNIT_2 on a pull request, where every unit test shard is skipped"; exit 1; }
             test "$RESULT_UNIT_3" = skipped || { echo "unit-3 ended $RESULT_UNIT_3 on a pull request, where every unit test shard is skipped"; exit 1; }
             test "$RESULT_UNIT_4" = skipped || { echo "unit-4 ended $RESULT_UNIT_4 on a pull request, where every unit test shard is skipped"; exit 1; }
+            test "$RESULT_UNIT_5" = skipped || { echo "unit-5 ended $RESULT_UNIT_5 on a pull request, where every unit test shard is skipped"; exit 1; }
             echo "On a pull request every unit test shard is skipped: the unit tests run in the daily run on main and on the developer's machine"
             exit 0
           fi
@@ -482,11 +526,13 @@ jobs:
           test "$RESULT_UNIT_2" = success || { echo "unit-2 ended $RESULT_UNIT_2, not success"; exit 1; }
           test "$RESULT_UNIT_3" = success || { echo "unit-3 ended $RESULT_UNIT_3, not success"; exit 1; }
           test "$RESULT_UNIT_4" = success || { echo "unit-4 ended $RESULT_UNIT_4, not success"; exit 1; }
+          test "$RESULT_UNIT_5" = success || { echo "unit-5 ended $RESULT_UNIT_5, not success"; exit 1; }
           [[ "$COLLECTED_UNIT_1" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-1 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_2" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-2 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_3" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-3 published no count of the tests it ran"; exit 1; }
           [[ "$COLLECTED_UNIT_4" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-4 published no count of the tests it ran"; exit 1; }
-          total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3 + COLLECTED_UNIT_4))
+          [[ "$COLLECTED_UNIT_5" =~ ^(0|[1-9][0-9]{0,8})$ ]] || { echo "unit-5 published no count of the tests it ran"; exit 1; }
+          total=$((COLLECTED_UNIT_1 + COLLECTED_UNIT_2 + COLLECTED_UNIT_3 + COLLECTED_UNIT_4 + COLLECTED_UNIT_5))
           test "$total" -ge 13994 || { echo "the shards ran $total tests between them, fewer than the floor of 13994 in scripts/ci-floor.toml"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

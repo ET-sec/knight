@@ -21,7 +21,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 import tracked  # noqa: E402
 
 CI = ".github/workflows/ci.yml"
-SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4")
+SHARDS = ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5")
 # The one way a shard runs pytest: work stealing evens out the workers, and the 30 slowest tests' times are printed for
 # balancing the shards. No other option is accepted, so a shard cannot add -k, -m, --deselect and the like.
 RUN = "python -m pytest -q -n auto --dist worksteal --durations=30"
@@ -424,25 +424,25 @@ def test_a_policy_job_without_one_setup_step_for_the_shards_to_copy_is_reported(
 
 
 @pytest.mark.parametrize("rename", [True, False])
-def test_a_dropped_fourth_shard_leaves_three_of_three(shards, rename):
-    # Each pytest step names its shard and the count, so a change of count renames the others with it, and three
-    # shards take the three shard limit.
-    def three(doc):
+def test_a_dropped_fifth_shard_leaves_four_of_four(shards, rename):
+    # Each pytest step names its shard and the count, so a change of count renames the others with it, and four
+    # shards take the four shard limit.
+    def four(doc):
         jobs = doc["jobs"]
-        _set_files(doc, "unit-3", [*_files(doc, "unit-3"), *_files(doc, "unit-4")])
-        del jobs["unit-4"]
-        needs = list(SHARDS[:3])
+        _set_files(doc, "unit-4", [*_files(doc, "unit-4"), *_files(doc, "unit-5")])
+        del jobs["unit-5"]
+        needs = list(SHARDS[:4])
         jobs["policy"]["needs"] = needs
         jobs["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
         for shard in needs:
-            jobs[shard]["timeout-minutes"] = SHAPES[3]
+            jobs[shard]["timeout-minutes"] = SHAPES[4]
         if rename:
             for n, shard in enumerate(needs, 1):
-                _shard_step(jobs[shard])["name"] = f"Python unit tests, shard {n} of 3"
+                _shard_step(jobs[shard])["name"] = f"Python unit tests, shard {n} of 4"
 
-    assert shards(three) == ([] if rename else [
+    assert shards(four) == ([] if rename else [
         f"{CI}: shard {s} differs from the shard template at step 7; only its module list may change"
-        " (scripts/check_repo.py shard_job)" for s in SHARDS[:3]])
+        " (scripts/check_repo.py shard_job)" for s in SHARDS[:4]])
 
 
 DROPPED = object()
@@ -555,19 +555,19 @@ def test_a_need_given_twice_is_left_to_the_gate_errors(shards):
 
 
 def test_a_need_that_is_no_job_is_left_to_the_gate_errors(shards):
-    # Three needs on the shards unit-1 and unit-2 of 45 minutes: the one finding is the missing job, not the three
+    # Three needs on the shards unit-1 and unit-2 of 60 minutes: the one finding is the missing job, not the three
     # shard limit.
     def missing(doc):
-        needs = ["unit-1", "unit-2", "unit-5"]
+        needs = ["unit-1", "unit-2", "unit-6"]
         doc["jobs"]["policy"]["needs"] = needs
         doc["jobs"]["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
-        for shard in ("unit-3", "unit-4"):
+        for shard in ("unit-3", "unit-4", "unit-5"):
             _set_files(doc, "unit-2", [*_files(doc, "unit-2"), *_files(doc, shard)])
             del doc["jobs"][shard]
         for n, shard in enumerate(needs[:2], 1):
             _shard_step(doc["jobs"][shard])["name"] = f"Python unit tests, shard {n} of 3"
 
-    assert shards(missing) == ["ci.yml: the policy job needs unit-5, which is not a job in ci.yml"]
+    assert shards(missing) == ["ci.yml: the policy job needs unit-6, which is not a job in ci.yml"]
 
 
 @pytest.mark.parametrize("names", [
@@ -664,8 +664,8 @@ def test_a_need_outside_the_shard_names_is_left_to_the_gate_errors(shards):
                        "policy": jobs["policy"]}
         jobs["policy"]["needs"] = needs
         jobs["policy"]["steps"][0] = check_repo_facts().gate_step(needs)
-        for n, shard in enumerate(SHARDS, 1):  # policy needs five jobs, so the shards are four of five
-            _shard_step(jobs[shard])["name"] = f"Python unit tests, shard {n} of 5"
+        for n, shard in enumerate(SHARDS, 1):  # policy needs six jobs, so the shards are five of six
+            _shard_step(jobs[shard])["name"] = f"Python unit tests, shard {n} of 6"
 
     assert shards(outside) == ["ci.yml: the policy job needs shard_1; the jobs it needs are the unit test shards, named"
                                " unit-1, unit-2 and so on, one result variable each"]

@@ -424,7 +424,7 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
     # ci.yml's policy, lab, lab-2 and lab-3 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
-    # four unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
+    # five unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the crawler; the dev requirements in each of the milestone Windows workflow's
     # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
@@ -435,7 +435,7 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
                                                   ".github/workflows/workflow-guard.yml", "agent-scan/Dockerfile",
                                                   "crawler/Dockerfile", "garak/Dockerfile", "pyrit/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two.
-    assert len(installs) == 27
+    assert len(installs) == 29
 
 
 def apk(root, rel, text):

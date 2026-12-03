@@ -563,7 +563,7 @@ def test_the_recorded_advisor_attacks_are_written_down_as_a_proposal_with_what_t
         assert phrase in suite, f"the ai lane page's head does not say {phrase!r}"
     in_run_order(suite, "the ai lane page's head")
     # The suite runs in the unit test shards, which the required policy check gates on.
-    assert "runs in the unit test shards (`unit-1` to `unit-4`) that the required `policy` check gates on" in suite, "the ai lane page does not name the jobs the suite runs in"
+    assert "runs in the unit test shards (`unit-1` to `unit-5`) that the required `policy` check gates on" in suite, "the ai lane page does not name the jobs the suite runs in"
     assert "runs in the required check" not in suite
     readme = (ROOT / "evals" / "advisor" / "README.md").read_text()
     table = readme.split("## What is in it", 1)[1].split("## The cases", 1)[0]
@@ -2055,13 +2055,13 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
     on Linux reaches main and shows in the next daily run. The row says what still runs and what closes it, and
     ci.yml is as the row says."""
     gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
-    for phrase in ("`unit-1`, `unit-2`, `unit-3` and `unit-4`", "skip on a pull request", "only when every shard was skipped",
+    for phrase in ("`unit-1`, `unit-2`, `unit-3`, `unit-4` and `unit-5`", "skip on a pull request", "only when every shard was skipped",
                    "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
                    "next daily run", "`lab`, `lab-2`, `lab-3`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
         assert phrase in effect, phrase
     assert closed.startswith("The debut") and "run on pull requests again" in closed
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
-    for shard in ("unit-1", "unit-2", "unit-3", "unit-4"):
+    for shard in ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5"):
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
     for job in ("lab", "lab-2", "lab-3", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job

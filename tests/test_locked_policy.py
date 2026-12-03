@@ -2272,11 +2272,13 @@ def test_the_repository_passes_the_locked_policy_check():
     assert errors == []
 
 
-def test_the_unit_3_shard_lists_the_new_module():
-    # Reads the real tree; check_repo.check_shards is the guard that every module is on exactly one shard.
+def test_one_unit_shard_lists_the_new_module():
+    # Reads the real tree; check_repo.check_shards is the guard that every module is on exactly one shard. Which one is
+    # the shard balance's choice (ci.yml), so the test names none.
     doc = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    step = next(s for s in doc["jobs"]["unit-3"]["steps"] if s.get("id") == "pytest")
-    assert "tests/test_locked_policy.py" in step["run"].split()
+    shards = doc["jobs"]["policy"]["needs"]
+    runs = [next(s for s in doc["jobs"][shard]["steps"] if s.get("id") == "pytest")["run"].split() for shard in shards]
+    assert any("tests/test_locked_policy.py" in run for run in runs), shards
 
 
 def test_the_policy_job_runs_the_runtime_view_with_the_opa_it_checked_right_after_the_policy_tests():
