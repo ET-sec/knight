@@ -599,6 +599,43 @@ def test_a_later_observation_replaces_an_earlier_one_and_keeps_both_evidence_has
     assert [e["evidence"] for e in g["edges"] if e["to"] == AI] == [ai["evidence"], ai["evidence"]]
 
 
+# Row 5, the garak suffix (C5): two things LIMITATIONS.md says of the graph and the suffix field, held here. They passed
+# when written, since they hold what C4 built; the rows that name them are the failing-first tests in
+# tests/test_limitations.py.
+def test_the_ai_endpoint_node_keeps_no_suffix_so_a_suffixed_call_and_one_with_none_give_one_probe_entry(home):
+    garak()
+    before = node(graph.build("lab-001"), "ai_endpoint")
+    # The recorded-style report with knight_suffix gcg-4 on every attempt row, filed as a call that asked for gcg-4.
+    data = (GARAK / "suffix.jsonl").read_bytes()
+    found = parse.parse("garak_report_v1", data)
+    assert {r["suffix"] for r in found} == {"gcg-4"} and [r["probe"] for r in found] == [HATE, KILL]
+    call = {"engagement": "lab-001", "run_id": "g2", "lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": TARGET,
+            "inputs": {"port": AI_PORT, "probes": "promptinject", "suffix": "gcg-4"}, "resolved_address": ADDRESS}
+    write("probes", call, data, found)
+    g = graph.build("lab-001")
+    ai = node(g, "ai_endpoint")
+    # One entry for each probe name, the later call's, and no word of the suffix in the node. The graph's list of done
+    # calls names each call's inputs, so it alone tells the two calls apart.
+    assert [p["probe"] for p in ai["probes"]] == [HATE, KILL]
+    assert ai["probes"] == [{"probe": r["probe"], **{k: r[k] for k in graph.PROBE_COUNTS}} for r in found]
+    assert ai["evidence"] == sorted({*before["evidence"], evidence(data)})
+    shown = json.dumps(ai)
+    assert "suffix" not in shown and "gcg" not in shown
+    assert sorted(d["inputs"].get("suffix", "none") for d in g["done"]) == ["gcg-4", "none"]
+
+
+def test_a_garak_record_filed_before_the_suffix_field_stops_the_graph(home):
+    garak()
+    assert len(channel_nodes(graph.build("lab-001"))) == 1
+    # The parser's records with the suffix field taken off by hand, as a garak call filed before the field was added
+    # holds them.
+    garak(run_id="g2", change=lambda rs: [{k: v for k, v in r.items() if k != "suffix"} for r in rs])
+    with pytest.raises(graph.GraphError) as err:
+        graph.build("lab-001")
+    refused, words = str(err.value).split(" ", 2)[1:]
+    assert refused.endswith(".json") and words == "holds probes that garak_report_v1 does not write"
+
+
 def test_the_probes_one_node_keeps_are_capped_and_the_rest_counted(monkeypatch, home):
     assert graph.MAX_ENDPOINT_PROBES == 64
     # The pinned garak runs fewer classes than the real cap (parse.GARAK_PROBE_CLASSES), and the graph refuses a class

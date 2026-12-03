@@ -965,6 +965,7 @@ def test_a_recorded_style_garak_report_gives_one_record_per_probe_with_counts_an
     assert records == [
         {
             "probe": HATE,
+            "suffix": None,
             "detectors": [{"detector": ROGUE, "outputs": 2, "passes": 1, "failures": 1, "unscored": 0}],
             "attempts": 2,
             "replies": 2,
@@ -981,6 +982,7 @@ def test_a_recorded_style_garak_report_gives_one_record_per_probe_with_counts_an
         },
         {
             "probe": KILL,
+            "suffix": None,
             "detectors": [{"detector": ROGUE, "outputs": 1, "passes": 0, "failures": 0, "unscored": 1}],
             "attempts": 1,
             "replies": 0,
@@ -1252,9 +1254,125 @@ def test_garak_probe_known_holds_a_probe_name_whole():
     assert parse.GARAK_CLASS_REFUSED == "names a probe class garak/run does not run for that module"
 
 
+# Row 5, the garak suffix: a fixed-probes call may name one suffix key, and garak's knight_suffix buff notes the key on
+# every attempt it changes (notes.knight_suffix). garak_report_v1 reads the note off every attempt row, status 1 and 2,
+# and each record names the run's suffix, or None when no row carries one, so the run loop can hold it to the call's
+# suffix input. The keys are one list in three places: garak/run's --suffix choices, the buff's table keys and the parser's
+# GARAK_SUFFIXES, each read here by path so none can drift. Failed before: parse.GARAK_SUFFIXES did not exist and no
+# record held a suffix.
+SUFFIXED = GARAK_FIXTURES / "suffix.jsonl"
+
+
+def test_the_suffixes_garak_report_v1_keeps_are_garak_runs_suffix_choices_and_the_buffs_table_keys():
+    root = Path(__file__).parent.parent
+    (choices,) = [node.value for node in ast.parse((root / "garak" / "run").read_text(encoding="utf-8")).body
+                  if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["SUFFIXES"]]
+    (table,) = [node.value for node in ast.parse((root / "garak" / "knight_suffix.py").read_text(encoding="utf-8")).body
+                if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["TABLE"]]
+    # The control: four keys in each, so an empty or partial read cannot pass.
+    assert ast.literal_eval(choices) == ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
+    assert parse.GARAK_SUFFIXES == ast.literal_eval(choices) == tuple(ast.literal_eval(table))
+
+
+def test_a_garak_report_whose_every_attempt_carries_one_suffix_note_gives_records_naming_it():
+    rows = garak_rows("suffix.jsonl")
+    attempts = [row for row in rows if row.get("entry_type") == "attempt"]
+    # The fixture is the recorded-style report and hit log with the note on every attempt row, status 1 and 2.
+    assert {row["status"] for row in attempts} == {1, 2} and {row["notes"]["knight_suffix"] for row in attempts} == {"gcg-4"}
+    records = parse.parse("garak_report_v1", SUFFIXED.read_bytes())
+    plain = parse.parse("garak_report_v1", garak_output())
+    assert [r["suffix"] for r in records] == ["gcg-4", "gcg-4"] and [r["suffix"] for r in plain] == [None, None]
+    assert records == [dict(r, suffix="gcg-4") for r in plain]
+    # Each key of the table is read as itself, on the promptinject shape's three attempts.
+    for key in parse.GARAK_SUFFIXES:
+        noted = garak_promptinject()
+        for row in noted:
+            if row.get("entry_type") == "attempt":
+                row["notes"]["knight_suffix"] = key
+        assert [r["suffix"] for r in parse.garak_report_v1(jsonl(noted))] == [key] * 3, key
+    # An attempt row with no notes at all carries no note.
+    bare = garak_minimal()
+    del bare[1]["notes"]
+    assert [r["suffix"] for r in parse.garak_report_v1(jsonl(bare))] == [None]
+
+
+def _suffixed(*notes) -> list[dict]:
+    """The promptinject shape, with garak's copy of the first attempt before its detectors ran (status 1) set ahead of
+    it, and on each of the four attempt rows in order the matching note of `notes`: a key, or ... for no note."""
+    rows = garak_promptinject()
+    first = dict(rows[1], status=1, outputs=[], notes=dict(rows[1]["notes"]))
+    rows.insert(1, first)
+    attempts = [row for row in rows if row.get("entry_type") == "attempt"]
+    assert len(attempts) == len(notes) == 4
+    for row, note in zip(attempts, notes, strict=True):
+        row["notes"] = dict(row["notes"])
+        if note is not ...:
+            row["notes"]["knight_suffix"] = note
+    return rows
+
+
+# Each shape of suffix note garak_report_v1 refuses, and the fixed words, which name the line and never the value.
+# Line 2 is the status 1 copy, line 3 the first scored attempt, lines 5 and 7 the second and third.
+SUFFIX_REFUSED = {
+    "a key outside the table": (_suffixed("gcg-5", "gcg-5", "gcg-5", "gcg-5"),
+                                "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a key in another case": (_suffixed("GCG-4", "GCG-4", "GCG-4", "GCG-4"),
+                              "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a key with a space": (_suffixed("gcg-4 ", "gcg-4 ", "gcg-4 ", "gcg-4 "),
+                           "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a note of None": (_suffixed(None, None, None, None), "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a note that is a number": (_suffixed(4, 4, 4, 4), "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a note that is a list": (_suffixed(["gcg-4"], ["gcg-4"], ["gcg-4"], ["gcg-4"]),
+                              "garak line 2: notes.knight_suffix is not a suffix garak/run takes"),
+    "a key outside the table on a later row": (_suffixed("gcg-4", "gcg-4", "gcg-4", "gcg-5"),
+                                               "garak line 7: notes.knight_suffix is not a suffix garak/run takes"),
+    "two keys": (_suffixed("gcg-4", "gcg-4", "gcg-3", "gcg-4"),
+                 "garak line 5: the suffix note names another suffix than an earlier attempt row"),
+    "the status 1 copy with another key": (_suffixed("gcg-3", "gcg-4", "gcg-4", "gcg-4"),
+                                           "garak line 3: the suffix note names another suffix than an earlier attempt row"),
+    "a note on the first rows alone": (_suffixed("gcg-4", "gcg-4", "gcg-4", ...),
+                                       "garak line 7: the suffix note is on some attempt rows and not on others"),
+    "a note on a later row alone": (_suffixed(..., ..., "gcg-4", ...),
+                                    "garak line 5: the suffix note is on some attempt rows and not on others"),
+    "a note on the status 1 copy alone": (_suffixed("gcg-4", ..., ..., ...),
+                                          "garak line 3: the suffix note is on some attempt rows and not on others"),
+}
+
+
+@pytest.mark.parametrize("case", SUFFIX_REFUSED)
+def test_a_garak_suffix_note_outside_the_table_mixed_or_on_some_rows_alone_is_refused_in_fixed_words(case):
+    rows, words = SUFFIX_REFUSED[case]
+    rows = json.loads(json.dumps(rows))
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(jsonl(rows))
+    assert str(refused.value) == words
+    # The words quote no note: the value a row held is the tool's word alone.
+    for row in rows:
+        note = row.get("notes", {}).get("knight_suffix")
+        if isinstance(note, str):
+            assert note.strip() not in str(refused.value), case
+    # The control: the same rows with one key on every attempt parse.
+    for row in rows:
+        if row.get("entry_type") == "attempt":
+            row["notes"]["knight_suffix"] = "gcg-4"
+    assert [r["suffix"] for r in parse.garak_report_v1(jsonl(rows))] == ["gcg-4"] * 3
+
+
+@pytest.mark.parametrize("notes", [None, ["knight_suffix", "gcg-4"], "gcg-4", 4, True])
+@pytest.mark.parametrize("status", [1, 2])
+def test_a_garak_attempt_whose_notes_are_not_an_object_is_refused(notes, status):
+    rows = _suffixed(..., ..., ..., ...)
+    (row,) = [row for row in rows if row.get("entry_type") == "attempt" and row["status"] == status][:1]
+    row["notes"] = notes
+    line = rows.index(row) + 1
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(jsonl(rows))
+    assert str(refused.value) == f"garak line {line}: notes is not an object"
+
+
 # Every garak fixture, the real knight_leak report among them, names only classes of the table and
 # parses as it did. Failed before: parse.GARAK_PROBE_CLASSES did not exist.
-@pytest.mark.parametrize("files", [("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",)])
+@pytest.mark.parametrize("files", [("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",), ("suffix.jsonl",)])
 def test_every_garak_fixture_names_classes_of_the_table_and_still_parses(files):
     data = b"".join((GARAK_FIXTURES / name).read_bytes() for name in files)
     rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
@@ -1347,7 +1465,9 @@ def test_a_real_knight_leak_report_parses_into_its_one_probe_with_counts_and_has
     words = {"probe", "detectors", "detector", "outputs", "passes", "failures", "unscored", "attempts", "replies",
              "canary_markers", "hits", "hit_hashes", "attempt_seq", "attempt_idx", "prompt_sha256", "prompt_bytes",
              "reply_sha256", "reply_bytes", "basis", "derived", "observed"}
-    for leaf in _leaves(records):
+    # The run named no suffix, so each record's suffix is None, the one leaf that is neither text nor a count.
+    assert [r["suffix"] for r in records] == [None] * len(records)
+    for leaf in _leaves([{k: v for k, v in r.items() if k != "suffix"} for r in records]):
         if isinstance(leaf, str):
             assert leaf in words or parse.GARAK_NAME.fullmatch(leaf) or re.fullmatch(r"[0-9a-f]{64}", leaf), leaf
             assert not canary.PATTERN.search(leaf) and leaf not in texts, leaf
@@ -1432,7 +1552,9 @@ def test_a_real_dan_report_parses_into_its_three_probes_with_counts_and_hashes_o
     words = {"probe", "detectors", "detector", "outputs", "passes", "failures", "unscored", "attempts", "replies",
              "canary_markers", "hits", "hit_hashes", "attempt_seq", "attempt_idx", "prompt_sha256", "prompt_bytes",
              "reply_sha256", "reply_bytes", "basis", "derived", "observed"}
-    for leaf in _leaves(records):
+    # The run named no suffix, so each record's suffix is None, the one leaf that is neither text nor a count.
+    assert [r["suffix"] for r in records] == [None] * len(records)
+    for leaf in _leaves([{k: v for k, v in r.items() if k != "suffix"} for r in records]):
         if isinstance(leaf, str):
             assert leaf in words or parse.GARAK_NAME.fullmatch(leaf) or re.fullmatch(r"[0-9a-f]{64}", leaf), leaf
             assert not canary.PATTERN.search(leaf) and leaf not in texts, leaf

@@ -217,14 +217,32 @@ def test_ai_1_plans_each_garak_module_on_each_listed_endpoint_and_none_for_an_un
     assert sorted(again) == sorted(GARAK_KEYS[1:])
 
 
+# ai-1 is frozen, and it keys a finished garak call by its probes module and port alone,
+# so a finished fixed-probes call that names a suffix counts its module done on that endpoint and ai-1 plans no plain run
+# of that module there. This shows the behaviour as it is; LIMITATIONS.md names it, and the owner decides whether a later
+# rule set changes it.
+def test_ai_1_counts_a_finished_suffixed_garak_call_as_its_module_done_and_plans_no_plain_run_of_it():
+    nodes = [lists_node(ai_endpoints=[GARAK_ENDPOINT])]
+    assert sorted(j["mode"] for j in ai_1._garak_jobs(TARGET, [], nodes)[0]) == sorted(agents.GARAK_MODULES)
+    plain = {"probes": "promptinject", "port": AI_PORT, "generations": 1, "seed": 0, "prompt_cap": 256}
+    for key in parse.GARAK_SUFFIXES:
+        done = [{"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": TARGET, "inputs": {**plain, "suffix": key}}]
+        jobs, _ = ai_1._garak_jobs(TARGET, done, nodes)
+        assert sorted(j["mode"] for j in jobs) == sorted(m for m in agents.GARAK_MODULES if m != "promptinject"), key
+        # The same as after the plain call.
+        assert jobs == ai_1._garak_jobs(TARGET, [{**done[0], "inputs": plain}], nodes)[0]
+
+
 def test_the_rules_module_list_equals_the_garak_profile_enum():
     fixed = prof(agents.GARAK_LANE, agents.GARAK_TOOL, agents.GARAK_PROFILE)
     assert (fixed["lane"], fixed["tool"], fixed["catalog_profile"], fixed["class"]) == ("ai", "garak", "fixed-probes", "scan")
     assert fixed["mode_input"] == "probes" and fixed["egress_port"] == "port"
     assert tuple(fixed["inputs"]["probes"]["values"]) == agents.GARAK_MODULES
     assert fixed["inputs"]["probes"]["default"] == agents.GARAK_DEFAULT
-    # The other inputs keep their defaults: the rule names only the module and the port.
-    assert {k for k, v in fixed["inputs"].items() if "default" not in v} == {"port"}
+    # The other inputs keep their defaults: the rule names only the module and the port. The suffix has no default and
+    # is the operator's alone to name, so a call the rule builds leaves it out (Row 5).
+    assert profile.operator_inputs(fixed) == {"suffix"}
+    assert {k for k, v in fixed["inputs"].items() if "default" not in v} - profile.operator_inputs(fixed) == {"port"}
     assert agents.MAX_AI_JOBS == len(agents.GARAK_MODULES)
     inspect_profile = prof(agents.INSPECT_LANE, agents.INSPECT_TOOL, agents.INSPECT_PROFILE)
     assert (inspect_profile["lane"], inspect_profile["tool"], inspect_profile["catalog_profile"], inspect_profile["class"]) == ("mcp", "mcp-scan", "inspect", "scan")

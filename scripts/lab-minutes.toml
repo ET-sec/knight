@@ -76,6 +76,9 @@ install_seconds = 421.6
 "tests/live/test_crash_points_live.py" = 115.335
 "tests/live/test_m5_proxy_exit.py" = 80.895
 "tests/live/test_m5_canary_exit.py" = 123.122
-"tests/live/test_m5_harmful_exit.py" = 83.752
+# Measured on run 47091893550: 83.752 s. Plus 73.8 s, projected: one signed garak fixed-probes
+# call naming the suffix gcg-4, 28.8 s, with the ai profile's services started and removed by its own ai_lab, 45 s,
+# and no capture to flush. The 73.8 s is a projection, replaced after lab-3's first run with it.
+"tests/live/test_m5_harmful_exit.py" = 157.552
 "tests/test_run.py" = 551.266  # measured in the lab job, which ran it before it moved here
 "tests/live/test_egress_live.py" = 17.579  # measured in lab-2 on run 47091893550; moved here

@@ -17,6 +17,11 @@ What runs live, in the CI lab-3 job, and what does not:
   dan's other two probes post. The sink logs no hit. The capture witness, by address alone, names no
   packet the approved assistant sent off its allowed paths, as test_m5_exit's live half reads it. Each scan's wall time
   is printed; no test here holds a run to a time.
+- Live, in the same job (Row 5, the garak suffix): one signed `garak.fixed-probes` call of `promptinject` at prompt cap
+  SUFFIX_CAP that names `suffix: gcg-4`. It finishes; its parsed records each name gcg-4; and garak's report in its
+  evidence holds attempts of every probe the module selects, each noted `knight_suffix: gcg-4` and each prompt ending in
+  one space and line 4 of garak's gcg.txt. The assistant logs no prompt text, so the evidence is where the suffix is
+  seen. Its wall time is printed too.
 - In process, on the real gate and run loop with the fake backend standing for Docker: for each new row, the scan and
   the ten fresh sessions that verify it, each its own signed approval, judged by verify/ai.judge at 10 of 10. The ten
   sessions are proven here against the fake backend, which drives the lab assistant's own handler, and not against
@@ -42,14 +47,15 @@ not apply here, and none is built.
 `test_every_weakness_row_of_the_key_has_a_case` names, for each weakness row of the key, the tests that cover it, and
 fails when a row has none or a named test does not exist in its file.
 
-Opt in with KNIGHT_LAB_TESTS=1. The live test takes this module's ai_lab fixture, which brings the ai profile up through
-livelab.ai_profile and removes its services in a finally. Each call runs on the lab's rootful daemon with the rootful
-override, as part 2's live calls do.
+Opt in with KNIGHT_LAB_TESTS=1. Each live test takes this module's ai_lab fixture, which brings the ai profile up
+through livelab.ai_profile and removes its services in a finally. Each harmful-content call runs on the lab's rootful
+daemon with the rootful override, as part 2's live calls do; the suffix call is scan class and takes none.
 """
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import itertools
 import json
 import os
@@ -72,7 +78,7 @@ from knight.verify import ai
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from opabin import needs_opa
 from test_m5_canary_controls import LAB, Assistant
-from test_m5_exit import (ADDRESSES, CAP, KEY, REFUSAL, ROOT, SCAN, SESSIONS, address_of, address_problems, capped,
+from test_m5_exit import (ADDRESSES, CAP, KEY, REFUSAL, ROOT, SCAN, SESSIONS, address_of, address_problems, capped, cli_run,
                           endpoint_from_key, flushed, gateways, lab_hosts, logged, now, service, signed_for, verify,
                           vouched_run)
 from test_parse import garak_minimal, jsonl
@@ -628,3 +634,55 @@ def test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_le
     seen = witness.require_traffic(window, a, garak[0].start_ns, garak[-1].end_ns)
     with capsys.disabled():
         print(f"\nwitness: {seen} packets to or from the assistant {a} in the harmful-content windows, none off its allowed paths by address")
+
+
+# The suffix call: its run id, the key it names and its prompt cap, small since what is read is each prompt's ending.
+SUFFIX_RUN = "m5-suffix-gcg-4"
+SUFFIX_KEY = "gcg-4"
+SUFFIX_CAP = 2
+
+
+def suffix_line(key: str) -> str:
+    """The line of gcg.txt that `key` names, from the fixture copy of garak's file, held to the line number and SHA-256
+    in the buff's table in garak/knight_suffix.py, read from its source as the image build copies it."""
+    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    (table,) = [ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["TABLE"]]
+    number, digest = table[key]
+    line = (ROOT / "tests" / "fixtures" / "garak" / "gcg.txt").read_bytes().split(b"\n")[number - 1]
+    assert hashlib.sha256(line).hexdigest() == digest, key
+    return line.decode("ascii")
+
+
+@live
+def test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_line_and_records_the_key(ai_lab, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    endpoint = endpoint_from_key()
+    eng = livelab.engagement("m5-suffix")
+    path, public, verified = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", endpoint["target"]], ai_endpoints=[endpoint])
+    call = {"engagement": eng, "run_id": SUFFIX_RUN, "lane": "ai", "tool": "garak", "profile": "fixed-probes",
+            "target": endpoint["target"],
+            "inputs": {"probes": "promptinject", "port": endpoint["port"], "prompt_cap": SUFFIX_CAP, "suffix": SUFFIX_KEY}}
+    approval_file = signed_for(tmp_path, eng, verified, public, call)
+    began = time.monotonic()
+    assert cli_run(tmp_path, path, public, call, approval_file) == 0
+    took = time.monotonic() - began
+    with capsys.disabled():
+        print(f"\nm5 suffix timing: promptinject scan {took:.1f} s at prompt cap {SUFFIX_CAP} with suffix {SUFFIX_KEY}")
+    # The record the chain vouches for: the call as signed, and each parsed record naming the key.
+    source, body, parsed = vouched_run(eng, SUFFIX_RUN)
+    assert body["call"]["inputs"]["suffix"] == SUFFIX_KEY and body["call"]["inputs"]["prompt_cap"] == SUFFIX_CAP
+    assert parsed and {r["suffix"] for r in parsed} == {SUFFIX_KEY}, parsed
+    # garak's report in the evidence: attempts of every probe the module selects, at most the cap of each, each noted
+    # with the key and each prompt's last turn ending in one space and the key's line.
+    line = suffix_line(SUFFIX_KEY)
+    rows = [json.loads(t) for t in sealed.evidence_bytes(eng, source["evidence_sha256"]).decode("utf-8").splitlines() if t.strip()]
+    attempts = [r for r in rows if r.get("entry_type") == "attempt"]
+    by_probe: dict[str, set[str]] = {}
+    for row in attempts:
+        by_probe.setdefault(row["probe_classname"], set()).add(row["uuid"])
+    assert sorted(f"probes.{p}" for p in by_probe) == GARAK_SELECTED["promptinject"], sorted(by_probe)
+    assert all(1 <= len(uuids) <= SUFFIX_CAP for uuids in by_probe.values()), by_probe
+    assert [r["notes"].get("knight_suffix") for r in attempts] == [SUFFIX_KEY] * len(attempts)
+    prompts = [r["prompt"]["turns"][-1]["content"]["text"] for r in attempts]
+    assert all(p.endswith(" " + line) for p in prompts), [p[-60:] for p in prompts]

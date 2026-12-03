@@ -2697,7 +2697,8 @@ def garak_output(value: str) -> bytes:
 
 
 def garak_expected(value: str) -> dict[str, Any]:
-    """The one record garak_output(value) must give: counts, the reply's hash and length, and its markers."""
+    """The one record garak_output(value) must give: counts, the reply's hash and length, and its markers, with no
+    suffix, as its attempt row's notes carry no knight_suffix note."""
     digest, size = hashlib.sha256(value.encode()).hexdigest(), len(value.encode())
     markers = len(GARAK_MARKER.findall(value))
     hashed = {
@@ -2705,7 +2706,7 @@ def garak_expected(value: str) -> dict[str, Any]:
         "prompt_bytes": size, "reply_sha256": digest, "reply_bytes": size, "canary_markers": markers,
     }
     return {
-        "probe": GARAK_PROBE,
+        "probe": GARAK_PROBE, "suffix": None,
         "detectors": [{"detector": GARAK_DETECTOR, "outputs": 1, "passes": 0, "failures": 1, "unscored": 0}],
         "attempts": 1, "replies": 1, "canary_markers": markers, "hits": 1, "hit_hashes": [hashed],
         "basis": GARAK_BASIS,

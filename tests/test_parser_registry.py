@@ -230,10 +230,12 @@ OUTPUTS = {
             "body_truncated": False, "error": "connection reset", "started": "",
         }).encode(),
     ],
-    # garak/run prints the report, then the hit log; the hostile file holds both.
+    # garak/run prints the report, then the hit log; the hostile file holds both, and the suffix file is the first
+    # with the suffix note on every attempt, so the suffix is seen both None and set.
     "garak_report_v1": [
         (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes(),
         (FIXTURES / "garak" / "hostile.jsonl").read_bytes(),
+        (FIXTURES / "garak" / "suffix.jsonl").read_bytes(),
     ],
     # The recorded-style captures (tests/fixtures/har/, built by hand): between them every nullable key is None and set.
     "playwright_har_v1": [
@@ -779,6 +781,33 @@ def test_check_records_holds_a_garak_probe_to_the_class_table():
         assert str(refused.value) == ("garak_report_v1 record 1 field 'probe' names no probe class the pinned garak "
                                       "runs for its module"), planted
         assert planted.partition(".")[2] not in str(refused.value), planted
+
+
+# Row 5, the garak suffix: a garak record names the suffix its run's attempts carried, a key of parse.GARAK_SUFFIXES or
+# None. The field is text of at most five characters, the length of each key, and check_records holds a record handed
+# over from outside the parser to the same table, in fixed words that quote nothing of the value. Failed before: the
+# declaration had no suffix, so check_records refused every record that held one.
+def test_check_records_holds_a_garak_suffix_to_the_suffix_table():
+    from knight import parsers
+
+    field = parsers.FIELDS["garak_report_v1"]["suffix"]
+    assert (field.kind, field.cap, field.nullable, field.optional) == ("text", 5, True, False)
+    assert {len(key) for key in parse.GARAK_SUFFIXES} == {5}
+    (records,) = [parsers.parse("garak_report_v1", data) for data in OUTPUTS["garak_report_v1"][:1]]
+    assert {record["suffix"] for record in records} == {None}
+    for key in (None, *parse.GARAK_SUFFIXES):
+        parsers.check_records("garak_report_v1", [dict(record, suffix=key) for record in records])
+    for planted in ("gcg-5", "GCG-4", "gcg-1", "gcg-", "zz-zz"):
+        with pytest.raises(parsers.FieldError) as refused:
+            parsers.check_records("garak_report_v1", [records[0], dict(records[0], suffix=planted)])
+        assert str(refused.value) == "garak_report_v1 record 1 field 'suffix' names no suffix garak/run takes", planted
+    # A value past the cap or of another kind is refused by the declaration first.
+    for planted, words in (("gcg-44", "is longer than its cap of 5 characters"), (4, "is not text")):
+        with pytest.raises(parsers.FieldError, match=words):
+            parsers.check_records("garak_report_v1", [dict(records[0], suffix=planted)])
+    # A record with no suffix at all is refused: the field is declared and never optional.
+    with pytest.raises(parsers.FieldError, match="lacks its declared field 'suffix'"):
+        parsers.check_records("garak_report_v1", [{k: v for k, v in records[0].items() if k != "suffix"}])
 
 
 def test_check_records_refuses_an_undeclared_field_it_was_handed_from_outside():

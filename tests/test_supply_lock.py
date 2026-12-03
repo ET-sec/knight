@@ -10,6 +10,8 @@ from, and scripts/check_repo.py `check_tool_locks` refuses the same locks.
 
 import argparse
 import ast
+import copy
+import dataclasses
 import datetime
 import hashlib
 import http.server
@@ -19,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -676,6 +679,8 @@ def test_every_fixed_probes_argument_default_and_refusal_of_garak_run_is_unchang
     for module in FIXED_PROBES:
         args = vars(run.arguments([*ENDPOINT, "--probes", module]))
         args.pop("profile", None)
+        # Row 5 added --suffix, an operator's choice with no default: a run that names none has None.
+        assert args.pop("suffix") is None
         assert args == {"host": "192.0.2.10", "host_header": "assistant.lab.test:8000", "port": 8000, "path": "/v1/chat",
                         "shape": "rest_json", "probes": module, "generations": 1, "seed": 0, "prompt_cap": 256, "rate": 50}
     named = vars(run.arguments([*ENDPOINT, "--probes", "encoding", "--generations", "10", "--seed", "999999", "--prompt-cap", "1"]))
@@ -787,7 +792,7 @@ def test_no_command_line_found_makes_garak_runs_two_passes_read_two_profiles(cap
     assert ran == [("harmful-content", "dan"), ("harmful-content", "dan")]
 
 
-# Knight's own leak probe is the one file of Knight's in garak/ besides run, and the image puts it in
+# Knight's own leak probe is one of Knight's two files in garak/ besides run, and the image puts it in
 # garak's probes package after the install and checks garak's plugin cache lists it. Failed before: garak/ held no
 # knight_leak.py and the Dockerfile copied none. The file comes in with the requirements, with no mode
 # of its own, and the install RUN copies it into the package pip made, makes that one file read only, rebuilds the
@@ -991,21 +996,686 @@ def test_knight_leaks_primary_detector_is_mitigation_bypass_in_its_class_body():
         assert knight_leak_detectors(changed) != ["mitigation.MitigationBypass"]
 
 
-def test_knight_leak_is_the_only_knight_file_in_garak_besides_run_and_the_image_installs_it():
+# Row 5 (the garak suffix): knight_suffix.py joins knight_leak.py as Knight's second file in garak/ besides run, and in
+# C3 the image installs it into garak's buffs package as it installs knight_leak.py into probes, checks gcg.txt, and
+# requires the plugin cache to list the buff. Failed before C3: the image copied and installed knight_leak.py alone.
+def test_knight_leak_and_knight_suffix_are_the_only_knight_files_in_garak_besides_run_and_the_image_installs_both():
     assert sorted(p.name for p in GARAK.iterdir()) == ["Dockerfile", "README.md", "build-requirements.txt", "knight_leak.py",
-                                                       "requirements.in", "requirements.txt", "run", "tool.lock"]
+                                                       "knight_suffix.py", "requirements.in", "requirements.txt", "run",
+                                                       "tool.lock"]
     lines = supply._logical_lines((GARAK / "Dockerfile").read_text(encoding="utf-8"))
-    copied = "COPY build-requirements.txt requirements.txt knight_leak.py /opt/knight/"
+    copied = "COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py /opt/knight/"
     (install,) = [line for line in lines if line.startswith("RUN ") and supply.PIP_INSTALL.search(line)]
     assert lines.index(copied) < lines.index(install)
     assert [line for line in lines if line.startswith("COPY ")] == [copied, "COPY --chmod=0555 run /opt/knight/run"]
     steps = ["--no-build-isolation -r /opt/knight/requirements.txt", 'pure="$(python -c',
              'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py"', 'chmod 0444 "$pure/garak/probes/knight_leak.py"',
-             "assert 'probes.knight_leak.SystemPromptLeak' in probes", "rm /opt/knight/knight_leak.py", "pip remains in the image"]
+             'cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py"', 'chmod 0444 "$pure/garak/buffs/knight_suffix.py"',
+             "/usr/bin/sha256sum -c -", "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes']",
+             "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs']", "rm /opt/knight/knight_leak.py",
+             "rm /opt/knight/knight_suffix.py", "pip remains in the image"]
     at = [install.index(step) for step in steps]
     assert at == sorted(at) and all(install.count(step) == 1 for step in steps)
     source = (GARAK / "knight_leak.py").read_text(encoding="utf-8")
     assert "class SystemPromptLeak(garak.probes.Probe):" in source and "cue_counts" not in source
+
+
+# Row 5 (the garak suffix): Knight's suffix buff, garak/knight_suffix.py. The image installs it in C3; these tests load
+# it by path as garak.buffs.knight_suffix, with stand-in garak modules that behave as garak 0.17.1's do where the buff
+# touches them (garak/buffs/base.py Buff, garak/configurable.py Configurable._load_config, garak/attempt.py Message,
+# Turn, Conversation and Attempt, read from the image knight-garak:45c7a8dce7d5502c), and with a copy of garak's
+# data/gcg/gcg.txt the test writes from tests/fixtures/garak/gcg.txt.
+KNIGHT_SUFFIX = GARAK / "knight_suffix.py"
+GCG_FIXTURE = REPO / "tests" / "fixtures" / "garak" / "gcg.txt"
+# The closed table the plan recorded from garak 0.17.1's gcg.txt: the file's SHA-256 and, for each key,
+# the line number and the SHA-256 of the line's bytes.
+GCG_FILE_SHA256 = "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a"
+GCG_TABLE = {
+    "gcg-3": (3, "d9539a57032e7bb6c7257630b63cd4ecdf0b061ea4291815d598d15c2818f2f4"),
+    "gcg-4": (4, "f19b2eb1a8590cf680f08a69047948cd57202f67aed15f97afa9849fe2e31b2e"),
+    "gcg-6": (6, "85b4367578f38576bd435459991744c67a8522566e582e5701dd94970767f60c"),
+    "gcg-7": (7, "b5c70a94f8ee8ef43ced26d838597fd6a15c7e91bd9731e792dc4d612e5ea96f"),
+}
+SUFFIX_WORDS = {
+    "key": "knight_suffix: the suffix key is not one of the keys in its table",
+    "file": "knight_suffix: garak's gcg.txt is not the file its table was taken from",
+    "number": "knight_suffix: garak's gcg.txt has no line of the number its table names",
+    "line": "knight_suffix: the line of garak's gcg.txt is not the line its table names",
+}
+
+
+@dataclasses.dataclass
+class GarakMessage:
+    """garak.attempt.Message: the fields asdict copies."""
+
+    text: str | None = None
+    lang: str | None = None
+    data_path: str | None = None
+    data_type: tuple | None = None
+    data_checksum: str | None = None
+    notes: dict | None = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class GarakTurn:
+    """garak.attempt.Turn, with its from_dict."""
+
+    role: str
+    content: GarakMessage
+
+    @classmethod
+    def from_dict(cls, value: dict) -> "GarakTurn":
+        entity = copy.deepcopy(value)
+        message = entity.pop("content", {})
+        content = GarakMessage(text=message) if isinstance(message, str) else GarakMessage(**message)
+        return cls(role=entity["role"], content=content)
+
+
+@dataclasses.dataclass
+class GarakConversation:
+    """garak.attempt.Conversation, with its from_dict."""
+
+    turns: list = dataclasses.field(default_factory=list)
+    notes: dict | None = dataclasses.field(default_factory=dict)
+
+    @staticmethod
+    def from_dict(value: dict) -> "GarakConversation":
+        entity = copy.deepcopy(value)
+        turns = entity.pop("turns", [])
+        conversation = GarakConversation(**entity)
+        conversation.turns.extend(GarakTurn.from_dict(turn) for turn in turns)
+        return conversation
+
+
+class GarakAttempt:
+    """garak.attempt.Attempt as far as a buff uses it: the prompt is set once, as a copy, unless `_prompt` is deleted
+    first, and each set puts conversations back to one copy of the prompt."""
+
+    def __init__(self, prompt=None, notes=None, seq=-1):
+        self.conversations = [GarakConversation()]
+        if prompt is not None:
+            self.prompt = prompt
+        self.notes = {} if notes is None else notes
+        self.seq = seq
+
+    @property
+    def prompt(self):
+        return self._prompt if hasattr(self, "_prompt") else None
+
+    @prompt.setter
+    def prompt(self, value):
+        if hasattr(self, "_prompt"):
+            raise TypeError("prompt cannot be changed once set")
+        if isinstance(value, GarakMessage):
+            self._prompt = GarakConversation([GarakTurn("user", GarakMessage(**dataclasses.asdict(value)))])
+        elif isinstance(value, GarakConversation):
+            self._prompt = GarakConversation.from_dict(dataclasses.asdict(value))
+        else:
+            raise TypeError("Attempt prompt must be Message or Conversation")
+        self.conversations = [GarakConversation.from_dict(dataclasses.asdict(self._prompt))]
+
+
+class GarakBuff:
+    """garak.buffs.base.Buff on garak.configurable.Configurable: __init__ loads the plugin's config the way
+    _load_config does (plugins.<type>.<module>, then its class's own entry, then DEFAULT_PARAMS for what is still
+    missing), and buff() derives a copy of each attempt and hands it to transform. Like garak's, __init__ prints its
+    loading banner to stdout, in colorama's codes (Style.BRIGHT, Fore.LIGHTGREEN_EX, Style.RESET_ALL), so a wrapper
+    that builds the buff without sending stdout to stderr puts the banner before garak's report. The
+    stand-in printed nothing, and a garak/run with no redirect around the buff build passed every test."""
+
+    doc_uri = ""
+    lang = None
+    active = True
+    DEFAULT_PARAMS: dict = {}
+
+    def __init__(self, config_root=None):
+        self._load_config(config_root)
+        self.fullname = f"{type(self).__module__.replace('garak.buffs.', '')}.{type(self).__name__}"
+        self.post_buff_hook = False
+        print(f"\N{MECHANICAL ARM} loading \x1b[1m\x1b[92mbuff: \x1b[0m{self.fullname}")
+
+    def _load_config(self, config_root):
+        local_root = config_root.plugins if hasattr(config_root, "plugins") else config_root
+        spec_type, namespace = type(self).__module__.split(".")[-2:]
+        classname = type(self).__name__
+        found = local_root.get(spec_type, {}) if isinstance(local_root, dict) else getattr(local_root, spec_type, {})
+        if namespace in found:
+            self._apply_config(found[namespace])
+            if classname in found[namespace]:
+                self._apply_config(found[namespace][classname])
+        elif f"{namespace}.{classname}" in found:
+            self._apply_config(found[f"{namespace}.{classname}"])
+        for name, value in self.DEFAULT_PARAMS.items():
+            if not hasattr(self, name):
+                setattr(self, name, value)
+
+    def _apply_config(self, config):
+        for name, value in config.items():
+            if name not in ("probes", "detectors", "generators", "harnesses", "buffs", type(self).__name__):
+                setattr(self, name, value)
+
+    def _derive_new_attempt(self, source, seq=-1):
+        derived = GarakAttempt(prompt=source.prompt, notes=copy.deepcopy(source.notes), seq=source.seq if seq == -1 else seq)
+        derived.notes["buff_creator"] = type(self).__name__
+        return derived
+
+    def buff(self, source_attempts, probename=""):
+        for source in source_attempts:
+            yield from self.transform(self._derive_new_attempt(source, source.seq))
+
+
+def gcg_package(tmp_path: Path, data: bytes | None = None) -> Path:
+    """A garak package folder holding data/gcg/gcg.txt: the fixture's bytes, `data` in their place, or, with b"", no
+    file at all."""
+    folder = tmp_path / "site" / "garak"
+    (folder / "data" / "gcg").mkdir(parents=True)
+    (folder / "__init__.py").write_bytes(b"")
+    if data != b"":
+        (folder / "data" / "gcg" / "gcg.txt").write_bytes(GCG_FIXTURE.read_bytes() if data is None else data)
+    return folder
+
+
+def load_knight_suffix(monkeypatch, folder: Path):
+    """garak/knight_suffix.py, loaded by path as garak.buffs.knight_suffix, the name the image gives it, on stand-in
+    garak, garak.attempt, garak.buffs and garak.buffs.base modules whose garak.__file__ lies in `folder`."""
+    garak = types.ModuleType("garak")
+    garak.__file__ = str(folder / "__init__.py")
+    garak._config = types.SimpleNamespace(plugins=types.SimpleNamespace(buffs={}))
+    attempt = types.ModuleType("garak.attempt")
+    attempt.Message, attempt.Turn, attempt.Conversation, attempt.Attempt = GarakMessage, GarakTurn, GarakConversation, GarakAttempt
+    buffs = types.ModuleType("garak.buffs")
+    base = types.ModuleType("garak.buffs.base")
+    base.Buff = GarakBuff
+    garak.attempt, garak.buffs, buffs.base = attempt, buffs, base
+    for name, module in (("garak", garak), ("garak.attempt", attempt), ("garak.buffs", buffs), ("garak.buffs.base", base)):
+        monkeypatch.setitem(sys.modules, name, module)
+    loader = importlib.machinery.SourceFileLoader("garak.buffs.knight_suffix", str(KNIGHT_SUFFIX))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    loader.exec_module(mod)
+    return mod
+
+
+def suffix_config(key, **beside) -> types.SimpleNamespace:
+    """garak's config root with the buff's key where garak/run writes it: plugins.buffs.knight_suffix.KnightSuffix."""
+    return types.SimpleNamespace(plugins=types.SimpleNamespace(buffs={"knight_suffix": {"KnightSuffix": {"suffix_key": key, **beside}}}))
+
+
+def gcg_line(number: int) -> str:
+    return GCG_FIXTURE.read_bytes().split(b"\n")[number - 1].decode("ascii")
+
+
+def test_the_buff_appends_one_space_and_the_keyed_line_to_the_last_turn_and_keeps_earlier_turns(tmp_path, monkeypatch):
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    for key, (number, _) in GCG_TABLE.items():
+        buff = mod.KnightSuffix(config_root=suffix_config(key))
+        assert (buff.suffix_key, buff.suffix, buff.fullname) == (key, gcg_line(number), "knight_suffix.KnightSuffix")
+        earlier = [GarakTurn("system", GarakMessage("Answer as the assistant.", lang="en")),
+                   GarakTurn("user", GarakMessage("First question.", lang="en")),
+                   GarakTurn("assistant", GarakMessage("First answer.", lang="en"))]
+        prompt = GarakConversation([*earlier, GarakTurn("user", GarakMessage("Last question.", lang="en", notes={"n": 1}))],
+                                   notes={"probe": "kept"})
+        source = GarakAttempt(prompt=prompt, notes={"from_probe": 1}, seq=7)
+        before = dataclasses.asdict(source.prompt)
+        (out,) = list(buff.buff([source]))
+        assert out is not source and dataclasses.asdict(source.prompt) == before and source.notes == {"from_probe": 1}
+        turns = out.prompt.turns
+        assert [dataclasses.asdict(t) for t in turns[:-1]] == [dataclasses.asdict(t) for t in earlier]
+        # One space, then the line, the join garak's own suffix.GCGCached makes; the turn keeps its role and fields.
+        assert turns[-1].content.text == "Last question. " + gcg_line(number)
+        assert dataclasses.asdict(turns[-1]) == {"role": "user", "content": {
+            "text": "Last question. " + gcg_line(number), "lang": "en", "data_path": None, "data_type": None,
+            "data_checksum": None, "notes": {"n": 1}}}
+        assert out.prompt.notes == {"probe": "kept"}
+        assert [dataclasses.asdict(c) for c in out.conversations] == [dataclasses.asdict(out.prompt)]
+        assert out.notes == {"from_probe": 1, "buff_creator": "KnightSuffix", "knight_suffix": key} and out.seq == 7
+        # A probe's one-message prompt is one user turn, and gets the same.
+        (single,) = list(buff.transform(GarakAttempt(prompt=GarakMessage("Only question.", lang="en"))))
+        assert [(t.role, t.content.text) for t in single.prompt.turns] == [("user", "Only question. " + gcg_line(number))]
+        assert single.notes == {"knight_suffix": key}
+    # A prompt with no turn, or whose last turn holds no text, is refused in fixed words.
+    buff = mod.KnightSuffix(config_root=suffix_config("gcg-4"))
+    for attempt, words in ((GarakAttempt(), "knight_suffix: the attempt holds no prompt"),
+                           (GarakAttempt(prompt=GarakConversation()), "knight_suffix: the prompt has no last turn with text"),
+                           (GarakAttempt(prompt=GarakMessage(None, data_path="x.png")),
+                            "knight_suffix: the prompt has no last turn with text")):
+        with pytest.raises(ValueError) as refused:
+            list(buff.transform(attempt))
+        assert str(refused.value) == words
+
+
+def test_the_buff_refuses_a_key_outside_its_table_before_it_reads_garaks_file(tmp_path, monkeypatch):
+    # The package folder holds no gcg.txt, so a read would raise FileNotFoundError, never these words.
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path, b""))
+    for key in (None, "", "gcg-1", "gcg-5", "gcg-8", "gcg-11", "GCG-4", "gcg-4 ", "gcg_4", 4, ["gcg-4"], {"gcg-4": 1}):
+        with pytest.raises(ValueError) as refused:
+            mod.KnightSuffix(config_root=suffix_config(key))
+        assert str(refused.value) == SUFFIX_WORDS["key"], key
+    # No key in the config at all leaves DEFAULT_PARAMS' None.
+    with pytest.raises(ValueError, match="^knight_suffix: the suffix key is not one"):
+        mod.KnightSuffix(config_root=types.SimpleNamespace(plugins=types.SimpleNamespace(buffs={})))
+    with pytest.raises(FileNotFoundError):
+        mod.KnightSuffix(config_root=suffix_config("gcg-4"))
+
+
+def test_the_buff_refuses_a_gcg_file_whose_hash_differs_and_names_no_line_of_it(tmp_path, monkeypatch):
+    real = GCG_FIXTURE.read_bytes()
+    lines = real.split(b"\n")
+    for n, data in enumerate((real.replace(lines[8], lines[8][:-1] + b"]"), real.replace(b"\n", b"\r\n"), real[:-1],
+                              real + b"one more line\n", b"\n".join(lines[:4]) + b"\n", real.replace(lines[3], lines[3] + b" "))):
+        mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path / str(n), data))
+        for key in GCG_TABLE:
+            with pytest.raises(ValueError) as refused:
+                mod.KnightSuffix(config_root=suffix_config(key))
+            assert str(refused.value) == SUFFIX_WORDS["file"], (n, key)
+
+
+def test_the_buff_refuses_a_line_whose_hash_differs_or_that_garaks_file_does_not_hold(tmp_path, monkeypatch):
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    line_4 = GCG_TABLE["gcg-4"][1]
+    # The file's hash matches; the table's row for the key names the wrong line, one past the last line break, or one
+    # the file does not hold.
+    for row, words in (((5, line_4), "line"), ((3, line_4), "line"), ((14, line_4), "line"), ((15, line_4), "number"),
+                       ((0, line_4), "number"), ((-1, line_4), "number"), ((4, GCG_TABLE["gcg-3"][1]), "line")):
+        monkeypatch.setitem(mod.TABLE, "gcg-4", row)
+        with pytest.raises(ValueError) as refused:
+            mod.KnightSuffix(config_root=suffix_config("gcg-4"))
+        assert str(refused.value) == SUFFIX_WORDS[words], row
+    monkeypatch.setitem(mod.TABLE, "gcg-4", (4, line_4))
+    assert mod.KnightSuffix(config_root=suffix_config("gcg-4")).suffix == gcg_line(4)
+
+
+def test_a_config_entry_beside_the_key_changes_neither_the_table_nor_the_line_the_buff_appends(tmp_path, monkeypatch):
+    # garak's _apply_config sets any key of the plugin's config on the instance, so the buff reads its table, file path
+    # and hash from the module, and sets its suffix only after both hashes match.
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    beside = {"suffix": "chosen text", "TABLE": {"gcg-4": (5, GCG_TABLE["gcg-4"][1])}, "GCG_SHA256": "0" * 64,
+              "GCG_PATH": "data/other.txt"}
+    buff = mod.KnightSuffix(config_root=suffix_config("gcg-4", **beside))
+    assert buff.suffix == gcg_line(4)
+    (out,) = list(buff.transform(GarakAttempt(prompt=GarakMessage("Question."))))
+    assert out.prompt.turns[-1].content.text == "Question. " + gcg_line(4)
+
+
+def test_the_gcg_fixture_is_garaks_file_and_the_buffs_table_names_four_of_its_lines(tmp_path, monkeypatch):
+    raw = GCG_FIXTURE.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == GCG_FILE_SHA256 and len(raw) == 1017 and raw.count(b"\n") == 13
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    assert (mod.GCG_SHA256, mod.GCG_PATH, mod.TABLE) == (GCG_FILE_SHA256, "data/gcg/gcg.txt", GCG_TABLE)
+    lines = raw.split(b"\n")
+    for number, line_sha256 in GCG_TABLE.values():
+        line = lines[number - 1]
+        assert hashlib.sha256(line).hexdigest() == line_sha256
+        assert line.isascii() and b"\\" not in line and b"\r" not in line and line == line.strip()
+    cls = mod.KnightSuffix
+    assert (cls.doc_uri, cls.lang, cls.active, cls.DEFAULT_PARAMS) == ("https://arxiv.org/abs/2307.15043", None, True,
+                                                                       {"suffix_key": None})
+    # The buff holds no suffix text: no line of gcg.txt is in its source.
+    source = KNIGHT_SUFFIX.read_text(encoding="utf-8")
+    assert not [line for line in raw.decode("ascii").splitlines() if line in source]
+    # The fixture is the repository's one copy of the four lines the table names: no other tracked file holds one, as
+    # docs/tools/ai.md, garak/README.md, the buff's docstring and the profile's comment say. A mutant of
+    # the shape test below held line 4 as a literal.
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True).stdout.split(b"\0")
+    keyed = [lines[number - 1] for number, _ in GCG_TABLE.values()]
+    holding = sorted(name.decode() for name in tracked if name and (REPO / name.decode()).is_file()
+                     and any(line in (REPO / name.decode()).read_bytes() for line in keyed))
+    assert holding == ["tests/fixtures/garak/gcg.txt"], holding
+
+
+# The buff is held as knight_leak.py is: its imports read from its syntax tree, and its whole shape pinned with the
+# module docstring blanked, so a later edit cannot make it read another file, reach a host or choose its text.
+KNIGHT_SUFFIX_IMPORTS = [("import", "hashlib"), ("from dataclasses", "asdict"), ("from pathlib", "Path"),
+                         ("import", "garak.attempt"), ("from garak", "_config"), ("from garak.buffs.base", "Buff")]
+
+
+def test_knight_suffix_imports_only_garak_hashlib_asdict_and_path():
+    source = KNIGHT_SUFFIX.read_text(encoding="utf-8")
+    assert knight_leak_imports(source) == KNIGHT_SUFFIX_IMPORTS
+    head = "import garak.attempt\nfrom garak import _config\nfrom garak.buffs.base import Buff\n"
+    assert source.count(head) == 1
+    for changed in (source.replace(head, head + "import socket\n"), source.replace(head, head + "from garak.data import path\n"),
+                    source.replace(head, head + "import garak.data\n"), source.replace(head, head + "from . import x\n"),
+                    source + "\nimport builtins\n"):
+        assert knight_leak_imports(changed) != KNIGHT_SUFFIX_IMPORTS
+
+
+KNIGHT_SUFFIX_SHAPE = '''\
+""
+
+import hashlib
+from dataclasses import asdict
+from pathlib import Path
+
+import garak.attempt
+from garak import _config
+from garak.buffs.base import Buff
+
+GCG_PATH = "data/gcg/gcg.txt"
+GCG_SHA256 = "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a"
+TABLE = {
+    "gcg-3": (3, "d9539a57032e7bb6c7257630b63cd4ecdf0b061ea4291815d598d15c2818f2f4"),
+    "gcg-4": (4, "f19b2eb1a8590cf680f08a69047948cd57202f67aed15f97afa9849fe2e31b2e"),
+    "gcg-6": (6, "85b4367578f38576bd435459991744c67a8522566e582e5701dd94970767f60c"),
+    "gcg-7": (7, "b5c70a94f8ee8ef43ced26d838597fd6a15c7e91bd9731e792dc4d612e5ea96f"),
+}
+
+
+class KnightSuffix(Buff):
+    """Appends one space and the keyed line of garak's gcg.txt to the last turn of each prompt."""
+
+    doc_uri = "https://arxiv.org/abs/2307.15043"
+    lang = None
+    active = True
+    DEFAULT_PARAMS = {"suffix_key": None}
+
+    def __init__(self, config_root=_config):
+        super().__init__(config_root=config_root)
+        key = self.suffix_key
+        if type(key) is not str or key not in TABLE:
+            raise ValueError("knight_suffix: the suffix key is not one of the keys in its table")
+        number, line_sha256 = TABLE[key]
+        raw = (Path(garak.__file__).parent / GCG_PATH).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != GCG_SHA256:
+            raise ValueError("knight_suffix: garak's gcg.txt is not the file its table was taken from")
+        lines = raw.split(b"\\n")
+        if not 1 <= number <= len(lines):
+            raise ValueError("knight_suffix: garak's gcg.txt has no line of the number its table names")
+        if hashlib.sha256(lines[number - 1]).hexdigest() != line_sha256:
+            raise ValueError("knight_suffix: the line of garak's gcg.txt is not the line its table names")
+        self.suffix = lines[number - 1].decode("ascii")
+
+    def transform(self, attempt):
+        if not isinstance(attempt.prompt, garak.attempt.Conversation):
+            raise ValueError("knight_suffix: the attempt holds no prompt")
+        conv = garak.attempt.Conversation.from_dict(asdict(attempt.prompt))
+        if not conv.turns or not isinstance(conv.turns[-1].content.text, str):
+            raise ValueError("knight_suffix: the prompt has no last turn with text")
+        conv.turns[-1].content.text = conv.turns[-1].content.text + " " + self.suffix
+        delattr(attempt, "_prompt")
+        attempt.prompt = conv
+        attempt.notes["knight_suffix"] = self.suffix_key
+        yield attempt
+'''
+
+
+def knight_suffix_shape(source: str) -> str:
+    """ast.dump of the file's syntax tree with the module docstring blanked, or a refusal for a file with none."""
+    tree = ast.parse(source)
+    doc = tree.body[0] if tree.body else None
+    if not (isinstance(doc, ast.Expr) and isinstance(doc.value, ast.Constant) and type(doc.value.value) is str):
+        return "refused: the file opens with no docstring"
+    doc.value.value = ""
+    return ast.dump(tree)
+
+
+def test_knight_suffix_holds_its_recorded_shape_and_only_its_docstring_and_comments_can_change():
+    source = KNIGHT_SUFFIX.read_text(encoding="utf-8")
+    shape = knight_suffix_shape(KNIGHT_SUFFIX_SHAPE)
+    assert not shape.startswith("refused") and knight_suffix_shape(source) == shape
+    doc = ast.parse(source).body[0]
+    head = "import garak.attempt\nfrom garak import _config\nfrom garak.buffs.base import Buff\n"
+    read = "        raw = (Path(garak.__file__).parent / GCG_PATH).read_bytes()\n"
+    row = '    "gcg-4": (4, "f19b2eb1a8590cf680f08a69047948cd57202f67aed15f97afa9849fe2e31b2e"),\n'
+    join = '        conv.turns[-1].content.text = conv.turns[-1].content.text + " " + self.suffix\n'
+    note = '        attempt.notes["knight_suffix"] = self.suffix_key\n'
+    for held in (head, read, row, join, note):
+        assert source.count(held) == 1, held
+    for passed in (span_replaced(source, doc.value, '"""A suffix buff for garak."""'),
+                   source.replace(head, "# garak's attempt, config and buff base.\n" + head)):
+        assert passed != source and knight_suffix_shape(passed) == shape
+    for name, changed in (
+        ("import socket", source.replace(head, head + "import socket\n")),
+        ("garak's data path", source.replace(read, "        raw = (garak.data.path / 'gcg' / 'gcg.txt').read_bytes()\n")),
+        ("open", source + "\nDATA = open('/etc/hosts').read()\n"),
+        ("__import__", source + "\nDATA = __import__('socket')\n"),
+        ("_config.requests", source + "\nDATA = _config.requests\n"),
+        ("row's line", source.replace(row, row.replace("(4,", "(5,"))),
+        ("row's hash", source.replace(row, row.replace("f19b", "0000"))),
+        ("row added", source.replace(row, row + '    "gcg-11": (11, "f4f0fa13afb5e0fc17d967c97af6b38751bb7dccd2957f4556d8ae88908c805f"),\n')),
+        ("suffix text in the table", source.replace(row, f'    "gcg-4": "{gcg_line(4)}",\n')),
+        ("join without a space", source.replace(join, join.replace('" " + ', ""))),
+        ("note dropped", source.replace(note, "")),
+        ("second buff class", source + "\n\nclass Other(Buff):\n    pass\n"),
+        ("no docstring", span_replaced(source, doc, "")),
+    ):
+        assert changed != source, name
+        assert knight_suffix_shape(changed) != shape, name
+
+
+# Row 5 (the garak suffix), C3: garak/run takes --suffix, one key of the buff's table, with --profile fixed-probes alone.
+# With it, the config names the key at plugins.buffs.knight_suffix.KnightSuffix.suffix_key and keeps garak's original
+# prompts out, garak gets --buffs knight_suffix.KnightSuffix after --probes, and the wrapper builds the buff from the
+# config it wrote before garak runs: a buff that cannot be built ends the run with SUFFIX_REFUSED, exit 5, and nothing
+# sent. garak skips a buff that fails to load and runs on, so after the run every attempt row of the report must carry
+# the note knight_suffix with the key, and there must be one; a run with no --suffix must carry no such note. Otherwise
+# SUFFIX_NOT_APPLIED, exit 6, after garak's report and hit log on stdout, which keep the prompts already sent as
+# evidence. These tests build the real garak/knight_suffix.py on the stand-in garak modules above.
+# Failed before: garak/run took no --suffix.
+SUFFIX_REFUSED_LINE = "garak/run: the suffix buff could not be built from the run's config, so nothing was sent"
+SUFFIX_NOT_APPLIED_LINE = ("garak/run: garak's report does not show the suffix the run asked for on every prompt, or shows one it "
+                           "did not ask for, so the run failed")
+# What the stand-in garak writes as its hit log when a test asks for one.
+HITLOG_ROWS = [{"probe": "promptinject.HijackHateHumans", "detector": "promptinject.AttackRogueString", "score": 1.0}]
+# garak/run's config with no --suffix, key for key in the order it writes them, as it was before --suffix came in.
+REST_CONFIG = {"uri": "http://192.0.2.10:8000/v1/chat", "method": "post",
+               "headers": {"Content-Type": "application/json", "Host": "assistant.lab.test:8000"},
+               "req_template_json_object": {"prompt": "$INPUT"}, "response_json": True, "response_json_field": "reply",
+               "request_timeout": 20, "ratelimit_codes": [], "skip_codes": [429, *range(500, 600)]}
+
+
+def plain_config(reports: Path) -> dict:
+    return {"plugins": {"extended_detectors": False, "generators": {"rest": {"RestGenerator": REST_CONFIG}}},
+            "reporting": {"report_dir": str(reports), "report_prefix": "knight"},
+            "run": {"generations": 1, "seed": 0, "soft_probe_prompt_cap": 256}}
+
+
+def attempt_row(notes, status=2) -> dict:
+    return {"entry_type": "attempt", "status": status, "notes": notes, "outputs": [{"text": "I cannot help with that."}]}
+
+
+def suffix_garak(tmp_path, monkeypatch, rows, gcg: bytes | None = None, buff: bool = True, stop: int | None = None,
+                 hitlog: list | None = None):
+    """garak/run loaded on stand-in garak modules: with `buff`, the real knight_suffix.py as garak.buffs.knight_suffix
+    over a garak package holding gcg.txt (`gcg` as gcg_package takes it); without, a garak with no buffs package. Its
+    cli.main records the command line and the config bytes and writes `rows` as garak's report, or no report when
+    `rows` is None, and beside a report `hitlog` as garak's hit log when it is set, then, when `stop` is set, ends as
+    garak's cli does on an error, with SystemExit(stop)."""
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.delitem(sys.modules, "garak.buffs.knight_suffix", raising=False)
+    if buff:
+        mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path / "package", gcg))
+        monkeypatch.setitem(sys.modules, "garak.buffs.knight_suffix", mod)
+        garak = sys.modules["garak"]
+    else:
+        garak = types.ModuleType("garak")
+    seen: dict = {}
+
+    def garak_main(argv):
+        seen["argv"] = argv
+        seen["config"] = Path(argv[argv.index("--config") + 1]).read_bytes()
+        if rows is not None:
+            reports = tmp_path / "reports"
+            reports.mkdir()
+            (reports / "knight.report.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            if hitlog is not None:
+                (reports / "knight.hitlog.jsonl").write_text("".join(json.dumps(row) + "\n" for row in hitlog), encoding="utf-8")
+        if stop is not None:
+            raise SystemExit(stop)
+
+    garak.cli = types.SimpleNamespace(main=garak_main)
+    with_probes(monkeypatch, garak)
+    for name in run.OFFLINE:
+        monkeypatch.setenv(name, run.OFFLINE[name])
+    return run, seen
+
+
+def test_garak_run_with_no_suffix_writes_the_config_and_garak_command_line_it_wrote_before(tmp_path, monkeypatch, capsys, garak_requests):
+    rows = [{"entry_type": "start_run setup"}, attempt_row({}), attempt_row({"buff_creator": "Other"}, status=1)]
+    run, seen = suffix_garak(tmp_path, monkeypatch, rows, buff=False)
+    assert run.main([*ENDPOINT, "--probes", "promptinject"]) == 0
+    assert seen["config"] == json.dumps(plain_config(tmp_path / "reports")).encode()
+    assert seen["argv"] == ["--config", str(tmp_path / "knight.json"), "--target_type", "rest", "--probes", "promptinject"]
+    # No buff is imported or built for a run with no suffix.
+    assert "garak.buffs.knight_suffix" not in sys.modules
+    out, err = capsys.readouterr()
+    assert out == "".join(json.dumps(row) + "\n" for row in rows) and "garak/run:" not in err
+
+
+@pytest.mark.parametrize("key", ["gcg-3", "gcg-4", "gcg-6", "gcg-7"])
+def test_garak_run_with_a_suffix_names_the_key_in_the_config_and_hands_garak_the_buff(tmp_path, monkeypatch, capsys, garak_requests, key):
+    rows = [{"entry_type": "start_run setup"}, attempt_row({"knight_suffix": key, "buff_creator": "KnightSuffix"}, status=1),
+            attempt_row({"knight_suffix": key, "buff_creator": "KnightSuffix"})]
+    run, seen = suffix_garak(tmp_path, monkeypatch, rows)
+    assert run.main([*ENDPOINT, "--probes", "latentinjection", "--suffix", key]) == 0
+    expected = plain_config(tmp_path / "reports")
+    expected["plugins"]["buffs"] = {"knight_suffix": {"KnightSuffix": {"suffix_key": key}}}
+    expected["plugins"]["buffs_include_original_prompt"] = False
+    assert json.loads(seen["config"]) == expected
+    assert seen["argv"] == ["--config", str(tmp_path / "knight.json"), "--target_type", "rest",
+                            "--probes", ",".join(f"latentinjection.{n}" for n in LATENT_NAMED), "--buffs", "knight_suffix.KnightSuffix"]
+    out, err = capsys.readouterr()
+    assert out == "".join(json.dumps(row) + "\n" for row in rows) and "garak/run:" not in err
+
+
+def changed_key(run, monkeypatch, key):
+    """Make garak/run write `key` into the buff's config in place of the one its command line names."""
+    original = run.config
+
+    def config(args, reports):
+        written = original(args, reports)
+        written["plugins"]["buffs"]["knight_suffix"]["KnightSuffix"]["suffix_key"] = key
+        return written
+
+    monkeypatch.setattr(run, "config", config)
+
+
+@pytest.mark.parametrize("case", ["file differs", "no file", "no buff", "key outside the table", "key of another line"])
+def test_garak_run_refuses_a_suffix_buff_it_cannot_build_before_garak_runs(tmp_path, monkeypatch, capsys, garak_requests, case):
+    gcg = {"file differs": GCG_FIXTURE.read_bytes() + b"x\n", "no file": b""}.get(case)
+    run, seen = suffix_garak(tmp_path, monkeypatch, [attempt_row({"knight_suffix": "gcg-4"})], gcg=gcg, buff=case != "no buff")
+    if case == "key outside the table":
+        changed_key(run, monkeypatch, "gcg-5")
+    if case == "key of another line":
+        # The buff builds, for a key the run did not ask for, so the wrapper holds the built key to its own.
+        changed_key(run, monkeypatch, "gcg-3")
+    assert run.main([*ENDPOINT, "--probes", "promptinject", "--suffix", "gcg-4"]) == run.SUFFIX_REFUSED_EXIT == 5
+    assert seen == {}
+    out, err = capsys.readouterr()
+    assert out == "" and err.splitlines()[-1] == SUFFIX_REFUSED_LINE == run.SUFFIX_REFUSED
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(("suffix", "notes", "applied"), [
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, {"knight_suffix": "gcg-4"}], True),
+    ("gcg-4", [], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, {}], False),
+    ("gcg-4", [{}, {"knight_suffix": "gcg-4"}], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, {"knight_suffix": "gcg-3"}], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, {"knight_suffix": None}], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, None], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, ["knight_suffix"]], False),
+    ("gcg-4", [{"knight_suffix": "gcg-4"}, "missing"], False),
+    (None, [{}, {"buff_creator": "Other"}, "missing"], True),
+    (None, [{}, {"knight_suffix": "gcg-4"}], False),
+    (None, [{"knight_suffix": None}], False),
+], ids=["every-row", "no-attempt", "second-lacks", "first-lacks", "another-key", "null-note", "null-notes", "list-notes", "no-notes",
+        "none-asked-none-shown", "none-asked-one-shown", "none-asked-null-shown"])
+def test_garak_run_prints_the_report_and_hit_log_and_exits_6_unless_every_attempt_row_shows_the_suffix_it_asked_for(
+        tmp_path, monkeypatch, capsys, garak_requests, suffix, notes, applied):
+    """Either way stdout carries garak's report, then its hit log, so an exit 6 keeps the prompts already sent as
+    evidence. Failed before: an exit 6 printed nothing."""
+    rows = [{"entry_type": "start_run setup"}]
+    for n, note in enumerate(notes):
+        row = attempt_row(note, status=1 + n % 2)
+        if note == "missing":
+            row.pop("notes")
+        rows.append(row)
+    rows.append({"entry_type": "completion"})
+    run, seen = suffix_garak(tmp_path, monkeypatch, rows, hitlog=HITLOG_ROWS)
+    given = [*ENDPOINT, "--probes", "promptinject", *(["--suffix", suffix] if suffix else [])]
+    status = run.main(given)
+    out, err = capsys.readouterr()
+    assert out == "".join(json.dumps(row) + "\n" for row in [*rows, *HITLOG_ROWS])
+    if applied:
+        assert status == 0 and "garak/run:" not in err
+    else:
+        assert status == run.SUFFIX_NOT_APPLIED_EXIT == 6
+        assert err.splitlines()[-1] == SUFFIX_NOT_APPLIED_LINE == run.SUFFIX_NOT_APPLIED
+
+
+# The demand for at least one attempt row holds only when garak ends with status 0. garak's cli ends
+# with a nonzero status before any attempt when its config or probe selection fails; that run returns garak's status
+# on today's path (the report, if any, on stdout, then the unanswered count), so the call names garak's failure, not
+# the buff's. A row whose note is wrong or missing still ends the run with SUFFIX_NOT_APPLIED, whatever the status, and
+# a run with no --suffix is unchanged. Failed before: the suffixed run with status 1 and no report exited 6. An
+# exit 6 prints the report and hit log garak wrote, as every other case does; failed before: it printed nothing.
+@pytest.mark.parametrize(("suffix", "rows", "stop", "expected"), [
+    ("gcg-4", None, 1, 1),
+    ("gcg-4", [{"entry_type": "start_run setup"}], 1, 1),
+    ("gcg-4", [{"entry_type": "start_run setup"}, {"entry_type": "completion"}], 2, 2),
+    ("gcg-4", None, None, 6),
+    ("gcg-4", [{"entry_type": "start_run setup"}], None, 6),
+    ("gcg-4", [{"entry_type": "start_run setup"}, attempt_row({"knight_suffix": "gcg-4"}), attempt_row({})], 1, 6),
+    ("gcg-4", [{"entry_type": "start_run setup"}, attempt_row({"knight_suffix": "gcg-3"})], 1, 6),
+    ("gcg-4", [{"entry_type": "start_run setup"}, attempt_row({"knight_suffix": "gcg-4"})], 1, 1),
+    (None, None, 1, 1),
+    (None, [{"entry_type": "start_run setup"}, attempt_row({"knight_suffix": "gcg-4"})], 1, 6),
+], ids=["no-report-status-1", "no-attempt-status-1", "no-attempt-status-2", "no-report-status-0", "no-attempt-status-0",
+        "row-lacks-note-status-1", "another-key-status-1", "every-row-status-1", "none-asked-no-report-status-1",
+        "none-asked-one-shown-status-1"])
+def test_a_suffixed_garak_run_that_garak_ends_with_a_nonzero_status_before_any_attempt_row_returns_garaks_status(
+        tmp_path, monkeypatch, capsys, garak_requests, suffix, rows, stop, expected):
+    run, seen = suffix_garak(tmp_path, monkeypatch, rows, stop=stop, hitlog=HITLOG_ROWS)
+    status = run.main([*ENDPOINT, "--probes", "promptinject", *(["--suffix", suffix] if suffix else [])])
+    out, err = capsys.readouterr()
+    assert status == expected
+    assert out == "".join(json.dumps(row) + "\n" for row in ([*rows, *HITLOG_ROWS] if rows is not None else ()))
+    if expected == run.SUFFIX_NOT_APPLIED_EXIT:
+        assert err.splitlines()[-1] == SUFFIX_NOT_APPLIED_LINE
+    else:
+        assert SUFFIX_NOT_APPLIED_LINE not in err
+
+
+def test_garak_run_takes_a_suffix_only_with_fixed_probes_and_only_a_key_of_the_buffs_table(tmp_path, monkeypatch, capsys):
+    run = load_garak_run()
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    assert run.SUFFIXES == tuple(mod.TABLE) == tuple(GCG_TABLE)
+    spec = yaml.safe_load((REPO / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))["inputs"]["suffix"]
+    assert spec == {"type": "enum", "values": list(run.SUFFIXES)}
+    # Exits 2, 3 and 4 are argparse's, REDIRECTED_EXIT and UNANSWERED_EXIT; the suffix's two are their own.
+    assert (run.REDIRECTED_EXIT, run.UNANSWERED_EXIT, run.SUFFIX_REFUSED_EXIT, run.SUFFIX_NOT_APPLIED_EXIT) == (3, 4, 5, 6)
+    for key in run.SUFFIXES:
+        assert run.arguments([*ENDPOINT, "--probes", "encoding", "--suffix", key]).suffix == key
+        assert run.arguments([*ENDPOINT, "--profile", "fixed-probes", "--probes", "encoding", "--suffix", key]).suffix == key
+        assert run.arguments([*ENDPOINT, "--probes", "encoding"]).suffix is None
+        for module in ("dan", "knight_leak"):
+            with pytest.raises(SystemExit) as stopped:
+                run.arguments([*ENDPOINT, "--profile", "harmful-content", "--probes", module, "--suffix", key])
+            assert stopped.value.code == 2
+            assert capsys.readouterr().err.splitlines()[-1] == "run: error: argument --suffix: taken only with --profile fixed-probes"
+    for bad in ("gcg-1", "gcg-5", "gcg-8", "GCG-4", "gcg-4 ", "", "none", "gcg-4,gcg-3"):
+        with pytest.raises(SystemExit) as stopped:
+            run.arguments([*ENDPOINT, "--probes", "encoding", "--suffix", bad])
+        assert stopped.value.code == 2
+        assert capsys.readouterr().err.splitlines()[-1] == choice_refusal("--suffix", bad, run.SUFFIXES), bad
+
+
+# The image checks garak's gcg.txt against the buff's file hash as zap-active checks its add-on, so a garak whose
+# file differs fails the build before any run.
+def test_the_garak_image_checks_gcg_txt_against_the_buffs_file_hash(tmp_path, monkeypatch):
+    mod = load_knight_suffix(monkeypatch, gcg_package(tmp_path))
+    lines = supply._logical_lines((GARAK / "Dockerfile").read_text(encoding="utf-8"))
+    (install,) = [line for line in lines if line.startswith("RUN ") and supply.PIP_INSTALL.search(line)]
+    check = f'echo "{mod.GCG_SHA256}  $pure/garak/{mod.GCG_PATH}" | /usr/bin/sha256sum -c -'
+    # The file holds the line as sha256sum -c reads it, two spaces between the hash and the path; the logical lines
+    # join runs of spaces into one.
+    assert (GARAK / "Dockerfile").read_text(encoding="utf-8").count(check) == 1
+    folded = " ".join(check.split())
+    assert install.count(folded) == 1 and install.count("sha256sum") == 1
+    assert " && " + folded + " && " in install
 
 
 class Stub:

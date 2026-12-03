@@ -163,9 +163,11 @@ def test_the_full_tier_never_reads_hidden(made):
 # canary's PyRIT record (canary.pyrit_scan) and the candidate collect lists from it add 17
 # leaves, among them the parser's key and field names (pyrit_turns, pyrit_attack, pyrit_outcome, objective_sha256,
 # turn_hashes), its closed words (red_teaming, user) and Knight's PyRIT title; the count and hash are measured from the
-# canary's own output, not itemized against the old list.
-EXCUSED_COUNT = 525
-EXCUSED_SHA256 = "bb9c36235e85e4b0f6b0a4fe8658110695acc2caaf2e6deff9d783150f0d387b"
+# canary's own output, not itemized against the old list. 525 -> 526, the
+# field name suffix: garak_report_v1 records now name the suffix key their run carried, None
+# for the canary's garak call, and every field name is a closed word of the sanitized tier.
+EXCUSED_COUNT = 526
+EXCUSED_SHA256 = "f957f9f394ef13e189e54051246956ca6ac597c23fa279e1f90624e830ddc079"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as

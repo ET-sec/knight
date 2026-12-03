@@ -483,6 +483,12 @@ MODEL_PIPE_REASON = "the model pipe ended the call, for its stream or for Knight
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
+# A probes record whose suffix is not the call's suffix input: one the call never asked for, another key, or none when
+# the call asked for one. garak/run checks the buff's note before it prints, but the output is the tool's word alone, so
+# the call fails and files none of the records. The words are fixed, so no key the output gave reaches the chain
+# (execute).
+UNASKED_SUFFIX_REASON = ("the probe report names a suffix other than the one this call asked for, or none when it asked for "
+                         "one; nothing from it is used")
 # A call record whose `record` word is not the call's profile, or whose tool is not the call's tool input: the client
 # printed a record for a call this one never asked for, so it is the tool's word alone. The words are fixed, so no word
 # the output gave reaches the chain (execute).
@@ -4584,6 +4590,13 @@ def _execute(
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
                     result.reasons = [UNASKED_PROBES_REASON]
+                elif any(r.get("suffix") != values.get("suffix") for r in records):
+                    # The suffix input is left out of values when the call names none (profile.values), so a record of
+                    # a run with no suffix names None, and every record must name the call's own key or None alike.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [UNASKED_SUFFIX_REASON]
                 else:
                     result.probes = named
             elif entry.record_field == "inventory" and not foreign:

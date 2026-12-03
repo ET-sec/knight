@@ -224,6 +224,7 @@ AI_LIVE_TESTS = {
     "live/test_m5_exit.py::test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it",
     "live/test_m5_canary_exit.py::test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup",
     "live/test_m5_harmful_exit.py::test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_leaves_its_paths",
+    "live/test_m5_harmful_exit.py::test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_line_and_records_the_key",
 }
 
 

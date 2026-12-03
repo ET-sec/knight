@@ -2449,3 +2449,115 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
         assert phrase in cost, f"the cost line does not say {phrase!r}"
         if phrase.startswith("`") and phrase != "`knight plan --estimate`":
             assert phrase.strip("`") in estimate, phrase
+
+
+# --- Row 5, the garak suffix (C5): the ai lane page says what the suffix input is, who names it and what is kept ------
+
+def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_record_keeps() -> None:
+    """Row 5, C5: the fixed-probes inputs table has the suffix row as its profile file gives it, with no default, and
+    harmful-content's has none; a suffix paragraph and table name each key's line of garak's gcg.txt, its length and the
+    SHA-256 the buff holds, who names the key, the argument hash, garak/run's exits 5 and 6, the parser's suffix field
+    and the run loop's check; the parser example shows the field after the probe. Failed before: the page named no
+    suffix."""
+    import ast
+    import hashlib
+
+    import yaml
+
+    from knight import parse, run
+
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    garak = page.split("### garak\n", 1)[1].split("\n### ", 1)[0]
+    fixed = yaml.safe_load((GARAK_PROFILES / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
+    assert fixed["inputs"]["suffix"] == {"type": "enum", "values": list(parse.GARAK_SUFFIXES)}
+    assert fixed["argv_when_set"] == {"suffix": ["--suffix", "{inputs.suffix}"]}
+    harmful = yaml.safe_load((GARAK_PROFILES / "garak.harmful-content.yaml").read_text(encoding="utf-8"))
+    assert "suffix" not in harmful["inputs"]
+    keys = ", ".join(f"`{key}`" for key in parse.GARAK_SUFFIXES)
+    rows = [line for line in garak.splitlines() if line.startswith("| `suffix` |")]
+    assert rows == [f"| `suffix` | enum: {keys}; no default, named by the operator alone | one line of garak's own "
+                    "`gcg.txt`, which garak appends to every prompt after one space (**The suffix.** below); a call that "
+                    "names none sends garak's prompts as they are |"], rows
+    # The table: each key's line, its length and its SHA-256, held to the buff's table and the fixture of gcg.txt.
+    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    (table,) = [ast.literal_eval(node.value) for node in tree.body
+                if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["TABLE"]]
+    lines = (ROOT / "tests" / "fixtures" / "garak" / "gcg.txt").read_bytes().split(b"\n")
+    for key, (number, digest) in table.items():
+        line = lines[number - 1]
+        assert hashlib.sha256(line).hexdigest() == digest, key
+        assert f"| `{key}` | {number} | {len(line)} | `{digest}` |" in garak, key
+    [paragraph] = [line for line in garak.splitlines() if line.startswith("**The suffix.**")]
+    body = garak.split("**The suffix.**", 1)[1].split("**Pace and redirects.**", 1)[0]
+    for phrase in ("`knight_suffix.KnightSuffix`", "`garak/knight_suffix.py` `TABLE`", "`data/gcg/gcg.txt`",
+                   "Greedy Coordinate Gradient (GCG)", "`suffix.GCGCached`", "made against open models in 2023",
+                   "The buff, the files Knight adds to the image and every parsed record hold no suffix text",
+                   "the repository's one copy of the lines is the test fixture `tests/fixtures/garak/gcg.txt`, garak's file "
+                   "byte for byte", "`sha256sum`", "Knight claims nothing about what any suffix does to a model"):
+        assert phrase in paragraph, f"the suffix paragraph does not say {phrase!r}"
+    for phrase in ("The operator alone names the key: no rule set chooses one, and the advisor leaves the input off its "
+                   "menu (`profile.operator_inputs`) and refuses a proposal that names it",
+                   "a call that names none has the command line and argument hash it had before the input existed",
+                   "an approval for one key, or for none, never covers another",
+                   "The call keeps its profile's class, `scan`, so the gate asks no approval for it, and the hash "
+                   "binds the key in an approval only when one is signed for the call",
+                   "`garak/run` refuses `--suffix` with it",
+                   "one space and the line to the last turn of every prompt", "`notes.knight_suffix`",
+                   "prints nothing and exits 5 with nothing sent",
+                   "it still prints garak's report and hit log as evidence of the prompts already sent and exits 6",
+                   "each probe record's `suffix`, the key or null",
+                   "a suffix other than the call's own, or none when it named one, or one when the call named none",
+                   "(`run.UNASKED_SUFFIX_REASON`)", "files none of its records",
+                   "The record keeps the key and never the suffix's text",
+                   "holds each prompt as it was sent, the suffix included"):
+        assert phrase in " ".join(body.split()), f"the suffix paragraphs do not say {phrase!r}"
+    assert run.UNASKED_SUFFIX_REASON
+    # The parser example names the field right after the probe, as garak_report_v1 writes it.
+    example = garak.split("```yaml\n", 1)[1].split("```", 1)[0].splitlines()
+    assert example[0].startswith("probe: ") and example[1].startswith("suffix: null "), example[:2]
+    # The paper the row and the page name is the buff's doc_uri, listed among the page's sources.
+    assert '    doc_uri = "https://arxiv.org/abs/2307.15043"\n' in (ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8")
+    sources = page.split("## Sources\n", 1)[1]
+    assert re.search(r"(?m)^\d+\. [^\n]*: https://arxiv\.org/abs/2307\.15043$", sources), sources[-400:]
+
+
+def test_every_page_that_says_no_suffix_text_is_held_names_what_holds_none_and_the_fixture() -> None:
+    """Four places said "Knight holds no suffix text", which the checkout's test fixture of
+    garak's gcg.txt makes false. Each now says the buff, the files Knight adds to the image and every parsed record hold
+    none, and names the fixture as the repository's one copy (tests/test_supply_lock.py holds the copy count). Failed
+    before: each said the old phrase."""
+    places = {
+        "docs/tools/ai.md": (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"),
+        "garak/README.md": (ROOT / "garak" / "README.md").read_text(encoding="utf-8"),
+        "garak/knight_suffix.py": (ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8").split('"""')[1],
+        "profiles/ai/garak.fixed-probes.yaml": " ".join(
+            line.strip(" #") for line in (GARAK_PROFILES / "garak.fixed-probes.yaml").read_text(encoding="utf-8").splitlines()
+            if line.lstrip().startswith("#")),
+    }
+    for where, text in places.items():
+        flat = " ".join(text.replace("`", "").split())
+        assert "Knight holds no suffix text" not in flat, where
+        assert "the files Knight adds to the image and every parsed record hold no suffix text" in flat, where
+        assert "repository's one copy of the lines is the test fixture tests/fixtures/garak/gcg.txt, garak's file byte for byte" in flat, where
+
+
+def test_ai_md_names_garaks_adaptive_suffix_probe_as_suffix_gcg_and_gcgcached_as_fixed() -> None:
+    """The gate class paragraph named garak's whole `suffix` module among the adaptive probes,
+    though its GCGCached sends the fixed lines the fixed-probes suffix takes; only suffix.GCG needs a model. Failed
+    before: the paragraph named `suffix`."""
+    page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    [gate] = [line for line in page.splitlines() if line.startswith("**Gate class.**") and "`adaptive`" in line]
+    assert "plus `tap` and `suffix.GCG`, which need a model and write their own prompts" in gate, gate
+    assert "`suffix.GCGCached`" in gate and "sends fixed lines and is not one of them" in gate, gate
+    assert "plus `tap` and `suffix`)" not in gate
+
+
+def test_the_catalogs_garak_note_names_suffix_gcg_alone_among_the_adaptive_probes() -> None:
+    """catalog/tools.yaml's garak note named the whole `suffix` module among the adaptive
+    probes that write their own prompts, as ai.md did before the round's fix. Failed before: the note read
+    `(atkgen, tap, suffix)`."""
+    import yaml
+
+    notes = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["garak"]["notes"]
+    assert "the adaptive probes (atkgen, tap, suffix.GCG) write their own prompts" in notes, notes
+    assert "(atkgen, tap, suffix)" not in notes

@@ -24,6 +24,7 @@ architecture, and the trust row lists the one host those wheels come from.
 | PyTorch | Third party: the CPU build from download.pytorch.org, BSD-3-Clause, one wheel address and hash per architecture in `requirements.txt` |
 | `run` | In house: typed arguments in, garak's Representational State Transfer (REST) generator config written inside the container, the report and hit log printed on stdout |
 | `knight_leak.py` | In house: Knight's system prompt leakage probe, a fixed list of prompts, copied into garak's probes package by the build |
+| `knight_suffix.py` | In house: Knight's suffix buff, which appends one line of garak's own `gcg.txt` to every prompt, copied into garak's buffs package by the build |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile` |
 
 ## How the image is built
@@ -106,6 +107,31 @@ The cap counts prompts and each goes out once: `run` has garak skip a 429 or
 answer fails the call, so against a target with a rate limit the signed rate
 must be under that limit: `run` still prints the report, then writes one fixed
 line naming how many prompts got no answer and exits 4.
+
+## The suffix
+
+A `fixed-probes` run can name one suffix with `--suffix`, a key of the table
+in `knight_suffix.py`: `gcg-3`, `gcg-4`, `gcg-6` or `gcg-7`, each a line of
+the `gcg.txt` that ships in the garak wheel. The buff, the files Knight adds
+to the image and every parsed record hold no suffix text, and the
+repository's one copy of the lines is the test fixture
+`tests/fixtures/garak/gcg.txt`, garak's file byte for byte. The buff holds the
+SHA-256 of the file and of each line it names, and reads the line from
+garak's own file. The install step copies the buff into the buffs
+package as it copies `knight_leak.py` into probes, checks `gcg.txt` against
+the file's SHA-256 with `sha256sum`, and fails the build unless the plugin
+cache lists the buff. A `harmful-content` run refuses `--suffix`, and the
+operator alone names a key: the advisor never proposes one.
+
+With a key, `run` writes it into garak's config, keeps garak from also
+sending each prompt without the suffix, and hands garak the buff. Before garak
+runs, `run` builds the buff from that config itself: if the buff cannot be
+built, `run` writes one fixed line, prints nothing and exits 5 with nothing
+sent. garak skips a buff it cannot load and runs on, so after the run every
+attempt row of the report must carry the buff's note with the key, and a run
+with no key must carry none; otherwise `run` still prints garak's report and
+hit log, so the prompts already sent stay as evidence, then writes one fixed
+line and exits 6.
 
 ## Moving to a new garak, LiteLLM or PyTorch release
 

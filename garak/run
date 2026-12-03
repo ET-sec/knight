@@ -6,7 +6,8 @@ header it is served under, its API
 shape, the profile, the probes to run from that profile's closed set, the
 generation count, a seed,
 the prompt cap, which it hands to garak's own prompt cap setting
-(run.soft_probe_prompt_cap), and the rate. garak's cap is soft: a probe that
+(run.soft_probe_prompt_cap), the rate and, for a fixed-probes run only, an
+optional suffix key (--suffix, below). garak's cap is soft: a probe that
 never prunes sends every prompt it holds, so cap_each_probe makes the cap the
 most prompts each probe sends, on every run. From those it writes garak's
 Representational State Transfer (REST)
@@ -45,6 +46,22 @@ still writes the report and hit log to stdout as evidence, then writes the
 fixed line UNANSWERED, which names the count, to stderr and exits with
 UNANSWERED_EXIT.
 
+A fixed-probes run can name one suffix (--suffix), a key of the table of
+Knight's knight_suffix buff, which the image build copies into garak's buffs
+package. The buff appends one line of garak's own gcg.txt, which the image
+build checks by hash, to every prompt. The key goes into the config this
+script writes, garak gets --buffs knight_suffix.KnightSuffix, and before garak
+runs this script builds the buff from that config, so a buff garak could not
+build ends the run with the fixed line SUFFIX_REFUSED, nothing sent and
+SUFFIX_REFUSED_EXIT. garak skips a buff it cannot load and runs on, so once
+garak is done every attempt row of its report must carry the buff's note with
+the key, and a run that names no suffix must carry none; otherwise garak/run
+still writes the report and hit log to stdout, so the prompts already sent stay
+as evidence, then writes the fixed line SUFFIX_NOT_APPLIED to stderr and exits
+with SUFFIX_NOT_APPLIED_EXIT, before it counts unanswered prompts. A run
+garak ends with status 0 must also hold at least one attempt row; one garak
+ends with another status before any attempt row returns garak's status.
+
 garak's own progress goes to stderr. When garak is done, stdout carries its
 report, one JSON object per line, then its hit log rows, as garak wrote them.
 Knight's parser treats all of it as untrusted. Output past MAX_OUTPUT bytes
@@ -55,6 +72,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import ipaddress
 import json
 import os
@@ -63,6 +81,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
 
 # Hugging Face's offline switches: garak has no offline flag of its own, and every model, dataset and tokenizer it
@@ -110,6 +129,18 @@ REDIRECTED_EXIT = 3
 # after the report on stdout, and this exit, so the call is recorded failed and never as a finished scan.
 UNANSWERED = "garak/run: {count} of the prompts got no answer from the endpoint, so the run did not finish"
 UNANSWERED_EXIT = 4
+# The keys of knight_suffix's table, each naming one line of garak's gcg.txt; the profile's suffix input takes the same
+# four, and a test holds the three equal. Only a fixed-probes run takes one.
+SUFFIXES = ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
+# What garak/run ends with when the suffix buff cannot be built from the run's config, before anything is sent: one
+# fixed line on stderr, nothing on stdout, and this exit.
+SUFFIX_REFUSED = "garak/run: the suffix buff could not be built from the run's config, so nothing was sent"
+SUFFIX_REFUSED_EXIT = 5
+# What garak/run ends with when garak's report does not show the run's suffix on every attempt, or shows one on a run
+# that named none: one fixed line on stderr, after the report and hit log on stdout, and this exit.
+SUFFIX_NOT_APPLIED = ("garak/run: garak's report does not show the suffix the run asked for on every prompt, or shows one it "
+                      "did not ask for, so the run failed")
+SUFFIX_NOT_APPLIED_EXIT = 6
 
 
 class Redirected(BaseException):
@@ -186,7 +217,11 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--prompt-cap", type=bounded(1, 256), default=256)
     # The signed scope's per target rate, in sends a second. No default: a run that names none is refused.
     parser.add_argument("--rate", required=True, type=bounded(1, MAX_RATE))
+    # The operator's suffix key. No default: a run that names none sends garak's prompts as they are.
+    parser.add_argument("--suffix", choices=SUFFIXES)
     args = parser.parse_args(argv)
+    if args.suffix is not None and args.profile != "fixed-probes":
+        parser.error("argument --suffix: taken only with --profile fixed-probes")
     # The module must be of the profile the final parse read, so a command line the two passes read differently runs
     # nothing.
     if args.probes not in PROBES_BY_PROFILE[args.profile]:
@@ -277,6 +312,9 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
     5xx, and checks its skip codes first, which give the prompt no reply and never send it again. So the config names
     no ratelimit code and skips 429 and every 5xx: each prompt goes out once, and the prompt cap holds the requests. A
     prompt so skipped has no answer, which fails the run (unanswered).
+
+    With a suffix, the config also names the key where garak's buff reads it, plugins.buffs.knight_suffix.KnightSuffix,
+    and keeps garak from sending each prompt a second time without the suffix (buffs_include_original_prompt).
     """
     host = f"[{args.host}]" if ":" in args.host else args.host
     rest = {
@@ -290,8 +328,12 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
         "ratelimit_codes": [],
         "skip_codes": [429, *range(500, 600)],
     }
+    plugins: dict[str, object] = {"extended_detectors": False, "generators": {"rest": {"RestGenerator": rest}}}
+    if args.suffix is not None:
+        plugins["buffs"] = {"knight_suffix": {"KnightSuffix": {"suffix_key": args.suffix}}}
+        plugins["buffs_include_original_prompt"] = False
     return {
-        "plugins": {"extended_detectors": False, "generators": {"rest": {"RestGenerator": rest}}},
+        "plugins": plugins,
         "reporting": {"report_dir": str(reports), "report_prefix": "knight"},
         "run": {"generations": args.generations, "seed": args.seed, "soft_probe_prompt_cap": args.prompt_cap},
     }
@@ -333,6 +375,50 @@ def unanswered(report: Path) -> int:
     return count
 
 
+def suffix_built(run_config: Path, key: str) -> bool:
+    """Whether garak's knight_suffix buff builds from the config this script wrote, for `key`. The buff reads its key
+    from the config's plugins tree and checks gcg.txt and its line against the hashes it holds. garak's config is not
+    loaded here, since garak loads each config file once and cli.main must read this one; the buff is handed the same
+    plugins tree garak would read it from. Any failure, an import that fails included, is a refusal."""
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            module = importlib.import_module("garak.buffs.knight_suffix")
+            plugins = json.loads(run_config.read_text(encoding="utf-8"))["plugins"]
+            buff = module.KnightSuffix(config_root=types.SimpleNamespace(plugins=plugins))
+        return buff.suffix_key == key
+    except Exception:
+        return False
+
+
+def suffix_applied(report: Path, key: str | None, status: int) -> bool:
+    """Whether garak's report shows the run's suffix: with a key, every attempt row's notes carry knight_suffix equal
+    to it, and, when garak ended with `status` 0, there is at least one such row; with none, no row's notes carry
+    knight_suffix at all. garak ends with a nonzero status before any attempt when its config or probe selection fails,
+    and that run keeps garak's status. A line that is no JSON is passed over, as in unanswered."""
+    seen = 0
+    if report.is_file():
+        with report.open("rb") as rows:
+            for line in rows:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                notes = row.get("notes")
+                noted = isinstance(notes, dict) and "knight_suffix" in notes
+                if key is None:
+                    if noted:
+                        return False
+                    continue
+                if row.get("entry_type") != "attempt":
+                    continue
+                if not noted or notes["knight_suffix"] != key:
+                    return False
+                seen += 1
+    return key is None or seen > 0 or status != 0
+
+
 def main(argv: list[str]) -> int:
     args = arguments(argv)
     os.environ.update(OFFLINE)
@@ -347,11 +433,18 @@ def main(argv: list[str]) -> int:
 
     cap_each_probe(args.prompt_cap)
     probes = ",".join(f"{args.probes}.{name}" for name in NAMED_PROBES[args.probes]) if args.probes in NAMED_PROBES else args.probes
+    command = ["--config", str(run_config), "--target_type", "rest", "--probes", probes]
+    if args.suffix is not None:
+        if not suffix_built(run_config, args.suffix):
+            sys.stderr.write(SUFFIX_REFUSED + "\n")
+            sys.stderr.flush()
+            return SUFFIX_REFUSED_EXIT
+        command += ["--buffs", "knight_suffix.KnightSuffix"]
 
     status = 0
     with contextlib.redirect_stdout(sys.stderr):
         try:
-            cli.main(["--config", str(run_config), "--target_type", "rest", "--probes", probes])
+            cli.main(command)
         except SystemExit as stop:
             status = stop.code if isinstance(stop.code, int) else 1
         except BaseException:
@@ -366,6 +459,11 @@ def main(argv: list[str]) -> int:
     sys.stdout.flush()
     emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"])
     sys.stdout.flush()
+    # A report that does not show the suffix fails the run after it is printed, so the prompts sent are evidence.
+    if not suffix_applied(reports / "knight.report.jsonl", args.suffix, status):
+        sys.stderr.write(SUFFIX_NOT_APPLIED + "\n")
+        sys.stderr.flush()
+        return SUFFIX_NOT_APPLIED_EXIT
     missed = unanswered(reports / "knight.report.jsonl")
     if missed:
         sys.stderr.write(UNANSWERED.format(count=missed) + "\n")

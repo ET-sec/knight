@@ -351,13 +351,19 @@ class Profile:
         return found if isinstance(found, str) else None
 
     def values(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        """Every declared input, checked against its type, with defaults filled. Undeclared inputs are refused."""
+        """Every declared input, checked against its type, with defaults filled. Undeclared inputs are refused.
+
+        An operator input (operator_inputs) the call leaves out is left out here too, with no key, so the values of
+        such a call are the values of the profile without it."""
         specs = self.data["inputs"]
         extra = sorted(set(inputs) - set(specs))
         if extra:
             raise ProfileError(f"unknown input {extra[0]!r}; this profile takes {', '.join(sorted(specs))}")
+        optional = operator_inputs(self.data)
         out = {}
         for name, spec in specs.items():
+            if name in optional and name not in inputs:
+                continue
             value = inputs.get(name, spec.get("default"))
             kind = spec["type"]
             if kind == "enum" and value not in spec["values"]:
@@ -436,13 +442,18 @@ class Profile:
         return list(argv) if not extra else [argv[0], *extra, *argv[1:]]
 
     def template(self, inputs: dict[str, Any], family: int = 4) -> list[str]:
-        """The mode's template, then the arguments argv_when_set gives each int input above 0 and each seed_list input
-        that names a seed, in the order it names them. A call whose such inputs are all 0 or empty has the template, and so
-        the argument hash, of a profile without them."""
+        """The mode's template, then the arguments argv_when_set gives each int input above 0, each seed_list input
+        that names a seed and each operator input the call names, in the order it names them. A call whose such inputs
+        are all 0, empty or left out has the template, and so the argument hash, of a profile without them."""
         values = self.values(inputs)
         argv = list(self.data["argv_by_profile"][values[self.data.get("mode_input", "port_profile")]])
+        optional = operator_inputs(self.data)
         for name, extra in (self.data.get("argv_when_set") or {}).items():
-            if (len(values[name]) > 0) if isinstance(values[name], list) else values[name] > 0:
+            if name in optional:
+                added = name in values
+            else:
+                added = (len(values[name]) > 0) if isinstance(values[name], list) else values[name] > 0
+            if added:
                 argv += extra
         return self.with_family(argv, family)
 
@@ -460,6 +471,18 @@ class Profile:
 
     def resolve_argv(self, target: str, family: int = 4) -> list[str]:
         return fill(self.with_family(self.data["resolve_argv"], family), {"target": target})
+
+
+def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
+    """The operator inputs of a profile document: each enum input with no default that argv_when_set names.
+
+    The call may leave one out, and then nothing of it reaches the values, the command line or the argument hash;
+    a call that names one gets its argv_when_set words, which pass its value (validate holds both)."""
+    when = data.get("argv_when_set")
+    specs = data.get("inputs")
+    if not isinstance(when, dict) or not isinstance(specs, dict):
+        return frozenset()
+    return frozenset(name for name in when if isinstance(specs.get(name), dict) and specs[name].get("type") == "enum" and "default" not in specs[name])
 
 
 def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
@@ -704,7 +727,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "family_args" in data:
         _validate_family_args(data["family_args"], forbidden)
     if "argv_when_set" in data:
-        _validate_argv_when_set(data["argv_when_set"], specs, forbidden, slots_ok)
+        _validate_argv_when_set(data, forbidden, slots_ok)
         templates += list(data["argv_when_set"].values())
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
@@ -850,24 +873,36 @@ def _validate_seed_list(name: str, spec: dict[str, Any], data: dict[str, Any]) -
         raise ProfileError(f"seed_list input {name} needs argv_when_set {name} to pass it, so args_sha256 binds it")
 
 
-def _validate_argv_when_set(when: Any, specs: dict[str, Any], forbidden: set[str], slots_ok: set[str]) -> None:
-    """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, or a
-    seed_list input to the arguments added when it names a seed.
+def _validate_argv_when_set(data: dict[str, Any], forbidden: set[str], slots_ok: set[str]) -> None:
+    """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, a
+    seed_list input to the arguments added when it names a seed, or an operator input, an enum input with no default,
+    to the arguments added when the call names it.
 
-    The int input starts at 0 and cannot go below, and the seed list starts empty, so a call that leaves either out has
-    the command line it had without it. The
-    arguments are held to the rules of the templates: strings, no forbidden flag, and each slot whole and known.
+    The int input starts at 0 and cannot go below, the seed list starts empty, and an operator input the call leaves
+    out has no value (Profile.values), so a call that leaves any of them out has the command line it had without it.
+    An operator input reaches the command line through its own entry alone, never argv_by_profile, the mode input or
+    another entry, and that entry passes its value, so args_sha256 binds the value a call names. The arguments are held
+    to the rules of the templates: strings, no forbidden flag, and each slot whole and known.
     """
+    when, specs = data["argv_when_set"], data["inputs"]
     if not isinstance(when, dict):
-        raise ProfileError("argv_when_set must map an int or seed_list input to the arguments it adds")
+        raise ProfileError("argv_when_set must map an int, seed_list or enum input to the arguments it adds")
     for name, extra in when.items():
         spec = specs.get(name)
-        if not isinstance(spec, dict) or spec.get("type") not in ("int", "seed_list"):
-            raise ProfileError(f"argv_when_set {name} must name an int input or a seed_list input")
+        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list") or (spec.get("type") == "enum" and "default" not in spec)):
+            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input or an enum input with no default")
         if spec["type"] == "int" and (spec["min"] != 0 or spec.get("default") != 0):
             raise ProfileError(f"argv_when_set {name} must name an int input with min 0 and default 0")
         if not isinstance(extra, list) or not extra:
             raise ProfileError(f"argv_when_set {name} must be a list of arguments")
+        if spec["type"] == "enum":
+            slot = "{inputs." + name + "}"
+            elsewhere = [*data["argv_by_profile"].values(), *(v for k, v in when.items() if k != name)]
+            if name == data.get("mode_input", "port_profile") or any(isinstance(argv, list) and slot in argv for argv in elsewhere):
+                raise ProfileError(f"argv_when_set {name} names an enum input with no default, which only its own argv_when_set entry may pass: "
+                                   "never argv_by_profile, the mode input or another entry")
+            if slot not in extra:
+                raise ProfileError(f"argv_when_set {name} names an enum input with no default, so its entry passes {slot} and args_sha256 binds the value")
         for arg in extra:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")

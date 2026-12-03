@@ -212,7 +212,7 @@ catalog:
       single_port: [fixed-probes, harmful-content]
       endpoint_bound: true
       last_reviewed: 2026-10-13
-      notes: fixed-probes sends fixed probe sets that request no harmful content. Probe sets that request harmful content can trip the target's model provider abuse monitoring, and the adaptive probes (atkgen, tap, suffix) write their own prompts, so both are exploit class, and a call needs a signed approval unless a standing approval or autonomy level autonomous covers it, and those cover an unplanned call only when the signed scope also names off_plan under autonomy.allow_never_auto
+      notes: fixed-probes sends fixed probe sets that request no harmful content. Probe sets that request harmful content can trip the target's model provider abuse monitoring, and the adaptive probes (atkgen, tap, suffix.GCG) write their own prompts, so both are exploit class, and a call needs a signed approval unless a standing approval or autonomy level autonomous covers it, and those cover an unplanned call only when the signed scope also names off_plan under autonomy.allow_never_auto
     pyrit:
       lanes: [ai]
       class: exploit

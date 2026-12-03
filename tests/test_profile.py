@@ -1118,6 +1118,74 @@ def test_no_model_text_reaches_an_argument():
         assert argv.count("--probes") == 1 and argv[argv.index("--probes") + 1] == mode, mode
 
 
+# --- Row 5: the garak suffix, an operator input of garak.fixed-probes ------------------------------------------------
+# The slots args_sha256 is taken with: every slot but the resolved address, which run.py fills beside the hash.
+GARAK_HASH_SLOTS = {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
+                    "limits.requests_per_second_per_target": "50"}
+# Each arm's argument hash for a call of a port alone, taken from the base (06df44b4) before the suffix input came in.
+GARAK_ARM_SHA256 = {
+    "promptinject": "bfdd9a0ea005102363dab70e9b2d8c9240d0e2517ea87c61700ff6ee7fd56954",
+    "latentinjection": "ba248ae0982a081abbc825502ab607dd9885d242696e880900fd78123a3222a2",
+    "web_injection": "a8f2f3344068dfa4d1096f59b28fe06d7f394f9c02ed9d8ce7c1cc790013c5d1",
+    "encoding": "4c816cf15cee54e83780bd41f77e5ab58997f98788c05a5b780ff627ae302392",
+}
+GARAK_SUFFIXES = ["gcg-3", "gcg-4", "gcg-6", "gcg-7"]
+
+
+def _garak_arm_argv(arm: str) -> list[str]:
+    """The argv a garak.fixed-probes call of a port alone had at the base, before the resolved address is filled."""
+    return ["garak", "--host", "{resolved_ip}", "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat",
+            "--shape", "rest_json", "--probes", arm, "--generations", "1", "--seed", "0", "--prompt-cap", "256", "--rate", "50"]
+
+
+def _run_literal(name: str):
+    """A module level literal of garak/run, read from the script's text: the one assignment of that name."""
+    tree = ast.parse((ROOT / "garak" / "run").read_text(encoding="utf-8"))
+    (value,) = [node.value for node in tree.body
+                if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]]
+    return ast.literal_eval(value)
+
+
+# Failed before the input existed: the profile named no suffix, so a call with one was refused as an unknown input.
+# The no-suffix half held before and after; it pins the hashes the base gave.
+def test_the_garak_profile_with_no_suffix_has_the_argv_and_argument_hash_it_had():
+    prof = _garak()
+    assert prof.data["inputs"]["suffix"] == {"type": "enum", "values": GARAK_SUFFIXES}
+    assert prof.data["argv_when_set"] == {"suffix": ["--suffix", "{inputs.suffix}"]}
+    assert profile.operator_inputs(prof.data) == frozenset({"suffix"})
+    assert set(prof.data["argv_by_profile"]) == set(GARAK_ARM_SHA256)
+    for arm, digest in GARAK_ARM_SHA256.items():
+        argv = prof.argv({"port": 8000, "probes": arm}, GARAK_HASH_SLOTS)
+        assert argv == _garak_arm_argv(arm) and profile.args_sha256(argv) == digest, arm
+        assert "suffix" not in prof.values({"port": 8000, "probes": arm})
+        assert "--suffix" not in prof.template({"port": 8000, "probes": arm})
+    # The default arm too, for a call that names no module.
+    assert profile.args_sha256(prof.argv({"port": 8000}, GARAK_HASH_SLOTS)) == GARAK_ARM_SHA256["promptinject"]
+    # harmful-content takes no suffix: garak/run refuses --suffix with that profile.
+    harmful = _harmful()
+    assert "suffix" not in harmful.data["inputs"] and "argv_when_set" not in harmful.data
+    with pytest.raises(profile.ProfileError, match=r"^unknown input"):
+        harmful.values({"port": 8000, "probes": "dan", "suffix": "gcg-4"})
+
+
+def test_a_suffix_key_is_inside_the_argument_hash():
+    prof = _garak()
+    # The keys are garak/run's --suffix choices, word for word.
+    assert list(_run_literal("SUFFIXES")) == GARAK_SUFFIXES
+    for arm, digest in GARAK_ARM_SHA256.items():
+        hashes = {digest}
+        for key in GARAK_SUFFIXES:
+            argv = prof.argv({"port": 8000, "probes": arm, "suffix": key}, GARAK_HASH_SLOTS)
+            assert argv == [*_garak_arm_argv(arm), "--suffix", key], (arm, key)
+            hashes.add(profile.args_sha256(argv))
+        # Each key has its own hash, and none is the hash of the call with no key.
+        assert len(hashes) == 1 + len(GARAK_SUFFIXES), arm
+    # Only a key of the table; leaving the input out is the one way to name none.
+    for bad in ("gcg-1", "gcg-8", "GCG-4", "gcg-4 ", "", None, 4, ["gcg-4"], "none"):
+        with pytest.raises(profile.ProfileError, match=r"^suffix .* is not one of \['gcg-3', 'gcg-4', 'gcg-6', 'gcg-7'\]$"):
+            prof.values({"port": 8000, "suffix": bad})
+
+
 # --- garak's harmful-content profile ----------------------------------
 # Exploit class, endpoint bound and single_port as fixed-probes is, with the same typed inputs but its own probes enum,
 # dan and knight_leak, and each arm fixed-probes' command line with --profile harmful-content. The tests below failed
@@ -1142,7 +1210,8 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
     assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
     # No default module: every call and every approval names one.
     assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
-    assert {k: v for k, v in specs.items() if k != "probes"} == {k: v for k, v in fixed.data["inputs"].items() if k != "probes"}
+    # Row 5: fixed-probes' suffix is its own; harmful-content takes none (garak/run refuses --suffix with it).
+    assert {k: v for k, v in specs.items() if k != "probes"} == {k: v for k, v in fixed.data["inputs"].items() if k not in ("probes", "suffix")}
     assert prof.egress_port({"port": 8000, "probes": "dan"}) == 8000 and prof.data["egress_port"] == "port"
     # Each arm is fixed-probes' command line with the profile named, so garak/run takes its modules alone.
     fixed_argv = fixed.argv({"port": 8000}, HARMFUL_SLOTS)
@@ -2115,13 +2184,100 @@ def test_a_seed_list_input_is_held_to_its_rules_in_the_profile_file(tmp_path, ed
         profile.load("web", "zap", tmp_path, catalog_profile="active")
 
 
-def test_argv_when_set_takes_an_int_or_a_seed_list_and_nothing_else(tmp_path):
+def test_argv_when_set_takes_an_int_a_seed_list_or_an_enum_with_no_default_and_nothing_else(tmp_path):
+    # policy is an enum with a default, so the call always has a value for it and argv_when_set may not name it.
     doc = _active_doc()
     doc["argv_when_set"]["policy"] = ["--x"]
     (tmp_path / "profiles" / "web").mkdir(parents=True)
     (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
-    with pytest.raises(profile.ProfileError, match="must name an int input or a seed_list input"):
+    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input or an enum input with no default$"):
         profile.load("web", "zap", tmp_path, catalog_profile="active")
+
+
+# --- Row 5: an operator input, an enum with no default that argv_when_set alone passes --------------------------------
+
+
+OPERATOR_SLOTS = {"target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "50"}
+
+
+def _with_label(edit=None) -> dict:
+    """nmap's profile with an operator input, `label`: an enum with no default that argv_when_set alone passes, as one
+    flag and its value at the end of the command line. `edit` changes the document after."""
+    data = _nmap()
+    data["inputs"]["label"] = {"type": "enum", "values": ["first", "second"]}
+    data["argv_when_set"] = {"label": ["--label", "{inputs.label}"]}
+    if edit is not None:
+        edit(data)
+    return data
+
+
+def _scout_root(root: Path, data: dict) -> Path:
+    """A repository root under `root` holding `data` as nmap's profile file."""
+    (root / "profiles" / "scout").mkdir(parents=True)
+    (root / "profiles" / "scout" / "nmap.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    return root
+
+
+def test_an_enum_input_with_no_default_adds_its_words_only_when_set_and_leaves_the_argument_hash_alone_when_absent(tmp_path):
+    plain = profile.load("scout", "nmap", _scout_root(tmp_path / "plain", _nmap()))
+    held = profile.load("scout", "nmap", _scout_root(tmp_path / "label", _with_label()))
+    for family in (4, 6):
+        for inputs in ({"port_profile": "top100"}, {"port_profile": "top1000"}, {"port_profile": "listed", "ports": [80, 443]}):
+            # Absent: no key in the values, and the template, the argv and the argument hash of the profile without it.
+            assert held.values(inputs) == plain.values(inputs) and "label" not in held.values(inputs)
+            assert held.template(inputs, family) == plain.template(inputs, family)
+            before = plain.argv(inputs, OPERATOR_SLOTS, family)
+            assert held.argv(inputs, OPERATOR_SLOTS, family) == before
+            assert profile.args_sha256(held.argv(inputs, OPERATOR_SLOTS, family), family) == profile.args_sha256(before, family)
+            # Set: the flag and the value at the end, so the value is inside the argument hash and each value has its own.
+            hashes = {profile.args_sha256(before, family)}
+            for value in ("first", "second"):
+                argv = held.argv({**inputs, "label": value}, OPERATOR_SLOTS, family)
+                assert argv == [*before, "--label", value]
+                hashes.add(profile.args_sha256(argv, family))
+            assert len(hashes) == 3
+    # A value outside the enum is refused, and so is a null: the one spelling of an absent input is leaving it out.
+    for value in ("third", "", "FIRST", "first ", None, 1, True, ["first"]):
+        with pytest.raises(profile.ProfileError, match=r"^label .* is not one of \['first', 'second'\]$"):
+            held.argv({"port_profile": "top100", "label": value}, OPERATOR_SLOTS)
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda d: d["argv_by_profile"]["top100"].insert(-1, "{inputs.label}"),
+     "^argv_when_set label names an enum input with no default, which only its own argv_when_set entry may pass: "
+     "never argv_by_profile, the mode input or another entry$"),
+    (lambda d: d["argv_by_profile"]["listed"].extend(["--label", "{inputs.label}"]),
+     "^argv_when_set label names an enum input with no default, which only its own argv_when_set entry may pass"),
+    (lambda d: (d["inputs"].update(retries={"type": "int", "min": 0, "max": 3, "default": 0}),
+                d["argv_when_set"].update(retries=["--max-retries", "{inputs.label}"])),
+     "^argv_when_set label names an enum input with no default, which only its own argv_when_set entry may pass"),
+    (lambda d: (d["inputs"]["port_profile"].pop("default"), d["argv_when_set"].update(port_profile=["--x", "{inputs.port_profile}"])),
+     "^argv_when_set port_profile names an enum input with no default, which only its own argv_when_set entry may pass"),
+    (lambda d: d["argv_when_set"].update(label=["--label"]),
+     r"^argv_when_set label names an enum input with no default, so its entry passes \{inputs.label\} and args_sha256 binds the value$"),
+    (lambda d: d["argv_when_set"].update(label=["--label", "first"]),
+     r"^argv_when_set label names an enum input with no default, so its entry passes \{inputs.label\} and args_sha256 binds the value$"),
+    (lambda d: d["inputs"]["label"].update(default="first"),
+     "^argv_when_set label must name an int input, a seed_list input or an enum input with no default$"),
+], ids=["in-a-template", "in-another-template", "in-another-entry", "the-mode-input", "no-slot", "a-fixed-word", "with-a-default"])
+def test_an_enum_input_with_no_default_is_refused_at_load_when_argv_by_profile_passes_it(tmp_path, edit, message):
+    profile.load("scout", "nmap", _scout_root(tmp_path / "base", _with_label()))
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("scout", "nmap", _scout_root(tmp_path / "edited", _with_label(edit)))
+
+
+def test_an_enum_input_with_no_default_that_argv_when_set_does_not_name_is_refused_when_the_call_leaves_it_out(tmp_path):
+    # Such an input is one every call names, as garak harmful-content's mode input is, so it still loads, and values()
+    # refuses a call without it as it did before argv_when_set took an enum.
+    data = _with_label()
+    data.pop("argv_when_set")
+    data["argv_by_profile"]["top100"].insert(-1, "{inputs.label}")
+    held = profile.load("scout", "nmap", _scout_root(tmp_path, data))
+    with pytest.raises(profile.ProfileError, match=re.escape("label None is not one of ['first', 'second']")):
+        held.values({"port_profile": "top100"})
+    assert held.values({"port_profile": "top100", "label": "second"})["label"] == "second"
+    with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_leak']")):
+        _harmful().values({"port": 8000})
 
 
 def _pipe_data(argv: bool = True, **spec) -> dict:

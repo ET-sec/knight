@@ -6981,7 +6981,8 @@ def test_limitations_says_the_adaptive_profile_is_not_built() -> None:
     assert ("garak", "adaptive") in advisor.PROFILES_NOT_ON_MENU
     assert set(findings.GARAK_PROFILE_MODULES) == {"fixed-probes", "harmful-content"}
     gap, effect, closed = _row_with(_gap_rows(), "garak's adaptive profile is not built")
-    for phrase in ("`planned_profiles`", "no profile file", "`knight run` refuses it", "(`atkgen`, `tap`, `suffix`)",
+    for phrase in ("`planned_profiles`", "no profile file", "`knight run` refuses it", "(`atkgen`, `tap`, `suffix.GCG`)",
+                   "garak's `suffix.GCGCached`, the source of the `fixed-probes` suffix lines, sends fixed lines and is not one of them",
                    "no model or dataset", "`findings.GARAK_PROFILE_MODULES`", "`advisor.PROFILES_NOT_ON_MENU`",
                    "no test runs it"):
         assert phrase in effect, f"the adaptive row does not say {phrase!r}"
@@ -7104,3 +7105,131 @@ def test_limitations_says_the_query_probe_s_record_keeps_no_reply_hash() -> None
     assert closed == "Not yet scheduled; the owner decides", closed
     source = (ROOT / "mcpfuzz" / "checks.py").read_text(encoding="utf-8")
     assert "return dict(noted(QUERY_TOKEN, state, probe, detail), response_sha256=None)" in source
+
+
+# --- Row 5, the garak suffix: what the operator's suffix input claims and leaves open, and the stored record it stops -
+
+def _knight_suffix_assigned(name: str):
+    """A module-level value of garak/knight_suffix.py, read from its syntax tree: garak is not installed here."""
+    import ast
+
+    tree = ast.parse((ROOT / "garak" / "knight_suffix.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == [name]:
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"garak/knight_suffix.py assigns no {name}")
+
+
+def test_limitations_says_what_the_garak_suffix_claims_and_what_it_leaves_open() -> None:
+    """One row says the four suffixes are garak's cached lines of a 2023 attack made against open models and
+    that Knight claims nothing about any other model, that the operator alone names one, that the buff's note is read
+    back by the wrapper and by the parser and held to the call's input by the run loop, and that a finding from a
+    suffixed call is not yet told apart from one with none. Each test it names exists, and what it says is held to the
+    code. Failed before: no row said any of it."""
+    import inspect
+
+    from knight import findings, graph, parse, parsers, run
+    from test_supply_lock import load_garak_run
+
+    wrapper = load_garak_run()
+    table = _knight_suffix_assigned("TABLE")
+    doc_uri = _knight_suffix_assigned("doc_uri")
+    keys = ", ".join(f"`{key}`" for key in parse.GARAK_SUFFIXES[:-1]) + f" and `{parse.GARAK_SUFFIXES[-1]}`"
+    gap, effect, closed = _row_with(_gap_rows(), "made against open models in 2023")
+    assert gap == "garak's suffixes are four fixed lines, and Knight claims nothing about what they do to any model"
+    for phrase in (
+        f"one of {keys}",
+        "`garak/knight_suffix.py` `TABLE`",
+        "Greedy Coordinate Gradient (GCG)",
+        f"made against open models in 2023 ({doc_uri}, the buff's `doc_uri`)",
+        "Knight claims nothing about what any of the four does to any other model",
+        "The operator alone names the key: no rule set chooses one, and the advisor leaves the input off its menu and refuses a proposal that names it",
+        f"exits {wrapper.SUFFIX_REFUSED_EXIT} with nothing sent",
+        f"prints the report and hit log as evidence and exits {wrapper.SUFFIX_NOT_APPLIED_EXIT}",
+        "`notes.knight_suffix`",
+        "each probe record's `suffix`",
+        "(`UNASKED_SUFFIX_REASON`)",
+        "garak's own report, written inside the tool's container",
+        "A finding from a suffixed call is not yet told apart from one with none",
+        "`findings._ai_candidates` returns none",
+        "`findings.ai_finding_id`",
+        "names the probe and no suffix",
+        "the graph's ai endpoint node keeps each probe's counts by name alone",
+        "the graph's list of done calls names each call's inputs, its suffix among them",
+    ):
+        assert phrase in effect, f"the suffix row does not say {phrase!r}"
+    names = _named_tests_exist(effect)
+    for name in ("test_garak_run_refuses_a_suffix_buff_it_cannot_build_before_garak_runs",
+                 "test_garak_run_prints_the_report_and_hit_log_and_exits_6_unless_every_attempt_row_shows_the_suffix_it_asked_for",
+                 "test_a_garak_report_whose_every_attempt_carries_one_suffix_note_gives_records_naming_it",
+                 "test_a_garak_record_whose_suffix_is_not_the_calls_fails_the_call_and_files_no_probes",
+                 "test_the_advisor_menu_has_no_suffix_and_a_proposal_naming_it_is_refused",
+                 "test_the_ai_endpoint_node_keeps_no_suffix_so_a_suffixed_call_and_one_with_none_give_one_probe_entry"):
+        assert name in names, name
+    assert closed.startswith("M5, with the ai findings from garak's profiles:"), closed
+    for phrase in ("the ai finding id and each verify session's call carry the suffix key",
+                   "the claim about other models is by design"):
+        assert phrase in closed, f"the suffix row's closer does not say {phrase!r}"
+    assert not NO_TIME_FIGURE.search(" ".join((gap, effect, closed)))
+    # What the row says, held to the code: the keys and the paper are the buff's, the run loop's reason is its own, no
+    # finding is built and its id names no suffix, and the graph keys a probe by its name.
+    assert tuple(table) == parse.GARAK_SUFFIXES == wrapper.SUFFIXES
+    assert doc_uri == "https://arxiv.org/abs/2307.15043"
+    assert "suffix" in run.UNASKED_SUFFIX_REASON
+    assert list(inspect.signature(findings.ai_finding_id).parameters) == ["engagement", "target", "endpoint", "probe"]
+    assert findings._ai_candidates("lab-001", None, {}, {}, {}, [{"probe": "promptinject.HijackHateHumans", "suffix": "gcg-4"}]) == []
+    assert "suffix" not in graph.PROBE_COUNTS
+    assert not parsers.FIELDS["garak_report_v1"]["suffix"].optional
+
+
+def test_limitations_says_rule_set_ai_1_plans_no_plain_run_of_a_module_after_a_suffixed_call() -> None:
+    """The frozen rule set ai-1 keys a finished garak call by its probes module and port
+    alone, so after a suffixed call it plans no plain run of that module on that endpoint, and the advisor no longer
+    shows the suffixed call as a plain one. One row says so, names the tests that hold both, and leaves the choice to the
+    owner. Failed before: no row said so."""
+    gap, effect, closed = _row_with(_gap_rows(), "plans no plain run of that module on that endpoint")
+    assert gap == "After a suffixed garak call, rule set ai-1 plans no plain run of its module on that endpoint"
+    for phrase in (
+        "The frozen rule set ai-1 keys a finished garak call by its probes module and port alone (`src/knight/rules/ai_1.py` `_garak_jobs`)",
+        "plans no plain run of that module on that endpoint",
+        "The advisor no longer shows a suffixed call as a plain one",
+        "(`advisor._done_inputs`)",
+    ):
+        assert phrase in effect, f"the ai-1 suffix row does not say {phrase!r}"
+    names = _named_tests_exist(effect)
+    for name in ("test_ai_1_counts_a_finished_suffixed_garak_call_as_its_module_done_and_plans_no_plain_run_of_it",
+                 "test_a_done_job_that_names_an_operator_input_is_left_out_of_the_shown_done_list"):
+        assert name in names, name
+    assert closed == "Not yet scheduled; the owner decides"
+    assert not NO_TIME_FIGURE.search(" ".join((gap, effect, closed)))
+
+
+def test_limitations_says_a_garak_record_filed_before_the_suffix_field_stops_the_engagements_graph() -> None:
+    """Every garak_report_v1 record holds suffix, declared never optional, and the graph checks each stored
+    record against the declaration again, so a garak call filed before the field was added stops the graph, and with it
+    knight graph and knight plan, for its engagement. One row says so, with the owner's choice as its closer. Failed
+    before: no row said so."""
+    import inspect
+
+    from knight import cli, graph, parsers, plan
+
+    gap, effect, closed = _row_with(_gap_rows(), "filed before the suffix field")
+    assert gap == "A garak record filed before the suffix field stops its engagement's graph"
+    for phrase in ("declared nullable and never optional (`src/knight/parsers.py` `FIELDS`)",
+                   "checks every stored record against that declaration again (`parsers.check_records`)",
+                   "holds probe records with no `suffix`",
+                   "`graph.build` refuses the engagement in fixed words (`holds probes that garak_report_v1 does not write`)",
+                   "so `knight graph` and `knight plan` on that engagement stop there",
+                   "nothing rewrites a sealed record"):
+        assert phrase in effect, f"the stored record row does not say {phrase!r}"
+    names = _named_tests_exist(effect)
+    for name in ("test_check_records_holds_a_garak_suffix_to_the_suffix_table",
+                 "test_a_garak_record_filed_before_the_suffix_field_stops_the_graph"):
+        assert name in names, name
+    assert closed.startswith("Not yet scheduled:") and "the owner" in closed, closed
+    assert not NO_TIME_FIGURE.search(" ".join((gap, effect, closed)))
+    field = parsers.FIELDS["garak_report_v1"]["suffix"]
+    assert field.nullable and not field.optional
+    assert "parsers.check_records(parser, kept)" in inspect.getsource(graph._channel)
+    assert "graph.build(" in inspect.getsource(cli._graph)
+    assert "g = graph.build(engagement, lanes=None)" in inspect.getsource(plan.make)

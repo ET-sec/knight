@@ -785,12 +785,14 @@ def _garak_probes() -> list[str]:
 
 
 def _widest_garak():
-    """garak output whose records are the widest the parser writes: every probe the parser keeps, and every detector and
-    kept hit at its cap."""
+    """garak output whose records are the widest the parser writes: every probe the parser keeps, every detector and
+    kept hit at its cap, and a suffix note, so every record names a suffix at its cap."""
     detectors = [_garak_name("d", "D", d) for d in range(parse.GARAK_DETECTORS)]
     per_detector = parse.MAX_ITEMS // parse.GARAK_DETECTORS
     passed = parse.GARAK_COUNT - per_detector
-    rows, hits = [{"entry_type": "start_run setup"}], []
+    # garak's copy of an attempt before its detectors ran (status 1) carries the run's suffix note and adds no count.
+    noted = {"entry_type": "attempt", "status": 1, "probe_classname": _garak_probes()[0], "notes": {"knight_suffix": "gcg-4"}}
+    rows, hits = [{"entry_type": "start_run setup"}, noted], []
     # A probe's class is one the pinned garak runs for its module, fewer than GARAK_PROBES, so every
     # one of them is the most probes, and the longest names, a report can hold.
     for probe in _garak_probes():
@@ -816,6 +818,7 @@ def test_the_widest_garak_report_answers_under_the_wire_cap(sandbox):
     assert len(data) <= parse.MAX_INPUT and sorted(r["probe"] for r in expected) == sorted(_garak_probes())
     assert len(expected) < parse.GARAK_PROBES
     assert {(len(r["detectors"]), len(r["hit_hashes"])) for r in expected} == {(parse.GARAK_DETECTORS, parse.MAX_ITEMS)}
+    assert {r["suffix"] for r in expected} == {"gcg-4"} and {len(key) for key in parse.GARAK_SUFFIXES} == {5}
     # Every detector name is at the longest the parser keeps.
     assert {len(d["detector"]) for r in expected for d in r["detectors"]} == {parse.GARAK_NAME_MAX}
     assert answer <= sandbox.MAX_WIRE, answer

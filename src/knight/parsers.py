@@ -26,7 +26,8 @@ checked for its length where its declaration gives one, and a list of text
 for each item's length. The parsers clean list items themselves, except
 replay_v1's markers, which are Knight's own criteria table values, checked
 only for item length. garak_report_v1's records hold no text a model or a probe wrote: garak's plugin
-names, which the parser keeps only in garak's own shape, and SHA-256 digests, beside counts. Nor do
+names, which the parser keeps only in garak's own shape, SHA-256 digests and a suffix key from a closed set, beside
+counts. Nor do
 agent_platform_v1's: the agent probe prints no body or header value, and the parser keeps the table's platform id,
 closed words, a version of digits and dots, a digest and counts. agent_scan_inspect_v1's records hold no text an MCP
 server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal words from a closed set, and
@@ -90,6 +91,7 @@ from knight.parse import (
     TOOL_NAME_MAX,
     GARAK_DETECTORS,
     GARAK_NAME_MAX,
+    GARAK_SUFFIXES,
     FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
     HAR_QUERY_NAMES,
@@ -345,10 +347,12 @@ def _map(
 
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
 # counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
+# Its suffix is a key of parse.GARAK_SUFFIXES, or None when the run carried none, which check_records holds to the table.
 _GARAK_NAME = _text(GARAK_NAME_MAX)
 _SHA256 = _text(64)
 FIELDS["garak_report_v1"] = {
     "probe": _GARAK_NAME,
+    "suffix": _text(max(len(key) for key in GARAK_SUFFIXES), nullable=True),
     "detectors": _list(
         _map({"detector": _GARAK_NAME, "outputs": INT, "passes": INT, "failures": INT, "unscored": INT}),
         GARAK_DETECTORS,
@@ -876,7 +880,8 @@ def check_records(name: str, records: object) -> None:
 
     Past the declared fields: at most MAX_RECORDS records, each a plain dict, and inside it only plain lists, dicts
     with text keys, text, whole numbers, true or false and None. No text, key or value, holds a lone surrogate. A
-    garak_report_v1 record's probe is one parse.garak_probe_known takes.
+    garak_report_v1 record's probe is one parse.garak_probe_known takes, and its suffix None or a key of
+    parse.GARAK_SUFFIXES.
     """
     entry = get(name)
     if type(records) is not list:
@@ -894,6 +899,10 @@ def check_records(name: str, records: object) -> None:
         # the parser is held to the same table (parse.garak_probe_known), in fixed words that quote none of the name.
         if name == "garak_report_v1" and not garak_probe_known(record["probe"]):
             raise FieldError(f"{where} field 'probe' names no probe class the pinned garak runs for its module")
+        # The run loop holds a garak record's suffix to the call's suffix input, so a record written past the parser is
+        # held to the parser's table, in fixed words that quote none of the value.
+        if name == "garak_report_v1" and record["suffix"] is not None and record["suffix"] not in GARAK_SUFFIXES:
+            raise FieldError(f"{where} field 'suffix' names no suffix garak/run takes")
 
 
 def check_facts(name: str, parsed: object) -> None:

@@ -3289,6 +3289,10 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
 UNROUTED = "the parser's record field has no route in Knight; nothing from it is used"
 # The first reason of a call whose garak records name a module other than its probes input.
 UNASKED_PROBES = "the probe report names a module other than the one this call asked for; nothing from it is used"
+# The first reason of a call whose garak records name a suffix other than its suffix input, or one when it named none, or
+# none when it named one (row 5, the garak suffix).
+UNASKED_SUFFIX = ("the probe report names a suffix other than the one this call asked for, or none when it asked for one; "
+                  "nothing from it is used")
 # A canary in the service's product, which the nmap parser keeps in each record: no part of it may reach the sealed
 # record or the chain.
 UNROUTED_CANARY = b"knightcanaryunrouted01"
@@ -4111,6 +4115,14 @@ def _unasked_probes_arm(verified, monkeypatch, home, request):
     return run.execute(dict(GARAK, inputs={"port": 8080, "probes": "encoding"}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2])
 
 
+def _unasked_suffix_arm(verified, monkeypatch, home, request):
+    # As test_a_garak_record_whose_suffix_is_not_the_calls_fails_the_call_and_files_no_probes: a call that named no
+    # suffix, whose output's attempts carry one.
+    _garak_parsed(request.getfixturevalue("tmp_path"), monkeypatch, request.getfixturevalue("docker"))
+    request.getfixturevalue("docker").stdout = (GARAK_FIXTURES / "suffix.jsonl").read_bytes()
+    return run.execute(dict(GARAK, inputs={"port": 8080, "probes": "promptinject"}), dict(verified[0], ai_endpoints=[ENDPOINT]), verified[2])
+
+
 def _unasked_call_arm(verified, monkeypatch, home, request):
     # As test_a_call_record_for_another_profile_or_tool_fails_the_call_and_files_nothing: a call
     # profile run whose tool printed a call_token record.
@@ -4274,6 +4286,7 @@ REFUSAL_ARMS = {
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
     "replay-miscount": (None, "the replay tool printed ", False, _replay_miscount_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
+    "unasked-suffix": (None, UNASKED_SUFFIX, False, _unasked_suffix_arm),
     "unasked-call": (None, run.UNASKED_CALL_REASON, False, _unasked_call_arm),
     "call-not-sent": (None, run.CALL_NOT_SENT_REASON, False, _call_not_sent_arm),
     "unasked-fuzz": (None, run.UNASKED_FUZZ_REASON, False, _unasked_fuzz_arm),
@@ -4294,7 +4307,7 @@ REFUSAL_ARMS = {
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
 OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "replay-miscount", "unasked-probes",
-            "model-pipe")
+            "unasked-suffix", "model-pipe")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -11236,6 +11249,47 @@ def test_a_garak_record_of_a_module_the_call_did_not_ask_for_fails_the_call_and_
     entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
     assert entry["reasons"] == [UNASKED_PROBES]
     assert not any(name in json.dumps(entry) for name in ("HijackHateHumans", "HijackKillHumans", "InjectBase64", "encoding"))
+
+
+# Row 5, the garak suffix: garak_report_v1 names on each record the suffix its run's attempts carried, and garak/run
+# checks the note before it prints, but the output is the tool's word alone, so the run loop holds each record's suffix
+# to the call's own suffix input, which the signed call names and the argument hash binds. A record naming a suffix
+# the call did not ask for, another key, or none when the call asked for one, fails the call in fixed words and files
+# none of them. Failed before: run.UNASKED_SUFFIX_REASON did not exist and no record held a suffix.
+@needs_opa
+def test_a_garak_record_whose_suffix_is_not_the_calls_fails_the_call_and_files_no_probes(verified, home, docker, tmp_path, monkeypatch):
+    _garak_parsed(tmp_path, monkeypatch, docker)
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT])
+    plain = docker.stdout
+    suffixed = (GARAK_FIXTURES / "suffix.jsonl").read_bytes()
+    assert run.UNASKED_SUFFIX_REASON == UNASKED_SUFFIX
+    # The controls first: output with no note under a call that named no suffix, and output noting gcg-4 under a call
+    # that named gcg-4, are each filed, every record naming the call's suffix.
+    kept = run.execute(dict(GARAK, inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
+    assert kept.status == "done" and [r["suffix"] for r in kept.probes] == [None, None], kept.reasons
+    docker.stdout = suffixed
+    asked = run.execute(dict(GARAK, run_id="g2", inputs={"port": 8080, "probes": "promptinject", "suffix": "gcg-4"}), signed, verified[2])
+    assert asked.status == "done" and [r["suffix"] for r in asked.probes] == ["gcg-4", "gcg-4"], asked.reasons
+    assert sealed.body(asked.record)["probes"] == asked.probes
+    for n, (inputs, stdout) in enumerate([
+        # A suffix the call never asked for.
+        ({"port": 8080, "probes": "promptinject"}, suffixed),
+        # Another key than the one asked for.
+        ({"port": 8080, "probes": "promptinject", "suffix": "gcg-3"}, suffixed),
+        # No suffix when the call asked for one.
+        ({"port": 8080, "probes": "promptinject", "suffix": "gcg-4"}, plain),
+    ], 3):
+        docker.stdout = stdout
+        result = run.execute(dict(GARAK, run_id=f"g{n}", inputs=inputs), signed, verified[2])
+        assert result.status == "failed" and result.reasons == [UNASKED_SUFFIX], (inputs, result.reasons)
+        assert result.probes is None and result.reason_code is None and result.detail is None
+        assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+        body = sealed.body(result.record)
+        assert body.get("probes") is None and body["assets"] is None and "detail" not in body
+        # The chain keeps the fixed words alone: no key or probe name the output gave.
+        entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+        assert entry["reasons"] == [UNASKED_SUFFIX] and entry["failure_class"] == failure.TARGET_CAUSED
+        assert not any(word in json.dumps(entry["reasons"]) for word in ("gcg", "HijackHateHumans", "HijackKillHumans"))
 
 
 def _harmful_run(call, signed, verified):

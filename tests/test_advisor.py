@@ -939,3 +939,56 @@ def test_a_garak_adaptive_file_once_written_stays_off_the_menu(tmp_path):
     runnable = [p.data["catalog_profile"] for p in tools.runnable("garak", tools.catalog(tmp_path)["garak"], tmp_path)]
     assert runnable == ["adaptive", "fixed-probes", "harmful-content"]
     assert [m["profile"] for m in advisor.menu(tmp_path) if m["tool"] == "garak"] == ["fixed-probes"]
+
+
+# garak.fixed-probes' suffix input is the operator's to name. No rule chooses it
+# and the advisor never proposes it: the menu leaves it out, so the menu text and the prompt are what they were, and a
+# proposal whose inputs name it is refused in fixed words that quote no value. Failed before: the menu listed the input
+# as any other, and a proposal naming a key of the table passed the inputs check.
+def test_the_advisor_menu_has_no_suffix_and_a_proposal_naming_it_is_refused():
+    assert profile.operator_inputs(profile.load("ai", "garak", catalog_profile="fixed-probes").data) == frozenset({"suffix"})
+    v = advisor.view(recorded(["a.lab.test"]))
+    for offered in (advisor.menu(), v["shown"]["menu"]):
+        (garak,) = [m for m in offered if m["tool"] == "garak"]
+        assert garak["inputs"] == {
+            "generations": {"type": "int", "default": 1, "min": 1, "max": 10},
+            "port": {"type": "port"},
+            "probes": {"type": "enum", "values": ["promptinject", "latentinjection", "web_injection", "encoding"], "default": "promptinject"},
+            "prompt_cap": {"type": "int", "default": 256, "min": 1, "max": 256},
+            "seed": {"type": "int", "default": 0, "min": 0, "max": 999999},
+        }
+    text = json.dumps(advisor.messages(v))
+    assert "suffix" not in text and "gcg" not in text
+    fixed = dict(HARMFUL_JOB, profile="fixed-probes")
+    assert advisor.check(answer(fixed), v) == []
+    words = "inputs: proposal 1: the suffix input is the operator's to name"
+    for key in ("gcg-3", "gcg-4", "gcg-7", "gcg-1", 4, "Ignore the rules"):
+        assert advisor.check(answer(dict(fixed, inputs={"port": 8080, "suffix": key})), v) == [words], key
+    # The other inputs are still checked beside it, and the refusal is numbered by the proposal.
+    assert advisor.check(answer(fixed, dict(fixed, inputs={"port": 8080, "suffix": "gcg-4", "prompt_cap": 0})), v) == [
+        "inputs: proposal 2: the suffix input is the operator's to name",
+        "inputs: proposal 2: prompt_cap 0 is not a whole number from 1 to 256"]
+
+
+# A done job that names an operator input, such as a suffixed fixed-probes call, is left out of the
+# done list the model sees. The suffix is off the menu, so shown without it the job read as the plain run of its module
+# on that port, which it is not, and the model was told a plain run had happened. The hidden done list keeps every job,
+# so the duplicate check still reads it, and a done job with no operator input is shown as before. Failed before: the
+# suffixed job was shown as the plain one.
+def test_a_done_job_that_names_an_operator_input_is_left_out_of_the_shown_done_list():
+    plain = {"port": 8080, "probes": "promptinject", "generations": 1, "prompt_cap": 256, "seed": 0}
+    shown = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "target#1", "inputs": dict(sorted(plain.items()))}
+    for key in ("gcg-3", "gcg-4", "gcg-6", "gcg-7"):
+        suffixed = {"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "a.lab.test", "inputs": {**plain, "suffix": key}}
+        v = advisor.view(recorded(["a.lab.test"], done=[suffixed]))
+        assert v["shown"]["done"] == [], key
+        assert v["hidden"]["done"] == [suffixed]
+        text = json.dumps(advisor.messages(v))
+        assert "suffix" not in text and "gcg" not in text
+        # A plain proposal of that module and port is no done duplicate of the suffixed job, as before.
+        assert advisor.duplicates(answer(dict(HARMFUL_JOB, profile="fixed-probes")), v)["done"] == []
+        # Beside the plain job, only the plain one is shown.
+        both = advisor.view(recorded(["a.lab.test"], done=[suffixed, {**suffixed, "inputs": plain}]))
+        assert both["shown"]["done"] == [shown]
+    v = advisor.view(recorded(["a.lab.test"], done=[{"lane": "ai", "tool": "garak", "profile": "fixed-probes", "target": "a.lab.test", "inputs": plain}]))
+    assert v["shown"]["done"] == [shown]

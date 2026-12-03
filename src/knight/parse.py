@@ -826,6 +826,13 @@ GARAK_UNREAD = frozenset(
     {"start_run setup", "init", "digest", "probe_summary", "payload_init", "plugin_cache", "tree_data"}
 )
 GARAK_EVAL_COUNTS = ("passed", "fails", "nones", "total_evaluated", "total_processed")
+# The suffix keys a garak run may carry: garak/run's --suffix choices, each naming one line of garak's gcg.txt in the
+# table of Knight's knight_suffix buff, which notes the key on every attempt it changes (notes.knight_suffix). A record
+# names the key its run's attempts carried, or None, and the run loop holds it to the call's suffix input.
+# tests/test_parse.py reads garak/run's suffix choices and the buff's table keys by path and holds both equal to this.
+GARAK_SUFFIXES = ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
+# What the parser keeps while it reads before an attempt row has said whether the run carried a suffix.
+_GARAK_UNSEEN = object()
 
 
 def _garak_count(value: Any, key: str, where: str, high: int = GARAK_COUNT) -> int:
@@ -878,6 +885,26 @@ def _garak_digest(text: str) -> tuple[str, int]:
     """The SHA-256 of `text`'s UTF-8 bytes and how many there are: all a record keeps of a prompt or a reply."""
     data = text.encode("utf-8")
     return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _garak_suffix(row: dict[str, Any], where: str, before: Any) -> str | None:
+    """The suffix key an attempt row's notes carry (notes.knight_suffix), or None, held to the key of the attempt rows
+    read before it (before, _GARAK_UNSEEN at the first).
+
+    The buff's note is one key on every attempt row or on none: garak skips a buff it cannot load and runs on, so a run
+    whose rows disagree is not the run its call named. The words are fixed and never quote the note.
+    """
+    notes = row.get("notes", {})
+    if not isinstance(notes, dict):
+        raise ParseError(f"{where}: notes is not an object")
+    noted = notes.get("knight_suffix")
+    if "knight_suffix" in notes and not (type(noted) is str and noted in GARAK_SUFFIXES):
+        raise ParseError(f"{where}: notes.knight_suffix is not a suffix garak/run takes")
+    if before is not _GARAK_UNSEEN and (before is None) != (noted is None):
+        raise ParseError(f"{where}: the suffix note is on some attempt rows and not on others")
+    if before is not _GARAK_UNSEEN and before != noted:
+        raise ParseError(f"{where}: the suffix note names another suffix than an earlier attempt row")
+    return noted
 
 
 def _garak_replies(row: dict[str, Any], where: str) -> list[str]:
@@ -936,7 +963,12 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     the shape garak/run allows, a probe's only when its module is one garak/run
     runs for some profile (GARAK_MODULES) and its class one the pinned garak
     runs for that module (GARAK_PROBE_CLASSES). A status 1 attempt is garak's copy of the
-    attempt before the detectors ran, so only status 2 is counted. garak writes
+    attempt before the detectors ran, so only status 2 is counted. The suffix
+    note the knight_suffix buff writes is read off every attempt row, status 1
+    and 2: no row carries one, or every row the same key of GARAK_SUFFIXES, and
+    every record names that key, or None. A note outside the table, two keys,
+    a note on some rows and not others, or notes that are not an object is
+    refused in fixed words that name the line and never the note. garak writes
     its completion row last, so output without one, or whose hit log and eval
     failures disagree, is refused as a run that did not finish or was cut.
     Output with no eval row is refused as a run that scored nothing, and a row
@@ -949,6 +981,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     fails: dict[tuple[str, str], int] = {}
     hits: dict[tuple[str, str], int] = {}
     completed = in_hits = False
+    suffix: Any = _GARAK_UNSEEN
 
     def probe_of(name: str) -> _GarakProbe:
         if name not in probes:
@@ -1012,6 +1045,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
             if type(status) is not int or status not in (1, 2):
                 raise ParseError(f"{where}: status is not 1 or 2")
             name = _garak_probe(row.get("probe_classname"), "probe_classname", where)
+            suffix = _garak_suffix(row, where, suffix)
             if status == 2:
                 replies = _garak_replies(row, where)
                 record = probe_of(name)
@@ -1043,6 +1077,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     return [
         {
             "probe": name,
+            "suffix": None if suffix is _GARAK_UNSEEN else suffix,
             "detectors": [dict(detector=detector, **counts) for detector, counts in sorted(record.detectors.items())],
             "attempts": record.attempts,
             "replies": record.replies,

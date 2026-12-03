@@ -5,9 +5,11 @@
 # langdetect and ecoji, only as source: pip builds those two with the hash-pinned setuptools installed first from
 # build-requirements.txt, and every other requirement installs from a wheel. Nothing is fetched at run time: the
 # Hugging Face offline switches are set here and again by the run script, and the probes it accepts ship in the wheel,
-# but for Knight's own leak probe, knight_leak.py: it comes in beside the requirements, and the install RUN copies it
-# into the probes package pip made, makes that one file read only, rebuilds garak's plugin cache, which must list it,
-# and removes the copy. A COPY with a mode straight into the package would give the folders it creates that mode too.
+# but for Knight's own leak probe, knight_leak.py, and suffix buff, knight_suffix.py: they come in beside the
+# requirements, and the install RUN copies each into the package pip made for it (probes, buffs), makes those two files
+# read only, checks garak's gcg.txt, whose lines the buff appends, against the SHA-256 the buff holds, rebuilds garak's
+# plugin cache, which must list the probe and the buff, and removes the copies. A COPY with a mode straight into the
+# package would give the folders it creates that mode too.
 # PyTorch is the CPU build, pinned in requirements.txt as one direct wheel address and SHA-256 per architecture with no
 # second index: garak runs no local model against a Representational State Transfer (REST) endpoint, and PyPI's
 # PyTorch pulls the Compute Unified Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image in a 10.3 minute
@@ -15,15 +17,19 @@
 # shell are removed after install, and the build fails if pip or ensurepip is left.
 FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-COPY build-requirements.txt requirements.txt knight_leak.py /opt/knight/
+COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py /opt/knight/
 RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt \
     && pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji --no-build-isolation -r /opt/knight/requirements.txt \
     && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" \
     && chmod 0444 "$pure/garak/probes/knight_leak.py" \
-    && python -c "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); probes = json.load(open(c._plugin_cache_filename, encoding='utf-8'))['probes']; assert 'probes.knight_leak.SystemPromptLeak' in probes, 'knight_leak is not in the plugin cache'; [shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]" \
+    && cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" \
+    && chmod 0444 "$pure/garak/buffs/knight_suffix.py" \
+    && echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c - \
+    && python -c "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; [shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]" \
     && rm /opt/knight/knight_leak.py \
+    && rm /opt/knight/knight_suffix.py \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
     && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
