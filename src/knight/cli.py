@@ -997,6 +997,7 @@ def _run(args: argparse.Namespace) -> int:
             prover=prover,
             # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
             reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
+            settle_by=dispatch.settle_deadline(verified),
         )
         chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):

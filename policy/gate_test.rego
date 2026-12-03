@@ -727,6 +727,16 @@ test_reason_window if {
 	"call is outside the engagement window" in r
 }
 
+# Settled by reading: the scope schema's timestamp pattern admits an end parse_rfc3339_ns cannot
+# read (month 13, an offset of +99:99), and Knight's schema check reads no format. The gate's window rule is then
+# undefined, so a call is refused as outside the window and never runs.
+test_a_window_end_the_gate_cannot_parse_refuses_the_call if {
+	every bad in ["2026-13-01T00:00:00Z", "2026-11-20T12:00:00+99:99"] {
+		s := object.union(scope, {"window": object.union(scope.window, {"end": bad})})
+		"call is outside the engagement window" in gate.deny with input as recon with data.scope as s with time.now_ns as noon
+	}
+}
+
 test_reason_exploit if {
 	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(exploit)
 }

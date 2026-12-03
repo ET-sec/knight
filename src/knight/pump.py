@@ -745,6 +745,7 @@ class Pump:
         taken: set[int] = set()
         answered: set[int] = set()
         failed: list[str] = []
+        over: list[bool] = []  # set under `lock` once the batch's finally ran
         # The call each worker thread has taken and not yet been told the result of, by the thread's id.
         taking: dict[int, int] = {}
         # The calls the scheduler handed to this batch's workers, and those whose slot this batch has freed since.
@@ -802,6 +803,8 @@ class Pump:
 
         def dead(why: str) -> None:
             with lock:
+                if over:  # the finally ran: a late death of a worker settle gave up on marks no later batch
+                    return
                 failed.append(f"a worker of the dispatcher died ({why})")
             # The batch ends held dispatch_failed. Until then the batches beside it wait, as beside a pause: the death
             # may be the pause's own entry failing to be written, which the pump is then never told of.
@@ -959,12 +962,15 @@ class Pump:
                     on_died=dead,
                     lane_stop=lambda lane: self._lane_stopped(sub.engagement, lane),
                     on_lane_stop=lambda lane, why: self._stop_lane(sub.engagement, lane, why),
+                    settle_by=dispatch.settle_deadline(verified),
                 )
             except Exception as exc:  # noqa: BLE001 - the daemon goes on; the engagement is held below
                 failed.append(f"the dispatcher raised {type(exc).__name__}: {exc}")
         finally:
             try:
-                # Every worker has returned: no file of the batch's calls outlives it. observe.clear never raises.
+                # Every worker has returned, or settle gave up on one (dispatch._give_up): its answer is dropped, the hooks it
+                # has not entered are skipped (dispatch._answered), a late death is ignored (dead), and its call's start stays
+                # open for a halt or knight reconcile. No file of the batch's calls outlives it. observe.clear never raises.
                 observe.clear(ids)
                 self._release(sub, ids, handed - freed, taken)
                 self._settle(sub, ids, calls, taken - answered, results)
@@ -978,6 +984,8 @@ class Pump:
                     self._hold(sub, INJECTION_SUSPECTED, f"submission {sub.sub_id} paused ({INJECTION_SUSPECTED}): "
                                f"{paused or paused_here[0]}")
             finally:
+                with lock:
+                    over.append(True)
                 # Only once the hold is in place, so the batches beside this one never see the engagement free.
                 with self._lock:
                     self._pausing.discard((sub.engagement, sub.sub_id))

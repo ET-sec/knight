@@ -706,7 +706,7 @@ def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
     if ids.more:
         # A dropped guard stays listed, so listing again would show the same ones; the kill that follows lists and
         # kills every container of the engagement, guards included, up to daemons.ROUNDS times.
-        said.append(f"listed more guards than the {daemons.MAX_PS} bytes of docker ps Knight reads; it told the {len(dropped)} it read to drop all traffic")
+        said.append(f"{daemons.cut(ids, 'guards')}; it told the {len(dropped)} it read to drop all traffic")
     if said:
         raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}", dropped, [*still, *late])
     return dropped

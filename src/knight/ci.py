@@ -969,7 +969,8 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
     # Every error from the first call on stands for its type alone (AfterCalls), and the job log points to the records;
     # knight ci's own refusals keep their fixed text.
     try:
-        results = dispatch.execute_many(calls(jobs, engagement, run_id), verified, public_key, recheck=recheck, prover=prover)
+        results = dispatch.execute_many(calls(jobs, engagement, run_id), verified, public_key, recheck=recheck, prover=prover,
+                                        settle_by=dispatch.settle_deadline(verified))
         trouble = problems(results, results.paused)
         checked = None
         if not trouble:

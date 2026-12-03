@@ -428,6 +428,8 @@ def docker_info(name: str = NAME, daemon: Daemon | None = None) -> dict:
         proc = daemons.bounded(argv, DOCKER_INFO_SECONDS, (container.MAX_INFO + 1, container.MAX_INFO), lambda p: p.kill(), docker_env())
     except subprocess.TimeoutExpired as exc:
         raise ConfineError(f"{down}: docker info did not finish in {DOCKER_INFO_SECONDS} seconds") from exc
+    except daemons.StreamsHeld as exc:
+        raise ConfineError(f"{down}: docker info exited with {exc.returncode}, but {exc.why}") from exc
     except OSError as exc:
         raise ConfineError(f"{down}: {exc}") from exc
     if len(proc.stdout) > container.MAX_INFO:

@@ -303,7 +303,11 @@ GATED_CLASSES = {"exploit", "capture"}
 # nothing upstream: class tool, kept apart from output_cap, which is the tool's own output alone, and never counted.
 # A proxied tool the memory verdict reads killed is filed first as its own exit (tool_exit, or output_cap when its
 # stdout is over the cap), never egress_proxy: the kill is the truer cause (_execute weighs the verdict first).
-FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy")
+# output_held (OUTPUT_HELD) is a tool that exited while a pipe of its stayed open past daemons.READER_END_SECONDS, held by
+# a process the docker command line left, or whose output's reader ran past its time: class
+# infra_transient, the exit code kept, what was read kept unparsed and marked incomplete, and never counted.
+OUTPUT_HELD = "output_held"
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD)
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
@@ -763,6 +767,72 @@ def catalog_refused(call: dict[str, Any], exc: Exception, argv: list[str] | None
 
 def knight_home() -> Path:
     return records.home()
+
+
+def held_output(engagement: str, held: daemons.StreamsHeld, extra: dict[str, Any], plain: bool, cap: int) -> str | None:
+    """Mark a call whose tool exited while a pipe of its stayed open past the bound and keep what can be
+    kept: the record's `output: incomplete` (its failure word is held_first's), and, for a `plain` call (unwrapped, no model
+    pipe), the stdout read so far, at most `cap` bytes, stored as evidence and never parsed. Returns its SHA-256, or None
+    when nothing is kept: a framed call's members are removed as on every way out but done, and a model pipe's stream is
+    not kept. The holder is a process the docker command line left, Knight's side, so the call is infra_transient."""
+    extra["output"] = "incomplete"
+    return store_evidence(engagement, held.stdout[:cap]) if plain and held.stdout else None
+
+
+# The exit of a container Docker killed, SIGKILL's 128 plus 9: the one exit a held call is filed as a stop's on.
+KILLED_EXIT = 137
+
+
+def held_first(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
+               stops: tuple[Callable[[], str | None] | None, Callable[[], tuple[str, str] | None] | None, bytearray | None],
+               keep: tuple[bool, int, list[str]]) -> Result:
+    """File a call whose pipe was held (held_output) through what outranks it, as the path after a
+    tool that returned weighs them: a halt, a lane stop or the run's own stop makes a tool that was killed (KILLED_EXIT)
+    halted, with the stop's class and cause, and only adds its words to one that ended on its own;
+    else a memory kill Docker recorded makes it the tool's exit. `stops` are the lane stop, the run's stop and the token's
+    watch; `keep` whether the call is plain (held_output), the output cap and the containers that may run. The record is
+    written here and the result returned. Its words follow the stop's or the verdict's,
+    and its output stays incomplete and unparsed. A token call's watch is zeroed here, as on every other way out."""
+    lane_stopped, run_killed, watch = stops
+    plain, cap, may_run = keep
+    # What is kept (held_output) before the token's watch is zeroed: a token call keeps nothing.
+    held.evidence_sha256 = held_output(held.call["engagement"], cause, extra, plain, cap)
+    if watch is not None:
+        zero_token(watch)
+    _file_held(held, extra, cause, (lane_stopped, run_killed))
+    held.record = write_record(held, extra, may_run)
+    return held
+
+
+def _file_held(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
+               stops: tuple[Callable[[], str | None] | None, Callable[[], tuple[str, str] | None] | None]) -> None:
+    """held_first's filing: the stops, then the memory verdict, then output_held."""
+    lane_stopped, run_killed = stops
+    stopped_why = lane_stopped() if lane_stopped else None
+    halted = audit.halted(held.call["engagement"])
+    killed = run_killed() if run_killed is not None and not (halted or stopped_why) else None
+    said = str(held.reasons[0])
+    if halted or stopped_why or killed:
+        why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
+        if killed:
+            why = f"{killed[1]}; this call's container was killed"
+        if cause.returncode != KILLED_EXIT:
+            # The tool ended on its own before the stop: the stop landed during the reader bound, so the call stays
+            # output_held and the stop's words come second.
+            held.reasons = [said, why]
+            extra["failure"] = OUTPUT_HELD
+            return
+        if killed:
+            extra["cause"] = killed[0]
+        held.status, held.reasons = "halted", [why, said]
+        held.failure_class = failure.DECOY if stopped_why else failure.POLICY
+        return
+    record = cause.memory
+    verdict = memory_verdict(record.oom_killed if record is not None else None, record.counted if record is not None else None)
+    extra["failure"] = OUTPUT_HELD
+    if verdict.outcome == "killed":
+        held.reasons, held.failure_class = [verdict.reason, said], failure.TOOL
+        extra["failure"] = "tool_exit"
 
 
 def store_evidence(engagement: str, data: bytes) -> str:
@@ -3998,6 +4068,9 @@ def _execute(
                 # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
                 # knight reconcile confirms the kill and writes a `slot_release`.
                 extra["unstopped"] = True
+            if exc.held is not None:  # a pipe held past the bound (held_first): a token call keeps nothing, a stop or memory kill files first
+                held = Result("failed", call, reasons=[str(exc)], argv=argv, exit_code=exc.held.returncode, failure_class=failure.INFRA_TRANSIENT)
+                return held_first(held, extra, exc.held, (lane_stopped, run_killed, watch), (prof.output_manifest is None and model_pipe is None and watch is None, output_cap, may_run))
             if exc.window_cut and window_bound:
                 # The tool ran into the window end and was killed there: the window stopped it, as a halt would. A cut at
                 # a hard deadline before the window end is the tool's own timeout, as the profile's would be.

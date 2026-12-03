@@ -4257,6 +4257,13 @@ def _model_pipe_arm(verified, monkeypatch, home, request):
     return run.execute(dict(piped.CALL), piped.signed(verified), verified[2])
 
 
+def _output_held_arm(verified, monkeypatch, home, request):
+    # As test_a_plain_call_whose_pipe_was_held_fails_output_held_and_keeps_what_was_read_unparsed.
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = _held_answer(b"part")
+    return run.execute(dict(SCAN), verified[0], verified[2])
+
+
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
 # first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
 # OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
@@ -4304,6 +4311,7 @@ REFUSAL_ARMS = {
     "proxy-unsent": (run.PROXY_UNSENT, "the egress proxy sent no request upstream (refused: ", False, _proxy_unsent_arm),
     "proxy-reply-field-error": (None, "the proxy reply parser returned a record its declared fields do not allow: ", False, _proxy_reply_field_error_arm),
     "model-pipe": (None, run.MODEL_PIPE_REASON, False, _model_pipe_arm),
+    "output-held": (None, "the tool exited with 0, but its stdout and stderr stayed open", False, _output_held_arm),
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
 OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "replay-miscount", "unasked-probes",
@@ -19135,3 +19143,161 @@ def test_an_ai_call_that_failed_before_its_parser_arm_names_no_origin(verified, 
         assert _failure(result) == "parser" and result.reason_code == run.PARSER_REFUSED, result.detail
     assert "origin" not in sealed.body(result.record)
     assert not any("origin" in entry for entry in _calls())
+
+
+# --- A tool that exited while a pipe of its stayed open past daemons.READER_END_SECONDS --------------
+# The call fails as output_held, class infra_transient, with the tool's exit code; what was read is incomplete and never
+# parsed. An unwrapped call's stdout is kept as evidence, marked incomplete; a framed call's members are removed. Each
+# test below failed before the fix: the run error was recorded as a plain harness failure, its exit code and what was
+# read dropped.
+
+
+def _held_answer(out: bytes, code: int = 0, held=("stdout", "stderr"), then=None):
+    """A fake answer as Docker.run gives it when bounded raised StreamsHeld: a RunError carrying it."""
+
+    def answer(r):
+        if then is not None:
+            then()
+        cause = daemons.StreamsHeld(r.argv, code, out, b"", held, False)
+        error = container.RunError(f"the tool exited with {code}, but {cause.why}")
+        error.held = cause
+        raise error from cause
+
+    return answer
+
+
+def _unparsed(monkeypatch):
+    def never(data):
+        raise AssertionError("an incomplete stream reached the parser")
+
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], function=never))
+
+
+def test_a_plain_call_whose_pipe_was_held_fails_output_held_and_keeps_what_was_read_unparsed(verified, home, monkeypatch):
+    _unparsed(monkeypatch)
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = _held_answer(NMAP_XML[:40], code=3)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.exit_code == 3 and result.assets is None
+    assert _failure(result) == run.OUTPUT_HELD == "output_held" and run.OUTPUT_HELD in run.FAILURES
+    assert result.failure_class == failure.INFRA_TRANSIENT and result.failure_class not in failure.COUNTED
+    assert run.OUTPUT_HELD not in graph.COUNTED_FAILURES
+    assert result.reasons == [f"the tool exited with 3, but its stdout and stderr stayed open {daemons.READER_END_SECONDS} seconds after, held by another process; Knight stopped reading, so what it wrote was read in part"]
+    record = sealed.body(result.record)
+    assert record["output"] == "incomplete" and record["evidence_sha256"] == result.evidence_sha256
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == NMAP_XML[:40]
+    entry = _calls()[-1]
+    assert entry["status"] == "failed" and entry["failure_class"] == failure.INFRA_TRANSIENT and "unstopped" not in entry
+
+
+def test_a_plain_call_whose_pipe_was_held_with_nothing_read_keeps_no_evidence(verified, home, monkeypatch):
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = _held_answer(b"", held=("stderr",))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert _failure(result) == "output_held" and result.evidence_sha256 is None and result.exit_code == 0
+    assert "its stderr stayed open" in result.reasons[0] and sealed.body(result.record)["output"] == "incomplete"
+
+
+def test_a_framed_call_whose_pipe_was_held_removes_its_members_and_keeps_nothing(verified, home, monkeypatch):
+    _unparsed(monkeypatch)
+    fake = _framed_nmap(monkeypatch)
+    staged, linked = _staged(monkeypatch)
+    fake.answers["nmap.service_scan"] = _held_answer(fakebackend.framed([("scan.xml", MEMBER)])[:60])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_held" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.evidence_sha256 is None and "members" not in sealed.body(result.record) and linked == []
+    assert sealed.body(result.record)["output"] == "incomplete"
+    assert _no_evidence()
+
+
+def test_a_held_pipe_with_a_guard_left_standing_stays_output_held_and_unstopped(verified, home, monkeypatch):
+    fake = _unwrapped_nmap(monkeypatch)
+
+    def stick():
+        fake.remove_fails = RM_STALLED
+
+    fake.answers["nmap.service_scan"] = _held_answer(b"part", then=stick)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_held" and result.exit_code == 0
+    assert sealed.body(result.record)["unstopped"] is True and _calls()[-1]["unstopped"] is True
+    assert result.reasons[0].startswith("the tool exited with 0, but its stdout and stderr stayed open") and RM_STALLED in result.reasons[0]
+
+
+# --- --- A call whose output pipe was held open. Each test below failed before its fix: the held branch
+# stored a token call's partial stdout unsearched, and filed every held call as output_held before any stop.
+
+
+def test_a_token_call_whose_pipe_was_held_keeps_no_byte_of_its_output(token_world):
+    # M2: a stdin credential call whose tool echoed the token, with its pipe held past the bound.
+    world = token_world
+    world.fake.answers["mcp-fuzz.audience"] = _held_answer(_audience_reply() + b"token " + TOKEN_RUN + b"\n")
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "failed" and _failure(result) == "output_held" and result.evidence_sha256 is None
+    body = sealed.body(result.record)
+    # T1: parenthesized, so the output word is held whatever the evidence field says.
+    assert body["output"] == "incomplete" and ("evidence_sha256" not in body or body["evidence_sha256"] is None)
+    evidence = records.engagement_dir(world.call()["engagement"]) / "evidence"
+    assert not evidence.exists() or all(TOKEN_RUN not in sealed.evidence_bytes(world.call()["engagement"], f.name) for f in evidence.iterdir() if len(f.name) == 64)
+
+
+@pytest.mark.parametrize("stop", ["halt", "run-stop"])
+def test_a_held_pipe_on_a_call_a_stop_killed_is_filed_as_the_stop_with_its_output_incomplete(verified, home, monkeypatch, idle_daemons, stop):
+    # A halt or the run's own stop killed the call, and its pipe was held too: it is the stop's, with its class
+    # and cause, never infra_transient output_held.
+    fake = _unwrapped_nmap(monkeypatch)
+    kwargs = {}
+
+    def stopped():
+        if stop == "halt":
+            audit.halt("lab-001", "drill", "tester")
+
+    if stop == "run-stop":
+        kwargs["run_killed"] = lambda: ("credential_revoke", "the run's credential was revoked")
+    fake.answers["nmap.service_scan"] = _held_answer(b"part", code=137, then=stopped)
+    result = run.execute(dict(SCAN), verified[0], verified[2], **kwargs)
+    assert result.status == "halted" and result.failure_class == failure.POLICY, result.reasons
+    assert sealed.body(result.record)["output"] == "incomplete" and result.exit_code == 137
+    if stop == "run-stop":
+        assert _calls()[-1]["cause"] == "credential_revoke"
+
+
+def test_a_held_pipe_on_a_tool_docker_recorded_as_killed_for_memory_is_the_memory_kill(verified, home, monkeypatch):
+    # Docker recorded a memory kill of the tool whose pipe was held: the tool's exit, never infra_transient.
+    fake = _unwrapped_nmap(monkeypatch)
+
+    def answer(r):
+        cause = daemons.StreamsHeld(r.argv, 137, b"part", b"", ("stdout",), False)
+        cause.memory = container.MemoryRecord(True)
+        error = container.RunError(f"the tool exited with 137, but {cause.why}")
+        error.held = cause
+        raise error from cause
+
+    fake.answers["nmap.service_scan"] = answer
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "tool_exit" and result.failure_class == failure.TOOL, result.reasons
+    assert result.reasons[0] == run.memory_verdict(True, None).reason and sealed.body(result.record)["output"] == "incomplete"
+
+
+# --- The stop branch of held_first only for a killed tool (137); the lane
+# stop's own branch. The first failed before its fix: a held call that exited 1 on its own read as killed by a halt.
+
+
+def test_a_held_call_that_ended_on_its_own_stays_output_held_when_a_stop_lands_after(verified, home, monkeypatch, idle_daemons):
+    fake = _unwrapped_nmap(monkeypatch)
+    fake.answers["nmap.service_scan"] = _held_answer(b"part", code=1, then=lambda: audit.halt("lab-001", "drill", "tester"))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_held" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.exit_code == 1 and result.reasons[0].startswith("the tool exited with 1, but ")
+    assert result.reasons[1] == "the engagement was halted while the tool ran; its container was killed"
+    assert sealed.body(result.record)["output"] == "incomplete" and "cause" not in _calls()[-1]
+
+
+def test_a_held_call_a_lane_stop_killed_is_halted_as_the_decoys(verified, home, monkeypatch):
+    fake = _unwrapped_nmap(monkeypatch)
+    # The lane stop lands while the tool runs: asked before it, the lane is still open.
+    ran: list[bool] = []
+    fake.answers["nmap.service_scan"] = _held_answer(b"part", code=137, then=lambda: ran.append(True))
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: "lane scout stopped: a decoy answered" if ran else None)
+    assert result.status == "halted" and result.failure_class == failure.DECOY, result.reasons
+    assert result.reasons[0] == "lane scout stopped: a decoy answered; this call's container was killed"
+    assert sealed.body(result.record)["output"] == "incomplete"

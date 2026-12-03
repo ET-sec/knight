@@ -65,12 +65,15 @@ naming what it still lists.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import threading
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -147,19 +150,28 @@ class DaemonTimeout(DaemonError):
 
 
 class Listed(list):
-    """The container ids one docker ps listed, and `more`: its reply ran past MAX_PS bytes, so the daemon may run others."""
+    """The container ids one docker ps listed, and `more`: its reply ran past MAX_PS bytes, or `held`: a process the docker
+    command line left held its output, so the reply was read in part; either way the daemon may
+    run others."""
 
-    def __init__(self, ids: list[str], more: bool = False) -> None:
+    def __init__(self, ids: list[str], more: bool = False, held: bool = False) -> None:
         super().__init__(ids)
-        self.more = more
+        self.more, self.held = more, held
 
 
 class Labelled(Listed):
     """The container ids one docker ps -a listed, each with its knight.call label in `calls` ("" for none or a malformed one)."""
 
-    def __init__(self, calls: dict[str, str], more: bool = False) -> None:
-        super().__init__(list(calls), more)
+    def __init__(self, calls: dict[str, str], more: bool = False, held: bool = False) -> None:
+        super().__init__(list(calls), more, held)
         self.calls = calls
+
+
+def cut(listing: Listed, what: str) -> str:
+    """Why `listing` may leave out some `what`, in Knight's words: its reply was held, or it ran past MAX_PS bytes."""
+    if listing.held:
+        return f"left a process holding the output of docker ps, so Knight read its listing of {what} in part"
+    return f"listed more {what} than the {MAX_PS} bytes of docker ps Knight reads"
 
 
 class UnconfirmedError(DaemonError):
@@ -471,6 +483,109 @@ def _fed(feed: Feed, pipe: IO[bytes], ended: threading.Event) -> None:
 # The most one read of a handed stdout gives its consumer, the size of the buffer's own reads below.
 HAND_CHUNK = 65536
 
+# How long bounded waits, once its process exited, for the process's stdout and stderr to reach their end.
+# The end comes when every process holding a pipe's write side has closed it. Once the docker command line has
+# exited, what is left in a pipe is at most one pipe buffer, read in milliseconds, so a healthy command never comes near
+# the bound; a child the command left behind (a CLI plugin, a hook) can hold a pipe open for good, and past the bound
+# bounded tells its readers to stop, each closes its own pipe, and StreamsHeld is raised.
+READER_END_SECONDS = 10
+
+# How often a reader looks at its stop event while its pipe gives nothing.
+READ_SLICE_SECONDS = 0.2
+
+# bounded's own clock, taken when the module loads: a test that moves time.monotonic for the code it drives (lab.py's
+# healthcheck count) never has its clock read by the reader bound beside it.
+_clock = time.monotonic
+
+
+class StreamsHeld(DaemonError):
+    """A command exited, but a pipe of its own stayed open past READER_END_SECONDS, or a consumer of its stdout ran past
+    the seconds its timeout had left: bounded told its readers to stop. `stdout` and `stderr` hold what each gave before that,
+    an incomplete stream that must never be parsed as whole; `held` names the pipes that never reached their end, and
+    `consumer` says a consumer was still running.
+
+    A DaemonError, so a docker command of Knight's own that catches one reads it as a daemon that did not answer
+    cleanly; a tool's call turns it into its own record (container._container, run.py's output_held).
+    """
+
+    # Docker's record of a tool's container, when the call that raised this read one (container.Docker.run): Any, since
+    # container.MemoryRecord lives in a module that imports this one.
+    memory: Any = None
+
+    def __init__(self, cmd: list[str], returncode: int, stdout: bytes, stderr: bytes, held: tuple[str, ...], consumer: bool) -> None:
+        self.cmd, self.returncode, self.stdout, self.stderr, self.held, self.consumer = cmd, returncode, stdout, stderr, held, consumer
+        said = []
+        if held:
+            said.append(f"its {' and '.join(held)} stayed open {READER_END_SECONDS} seconds after, held by another process")
+        if consumer:
+            said.append("the reader of its output was still running when its time was spent")
+        # What happened after the exit, which each caller puts after its own name for the command.
+        self.why = f"{'; and '.join(said)}; Knight stopped reading, so what it wrote was read in part"
+        super().__init__(f"the command exited with {returncode}, but {self.why}")
+
+
+class OwnedPipe:
+    """One pipe of a process, for the one thread that reads it: that thread alone reads it and that
+    thread alone closes it, so no thread ever closes a descriptor another may still read, and no read ever lands on a
+    number the kernel gave to the next pipe or socket. Each read waits on the descriptor at most READ_SLICE_SECONDS at
+    a time and gives the end of the stream once the pipe ends or `stop` is set, so the reader sees a stop within one
+    slice; `ended` says the pipe itself gave its end. After `close` every read gives the end and touches nothing.
+
+    A stream with no descriptor (a test's stand-in) cannot be held open by another process and is read as it is.
+    """
+
+    def __init__(self, stream: Any, stop: threading.Event) -> None:
+        self._stream, self._stop = stream, stop
+        self._closed = False
+        self._poll: Any = None
+        self.ended = False
+        # When the reader began a wait on the pipe that has not yet ended, or None while it is not waiting: a reader busy
+        # with work of its own (a consumer inside a model exchange, or sealing a member) is never waiting (held).
+        self.waiting_since: float | None = None
+        try:
+            self._fd: int | None = stream.fileno()
+        except (OSError, ValueError, io.UnsupportedOperation):
+            self._fd = None
+
+    def read(self, n: int | None = HAND_CHUNK) -> bytes:
+        if self._closed:
+            return b""
+        size = HAND_CHUNK if n is None or n < 0 else n
+        if self._fd is None:
+            chunk: bytes = self._stream.read(size)
+            self.ended = not chunk
+            return chunk
+        if self._poll is None:
+            self._poll = select.poll()
+            self._poll.register(self._fd, select.POLLIN)
+        self.waiting_since = _clock()
+        try:
+            while not self.ended and not self._stop.is_set():
+                if self._poll.poll(READ_SLICE_SECONDS * 1000):
+                    chunk = os.read(self._fd, size)
+                    self.ended = not chunk
+                    return chunk
+            return b""
+        finally:
+            self.waiting_since = None
+
+    def held(self) -> bool:
+        """Whether another process holds the pipe: it has not ended, and its reader has waited on it a whole slice with
+        nothing arriving. Once a command exited, what it left in a pipe is there at once, so only a holder makes a wait
+        that long."""
+        since = self.waiting_since
+        return not self.ended and since is not None and _clock() - since >= READ_SLICE_SECONDS
+
+    def close(self) -> None:
+        """Close the pipe; called by its reader alone, once it has read its last."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stream.close()
+        except (OSError, ValueError):
+            pass
+
 
 class Handed:
     """A process's stdout as bounded hands it to a consumer: reads of at most HAND_CHUNK bytes, and never more than
@@ -550,7 +665,14 @@ def bounded(
     limits[0] bytes in all, from the thread that would have filled the buffer; the result's stdout is then empty. The
     limit and `over` hold as they do for the buffer, whatever the consumer reads, and what it raises is raised here
     once the process has ended. With no consumer stdout is kept as before.
+
+    Once the process exited, its pipes get READER_END_SECONDS to reach their end, and a consumer still working on what
+    it read gets what the timeout had left. Past either, the readers are told to stop and StreamsHeld is raised with the
+    exit code and what was read: a pipe that another process holds never holds the call. Each reader
+    owns its pipe and closes it itself, so bounded never closes a descriptor a reader may still read.
+    What a consumer raised is raised only when nothing was held.
     """
+    started = _clock()
     if feed is None:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     else:
@@ -564,43 +686,96 @@ def bounded(
             killed.set()
             over(proc)
 
-    def read(stream: Any, limit: int, out: bytearray) -> None:
-        while chunk := stream.read(HAND_CHUNK):
-            room = limit - len(out)
-            if room > 0:
-                out.extend(chunk[:room])
-            if len(chunk) > room:
-                cut()
+    def read(stream: OwnedPipe, limit: int, out: bytearray) -> None:
+        try:
+            while chunk := stream.read(HAND_CHUNK):
+                room = limit - len(out)
+                if room > 0:
+                    out.extend(chunk[:room])
+                if len(chunk) > room:
+                    cut()
+        finally:
+            # The reader owns its pipe and closes it itself: bounded never closes either one.
+            stream.close()
 
     raised: list[Exception] = []
 
-    def handed(stream: Any, limit: int, consumer: Consumer) -> None:
+    def handed(stream: OwnedPipe, limit: int, consumer: Consumer) -> None:
         try:
             hand(stream, limit, cut, consumer)
         except Exception as exc:  # noqa: BLE001 - held on the reader's thread and raised by bounded once the process ended
             raised.append(exc)
+        finally:
+            stream.close()
 
     out, err = bytearray(), bytearray()
-    stdout = threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True) if consume is None else threading.Thread(target=handed, args=(proc.stdout, limits[0], consume), daemon=True)
-    readers = [stdout, threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
-    for r in readers:
-        r.start()
-    if feeder is not None:
-        feeder.start()
+    stop = threading.Event()
+    pipes = (OwnedPipe(proc.stdout, stop), OwnedPipe(proc.stderr, stop))
+    stdout = threading.Thread(target=read, args=(pipes[0], limits[0], out), daemon=True) if consume is None else threading.Thread(target=handed, args=(pipes[0], limits[0], consume), daemon=True)
+    readers = [stdout, threading.Thread(target=read, args=(pipes[1], limits[1], err), daemon=True)]
+    started_readers = 0
+    try:
+        for r in readers:
+            r.start()
+            started_readers += 1
+        if feeder is not None:
+            feeder.start()
+    except RuntimeError:
+        # The host gave no thread: the readers that started are told to stop and close their own
+        # pipes, a pipe no thread ever read is closed here, since no thread can read it, and the command is killed.
+        stop.set()
+        for p in pipes[started_readers:]:
+            p.close()
+        proc.kill()
+        raise
     try:
         code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
+        # The readers are told to stop too, so a child the kill missed that holds a pipe never keeps two of them polling;
+        # each closes its own pipe within one slice. No caller reads output from this exception.
+        stop.set()
         raise
     finally:
         ended.set()
         if feeder is not None:
             feeder.join(FEED_JOIN_SECONDS)
-    for r in readers:
-        r.join()
+    # The pipes get READER_END_SECONDS from the exit to reach their end; a consumer still working on what it read gets
+    # what the timeout had left, never less than that bound.
+    # A pipe is held only when its reader waits on it with nothing arriving (OwnedPipe.held); a reader busy with its own
+    # work past the bound is the consumer's, which gets what the timeout left.
+    exited = _clock()
+
+    def held_now() -> tuple[str, ...]:
+        # Only stdout with a consumer is judged by its reader's waits; stderr, and stdout with no consumer, are held
+        # when they have not ended, so a holder that trickles a byte per slice still ends the call.
+        return tuple(name for name, p in zip(("stdout", "stderr"), pipes, strict=True) if (p.held() if p is pipes[0] and consume is not None else not p.ended))
+
+    _join(readers, exited + READER_END_SECONDS, lambda: all(p.ended for p in pipes))
+    held = held_now()
+    if not held:
+        _join(readers, max(exited + READER_END_SECONDS, started + timeout), lambda: bool(held_now()))
+        held = held_now()
+    running = any(r.is_alive() for r in readers)
+    if held or running:
+        # Told to stop, each reader closes its own pipe within one slice. A consumer busy with work of its own is left, a
+        # daemon thread holding only its own pipe, which it closes once it returns; bounded closes nothing.
+        stop.set()
+        _join(readers, _clock() + 2 * READ_SLICE_SECONDS, lambda: False)
+        raise StreamsHeld(cmd, code, bytes(out), bytes(err), held, running and not held)
     if raised:
         raise raised[0]
     return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
+
+
+def _join(threads: list[threading.Thread], until: float, enough: Callable[[], bool]) -> None:
+    """Join `threads` until each has ended, `enough` says so, or the monotonic time `until` has passed."""
+    for t in threads:
+        while t.is_alive() and not enough():
+            left = until - _clock()
+            if left <= 0:
+                return
+            t.join(min(left, READ_SLICE_SECONDS))
 
 
 def reason(proc: subprocess.CompletedProcess[bytes], command: str) -> str:
@@ -658,21 +833,21 @@ def labelled(daemon: Daemon, *filters: str) -> Labelled:
 
 
 def _labelled(daemon: Daemon, args: list[str]) -> Labelled:
-    words, more = _words(daemon, args)
+    words, more, held = _words(daemon, args)
     calls: dict[str, str] = {}
     for word in words:
         cid, _, call = word.partition("=")
         if CONTAINER_ID.fullmatch(cid):
             calls[cid] = call if CALL_ID.fullmatch(call) else ""
-    return Labelled(calls, more)
+    return Labelled(calls, more, held)
 
 
 def _listed(daemon: Daemon, args: list[str]) -> Listed:
-    words, more = _words(daemon, args)
-    return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more)
+    words, more, held = _words(daemon, args)
+    return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more, held)
 
 
-def _words(daemon: Daemon, args: list[str]) -> tuple[list[str], bool]:
+def _words(daemon: Daemon, args: list[str]) -> tuple[list[str], bool, bool]:
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     # The cap bounds what Knight reads from the docker command line, not what that command line reads: docker ps
     # decodes the daemon's whole reply before it prints a line, for up to PS_SECONDS.
@@ -680,16 +855,24 @@ def _words(daemon: Daemon, args: list[str]) -> tuple[list[str], bool]:
         proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise DaemonError(f"{where} did not answer: docker ps did not finish in {PS_SECONDS} seconds") from exc
+    except StreamsHeld as exc:
+        if exc.returncode != 0:
+            raise DaemonError(f"{where} did not answer cleanly: docker ps exited with {exc.returncode}, but {exc.why}") from exc
+        # docker ps exited 0 and a process it left held a pipe: what it read is a reply cut short, acted on in part and
+        # never in none, so the caller kills those ids and lists again.
+        proc, held = subprocess.CompletedProcess(exc.cmd, 0, exc.stdout, exc.stderr), True
     except OSError as exc:
         raise DaemonError(f"{where} did not answer: {exc}") from exc
-    more = len(proc.stdout) > MAX_PS
+    else:
+        held = False
+    more = held or len(proc.stdout) > MAX_PS
     if proc.returncode != 0 and not more:
         raise DaemonError(f"{where} did not answer: {reason(proc, 'docker ps')}")
     text = proc.stdout[:MAX_PS].decode("utf-8", "replace")
     words = text.split()
     if more and words and not text[-1].isspace():
         words.pop()
-    return words, more
+    return words, more, held
 
 
 def named(ids: list[str]) -> str:
@@ -711,6 +894,10 @@ def failure(daemon: Daemon, *args: str) -> str | None:
         proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_REPLY + 1, MAX_REPLY + 1), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired:
         return f"{command} did not finish in {PS_SECONDS} seconds"
+    except StreamsHeld as exc:
+        # Its exit is the docker command line's own, so one that exited 0 did its work; the holder is a child it
+        # left. One that failed is a failure the caller's listing confirms.
+        return None if exc.returncode == 0 else f"{command} exited with {exc.returncode}, but {exc.why}"
     except OSError as exc:
         return str(exc)
     if len(proc.stdout) > MAX_REPLY or len(proc.stderr) > MAX_REPLY:

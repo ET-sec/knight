@@ -4106,3 +4106,24 @@ def test_a_detached_censys_lookup_keeps_its_key_out_of_queue_db_and_the_journal(
         assert canary not in repr(rec.msg) and canary not in str(rec.exc_text), rec
         assert canary not in repr(rec.exc_info), rec
     assert canary not in caplog.text
+
+
+def test_a_death_told_after_the_batch_ended_marks_no_later_batch(monkeypatch, signed):
+    # A worker settle gave up on can die after its batch's finally ran; the pump's dead hook then
+    # added the batch to _pausing after the finally had cleared it, holding every later batch of the engagement. Failed
+    # before the fix: _pausing kept the late mark.
+    kf.scheduler_slots(4)
+    stub(monkeypatch, Starts())
+    hooks: list = []
+    real = dispatch.execute_many
+
+    def execute_many(*args: Any, **kwargs: Any) -> Any:
+        hooks.append(kwargs["on_died"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+    with kf.running() as daemon:
+        submitted(signed, [call("a0.lab.test", rank=1)], workers=1, per_target=1)
+        wait_for(lambda: bool(hooks) and daemon.pump.running is None and not daemon.pump._live, seconds=10, what="the batch to end")
+        hooks[0]("a worker raised SchedError")
+        assert daemon.pump._pausing == set()

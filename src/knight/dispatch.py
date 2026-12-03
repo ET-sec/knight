@@ -147,11 +147,13 @@ machines pull jobs from one Postgres queue ordered by priority
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import re
 import threading
 from collections import defaultdict
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -214,6 +216,117 @@ def _said(name: str, exc: BaseException) -> str:
         return name
 
 
+# How long past the engagement window's end settle waits for a worker still running a call.
+# Every hard deadline is at or before the window end, and the waits after a hard deadline come to about 180 seconds
+# (docker kill and ps, rm, the holder, the guard's removal and ps, one chain append), so 300 covers them with room. A
+# window that has already ended gives the same grace from the moment settle begins, so its calls, refused at once, are
+# never cut short.
+SETTLE_GRACE_SECONDS = 300
+# How often settle looks at the clock while it waits.
+SETTLE_SLICE_SECONDS = 1.0
+
+
+def _wall() -> datetime:
+    """Settle's own clock, the wall clock: never the credential's, which a test moves for the calls it drives, so the
+    wait beside them never reads it (golden chain stamps stay as they were)."""
+    return datetime.now(UTC)
+# Why the dispatcher stopped when a worker did not end by settle_by, and the first words of that worker's call's reason.
+UNSETTLED = "a worker did not end by"
+
+
+def settle_deadline(verified_scope: dict[str, Any]) -> datetime:
+    """The time settle waits for the run's workers until: the scope's window end plus SETTLE_GRACE_SECONDS, or that grace
+    from now when the scope names no end Knight can read, an end with no zone included, so a
+    command path never waits with no bound. Every command path that runs calls hands it to execute_many."""
+    end = credential.window_end(verified_scope)
+    if end is None or end.tzinfo is None:
+        end = _wall()
+    return end + timedelta(seconds=SETTLE_GRACE_SECONDS)
+
+
+def _settle_until(settle_by: datetime | None) -> datetime | None:
+    """When settle stops waiting: `settle_by`, or SETTLE_GRACE_SECONDS from now when that is later; None for none."""
+    return None if settle_by is None else max(settle_by, _wall() + timedelta(seconds=SETTLE_GRACE_SECONDS))
+
+
+def _waited(begun: list[threading.Event], until: datetime | None) -> bool:
+    """Wait for every worker in `begun`, until `until` when one is given, looking at the clock each
+    SETTLE_SLICE_SECONDS; whether they all finished."""
+    for done in begun:
+        while not done.is_set():
+            if until is None:
+                done.wait()
+                continue
+            left = (until - _wall()).total_seconds()
+            if left <= 0:
+                return False
+            done.wait(min(left, SETTLE_SLICE_SECONDS))
+    return True
+
+
+def _unsettled(until: datetime, running: set[int], calls: list[dict[str, Any]]) -> tuple[str, dict[int, run.Result]]:
+    """Why the run stops when a worker did not end by `until`, and the answer to each call still `running`: failed,
+    infra_transient, its start left open for a halt or knight reconcile."""
+    why = f"{UNSETTLED} {until.strftime('%Y-%m-%dT%H:%M:%SZ')}, the window end plus {SETTLE_GRACE_SECONDS} seconds"
+    said = f"{why}; this call was still running, so its start stays open for a halt or knight reconcile"
+    return why, {n: run.Result("failed", dict(calls[n]), reasons=[said], failure_class=failure.INFRA_TRANSIENT) for n in sorted(running)}
+
+
+def _give_up(until: datetime, guard: threading.Lock, state: tuple[set[int], list[dict[str, Any]], list[Any], set[int]],
+             stops: tuple[list[str], list[str]], on_died: Callable[[str], None] | None) -> None:
+    """A worker did not end by `until`: under `guard`, the run's stop and the dispatcher's death say why (`stops`), and
+    each call still running (`state`: the running places, the calls, the results, the places given up on) is answered
+    as _unsettled says and marked given up, so its worker, should it return, touches nothing; then
+    `on_died` is told, as of a worker's death."""
+    running, calls, results, gave_up = state
+    with guard:
+        why, late = _unsettled(until, running, calls)
+        stops[0].append(f"run stopped: {why}")
+        stops[1].append(why)
+        for n, answer in late.items():
+            results[n] = answer
+        gave_up.update(late)
+        gave_up.add(GIVEN_UP)
+    if on_died is not None:
+        with contextlib.suppress(Exception):
+            on_died(why)
+
+
+# In the gave-up set, the mark that settle gave the whole run up: no place of a call is negative.
+GIVEN_UP = -1
+
+
+def _kept(guard: threading.Lock, state: tuple[set[int], set[int], list[Any]], n: int, result: Any) -> bool:
+    """A worker's answer to call `n`, under `guard`: taken unless settle gave up on `n` or on the run, else dropped, so
+    the given-up answer stands and the worker touches nothing more; whether it
+    was taken."""
+    running, gave_up, results = state
+    with guard:
+        running.discard(n)
+        if n in gave_up or GIVEN_UP in gave_up:
+            return False
+        results[n] = result
+        return True
+
+
+def _answered(guard: threading.Lock, gave_up: set[int], hooks: tuple[Any, Any, Any], lane: str, n: int, result: Any) -> None:
+    """After a worker's answer was taken: the lane stop when it asks one, the pause count and the caller's on_result, in
+    that order, each only while settle has not given the run up, asked under `guard` before each, since a worker can
+    block in one past the bound. A hook given as None is skipped."""
+    stop_lane, pause_if_due, on_result = hooks
+
+    def live() -> bool:
+        with guard:
+            return GIVEN_UP not in gave_up
+
+    if stop_lane is not None and result.stop_lane and live():
+        stop_lane(lane, n, result)
+    if pause_if_due is not None and live():
+        pause_if_due(n, result)
+    if on_result is not None and live():
+        on_result(n, result)
+
+
 class Results(list):
     """The results, in the order the calls were given, and `paused`: why the run paused, or None."""
 
@@ -251,6 +364,7 @@ def execute_many(
     on_died: Callable[[str], None] | None = None,
     lane_stop: Callable[[str], str | None] | None = None,
     on_lane_stop: Callable[[str, str], None] | None = None,
+    settle_by: datetime | None = None,
 ) -> Results:
     """Run the calls, in priority order unless `pick` is given, when the caller chooses which call each worker takes
     next; results come back in the order the calls were given.
@@ -266,6 +380,9 @@ def execute_many(
     names the place of the call each worker takes next in place of the rank order, or None to take no more (module
     docstring). `on_died` is told why each worker that dies died. `lane_stop` and `on_lane_stop` carry a lane stop between
     the caller's batches (module docstring). With all eight None the run is the one it always was.
+
+    `settle_by` (settle_deadline) bounds the wait for the workers (settle); every command path passes it, and only
+    tests call without it.
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
@@ -304,6 +421,7 @@ def execute_many(
         prover.wait = cred.wait
         prover.ended = cred.ended
 
+    running, gave_up = set[int](), set[int]()  # the places a worker runs now, and those settle gave up on, under the guard
     def run_stopped() -> str | None:
         with guard:
             if interrupted or paused:
@@ -555,32 +673,33 @@ def execute_many(
                 # The caller's stop for the lane, outside the guard, since the caller takes its own lock to read it.
                 why, mark = lane_stop(lane), "lane_stopped"
             if why is not None:
-                answer = results[n] = refused(calls[n], why, **{mark: True})
-                if on_result is not None:
-                    on_result(n, answer)
+                answer = refused(calls[n], why, **{mark: True})
+                if not _kept(guard, (running, gave_up, results), n, answer):
+                    return
+                _answered(guard, gave_up, (None, None, on_result), lane, n, answer)
                 continue
+            with guard:
+                running.add(n)
             result = one(calls[n], call_ids[n] if call_ids is not None else None)
-            results[n] = result
-            if result.stop_lane:
-                stop_lane(lane, n, result)
-            pause_if_due(n, result)
-            if on_result is not None:
-                on_result(n, result)
+            if not _kept(guard, (running, gave_up, results), n, result):
+                return
+            _answered(guard, gave_up, (stop_lane, pause_if_due, on_result), lane, n, result)
 
     def settle(begun: list[threading.Event]) -> None:
-        """Wait for every worker in `begun` to finish. The interrupt reaches the main thread alone, waiting here; the
-        workers are daemon threads, which the process's end would stop with no `finally` run. So an interrupt sets
-        the run stop, waits for every worker to finish its call, guard removal and outcome included, and goes on. A
-        second interrupt ends the wait."""
+        """Wait for every worker in `begun`, until settle_by at most (_settle_until). The interrupt reaches the main thread
+        alone, waiting here: it sets the run stop and waits for every worker to finish its call, guard removal and outcome
+        included, since daemon threads run no `finally` at exit. A second interrupt ends the wait. Past the bound: _give_up."""
+        until, late = _settle_until(settle_by), False
         try:
-            for done in begun:
-                done.wait()
+            late = not _waited(begun, until)
         except KeyboardInterrupt as exc:
             with guard:
                 interrupted.append(f"{INTERRUPTED} by {exc}" if str(exc) else INTERRUPTED)
-            for done in begun:
-                done.wait()
+            late = not _waited(begun, until)
             raise
+        finally:
+            if late and until is not None:
+                _give_up(until, guard, (running, calls, results, gave_up), (interrupted, died), on_died)
 
     def drain() -> None:
         # Each worker says when it is done. Thread.join is not used: an interrupt that lands in a join marks the

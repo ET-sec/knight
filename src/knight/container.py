@@ -307,6 +307,10 @@ class RunError(Exception):
     # The call's egress proxy report, as `broker` is the broker's; None when the call had no proxy or its report was
     # not read.
     egress: proxies.Report | None = None
+    # Set by _container when the tool exited but a pipe of its stayed open past daemons.READER_END_SECONDS, or its
+    # consumer ran past its time: the exit code, which pipes, and what was read, which is incomplete and never parsed.
+    # run.py records the call as output_held.
+    held: daemons.StreamsHeld | None = None
 
 
 class SeccompError(RunError):
@@ -1416,6 +1420,11 @@ def _container(
             daemons.hand(io.BytesIO(proc.stdout), (MAX_OUTPUT if cap is None else cap) + 1, lambda: None, consume)
             proc = subprocess.CompletedProcess(proc.args, proc.returncode, b"", proc.stderr)
         return proc
+    except daemons.StreamsHeld as exc:
+        # The tool exited; what held its pipe is a process the docker command line left, never the tool's container.
+        error = RunError(f"the tool exited with {exc.returncode}, but {exc.why}")
+        error.held = exc
+        raise error from exc
     except subprocess.TimeoutExpired as exc:
         left = kill(name)
         if left is None:
@@ -1446,6 +1455,8 @@ def ended(
             # even when a guard or holder left standing turns the close into an UnstoppedError: run._execute files
             # infra_fatal on exc.fatal alone, and a fresh UnstoppedError would otherwise drop the mark.
             unstopped.fatal = getattr(failed, "fatal", False)
+            # A tool whose pipe was held stays output_held, with its exit code and what was read, when its guard is left too.
+            unstopped.held = getattr(failed, "held", None)
             raise unstopped from cause
         if why:
             return Outcome(stopped=f"{why}; {left}", guarded=True, unstopped=True)
@@ -2169,6 +2180,12 @@ class Docker:
                         # its start stage unless this is a name lookup's container, which runs before the call commits.
                         with observe.stage("start") if isolation.mode != RESOLVE else contextlib.nullcontext(), observe.in_flight("docker run"):
                             proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env(), cap=keep, feed=feed, consume=consume)
+                    except RunError as exc:
+                        if exc.held is not None:
+                            # A tool that exited with its pipe held: Docker's record of it is read before the removal too,
+                            # so the call can be filed as a memory kill first.
+                            exc.held.memory = self._memory(name, exc.held.returncode)
+                        raise
                     finally:
                         if ran:
                             ran()
@@ -2252,7 +2269,6 @@ class Docker:
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         filters = _labelled(engagement, lane)
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
-        cut = f"listed more running containers than the {daemons.MAX_PS} bytes of docker ps Knight reads"
         listing = daemons.running(self.daemon, *filters)
         lists, rounds = 1, 0
         killed: list[str] = []
@@ -2283,7 +2299,7 @@ class Docker:
                 listing = daemons.running(self.daemon, *filters)
             except daemons.DaemonError as exc:
                 failures = {**refused, **doubt}
-                said = f"did not kill {daemons.named(list(failures))}: {next(iter(failures.values()))}; listing them again: {exc}" if failures else f"{cut}, and listing them again failed: {exc}"
+                said = f"did not kill {daemons.named(list(failures))}: {next(iter(failures.values()))}; listing them again: {exc}" if failures else f"{daemons.cut(listing, 'running containers')}, and listing them again failed: {exc}"
                 raise daemons.UnconfirmedError(f"{where} {said}", killed, list(failures)[: daemons.MAX_IDS]) from exc
             lists += 1
             for cid in list(doubt):
@@ -2305,6 +2321,7 @@ class Docker:
         if others:
             said.append(f"still listed {daemons.named(others)}")
         if listing.more:
+            cut = daemons.cut(listing, "running containers")
             said.append(cut if listing else f"{cut}, with no container id in what it read")
         left = [*failures, *others]
         raise daemons.UnconfirmedError(
@@ -2336,14 +2353,14 @@ class Docker:
             again = daemons.created(self.daemon, *filters)
         except daemons.DaemonError as exc:
             if listing.more:
-                said.append(f"listed more created containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+                said.append(daemons.cut(listing, "created containers"))
             raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}; listing them again: {exc}", removed, list(failures)[: daemons.MAX_IDS]) from exc
         if not again and not again.more:
             return removed
         if again:
             said.append(f"still listed {daemons.named(list(again))} as created after docker rm -f")
         if again.more:
-            said.append(f"listed more created containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+            said.append(daemons.cut(again, "created containers"))
         raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}", [cid for cid in removed if cid not in again], list(again)[: daemons.MAX_IDS])
 
 
@@ -2416,7 +2433,7 @@ class Docker:
         gone += [cid for cid in issued if cid not in listing and cid not in gone]
         if not listing and not listing.more:
             return gone
-        said = f"still listed {daemons.named(list(listing))} of call {call_id} after {daemons.ROUNDS} rounds of docker rm -f" if listing else f"listed more containers of call {call_id} than the {daemons.MAX_PS} bytes of docker ps Knight reads"
+        said = f"still listed {daemons.named(list(listing))} of call {call_id} after {daemons.ROUNDS} rounds of docker rm -f" if listing else daemons.cut(listing, f"containers of call {call_id}")
         raise unconfirmed(said + (f": {failed}" if failed else ""), list(listing))
 
 

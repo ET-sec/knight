@@ -5900,7 +5900,8 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
     # Held to the code: the words are run.py's own, and no new failure word joined the lists.
     assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
     assert run.TOKEN_WHOLE != run.TOKEN_TAIL
-    assert len(run.FAILURES) == 11 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+    # There is also output_held, a held pipe, which has nothing to do with a token's tail.
+    assert len(run.FAILURES) == 12 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
 
 
 def test_the_token_slot_row_says_the_stdin_token_container_runs_with_swap_and_core_dumps_off() -> None:
@@ -7233,3 +7234,28 @@ def test_limitations_says_a_garak_record_filed_before_the_suffix_field_stops_the
     assert "parsers.check_records(parser, kept)" in inspect.getsource(graph._channel)
     assert "graph.build(" in inspect.getsource(cli._graph)
     assert "g = graph.build(engagement, lanes=None)" in inspect.getsource(plan.make)
+
+
+def test_the_held_pipe_row_names_the_bound_and_the_record_the_run_loop_writes() -> None:
+    # The row says what a pipe held past daemons.READER_END_SECONDS does to a call, in the words and
+    # values the code uses.
+    from knight import daemons, run
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "ends the call incomplete")
+    assert f"`daemons.READER_END_SECONDS` ({daemons.READER_END_SECONDS})" in effect
+    for phrase in (f"`failure: {run.OUTPUT_HELD}`", "class `infra_transient`", "`output: incomplete`", "never parsed", "keeps no member",
+                   "a call with a stdin credential keeps nothing it wrote", "files such a call as halted first when its tool was killed (exit 137)",
+                   "is not a held pipe"):
+        assert phrase in effect, phrase
+    assert run.OUTPUT_HELD in run.FAILURES
+
+
+def test_the_settle_row_names_the_grace_and_the_answer_the_dispatcher_gives() -> None:
+    # The row's numbers and words are dispatch's own.
+    from knight import dispatch
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "is given up at the window end plus")
+    assert f"`dispatch.SETTLE_GRACE_SECONDS` ({dispatch.SETTLE_GRACE_SECONDS})" in effect
+    for phrase in ("class `infra_transient`", "`knight reconcile`", "answered not run", "`knight run`, `knight verify`, `knight ci` or `knightd`"):
+        assert phrase in effect, phrase
+    assert "its start stays open for a halt or knight reconcile" in dispatch._unsettled(dispatch.credential._now(), {0}, [{}])[1][0].reasons[0]

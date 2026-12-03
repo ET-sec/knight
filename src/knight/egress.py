@@ -843,6 +843,9 @@ class Handle:
         self._refusal_cap = REFUSAL_CAP + BACKLOG + 1
         self._lock = threading.Lock()
         self._settled = threading.Event()
+        # Set by _finish once its joins are done: each reader then stops within one slice and closes its own pipe.
+        # No other thread closes a pipe a reader may still read.
+        self._stop = threading.Event()
         self._ready = self._done = self._garbled = self._eof = False
         self._error: str | None = None
         self._exchanges = 0
@@ -865,8 +868,22 @@ class Handle:
         return f"Handle({self.name}, for {self.host})"
 
     def _begin(self) -> None:
-        self._out.start()
-        self._err.start()
+        try:
+            self._out.start()
+            self._err.start()
+        except RuntimeError as exc:
+            # The host gave no thread: a reader that started is told to stop and closes its own
+            # pipe, and the process and its container are killed before the error goes up.
+            self._stop.set()
+            # A pipe whose reader never started is read by no thread, so it is closed here.
+            for reader, pipe in ((self._out, self._proc.stdout), (self._err, self._proc.stderr)):
+                if reader.ident is None and pipe is not None:
+                    pipe.close()
+            self._proc.kill()
+            # The kill's answer is kept, so a container the daemon did not confirm gone keeps the call's start open, as on
+            # every other way start fails.
+            left = self._kill_once()
+            raise ProxyError(f"the egress proxy for {self.host} could not start a reader thread ({exc}), so it was killed{_still(left, self.name)}", left=left) from exc
 
     @property
     def ready(self) -> bool:
@@ -875,12 +892,11 @@ class Handle:
             return self._ready
 
     def _read_out(self) -> None:
-        pipe = self._proc.stdout
-        assert pipe is not None
-        fd = pipe.fileno()
+        assert self._proc.stdout is not None
+        pipe = daemons.OwnedPipe(self._proc.stdout, self._stop)
         partial = bytearray()
         try:
-            while chunk := os.read(fd, READ_CHUNK):
+            while chunk := pipe.read(READ_CHUNK):
                 if self._garbled:
                     continue  # read to the end and dropped, so the docker command line never blocks on its output
                 partial += chunk
@@ -899,6 +915,7 @@ class Handle:
         except OSError:
             pass
         finally:
+            pipe.close()
             if partial and not self._garbled:
                 self._garble()  # a frame cut short by the end of the output is no frame the proxy writes
             with self._lock:
@@ -1017,14 +1034,15 @@ class Handle:
 
     def _drop_err(self) -> None:
         """Read standard error to its end and keep none of it: it is the docker command line's or the container's."""
-        pipe = self._proc.stderr
-        assert pipe is not None
-        fd = pipe.fileno()
+        assert self._proc.stderr is not None
+        pipe = daemons.OwnedPipe(self._proc.stderr, self._stop)
         try:
-            while os.read(fd, READ_CHUNK):
+            while pipe.read(READ_CHUNK):
                 pass
         except OSError:
             pass
+        finally:
+            pipe.close()
 
     def _kill_once(self) -> str | None:
         """Kill the proxy by name once, and give the same answer to every later ask."""
@@ -1061,9 +1079,11 @@ class Handle:
                 pass
         self._out.join(KILL_SECONDS)
         self._err.join(KILL_SECONDS)
-        for pipe in (self._proc.stdout, self._proc.stderr):
-            if pipe is not None:
-                pipe.close()
+        # A reader still on its pipe (one a process the docker command line left still holds) is told to stop and closes
+        # its own pipe within one slice; one busy past that is left, holding only its own pipe.
+        self._stop.set()
+        self._out.join(2 * daemons.READ_SLICE_SECONDS)
+        self._err.join(2 * daemons.READ_SLICE_SECONDS)
         return left
 
     def close(self, seconds: float = CLOSE_SECONDS) -> Report:

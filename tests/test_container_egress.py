@@ -1122,3 +1122,107 @@ def test_it_is_mounted_read_only(cli):
 def test_container_argv_refuses_a_trust_path_its_mount_cannot_name_whole(trust):
     with pytest.raises(container.RunError, match=r"^a proxied call's trust file is mounted from an absolute path of letters"):
         container.container_argv(UNWRAPPED, ARGV, f"container:{GUARD_NAME}", NAME, "r1", "lab-001", "scout", "knight-nmap:test", daemon=daemons.lanes(), trust=trust)
+
+
+# --- No thread closes a descriptor another thread may still read. The proxy's two readers read their
+# pipes by number; Handle._finish joined them for a bound and then closed both pipes, so a reader still alive could read
+# the number the kernel gave the next pipe and eat its bytes. Each reader now owns its pipe and closes it itself, and
+# _finish only tells it to stop. The test below failed before the fix: the held proxy's readers read the new pipes.
+
+
+def held_reader_reuse(tmp_path, monkeypatch, module, make) -> None:
+    """Run a process whose stdout and stderr a child holds past `module`'s Handle._finish; once it returns, open new
+    pipes so the kernel hands out the numbers the old ones had, make the child write to the old pipes, and check that
+    each new pipe's bytes arrive whole at its own reader and no old reader read them."""
+    import os as _os
+    import select
+    import signal
+    import time
+
+    monkeypatch.setattr(module, "_kill", lambda daemon, name: None)
+    monkeypatch.setattr(module, "KILL_SECONDS", 1)
+    go, pid = tmp_path / "go", tmp_path / "held.pid"
+    _os.mkfifo(go)
+    script = f"(read _ < {go}; printf x; printf y >&2; sleep 30) & echo $! > {pid}; cat > /dev/null"
+    proc = subprocess.Popen(["/bin/sh", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    pipes: list[tuple[int, int]] = []
+    try:
+        handle = make(proc)
+        handle._begin()
+        old = {proc.stdout.fileno(), proc.stderr.fileno()}
+        time.sleep(0.3)
+        handle._finish(0.5)
+        # The old readers have ended and closed their own pipes, so the kernel can hand their numbers out again:
+        # the test proves a new pipe took one, never passing by luck on a slow host.
+        for reader in (handle._out, handle._err):
+            reader.join(2)
+        assert not handle._out.is_alive() and not handle._err.is_alive(), "an old reader is still alive after _finish"
+        pipes = [_os.pipe() for _ in range(8)]
+        assert old & {n for pair in pipes for n in pair}, "no new pipe took a number the old pipes gave up"
+        # The child writes to the old pipes now: a reader still on an old number loops to the new pipe that took it.
+        fd = _os.open(go, _os.O_WRONLY)
+        _os.write(fd, b"\n")
+        _os.close(fd)
+        time.sleep(0.5)
+        for _r, w in pipes:
+            _os.write(w, b"new bytes for the new pipe")
+        time.sleep(0.3)
+        for r, _w in pipes:
+            ready, _, _ = select.select([r], [], [], 1)
+            assert ready and _os.read(r, 100) == b"new bytes for the new pipe", "an old reader read a new pipe's bytes"
+    finally:
+        for r, w in pipes:
+            _os.close(r)
+            _os.close(w)
+        if pid.exists():
+            try:
+                _os.kill(int(pid.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+        proc.kill()
+        proc.wait()
+
+
+def test_the_proxys_readers_own_their_pipes_and_never_read_a_number_a_new_pipe_took(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    held_reader_reuse(tmp_path, monkeypatch, egress, lambda proc: egress.Handle(proc, "held-egress", daemons.lanes(), SimpleNamespace(host="h")))
+
+
+def test_the_brokers_readers_own_their_pipes_and_never_read_a_number_a_new_pipe_took(tmp_path, monkeypatch):
+    # broker.py had the same readers and the same close in its _finish.
+    from types import SimpleNamespace
+
+    spec = SimpleNamespace(key_id="k", max_requests=1)
+    held_reader_reuse(tmp_path, monkeypatch, kbroker, lambda proc: kbroker.Handle(proc, "held-broker", daemons.lanes(), spec))
+
+
+@pytest.mark.parametrize("module", ["egress", "broker"])
+def test_a_handle_whose_reader_cannot_start_stops_the_other_and_kills_its_process_and_container(monkeypatch, module):
+    # _begin's second start raised and the proxy or broker ran on with no kill.
+    import threading
+    from types import SimpleNamespace
+
+    from test_daemons import _second_start_fails
+
+    mod = egress if module == "egress" else kbroker
+    killed: list = []
+    # The kill's answer is kept; here the daemon does not confirm it, so the error says what may run.
+    monkeypatch.setattr(mod, "_kill", lambda daemon, name: killed.append(name) or "docker kill did not finish in 10 seconds")
+    proc = subprocess.Popen(["/bin/sh", "-c", "exec sleep 30"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    spec = SimpleNamespace(host="h", key_id="k", max_requests=1)
+    handle = egress.Handle(proc, "late-egress", daemons.lanes(), spec) if module == "egress" else kbroker.Handle(proc, "late-broker", daemons.lanes(), spec)
+    calls = _second_start_fails(monkeypatch)
+    error = egress.ProxyError if module == "egress" else kbroker.BrokerError
+    try:
+        with pytest.raises(error, match="could not start a reader thread") as raised:
+            handle._begin()
+        # The Handle's own error, from the RuntimeError, with `left` set, so the call keeps its start open.
+        assert isinstance(raised.value.__cause__, RuntimeError) and raised.value.left == "docker kill did not finish in 10 seconds"
+        assert proc.wait(timeout=5) is not None and killed == [handle.name]
+        calls[0].join(5)
+        assert not calls[0].is_alive() and proc.stdout.closed and proc.stderr.closed
+    finally:
+        proc.kill()
+        proc.wait()
+    assert isinstance(calls[0], threading.Thread)

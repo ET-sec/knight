@@ -27,12 +27,14 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
 from opabin import needs_opa
 
 import childenv
+import conftest
 import dockerargv
 import dockerinfo
 import fakebackend
@@ -1178,3 +1180,457 @@ def test_a_timed_out_call_whose_pipes_a_child_holds_open_never_keeps_python_from
         except ProcessLookupError:
             pass
         proc.wait()
+
+
+# --- The reader join: once a command exits, bounded waits READER_END_SECONDS for its pipes to end. A
+# process the command left behind can hold a pipe open; past the bound bounded stops its readers, each of which closes its own pipe, and
+# raises StreamsHeld with what was read. Each test below hung or failed before the bound: bounded joined its readers
+# with no time limit.
+
+
+def _held(tmp_path, script: str, timeout: float = 30, **kwargs):
+    """Run bounded on `script` in a thread joined for 20 s; the pid file names the process left holding a pipe, which
+    is killed after. Returns what bounded returned or raised, and the seconds it took."""
+    pid_file = tmp_path / "held.pid"
+    got: dict = {}
+
+    def run() -> None:
+        started = time.monotonic()
+        try:
+            got["value"] = daemons.bounded(["/bin/sh", "-c", script.replace("PIDFILE", str(pid_file))], timeout, (100, 100), lambda p: None, None, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - the test reads what was raised
+            got["value"] = exc
+        got["seconds"] = time.monotonic() - started
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        thread.join(20)
+        assert not thread.is_alive(), "bounded did not return after its command exited, while another process held its pipe"
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+        thread.join(5)
+    return got["value"], got["seconds"]
+
+
+def test_a_pipe_another_process_holds_after_the_command_exits_is_closed_at_the_bound(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1, raising=False)
+    value, seconds = _held(tmp_path, "sleep 30 & echo $! > PIDFILE; printf out; printf err >&2; exit 3")
+    assert isinstance(value, daemons.StreamsHeld)
+    # The exit code, what each pipe gave before the bound, and which pipes stayed open are kept.
+    assert (value.returncode, value.stdout, value.stderr, value.held) == (3, b"out", b"err", ("stdout", "stderr"))
+    assert "exited with 3" in str(value) and "stdout and stderr" in str(value)
+    assert 1 <= seconds < 5
+
+
+def test_a_pipe_held_alone_is_the_one_named(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    value, _ = _held(tmp_path, "sleep 30 >/dev/null & echo $! > PIDFILE; printf out")
+    assert isinstance(value, daemons.StreamsHeld)
+    assert (value.held, value.consumer, value.stdout) == (("stderr",), False, b"out")
+    assert "its stderr stayed open 1 seconds after" in str(value)
+
+
+def test_both_pipes_are_closed_once_the_bound_has_passed(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    made: list = []
+    real = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    value, _ = _held(tmp_path, "sleep 30 & echo $! > PIDFILE")
+    assert isinstance(value, daemons.StreamsHeld)
+    assert made[0].stdout.closed and made[0].stderr.closed
+
+
+def test_a_pipe_that_ends_before_the_bound_is_read_whole(tmp_path, monkeypatch):
+    # A child that writes after the command exited, then ends, inside the bound: nothing is cut and nothing raised.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 3)
+    value, seconds = _held(tmp_path, "(sleep 1; printf late; printf tail >&2) & printf early")
+    assert isinstance(value, subprocess.CompletedProcess)
+    assert (value.returncode, value.stdout, value.stderr) == (0, b"earlylate", b"tail")
+    assert seconds < 3
+
+
+def test_a_held_pipe_reaches_a_consumer_as_its_end_and_what_the_consumer_raised_is_not_the_call_s(tmp_path, monkeypatch):
+    # The consumer reads the stream's end at the bound, so a frame reader that then finds its stream cut short raises; the
+    # call is the held pipe's, never a parse error on an incomplete stream.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    read: list[bytes] = []
+
+    def consume(stream) -> None:
+        while chunk := stream.read(10):
+            read.append(chunk)
+        raise ValueError("the stream ended inside a frame")
+
+    value, _ = _held(tmp_path, "sleep 30 & echo $! > PIDFILE; printf framed", consume=consume)
+    assert isinstance(value, daemons.StreamsHeld)
+    assert b"".join(read) == b"framed"
+    assert (value.held, value.stdout, value.consumer) == (("stdout", "stderr"), b"", False)
+
+
+def test_a_consumer_still_working_after_its_pipe_ended_has_what_the_timeout_left(tmp_path, monkeypatch):
+    # Both pipes ended, but the consumer is busy with what it read: it gets the seconds the timeout had left at the exit,
+    # never less than the bound, and is then left running while the call reads incomplete.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    release = threading.Event()
+
+    def consume(stream) -> None:
+        while stream.read(10):
+            pass
+        release.wait(30)
+
+    try:
+        value, seconds = _held(tmp_path, "printf done", timeout=3, consume=consume)
+    finally:
+        release.set()
+    assert isinstance(value, daemons.StreamsHeld)
+    assert (value.held, value.consumer) == ((), True)
+    assert "the reader of its output was still running" in str(value)
+    assert 3 <= seconds < 6
+
+
+def test_a_consumer_that_finishes_inside_what_the_timeout_left_is_the_call_s(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    got: list[bytes] = []
+
+    def consume(stream) -> None:
+        while chunk := stream.read(10):
+            got.append(chunk)
+        time.sleep(2)
+
+    value, _ = _held(tmp_path, "printf done", timeout=10, consume=consume)
+    assert isinstance(value, subprocess.CompletedProcess) and b"".join(got) == b"done"
+
+
+# A docker command of Knight's own whose pipe was held reads as a daemon that did not answer cleanly.
+# Each test below failed before the fix: StreamsHeld reached the caller as it was, an error no caller named.
+
+
+def _held_bounded(cmd, timeout, limits, over, env, **kwargs):
+    raise daemons.StreamsHeld(cmd, 0, b"0123456789ab\n", b"", ("stdout",), False)
+
+
+def test_streams_held_is_a_daemon_error_so_every_reader_that_catches_one_catches_it():
+    assert issubclass(daemons.StreamsHeld, daemons.DaemonError)
+
+
+def test_a_docker_ps_whose_pipe_was_held_and_that_failed_is_a_daemon_that_did_not_answer_cleanly(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+
+    def held(cmd, timeout, limits, over, env, **kwargs):
+        raise daemons.StreamsHeld(cmd, 1, b"0123456789ab\n", b"", ("stdout",), False)
+
+    monkeypatch.setattr(daemons, "bounded", held)
+    with pytest.raises(daemons.DaemonError, match=r"did not answer cleanly: docker ps exited with 1, but its stdout stayed open \d+ seconds after") as raised:
+        daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
+    assert not isinstance(raised.value, daemons.StreamsHeld)
+
+
+def test_a_docker_ps_whose_pipe_was_held_after_it_exited_0_lists_the_ids_it_read_as_a_cut_reply(monkeypatch):
+    # A listing is acted on in part and never in none, as one cut at its cap is. The ids read whole
+    # come back with `more` set, so a halt kills them and lists again; a last word the hold may have cut is dropped.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+
+    def held(cmd, timeout, limits, over, env, **kwargs):
+        raise daemons.StreamsHeld(cmd, 0, b"0123456789ab\nfedcba987654\n0123", b"", ("stdout",), False)
+
+    monkeypatch.setattr(daemons, "bounded", held)
+    listed = daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
+    assert list(listed) == ["0123456789ab", "fedcba987654"] and listed.more and listed.held
+    # Never worded as a reply past the cap.
+    assert "holding the output of docker ps" in daemons.cut(listed, "running containers") and "bytes" not in daemons.cut(listed, "running containers")
+
+
+def test_a_halt_against_a_daemon_whose_listing_leaves_a_pipe_holder_still_kills_what_it_read(monkeypatch):
+    # The halt's docker ps exits 0 and a plugin child holds its stdout; the ids it read are killed, and the halt
+    # lists again, here a clean listing that shows none.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    killed: list[list[str]] = []
+    listings = iter([True, False])
+
+    def bounded(cmd, timeout, limits, over, env, **kwargs):
+        args = dockerargv.args(cmd)
+        if args[0] == "ps":
+            if next(listings):
+                raise daemons.StreamsHeld(cmd, 0, b"0123456789ab\n", b"", ("stdout",), False)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if args[0] == "kill":
+            killed.append(args[2:])
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    assert container.Docker(conftest.TEST_DAEMON).kill("lab-001") == ["0123456789ab"]
+    assert killed == [["0123456789ab"]]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_docker_kill_whose_pipe_was_held_is_judged_by_its_own_exit(monkeypatch, code):
+    # A held docker kill that exited 0 did its work (the exit is the docker command line's own, and
+    # the holder is a child it left); one that failed is a failure the caller confirms by a listing.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+
+    def held(cmd, timeout, limits, over, env, **kwargs):
+        raise daemons.StreamsHeld(cmd, code, b"0123456789ab\n", b"", ("stdout",), False)
+
+    monkeypatch.setattr(daemons, "bounded", held)
+    said = daemons.failure(conftest.TEST_DAEMON, "kill", "--", "0123456789ab")
+    if code == 0:
+        assert said is None
+    else:
+        assert said is not None and said.startswith("docker kill exited with 1, but its stdout stayed open")
+
+
+# --- No thread closes a descriptor another thread may still read. Each of bounded's readers owns its
+# pipe: it alone reads it and it alone closes it, at its end, at a stop or on an error; bounded only tells it to stop.
+# The first test below failed before the rework: bounded closed both pipes from its own thread.
+
+
+class _Watched:
+    """A pipe of a real process that keeps which thread closed it."""
+
+    def __init__(self, stream, closers: dict, name: str) -> None:
+        self._stream, self._closers, self._name = stream, closers, name
+        # The descriptor number, kept while it is open, so a test can see the kernel hand it out again once closed.
+        self.number = stream.fileno()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    def read(self, n: int = -1) -> bytes:
+        return self._stream.read(n)
+
+    def close(self) -> None:
+        self._closers[self._name] = threading.current_thread()
+        self._stream.close()
+
+    @property
+    def closed(self) -> bool:
+        return self._stream.closed
+
+
+def _watched_popen(monkeypatch, closers: dict, made: list):
+    real = subprocess.Popen
+
+    def popen(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        made.append((proc, threading.current_thread()))
+        proc.stdout, proc.stderr = _Watched(proc.stdout, closers, "stdout"), _Watched(proc.stderr, closers, "stderr")
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+
+
+@pytest.mark.parametrize("script", ["sleep 30 & echo $! > PIDFILE; printf out", "printf out; printf err >&2"], ids=["held", "ended"])
+def test_each_reader_closes_its_own_pipe_and_bounded_closes_none(tmp_path, monkeypatch, script):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    closers: dict = {}
+    made: list = []
+    _watched_popen(monkeypatch, closers, made)
+    _held(tmp_path, script)
+    ((_proc, caller),) = made
+    deadline = time.monotonic() + 5
+    while len(closers) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert set(closers) == {"stdout", "stderr"}
+    assert all(thread is not caller for thread in closers.values()), closers
+
+
+def test_a_number_a_held_pipe_gave_up_goes_whole_to_the_new_pipe_that_takes_it(tmp_path, monkeypatch):
+    # A reader held past the bound; new pipes are opened so the kernel hands out the numbers the call's pipes gave up;
+    # the new pipe's bytes arrive whole at its own reader, and the old readers read none of them.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    late: list[bytes] = []
+    release = threading.Event()
+
+    def consume(stream) -> None:
+        while chunk := stream.read(10):
+            late.append(chunk)
+        release.wait(10)
+        # A read after the call ended: its pipe is its own, so it reads only its own end.
+        late.append(stream.read(10))
+
+    pid_file = tmp_path / "held.pid"
+    closers: dict = {}
+    made: list = []
+    _watched_popen(monkeypatch, closers, made)
+    try:
+        value, _ = _held(tmp_path, "sleep 30 & echo $! > PIDFILE; printf out", consume=consume)
+        assert isinstance(value, daemons.StreamsHeld)
+        ((proc, _caller),) = made
+        # stderr's reader has ended and closed its own pipe; stdout's consumer waits on `release` with its pipe still its
+        # own, so stderr's number is the one free, and a new pipe must take it (proven, never
+        # passing by luck on a slow host).
+        deadline = time.monotonic() + 2
+        while "stderr" not in closers and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert "stderr" in closers and not closers["stderr"].is_alive()
+        pipes = [os.pipe() for _ in range(8)]
+        assert proc.stderr.number in {n for pair in pipes for n in pair}, "no new pipe took the number stderr gave up"
+        try:
+            release.set()
+            for _r, w in pipes:
+                os.write(w, b"new bytes for the new pipe")
+            time.sleep(0.5)
+            for r, _w in pipes:
+                assert os.read(r, 100) == b"new bytes for the new pipe"
+        finally:
+            for r, w in pipes:
+                os.close(r)
+                os.close(w)
+    finally:
+        release.set()
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+    assert b"".join(late) == b"out"
+
+
+# --- More on the bounded reader. Each test below failed before its fix.
+
+
+def test_a_timed_out_call_whose_pipes_a_child_holds_leaves_no_reader_and_no_open_pipe(tmp_path, monkeypatch):
+    # M1: the timeout path raised without telling its readers to stop, so both polled for as long as the holder lived.
+    closers: dict = {}
+    made: list = []
+    _watched_popen(monkeypatch, closers, made)
+    pid_file = tmp_path / "held.pid"
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            daemons.bounded(["/bin/sh", "-c", f"sleep 30 & echo $! > {pid_file}; exec sleep 30"], 0.5, (100, 100), lambda p: None, None)
+        deadline = time.monotonic() + 2
+        while len(closers) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        ((proc, caller),) = made
+        assert set(closers) == {"stdout", "stderr"} and all(t is not caller for t in closers.values()), closers
+        assert proc.stdout.closed and proc.stderr.closed
+        assert all(not t.is_alive() for t in closers.values())
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+@pytest.mark.parametrize("busy_at", ["mid-stream", "before-the-end"])
+def test_a_consumer_busy_with_its_own_work_at_the_bound_is_no_held_pipe(tmp_path, monkeypatch, busy_at):
+    # M3: a model pipe's consumer inside a provider exchange, or a framed consumer sealing a large last member, has not
+    # read its pipe's end at exit plus the bound. No other process holds the pipe: it is the consumer's own work, which
+    # gets what the timeout left, and the stream is read whole.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    got: list[bytes] = []
+
+    def consume(stream) -> None:
+        got.append(stream.read(3))
+        if busy_at == "mid-stream":
+            time.sleep(2)
+        while chunk := stream.read(10):
+            got.append(chunk)
+            if busy_at == "before-the-end":
+                time.sleep(2)
+
+    value, seconds = _held(tmp_path, "printf abcdef", timeout=10, consume=consume)
+    assert isinstance(value, subprocess.CompletedProcess), value
+    assert b"".join(got) == b"abcdef" and 2 <= seconds < 8
+
+
+def test_a_consumer_busy_past_what_the_timeout_left_is_named_as_the_consumer_not_a_held_pipe(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    release = threading.Event()
+
+    def consume(stream) -> None:
+        stream.read(3)
+        release.wait(30)
+
+    try:
+        value, seconds = _held(tmp_path, "printf abcdef", timeout=3, consume=consume)
+    finally:
+        release.set()
+    assert isinstance(value, daemons.StreamsHeld)
+    assert (value.held, value.consumer) == ((), True) and 3 <= seconds < 6
+
+
+def _second_start_fails(monkeypatch, nth: int = 2) -> list:
+    """threading.Thread.start that raises RuntimeError from its `nth` call on, as a host out of threads does."""
+    real = threading.Thread.start
+    calls: list = []
+
+    def start(self):
+        calls.append(self)
+        if len(calls) >= nth:
+            raise RuntimeError("can't start new thread")
+        return real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    return calls
+
+
+def test_a_reader_that_cannot_start_stops_the_other_and_kills_the_command(tmp_path, monkeypatch):
+    # The start of the second reading thread raised and the docker command line ran on, with the first reader polling its pipe.
+    closers: dict = {}
+    made: list = []
+    _watched_popen(monkeypatch, closers, made)
+    calls = _second_start_fails(monkeypatch)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        daemons.bounded(["/bin/sh", "-c", "exec sleep 30"], 30, (100, 100), lambda p: None, None)
+    ((proc, _caller),) = made
+    assert proc.wait(timeout=5) is not None
+    calls[0].join(5)
+    assert not calls[0].is_alive() and set(closers) == {"stdout", "stderr"}, closers
+
+
+def test_a_holder_that_trickles_a_byte_per_slice_with_no_consumer_ends_at_the_bound_with_the_held_words(tmp_path, monkeypatch):
+    # The M3 rule applied to every reader, so a holder writing one byte in each slice was never
+    # held(), and a call with no consumer ran to its full timeout under the consumer's words. Only stdout with a
+    # consumer is judged by its waits; stderr, and stdout with no consumer, are held when not ended at exit plus the bound.
+    monkeypatch.setattr(daemons, "READER_END_SECONDS", 1)
+    value, seconds = _held(tmp_path, "(while :; do printf x; sleep 0.1; done) 2>/dev/null & echo $! > PIDFILE; printf out", timeout=8)
+    assert isinstance(value, daemons.StreamsHeld)
+    assert (value.held, value.consumer) == (("stdout",), False) and "its stdout stayed open" in str(value)
+    assert 1 <= seconds < 5
+
+
+def test_a_halt_on_a_daemon_whose_every_listing_is_held_kills_what_it_read_and_says_the_reply_was_held(monkeypatch):
+    # Every docker command line of this daemon leaves a holder. The halt kills what it read, its
+    # held kill exited 0 so it is no doubt, and the halt ends unconfirmed in the words of a held reply, never "did not
+    # kill" those and never a reply past the 64 KiB cap.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    listed = iter([b"0123456789ab\n"] + [b""] * 10)
+
+    def bounded(cmd, timeout, limits, over, env, **kwargs):
+        args = dockerargv.args(cmd)
+        out = next(listed) if args[0] == "ps" else b""
+        raise daemons.StreamsHeld(cmd, 0, out, b"", ("stdout",), False)
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(conftest.TEST_DAEMON).kill("lab-001")
+    said = str(raised.value)
+    assert "holding the output of docker ps" in said and "did not kill" not in said and f"{daemons.MAX_PS} bytes" not in said, said
+    assert raised.value.done == ["0123456789ab"]
+
+
+def test_a_feeder_that_cannot_start_stops_both_readers_and_kills_the_command(monkeypatch):
+    # The branch where feeder.start raises, after both readers started.
+    closers: dict = {}
+    made: list = []
+    _watched_popen(monkeypatch, closers, made)
+    calls = _second_start_fails(monkeypatch, nth=3)
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        daemons.bounded(["/bin/sh", "-c", "exec sleep 30"], 30, (100, 100), lambda p: None, None, feed=lambda pipe, ended: None)
+    ((proc, _caller),) = made
+    assert proc.wait(timeout=5) is not None
+    for reader in calls[:2]:
+        reader.join(5)
+    assert not any(r.is_alive() for r in calls[:2]) and set(closers) == {"stdout", "stderr"}, closers

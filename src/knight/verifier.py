@@ -450,7 +450,8 @@ def verify(
 
     def execute(calls: list[dict[str, Any]]) -> list[Any]:
         results = dispatch.execute_many(calls, verified_scope, public_key, workers=workers, per_target=min(dispatch.DEFAULT_PER_TARGET, workers),
-                                        allow_rootful=allow_rootful, recheck=recheck, prover=prover, reader=reader)
+                                        allow_rootful=allow_rootful, recheck=recheck, prover=prover, reader=reader,
+                                        settle_by=dispatch.settle_deadline(verified_scope))
         report.paused = report.paused or results.paused
         return list(results)
 
@@ -1244,7 +1245,7 @@ def verify_ai(
             doc = _approval_for(dried[n][1], given(), used)
             calls.append({**planned[n][1], **({"approval": doc} if doc is not None else {})})
         results = execute_many(calls, verified_scope, public_key, workers=1, per_target=1, allow_rootful=allow_rootful,
-                               recheck=recheck, prover=prover, call_ids=call_ids)
+                               recheck=recheck, prover=prover, call_ids=call_ids, settle_by=dispatch.settle_deadline(verified_scope))
         report.paused = report.paused or results.paused
         report.results += list(results)
         return list(results)

@@ -550,3 +550,22 @@ def test_unfinished_costs_reads_through_the_commit_thread(service, monkeypatch):
     assert service.unfinished_costs() == [(ENGAGEMENT, new[1].target_alias, 200), (ENGAGEMENT, new[2].target_alias, 300),
                                           ("eng-other", None, 7)]
     assert seen == [commitsvc.THREAD]
+
+
+class _Failed:
+    status = "failed"
+
+
+def test_a_second_finish_on_a_final_row_returns_false_and_cuts_no_log(service, monkeypatch):
+    # Settled by reading: finish hands the transition's answer to _dropped, which cuts the log only
+    # for a move that happened and returns that answer. A late second finish, as a worker settle gave up on could ask,
+    # returns False, cuts no log and leaves the row in the state the dispatcher's answer gave it.
+    sub = submission()
+    new, _marks = marked(sub, 1)
+    assert service.admit(sub, new, cap=1_000, client=CLIENT).admitted
+    assert service.lease(new[0].call_id) and service.finish(new[0].call_id, _Failed())
+    cuts: list[bool] = []
+    real = service._dropped
+    monkeypatch.setattr(service, "_dropped", lambda moved: cuts.append(moved) or real(moved))
+    assert service.finish(new[0].call_id, Done()) is False
+    assert cuts == [False]

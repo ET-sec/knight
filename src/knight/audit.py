@@ -915,14 +915,14 @@ def _stopped(
             left += all_ids
             notes.append(f"left the stopped containers {daemons.named(all_ids)}: Knight did not remove this stopped leftover in this sweep; knight halt (once its halt file is written) or knight reconcile clears it")
         if listing.more:
-            errors.append(f"listed more stopped containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+            errors.append(daemons.cut(listing, "stopped containers"))
         return out
     no_call = sorted(cid for cid, call in listing.calls.items() if not call)
     if no_call:
         left += no_call
         notes.append(f"left stopped {daemons.named(no_call)} that carry no call id, so Knight cannot tell whose they are or whether a live process owns them")
     if listing.more:
-        errors.append(f"listed more stopped containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+        errors.append(daemons.cut(listing, "stopped containers"))
     by_call: dict[str, list[str]] = {}
     for cid, call in listing.calls.items():
         if call:

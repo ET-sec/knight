@@ -595,6 +595,8 @@ def _docker(daemon: daemons.Daemon, env: dict[str, str], *args: str, timeout: in
         proc = daemons.bounded(argv, timeout, (NET_REPLY_MAX + 1, NET_REPLY_MAX + 1), lambda p: p.kill(), env)
     except subprocess.TimeoutExpired as exc:
         raise LabError(f"docker {' '.join(args[:2])} on {daemon.name} did not finish in {timeout} seconds") from exc
+    except daemons.StreamsHeld as exc:
+        raise LabError(f"docker {' '.join(args[:2])} on {daemon.name} exited with {exc.returncode}, but {exc.why}") from exc
     if len(proc.stdout) > NET_REPLY_MAX or len(proc.stderr) > NET_REPLY_MAX:
         raise LabError(f"docker {' '.join(args[:2])} on {daemon.name} answered with more than {NET_REPLY_MAX} bytes")
     return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace"))

@@ -4897,7 +4897,7 @@ def test_an_inspect_call_failed_at_the_output_cap_is_said_in_section_7_as_a_serv
 def test_every_failure_word_has_its_own_fixed_words_for_a_failed_inspect_call():
     report = importlib.import_module("knight.report")
     assert set(report.INSPECT_FAILED) == set(run.FAILURES)
-    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 11 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
+    assert len(set(report.INSPECT_FAILED.values())) == len(run.FAILURES) == 12 and "key_in_output" in report.INSPECT_FAILED and "egress_proxy" in report.INSPECT_FAILED
 
 
 # An inspect output that holds "tools" twice in one signature, a poisoned list and then the server's honest one, is
@@ -5280,6 +5280,7 @@ INSPECT_FAILED_WORDS = {
     "secrets_capped": "the target flooded the scrub with more secrets than it moves",
     "key_in_output": "its output held the token it was handed",
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
+    "output_held": "its output pipe stayed open after it exited, so its output was read in part",
 }
 
 

@@ -341,7 +341,7 @@ def _orphans(engagement: str, report: Report) -> None:
             report.left.append(f"{where} was not swept for orphans: {exc}")
             continue
         if listing.more:
-            report.left.append(f"{where} listed more containers than the {daemons.MAX_PS} bytes of docker ps Knight reads; run knight reconcile {engagement} again")
+            report.left.append(f"{where} {daemons.cut(listing, 'containers')}; run knight reconcile {engagement} again")
         for call_id in sorted({c for c in listing.calls.values() if c} - open_calls):
             with try_lease(engagement, call_id) as free:
                 if not free:

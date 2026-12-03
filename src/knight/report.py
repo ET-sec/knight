@@ -2632,6 +2632,7 @@ INSPECT_FAILED = {
     "secrets_capped": "the target flooded the scrub with more secrets than it moves",
     "key_in_output": "its output held the token it was handed",
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
+    "output_held": "its output pipe stayed open after it exited, so its output was read in part",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
 

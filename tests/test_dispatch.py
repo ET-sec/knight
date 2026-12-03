@@ -2333,3 +2333,281 @@ def test_with_no_pick_hook_two_workers_on_one_target_slot_run_as_before(monkeypa
         ["refused", stopped], ["refused", ['target "lure.lab.test" is flagged as a decoy, lane stops']], ["done", []],
         ["refused", stopped], ["done", []], ["refused", stopped],
     ]
+
+
+# --- Settle gives up on a worker at `settle_by` (the window end plus SETTLE_GRACE_SECONDS) ----
+# Each test below hung or failed before the change: execute_many took no settle_by and settle waited with no bound.
+
+
+def _stuck(monkeypatch, release: threading.Event, stuck_target: str = "stuck.lab.test"):
+    """run.execute stand-in: the call on `stuck_target` never returns until `release` is set; any other is done."""
+
+    def execute(c, *args, **kwargs):
+        if c["target"] == stuck_target:
+            release.wait(30)
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+
+
+def _soon(seconds: float):
+    from datetime import UTC, datetime, timedelta
+
+    return datetime.now(UTC) + timedelta(seconds=seconds)
+
+
+def test_settle_gives_up_on_a_worker_that_never_ends_and_answers_its_call_failed(monkeypatch):
+    release = threading.Event()
+    _stuck(monkeypatch, release)
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
+    died: list[str] = []
+    calls = [call("stuck.lab.test", 0), call("h1.lab.test", 1), call("h2.lab.test", 2)]
+    got: dict = {}
+
+    def run_it() -> None:
+        got["results"] = dispatch.execute_many(calls, {}, Path("x"), workers=1, settle_by=_soon(1), on_died=died.append)
+
+    thread = threading.Thread(target=run_it, daemon=True)
+    thread.start()
+    try:
+        thread.join(15)
+        assert not thread.is_alive(), "execute_many waited on a worker that never ended past settle_by"
+    finally:
+        release.set()
+        thread.join(5)
+    stuck, first, second = got["results"]
+    assert stuck.status == "failed" and stuck.failure_class == failure.INFRA_TRANSIENT
+    assert stuck.reasons[0].startswith(dispatch.UNSETTLED) and "its start stays open for a halt or knight reconcile" in stuck.reasons[0]
+    # The calls no worker took are answered not run, with the reason, as after any stop of the dispatcher.
+    for r in (first, second):
+        assert r.status == "refused" and r.reasons[0].startswith("not run: the dispatcher stopped (") and dispatch.UNSETTLED in r.reasons[0]
+    assert len(died) == 1 and died[0].startswith(dispatch.UNSETTLED)
+
+
+def test_settle_waits_past_the_window_end_for_the_grace_counted_from_when_it_began(monkeypatch):
+    # A window that already ended still gives a worker SETTLE_GRACE_SECONDS from the start of the wait: its calls are
+    # refused at once, and a run is never cut short before they are.
+    release = threading.Event()
+    _stuck(monkeypatch, release)
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 2)
+    started = time.monotonic()
+    try:
+        (stuck,) = dispatch.execute_many([call("stuck.lab.test", 0)], {}, Path("x"), workers=1, settle_by=_soon(-3600))
+    finally:
+        release.set()
+    assert stuck.status == "failed" and 2 <= time.monotonic() - started < 10
+
+
+def test_a_worker_that_ends_inside_settle_by_is_its_own_result(monkeypatch):
+    release = threading.Event()
+    _stuck(monkeypatch, release)
+    threading.Timer(0.5, release.set).start()
+    (done,) = dispatch.execute_many([call("stuck.lab.test", 0)], {}, Path("x"), workers=1, settle_by=_soon(30))
+    assert done.status == "done"
+
+
+def test_settle_deadline_is_the_window_end_plus_the_grace():
+    from datetime import UTC, datetime, timedelta
+
+    scope_doc = {"window": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-03T12:00:00Z"}}
+    assert dispatch.settle_deadline(scope_doc) == datetime(2026, 12, 3, 12, 0, tzinfo=UTC) + timedelta(seconds=dispatch.SETTLE_GRACE_SECONDS)
+    assert dispatch.SETTLE_GRACE_SECONDS == 300
+    # A scope with no readable end gives the grace from now, never no bound.
+    assert dispatch.settle_deadline({}) > datetime.now(UTC)
+
+
+def execute_many_calls(tree, path: str) -> list[tuple[str, str, bool]]:
+    """Each call spelled execute_many in `tree`: its file, the outermost function or method that holds it (or <module>),
+    and whether it passes a settle_by other than a literal None. Module-level code and nested classes and functions are
+    walked."""
+    import ast
+
+    found: list[tuple[str, str, bool]] = []
+
+    def walk(node, where):
+        for child in ast.iter_child_nodes(node):
+            here = where
+            if where == "<module>" and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                here = child.name
+            elif isinstance(node, ast.ClassDef) and where == f"<class {node.name}>" and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                here = f"{node.name}.{child.name}"
+            elif where == "<module>" and isinstance(child, ast.ClassDef):
+                here = f"<class {child.name}>"
+            if isinstance(child, ast.Call) and getattr(child.func, "attr", getattr(child.func, "id", None)) == "execute_many":
+                given = [k for k in child.keywords if k.arg == "settle_by"]
+                # A literal None is no bound, so it counts as passing none.
+                found.append((path, here, bool(given) and not (isinstance(given[0].value, ast.Constant) and given[0].value.value is None)))
+            walk(child, here)
+
+    walk(tree, "<module>")
+    return found
+
+
+def test_every_command_path_to_execute_many_passes_settle_by():
+    # knight run, knight verify (with and without its ai switch), ci and knightd's pump,
+    # through which the loop's children run, each hand execute_many settle_by; only tests may call without it. A new
+    # caller fails here until it passes one.
+    import ast
+
+    found = []
+    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+        found += execute_many_calls(ast.parse(path.read_text(encoding="utf-8")), path.relative_to(ROOT).as_posix())
+    assert sorted((f, fn) for f, fn, _ in found) == [
+        ("src/knight/ci.py", "_job"),
+        ("src/knight/cli.py", "_run"),
+        ("src/knight/pump.py", "Pump.run_submission"),
+        ("src/knight/verifier.py", "verify"),
+        ("src/knight/verifier.py", "verify_ai"),
+    ], found
+    assert all(passed for _f, _fn, passed in found), [c for c in found if not c[2]]
+
+
+# --- A worker given up on, and the end of the window. Each test below failed before its fix, but two, which hold
+# what the code already does.
+
+
+def test_a_worker_given_up_on_touches_nothing_when_it_returns_late(monkeypatch):
+    # M4: after settle gave up, the late worker still ran stop_lane, pause_if_due and on_result, writing into state that
+    # belongs to later batches (the pump's rows and slots, its pausing set).
+    release, returned = threading.Event(), threading.Event()
+
+    def execute(c, *args, **kwargs):
+        release.wait(30)
+        try:
+            return run.Result("refused", dict(c), reasons=["late"], stop_lane=True, gate_refused=True, failure_class=failure.TARGET_CAUSED)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
+    told: list = []
+    lane_stops: list = []
+    results = dispatch.execute_many([call("stuck.lab.test", 0)], {}, Path("x"), workers=1, settle_by=_soon(1),
+                                    on_result=lambda n, r: told.append((n, r.status)), on_lane_stop=lambda lane, why: lane_stops.append(lane))
+    assert results[0].status == "failed" and results[0].reasons[0].startswith(dispatch.UNSETTLED)
+    release.set()
+    assert returned.wait(10)
+    time.sleep(0.5)
+    # The late worker's answer changes nothing: no on_result, no lane stop, no pause, and the given-up answer stands.
+    assert told == [] and lane_stops == [] and results.paused is None
+    assert results[0].status == "failed"
+
+
+def test_a_worker_that_finishes_as_settle_gives_up_keeps_one_answer_under_the_guard(monkeypatch):
+    # Results[n] was assigned outside the guard, so give_up and the worker could each overwrite the other. Now the
+    # worker's answer is taken only when n was not given up, inside the same guarded block as its discard.
+    import ast
+    import inspect
+    import textwrap
+
+    def worker_assigns(fn):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        withs = [n for n in ast.walk(tree) if isinstance(n, ast.With) and any(getattr(i.context_expr, "id", None) == "guard" for i in n.items)]
+        assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Name) and n.value.id == "result"
+                   and any(isinstance(t, ast.Subscript) and getattr(t.value, "id", None) == "results" for t in n.targets)]
+        return [(a, any(a in ast.walk(w) for w in withs)) for a in assigns]
+
+    # execute_many assigns a worker's answer nowhere itself; _kept does, inside the guard, after the given-up check.
+    assert worker_assigns(dispatch.execute_many) == []
+    kept = worker_assigns(dispatch._kept)
+    assert kept and all(inside for _a, inside in kept), "the worker's results[n] is assigned outside the guard"
+
+
+@pytest.mark.parametrize("end", [None, "2026-12-03T12:00:00"], ids=["no-end", "no-zone"])
+def test_a_window_end_settle_cannot_read_gives_the_grace_from_now(end):
+    # No readable window end gave settle no bound at all; an end with no zone is unreadable too.
+    from datetime import UTC, datetime, timedelta
+
+    scope_doc = {} if end is None else {"window": {"start": "2026-12-01T00:00:00Z", "end": end}}
+    got = dispatch.settle_deadline(scope_doc)
+    assert got is not None and got.tzinfo is not None
+    assert abs((got - (datetime.now(UTC) + timedelta(seconds=dispatch.SETTLE_GRACE_SECONDS))).total_seconds()) < 5
+
+
+def test_scope_verify_refuses_a_window_end_with_no_zone_before_settle_sees_it():
+    # Settled by reading: the scope schema's timestamp pattern needs Z or an offset, and scope.verify runs the schema
+    # check first, so a naive window end never reaches settle from a verified scope.
+    from knight import schema
+
+    doc = {"scope": {"window": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-03T12:00:00"}}}
+    assert any("end" in p for p in schema.check_scope(doc)), schema.check_scope(doc)
+
+
+def test_the_caller_walk_counts_a_literal_none_and_a_call_at_module_level_or_in_a_nested_class():
+    # The walk the caller-list test uses, run on a stand-in module, refuses settle_by=None and
+    # finds a call in module-level code and in a class nested in a class.
+    import ast
+
+    source = (
+        "execute_many(a, settle_by=None)\n"
+        "class Outer:\n"
+        "    class Inner:\n"
+        "        def go(self):\n"
+        "            dispatch.execute_many(a)\n"
+        "def fine():\n"
+        "    execute_many(a, settle_by=deadline)\n"
+    )
+    got = execute_many_calls(ast.parse(source), "stand-in.py")
+    assert sorted(got) == [("stand-in.py", "<class Outer>", False), ("stand-in.py", "<module>", False), ("stand-in.py", "fine", True)], got
+
+
+# --- Two more of the same. Each failed before its fix.
+
+
+def test_a_worker_given_up_on_after_its_answer_was_taken_calls_no_hook_late(monkeypatch):
+    # Interleaving A: the worker's answer was taken (_kept) and it blocked in a hook (here the lane stop's sweep),
+    # settle gave up meanwhile; once it returns, no pause count and no on_result reach the caller.
+    release, swept = threading.Event(), threading.Event()
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True, gate_refused=True, failure_class=failure.TARGET_CAUSED))
+    told: list = []
+
+    def lane_stop_told(lane, why):
+        swept.set()
+        release.wait(30)
+
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
+    results = dispatch.execute_many([call("lure.lab.test", 0)], {}, Path("x"), workers=1, settle_by=_soon(1),
+                                    on_result=lambda n, r: told.append(n), on_lane_stop=lane_stop_told)
+    assert swept.is_set() and results.paused is None
+    release.set()
+    time.sleep(1)
+    assert told == []
+
+
+def test_a_refused_answer_after_give_up_reaches_no_hook(monkeypatch):
+    # Interleaving B: the refused path assigned results[n] outside the guard and told on_result with no check.
+    told: list = []
+    release = threading.Event()
+
+    def lane_stop(lane):
+        release.wait(30)
+        return "the lane is held"
+
+    monkeypatch.setattr(dispatch, "SETTLE_GRACE_SECONDS", 0)
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: run.Result("done", dict(c)))
+    results = dispatch.execute_many([call("h.lab.test", 0)], {}, Path("x"), workers=1, settle_by=_soon(1),
+                                    on_result=lambda n, r: told.append(n), lane_stop=lane_stop)
+    assert results[0].status == "refused" and dispatch.UNSETTLED in results[0].reasons[0]
+    release.set()
+    time.sleep(1)
+    assert told == []
+
+
+def test_the_worker_hands_its_answer_to_kept_and_a_give_up_after_it_keeps_the_answer():
+    # The walk of the callers matched only `results[n] = result`; the old line `result = results[n] = one(...)` passed
+    # it. Now no results[...] assignment in execute_many may take one()'s value or a refused() answer, and the order
+    # where the worker's answer is taken before settle gives up keeps that answer.
+    import ast
+    import inspect
+    import textwrap
+    from datetime import UTC, datetime
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(dispatch.execute_many)))
+    direct = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Subscript) and getattr(t.value, "id", None) == "results" for t in n.targets)
+              and any(isinstance(c, ast.Call) and getattr(c.func, "id", None) in ("one", "refused") for c in ast.walk(n.value))]
+    assert direct == [], [ast.unparse(n) for n in direct]
+    guard, running, gave_up, results = threading.Lock(), {0}, set(), [None]
+    real = run.Result("done", {"run_id": "r0"})
+    assert dispatch._kept(guard, (running, gave_up, results), 0, real)
+    dispatch._give_up(datetime.now(UTC), guard, (running, [{"run_id": "r0"}], results, gave_up), ([], []), None)
+    assert results[0] is real

@@ -573,3 +573,16 @@ def test_without_time_machine_nothing_is_excluded(monkeypatch) -> None:
     store = writer()
     assert store.not_excluded == []
     store.close()
+
+
+def test_a_finish_on_a_row_already_final_moves_nothing_and_says_so() -> None:
+    # Settled by reading: a row in a final state has no move out of it (MOVES), so a second
+    # transition, as a late worker's on_result after settle gave up would ask, changes nothing and returns False. The
+    # row keeps the state the dispatcher's answer gave it.
+    store = writer()
+    sub = submission()
+    new = rows(sub, 1)
+    assert store.enqueue(sub, new, cap=10) == 1
+    assert store.lease(new[0].call_id, 1) and store.transition(new[0].call_id, "failed")
+    assert store.transition(new[0].call_id, "done") is False
+    assert store.counts(ENGAGEMENT)["failed"] == 1 and store.counts(ENGAGEMENT)["done"] == 0

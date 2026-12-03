@@ -4658,3 +4658,52 @@ def test_a_model_pipe_that_is_no_feed_is_refused_before_anything_runs(backend):
     with pytest.raises(container.RunError, match=r"^a call's model pipe is a feed, not bytes$"):
         box.run(PIPE_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), pipe=b"frames")
     assert log == []
+
+
+# --- A tool whose pipe another process held past daemons.READER_END_SECONDS ------------------------
+# Each test below failed before the fix: _container let StreamsHeld out as it was, and ended() dropped it.
+
+
+def _held(code=0, out=b"partial", held=("stdout",), consumer=False):
+    return daemons.StreamsHeld(["docker", "run"], code, out, b"", held, consumer)
+
+
+def test_a_tool_whose_pipe_was_held_is_a_run_error_that_carries_what_was_read_and_is_never_killed(monkeypatch):
+    seen = _held(code=3)
+
+    def bounded(cmd, timeout, limits, over, env, **kwargs):
+        raise seen
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    killed: list[str] = []
+    with pytest.raises(container.RunError) as raised:
+        container._container(["docker", "run"], "c", 10, kill=lambda name: killed.append(name))
+    # The tool exited on its own: nothing is killed, and the run error is neither a timeout nor unstopped.
+    assert killed == [] and type(raised.value) is container.RunError
+    assert raised.value.held is seen and raised.value.__cause__ is seen
+    assert str(raised.value).startswith("the tool exited with 3, but its stdout stayed open")
+
+
+def test_ended_keeps_a_held_pipe_across_a_leftover():
+    failed = container.RunError("the tool exited with 0, but its stdout stayed open")
+    failed.held = _held()
+    with pytest.raises(container.UnstoppedError) as raised:
+        container.ended(None, None, failed, container.RunError("the guard may still stand"), 0.0)
+    assert raised.value.held is failed.held
+    with pytest.raises(container.UnstoppedError) as plain:
+        container.ended(None, None, container.RunError("the tool exited 1"), container.RunError("the guard may still stand"), 0.0)
+    assert plain.value.held is None
+
+
+def test_a_memory_inspect_whose_pipe_was_held_is_unreadable(monkeypatch):
+    box, log = other_daemon(monkeypatch)
+    real = daemons.bounded
+
+    def bounded(cmd, timeout, limits, over, env, **kwargs):
+        if dockerargv.sub(cmd) == "inspect":
+            raise _held()
+        return real(cmd, timeout, limits, over, env, **kwargs)
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert outcome.memory.oom_killed is None and outcome.memory.why.startswith("docker inspect could not run: the command exited with 0, but its stdout stayed open")

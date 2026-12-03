@@ -693,3 +693,18 @@ def test_a_desktop_vm_pgrep_match_with_no_output_reads_as_running(net_confined):
         monkeypatch.setattr(confine, "_run", _desktop_pgrep(subprocess.CompletedProcess(DESKTOP_PGREP, 0, out, "")))
         assert confine.docker_desktop_vm_running() is True
         assert confine.net_problems() == ["Docker Desktop's VM runs beside knight-net; quit it (both do not fit in memory)"]
+
+
+def test_docker_info_whose_pipe_was_held_is_a_confine_error(monkeypatch, tmp_path):
+    # Failed before the fix: StreamsHeld left docker_info as it was.
+    from knight import daemons
+
+    net = daemons.Daemon("knight-net", f"unix://{tmp_path}/knight-net/sock/docker.sock")
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else None)
+
+    def held(cmd, timeout, limits, over, env, **kwargs):
+        raise daemons.StreamsHeld(cmd, 0, b"{}", b"", ("stdout",), False)
+
+    monkeypatch.setattr(daemons, "bounded", held)
+    with pytest.raises(confine.ConfineError, match=r": docker info exited with 0, but its stdout stayed open \d+ seconds after"):
+        confine.docker_info(confine.NET, net)

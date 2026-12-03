@@ -3414,3 +3414,14 @@ def test_a_contiguous_file_member_is_not_the_plain_regular_file_docker_writes(mo
     stream = info.tobuf(tarfile.USTAR_FORMAT) + OAST_LOG + b"\0" * (-len(OAST_LOG) % 512) + b"\0" * 1024
     _fake_oast_logs(monkeypatch, stdout=stream)
     assert lab.oast_listener_log(OAST_DAEMON, OAST_ENDPOINT) is None
+
+
+def test_up_net_reports_a_docker_command_whose_pipe_was_held(net, monkeypatch):
+    # A docker command whose pipe another process held past the bound is a LabError with its exit and
+    # what happened, never a reply read in part. Failed before the fix: StreamsHeld left up_net as it was.
+    def held(cmd, timeout, limits, over, env, **kwargs):
+        raise daemons.StreamsHeld(cmd, 0, b"", b"", ("stderr",), False)
+
+    monkeypatch.setattr(daemons, "bounded", held)
+    with pytest.raises(lab.LabError, match=r"on knight-net exited with 0, but its stderr stayed open \d+ seconds after"):
+        lab.up_net(lab.net_daemon())
