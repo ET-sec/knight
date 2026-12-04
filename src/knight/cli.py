@@ -917,8 +917,16 @@ def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
     """The lines beneath a call's status when its daemon did not confirm its containers were removed: the record's
     `cleanup` text, cleaned through t(), then the two commands that clear what may still run. A call that finished
     otherwise says nothing of it on the terminal, though section 9 of its report does. A batch hands back osint.Result
-    for a lookup, which carries no `cleanup`, so a lookup gets no line here."""
+    for a lookup, which carries no `cleanup`, so a lookup gets no line here. A call whose run then confirmed its
+    containers gone (run.Result.released, reconcile.settle_own) says that in place of the two commands, whether or not
+    it has cleanup text (a timeout kill nobody confirmed has only its reason)."""
     cleanup = getattr(result, "cleanup", None)
+    released = getattr(result, "released", None)
+    if released is not None:
+        # With or without cleanup text: a timeout kill nobody confirmed has none, only its reason.
+        said = [f"the call finished, but its daemon did not confirm its containers were removed: {t(cleanup)}"] if cleanup else []
+        return [*said, f"the run then checked again and its daemon lists none of this call's containers, so audit chain entry {released} "
+                       "released the call's address and claim"]
     if not cleanup:
         return []
     engagement = shlex.quote(str(result.call.get("engagement", "")))

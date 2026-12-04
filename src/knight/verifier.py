@@ -92,8 +92,10 @@ whose vouched record gives the candidate (findings.candidate_pyrit), the
 ten fresh sessions verify/ai.SESSIONS names, and one remove of the plant. The
 remove is made whenever the plant's call started, after a session that was
 refused, failed or not made and after a plant that did not finish, and is
-never made twice. An approval that expires while the sessions run, or a pause
-their refusals cause, can still leave the remove refused; it is not tried
+never made twice. An approval that expires while the sessions run, a pause
+their refusals cause, or an earlier call whose containers its daemon still
+lists once its run checked them again (run.execute, reconcile.settle_own), so
+that its start holds the endpoint's address, can still leave the remove refused; it is not tried
 again, and section 9 of the report shows the plant planted, not removed. One
 AI_VERDICT entry for the finding states k of n as verify/ai.judge_pyrit gives
 them; a session that did not run or was not approved makes it inconclusive.

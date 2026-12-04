@@ -34,7 +34,10 @@ engagement at a time. The check counts the starts nothing has closed yet
 commit that holds the address and what frees it. It never waits. A call
 whose kill its daemon did not confirm keeps its start open (`unstopped`),
 so it holds its address until a halt reaches its daemon or knight reconcile
-confirms the kill and writes a `slot_release`; an `abandoned` outcome that
+confirms the kill and writes a `slot_release`. The call's own run asks that
+proof once before it drops the call's lease (reconcile.settle_own), so a
+removal that only passed its bound frees the address at once, except on
+knight-net's daemon, whose calls wait for reconcile; an `abandoned` outcome that
 knight reconcile records `unstopped` leaves it held too. The refusal is
 class `infra_transient`: Knight's own scheduling, which no run credential
 counts (failure.counted). The slot reads one engagement's chain, so two
@@ -213,13 +216,13 @@ def busy(address: str, held_by: list[int], per_target: int) -> str:
     """Why a call is refused while `held_by`, the commits at its address, fill its `per_target` slots."""
     if len(held_by) == 1:
         return (
-            f"address {address} is held by the call at audit chain entry {held_by[0]}; it frees when that call's outcome is"
-            " recorded, or knight reconcile or knight halt releases it"
+            f"address {address} is held by the call at audit chain entry {held_by[0]}; it frees when that call's outcome says"
+            " its containers are gone, or knight reconcile or knight halt releases it"
         )
     named = ", ".join(str(seq) for seq in held_by[:-1]) + f" and {held_by[-1]}"
     return (
         f"address {address} is held by the calls at audit chain entries {named}, as many as per_target {per_target} allows;"
-        " a slot frees when one of those calls' outcome is recorded, or knight reconcile or knight halt releases it"
+        " a slot frees when one of those calls' outcome says its containers are gone, or knight reconcile or knight halt releases it"
     )
 
 

@@ -29,7 +29,10 @@ Reconcile reads a chain that verifies, and refuses a torn tail, naming knight au
    none does, with an `osint_query` of status `abandoned` (osint.abandon) in place of the `call` entry; an osint
    call holds no claim and no address slot, and a start an abandoned query names takes no further query. A start whose outcome is `unstopped`, the run's own or an earlier reconcile's, gets a `slot_release`
    with `how: kill_confirmed` once the daemon answers with the recorded id and lists none of the call's
-   containers; the release closes the start and its claim. After the call's hard deadline plus
+   containers; the release closes the start and its claim. The call's own run asks the same once, under the lease it
+   still holds, as soon as its outcome is recorded unstopped (`settle_own`), except a call on
+   knight-net's daemon, so reconcile meets such a start only when that check too could not confirm the call's
+   containers gone, or when the call ran on knight-net's daemon. After the call's hard deadline plus
    RELEASE_MARGIN_SECONDS a `slot_release` with `how: deadline_passed` would release a slot the daemon cannot
    confirm, on the strength of the guard's drop of all traffic at its deadline (guard.py). It is built and stays
    off (DEADLINE_RELEASE) until the live test of that drop passes on the lab job.
@@ -51,6 +54,7 @@ import contextlib
 import fcntl
 import os
 import stat
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -68,6 +72,9 @@ ABANDONED = "abandoned"
 # osint.LANE and osint.QUERY, named here since osint imports this module for its lease.
 OSINT_LANE, OSINT_QUERY = "osint", "osint_query"
 KILL_CONFIRMED, DEADLINE_PASSED = "kill_confirmed", "deadline_passed"
+# How long the run's own settle (settle_own) may list and remove the call's containers before it leaves the start held:
+# it runs while the call still holds its lease, the install hold and its worker.
+SETTLE_SECONDS = 30
 # How many times an attempt at a lease opens its file again when the file it locked is no longer the one at the path
 # (`_take`). Each such miss means a holder returned in that instant, so a few cover any real run of them.
 LEASE_TRIES = 4
@@ -301,8 +308,65 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
             report.left.append(f"{what}: call {call_id} still holds its claim and its address: {why}")
 
 
-def _remove(recorded: Any, call_id: str) -> tuple[str | None, list[str]]:
-    """Remove a call's containers on the daemon its start recorded: (None, ids) once confirmed, else (why not, ids removed)."""
+def settle_own(engagement: str, call_id: str, start_entry: int | None) -> tuple[int | None, str | None]:
+    """The run's own settle of its call's start once its outcome was recorded `unstopped`.
+
+    run.execute asks this while it still holds the call's lease, after the call's outcome is in the chain and every
+    docker command of the call has returned, so no other process acts on the call and none of its own is still making a
+    container. `start_entry` is that run's own commit: only the open start at that entry naming `call_id` is settled,
+    never an earlier attempt under the same id. The proof is reconcile's own (`_remove`,
+    `_release`), narrowed to the engagement and bounded by SETTLE_SECONDS: the daemon the start recorded answers with
+    that id, removes every container of the engagement labelled with the call, lists none of them and still answers
+    with that id, and only then is a `slot_release` with `how: kill_confirmed` written, under the same check. A start on
+    knight-net's daemon is left to knight reconcile, since that daemon is spent whatever a release says
+    (run.net_chain_refusal). Returns (the release's entry, None), or (None, why the start stays held). It never raises:
+    anything that goes wrong leaves the start held, as it was before this was asked, so a halt or knight reconcile
+    settles it."""
+    try:
+        if type(start_entry) is not int:
+            return None, f"call {call_id} has no start entry to settle"
+        entries = _chain(engagement)
+        start = next((w for w in audit.open_starts(entries) if w.get("seq") == start_entry and isinstance(w.get("data"), dict)
+                      and w["data"].get("call_id") == call_id), None)
+        if start is None:
+            return None, f"the start at entry {start_entry} of call {call_id} is not open"
+        seq, data = start["seq"], start["data"]
+        done = _outcome(entries, seq)
+        if done is None or done["data"].get("unstopped") is not True:
+            return None, f"the call started at entry {seq} has no outcome that keeps it open"
+        recorded = data.get("daemon")
+        if _on_knight_net(recorded):
+            return None, f"the call started at entry {seq} ran on knight-net's daemon, which is spent whatever a release says; knight reconcile settles it"
+        why, removed = _remove(recorded, call_id, engagement=engagement, deadline=time.monotonic() + SETTLE_SECONDS)
+        if why is not None:
+            return None, why
+        report = Report(engagement)
+        gone = f"removed {len(removed)} of its containers and " if removed else ""
+        what = f"entry {seq} ({data.get('lane')}/{data.get('tool')} run {data.get('run_id')})"
+        _release(engagement, seq, call_id, recorded, KILL_CONFIRMED, f"the call's own run checked again: its daemon {gone}lists none of its containers", what, report)
+    except Exception as exc:  # noqa: BLE001 - the outcome is recorded; any failure here leaves the start held, as before
+        return None, str(exc)
+    return (report.entries[0], None) if report.entries else (None, report.left[0] if report.left else "no release was written")
+
+
+def _on_knight_net(recorded: Any) -> bool:
+    """Whether a start's recorded daemon is knight-net's, by its name or its socket, as run._ran_on_knight_net reads a
+    call entry's; a field that names no daemon is not."""
+    if not (isinstance(recorded, dict) and isinstance(recorded.get("name"), str) and isinstance(recorded.get("host"), str)):
+        return False
+    try:
+        return daemons.Daemon(recorded["name"], recorded["host"]).on_knight_net
+    except (daemons.DaemonError, ValueError):
+        return bool(recorded["name"] == daemons.KNIGHT_NET)
+
+
+def _remove(recorded: Any, call_id: str, engagement: str | None = None, deadline: float | None = None) -> tuple[str | None, list[str]]:
+    """Remove a call's containers on the daemon its start recorded: (None, ids) once confirmed, else (why not, ids removed).
+
+    `engagement` narrows the removal to that engagement's containers as well as the call's (the run's own settle),
+    and `deadline` (a time.monotonic) bounds its listings; reconcile's own pass gives neither, as before. The daemon is
+    asked its id again once the removal is confirmed, so a daemon replaced behind the socket while it listed never
+    confirms anything."""
     if not isinstance(recorded, dict) or not all(isinstance(recorded.get(k), str) for k in ("name", "host", "id")):
         return "its start records no daemon Knight can ask", []
     name, host = recorded["name"], recorded["host"]
@@ -317,11 +381,19 @@ def _remove(recorded: Any, call_id: str) -> tuple[str | None, list[str]]:
     if found.get("id") != recorded["id"]:
         return f"the Docker daemon {name} at {host} now reports id {found.get('id')}, not {recorded['id']} as the start recorded, so the daemon the call ran on is not the one answering", []
     try:
-        return None, box.kill_call(call_id)
+        removed = box.kill_call(call_id, engagement=engagement, deadline=deadline)
     except daemons.UnconfirmedError as exc:
         return str(exc), list(exc.done)
     except daemons.DaemonError as exc:
         return str(exc), []
+    try:
+        again = box.identity()
+    except daemons.DaemonError as exc:
+        return f"the Docker daemon {name} at {host} did not answer once its listing showed none of the call's containers: {exc}", removed
+    if again.get("id") != recorded["id"]:
+        return (f"the Docker daemon {name} at {host} reports id {again.get('id')} once its listing showed none of the call's containers, not "
+                f"{recorded['id']} as the start recorded, so that listing may not be the daemon the call ran on"), removed
+    return None, removed
 
 
 def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, Any], what: str, report: Report) -> dict[str, Any] | None:

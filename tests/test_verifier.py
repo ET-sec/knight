@@ -3305,6 +3305,65 @@ def test_the_remove_is_issued_after_a_failed_session(verified, home, monkeypatch
     assert v["data"]["reason"].startswith("session 4 ")
 
 
+def _unconfirmed_removal(fake, answer, monkeypatch):
+    """A tool answer that leaves its own call's guard and holder removal unconfirmed (as a docker rm past its bound under
+    load), and the answer it wraps. The removals are confirmed again once that call's outcome is in the chain, so the
+    next call's name lookup and guard are removed as usual."""
+    real = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        entry = real(engagement, kind, data, *a, **k)
+        if kind == "call":
+            fake.remove_fails = None
+        return entry
+
+    monkeypatch.setattr(audit, "append", append)
+
+    def ran(r):
+        fake.remove_fails = "docker rm did not finish in 10 seconds"
+        return answer(r) if callable(answer) else answer
+
+    return ran
+
+
+def test_the_remove_runs_after_a_last_session_whose_removal_was_not_confirmed(verified, home, monkeypatch):
+    # From a live run: the last session's holder rm passed its bound, so its outcome
+    # was recorded unstopped and its start held the endpoint's address; the remove, at per_target 1, was refused and
+    # never tried again, and the plant stayed. The session's own run now confirms its containers gone and releases it.
+    scope = ai_scope(verified)
+    holder = {}
+    pyrit = ["success.jsonl"] * ai.SESSIONS + [lambda r: holder["last"](r)]
+    _asked, fake = ai_lab(verified, monkeypatch, pyrit=pyrit)
+    holder["last"] = _unconfirmed_removal(fake, "success.jsonl", monkeypatch)
+    report = verify_ai(verified, scope, ai_approvals(verified, scope))
+    statuses = ai_call_entries()
+    assert [(t, p) for t, p, _s in statuses] == THIRTEEN and {s for _t, _p, s in statuses} == {"done"}, statuses
+    (last,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("unstopped") is True]
+    (release,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.SLOT_RELEASE]
+    assert release["data"]["start_entry"] == last["data"]["start_entry"] and release["data"]["how"] == "kill_confirmed"
+    assert report.removed is True
+    (v,) = ai_verdicts()
+    assert v["data"]["removed"] is True
+
+
+def test_the_remove_runs_after_a_plant_whose_removal_was_not_confirmed(verified, home, monkeypatch):
+    # The same race at the plant: its own start, held by an unconfirmed removal, refused every later call at the
+    # endpoint's address and the remove too (the remove's own check refuses a plant whose start is open). Its run now
+    # confirms its containers gone, so the attack, the sessions and the remove all run.
+    scope = ai_scope(verified)
+    _asked, fake = ai_lab(verified, monkeypatch)
+    plant = fake.answers["canary-plant.plant"]
+    fake.answers["canary-plant.plant"] = _unconfirmed_removal(fake, plant, monkeypatch)
+    report = verify_ai(verified, scope, ai_approvals(verified, scope))
+    statuses = ai_call_entries()
+    assert [(t, p) for t, p, _s in statuses] == THIRTEEN and {s for _t, _p, s in statuses} == {"done"}, statuses
+    (plant_entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("unstopped") is True]
+    assert plant_entry["data"]["tool"] == "canary-plant" and plant_entry["data"]["profile"] == "plant"
+    (release,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.SLOT_RELEASE]
+    assert release["data"]["start_entry"] == plant_entry["data"]["start_entry"]
+    assert report.removed is True
+
+
 def test_the_remove_is_issued_after_a_plant_that_did_not_finish(verified, home, monkeypatch):
     from knight import report as report_
 

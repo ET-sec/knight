@@ -757,6 +757,13 @@ class Result:
     # Why the call's daemon did not confirm its containers were removed, as the record's `cleanup` says it, for the
     # terminal to print beneath the status (write_record sets it). The record and the chain entry carry it already.
     cleanup: str | None = None
+    # Set by write_record once the call's chain entry says `unstopped`: a container of the call may still run. execute
+    # then confirms once more before it drops the call's lease (reconcile.settle_own), and `released`
+    # is the entry of the `slot_release` that wrote, or None while the start stays held. `start_entry` is this run's own
+    # commit, which is the only start the settle may release.
+    unstopped: bool = False
+    released: int | None = None
+    start_entry: int | None = None
     # The gate's no_answer, set only on a decoy refusal gate.ask made without the policy's answer, as the chain entry's
     # gate_no_answer: for the operator's terminal and knight ci to say when the gate was down (gate.down), since such
     # a refusal carries class decoy. Never put in the reasons.
@@ -1364,6 +1371,9 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     except audit.AuditError as exc:
         raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run, unmarked=unmarked is not None,
                                           reasons=result.reasons)) from exc
+    # Only once the chain holds the outcome, since the settle reads it there.
+    result.start_entry = extra["start_entry"] if type(extra.get("start_entry")) is int else None
+    result.unstopped = extra.get("unstopped") is True and result.start_entry is not None
     return path
 
 
@@ -2593,7 +2603,18 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
+        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
+        if result.unstopped and not result.standing:
+            # A removal that only passed its bound (a holder's docker rm under load) kept the
+            # start, its claim and its address held until a human ran knight reconcile, so the next call at the
+            # address was refused (a canary plant's remove among them). While the lease is still held and every docker
+            # command of the call has returned, the run asks reconcile's own proof once: the start is released only
+            # when the daemon lists none of the call's containers, and stays held otherwise, as before. A call on
+            # knight-net's daemon (`standing`, write_record) is left as it was: that daemon is spent whatever a
+            # release says (net_chain_refusal), so its start goes to knight reconcile and its lines stay true; settle_own
+            # checks the start's daemon for that too. Only this run's own start is settled, never an earlier attempt's.
+            result.released, _left = reconcile.settle_own(engagement, call_id, result.start_entry)
+        return result
 
 
 def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:

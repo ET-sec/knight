@@ -1684,7 +1684,7 @@ def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatc
     (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
     (refused,) = [r for r in results if r.status == "refused"]
     assert refused.reasons == [
-        f"address 172.18.0.2 is held by the call at audit chain entry {start['seq']}; it frees when that call's outcome is recorded, or knight reconcile or knight halt releases it"
+        f"address 172.18.0.2 is held by the call at audit chain entry {start['seq']}; it frees when that call's outcome says its containers are gone, or knight reconcile or knight halt releases it"
     ]
     assert refused.failure_class == "infra_transient"
 

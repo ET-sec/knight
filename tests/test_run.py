@@ -7632,7 +7632,7 @@ def test_a_halt_after_the_commit_stops_the_tool_and_closes_the_start(verified, h
 
 def _held(seq):
     """Why a call is refused while the call committed at chain entry `seq` holds 172.18.0.2's one slot."""
-    return f"address 172.18.0.2 is held by the call at audit chain entry {seq}; it frees when that call's outcome is recorded, or knight reconcile or knight halt releases it"
+    return f"address 172.18.0.2 is held by the call at audit chain entry {seq}; it frees when that call's outcome says its containers are gone, or knight reconcile or knight halt releases it"
 
 
 def _starts():
@@ -7648,6 +7648,7 @@ def test_a_call_whose_kill_was_not_confirmed_holds_its_address(verified, home, m
     fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
     fake.hang = lambda r: not r.resolving
     fake.kill_fails = STALLED
+    fake.kill_call_fails = STILL_LISTED
     first = run.execute(dict(SCAN), verified[0], verified[2])
     assert first.status == "failed" and _calls()[-1]["unstopped"] is True
     (start,) = _starts()
@@ -7658,7 +7659,9 @@ def test_a_call_whose_kill_was_not_confirmed_holds_its_address(verified, home, m
     assert len(fake.tools) == 1 and len(_starts()) == 1
     entry = _calls()[-1]
     assert entry["start_entry"] is None and entry["failure_class"] == "infra_transient"
-    # A halt that reached the daemon closes the start, and once the halt is lifted the address is free again.
+    # A halt that reached the daemon closes the start, and once the halt is lifted the address is free again. The
+    # daemon now confirms the call's containers gone to the halt's sweep, which removes them by the call's label too.
+    fake.kill_call_fails = None
     audit.halt("lab-001", "drill", "tester")
     audit.resume("lab-001", verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
     assert _open_starts() == []
@@ -7694,7 +7697,7 @@ def test_per_target_2_allows_two_commits_at_one_address_and_refuses_the_third(ve
     assert len(starts) == 2 and len(fake.tools) == 2
     assert third.status == "refused" and third.reasons == [
         f"address 172.18.0.2 is held by the calls at audit chain entries {starts[0]} and {starts[1]}, as many as per_target 2 allows;"
-        " a slot frees when one of those calls' outcome is recorded, or knight reconcile or knight halt releases it"
+        " a slot frees when one of those calls' outcome says its containers are gone, or knight reconcile or knight halt releases it"
     ]
     assert _open_starts() == []
 
@@ -7744,6 +7747,184 @@ def test_the_slot_frees_when_the_outcome_is_recorded(verified, home, monkeypatch
         assert result.status == "done", result.reasons
         assert _open_starts() == []
     assert len(fake.tools) == 3
+
+
+def _releases():
+    return [e for e in audit.read("lab-001") if e["kind"] == audit.SLOT_RELEASE]
+
+
+def _removal_stalls(fake):
+    """The scan's answer, which leaves the tool's own guard and holder removal unconfirmed (its name lookup's went)."""
+
+    def scan(_r):
+        fake.remove_fails = RM_STALLED
+        return NMAP_XML
+
+    return scan
+
+
+@needs_opa
+def test_a_call_whose_removal_was_not_confirmed_frees_its_address_once_its_own_run_confirms_it(verified, home, monkeypatch):
+    # A call whose tool finished but whose guard or holder removal passed its bound was
+    # recorded unstopped, so its start held the address until a human ran knight reconcile, and the next call there was
+    # refused, and one live run left its canary plant in place so. The run now confirms once more, by reconcile's own
+    # proof, before it drops the call's lease: kill_call on the start's daemon and a listing that shows none of them.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+    first = run.execute(dict(SCAN), verified[0], verified[2])
+    assert first.status == "done", first.reasons
+    (start,) = _starts()
+    entry = _calls()[-1]
+    # The outcome says what was true when it was written: the removal was not confirmed then.
+    assert entry["start_entry"] == start["seq"] and entry["unstopped"] is True and entry["cleanup"].endswith(RM_STALLED)
+    call_id = start["data"]["call_id"]
+    (release,) = _releases()
+    # The release is a later entry, after the outcome, which stays as written.
+    assert release["seq"] > max(e["seq"] for e in audit.read("lab-001") if e["kind"] == "call")
+    assert release["data"]["start_entry"] == start["seq"] and release["data"]["call_id"] == call_id and release["data"]["how"] == "kill_confirmed"
+    assert release["data"]["daemon"] == start["data"]["daemon"]
+    (kill,) = [e for e in fake.events if e[0] == "kill_call"]
+    assert kill[1] == call_id and kill[2]
+    assert _open_starts() == [] and first.cleanup is not None and first.released == release["seq"]
+    fake.remove_fails = None
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    second = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert second.status == "done", second.reasons
+    assert len(fake.tools) == 2
+
+
+@needs_opa
+def test_a_call_whose_containers_its_run_cannot_confirm_gone_still_holds_its_address(verified, home, monkeypatch):
+    # Pin, fail closed: when the run's own confirm meets a daemon that still lists a container of the call, nothing is
+    # released, and the next call at the address is refused as before, naming the start.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+    fake.kill_call_fails = "still listed"
+    first = run.execute(dict(SCAN), verified[0], verified[2])
+    assert first.status == "done" and _calls()[-1]["unstopped"] is True, first.reasons
+    (start,) = _starts()
+    assert _releases() == [] and _open_starts() == [start["seq"]]
+    fake.remove_fails = None
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    second = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert second.status == "refused" and second.reasons == [_held(start["seq"])]
+    assert len(fake.tools) == 1
+
+
+# --- The run's own settle, more cases ---------------------------------------------
+# Each test below failed before its fix, except the pins marked as such.
+
+
+def _after_the_outcome(monkeypatch, then):
+    """Run `then()` once, right after the next `call` entry is written: between a call's outcome and its run's settle."""
+    real = audit.append
+    done = []
+
+    def append(engagement, kind, data, *a, **k):
+        entry = real(engagement, kind, data, *a, **k)
+        if kind == "call" and not done:
+            done.append(entry["seq"])
+            then()
+        return entry
+
+    monkeypatch.setattr(audit, "append", append)
+
+
+def _kill_calls(fake):
+    """Every kill_call the fake was asked, with its keyword arguments."""
+    asked = []
+    real = fake.kill_call
+
+    def kill_call(call_id, engagement=None, lane=None, deadline=None):
+        asked.append({"call_id": call_id, "engagement": engagement, "lane": lane, "deadline": deadline})
+        return real(call_id, engagement=engagement, lane=lane, deadline=deadline)
+
+    fake.kill_call = kill_call
+    return asked
+
+
+@needs_opa
+def test_a_run_releases_its_own_start_and_never_an_earlier_attempt_of_the_same_call_id(verified, home, monkeypatch):
+    # The settle picked the oldest open start naming the call id, so a second attempt under the same id released
+    # the first attempt's start and left its own holding the address, while its terminal said the release was its own.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+    fake.kill_call_fails = STILL_LISTED
+    same = "c" * 32
+    first = run.execute(dict(SCAN), verified[0], verified[2], per_target=2, call_id=same)
+    assert first.status == "done" and _releases() == [], first.reasons
+    (held,) = _starts()
+    fake.remove_fails = fake.kill_call_fails = None
+    second = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2], per_target=2, call_id=same)
+    assert second.status == "done", second.reasons
+    own = _starts()[-1]
+    assert own["seq"] != held["seq"] and own["data"]["call_id"] == held["data"]["call_id"] == same
+    (release,) = _releases()
+    assert release["data"]["start_entry"] == own["seq"] and second.released == release["seq"]
+    assert _open_starts() == [held["seq"]]
+
+
+@needs_opa
+def test_the_runs_settle_narrows_its_removal_to_the_engagement_and_bounds_it_by_a_deadline(verified, home, monkeypatch):
+    # The settle removed by the call's label alone, as reconcile's orphan pass does, so one call id in two
+    # engagements would reach the other's containers; and it handed kill_call no deadline, so a slow daemon held the
+    # call's lease, the install hold and its worker for every round of listing.
+    from knight import reconcile
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+    asked = _kill_calls(fake)
+    clock = time.monotonic()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.released is not None, result.reasons
+    (settle,) = asked
+    assert settle["call_id"] == _starts()[-1]["data"]["call_id"] and settle["engagement"] == "lab-001"
+    assert settle["deadline"] is not None and clock < settle["deadline"] <= time.monotonic() + reconcile.SETTLE_SECONDS
+
+
+@needs_opa
+def test_a_daemon_that_answers_with_another_id_once_its_removal_is_done_releases_nothing(verified, home, monkeypatch):
+    # The daemon's id was asked once, before the removal; a daemon replaced behind the socket while kill_call
+    # listed would list none of the call's containers and the start was released. The id is asked again after.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+    real = fake.kill_call
+
+    def swapped(call_id, engagement=None, lane=None, deadline=None):
+        removed = real(call_id, engagement=engagement, lane=lane, deadline=deadline)
+        fake.daemon_id = "a-new-daemon"
+        return removed
+
+    fake.kill_call = swapped
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.released is None, result.reasons
+    (start,) = _starts()
+    assert _releases() == [] and _open_starts() == [start["seq"]]
+
+
+@needs_opa
+@pytest.mark.parametrize("meets", ["another id", "a daemon down", "a halt"])
+def test_the_runs_settle_fails_closed_and_never_raises(verified, home, monkeypatch, real_stop_containers, meets):
+    # Pins: the settle meets a daemon that answers with another id, or none at all, or a halt that lands between the
+    # outcome and the settle. It writes no release, raises nothing, and the call's result is what the run made it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": _removal_stalls(fake)}
+
+    def then():
+        if meets == "another id":
+            fake.daemon_id = "a-new-daemon"
+        elif meets == "a daemon down":
+            fake.down = "the socket is gone"
+        else:
+            audit.halt("lab-001", "drill", "tester")
+
+    _after_the_outcome(monkeypatch, then)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.released is None, result.reasons
+    (start,) = _starts()
+    assert _releases() == [] and _calls()[-1]["unstopped"] is True
+    # A halt that reached the daemon closes the start itself; the other two leave it held for a halt or knight reconcile.
+    assert _open_starts() == ([] if meets == "a halt" else [start["seq"]])
 
 
 # --- A call has a 180 second budget before its commit, and a hard deadline after it ------------
@@ -8258,6 +8439,9 @@ def test_a_lab_name_on_an_engine_that_is_not_docker_is_refused_in_its_own_words(
 
 STALLED = f"docker kill did not finish in {container.KILL_SECONDS} seconds, and docker ps still lists it"
 RM_STALLED = "docker rm did not finish in 60 seconds"
+# Why the run's own confirm once its outcome is recorded unstopped (reconcile.settle_own) finds a
+# container of the call still listed: the tests of a start that stays held set it beside their kill or removal failure.
+STILL_LISTED = "docker ps still lists it"
 
 
 def _open_starts():
@@ -8272,6 +8456,7 @@ def test_a_timeout_kill_nobody_confirmed_keeps_the_start_open_for_the_next_halt(
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
     fake.hang = lambda r: not r.resolving
     fake.kill_fails = STALLED
+    fake.kill_call_fails = STILL_LISTED
     result = run.execute(dict(SCAN), verified[0], verified[2])
     timeout = profile.load("scout", "nmap").timeout_seconds
     (tool,) = fake.tools
@@ -8343,6 +8528,7 @@ def test_a_clean_scan_keeps_its_output_when_the_guard_removal_is_unconfirmed(ver
         return NMAP_XML
 
     fake.answers = {"nmap.service_scan": scan}
+    fake.kill_call_fails = STILL_LISTED
     result = run.execute(dict(SCAN), verified[0], verified[2])
     (tool,) = fake.tools
     # The tool's holder sticks too (OOM-FC), so it leads the cleanup words, then the guard.
@@ -9633,6 +9819,7 @@ def test_a_tool_killed_at_the_window_end_is_halted_window_closed(verified, home,
     fake.hang = lambda r: not r.resolving
     if not confirmed:
         fake.kill_fails = STALLED
+        fake.kill_call_fails = STILL_LISTED
     _seconds_before_the_window_end(monkeypatch, verified[0], 90)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "halted", (result.status, result.reasons)
@@ -14547,6 +14734,39 @@ def test_a_knight_net_call_whose_kill_was_not_confirmed_says_its_daemon_takes_no
     assert lines[:1 + len(record["reasons"])] == ["failed", *[f"  - {r}" for r in record["reasons"]]], out
     assert any(r.endswith("may still run") for r in record["reasons"]), record["reasons"]
     assert lines[1 + len(record["reasons"]):] == [*[f"  - {line}" for line in _standing(sock)], f"record: {record_path}"], out
+
+
+@needs_opa
+def test_a_knight_net_call_whose_kill_was_not_confirmed_is_not_settled_by_its_run(net_scope, stamp_folder, home, tmp_path, monkeypatch, capsys):
+    # The run leaves a call on knight-net's daemon to knight reconcile, since that daemon is spent
+    # whatever a release says, but only terminal lines held that, and a settle of a call with no cleanup text printed
+    # none. Its run asks no kill_call of either daemon and writes no slot_release, and its start stays open.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.hang = lambda r: not r.resolving
+    net.kill_fails = STALLED
+    lanes_asked, net_asked = _kill_calls(lanes), _kill_calls(net)
+    code = _net_cli(tmp_path / "net.yaml", net_scope[1], tmp_path, dict(ZAP_SCAN))
+    assert code == 1
+    (start,) = _starts()
+    assert _calls()[-1]["unstopped"] is True and _calls()[-1]["start_entry"] == start["seq"]
+    assert lanes_asked == net_asked == [] and _releases() == [] and _open_starts() == [start["seq"]]
+
+
+def test_the_runs_settle_leaves_a_start_on_knight_nets_daemon_to_reconcile(verified, home, monkeypatch):
+    # The settle's own check: whatever its caller asks, a start whose recorded daemon is knight-net's is left held,
+    # with no listing and no removal on any daemon.
+    from knight import daemons, reconcile
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    asked = _kill_calls(fake)
+    on_net = {"name": daemons.KNIGHT_NET, "host": DAEMON["host"], "id": "net-1"}
+    call_id = "d" * 32
+    start = audit.append("lab-001", audit.CALL_STARTED, {"call_id": call_id, "run_id": "r0", "lane": "web", "tool": "zap", "address": "172.18.0.2", "daemon": on_net})
+    audit.append("lab-001", "call", {"call_id": call_id, "status": "failed", "run_id": "r0", "start_entry": start["seq"], "unstopped": True, "daemon": on_net})
+    released, why = reconcile.settle_own("lab-001", call_id, start["seq"])
+    assert released is None and "knight-net" in why
+    assert asked == [] and _releases() == [] and _open_starts() == [start["seq"]]
 
 
 @needs_opa

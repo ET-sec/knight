@@ -21,6 +21,11 @@ SECOND = "dvwa.lab.test"
 FINISHED = "the call finished, but its daemon did not confirm its containers were removed: "
 MAY_RUN = "a container of this call may still run; once this command has ended, knight reconcile lab-001 removes it"
 EARLIER = "an earlier call at audit chain entry {seq} left a container on this call's daemon whose removal was not confirmed"
+# Why the run's own confirm (reconcile.settle_own) finds the call's container still listed: the tests of
+# the held path set it, so their call's start stays open as one whose containers the daemon still lists.
+STILL_LISTED = "docker ps still lists it"
+RELEASED = ("the run then checked again and its daemon lists none of this call's containers, so audit chain entry {seq} released "
+            "the call's address and claim")
 
 
 @pytest.fixture
@@ -61,6 +66,7 @@ def _calls():
 def test_a_done_call_whose_guard_removal_stalled_says_so_beneath_done(tmp_path, home, monkeypatch, capsys, two_targets):
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", SECOND: "172.18.0.3"}))
     fake.answers = {"nmap.service_scan": _stalls(fake)}
+    fake.kill_call_fails = STILL_LISTED
     code, out, err = _run(tmp_path, *two_targets, dict(SCAN), capsys)
     (tool,) = fake.tools
     # OOM-FC: the holder's removal stalls too, and its cleanup folds in before the guard's (both_left in Docker._run).
@@ -79,9 +85,45 @@ def test_a_done_call_whose_guard_removal_stalled_says_so_beneath_done(tmp_path, 
 
 
 @needs_opa
+def test_a_done_call_whose_run_then_confirmed_its_containers_gone_says_its_address_is_free(tmp_path, home, monkeypatch, capsys, two_targets):
+    # The run confirms once more before it ends (reconcile.settle_own), so a removal that only
+    # passed its bound is released by the call's own run. The first line still says what the outcome recorded; the
+    # second says the release, never that a container may still run or that knight reconcile is needed.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", SECOND: "172.18.0.3"}))
+    fake.answers = {"nmap.service_scan": _stalls(fake)}
+    code, out, err = _run(tmp_path, *two_targets, dict(SCAN), capsys)
+    (release,) = [e for e in audit.read("lab-001") if e["kind"] == audit.SLOT_RELEASE]
+    lines = out.splitlines()
+    assert code == 0 and lines[0] == "done" and err == "", out + err
+    assert lines[1].startswith(f"  - {FINISHED}"), out
+    assert lines[2] == f"  - {RELEASED.format(seq=release['seq'])}", out
+    assert MAY_RUN not in out and "knight halt" not in out, out
+
+
+@needs_opa
+def test_a_failed_call_whose_kill_its_run_then_confirmed_says_its_address_is_free(tmp_path, home, monkeypatch, capsys, two_targets):
+    # A timeout kill the daemon did not confirm leaves no cleanup text, only the reason that its
+    # container may still run, and the release line sat behind the cleanup text, so a run that then confirmed the
+    # container gone and released its start said nothing of it. The release line stands on its own.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", SECOND: "172.18.0.3"}))
+    fake.answers = {"nmap.service_scan": lambda _r: NMAP_XML}
+    fake.hang = lambda r: not r.resolving
+    fake.kill_fails = "docker kill did not finish in 10 seconds, and docker ps still lists it"
+    code, out, err = _run(tmp_path, *two_targets, dict(SCAN), capsys)
+    (release,) = [e for e in audit.read("lab-001") if e["kind"] == audit.SLOT_RELEASE]
+    entry = _calls()[-1]["data"]
+    assert entry["status"] == "failed" and entry["unstopped"] is True and "cleanup" not in entry
+    lines = out.splitlines()
+    assert code == 1 and lines[0] == "failed" and err == "", out + err
+    assert f"  - {RELEASED.format(seq=release['seq'])}" in lines, out
+    assert FINISHED not in out and MAY_RUN not in out, out
+
+
+@needs_opa
 def test_a_later_call_on_the_same_daemon_names_the_earlier_calls_open_start(tmp_path, home, monkeypatch, capsys, two_targets):
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", SECOND: "172.18.0.3"}))
     fake.answers = {"nmap.service_scan": _stalls(fake)}
+    fake.kill_call_fails = STILL_LISTED
     _run(tmp_path, *two_targets, dict(SCAN), capsys)
     first = _calls()[-1]
     assert first["data"]["unstopped"] is True and first["data"]["start_entry"] in {e["seq"] for e in audit.open_starts(audit.read("lab-001"))}
@@ -141,6 +183,7 @@ def _stalled_then(tmp_path, monkeypatch, capsys, two_targets, between=None, daem
     second call's exit code, output and entry."""
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", SECOND: "172.18.0.3"}))
     fake.answers = {"nmap.service_scan": _stalls(fake)}
+    fake.kill_call_fails = STILL_LISTED
     _run(tmp_path, *two_targets, dict(SCAN), capsys)
     first = _calls()[-1]
     if between is not None:
