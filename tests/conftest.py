@@ -37,7 +37,11 @@ how the daemons are named asks for `real_lanes`, `real_knight_re` or
 rootful Docker Engine 28 daemon with the id `test-daemon`, without a docker
 command, so a fake docker command line never sees the question. A test of
 how the answer
-is read asks for `real_identity`, and exploit or capture class work asks for
+is read asks for `real_identity`. A build of one of Knight's own images runs
+through `images._run_build`, which starts it with subprocess.Popen; in unit
+tests `_builds_through_run` puts one subprocess.run in its place, which the
+tests' fakes of the docker command line answer, and a test of how a build is
+run and cut asks for `real_run_build`. Exploit or capture class work asks for
 `rootless_daemon`. A live test reaches its daemon on purpose, so in a live
 session (KNIGHT_LAB_TESTS=1, KNIGHT_RE_TESTS=1 or KNIGHT_NET_TESTS=1) every
 guard here stands aside for it, and only for it: a test is live when its own
@@ -172,7 +176,7 @@ def knight_import_guard() -> tuple[Path, Path, int, bool]:
     """What the import guard read when this process imported this file: in an xdist worker, the worker's own."""
     return IMPORT_GUARD
 
-from knight import anchor, audit, confine, container, daemons, doh, guard, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
+from knight import anchor, audit, confine, container, daemons, doh, guard, images, keystore, mode, opa, passkey, providers, records  # noqa: E402,I001
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import inprocess_sandbox  # noqa: E402
@@ -192,6 +196,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_KNIGHT_NET = daemons.knight_net
 REAL_NET_PROBLEMS = confine.net_problems
+REAL_RUN_BUILD = images._run_build
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
 REAL_HTTPS_AT = doh.https_at
@@ -342,6 +347,25 @@ def _test_daemon(request, monkeypatch):
     monkeypatch.setattr(confine, "net_problems", _unstubbed("confine", "net_problems", what="knight-net's VM and its daemon",
                                                             hint="stand it in, or ask for real_{name} and stand in every reader under it"))
     monkeypatch.setattr(container.Docker, "identity", _identity(rootless=False))
+
+
+def _build_through_run(argv, *, timeout, env, until=None):
+    """The build runner every unit test meets: one subprocess.run, which the tests' fakes of the docker command line
+    answer, so a build a fake does not take reaches TEST_DAEMON's missing socket and never a real daemon."""
+    return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False, env=env, start_new_session=True)
+
+
+@pytest.fixture(autouse=True)
+def _builds_through_run(request, monkeypatch):
+    if live_test(request.node):
+        return
+    monkeypatch.setattr(images, "_run_build", _build_through_run)
+
+
+@pytest.fixture
+def real_run_build(monkeypatch):
+    """The real images._run_build, which starts the build with subprocess.Popen, for a test of how a build is run and cut."""
+    monkeypatch.setattr(images, "_run_build", REAL_RUN_BUILD)
 
 
 @pytest.fixture(autouse=True)

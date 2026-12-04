@@ -1537,6 +1537,10 @@ def _execute(
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
     def unready(exc: Exception) -> Result:
+        if isinstance(exc, images.BuildCut):
+            # A build the window cut is the window's, filed as osint's other window ends.
+            reported["cause"] = credential.WINDOW_CLOSED
+            return refuse([str(exc)], "halted", cls=failure.POLICY)
         # A daemon that does not answer may answer later; a profile, image or guard Knight cannot make ready is its own.
         cls = failure.INFRA_TRANSIENT if isinstance(exc, daemons.DaemonError) else failure.INFRA_FATAL
         return refuse([str(exc)], "failed", cls=cls)
@@ -1598,7 +1602,7 @@ def _execute(
             # The fetcher of a brokered lookup asks the call's broker on loopback, at the broker module's one address.
             **({profile.BROKER_SLOT: brokers.URL} if prof.broker is not None else {}),
         })
-        with observe.stage("prepare"):
+        with observe.stage("prepare"), images.builds_until(credential.window_end(verified_scope)):
             image = box.image(prof, call["engagement"])
             guard_image = box.guard_image(call["engagement"])
             # OOM-FC: the fetcher carries a call id, so it runs a holder; ready its image here,

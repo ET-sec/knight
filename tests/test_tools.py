@@ -161,13 +161,18 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
         calls.append(sub)
         if sub == "build":
             assert cmd[cmd.index("--label") + 1] == f"knight.src={full}"
-        # A present image answers with its knight.src label.
-        return subprocess.CompletedProcess(cmd, answers[sub if sub != "image" else "inspect"], full if sub == "image" else "", "boom")
+        # A present image answers with its knight.src label, and a missing one in Docker's words (images.NO_SUCH_IMAGE),
+        # the one failed inspect that builds.
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            # Whether the tag is there at all (images._labelled asks): listed when its inspect answers.
+            return subprocess.CompletedProcess(cmd, 0, "" if answers["inspect"] else "24f57ff6c437\n", "")
+        said = "Error: No such image: knight-box\n" if sub == "image" else "boom"
+        return subprocess.CompletedProcess(cmd, answers[sub if sub != "image" else "inspect"], full if sub == "image" else "", said)
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
     assert images.ensure("box", tmp_path, daemon=daemons.lanes()).startswith("knight-box:")
-    assert calls == ["image", "build"]
+    assert calls == ["image", "image", "build"]  # the label inspect, then image ls, then the build
     answers["inspect"] = 0
     calls.clear()
     images.ensure("box", tmp_path, daemon=daemons.lanes())
@@ -179,7 +184,9 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
     def slow(cmd, **kw):
         if dockerargv.sub(cmd) == "build":
             raise subprocess.TimeoutExpired(cmd, 1)
-        return subprocess.CompletedProcess(cmd, 1, "", "")
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image: knight-box\n")
 
     monkeypatch.setattr(images.subprocess, "run", slow)
     with pytest.raises(images.ImageError, match="longer than"):

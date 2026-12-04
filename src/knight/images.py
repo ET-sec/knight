@@ -49,10 +49,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
-from collections.abc import Collection
+import threading
+import time
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -76,6 +79,12 @@ WRAPPER_TREE = "wrapper"
 # pins strip and check both ZAP images.
 STAGED: dict[str, tuple[tuple[str, str], ...]] = {"zap-active": (("harden.py", "zap/harden.py"),)}
 BUILD_SECONDS = 1800
+# How often a running build reads the wall clock against its window's end, as the guard reads it:
+# a host that sleeps moves the wall clock and not the monotonic one a single wait would count.
+BUILD_SLICE = 5.0
+# The end a build on this thread must finish by, set by builds_until for the length of a call; None,
+# as for knight tools build and install, leaves a build BUILD_SECONDS.
+_BUILD_END = threading.local()
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 # A full folder hash, as `source_sha256` gives it and the `knight.src` label and a scan record's `source_sha256` hold it.
 SOURCE = re.compile(r"[0-9a-f]{64}")
@@ -378,6 +387,43 @@ def _net_refusal(name: str) -> str:
     return f"image builds on knight-net are refused: its images come from knight net images export on the lanes daemon, loaded by vm/knight-net.sh build (decision 0020, as amended); {name} was not built there"
 
 
+class BuildCut(ImageError):
+    """A build inside a call that the call's window end cut short, or left no time to start (builds_until)."""
+
+
+@contextlib.contextmanager
+def builds_until(end: datetime | None) -> Iterator[None]:
+    """For the length of the block, a build on this thread waits at most until `end`, the call's window end, and one
+    with no time left is never started (BuildCut): run.execute and osint readying a call's images. With None a build
+    keeps BUILD_SECONDS."""
+    before = getattr(_BUILD_END, "end", None)
+    _BUILD_END.end = end
+    try:
+        yield
+    finally:
+        _BUILD_END.end = before
+
+
+def _build_seconds(name: str) -> tuple[float, datetime | None]:
+    """How long a build of `name` may take on this thread, and the window end that cut it, or None when nothing did."""
+    from knight import credential  # credential's clock, which the tests move; imported here as daemons imports confine
+
+    end = getattr(_BUILD_END, "end", None)
+    if end is None:
+        return BUILD_SECONDS, None
+    left = (end - credential._now()).total_seconds()
+    if left <= 0:
+        raise BuildCut(f"{name} was not built: the engagement window ended at {end.strftime('%Y-%m-%dT%H:%M:%SZ')}, so nothing was built or run")
+    return (left, end) if left < BUILD_SECONDS else (BUILD_SECONDS, None)
+
+
+def _window_passed(end: datetime) -> bool:
+    """Whether the wall clock (credential._now) has reached the window's `end`."""
+    from knight import credential  # credential's clock, which the tests move; imported here as _build_seconds does
+
+    return credential._now() >= end
+
+
 def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str], *, lock: bytes | None = None,
            artifacts: Collection[str] = ()) -> None:
     """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name.
@@ -405,11 +451,18 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
             raise SourceMoved(f"build folder {name} changed after its hash was taken: the copy Knight builds from hashes to {copied[:12]}, not {full[:12]}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
         if artifacts:
             _place_artifacts(name, copy, artifacts)
+        seconds, cut_at = _build_seconds(name)
+        end = getattr(_BUILD_END, "end", None)
         try:
             # A call bound to this thread (observe.bind, knightd's pump) is named as waiting on the build while it runs.
             with observe.in_flight("docker build"):
-                built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+                built = _run_build(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), timeout=seconds, env=env, until=end)
         except subprocess.TimeoutExpired as exc:
+            if cut_at is None and end is not None and _window_passed(end):
+                # The wall clock passed the window's end before BUILD_SECONDS ran out: a host that slept.
+                cut_at = end
+            if cut_at is not None:
+                raise BuildCut(f"building {name} did not finish before the engagement window ends at {cut_at.strftime('%Y-%m-%dT%H:%M:%SZ')}, so nothing was run") from exc
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
     if built.returncode != 0:
         raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
@@ -452,18 +505,109 @@ def _place_artifacts(name: str, copy: Path, artifacts: Collection[str]) -> None:
             raise ImageError(f"{name}'s artifact {each} at {source} hashes to {digest.hexdigest()}, and the lock names {sha256}; nothing was built, so run knight tools install to fetch and verify it again")
 
 
+def _run_build(argv: list[str], *, timeout: float, env: dict[str, str], until: datetime | None = None) -> subprocess.CompletedProcess[str]:
+    """Run one docker build in a session and process group of its own, its output read with errors replaced. On its
+    timeout (BUILD_SECONDS, or what a call's window left) the build is cut before it is reaped (_cut_build), and
+    subprocess.TimeoutExpired is raised as subprocess.run raises it. Anything else that
+    ends the wait, Ctrl-C's KeyboardInterrupt included, cuts the build too and is raised on: the build has no terminal
+    of its own, so the interrupt reaches Knight alone. The wait runs in slices of BUILD_SLICE seconds, and
+    after each the wall clock (credential._now) is read against `until`, the call's window end, so a host that slept
+    through it still cuts there."""
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env, start_new_session=True) as proc:
+        try:
+            while True:
+                left = deadline - time.monotonic()
+                try:
+                    out, err = proc.communicate(timeout=max(0.0, min(BUILD_SLICE, left)))
+                    break
+                except subprocess.TimeoutExpired:
+                    if left <= BUILD_SLICE or (until is not None and _window_passed(until)):
+                        raise subprocess.TimeoutExpired(argv, timeout) from None
+        except BaseException:
+            _cut_build(proc, argv[-1])
+            raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _cut_build(proc: subprocess.Popen[str], context: str) -> None:
+    """Kill a build that is still running, then reap it. Its docker command line leads a session of its own, so its pid
+    names that session's process group on every host, a Mac included: the group goes first, the buildx plugin and every
+    process still in it with it, while the command line is unreaped and its pid cannot be reused. Then, where /proc can
+    be read, every other group a process naming `context`, the build's private copy folder, moved to
+    (_kill_build_group). The pipes are closed unread as the `with` block ends, so nothing holding them keeps the wait open."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    _kill_build_group(context)
+    proc.kill()
+    proc.wait()
+
+
+def _kill_build_group(context: str) -> list[int]:
+    """Kill the process group of each process whose command line names `context`, a build's private copy folder, and is
+    in a group other than this process's own; the groups killed. Read from /proc, so on a host with none it kills nothing."""
+    own = os.getpgid(0)
+    marker = os.fsencode(context)
+    killed: list[int] = []
+    try:
+        entries = [e for e in os.listdir("/proc") if e.isdigit()]
+    except OSError:
+        return killed
+    for entry in entries:
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                if marker not in f.read().split(b"\0"):
+                    continue
+            group = os.getpgid(int(entry))
+        except (OSError, ValueError):
+            continue
+        if group != own and group not in killed:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+                killed.append(group)
+    return killed
+
+
 def _labelled(wanted: str, full: str, *, daemon: daemons.Daemon) -> bool:
-    """Whether `daemon` holds `wanted` with the full folder hash in its `knight.src` label."""
+    """Whether `daemon` holds `wanted` with the full folder hash in its `knight.src` label.
+
+    The label is read with docker image inspect, as before. When that fails, the daemon is asked a question that needs
+    no words of its answer: `docker image ls -q --filter reference=<tag>` that exits 0 and prints
+    nothing means the image is not there, and only that sends a call to a build that can take BUILD_SECONDS. A tag it
+    lists, an image ls that exits non-zero, or either question with no answer in INSPECT_SECONDS is the daemon's
+    (daemons.DaemonError, or daemons.DaemonTimeout for no answer, item 7), so nothing is built on a daemon in trouble.
+    Measured on Docker 29.10.1: an absent tag's image ls exits 0 with nothing printed, a present one's exits 0 with its
+    id, and a socket with no daemon exits 1; a Podman socket was not at hand (LIMITATIONS)."""
     # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
     # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
     # Docker access is root on this machine, which the threat model treats as already compromised.
+    have = _image_ask(daemon, ["image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted], wanted, failed_ok=True)
+    if have.returncode == 0:
+        return have.stdout.strip() == full
+    listed = _image_ask(daemon, ["image", "ls", "-q", "--filter", f"reference={wanted}"], wanted)
+    if listed.stdout.strip():
+        said = daemons.reason(subprocess.CompletedProcess(have.args, have.returncode, b"", have.stderr.encode("utf-8", "replace")), "docker image inspect")
+        raise daemons.DaemonError(f"docker image inspect of {wanted} failed though the daemon lists it, so nothing was built: {said}")
+    return False
+
+
+def _image_ask(daemon: daemons.Daemon, args: list[str], wanted: str, *, failed_ok: bool = False) -> subprocess.CompletedProcess[str]:
+    """One docker image question about `wanted`, bounded by INSPECT_SECONDS: its answer when it exits 0 (or any exit
+    with `failed_ok`), else the daemon's error, the daemon's last line cleaned (daemons.reason); DaemonTimeout for no
+    answer in time. Its output is read with errors replaced, so a reply that is not UTF-8 is never an exception of its
+    own."""
+    command = f"docker {args[0]} {args[1]}"
     try:
-        # A call bound to this thread (observe.bind, knightd's pump) is named as waiting on the inspect while it runs.
+        # A call bound to this thread (observe.bind, knightd's pump) is named as waiting on the look at its image while
+        # either question runs: the image ls is part of that one step, so it keeps the step's word in observe.LABELS.
         with observe.in_flight("docker image inspect"):
-            have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
+            proc = subprocess.run(daemon.argv(*args), capture_output=True, text=True, errors="replace", timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
-        raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
-    return have.returncode == 0 and have.stdout.strip() == full
+        raise daemons.DaemonTimeout(f"{command} of {wanted} did not finish in {daemons.INSPECT_SECONDS} seconds, so nothing was built; check that the Docker daemon answers, then run knight doctor") from exc
+    if proc.returncode != 0 and not failed_ok:
+        said = daemons.reason(subprocess.CompletedProcess(proc.args, proc.returncode, b"", proc.stderr.encode("utf-8", "replace")), command)
+        raise daemons.DaemonError(f"{command} of {wanted} failed, so nothing was built: {said}")
+    return proc
 
 
 def _instructions(text: str) -> list[tuple[int, str]]:
@@ -602,7 +746,7 @@ def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: 
         if have.stdout.strip() not in ("null", "[]"):
             raise ImageError(f"cannot bake {name}: the base {base} carries ONBUILD triggers, which would run inside the bake; use a base without them")
         try:
-            built = subprocess.run(daemon.argv("build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+            built = _run_build(daemon.argv("build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), timeout=BUILD_SECONDS, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"baking {name} took longer than {BUILD_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
     if built.returncode != 0:
@@ -630,8 +774,24 @@ def waiver_path(image_id: str) -> Path:
     return home() / "waivers" / f"{_hex(image_id)}.json"
 
 
+def _unlisted(wanted: str, *, daemon: daemons.Daemon) -> bool:
+    """Whether the daemon, asked with docker image ls, which exits 0, lists no image under `wanted`: the one answer
+    image_id reads as a missing image, as _labelled does, needing no words of the daemon's.
+    A reference pinned by digest is asked by its repository, with the digest column, and its digest looked for
+    whole: measured on Docker 29.10.1, a filter on name:tag@digest lists nothing even for an image that is there. An
+    image ls that exits non-zero is False, so the inspect's failure stands; one with no answer in time raises
+    daemons.DaemonTimeout (_image_ask)."""
+    name, at, digest = wanted.partition("@")
+    if at:
+        repository = name.rsplit(":", 1)[0] if ":" in name.rsplit("/", 1)[-1] else name
+        listed = _image_ask(daemon, ["image", "ls", "--digests", "--no-trunc", "--filter", f"reference={repository}", "--format", "{{.Digest}}"], wanted, failed_ok=True)
+        return listed.returncode == 0 and digest not in listed.stdout.split()
+    listed = _image_ask(daemon, ["image", "ls", "-q", "--filter", f"reference={wanted}"], wanted, failed_ok=True)
+    return listed.returncode == 0 and not listed.stdout.strip()
+
+
 def image_id(wanted: str, *, daemon: daemons.Daemon) -> str | None:
-    """The id `daemon` gives the image `wanted`, or None when Docker says it has no such image.
+    """The id `daemon` gives the image `wanted`, or None when its inspect fails and its image ls lists no such image (_unlisted).
 
     Any other failure raises daemons.DaemonError, a daemon that does not answer in time included (daemons.DaemonTimeout):
     a daemon that did not answer has not said it lacks the image. An id that is not sha256:<64 hex> raises ImageError.
@@ -650,7 +810,7 @@ def image_id(wanted: str, *, daemon: daemons.Daemon) -> str | None:
             " check that the Docker daemon answers, then run knight doctor"
         ) from exc
     if have.returncode != 0:
-        if "No such image" in have.stderr:
+        if _unlisted(wanted, daemon=daemon):
             return None
         lines = have.stderr.strip().splitlines()
         # The line goes into the call's record and its chain entry, so control and bidirectional characters are

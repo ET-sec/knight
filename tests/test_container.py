@@ -1191,8 +1191,13 @@ def test_both_backends_answer_image_id(backend, monkeypatch):
         box = container.Docker(daemons.Daemon("other", other))
 
         def inspect(cmd, **kwargs):
-            asked.append(cmd)
             assert cmd[:3] == ["/usr/bin/docker", "--host", other], cmd
+            if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+                # The missing image's question (images._unlisted), asked of the same daemon.
+                # `lacked` is pinned by digest, so its repository is listed with the digest column.
+                assert dockerargv.args(cmd) == ["image", "ls", "--digests", "--no-trunc", "--filter", "reference=example.test/check", "--format", "{{.Digest}}"], cmd
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            asked.append(cmd)
             assert dockerargv.args(cmd)[:-1] == ["image", "inspect", "--format", "{{.Id}}"], cmd
             if cmd[-1] in (have, odd):
                 return subprocess.CompletedProcess(cmd, 0, f"{found if cmd[-1] == have else 'latest'}\n", "")

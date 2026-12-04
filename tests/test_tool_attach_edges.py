@@ -107,14 +107,20 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
 
     def fake(cmd, **kw):
         seen.append((cmd, kw))
-        return subprocess.CompletedProcess(cmd, 1 if dockerargv.sub(cmd) == "image" else 0, "", "")
+        # A missing image: its label inspect fails, and image ls lists no such tag (images._labelled).
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        missing = dockerargv.sub(cmd) == "image"
+        return subprocess.CompletedProcess(cmd, 1 if missing else 0, "", "Error: No such image\n" if missing else "")
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
     tag = images.ensure("box", tmp_path, daemon=daemons.lanes())
     full = images.source_sha256("box", tmp_path)
     assert dockerargv.args(seen[0][0])[:2] == ["image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
-    cmd, kw = seen[1]
+    # Then whether the tag is there at all (images._labelled), and the build.
+    assert dockerargv.args(seen[1][0])[:2] == ["image", "ls"] and seen[1][0][-1] == f"reference={tag}"
+    cmd, kw = seen[2]
     # Docker builds a private copy of the folder, the one whose hash was checked (images.ready), never the folder itself.
     context = pathlib.Path(dockerargv.args(cmd)[-1])
     assert dockerargv.args(cmd)[:-1] == ["build", "-q", "--label", f"knight.src={full}", "-t", tag]
@@ -125,7 +131,9 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
 def test_a_failed_build_reports_the_end_of_stderr(tmp_path, monkeypatch):
     box(tmp_path)
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "x" * 1000 + "END"))
+    # The inspect says the image is missing, in Docker's words, so the build runs and fails with its own long stderr.
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "") if dockerargv.args(cmd)[:2] == ["image", "ls"]
+                        else subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n" if dockerargv.sub(cmd) == "image" else "x" * 1000 + "END"))
     with pytest.raises(images.ImageError, match="cannot build box: x{297}END; run docker build"):
         images.ensure("box", tmp_path, daemon=daemons.lanes())
 

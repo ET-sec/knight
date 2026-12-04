@@ -7869,3 +7869,44 @@ def test_remove_key_refuses_an_engagement_whose_closed_marker_is_a_link_to_nowhe
                                   "its store")
     assert kept.read_bytes() == before and audit.chain_path(engagement).read_bytes() == chain
     assert marker.is_symlink()
+
+
+@needs_opa
+def test_a_lookups_images_are_readied_under_its_window_end(signed, box, monkeypatch):
+    # As run.execute does, a lookup readies its images under its
+    # window end (images.builds_until), so a build never keeps it past the window. Failed before the change: no bound.
+    seen = []
+
+    def ensure(name, root=None, **_):
+        seen.append(getattr(images._BUILD_END, "end", None))
+        return f"knight-{name}:test"
+
+    monkeypatch.setattr("knight.images.ensure", ensure)
+    scope_doc = verified(signed)
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    go(box, call(), scope_doc)
+    assert seen and all(end == osint.credential.window_end(scope_doc) is not None for end in seen)
+    assert getattr(images._BUILD_END, "end", None) is None
+
+
+
+REAL_GUARD_ENSURE = osint.guard.ensure_image
+
+
+@needs_opa
+@pytest.mark.parametrize("folder", ["fetcher", "guard"])
+def test_a_lookups_build_the_window_cut_is_filed_as_the_windows(signed, box, monkeypatch, folder):
+    # Osint's unready filed a cut build failed, infra_fatal, with no cause; the guard's came
+    # wrapped in GuardError (item 1). It is halted, policy, cause window_closed, as osint's other window ends are.
+    def ensure(name, root=None, **_):
+        if folder == "guard" and name == "guard" or folder == "fetcher" and name not in ("guard", osint.container.HOLDER_FOLDER):
+            raise images.BuildCut(f"building {name} did not finish before the engagement window ends at 2099-01-01T00:00:00Z, so nothing was run")
+        return f"knight-{name}:test"
+
+    monkeypatch.setattr("knight.images.ensure", ensure)
+    # The box stands in for the guard's image; the real guard.ensure_image is put back, so the cut comes through it.
+    monkeypatch.setattr(osint.guard, "ensure_image", REAL_GUARD_ENSURE)
+    result = go(box, call(), verified(signed))
+    assert result.status == "halted" and result.failure_class == failure.POLICY, result.reasons
+    (query,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
+    assert query["status"] == "halted" and query["cause"] == "window_closed"

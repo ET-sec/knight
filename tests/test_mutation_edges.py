@@ -122,5 +122,6 @@ def test_a_label_sharing_only_the_short_prefix_is_rebuilt(tmp_path, monkeypatch)
 def test_ensure_returns_the_same_tag_as_tag(tmp_path, monkeypatch):
     _box(tmp_path)
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1 if dockerargv.sub(cmd) == "image" else 0, "", ""))
+    # The tag is missing: its inspect fails and its image ls lists nothing (images._labelled).
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1 if dockerargv.args(cmd)[:2] == ["image", "inspect"] else 0, "", ""))
     assert images.ensure("box", tmp_path, daemon=daemons.lanes()) == images.tag("box", tmp_path)

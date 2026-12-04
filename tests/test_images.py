@@ -45,9 +45,10 @@ def test_inspecting_an_image_on_a_hung_daemon_is_an_image_error(tmp_path, monkey
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", hung)
     wanted = images.tag("box", tmp_path)
-    with pytest.raises(images.ImageError, match=rf"^inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; ") as caught:
+    # The daemon's timeout, infra_transient as images.image_id raises it, no longer an image error.
+    with pytest.raises(daemons.DaemonTimeout, match=rf"^docker image inspect of {wanted} did not finish in {daemons.INSPECT_SECONDS} seconds, so nothing was built; ") as caught:
         images.ensure("box", tmp_path, daemon=daemons.lanes())
-    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired) and not isinstance(caught.value, images.ImageError)
     assert calls == [("image", daemons.INSPECT_SECONDS)]
 
 
@@ -80,6 +81,8 @@ def test_docker_builds_exactly_the_bytes_the_bound_hash_covers(tmp_path, monkeyp
 
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"]:
             if edit_at == "inspect":
                 edit()
@@ -198,6 +201,8 @@ def test_the_private_build_copy_holds_the_given_lock_and_hashes_to_the_bound_val
 
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
         if args[0] == "build":
@@ -299,6 +304,8 @@ def test_a_folder_that_does_not_opt_in_hashes_as_before(tmp_path):
 def _capturing_build(monkeypatch, builds):
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
         if args[0] == "build":
@@ -501,6 +508,8 @@ def _built(tmp_path, monkeypatch, image_id=IMAGE_ID):
         args = dockerargv.args(cmd)
         seen.append(args)
         assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
             if image_id is None:
                 return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
@@ -587,6 +596,8 @@ def _repo_built(monkeypatch, *names):
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
         assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
             return subprocess.CompletedProcess(cmd, 0, IMAGE_ID + "\n", "")
         if args[:2] == ["image", "inspect"]:
@@ -1411,6 +1422,8 @@ def _store(monkeypatch, held):
     def fake(cmd, **kw):
         args = dockerargv.args(cmd)
         assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"]:
             seen.append(("inspect", args[-1]))
             # Docker finds an image by its id as well as by a tag.
@@ -1522,6 +1535,8 @@ def _re_daemon(monkeypatch, base_present=True, built_id=IMAGE_ID, onbuild="null"
         seen.append(args)
         assert kw.get("timeout"), f"docker {args} has no time limit"
         assert kw.get("env", {}).get("DOCKER_CONFIG"), f"docker {args} ran without the empty DOCKER_CONFIG"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"] and args[-1] == BASE:
             if not base_present:
                 return subprocess.CompletedProcess(cmd, 1, "", f"Error: No such image: {BASE}\n")
@@ -1717,6 +1732,8 @@ def test_every_build_on_knight_net_is_refused_and_names_the_export(tmp_path, mon
         args = dockerargv.args(cmd)
         seen.append(args)
         assert kw.get("env") == net.env(), f"docker {args} ran without knight-net's placeholder environment"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, f"{loaded[0]}\n", "") if loaded else subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
         raise AssertionError(f"unexpected docker {args}")
@@ -1725,7 +1742,8 @@ def test_every_build_on_knight_net_is_refused_and_names_the_export(tmp_path, mon
     monkeypatch.setattr(images.subprocess, "run", fake)
     with pytest.raises(images.ImageError, match=NET_REFUSED):
         images.ready("box", tmp_path, daemon=net)
-    assert [a[:2] for a in seen] == [["image", "inspect"]]
+    # The label inspect, then the question whether the tag is there at all; nothing builds.
+    assert [a[:2] for a in seen] == [["image", "inspect"], ["image", "ls"]]
     seen.clear()
     with pytest.raises(images.ImageError, match=NET_REFUSED):
         images.ready("box", tmp_path, daemon=net, installing=True)
@@ -1753,7 +1771,7 @@ def test_a_bake_on_a_hung_daemon_is_an_image_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", hung)
-    with pytest.raises(images.ImageError, match=rf"took longer than {daemons.INSPECT_SECONDS} seconds") as caught:
+    with pytest.raises(daemons.DaemonTimeout, match=rf"did not finish in {daemons.INSPECT_SECONDS} seconds") as caught:
         images.bake("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
     assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
 
@@ -1764,12 +1782,17 @@ def test_a_bake_on_a_hung_daemon_is_an_image_error(tmp_path, monkeypatch):
 DOWN = "Cannot connect to the Docker daemon at unix:///knight-test/docker.sock. Is the docker daemon running?"
 
 
-def _inspect_fails(monkeypatch, stderr):
-    """A docker command line whose `image inspect --format {{.Id}}` exits 1 with `stderr`."""
+def _inspect_fails(monkeypatch, stderr, ls=None):
+    """A docker command line whose `image inspect --format {{.Id}}` exits 1 with `stderr`, and whose `image ls` for the
+    tag answers `ls`, (exit, stdout); by default it fails as the inspect did, as a daemon that is down does."""
 
     def inspect(cmd, **kw):
-        assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
         assert kw.get("timeout") == daemons.INSPECT_SECONDS
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            assert dockerargv.args(cmd) == ["image", "ls", "-q", "--filter", "reference=knight-box:test"], cmd
+            code, out = ls or (1, "")
+            return subprocess.CompletedProcess(cmd, code, out, "" if ls else stderr)
+        assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
         return subprocess.CompletedProcess(cmd, 1, "", stderr)
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
@@ -1791,10 +1814,48 @@ def test_an_id_read_the_daemon_fails_raises_rather_than_read_as_no_image(monkeyp
     assert str(failed.value) == f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-box:test: {said}"
 
 
-@pytest.mark.parametrize("stderr", ["Error: No such image: knight-box:test\n", "Error response from daemon: No such image: knight-box:test\n"])
-def test_only_dockers_no_such_image_reads_as_no_id(monkeypatch, stderr):
-    _inspect_fails(monkeypatch, stderr)
+@pytest.mark.parametrize("stderr", ["Error: No such image: knight-box:test\n", "Error response from daemon: No such image: knight-box:test\n",
+                                    "Error: knight-box:test: image not known\n", "Error: no such image: knight-box:test\n", ""],
+                         ids=["docker", "docker-daemon", "podman", "another-case", "silent"])
+def test_an_id_read_whose_image_ls_lists_nothing_reads_as_no_id_whatever_its_words(monkeypatch, stderr):
+    # As in _labelled, a missing image is the one the daemon's
+    # image ls, exiting 0, lists nothing for; the inspect's words decide nothing, so another engine's wording reads alike.
+    _inspect_fails(monkeypatch, stderr, ls=(0, ""))
     assert images.image_id("knight-box:test", daemon=daemons.lanes()) is None
+
+
+def test_an_id_read_that_fails_on_a_tag_the_daemon_lists_is_the_daemon_s_failure(monkeypatch):
+    _inspect_fails(monkeypatch, "Error: No such image: knight-box:test\n", ls=(0, "1234567890ab\n"))
+    daemon = daemons.lanes()
+    with pytest.raises(daemons.DaemonError) as failed:
+        images.image_id("knight-box:test", daemon=daemon)
+    assert str(failed.value) == f"the Docker daemon {daemon.name} at {daemon.host} could not give the id of knight-box:test: Error: No such image: knight-box:test"
+
+
+@pytest.mark.parametrize(("digests", "found"), [("", None), (f"sha256:{'e' * 64}\n", None), (f"sha256:{'e' * 64}\nsha256:{'d' * 64}\n", "listed")],
+                         ids=["no-image-of-the-repository", "another-digest", "the-digest"])
+def test_an_id_read_of_a_reference_pinned_by_digest_asks_the_repository_s_digests(monkeypatch, digests, found):
+    # Measured on Docker 29.10.1: image ls --filter reference=<name:tag@digest> lists nothing even for an image that is
+    # there, so a pinned reference is asked by its repository, with the digest column, and its digest looked for whole.
+    wanted = f"example.test/juice-shop:v20.4.0@sha256:{'d' * 64}"
+    asked = []
+
+    def docker(cmd, **kw):
+        args = dockerargv.args(cmd)
+        asked.append(args[:2])
+        if args[:2] == ["image", "ls"]:
+            assert args == ["image", "ls", "--digests", "--no-trunc", "--filter", "reference=example.test/juice-shop", "--format", "{{.Digest}}"], args
+            return subprocess.CompletedProcess(cmd, 0, digests, "")
+        return subprocess.CompletedProcess(cmd, 1, "", "Error: something else\n")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", docker)
+    if found is None:
+        assert images.image_id(wanted, daemon=daemons.lanes()) is None
+    else:
+        with pytest.raises(daemons.DaemonError, match="Error: something else$"):
+            images.image_id(wanted, daemon=daemons.lanes())
+    assert asked == [["image", "inspect"], ["image", "ls"]]
 
 
 # --- What an id read the daemon fails says, and what reaches the record ------------------
@@ -1843,7 +1904,7 @@ def test_an_id_read_failure_reason_is_capped_at_its_first_256_characters(monkeyp
 
 
 def test_a_no_such_image_in_another_case_is_a_daemon_failure_not_a_missing_image(monkeypatch):
-    # Only Docker's own wording reads as a missing image.
+    # A failed inspect on a daemon whose image ls fails too is the daemon's, whatever its words.
     assert _said(monkeypatch, "Error: no such image: knight-box:test\n") == "Error: no such image: knight-box:test"
 
 
@@ -1858,8 +1919,10 @@ def test_an_id_read_failure_reason_carries_no_control_or_bidi_character(monkeypa
     assert _said(monkeypatch, stderr) == said
 
 
-def _inspect_writes(monkeypatch, stderr: bytes):
+def _inspect_writes(monkeypatch, stderr: bytes, listed=None):
     def inspect(cmd, **kw):
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            return as_subprocess_gives(cmd, kw, 1, stderr) if listed is None else subprocess.CompletedProcess(cmd, 0, listed, "")
         assert dockerargv.args(cmd) == ["image", "inspect", "--format", "{{.Id}}", "knight-box:test"], cmd
         return as_subprocess_gives(cmd, kw, 1, stderr)
 
@@ -1878,7 +1941,7 @@ def test_an_id_read_failure_with_a_byte_that_is_not_utf8_is_a_daemon_error(monke
 
 
 def test_a_no_such_image_beside_a_byte_that_is_not_utf8_still_reads_as_no_id(monkeypatch):
-    _inspect_writes(monkeypatch, b"\xff\nError: No such image: knight-box:test\n")
+    _inspect_writes(monkeypatch, b"\xff\nError: No such image: knight-box:test\n", listed="")
     assert images.image_id("knight-box:test", daemon=daemons.lanes()) is None
 
 
@@ -2184,10 +2247,10 @@ def test_the_in_flight_file_is_gone_when_the_inspect_times_out_and_the_image_err
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", hung)
     wanted = images.tag("canarybox", tmp_path)
-    with _bound(), pytest.raises(images.ImageError) as caught:
+    with _bound(), pytest.raises(daemons.DaemonTimeout) as caught:
         images.ready("canarybox", tmp_path, daemon=daemons.lanes())
-    assert str(caught.value) == (f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the "
-                                 "Docker daemon answers, then run knight doctor")
+    assert str(caught.value) == (f"docker image inspect of {wanted} did not finish in {daemons.INSPECT_SECONDS} seconds, so nothing was "
+                                 "built; check that the Docker daemon answers, then run knight doctor")
     assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
     assert seen == [["docker image inspect"]]
     assert observe.read() == observe.Found([], 0)
@@ -2265,6 +2328,9 @@ def _unlabelled_then(build):
     """A docker stub: the label inspect finds no image, so the folder is built, and the build is `build(cmd, kw)`."""
 
     def run(cmd, **kw):
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            # The tag is not there (images._labelled asks).
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if dockerargv.sub(cmd) == "image":
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Error: No such image\n")
         assert dockerargv.sub(cmd) == "build"
@@ -2319,8 +2385,10 @@ def test_the_third_party_image_id_inspect_is_named_in_flight(monkeypatch):
                     None])
 
     def inspect(cmd, **kw):
-        assert dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]
         seen.append([(r["call_id"], r["label"]) for r in observe.read().records])
+        if dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # the missing image's question
+        assert dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]
         answer = next(answers)
         if answer is None:
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
@@ -2339,7 +2407,8 @@ def test_the_third_party_image_id_inspect_is_named_in_flight(monkeypatch):
     assert str(caught.value) == (f"the Docker daemon {daemon.name} at {daemon.host} did not give the id of knight-x:1 in "
                                  f"{daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run "
                                  "knight doctor")
-    assert seen == [[(CALL_ID, "docker image inspect")]] * 3
+    # The missing image's image ls keeps the step's word in flight, as _labelled's does.
+    assert seen == [[(CALL_ID, "docker image inspect")]] * 4
     assert observe.read() == observe.Found([], 0)
 
 
@@ -2410,12 +2479,17 @@ def test_the_build_and_the_image_id_inspect_keep_their_options_inside_the_wrappe
     monkeypatch.setattr(images.subprocess, "run", inspect)
     with _bound():
         assert images.image_id("knight-x:1", daemon=daemons.lanes()) == IMAGE_ID
+    # Here the build runs through the conftest stand-in (_builds_through_run), which keeps the real runner's session and
+    # replaced errors; test_a_build_is_started_with_popen_in_a_session_of_its_own_and_read_with_errors_replaced pins
+    # the real one. The build runs in a session of its own, so a cut kills its whole group, and reads its
+    # output with errors replaced.
     assert {k: v for k, v in seen["build"].items() if k != "env"} == {
-        "capture_output": True, "text": True, "timeout": images.BUILD_SECONDS, "check": False}
+        "capture_output": True, "text": True, "errors": "replace", "timeout": images.BUILD_SECONDS, "check": False,
+        "start_new_session": True}
     assert {k: v for k, v in seen["inspect"].items() if k != "env"} == {
         "capture_output": True, "text": True, "errors": "replace", "timeout": daemons.INSPECT_SECONDS, "check": False}
-    assert set(seen["build"]) == set(seen["inspect"]) - {"errors"} == {"capture_output", "text", "timeout", "check",
-                                                                        "env"}
+    assert set(seen["build"]) - {"start_new_session"} == set(seen["inspect"]) == {"capture_output", "text", "errors", "timeout",
+                                                                                   "check", "env"}
 
 
 # --- The images knight-net loads, exported from the lanes daemon (D-new 3) ---------------------
@@ -2453,6 +2527,8 @@ def _lanes_holds(monkeypatch, names, saved):
         host = dockerargv.split(cmd)[0][1:]
         assert host == ["--host", "unix:///knight-test/docker.sock"], f"docker {args} ran off the lanes daemon"
         assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
         if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
             return subprocess.CompletedProcess(cmd, 0, ids[args[4]] + "\n", "")
         if args[:2] == ["image", "inspect"]:
@@ -3061,3 +3137,307 @@ def test_export_refuses_an_image_that_moves_while_it_is_saved(tmp_path, monkeypa
     _export_one(monkeypatch, tmp_path, _save_ok, image_id=image_id)
     with pytest.raises(images.ImageError, match=r"moved from .* while it was saved"):
         images.export_net(tmp_path / "out", daemon=daemons.lanes())
+
+
+# --- images.ready builds only when the daemon says the image is not there.
+# Before it, any failed docker image inspect read as no image and sent the call to a build of up to BUILD_SECONDS,
+# before the call's budget started. Each test below failed before the change: the inspect's failure built the image.
+
+
+def _inspected(monkeypatch, err: str, builds: list, listed: tuple[int, str]) -> None:
+    """A daemon whose label inspect fails with `err`, and whose `image ls` of the tag answers `listed` (exit, stdout)."""
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, listed[0], listed[1], err if listed[0] else "")
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "", err)
+        if args[0] == "build":
+            builds.append(args)
+            return subprocess.CompletedProcess(cmd, 0, "sha256:" + "c" * 64 + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+
+
+DAEMON_TROUBLE = [
+    "Error response from daemon: Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n",
+    "permission denied while trying to connect to the Docker daemon socket\n",
+    "Error response from daemon: i/o timeout\n",
+    "",
+]
+
+
+@pytest.mark.parametrize("err", DAEMON_TROUBLE, ids=["no-daemon", "permission", "daemon-error", "no-words"])
+def test_an_image_ls_that_fails_builds_nothing_and_is_the_daemons(tmp_path, monkeypatch, err):
+    # A failed label inspect asks whether the tag is there at all, a question that needs no
+    # words of the daemon's answer; an image ls that fails is the daemon's, and nothing is built.
+    _box(tmp_path)
+    builds: list = []
+    _inspected(monkeypatch, err, builds, (1, ""))
+    with pytest.raises(daemons.DaemonError, match=r"^docker image ls of knight-box:[0-9a-f]{16} failed, so nothing was built: ") as raised:
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert builds == [] and not isinstance(raised.value, images.ImageError)
+
+
+def test_a_failed_inspect_of_a_tag_the_daemon_lists_builds_nothing_and_is_the_daemons(tmp_path, monkeypatch):
+    _box(tmp_path)
+    builds: list = []
+    _inspected(monkeypatch, "Error response from daemon: i/o timeout\n", builds, (0, "24f57ff6c437\n"))
+    with pytest.raises(daemons.DaemonError, match=r"^docker image inspect of knight-box:[0-9a-f]{16} failed though the daemon lists it, so nothing was built: "):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert builds == []
+
+
+@pytest.mark.parametrize("err", ["Error: No such image: knight-box:0123456789abcdef\n", "Error: image not known\n", ""], ids=["docker", "other-words", "no-words"])
+def test_a_tag_the_daemon_does_not_list_is_built_whatever_its_inspect_said(tmp_path, monkeypatch, err):
+    # The absent tag is told by image ls exiting 0 with nothing printed, never by the inspect's words, so an engine
+    # that words its missing image otherwise (Podman's "image not known") still builds.
+    _box(tmp_path)
+    builds: list = []
+    _inspected(monkeypatch, err, builds, (0, ""))
+    assert images.ready("box", tmp_path, daemon=daemons.lanes()).startswith("knight-box:") and len(builds) == 1
+
+
+# --- A build inside a call waits at most until the call's window
+# ends (images.builds_until). knight tools build and install set no bound and keep BUILD_SECONDS. Each test below
+# failed before the change: images had no builds_until, and a build waited BUILD_SECONDS whatever the window.
+
+
+def _window_built(monkeypatch, seen: list, hang: bool = False) -> None:
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")  # the tag is not there (images._labelled asks)
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+        if args[0] == "build":
+            seen.append(kw["timeout"])
+            if hang:
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, "sha256:" + "c" * 64 + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+
+
+def test_a_build_inside_a_call_waits_at_most_until_the_window_ends(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    _box(tmp_path)
+    seen: list = []
+    _window_built(monkeypatch, seen)
+    with images.builds_until(datetime.now(UTC) + timedelta(seconds=60)):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert len(seen) == 1 and 0 < seen[0] <= 60
+    # Outside a call the bound is gone, and a build keeps BUILD_SECONDS.
+    images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert seen[1] == images.BUILD_SECONDS == 1800
+
+
+def test_a_build_the_window_would_cut_is_a_build_cut_and_one_with_no_time_left_never_starts(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    _box(tmp_path)
+    seen: list = []
+    _window_built(monkeypatch, seen, hang=True)
+    with images.builds_until(datetime.now(UTC) + timedelta(seconds=30)), pytest.raises(images.BuildCut, match=r"^building box did not finish before the engagement window ends at "):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert len(seen) == 1 and seen[0] <= 30
+    with images.builds_until(datetime.now(UTC) - timedelta(seconds=1)), pytest.raises(images.BuildCut, match=r"^box was not built: the engagement window ended at "):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert len(seen) == 1
+    assert issubclass(images.BuildCut, images.ImageError)
+
+
+def test_a_build_inside_a_long_window_still_waits_at_most_build_seconds(tmp_path, monkeypatch):
+    # The read's missing test: the 1800 assertion above runs outside builds_until, so a bound that
+    # returned the window's seconds whatever they were would pass it. A window a day long keeps BUILD_SECONDS.
+    from datetime import UTC, datetime, timedelta
+
+    _box(tmp_path)
+    seen: list = []
+    _window_built(monkeypatch, seen)
+    with images.builds_until(datetime.now(UTC) + timedelta(days=1)):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert seen == [images.BUILD_SECONDS]
+
+
+def test_a_cut_build_leaves_no_process_of_its_group_behind(tmp_path, real_run_build):
+    # subprocess.run kills the docker command line alone at its timeout, and the buildx plugin it
+    # started runs on. _run_build starts the build in a session of its own and kills every group that names the build's
+    # private copy folder. Here a child names it, as the plugin does, and starts a grandchild that does not; both go.
+    import os
+    import signal
+    import time
+
+    marker, pid_file = str(tmp_path / "copy"), tmp_path / "grandchild.pid"
+    argv = ["/bin/sh", "-c", f'/bin/sh -c "sleep 30 & echo \\$! > {pid_file}; wait" child "$1" & exec sleep 30', "sh", marker]
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            images._run_build(argv, timeout=1, env=dict(os.environ))
+        grandchild = int(pid_file.read_text())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild, 0)
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+# --- The cut kills the build's own session group on every host, and Ctrl-C and the wall clock reach it
+
+
+def _family(tmp_path):
+    """A build stand-in: a child that names the private copy folder, as the buildx plugin does, and starts a grandchild
+    that does not; the argv, and the file the grandchild writes its pid to."""
+    marker, pid_file = str(tmp_path / "copy"), tmp_path / "grandchild.pid"
+    argv = ["/bin/sh", "-c", f'/bin/sh -c "sleep 30 & echo \\$! > {pid_file}; wait" child "$1" & exec sleep 30', "sh", marker]
+    return argv, pid_file
+
+
+def _ended(pid_file, bound=3.0):
+    """Whether the grandchild whose pid `pid_file` holds is gone within `bound` seconds; a grandchild that never wrote
+    its pid fails the test."""
+    import time
+
+    assert pid_file.exists(), "the grandchild never started"
+    pid, deadline = int(pid_file.read_text()), time.monotonic() + bound
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _reap(pid_file):
+    import signal
+
+    if pid_file.exists():
+        with contextlib.suppress(ProcessLookupError, ValueError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
+def test_a_cut_build_kills_its_own_session_group_with_no_proc_to_read(tmp_path, real_run_build, monkeypatch):
+    # A Mac has no /proc, so the scan finds nothing there; the cut
+    # kills the session the build started as, by the docker command line's pid, before it is reaped.
+    monkeypatch.setattr(images, "_kill_build_group", lambda context: [])
+    argv, pid_file = _family(tmp_path)
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            images._run_build(argv, timeout=1, env=dict(os.environ))
+        assert _ended(pid_file)
+    finally:
+        _reap(pid_file)
+
+
+def test_a_build_is_started_with_popen_in_a_session_of_its_own_and_read_with_errors_replaced(real_run_build, monkeypatch):
+    seen = {}
+
+    class Started:
+        pid, returncode = 4242, 0
+
+        def __init__(self, argv, **kw):
+            seen.update(kw, argv=argv)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def communicate(self, timeout=None):
+            return "built\n", ""
+
+    monkeypatch.setattr(images.subprocess, "Popen", Started)
+    done = images._run_build(["docker", "build", "copy"], timeout=5, env={"A": "1"})
+    assert (done.args, done.returncode, done.stdout, done.stderr) == (["docker", "build", "copy"], 0, "built\n", "")
+    assert seen == {"argv": ["docker", "build", "copy"], "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True,
+                    "errors": "replace", "env": {"A": "1"}, "start_new_session": True}
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit], ids=["ctrl-c", "exit"])
+def test_an_interrupted_build_kills_its_group_and_the_interrupt_goes_on(tmp_path, real_run_build, monkeypatch, interrupt):
+    # The build has no terminal of its own, so Ctrl-C reaches Knight
+    # alone; whatever ends the wait, the build's group is killed and the interrupt is raised on.
+    import time
+
+    argv, pid_file = _family(tmp_path)
+    waited = subprocess.Popen.communicate
+
+    def interrupted(self, input=None, timeout=None):
+        deadline = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        raise interrupt()
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    try:
+        started = time.monotonic()
+        with pytest.raises(interrupt):
+            images._run_build(argv, timeout=60, env=dict(os.environ))
+        monkeypatch.setattr(subprocess.Popen, "communicate", waited)
+        # The build's sleeps run 30 seconds: ended within a few, they were killed, never waited out.
+        assert _ended(pid_file) and time.monotonic() - started < 10
+    finally:
+        _reap(pid_file)
+
+
+def test_a_build_is_cut_at_the_window_s_wall_clock_end_though_the_monotonic_clock_stood_still(tmp_path, real_run_build, monkeypatch):
+    # A host that sleeps through the window's end moves the wall
+    # clock and not the monotonic one, so the build waits in short slices and reads the wall clock after each, as the
+    # guard does.
+    import time
+    from datetime import UTC, datetime, timedelta
+
+    from knight import credential
+
+    monkeypatch.setattr(images, "BUILD_SLICE", 0.2)
+    end = datetime.now(UTC) + timedelta(hours=1)
+    argv, pid_file = _family(tmp_path)
+    # The wall clock jumps past the end once the build is under way; the monotonic clock is left alone.
+    monkeypatch.setattr(credential, "_now", lambda: end + timedelta(seconds=1) if pid_file.exists() else end - timedelta(minutes=59))
+    started = time.monotonic()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            images._run_build(argv, timeout=60, env=dict(os.environ), until=end)
+        assert _ended(pid_file) and time.monotonic() - started < 10
+    finally:
+        _reap(pid_file)
+
+
+def test_a_build_in_a_long_window_that_the_wall_clock_cut_is_a_build_cut(tmp_path, monkeypatch):
+    # Item 3, its caller: a window a day long bounds the build at BUILD_SECONDS, and a build the wall clock cut at the
+    # window's end is the window's (BuildCut), not a slow build.
+    from datetime import UTC, datetime, timedelta
+
+    from knight import credential
+
+    _box(tmp_path)
+    seen: list = []
+    _window_built(monkeypatch, seen)
+    end = datetime.now(UTC) + timedelta(days=1)
+
+    def cut(argv, *, timeout, env, until=None):
+        seen.append((timeout, until))
+        monkeypatch.setattr(credential, "_now", lambda: end + timedelta(seconds=1))
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(images, "_run_build", cut)
+    with images.builds_until(end), pytest.raises(images.BuildCut, match=r"^building box did not finish before the engagement window ends at "):
+        images.ready("box", tmp_path, daemon=daemons.lanes())
+    assert seen == [(images.BUILD_SECONDS, end)]

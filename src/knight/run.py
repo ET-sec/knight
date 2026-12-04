@@ -830,27 +830,41 @@ def _file_held(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
     halted = audit.halted(held.call["engagement"])
     killed = run_killed() if run_killed is not None and not (halted or stopped_why) else None
     said = str(held.reasons[0])
-    if halted or stopped_why or killed:
-        why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
-        if killed:
-            why = f"{killed[1]}; this call's container was killed"
-        if cause.returncode != KILLED_EXIT:
-            # The tool ended on its own before the stop: the stop landed during the reader bound, so the call stays
-            # output_held and the stop's words come second.
-            held.reasons = [said, why]
-            extra["failure"] = OUTPUT_HELD
-            return
-        if killed:
-            extra["cause"] = killed[0]
-        held.status, held.reasons = "halted", [why, said]
-        held.failure_class = failure.DECOY if stopped_why else failure.POLICY
-        return
     record = cause.memory
     verdict = memory_verdict(record.oom_killed if record is not None else None, record.counted if record is not None else None)
+    late: list[str] = []
+    if halted or stopped_why or killed:
+        plain = stopped_why or (killed[1] if killed else "the engagement was halted")
+        if cause.returncode == KILLED_EXIT and verdict.outcome != "killed":
+            # A tool a stop killed: the stop's, with its class and cause.
+            why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
+            if killed:
+                extra["cause"] = killed[0]
+                why = f"{killed[1]}; this call's container was killed"
+            held.status, held.reasons = "halted", [why, said]
+            held.failure_class = failure.DECOY if stopped_why else failure.POLICY
+            return
+        # The tool had ended before the stop was seen (on its own, or by a memory kill Docker recorded, which the verdict
+        # is read for first): the call goes on to the verdict as any held call does, and the stop's words, which say it
+        # killed nothing, go last.
+        late = [f"{plain}; the tool had already ended"]
     extra["failure"] = OUTPUT_HELD
+    held.reasons = [said, *late]
     if verdict.outcome == "killed":
-        held.reasons, held.failure_class = [verdict.reason, said], failure.TOOL
+        held.reasons, held.failure_class = [verdict.reason, said, *late], failure.TOOL
         extra["failure"] = "tool_exit"
+
+
+def image_refused(exc: Exception, refuse: Callable[[list[str], str], Result], call: dict[str, Any], extra: dict[str, Any], argv: list[str]) -> Result:
+    """A call stopped at its image step. A build the window cut (images.BuildCut) is filed as the other window ends
+    before a tool are: halted, policy, cause window_closed, which no run credential counts.
+    Any other image, guard or profile error is refused infra_fatal: it fails the same way on the next try."""
+    if not isinstance(exc, images.BuildCut):
+        return refuse([str(exc)], failure.INFRA_FATAL)
+    extra["cause"] = credential.WINDOW_CLOSED
+    result = Result("halted", call, reasons=[str(exc)], argv=argv, failure_class=failure.POLICY)
+    result.record = write_record(result, extra)
+    return result
 
 
 def store_evidence(engagement: str, data: bytes) -> str:
@@ -3484,7 +3498,7 @@ def _execute(
         # tag's id and holds it against the manifest, raising images.NotInstalled. The resolver's image comes first,
         # then the tool's, then the guard's, so a third-party image is checked before an in-house one is built.
         try:
-            with observe.stage("prepare"):
+            with observe.stage("prepare"), images.builds_until(credential.window_end(verified_scope)):  # no build past the window
                 lookup = network == lab.NETWORK and not gate.is_ip_literal(target)
                 resolve_image = None
                 if lookup and lookup_prof is not prof:
@@ -3525,8 +3539,8 @@ def _execute(
             why = str(exc)
             return refuse([why], failure.OPERATOR if why.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
-            # An image that cannot be built fails the same way on the next try.
-            return refuse([str(exc)], failure.INFRA_FATAL)
+            # An image that cannot be built fails the same way on the next try; one the window cut is the window's.
+            return image_refused(exc, refuse, call, extra, template)
         extra["image"] = image
         if resolve_image:
             extra["resolve_image"] = resolve_image

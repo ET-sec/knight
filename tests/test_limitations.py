@@ -7269,7 +7269,10 @@ def test_the_settle_row_names_the_grace_and_the_answer_the_dispatcher_gives() ->
 
     _gap, effect, _closed = _row_with(_gap_rows(), "is given up at the window end plus")
     assert f"`dispatch.SETTLE_GRACE_SECONDS` ({dispatch.SETTLE_GRACE_SECONDS})" in effect
-    for phrase in ("class `infra_transient`", "`knight reconcile`", "answered not run", "`knight run`, `knight verify`, `knight ci` or `knightd`"):
+    for phrase in ("class `infra_transient`", "`knight reconcile`", "answered not run", "`knight run`, `knight verify`, `knight ci` or `knightd`",
+                   # The one late write the give-up does not stop, said in plain words.
+                   "still finishes that hook late", "a finish on a row that is already final changes nothing",
+                   "ignores a worker's death told after its batch ended"):
         assert phrase in effect, phrase
     assert "its start stays open for a halt or knight reconcile" in dispatch._unsettled(dispatch.credential._now(), {0}, [{}])[1][0].reasons[0]
 
@@ -7355,3 +7358,40 @@ def test_limitations_says_what_https_leaves_open() -> None:
     # Both tool pages name the suite class and that a legacy link is recorded, never refused.
     for doc in ("docs/tools/mcp.md", "docs/tools/ai.md"):
         assert "its link recorded `legacy`, never refused" in (ROOT / doc).read_text(encoding="utf-8"), doc
+
+
+
+def test_the_image_question_row_says_it_was_measured_on_docker_engine_alone() -> None:
+    # The missing image is told by a question that needs no words, measured on Docker Engine, and
+    # the row says a Podman socket was not at hand. Held to images._labelled's own words.
+    import inspect
+
+    from knight import images
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "Whether a Knight image is missing was measured on Docker Engine alone")
+    for phrase in ("`docker image ls -q --filter reference=<tag>`", "exit 0 with nothing printed means the image is missing",
+                   "No Podman socket was at hand"):
+        assert phrase in effect, phrase
+    source = inspect.getsource(images._labelled)
+    assert '"image", "ls", "-q", "--filter", f"reference={wanted}"' in source and "Docker 29.10.1" in source
+
+
+
+def test_the_cut_build_row_says_what_is_killed_and_what_is_not_measured(real_run_build) -> None:
+    # On a cut Knight kills the build's own session group on every host and, on Linux alone,
+    # every other group that names the build's copy; whether the daemon side stops is not measured against a live
+    # daemon, and the row says so. Held to images._run_build and images._cut_build.
+    import inspect
+
+    from knight import images
+
+    _gap, effect, _closed = _row_with(_gap_rows(), "A cut build's daemon side is not measured")
+    for phrase in ("`images._run_build`", "on every host, a Mac included", "`os.killpg` on the command line's pid",
+                   "on Linux it then reads /proc", "A Mac has no /proc, so there a process that left the build's group is not killed",
+                   "Ctrl-C", "every 5 seconds (`images.BUILD_SLICE`)", "a host that slept through the end",
+                   "has not been measured against a live daemon"):
+        assert phrase in effect, phrase
+    assert "kills every process group" not in effect
+    assert "start_new_session=True" in inspect.getsource(images._run_build)
+    assert "os.killpg(proc.pid, signal.SIGKILL)" in inspect.getsource(images._cut_build)
+    assert images.BUILD_SLICE == 5.0 and "except BaseException:" in inspect.getsource(images._run_build)

@@ -56,6 +56,10 @@ class Store:
         self.sent.append(args)
         if args[0] in ("rmi", "prune") or args[:2] in (["image", "rm"], ["image", "prune"], ["system", "prune"]):
             pytest.fail(f"docker {args} would remove an image, and an install never removes one")
+        if args[:2] == ["image", "ls"]:
+            # The missing image's question (images._unlisted): the tag's id, or nothing.
+            wanted = args[-1].removeprefix("reference=")
+            return subprocess.CompletedProcess(cmd, 0, self.images[wanted][1] + "\n" if wanted in self.images else "", "")
         if args[:2] == ["image", "inspect"]:
             wanted = args[-1]
             if wanted not in self.images:

@@ -7142,6 +7142,9 @@ def test_an_image_id_read_the_daemon_fails_refuses_the_call_as_transient(verifie
         if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             docker.calls.append(cmd)
             return subprocess.CompletedProcess(cmd, 1, "", down + "\n")
+        if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            # The missing image's question (images._unlisted) meets the same daemon, down.
+            return subprocess.CompletedProcess(cmd, 1, "", down + "\n")
         return docker(cmd, **kwargs)
 
     monkeypatch.setattr(run.subprocess, "run", inspect)
@@ -7166,6 +7169,9 @@ def _id_read_answers(docker, monkeypatch, answer):
         if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:4] == ["image", "inspect", "--format", "{{.Id}}"]:
             docker.calls.append(cmd)
             return answer(cmd, kwargs)
+        if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:2] == ["image", "ls"]:
+            # The missing image's question (images._unlisted) fails too, so the inspect's failure stands.
+            return subprocess.CompletedProcess(cmd, 1, "", "")
         return docker(cmd, **kwargs)
 
     monkeypatch.setattr(run.subprocess, "run", inspect)
@@ -10478,6 +10484,10 @@ def _image_store(docker, monkeypatch, held):
 
     def answer(cmd, **kwargs):
         args = dockerargv.args(cmd) if cmd[0] == "/usr/bin/docker" else []
+        if args[:2] == ["image", "ls"]:
+            # Whether the tag is there at all (images._labelled asks): its id, or nothing.
+            tag = args[-1].removeprefix("reference=")
+            return subprocess.CompletedProcess(cmd, 0, f"{store[tag][0][7:19]}\n" if tag in store else "", "")
         if args[:2] == ["image", "inspect"]:
             seen.append(("inspect", args[-1]))
             if args[-1] not in store:
@@ -19591,7 +19601,8 @@ def test_a_held_call_that_ended_on_its_own_stays_output_held_when_a_stop_lands_a
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == "output_held" and result.failure_class == failure.INFRA_TRANSIENT
     assert result.exit_code == 1 and result.reasons[0].startswith("the tool exited with 1, but ")
-    assert result.reasons[1] == "the engagement was halted while the tool ran; its container was killed"
+    # A stop after the tool ended on its own says so, never that it killed the container.
+    assert result.reasons[1] == "the engagement was halted; the tool had already ended"
     assert sealed.body(result.record)["output"] == "incomplete" and "cause" not in _calls()[-1]
 
 
@@ -19851,3 +19862,188 @@ def test_an_inventory_whose_server_is_another_scheme_is_refused_at_the_origin_ch
                                                        scheme=signed)
     again = run.execute({**INSPECT, "run_id": "m2"}, scoped, verified[2])
     assert again.status == "done", (again.reasons, again.detail)
+
+
+# --- A call's image step runs under its window end
+# (images.builds_until), and a build the window cut is refused as the window's, before anything is claimed. Failed
+# before the change: no bound was set, and images had no BuildCut.
+
+
+def test_a_calls_images_are_readied_under_its_window_end_and_a_cut_build_is_the_windows(verified, home, docker, monkeypatch):
+    seen = []
+
+    def ensure(folder, root=None, **_):
+        seen.append(getattr(run.images._BUILD_END, "end", None))
+        raise run.images.BuildCut(f"building {folder} did not finish before the engagement window ends at 2099-01-01T00:00:00Z, so nothing was run")
+
+    monkeypatch.setattr(run.images, "ensure", ensure)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert seen and seen[0] == run.credential.window_end(verified[0]) is not None
+    # Filed as the other window ends are, halted and never counted by a run credential.
+    assert result.status == "halted" and result.failure_class == failure.POLICY
+    assert result.reasons[0].startswith("building ") and _calls()[-1]["cause"] == "window_closed"
+    assert not failure.counted(_calls()[-1])
+    # Outside the call the bound is gone again.
+    assert getattr(run.images._BUILD_END, "end", None) is None
+
+
+def test_a_held_call_that_ended_on_its_own_under_a_stop_still_meets_the_memory_verdict(verified, home, monkeypatch, idle_daemons):
+    # With a stop in force and an exit that is not a kill, _file_held returned before the memory
+    # verdict, so a memory kill Docker recorded was filed output_held. It falls through now, and the stop's words go last.
+    fake = _unwrapped_nmap(monkeypatch)
+
+    def answer(r):
+        audit.halt("lab-001", "drill", "tester")
+        cause = daemons.StreamsHeld(r.argv, 1, b"part", b"", ("stdout",), False)
+        cause.memory = container.MemoryRecord(True)
+        error = container.RunError(f"the tool exited with 1, but {cause.why}")
+        error.held = cause
+        raise error from cause
+
+    fake.answers["nmap.service_scan"] = answer
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "tool_exit" and result.failure_class == failure.TOOL, result.reasons
+    assert result.reasons[0] == run.memory_verdict(True, None).reason
+    assert result.reasons[1].startswith("the tool exited with 1, but ")
+    assert result.reasons[-1] == "the engagement was halted; the tool had already ended"
+    assert sealed.body(result.record)["output"] == "incomplete"
+
+
+# --- A call that was cut or killed names its true cause. Each test below failed before its fix.
+
+REAL_GUARD_ENSURE = run.guard.ensure_image
+
+
+def test_a_guard_build_the_window_cut_is_the_windows(verified, home, docker, monkeypatch):
+    # Item 1: guard.ensure_image wrapped every ImageError in GuardError, so a cut guard build was infra_fatal.
+    def ensure(folder, root=None, **_):
+        if folder == "guard":
+            raise run.images.BuildCut("building guard did not finish before the engagement window ends at 2099-01-01T00:00:00Z, so nothing was run")
+        return f"knight-{folder}:test"
+
+    monkeypatch.setattr(run.guard, "ensure_image", REAL_GUARD_ENSURE)
+    monkeypatch.setattr(run.images, "ensure", ensure)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted" and result.failure_class == failure.POLICY, result.reasons
+    assert result.reasons[0].startswith("building guard ") and _calls()[-1]["cause"] == "window_closed"
+
+
+
+def _held_with_memory(fake, code: int, oom, then=None):
+    """The tool answer of a held call that exited `code`, whose Docker record says `oom` (None: unreadable)."""
+
+    def answer(r):
+        if then is not None:
+            then()
+        cause = daemons.StreamsHeld(r.argv, code, b"part", b"", ("stdout",), False)
+        cause.memory = container.MemoryRecord(oom) if oom is not None else container.MemoryRecord(None, "docker inspect exited with 1")
+        error = container.RunError(f"the tool exited with {code}, but {cause.why}")
+        error.held = cause
+        raise error from cause
+
+    fake.answers["nmap.service_scan"] = answer
+
+
+@pytest.mark.parametrize("stop", ["halt", "lane", "run"])
+def test_a_killed_held_call_under_a_stop_that_docker_recorded_as_a_memory_kill_is_the_tools(verified, home, monkeypatch, idle_daemons, stop):
+    # Exit 137 under a stop read no memory verdict, so a memory kill was filed as the stop's. Under
+    # each stop, so an early return restored for one stop alone fails here, and no stop's cause is filed.
+    fake = _unwrapped_nmap(monkeypatch)
+    ran: list[bool] = []
+    _held_with_memory(fake, 137, True, then=(lambda: audit.halt("lab-001", "drill", "tester")) if stop == "halt" else (lambda: ran.append(True)))
+    kwargs = {"lane_stopped": lambda: "lane scout stopped: a decoy answered" if ran else None} if stop == "lane" else \
+        {"run_killed": lambda: ("credential_revoke", "the run's credential was revoked") if ran else None} if stop == "run" else {}
+    result = run.execute(dict(SCAN), verified[0], verified[2], **kwargs)
+    assert result.status == "failed" and _failure(result) == "tool_exit" and result.failure_class == failure.TOOL, result.reasons
+    late = {"halt": "the engagement was halted", "lane": "lane scout stopped: a decoy answered", "run": "the run's credential was revoked"}[stop]
+    assert result.reasons[0] == run.memory_verdict(True, None).reason and result.reasons[-1] == f"{late}; the tool had already ended"
+    assert "cause" not in _calls()[-1]
+
+
+@pytest.mark.parametrize("stop", ["lane", "run"])
+def test_a_held_call_that_ended_on_its_own_under_a_lane_or_run_stop_meets_the_memory_verdict(verified, home, monkeypatch, stop):
+    # The read's missing tests for acb53155: a lane stop and the run's stop, as the halt.
+    fake = _unwrapped_nmap(monkeypatch)
+    ran: list[bool] = []
+    _held_with_memory(fake, 1, True, then=lambda: ran.append(True))
+    kwargs = {"lane_stopped": lambda: "lane scout stopped: a decoy answered" if ran else None} if stop == "lane" else \
+        {"run_killed": lambda: ("credential_revoke", "the run's credential was revoked") if ran else None}
+    result = run.execute(dict(SCAN), verified[0], verified[2], **kwargs)
+    assert result.status == "failed" and _failure(result) == "tool_exit", result.reasons
+    late = "lane scout stopped: a decoy answered" if stop == "lane" else "the run's credential was revoked"
+    assert result.reasons[-1] == f"{late}; the tool had already ended" and "cause" not in _calls()[-1]
+
+
+def test_a_held_call_that_ended_on_its_own_under_a_stop_with_an_unknown_verdict_stays_output_held(verified, home, monkeypatch, idle_daemons):
+    fake = _unwrapped_nmap(monkeypatch)
+    _held_with_memory(fake, 1, None, then=lambda: audit.halt("lab-001", "drill", "tester"))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "output_held" and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
+    assert result.reasons[0].startswith("the tool exited with 1, but ") and result.reasons[-1] == "the engagement was halted; the tool had already ended"
+
+
+
+def test_a_daemon_that_cannot_say_whether_the_guard_image_is_there_refuses_the_call_infra_transient(verified, home, docker, monkeypatch):
+    # The read's missing test: the guard's real image step meets a daemon that fails the label inspect
+    # and the image ls question; run.execute classes the daemon's error infra_transient, and nothing is built.
+    def ensure(folder, root=None, **kw):
+        return REAL_ENSURE(folder, root, **kw) if folder == "guard" else f"knight-{folder}:test"
+
+    monkeypatch.setattr(run.guard, "ensure_image", REAL_GUARD_ENSURE)
+    monkeypatch.setattr(run.images, "ensure", ensure)
+    real, built = run.subprocess.run, []
+
+    def answer(cmd, **kw):
+        args = dockerargv.args(cmd) if cmd[0] == "/usr/bin/docker" else []
+        if args[:2] in (["image", "inspect"], ["image", "ls"]):
+            return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock\n")
+        if args[:1] == ["build"]:
+            built.append(args)
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(run.subprocess, "run", answer)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
+    assert result.reasons[0].startswith("docker image ls of knight-guard:") and built == []
+
+
+def test_a_call_stopped_at_its_image_step_never_carries_the_remove_pairing():
+    # Settled by reading: report.plant_outcome reads any entry with cause window_closed as "ended at
+    # its deadline", so a remove call the window cut at its build must not carry `removes`. It cannot: run._execute sets
+    # extra["removes"] only in the commit step, after extra["start_entry"], and the image step comes before any commit.
+    import ast
+    import inspect
+    import textwrap
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(run._execute)))
+
+    def assigned(fn, key):
+        return [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Subscript) and getattr(t.value, "id", None) == "extra"
+                and isinstance(t.slice, ast.Constant) and t.slice.value == key for t in n.targets)]
+
+    holders = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and assigned(f, "removes") and f.name != "_execute"]
+    assert holders, "extra['removes'] is assigned outside a nested commit step"
+    for fn in holders:
+        (start,) = assigned(fn, "start_entry")
+        assert all(r.lineno > start.lineno for r in assigned(fn, "removes"))
+    images_step = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "builds_until"]
+    assert images_step and all(images_step[0].lineno < start.lineno for fn in holders for start in assigned(fn, "start_entry"))
+
+
+def test_every_image_a_call_readies_is_readied_inside_its_window_bound_and_the_guard_once(verified, home, docker, monkeypatch):
+    # guard.start (image or ensure_image) and run.resolve (image or box.image) build only when handed no
+    # image. run.execute hands each the image its prepare step readied, so over a whole call with a lab name lookup every
+    # images.ensure runs inside images.builds_until, and the guard's image is readied once, never again at its start.
+    seen: list = []
+
+    def ensure(folder, root=None, **_):
+        seen.append((folder, getattr(run.images._BUILD_END, "end", None)))
+        return f"knight-{folder}:test"
+
+    monkeypatch.setattr(run.guard, "ensure_image", REAL_GUARD_ENSURE)
+    monkeypatch.setattr(run.images, "ensure", ensure)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    end = run.credential.window_end(verified[0])
+    assert seen and all(bound == end for _folder, bound in seen), seen
+    assert [folder for folder, _ in seen].count("guard") == 1

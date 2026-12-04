@@ -175,7 +175,8 @@ def ensure_image(*, daemon: daemons.Daemon, engagement: str | None = None, bound
     """The guard's image tag; `bound` is as for images.ready, and a moved folder raises images.SourceMoved itself."""
     try:
         return images.ensure("guard", daemon=daemon, engagement=engagement, bound=bound)
-    except images.SourceMoved:
+    except (images.SourceMoved, images.BuildCut):
+        # A moved folder and a build the window cut keep their own classes.
         raise
     except images.ImageError as exc:
         raise GuardError(f"cannot build the egress guard: {exc}") from exc
