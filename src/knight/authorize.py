@@ -176,6 +176,7 @@ import dns.rdatatype
 
 from knight import addresses, audit, callback, container, credential, daemons, doh, failure, guard, lab, trust
 from knight import ranges as internal_ranges
+from knight import scope as scope_file
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless the scope signs `authorization.recheck_minutes`.
@@ -323,8 +324,9 @@ def new_token() -> str:
 
 
 def summary(scope: dict[str, Any]) -> dict[str, Any]:
-    """The part of the scope the owner agrees to, with the client's choices in the rules of engagement. Operator
-    settings such as rate limits are left out."""
+    """The part of the scope the owner agrees to, with the client's choices in the rules of engagement and, when the
+    scope has a campaign block, the loop's goal and its five limits. Operator settings such as rate limits are left
+    out."""
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     body = {f: scope.get(f) for f in SUMMARY_FIELDS}
     # The family fields and the client's choices join only when the scope has them, so a scope without them keeps the
@@ -332,6 +334,17 @@ def summary(scope: dict[str, Any]) -> dict[str, Any]:
     # null for an absent key.
     body.update({f: scope[f] for f in ("address_families", "resolved_families", *ROE_FIELDS) if f in scope})
     body.update({f: auth[f] for f in ROE_AUTH_FIELDS if f in auth})
+    if "campaign" in scope:
+        # The campaign loop's goal and budgets (the campaign loop's decision record, point 3): the block and, under
+        # `loop_limits`, each of the five loop limits scope.py names that the scope sets. Nothing else in `limits`
+        # joins. As above, only a scope with the block gains the two keys, so every other scope keeps its record. The
+        # limits are read as written, since knight authorize record prints the summary of a scope nobody has verified
+        # yet; a block whose limits are unsound is refused when the scope is signed and verified
+        # (scope.campaign_problem).
+        limits = scope.get("limits")
+        fields = (*scope_file.LOOP_BUDGETS, scope_file.LOOP_NO_PROGRESS)
+        loop_limits = {f: limits[f] for f in fields if f in limits} if isinstance(limits, dict) else {}
+        body.update(campaign=scope["campaign"], loop_limits=loop_limits)
     body.update(token=auth.get("token"), mode=auth.get("mode"), letter_sha256=auth.get("letter_sha256"))
     return body
 

@@ -32,6 +32,7 @@ import ipaddress
 import json
 import re
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,8 +61,15 @@ class Unrecorded(ScopeError):
     its engagement's passkey pin, the note that it starts without one, or the passkey settings in force."""
 
 
+class AnotherScope(ScopeError):
+    """A verify given an expected hash read a scope whose signature, schema and blocks check out under another hash,
+    refused before its passkey half is checked or writes anything: ANOTHER_SCOPE and the two hashes."""
+
+
 # The foreground command whose verify writes what a read only verify finds missing.
 RECORDS = "knight scope verify"
+# Why a verify given an expected hash (`--expect-scope`) refuses a scope signed under another; the two hashes follow it.
+ANOTHER_SCOPE = "the scope on disk is another than --expect-scope names"
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -147,12 +155,35 @@ def passkey_path(scope_path: Path) -> Path:
     return scope_path.with_name(scope_path.name + PASSKEY_SUFFIX)
 
 
+# Knight's own words for the fields that take one, as the schema lists them: the summary prints these as they are, and
+# any other value in their place as _shown writes it (_word). tests/test_scope.py holds each equal to the schema's list.
+AUTONOMY_LEVELS = ("ask", "standing", "autonomous")
+NEVER_AUTO = ("privilege_escalation", "credential_use", "persistence", "data_change", "off_plan")
+SIGNERS = ("webauthn", "ed25519")
+AUTHORIZATION_MODES = ("letter", "internal", "self_owned")
+
+
+def _shown(value: Any) -> str:
+    """A value the scope wrote, as the signer should read it (passkey.quoted): a whole number as its digits, and text
+    always between single quotes with every quote, backslash and character outside printable ASCII escaped, so no text
+    can pass for a part of the summary or for more of the part it is in."""
+    return passkey.quoted(value)
+
+
+def _items(value: Any, known: tuple[str, ...] = ()) -> str:
+    """A list the scope wrote, each item as _word shows it, joined with commas; any other value that is not empty
+    shown whole, and an empty one as no text, after which most callers print their own word for none."""
+    if isinstance(value, list):
+        return ", ".join(_word(x, known) for x in value)
+    return _word(value, known) if value else ""
+
+
 def _techniques(scope: dict[str, Any]) -> str:
     """The lane/class pairs the client allows, as the signer should read them: letter mode refuses every call without them."""
     if "techniques" not in scope:
         return "not listed"
     value = scope["techniques"]
-    return (", ".join(str(x) for x in value) or "none") if isinstance(value, list) else repr(value)
+    return (_items(value) or "none") if isinstance(value, list) else _shown(value)
 
 
 def _recheck(scope: dict[str, Any]) -> str:
@@ -161,7 +192,7 @@ def _recheck(scope: dict[str, Any]) -> str:
     if "recheck_minutes" not in auth:
         # authorize.DEFAULT_RECHECK_MINUTES; scope.py does not import authorize, which pulls in the network code.
         return "5 minutes by default"
-    return f"{auth['recheck_minutes']} minutes"
+    return f"{_shown(auth['recheck_minutes'])} minutes"
 
 
 def _environments(value: Any) -> str:
@@ -171,18 +202,64 @@ def _environments(value: Any) -> str:
     is left out, so a malformed field shows instead of raising; the schema refuses both before a scope is signed.
     """
     if not isinstance(value, list):
-        return repr(value)
+        return _shown(value)
     groups: dict[str, list[str]] = {"staging": [], "production": []}
     for row in value:
         if isinstance(row, dict):
             word = row.get("environment")
-            key = word if isinstance(word, str) and word in ("staging", "production") else repr(word)
-            groups.setdefault(key, []).append(str(row.get("target")))
+            key = word if isinstance(word, str) and word in ("staging", "production") else _shown(word)
+            groups.setdefault(key, []).append(_shown(row.get("target")))
     return "; ".join(f"{word}: {', '.join(targets) or 'none'}" for word, targets in groups.items())
+
+
+# What summary puts between its parts. separator_problem keeps it out of every value the summary prints.
+SEPARATOR = "; "
+
+
+def _word(value: Any, known: tuple[str, ...] = ()) -> str:
+    """A value in the place of one of Knight's own words, a goal kind or a severity, say, as the signer should read it:
+    the word itself when it is one the field knows, and any other value as _shown writes it, text in quotes, so it
+    cannot pass for a word or for a later part."""
+    return value if isinstance(value, str) and value in known else _shown(value)
+
+
+def _campaign(scope: dict[str, Any]) -> str:
+    """The campaign block and the five loop limits as the signer should read them: the goal, the verify switch and
+    each limit by its key, as written. The no-progress count the scope leaves out shows at its default.
+
+    A value of another shape than the block's shows as it is written instead of raising, as _environments shows a
+    malformed row: the summary reads and campaign_problem judges, and sign refuses an unsound block before it signs.
+    A limit shows as _shown (passkey.quoted) writes it, so the whole number 20 reads `20` and the text "20" reads `'20'`, and a key
+    left out reads `not set` with no quotes.
+    """
+    block = scope["campaign"]
+    if isinstance(block, dict):
+        goal, verify = block.get("goal"), block.get("verify")
+        if isinstance(goal, dict):
+            words = f"goal {_word(goal.get('kind'), GOAL_KINDS)}"
+            if "severity_at_least" in goal:
+                words += f" at {_word(goal['severity_at_least'], GOAL_SEVERITIES)} or above"
+        else:
+            words = f"goal {_shown(goal)}"
+        if "verify" not in block:
+            words += ", verify not set"
+        else:
+            words += f", verify {'yes' if verify is True else 'no' if verify is False else _shown(verify)}"
+    else:
+        words = _shown(block)
+    limits = scope.get("limits")
+    if not isinstance(limits, dict):
+        return f"campaign {words}; loop limits {_shown(limits)}"
+    shown = [f"{name} {_shown(limits[name])}" if name in limits else f"{name} not set" for name in LOOP_BUDGETS]
+    shown.append(f"{LOOP_NO_PROGRESS} {_shown(limits[LOOP_NO_PROGRESS])}" if LOOP_NO_PROGRESS in limits else f"{LOOP_NO_PROGRESS} {LOOP_NO_PROGRESS_DEFAULT} by default")
+    return f"campaign {words}; loop limits {', '.join(shown)}"
 
 
 def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
+
+    A scope with a `campaign` block shows the loop's goal, its verify switch and the five loop limits, since the block
+    is what lets `knight campaign` start turns with nobody at the terminal; one without the block shows as before.
 
     With the engagement's pin, the approvers the scope adds and removes are
     named with a credential ID prefix, so a passkey slipped in under a
@@ -190,19 +267,26 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     """
     window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
     autonomy = scope.get("autonomy") if isinstance(scope.get("autonomy"), dict) else {}
-    names = ", ".join(f"{a.get('name')} ({str(a.get('credential_id'))[:12]})" for a in passkey.approvers(scope)) or "none"
+    names = ", ".join(passkey.shown(a) for a in passkey.approvers(scope)) or "none"
     standing = scope.get("standing_approvals") or []
+
+    def granted(a: dict[str, Any]) -> str:
+        profile = f"/{_shown(a['profile'])}" if a.get("profile") else ""
+        exec_sha256 = _shown(str(a["exec_sha256"])[:12]) if a.get("exec_sha256") else "none"
+        expires = _shown(a["expires"]) if a.get("expires") else "none"
+        return f"{_shown(a.get('lane'))}/{_shown(a.get('tool'))}{profile} on {_shown(a.get('target'))} exec {exec_sha256} until {expires}"
+
     parts = [
-        f"scope for engagement {scope.get('engagement')}, operator {scope.get('operator')}",
-        f"targets {', '.join(str(x) for x in scope.get('targets') or [])}",
-        f"window {window.get('start')} to {window.get('end')}",
+        f"scope for engagement {_shown(scope.get('engagement'))}, operator {_shown(scope.get('operator'))}",
+        f"targets {_items(scope.get('targets'))}",
+        f"window {_shown(window.get('start'))} to {_shown(window.get('end'))}",
         f"approvers {names}",
-        f"approval signers {', '.join(sorted(passkey.approval_signers(scope)))}",
+        f"approval signers {', '.join(_word(x, SIGNERS) for x in sorted(passkey.approval_signers(scope), key=repr))}",
         f"require attestation {'yes' if scope.get('require_attestation') else 'no'}",
-        f"autonomy {autonomy.get('level', 'ask')}, never-auto lifted: {', '.join(autonomy.get('allow_never_auto') or []) or 'none'}",
+        f"autonomy {_word(autonomy.get('level', 'ask'), AUTONOMY_LEVELS)}, never-auto lifted: {_items(autonomy.get('allow_never_auto'), NEVER_AUTO) or 'none'}",
         f"standing approvals {len(standing)}"
-        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]} until {a.get('expires') or 'none'}" for a in standing if isinstance(a, dict)) if standing else ""),
-        f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
+        + (": " + ", ".join(granted(a) for a in standing if isinstance(a, dict)) if standing else ""),
+        f"capture {_items(scope.get('capture')) or 'none'}",
         f"techniques {_techniques(scope)}",
         f"recheck {_recheck(scope)}",
     ]
@@ -213,28 +297,97 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
             if field not in scope:
                 return "4 by default"
             value = scope[field]
-            return ", ".join(str(x) for x in value) if isinstance(value, list) else str(value)
+            return ", ".join(_shown(x) for x in value) if isinstance(value, list) else _shown(value)
 
         parts.append(f"address families {families('address_families')}, resolved families {families('resolved_families')}")
     # Which targets are marked staging and which production, only when the scope marks any. A target with no row is production.
     if "environments" in scope:
         parts.append(f"environments {_environments(scope['environments'])}")
+    # The campaign loop's goal and budgets, only when the scope holds the block: without it nothing spends the limits.
+    if "campaign" in scope:
+        parts.append(_campaign(scope))
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
-    proof = f"authorization {auth.get('mode') or 'none'}"
+    proof = f"authorization {_word(auth['mode'], AUTHORIZATION_MODES) if auth.get('mode') else 'none'}"
     if auth.get("token"):
-        proof += f", owner's record token {auth.get('token')}"
+        proof += f", owner's record token {_shown(auth.get('token'))}"
     if auth.get("well_known"):
-        proof += f", file proof for {', '.join(str(h) for h in auth['well_known'])}"
+        proof += f", file proof for {_items(auth['well_known'])}"
     attested = [a for a in auth.get("attested") or [] if isinstance(a, dict)]
     if attested:
-        proof += ", attested " + ", ".join(f"{a.get('range')} ({a.get('owner')}{', account ' + str(a['cloud_account']) if a.get('cloud_account') else ''})" for a in attested)
+        proof += ", attested " + ", ".join(f"{_shown(a.get('range'))} ({_shown(a.get('owner'))}{', account ' + _shown(a['cloud_account']) if a.get('cloud_account') else ''})" for a in attested)
     parts.append(proof)
-    added, removed = passkey.approver_diff(passkey.approvers(scope), pin)
+    added, removed = passkey.approver_diff(passkey.approvers(scope), pin, show=passkey.shown)
     if added or removed:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
-    return "; ".join(parts)
+    return SEPARATOR.join(parts)
+
+
+def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
+    """Every value of the scope the summary prints, each under the name a refusal gives its field: each item of a list
+    it prints item by item and the whole value of one that is no list, the recheck minutes and the two address family
+    fields, and the campaign block and the limits of a scope that holds the block. The names the summary prints from
+    the engagement's pin, of approvers the scope removes or whose key it replaces, are not the scope's: they are quoted
+    (passkey.shown) and not read here."""
+
+    def mapping(name: str) -> dict[str, Any]:
+        value = scope.get(name)
+        return value if isinstance(value, dict) else {}
+
+    def listed(owner: dict[str, Any], name: str) -> list[Any]:
+        value = owner.get(name)
+        return value if isinstance(value, list) else []
+
+    def items(owner: dict[str, Any], name: str) -> list[Any]:
+        # Each item of a list, as the summary prints each; any other value that is not empty whole, as it prints it.
+        value = owner.get(name)
+        return value if isinstance(value, list) else [value] if value else []
+
+    window, autonomy, auth = mapping("window"), mapping("autonomy"), mapping("authorization")
+    found: list[tuple[str, Any]] = [("engagement", scope.get("engagement")), ("operator", scope.get("operator"))]
+    for name in ("targets", "capture", "techniques", "approval_signers"):
+        found.extend((name, value) for value in items(scope, name))
+    found.extend([("window.start", window.get("start")), ("window.end", window.get("end")), ("autonomy.level", autonomy.get("level"))])
+    found.extend([("authorization.recheck_minutes", auth.get("recheck_minutes")), ("address_families", scope.get("address_families")),
+                  ("resolved_families", scope.get("resolved_families"))])
+    found.extend(("autonomy.allow_never_auto", value) for value in items(autonomy, "allow_never_auto"))
+    for row in listed(scope, "standing_approvals"):
+        if isinstance(row, dict):
+            found.extend((f"standing_approvals.{key}", row.get(key)) for key in ("lane", "tool", "profile", "target", "exec_sha256", "expires"))
+    for row in listed(scope, "environments"):
+        found.extend([("environments.target", row.get("target")), ("environments.environment", row.get("environment"))] if isinstance(row, dict) else [])
+    if "environments" in scope and not isinstance(scope["environments"], list):
+        found.append(("environments", scope["environments"]))
+    # The campaign part prints known words and _shown values of the block and the limits; the check reads them too.
+    if "campaign" in scope:
+        found.extend([("campaign", scope["campaign"]), ("limits", scope.get("limits"))])
+    found.extend([("authorization.mode", auth.get("mode")), ("authorization.token", auth.get("token"))])
+    found.extend(("authorization.well_known", value) for value in items(auth, "well_known"))
+    for row in listed(auth, "attested"):
+        if isinstance(row, dict):
+            found.extend((f"authorization.attested.{key}", row.get(key)) for key in ("range", "owner", "cloud_account"))
+    for row in listed(scope, "approvers"):
+        if isinstance(row, dict):
+            found.extend([("an approver's name", row.get("name")), ("an approver's credential_id", row.get("credential_id"))])
+    return found
+
+
+def separator_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope is refused for what it would do to the signing summary, or None.
+
+    The summary prints every value the scope wrote that is not one of Knight's own words or a whole number as _shown
+    (passkey.quoted) writes it, text always in single quotes with every quote and character outside printable ASCII
+    escaped, so no text of a scope can look like a part of the summary, whatever it uses to separate. This check stays
+    beside the quotes: a value the summary prints (_printed) whose text holds SEPARATOR, the two characters the
+    summary puts between its parts, is refused, whatever the value's type, since the text of a number's place, a
+    list or a mapping key can hold it too. sign refuses such a scope before anything is shown, asked or written. The
+    schema refuses the pair in most of these values, but not in all, and a caller of sign may have run no schema check
+    at all, so this holds every one of them. The reason names the field and quotes no value.
+    """
+    held = [name for name, value in _printed(scope) if SEPARATOR in str(value)]
+    return (f"{held[0]} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, "
+            "so its text could pass for a part of its own; write it another way and sign the scope again") if held else None
 
 
 def _count(n: int) -> str:
@@ -308,12 +461,15 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
 
     A scope with two ai_endpoints entries for one host, or an entry whose
     target names no one host (ai_endpoint_problem), is refused before
-    anything is signed, asked or written, as verify refuses it.
+    anything is signed, asked or written, as verify refuses it. So is one
+    whose campaign block is unsound (campaign_problem), and one whose text
+    could pass for a part of the summary its signer reads (separator_problem),
+    which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
-    duplicate = ai_endpoint_problem(doc) or mcp_server_problem(doc)
+    duplicate = ai_endpoint_problem(doc) or mcp_server_problem(doc) or campaign_problem(doc) or separator_problem(doc)
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     signature = _private_key(private_key_path).sign(document)
@@ -326,7 +482,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
         if replaced:
             raise ScopeError(f"{scope_path}: {'; '.join(replaced)}; an authenticator never changes the key behind a credential ID, so this is refused")
         if pin is not None and passkey.pinned_form(listed) != pin["approvers"] and not change_approvers:
-            added, removed = passkey.approver_diff(listed, pin)
+            added, removed = passkey.approver_diff(listed, pin, show=passkey.shown)
             raise ScopeError(
                 f"{scope_path} changes the pinned approvers (adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}); "
                 "if you mean it, sign again with --change-approvers"
@@ -442,12 +598,122 @@ def mcp_server_problem(scope: dict[str, Any]) -> str | None:
     return None
 
 
-def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> dict[str, Any]:
+# --- the campaign loop's block and its limits ---------------------------------
+# A scope may carry a `campaign` block, the loop's goal and its verify switch, and five `limits.loop_*` keys, the
+# loop's budgets (the campaign loop's decision record, point 2). The gate reads none of them. The numbers below are
+# the ceilings a signed budget may not pass; schemas/scope.schema.json holds the same ones and tests/test_scope.py
+# holds the two equal. loop_tool_seconds_max has no fixed ceiling: its ceiling is the length of the signed window.
+GOAL_KINDS = ("rules_exhausted", "verified_finding")
+# ZAP's risk words, lowest first, as parse.ZAP_RISK writes them into a finding. Copied here so that verifying a scope
+# loads no parser; the same test holds the copy equal.
+GOAL_SEVERITIES = ("informational", "low", "medium", "high")
+LOOP_BUDGETS = ("loop_turns_max", "loop_calls_max", "loop_tool_seconds_max", "loop_requests_max")
+LOOP_CEILINGS = {"loop_turns_max": 1000, "loop_calls_max": 100_000, "loop_requests_max": 1_000_000_000}
+LOOP_NO_PROGRESS = "loop_no_progress_turns"
+LOOP_NO_PROGRESS_MAX = 20
+LOOP_NO_PROGRESS_DEFAULT = 3
+
+
+def _window_seconds(scope: dict[str, Any]) -> float | None:
+    """The length of the scope's window in seconds, read as plan.make reads it, or None when it cannot be read."""
+    window = scope.get("window")
+    try:
+        start = datetime.fromisoformat(str(window["start"]).replace("Z", "+00:00"))  # type: ignore[index]
+        end = datetime.fromisoformat(str(window["end"]).replace("Z", "+00:00"))  # type: ignore[index]
+        return (end - start).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _campaign_fault(scope: dict[str, Any]) -> str | None:
+    """The first fault of a scope's campaign block and loop limits, in a fixed order, or None; campaign_problem's body."""
+    block = scope["campaign"]
+    if not isinstance(block, dict) or set(block) - {"goal", "verify"}:
+        return "campaign must be a mapping that holds goal and verify and nothing else"
+    goal = block.get("goal")
+    if not isinstance(goal, dict) or set(goal) - {"kind", "severity_at_least"}:
+        return "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"
+    if goal.get("kind") not in GOAL_KINDS:
+        return f"campaign.goal.kind is not one of {', '.join(GOAL_KINDS)}"
+    if type(block.get("verify")) is not bool:
+        return "campaign.verify must be true or false"
+    if goal["kind"] == "verified_finding":
+        if goal.get("severity_at_least") not in GOAL_SEVERITIES:
+            return f"campaign.goal.severity_at_least is not one of the ZAP risk words {', '.join(GOAL_SEVERITIES)}"
+        if not block["verify"]:
+            return "a verified_finding goal needs campaign.verify: true, since only the verify step verifies a finding"
+    elif "severity_at_least" in goal:
+        return "campaign.goal.severity_at_least belongs to a verified_finding goal alone"
+    # The first build of the loop runs at `ask` alone, and the gate reads a lift under allow_never_auto at every
+    # level, so a block beside any other level or any lift is refused. A missing autonomy block is level `ask`, as the
+    # gate reads it.
+    autonomy = scope.get("autonomy", {})
+    if not isinstance(autonomy, dict) or autonomy.get("level", "ask") != "ask":
+        return "a campaign block is sound only at autonomy level ask"
+    lifts = autonomy.get("allow_never_auto", [])
+    if not isinstance(lifts, list) or lifts:
+        return "a campaign block is refused beside any autonomy.allow_never_auto entry"
+    limits = scope.get("limits")
+    if not isinstance(limits, dict):
+        return "a campaign block needs a limits mapping that holds the four loop budgets"
+    for name in LOOP_BUDGETS:
+        if type(limits.get(name)) is not int or limits[name] < 1:
+            return f"a campaign block needs limits.{name}, a whole number of 1 or more"
+        if name in LOOP_CEILINGS and limits[name] > LOOP_CEILINGS[name]:
+            return f"limits.{name} is above its ceiling of {LOOP_CEILINGS[name]}"
+    seconds = _window_seconds(scope)
+    if seconds is None:
+        return "the window cannot be read, so limits.loop_tool_seconds_max cannot be held to it"
+    if limits["loop_tool_seconds_max"] > seconds:
+        return "limits.loop_tool_seconds_max is longer than the signed window"
+    if LOOP_NO_PROGRESS in limits and (type(limits[LOOP_NO_PROGRESS]) is not int or not 1 <= limits[LOOP_NO_PROGRESS] <= LOOP_NO_PROGRESS_MAX):
+        return f"limits.{LOOP_NO_PROGRESS} is not a whole number from 1 to {LOOP_NO_PROGRESS_MAX}"
+    return None
+
+
+def campaign_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's campaign block is refused, or None when it has none or the block is sound.
+
+    Refused: a block or a goal that is no mapping or holds a key outside its own; a goal kind outside GOAL_KINDS; a
+    verify switch that is no boolean; a verified_finding goal with no ZAP risk word or with verify off; a severity on
+    another goal; any autonomy level but `ask`; any allow_never_auto entry; a missing loop budget, one that is no whole
+    number of 1 or more, or one above its ceiling; tool seconds longer than the signed window; and a no-progress count
+    outside 1 to LOOP_NO_PROGRESS_MAX.
+
+    verify and sign refuse such a scope, as they refuse what ai_endpoint_problem names, so no command loads an unsound
+    block. sign runs no schema check, so every value the schema would refuse can reach this function, and each is
+    refused here by its own test. The reason names fields and fixed words alone and quotes no value from the scope.
+    A scope with no `campaign` key is passed over whole, its loop limits included: nothing spends them.
+    """
+    if "campaign" not in scope:
+        return None
+    fault = _campaign_fault(scope)
+    return None if fault is None else f"{fault}; correct it and sign the scope again"
+
+
+def loop_limits(scope: dict[str, Any]) -> dict[str, int] | None:
+    """The five loop limits of a scope whose campaign block campaign_problem passed, the four budgets in LOOP_BUDGETS'
+    order and then the no-progress count, at LOOP_NO_PROGRESS_DEFAULT when the scope leaves it out; None for a scope
+    with no campaign block."""
+    if "campaign" not in scope:
+        return None
+    limits = scope["limits"]
+    return {**{name: limits[name] for name in LOOP_BUDGETS}, LOOP_NO_PROGRESS: limits.get(LOOP_NO_PROGRESS, LOOP_NO_PROGRESS_DEFAULT)}
+
+
+def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, expected: str | None = None) -> dict[str, Any]:
     """Return the scope with `signature_verified: true` if, and only if, its signature is valid.
 
     With `read_only`, as knightd verifies, every check runs as before and in the same order, and the three writes of
     the passkey half (`passkey.note_fresh`, `passkey.write_pin`, `passkey.record_policy`) are skipped. When one of
     them would have written, it raises Unrecorded once every check has passed, naming what is missing and RECORDS.
+
+    `expected` is the hash `--expect-scope` names, the one decision.scope_sha256 gives (the SHA-256 of the signed
+    fields' canonical bytes). It is compared once the signature, the schema, the endpoint and campaign checks and the
+    authorization block have passed, and before the passkey half checks or writes anything: a scope signed under
+    another hash is refused there with ANOTHER_SCOPE and both hashes, in this one read of the file, so a scope that is not the expected one
+    leaves no passkey state, and a scope swapped in after this read is never the one the caller acts on.
+    None verifies whatever scope is on disk.
     """
     scope = load(scope_path)
     sig_file = signature_path(scope_path)
@@ -467,13 +733,17 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False) -> 
     if problems:
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
-    duplicate = ai_endpoint_problem(scope) or mcp_server_problem(scope)
+    duplicate = ai_endpoint_problem(scope) or mcp_server_problem(scope) or campaign_problem(scope)
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)
     auth = verified.get("authorization")
     if not isinstance(auth, dict):
         raise ScopeError(f"{scope_path} has no authorization block")
+    if expected is not None:
+        got = hashlib.sha256(canonical_bytes(verified)).hexdigest()
+        if got != expected:
+            raise AnotherScope(f"{ANOTHER_SCOPE}: its hash is {got}, not {expected}")
     _check_passkey(scope_path, verified, read_only, public_key_path)
     auth["signature_verified"] = True
     return verified

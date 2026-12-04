@@ -100,11 +100,13 @@ jobs:
           tests/test_audit_workflows.py
           tests/test_binding.py
           tests/test_broker.py
+          tests/test_campaign_goal.py
           tests/test_check_images_arch.py
           tests/test_check_repo_catalog.py
           tests/test_check_repo_go.py
           tests/test_check_repo_opa.py
           tests/test_check_repo_parsers.py
+          tests/test_cli_expect_scope.py
           tests/test_conftest_import_guard.py
           tests/test_defender_subset.py
           tests/test_events.py
@@ -185,6 +187,9 @@ jobs:
           tests/test_agents_lab.py
           tests/test_anchor_real.py
           tests/test_approvals_v2_exit.py
+          tests/test_campaign_ledger.py
+          tests/test_campaign_turn.py
+          tests/test_campaign_verify.py
           tests/test_canary_plant.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_docker.py
@@ -449,6 +454,8 @@ jobs:
           tests/test_approval.py
           tests/test_authorize.py
           tests/test_batch.py
+          tests/test_campaign_stops.py
+          tests/test_campaign_supervisor.py
           tests/test_check_repo_anchor.py
           tests/test_check_repo_evidence.py
           tests/test_check_repo_knightd.py

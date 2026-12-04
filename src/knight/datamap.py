@@ -356,6 +356,19 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='campaign-calls',
+        cls='C',
+        where='H/campaign/<engagement>/<loop id>/, owner-only: the turn calls files the campaign loop hands its plan and run children',
+        holds="the calls a turn's plan proposes, with their targets, in plaintext, and those of the ranks the turn reserved",
+        cap='none',
+        lifetime='each file removed once its turn end is written, the folder when the loop stops; a turn whose end could not be written leaves its files and the folder for the operator to see',
+        gap='method 11',
+        sites=(
+            ('src/knight/campaign.py', 'Supervisor.start'),
+            ('src/knight/campaign.py', 'Supervisor.run_step'),
+        ),
+    ),
+    Row(
         id='demo-output',
         cls='C',
         where="operator path, the knight demo output folder, and work copies in the demo's temp home",
@@ -464,6 +477,17 @@ ROWS: tuple[Row, ...] = (
             ('src/knight/reconcile.py', '_take'),
             ('src/knight/reconcile.py', 'lease'),
             ('src/knight/reconcile.py', 'try_lease'),
+        ),
+    ),
+    Row(
+        id='campaign-loop-lock',
+        cls='D',
+        where='H/leases/<engagement>/loop',
+        holds='the process id and loop id of the supervisor that took the engagement\'s loop lock; after it is killed outright a child it started may still hold the lock under that id',
+        cap='fixed fields',
+        lifetime='overwritten by the next loop that takes the lock and never removed, so a file replaced under a held lock is seen',
+        sites=(
+            ('src/knight/campaign.py', 'LoopLock.take'),
         ),
     ),
     Row(

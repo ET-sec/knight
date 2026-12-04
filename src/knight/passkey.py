@@ -58,6 +58,7 @@ import os
 import re
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -995,13 +996,46 @@ def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str =
     os.replace(tmp, path)
 
 
-def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> tuple[list[str], list[str]]:
-    """Approvers a scope adds to and removes from its pin, as name and credential ID prefix."""
+def quoted(value: Any) -> str:
+    """A value a scope wrote, as a person reads it before signing: text always between single quotes, with every
+    backslash and single quote escaped and every character outside printable ASCII written as its escape, so text
+    cannot close its own quotes or pass for any character Knight prints around it; a list or a mapping as its items
+    so written, a tuple as a list, since a loader makes `!!pairs` into tuples; a number, a boolean and None as Python
+    writes them; and any other value as Python's text for it, so quoted.
+
+    Python's own repr switches to double quotes for text that holds a single quote and leaves printable characters
+    outside ASCII as they are, so text written with it could still pass for more of its part."""
+    if isinstance(value, str):
+        escaped = value.encode("unicode_escape").decode("ascii").replace("'", "\\'")
+        return "'" + "".join(c if " " <= c <= "~" else f"\\x{ord(c):02x}" for c in escaped) + "'"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(quoted(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{quoted(k)}: {quoted(v)}" for k, v in value.items()) + "}"
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    # Any other value, a set say, is written as Python writes it and that text quoted, so none of it is bare.
+    return quoted(repr(value))
+
+
+def shown(approver: dict[str, Any]) -> str:
+    """An approver as a person reads it in a signing summary or a refusal: its name and its credential ID's first 12
+    characters, each written by `quoted`, so a name cannot pass for a part of the text around it."""
+    return f"{quoted(approver.get('name'))} ({quoted(str(approver.get('credential_id'))[:12])})"
+
+
+def _named(approver: dict[str, Any]) -> str:
+    """An approver as the `passkey_pin_moved` entry has always recorded it: its name and credential ID prefix as written."""
+    return f"{approver.get('name')} ({str(approver.get('credential_id'))[:12]})"
+
+
+def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None, show: Callable[[dict[str, Any]], str] = _named) -> tuple[list[str], list[str]]:
+    """Approvers a scope adds to and removes from its pin, each as `show` gives it: as written for the chain's
+    `passkey_pin_moved` entry, and in quotes (`shown`) for the text a person reads before signing."""
     if pin is None:
         return [], []
     now = {a.get("credential_id"): a for a in listed}
     before = {a.get("credential_id"): a for a in pin["approvers"]}
-    show = lambda a: f"{a.get('name')} ({str(a.get('credential_id'))[:12]})"  # noqa: E731
     return [show(now[c]) for c in sorted(set(now) - set(before), key=str)], [show(before[c]) for c in sorted(set(before) - set(now), key=str)]
 
 
@@ -1014,7 +1048,7 @@ def key_changes(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> lis
     for a in pinned_form(listed):
         old = before.get(a["credential_id"])
         if old is not None and {k: v for k, v in a.items() if k != "name"} != {k: v for k, v in old.items() if k != "name"}:
-            changed.append(f"REPLACES KEY of {old.get('name')} ({str(a['credential_id'])[:12]})")
+            changed.append(f"REPLACES KEY of {shown({'name': old.get('name'), 'credential_id': a['credential_id']})}")
     return changed
 
 

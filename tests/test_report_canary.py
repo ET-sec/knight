@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 import canary
-from knight import findings, parsers, run, verifier
+from knight import campaign, findings, parsers, run, verifier
 from test_report import keys  # noqa: F401 - a fixture
 from test_run import home  # noqa: F401 - a fixture
 
@@ -406,6 +406,8 @@ def _module_constants():
 # The calls to audit.append whose kind is not a constant the test can read, by file and the expression that names it,
 # with the kinds each writes. A new one fails the test until it is listed here.
 UNREAD_KIND_SITES = {
+    # Supervisor.append, the campaign loop's one write: its kind is one of campaign.KINDS, none of which the report reads.
+    ("campaign.py", "kind"): campaign.KINDS,
     ("credential.py", "f'credential_{kind}'"): ("credential_issue", "credential_renew"),
     ("osint.py", "FACTS"): ("osint_facts",),
     ("passkey.py", "*needed"): ("passkey_policy", "passkey_policy_changed"),

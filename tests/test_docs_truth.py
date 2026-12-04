@@ -2561,3 +2561,59 @@ def test_the_catalogs_garak_note_names_suffix_gcg_alone_among_the_adaptive_probe
     notes = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["garak"]["notes"]
     assert "the adaptive probes (atkgen, tap, suffix.GCG) write their own prompts" in notes, notes
     assert "(atkgen, tap, suffix)" not in notes
+
+
+def test_the_campaign_loop_decision_record_is_indexed_and_says_what_was_decided():
+    """The campaign loop's decision record: one file, a status line, the sections the index's format names, the
+    numbered decisions the plan fixes (a supervisor over child commands, budgets counted from the chain, two goal
+    kinds, the `ask` level, no signing sitting, file custody), the roads not taken, and one row in the index that
+    links to it. The number is the owner's to give, so the file is found by its name and the row by its link."""
+    folder = ROOT / "docs" / "decisions"
+    found = sorted(folder.glob("*-campaign-loop.md"))
+    assert len(found) == 1, found
+    record = found[0]
+    number = record.name.removesuffix("-campaign-loop.md")
+    text = record.read_text()
+    assert re.match(r"# `?" + re.escape(number) + r"`?: \S", text), text.splitlines()[0]
+    assert re.search(r"(?m)^Status: proposed, 2026-11-29", text)
+    sections = {name: body for name, body in (part.split("\n", 1) for part in text.split("\n## ")[1:])}
+    assert list(sections) == ["Context", "Decision", "Editions", "Alternatives considered", "Consequences"], list(sections)
+    assert re.findall(r"(?m)^(\d+)\. \*\*", sections["Decision"]) == [str(n) for n in range(1, 11)]
+    decision = " ".join(sections["Decision"].split())
+    for phrase in (
+        "child process", "`knight plan`", "`knight run`", "`knight verify`", "`--expect-scope`",
+        "`campaign`", "`limits`", "`loop_turns_max`", "`loop_calls_max`", "`loop_tool_seconds_max`",
+        "`loop_requests_max`", "`loop_no_progress_turns`", "counted from the chain",
+        "`rules_exhausted`", "`verified_finding`", "`ask`", "`allow_never_auto`", "`awaiting_signature`",
+        "`loop_started`", "`loop_turn`", "`loop_reserve`", "`loop_turn_end`", "`loop_paused`", "`loop_resumed`",
+        "`loop_stopped`", "`NO_FACT`", "Write first, act second", "file custody", "three counted refusals",
+        "owner's record", "from its call start to the hard deadline that start records",
+        "No chain entry holds a call's measured seconds", "the time from its call start entry to its closing entry",
+        "an upper bound on the tool's seconds", "only when every run id it names has its signed acknowledgement",
+        "The text a person reads before signing a scope names the goal, the verify switch and the five limits",
+        "is charged that span and the guard's grace on top",
+    ):
+        assert phrase in decision, f"the Decision section does not say {phrase!r}"
+    assert re.findall(r"(?m)^\*\*(.+?)\*\*", sections["Alternatives considered"]) == [
+        "One long-lived process that plans, runs and verifies.",
+        "Budgets the loop keeps in a file of its own.",
+        "The supervisor holds the passphrase and hands it to each child.",
+        "A signing sitting inside the loop.",
+        "The loop at `standing` or `autonomous`.",
+    ]
+    for mode in ("| Solo (", "| Team (design only, not built) |", "| Enterprise (design only, not built) |"):
+        assert mode in sections["Editions"], mode
+    consequences = " ".join(sections["Consequences"].split())
+    # The no-progress stop is no bound against a target.
+    for phrase in ("`knight halt`", "published again", "the only ledger", "both depend on what the target answers",
+                   "the four signed budgets are then the only thing that ends the loop",
+                   # M3 of the read of 548bf60a: which exits of the run and verify children are a failed step.
+                   "for `knight run --calls` an exit outside 0 to 3", "for `knight verify` an exit outside 0, 1 and 3"):
+        assert phrase in consequences, f"the Consequences section does not say {phrase!r}"
+    index = (folder / "README.md").read_text()
+    rows = [line for line in index.splitlines() if f"]({record.name}) |" in line]
+    assert len(rows) == 1 and rows[0].startswith("| [") and rows[0].endswith("| Proposed, partly built: the scope block, the owner's record, the entry kinds, the ledger, the goal checks and `knight campaign start`, its turns, its stops and its verify step |"), rows
+    # The record's own status says the same: the start, its turns, its stops and the verify step are built; resume is not.
+    status = next(line for line in text.splitlines() if line.startswith("Status: "))
+    assert "Partly built" in status and "`knight campaign start` (point 1), which writes the loop's entries and runs turns" in status and "until a stop stands" in status and "the verify step after a run" in status and "Resume and status are the commits that follow" in status and "Design only" not in status
+    assert "the two goal checks beside it (point 6)" in status

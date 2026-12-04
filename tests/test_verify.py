@@ -18,7 +18,7 @@ import yaml
 from opabin import needs_opa
 from knight import parse
 from knight.verify import web
-from test_run import home, verified  # noqa: F401 - fixtures
+from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "replay"
@@ -1721,3 +1721,195 @@ def test_the_log_must_begin_with_both_marks_and_the_end_read_may_not_be_shorter(
         assert (got.result, got.reason) == ("inconclusive", web.CALLBACK_REWRITTEN), (name, got)
     # Equal lengths are no cut: an end read that held no new line is the snapshot's bytes again.
     assert judged(kept_block(before, 1, end=mark(before)), raw_log(OTHER_TOKEN, None, CALL_TOKEN)).result == "reproduced"
+
+
+# --- For the campaign loop: knight verify --dry-run --json ---------------------------------------------------
+# The loop's supervisor sizes its verify step from this object before it reserves the step, and it must never read a
+# target's text. So the object holds finding ids, whole numbers and fixed reason codes, and nothing else: no path, host,
+# title or reason sentence. The scan and the replays below run as tests/test_verifier.py runs them, on its fake Docker.
+
+def dry_json(verified, capsys, *extra):
+    import test_verifier as lab
+
+    capsys.readouterr()
+    code = lab.verify(verified, "--dry-run", "--json", *extra)
+    got = capsys.readouterr()
+    return code, got.out, got.err
+
+
+def home_files(home):
+    """Every file under the Knight home with its bytes, so a test can hold that a command wrote nothing there."""
+    return {str(path.relative_to(home)): path.read_bytes() for path in sorted(home.rglob("*")) if path.is_file()}
+
+
+@needs_opa
+def test_the_dry_run_json_names_every_finding_the_real_run_would_replay(verified, home, docker, monkeypatch, capsys):
+    import test_verifier as lab
+    from knight import profile, verifier
+
+    found = lab.scanned(verified, docker, monkeypatch)
+    sent = lab.answer(docker, monkeypatch, lab.OPEN)
+    code, out, err = dry_json(verified, capsys)
+    assert (code, err, sent) == (0, "", [])
+    doc = json.loads(out)
+    assert set(doc) == {"groups", "skipped"}
+    # One group per distinct request, each naming its findings, its calls and the timeout of each call's profile.
+    assert [set(g) for g in doc["groups"]] == [{"findings", "calls", "timeout_seconds"}] * len(lab.REQUESTS)
+    timeout = profile.load("web", "replay", catalog_profile="request").timeout_seconds
+    assert all(g["calls"] == web.SENDS and g["timeout_seconds"] == [timeout] * web.SENDS for g in doc["groups"])
+    planned = [fid for g in doc["groups"] for fid in g["findings"]]
+    assert len(planned) == len(set(planned)) == 10
+    # Group for group what the verifier plans, in its order, each group's ids in its order.
+    groups, _skipped = verifier.plan(lab.ENGAGEMENT)
+    assert [g["findings"] for g in doc["groups"]] == [[f["id"] for f in group.findings] for group in groups]
+    # Every other candidate is skipped under a fixed code, so each candidate is named exactly once.
+    unjudged = sorted(f["id"] for f in found if f["standards"]["zap_plugin_id"] == 10109)
+    assert doc["skipped"] == [{"finding": fid, "reason": "not_replayable"} for fid in unjudged] and len(unjudged) == 5
+    assert sorted([*planned, *unjudged]) == sorted(f["id"] for f in found)
+    # The real run then replays those findings and no other, in that many calls.
+    assert lab.verify(verified, "--workers", "1") == 0
+    assert sorted(e["data"]["finding"] for e in lab.verdicts()) == sorted(planned)
+    assert len(lab.replay_calls()) == len(sent) == sum(g["calls"] for g in doc["groups"])
+
+
+@needs_opa
+def test_the_dry_run_json_names_only_the_findings_asked_for(verified, home, docker, monkeypatch, capsys):
+    import test_verifier as lab
+
+    found = lab.scanned(verified, docker, monkeypatch)
+    from knight import profile
+
+    csp = lab.by_path(found, 10038)["/"]
+    timeout = profile.load("web", "replay", catalog_profile="request").timeout_seconds
+    code, out, _err = dry_json(verified, capsys, "--finding", csp["id"])
+    assert code == 0 and json.loads(out) == {"groups": [{"findings": [csp["id"]], "calls": 3, "timeout_seconds": [timeout] * 3}], "skipped": []}
+    sent = lab.answer(docker, monkeypatch, lab.OPEN)
+    assert lab.verify(verified, "--workers", "1", "--finding", csp["id"]) == 0
+    assert [e["data"]["finding"] for e in lab.verdicts()] == [csp["id"]] and len(sent) == 3
+
+
+@needs_opa
+def test_the_dry_run_json_holds_no_request_text(verified, home, docker, monkeypatch, capsys, tmp_path):
+    import re
+
+    import test_verifier as lab
+    from knight import verifier
+
+    found = lab.scanned(verified, docker, monkeypatch)
+    active = lab.active_scanned()
+    capsys.readouterr()
+    # The text dry run names each request's URL and each skip's reason sentence; the JSON must hold neither.
+    assert lab.verify(verified, "--dry-run") == 0
+    said = capsys.readouterr().out
+    assert "http://juice-shop.lab.test:3000/ftp" in said and "has no row in catalog/verification.yaml" in said and "exploit class work" in said
+    empty = tmp_path / "approvals"
+    empty.mkdir()
+    for extra, code in (((), "needs_approval"), (("--approvals", str(empty)), "approval_unreadable")):
+        status, out, err = dry_json(verified, capsys, *extra)
+        assert (status, err) == (0, "")
+        doc = json.loads(out)
+        # No slash, so no path and no URL; no host; no word of a reason sentence or of the approvals folder's path.
+        for text in ("/", "juice-shop", "http", "catalog", "exploit", "approval for", str(empty), active["location"]["param"] + "=", "SQL"):
+            assert text not in out, text
+        for f in [*found, active]:
+            for text in (f["title"], f["location"]["host"], f["location"]["url"], f["evidence_excerpt"]):
+                assert text is None or text not in out, text
+        # Every value is a finding id, a whole number or one of the fixed codes.
+        ids = [fid for g in doc["groups"] for fid in g["findings"]] + [s["finding"] for s in doc["skipped"]]
+        assert all(re.fullmatch(r"F-[0-9a-f]{24}", fid) for fid in ids) and sorted(ids) == sorted(f["id"] for f in [*found, active])
+        assert all(type(g["calls"]) is int and all(type(n) is int and n > 0 for n in g["timeout_seconds"]) and len(g["timeout_seconds"]) == g["calls"]
+                   for g in doc["groups"])
+        assert {s["reason"] for s in doc["skipped"]} == {"not_replayable", code} <= set(verifier.SKIP_CODES)
+        assert {s["finding"]: s["reason"] for s in doc["skipped"]}[active["id"]] == code
+        # The whole of standard output is the one object, printed as every other --json is.
+        assert out == json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+@needs_opa
+def test_the_dry_run_json_writes_nothing_to_the_chain(verified, home, docker, monkeypatch, capsys):
+    import test_verifier as lab
+    from knight import audit
+
+    lab.scanned(verified, docker, monkeypatch)
+    sent = lab.answer(docker, monkeypatch, lab.OPEN)
+    # One text dry run first, so anything the first read of a scope records is already there.
+    assert lab.verify(verified, "--dry-run") == 0
+    chain, files, ran = audit.chain_path(lab.ENGAGEMENT).read_bytes(), home_files(home), len(docker.calls)
+    entries = audit.entries(lab.ENGAGEMENT)
+    code, out, _err = dry_json(verified, capsys)
+    assert code == 0 and json.loads(out)["groups"]
+    # No entry, no record, no evidence, no lease and no container: the chain file and every file beside it are the same bytes.
+    assert audit.chain_path(lab.ENGAGEMENT).read_bytes() == chain and audit.entries(lab.ENGAGEMENT) == entries
+    assert home_files(home) == files and sent == [] and len(docker.calls) == ran
+    # The same chain gives the same object.
+    assert dry_json(verified, capsys)[1] == out
+
+
+def test_json_goes_only_with_the_dry_run(verified, home, capsys, tmp_path):
+    import test_verifier as lab
+
+    for extra in ((), ("--emit-calls", str(tmp_path / "calls"))):
+        capsys.readouterr()
+        assert lab.verify(verified, "--json", *extra) == 2
+        got = capsys.readouterr()
+        assert (got.out, got.err) == ("", "refuse: --json prints the dry run's plan as ids and numbers; give it with --dry-run\n")
+    assert not (tmp_path / "calls").exists()
+
+
+def test_each_way_a_candidate_is_skipped_has_one_fixed_code():
+    from knight import verifier
+
+    assert verifier.SKIP_CODES == ("no_replay_for_lane", "not_replayable", "needs_approval", "approval_unreadable", "callback_only")
+    why = verifier.Why("ZAP rule 10109 has no row", "not_replayable")
+    # The reason reads and compares as the text it always was, and carries its code beside it.
+    assert why == "ZAP rule 10109 has no row" and isinstance(why, str) and why.code == "not_replayable"
+    assert f"skip F-1: {why}" == "skip F-1: ZAP rule 10109 has no row"
+    with pytest.raises(ValueError, match="no skip code"):
+        verifier.Why("text", "anything else")
+    # A reason with no code, as a caller outside the verifier could hand the report, is refused: its text is never printed.
+    report = verifier.Report([], [({"id": "F-" + "0" * 24}, "a sentence a hook wrote")])
+    with pytest.raises(verifier.VerifierError, match="carries no fixed code"):
+        verifier.dry_json(report, "lab-001", "v1")
+    # An id that is not of the minted shape is refused, never printed.
+    with pytest.raises(verifier.VerifierError, match="not of the shape Knight mints"):
+        verifier.dry_json(verifier.Report([], [({"id": "F-1/../x"}, verifier.Why("text", "not_replayable"))]), "lab-001", "v1")
+
+
+def test_the_dry_run_json_sizes_a_group_by_its_own_lanes_call_and_profile(verified, home, monkeypatch):
+    import test_verifier as lab
+    from knight import profile, verifier
+
+    # An mcp finding is looked at again with one mcp-scan inspect call, never three replay calls, and that call's
+    # profile has its own timeout: the object must size the group by the call its row shapes.
+    f = lab.inventoried(verified, monkeypatch)
+    report = verifier.verify(lab.ENGAGEMENT, "v1", lab.mcp_scope(verified), verified[2], dry_run=True)
+    inspect = profile.load("mcp", "mcp-scan", catalog_profile="inspect").timeout_seconds
+    replay = profile.load("web", "replay", catalog_profile="request").timeout_seconds
+    assert inspect != replay
+    assert verifier.dry_json(report, lab.ENGAGEMENT, "v1") == {"groups": [{"findings": [f["id"]], "calls": 1, "timeout_seconds": [inspect]}], "skipped": []}
+
+
+@needs_opa
+def test_a_candidate_of_a_lane_with_no_replay_hook_is_skipped_under_its_own_code(verified, home, docker, monkeypatch, capsys):
+    import dataclasses
+
+    import test_verifier as lab
+    from knight import findings, verifier
+
+    found = lab.scanned(verified, docker, monkeypatch)
+    monkeypatch.setitem(findings.LANES, "web", dataclasses.replace(findings.LANES["web"], replayable=None))
+    groups, skipped = verifier.plan(lab.ENGAGEMENT)
+    assert groups == [] and {why for _f, why in skipped} == {verifier.NO_HOOK.format(lane="web")}
+    code, out, _err = dry_json(verified, capsys)
+    assert code == 0 and json.loads(out) == {"groups": [], "skipped": [{"finding": f["id"], "reason": "no_replay_for_lane"} for f in found]}
+
+
+def test_the_dry_run_json_refuses_a_groups_id_that_is_not_of_the_minted_shape():
+    from types import SimpleNamespace
+
+    from knight import verifier
+
+    for bad in ("F-1/../x", "F-" + "0" * 24 + "\n", None):
+        group = SimpleNamespace(findings=[{"id": "F-" + "0" * 24}, {"id": bad}], calls=lambda engagement, run_id: [])
+        with pytest.raises(verifier.VerifierError, match="not of the shape Knight mints"):
+            verifier.dry_json(verifier.Report([group], []), "lab-001", "v1")

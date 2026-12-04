@@ -1101,6 +1101,8 @@ def test_approver_diff_names_what_changes():
     added, removed = passkey.approver_diff([a, c], pin)
     assert added == [f"c ({c['credential_id'][:12]})"] and removed == [f"b ({b['credential_id'][:12]})"]
     assert passkey.approver_diff([a], None) == ([], [])
+    # For the text a person reads before signing, in quotes.
+    assert passkey.approver_diff([a, c], pin, show=passkey.shown) == ([f"'c' ({c['credential_id'][:12]!r})"], [f"'b' ({b['credential_id'][:12]!r})"])
 
 
 # --- And more -------------------------------------------------------------------------
@@ -1212,11 +1214,11 @@ def test_a_key_swap_under_a_kept_credential_id_is_refused():
     evil.credential_id = owner.credential_id
     swapped = {**mine, "public_key": passkey.b64url(evil.cose())}
     pin = {"engagement": "e1", "approvers": passkey.pinned_form([mine]), "scope_sha256": hashlib.sha256(DOC).hexdigest()}
-    assert passkey.key_changes([swapped], pin) == [f"REPLACES KEY of laptop ({mine['credential_id'][:12]})"]
+    assert passkey.key_changes([swapped], pin) == [f"REPLACES KEY of 'laptop' ({mine['credential_id'][:12]!r})"]
     assert passkey.key_changes([{**mine, "name": "renamed"}], pin) == []
     assert passkey.key_changes([swapped], None) == []
     passkey.write_pin("e1", [mine], pin["scope_sha256"])
-    with pytest.raises(passkey.PasskeyError, match="REPLACES KEY of laptop"):
+    with pytest.raises(passkey.PasskeyError, match="REPLACES KEY of 'laptop'"):
         passkey.check_scope(_scope([swapped]), DOC, owner.assertion(DOC), passkey.Settings(), moving=True)
 
 

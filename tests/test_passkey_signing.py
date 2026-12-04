@@ -165,7 +165,7 @@ def test_mode_rules_apply_at_verify(tmp_path, keys, owner, monkeypatch):
 
 def test_scope_summary_names_what_is_signed(tmp_path, owner):
     text = scope.summary({"engagement": "e", "operator": "o", "targets": ["a", "b"], "window": {"start": "s", "end": "f"}, "approvers": [{"name": "k", "credential_id": "abcdefghijklmnop"}]})
-    assert text.startswith("scope for engagement e, operator o; targets a, b; window s to f; approvers k (abcdefghijkl); approval signers webauthn")
+    assert text.startswith("scope for engagement 'e', operator 'o'; targets 'a', 'b'; window 's' to 'f'; approvers 'k' ('abcdefghijkl'); approval signers webauthn")
     assert "approvers none" in scope.summary({"window": "x"})
 
 
@@ -180,7 +180,7 @@ def test_scope_summary_shows_every_field_that_grants_authority():
         "capture": ["10.0.0.0/24"],
     }
     text = scope.summary(doc)
-    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: web/zap/active on t exec abababababab until 2027-12-31T23:59:59Z, infra/x on u exec none until none", "capture 10.0.0.0/24"):
+    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: 'web'/'zap'/'active' on 't' exec 'abababababab' until '2027-12-31T23:59:59Z', 'infra'/'x' on 'u' exec none until none", "capture '10.0.0.0/24'"):
         assert part in text
 
 
@@ -980,11 +980,11 @@ def test_an_approver_change_is_named_and_needs_the_flag(tmp_path, keys, owner):
         shown.append(summary)
         return owner.assertion(document)
 
-    with pytest.raises(scope.ScopeError, match=f"adds desk \\({passkey.b64url(thief.credential_id)[:12]}\\)"):
+    with pytest.raises(scope.ScopeError, match=f"adds 'desk' \\('{passkey.b64url(thief.credential_id)[:12]}'\\)"):
         scope.sign(path, keys[0], touch)
     assert shown == []
     scope.sign(path, keys[0], touch, change_approvers=True)
-    assert f"APPROVER CHANGE: adds desk ({passkey.b64url(thief.credential_id)[:12]}); removes none" in shown[0]
+    assert f"APPROVER CHANGE: adds 'desk' ('{passkey.b64url(thief.credential_id)[:12]}'); removes none" in shown[0]
 
 
 def test_an_authority_change_shows_in_the_summary(tmp_path, keys, owner):
@@ -1119,7 +1119,7 @@ def test_a_swapped_key_under_the_owners_credential_id_never_moves_the_pin(tmp_pa
     edit(path, lambda s: s["approvers"][0].update(public_key=passkey.b64url(evil.cose())))
     touched = []
     for flag in (False, True):
-        with pytest.raises(scope.ScopeError, match="REPLACES KEY of laptop"):
+        with pytest.raises(scope.ScopeError, match="REPLACES KEY of 'laptop'"):
             scope.sign(path, keys[0], lambda d, a, s: touched.append(s) or owner.assertion(d), change_approvers=flag)
     assert touched == []
     assert passkey.pinned("lab-001")["approvers"][0]["public_key"] == passkey.b64url(owner.cose())

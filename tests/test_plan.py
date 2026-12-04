@@ -2470,7 +2470,7 @@ def test_a_calls_out_file_that_appears_meanwhile_is_a_refusal(home, tmp_path, ke
 def test_an_unreadable_window_is_a_refusal(home, tmp_path, keys, monkeypatch):
     path = signed(tmp_path, keys)
     real = scope.verify
-    monkeypatch.setattr(plan.scope, "verify", lambda p, k: dict(real(p, k), window={"start": "soon"}))
+    monkeypatch.setattr(plan.scope, "verify", lambda p, k, **kw: dict(real(p, k, **kw), window={"start": "soon"}))
     with pytest.raises(plan.PlanError, match="the scope window cannot be read"):
         plan.make("lab-001", path, keys[1])
 

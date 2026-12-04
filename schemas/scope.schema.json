@@ -124,6 +124,27 @@
           "type": "boolean"
         },
         "limits": { "$ref": "#/$defs/limits" },
+        "campaign": {
+          "description": "The campaign loop's goal and its verify switch (docs/scope.md). Sound only with the four loop budgets under limits, at autonomy level ask and with no allow_never_auto entry; knight scope sign and every verify refuse an unsound block (src/knight/scope.py campaign_problem). The gate does not read it.",
+          "type": "object",
+          "required": ["goal", "verify"],
+          "additionalProperties": false,
+          "properties": {
+            "goal": {
+              "description": "What ends the loop as reached. rules_exhausted: one full pass over the loop's rule sets plans nothing. verified_finding: a finding at or above severity_at_least, a ZAP risk word, is verified after the loop started; it needs verify: true.",
+              "type": "object",
+              "required": ["kind"],
+              "additionalProperties": false,
+              "if": { "required": ["kind"], "properties": { "kind": { "const": "verified_finding" } } },
+              "then": { "required": ["severity_at_least"] },
+              "properties": {
+                "kind": { "enum": ["rules_exhausted", "verified_finding"] },
+                "severity_at_least": { "enum": ["informational", "low", "medium", "high"] }
+              }
+            },
+            "verify": { "type": "boolean", "description": "Whether each turn replays its findings with the verifier after its run." }
+          }
+        },
         "accounts": {
           "description": "Planned. Test accounts the web and identity lanes sign in as.",
           "type": "array",
@@ -508,7 +529,7 @@
       ]
     },
     "limits": {
-      "description": "Run budgets and limits. knight run reads requests_per_second_per_target (a whole number from 1 to 10000, default 50 when unset). knight plan enforces the model budgets (model_usd_max, model_usd_warn, tokens_max, model_requests_per_window, model_calls_max) and wall_clock_max for the advisor, counted over the engagement's audit chain and checked again before each plan's advisor call: a call whose worst case could pass a cap is refused for that plan, and once the counted usage reaches an engagement total every later plan is refused the advisor (decision 0017, point 10). knight plan --estimate reports them, wall_clock_max and bytes_out_per_target_max against its figures. The other limits are not enforced yet.",
+      "description": "Run budgets and limits. knight run reads requests_per_second_per_target (a whole number from 1 to 10000, default 50 when unset). knight plan enforces the model budgets (model_usd_max, model_usd_warn, tokens_max, model_requests_per_window, model_calls_max) and wall_clock_max for the advisor, counted over the engagement's audit chain and checked again before each plan's advisor call: a call whose worst case could pass a cap is refused for that plan, and once the counted usage reaches an engagement total every later plan is refused the advisor (decision 0017, point 10). knight plan --estimate reports them, wall_clock_max and bytes_out_per_target_max against its figures. The five loop limits (loop_turns_max, loop_calls_max, loop_tool_seconds_max, loop_requests_max, loop_no_progress_turns) are the campaign loop's budgets: knight scope sign and every verify hold them to their ceilings and, beside a campaign block, need the first four and hold loop_tool_seconds_max to the signed window (src/knight/scope.py campaign_problem); no command spends them yet. The other limits are not enforced yet.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -533,7 +554,12 @@
         "bytes_out_per_target_max": { "type": "string", "pattern": "^[0-9]+(B|KB|MB|GB|KiB|MiB|GiB)$" },
         "concurrent_lanes": { "type": "integer", "minimum": 1 },
         "cpu_per_lane": { "type": "number", "minimum": 0 },
-        "memory_per_lane": { "type": "string", "pattern": "^[0-9]+(MiB|GiB)$" }
+        "memory_per_lane": { "type": "string", "pattern": "^[0-9]+(MiB|GiB)$" },
+        "loop_turns_max": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "The campaign loop's budget of turns for the engagement, across every loop." },
+        "loop_calls_max": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "The campaign loop's budget of calls for the engagement." },
+        "loop_tool_seconds_max": { "type": "integer", "minimum": 1, "description": "The campaign loop's budget of seconds charged to its calls for the engagement. A call is charged the time from its start entry to its closing entry in the audit chain, an upper bound on its tool's seconds that includes parsing, and never more than the span to its hard deadline. Beside a campaign block it may be no longer than the signed window." },
+        "loop_requests_max": { "type": "integer", "minimum": 1, "maximum": 1000000000, "description": "The campaign loop's budget of requests, as the profiles declare them, for the engagement." },
+        "loop_no_progress_turns": { "type": "integer", "minimum": 1, "maximum": 20, "description": "How many turns in a row may make no progress before the loop stops; 3 when unset." }
       }
     }
   }

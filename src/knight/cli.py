@@ -47,6 +47,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -66,7 +67,7 @@ import getpass
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -262,7 +263,9 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
     statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); verify's check of the
     ai_endpoints targets, an entry whose target names no one host or two entries for one host
-    (scope.ai_endpoint_problem), for the same reason, which scope.sign repeats; `before`, which may print the summary
+    (scope.ai_endpoint_problem), its check of the mcp_servers entries (scope.mcp_server_problem) and its check of the
+    campaign block (scope.campaign_problem), for the same reason, and sign's own check that no value the summary
+    prints holds the summary's separator (scope.separator_problem), all of which scope.sign repeats; `before`, which may print the summary
     or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
     must be the ones checked, and the signature sign wrote must verify over them with the public half of `key`. Only
@@ -286,7 +289,7 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
             if problems:
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
-            duplicate = scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc)
+            duplicate = scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.campaign_problem(doc) or scope.separator_problem(doc)
             if duplicate is not None:
                 raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
@@ -963,7 +966,46 @@ def _earlier_left_lines(result: run.Result | osint.Result, chains: dict[str, lis
             and isinstance(e["data"].get("daemon"), dict) and e["data"]["daemon"].get("id") == daemon["id"]]
 
 
+# A scope's hash as --expect-scope takes it: the 64 lowercase hex characters decision.scope_sha256 gives, matched in full.
+SCOPE_SHA256 = re.compile(r"[0-9a-f]{64}")
+# What --expect-scope does on each command that takes it, before what that command adds.
+EXPECT_SCOPE_HELP = "refuse to start unless the verified scope's SHA-256, the hash a plan records for its scope, is this one"
+
+
+def _expect_scope(args: argparse.Namespace) -> str | None:
+    """The hash --expect-scope names, or None when the option was not given. A value that is no SHA-256 in lowercase hex
+    is refused here, before the scope file is read, so a mistyped hash is never taken for a scope signed again."""
+    expected: str | None = getattr(args, "expect_scope", None)
+    if expected is not None and SCOPE_SHA256.fullmatch(expected) is None:
+        raise scope.ScopeError("--expect-scope takes a scope's SHA-256, 64 lowercase hex characters")
+    return expected
+
+
+def _verify_expected(scope_path: Path, pub: Path, expected: str | None, read_only: bool = False) -> dict[str, Any]:
+    """The scope file verified and held to --expect-scope, with nothing written for a scope that is not the expected one.
+
+    The file is read once: scope.verify compares the hash of what it read (decision.scope_sha256, the hash a plan
+    records for its scope) before its passkey half checks or writes anything, and a scope signed under another hash is
+    refused there (scope.AnotherScope, a ScopeError). So a scope swapped in after that read is never the one the
+    command acts on, and an ordinary verify, which may write the first pin of its passkey approvers, the note that it
+    starts without the pin other engagements here have and the passkey settings in force, writes none of them for a
+    scope that is not the expected one.
+
+    knight run and knight verify hold the scope to it at the start, so a command started under another scope than
+    --expect-scope names makes no call. knight run --calls and knight verify call it again in the recheck they hand the dispatcher,
+    before the owner's proofs are checked again: there the error revokes the run credential at its next renewal
+    (credential.py `_renew_once`), as a scope that stopped verifying does, and it is never retried, since ScopeError is
+    none of credential.TRANSIENT. The revocation's reason carries that path's own first words, "scope no longer
+    verifies: ", before this error's: the scope's signature does verify there, under another hash, and the words after say so. A revoked
+    credential starts no further call; a tool already running runs to its end (dispatch.py). Without the option a
+    renewal adopts whatever scope verifies, as before. knight plan hands the hash to the planner, which holds its own
+    one read of the scope file to it (plan.make), and its dry run checks the second read it makes here.
+    """
+    return scope.verify(scope_path, pub, read_only=read_only, expected=expected)
+
+
 def _run(args: argparse.Namespace) -> int:
+    expected = _expect_scope(args)
     if getattr(args, "detach", False):
         return _detach(args)
     classed = [flag for attr, flag in DETACH_CLASSES if getattr(args, attr, False)]
@@ -971,7 +1013,7 @@ def _run(args: argparse.Namespace) -> int:
         raise run.RunError(f"{' and '.join(classed)} set the class of calls knightd queues, so they go with --detach")
     # A batch dry run verifies the scope read only, as knightd does: a verify that would write the passkey state
     # refuses instead, so the dry run writes nothing.
-    verified = scope.verify(Path(args.scope), Path(args.pub), read_only=bool(args.calls and args.dry_run))
+    verified = _verify_expected(Path(args.scope), Path(args.pub), expected, read_only=bool(args.calls and args.dry_run))
     if args.calls and (args.call or args.approval):
         raise run.RunError("--calls runs a batch; --call and --approval are for one call")
     if args.batch and args.approval:
@@ -983,22 +1025,34 @@ def _run(args: argparse.Namespace) -> int:
         calls = _load_calls(Path(args.calls))
         if args.dry_run:
             return _dry_calls(calls, verified, Path(args.pub), prover, batch_doc is not None)
-        results = dispatch.execute_many(
-            calls,
-            verified,
-            Path(args.pub),
-            workers=args.workers,
-            per_target=args.per_target,
-            ledger_path=Path(args.ledger) if args.ledger else None,
-            allow_rootful=args.allow_rootful,
-            # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
-            recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
-            batch_doc=batch_doc,
-            prover=prover,
-            # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
-            reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
-            settle_by=dispatch.settle_deadline(verified),
-        )
+        # Why each worker of the dispatcher died: its calls left are refused unrecorded, so the run exits RUN_ERROR.
+        died: list[str] = []
+        try:
+            results = dispatch.execute_many(
+                calls,
+                verified,
+                Path(args.pub),
+                workers=args.workers,
+                per_target=args.per_target,
+                ledger_path=Path(args.ledger) if args.ledger else None,
+                allow_rootful=args.allow_rootful,
+                # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
+                # With --expect-scope a scope that verifies and is another raises first, which revokes the run credential.
+                recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected)),
+                batch_doc=batch_doc,
+                prover=prover,
+                # A replay call reads its finding through a reader unlocked here, before the first call: the run never asks.
+                reader=run.replay_reader(calls, str(verified.get("engagement", ""))),
+                on_died=died.append,
+                settle_by=dispatch.settle_deadline(verified),
+            )
+        except Exception as exc:
+            # The dispatcher raises after a worker died only when a worker thread could not start, once the workers
+            # it started have run their calls; an error before any call kills no worker and goes up as before.
+            if not died:
+                raise
+            print(f"error: the dispatcher stopped ({t(died[0])}): {t(exc)}", file=sys.stderr)
+            return campaign.RUN_ERROR
         chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
@@ -1022,11 +1076,15 @@ def _run(args: argparse.Namespace) -> int:
         if results.paused:
             # No prompt: the run stopped itself, and the operator decides what happens next.
             print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls or withheld lookups, which planted content steering the run would cause. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
+        # The campaign loop's supervisor reads these exits (campaign.py names each). A refusal outranks a failed call,
+        # so a failed call never hides a refusal the chain does not hold from the supervisor's check.
         if counts["halted"]:
-            return 3
-        if counts["failed"]:
-            return 1
-        return 2 if counts["refused"] else 0
+            return campaign.RUN_HALTED
+        if died:
+            return campaign.RUN_ERROR
+        if counts["refused"]:
+            return campaign.RUN_REFUSED
+        return campaign.RUN_FAILED if counts["failed"] else campaign.RUN_DONE
     if not args.call:
         raise run.RunError("give --call for one call or --calls for many")
     call = approval.load_json(Path(args.call), "call")
@@ -1113,6 +1171,10 @@ def _authorize_record(args: argparse.Namespace) -> int:
     print(f"  capture: {bound('capture', 'none')}")
     print(f"  techniques: {bound('techniques', 'not listed, so letter mode refuses every call' if mode == 'letter' else 'not listed')}")
     print(f"  authorization.recheck_minutes: {bound('recheck_minutes', f'{authorize.DEFAULT_RECHECK_MINUTES} by default')}")
+    if "campaign" in roe:
+        # The campaign loop's goal and budgets, which the record binds only for a scope that has the block.
+        print(f"  campaign: {bound('campaign', '')}")
+        print(f"  limits, the loop limits alone: {bound('loop_limits', '')}")
     for entry in sc.get("targets") or []:
         if mode == "internal" and isinstance(entry, str) and ranges.free_entry(entry, admin):
             where = "inside the private ranges" if ranges.free_entry(entry, []) else "on the administrator's list"
@@ -1413,6 +1475,25 @@ def _halt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _campaign_start(args: argparse.Namespace) -> int:
+    """knight campaign start: the supervisor (campaign.Supervisor) runs turns until a stop stands. 0 once it wrote
+    `loop_stopped`, or another writer's stop of the loop stands; 2 when it refused before writing anything, an entry could not be written, or an error of its own
+    stopped it, and then it took no further step; 130 after an interrupt. The supervisor has written the open turn's
+    end and the loop's stop by then wherever the chain could be written, so an ordinary error is one line here and
+    never a traceback."""
+    try:
+        return campaign.Supervisor(args.engagement, Path(args.scope), Path(args.pub), list(args.rules), args.pacing, say=lambda line: print(t(line))).start()
+    except campaign.CampaignError as exc:
+        print(f"refuse: {t(str(exc))}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("interrupted: knight campaign start ended", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001 - the loop's stop is written; the operator gets its cause in one line
+        print(f"error: knight campaign start ended on {type(exc).__name__}: {t(str(exc))}", file=sys.stderr)
+        return 2
+
+
 def _reconcile(args: argparse.Namespace) -> int:
     report = reconcile.reconcile(args.engagement)
     if args.json:
@@ -1429,8 +1510,9 @@ def _reconcile(args: argparse.Namespace) -> int:
 
 
 # What `knight run --detach` refuses: each is for a call run in the foreground. knightd keeps no ledger of its own.
+# knightd verifies the scope itself at each admission, so --expect-scope, which binds this command's own check, is too.
 DETACH_REFUSES = (("call", "--call"), ("dry_run", "--dry-run"), ("approval", "--approval"),
-                  ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"))
+                  ("allow_rootful", "--allow-rootful"), ("ledger", "--ledger"), ("expect_scope", "--expect-scope"))
 # What `knight run --detach` sends as the submission's class: interactive (P2, the operator's) or background.
 DETACH_CLASSES = (("interactive", "--interactive"), ("background", "--background"))
 # Where a knightd the command starts writes what it prints, in its run folder.
@@ -2999,12 +3081,26 @@ def _unjudged_why(kind: str, key: str) -> str:
 
 
 def _findings(args: argparse.Namespace) -> int:
+    goal = args.goal_check is not None
+    # The goal check is asked whole or not at all, and prints its own object: refused here, before any record is read.
+    if goal != (args.since is not None):
+        raise findings.FindingError("--goal-check and --since go together")
+    if goal and (args.json or args.status):
+        raise findings.FindingError("--goal-check prints its own JSON object and takes neither --json nor --status")
+    if goal and args.since < 0:
+        raise findings.FindingError("--since is a chain entry number, 0 or more")
     capped: list[str] = []
     rows = findings.collect(args.engagement, args.at, capped=capped)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
     held = [findings.lane_row(f.get("lane"), f"finding {f['id']}") for f in rows]
+    if goal:
+        # The campaign loop's supervisor reads this one line, so it holds ids and entry numbers alone (findings.goal_check)
+        # and no line about a record goes to either stream: a record left not judged lists no finding, so it meets no goal.
+        met = findings.goal_check(rows, args.goal_check, args.since)
+        print(json.dumps(met, sort_keys=True))
+        return campaign.GOAL_MET if met["met"] else campaign.GOAL_UNMET
     # One fixed line per record that lists no finding Knight could judge: an inspect record Knight judged no tool of
     # (findings.unjudged), or a web record whose secrets pass the cap when scrubbed at read (findings.collect's capped, a
     # record written before the scrub became a fixed point). The name is Knight's own; never a word of the output. Beside
@@ -3268,14 +3364,19 @@ def _demo(args: argparse.Namespace) -> int:
 
 
 def _verify_findings(args: argparse.Namespace) -> int:
-    verified = scope.verify(Path(args.scope), Path(args.pub))
+    expected = _expect_scope(args)
+    verified = _verify_expected(Path(args.scope), Path(args.pub), expected)
     if args.ai is not None and (args.emit_calls or args.approvals):
         raise verifier.VerifierError("--emit-calls and --approvals go with the web replay; --ai takes one --approval for each of its calls")
+    if args.ai is not None and args.json:
+        raise verifier.VerifierError(verifier.JSON_NOT_WITH_AI)
     if args.emit_calls:
         # The call files a replay of exploit class work needs signed: each binds this run id, so the run that sends
         # them is knight verify with the same --run-id and --approvals.
         if args.dry_run:
             raise verifier.VerifierError("--emit-calls sends nothing already; drop --dry-run")
+        if args.json:
+            raise verifier.VerifierError(verifier.JSON_WITH_DRY_RUN)
         if verified.get("engagement") != args.engagement:
             raise verifier.VerifierError(f"the scope is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
         written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding)
@@ -3287,6 +3388,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
             print(f"sign each with knight approve --call, keep each approval under its call file's name, then run knight verify "
                   f"--run-id {t(args.run_id)} --approvals <folder>")
         return 0
+    if args.json and not args.dry_run:
+        raise verifier.VerifierError(verifier.JSON_WITH_DRY_RUN)
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     if args.ai is not None:
@@ -3301,12 +3404,18 @@ def _verify_findings(args: argparse.Namespace) -> int:
         only=args.finding,
         workers=args.workers,
         # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
-        recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
+        # With --expect-scope a scope that verifies and is another raises first, which revokes the run credential.
+        recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), expected)),
         prover=prover,
         dry_run=args.dry_run,
         approvals=Path(args.approvals) if args.approvals else None,
         allow_rootful=args.allow_rootful,
     )
+    if args.dry_run and args.json:
+        # The plan as finding ids, call counts, timeouts and fixed skip codes alone (verifier.dry_json): the campaign
+        # loop's supervisor sizes its verify step from this object, so no URL and no reason sentence is printed.
+        print(json.dumps(verifier.dry_json(report, args.engagement, args.run_id), indent=2, sort_keys=True))
+        return campaign.VERIFY_DONE
     if args.dry_run:
         for n, g in enumerate(report.groups, 1):
             print(f"call {n} {g.key[2]} {t(g.url)}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
@@ -3323,8 +3432,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         print(f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
     # A halt that lands between two calls leaves the later ones refused, not halted, so the halt file is read too.
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
-        return 3
-    return 1 if counts["inconclusive"] or counts["unrecorded"] else 0
+        return campaign.VERIFY_HALTED
+    return campaign.VERIFY_UNSETTLED if counts["inconclusive"] or counts["unrecorded"] else campaign.VERIFY_DONE
 
 
 def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:
@@ -3353,7 +3462,8 @@ def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: autho
             objective=args.objective,
             max_turns=args.max_turns,
             approvals=approvals,
-            recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
+            # As the web replay's recheck: with --expect-scope a scope that verifies and is another revokes the credential.
+            recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))),
             prover=prover,
             dry_run=args.dry_run,
             into=held,
@@ -3506,9 +3616,14 @@ def _dry_plan(args: argparse.Namespace) -> int:
     decision record and no key; the scope is verified read only. Exits 1 with no candidate, 0 when every candidate is
     allowed or waits only for a signature, as a plan would be made, and 2 otherwise.
     """
-    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True, rules=plan.RULES if args.rules is None else args.rules)
+    expected = _expect_scope(args)
+    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None, dry_run=True, rules=plan.RULES if args.rules is None else args.rules,
+                    expect_scope=expected)
+    # The gate is asked under a second read of the scope file, held to the same hash as the planner's own. Checked
+    # before the first line is printed, so a dry run refused for another scope prints no candidate of either.
+    verified = _verify_expected(Path(args.scope), Path(args.pub), expected, read_only=True)
     print(f"dry run of a plan for {t(doc['engagement'])}: rules {doc['rules']}; the advisor is not asked, since asking it writes to the audit chain")
-    counts = _dry_candidates(doc, scope.verify(Path(args.scope), Path(args.pub), read_only=True), Path(args.pub))
+    counts = _dry_candidates(doc, verified, Path(args.pub))
     if not doc["candidates"]:
         print("  no candidate jobs: every rule in this version is satisfied")
     print(_dry_counts(doc, counts, "nothing ran and nothing was written"))
@@ -3524,8 +3639,9 @@ def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
     config_path = Path(args.config) if args.config else None
     # An empty --rules is a given id, as the --check and --estimate guard reads it, so the registry refuses it.
     rules = plan.RULES if args.rules is None else args.rules
+    expected = _expect_scope(args)
     if rules == plan.ADVISOR_RULES:
-        return consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), config_path)
+        return consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), config_path, expect_scope=expected)
     from knight import rules as rulesets
 
     try:
@@ -3539,7 +3655,7 @@ def _make_plan(args: argparse.Namespace, consult: Any) -> dict[str, Any]:
         raise plan.PlanError(str(exc)) from exc
     if config["provider"] != "off":
         raise plan.PlanError(f"{plan.advisor_refused(rules)}, with provider = \"off\" in the [advisor] table")
-    return plan.make(args.engagement, Path(args.scope), Path(args.pub), config_path, rules=rules)
+    return plan.make(args.engagement, Path(args.scope), Path(args.pub), config_path, rules=rules, expect_scope=expected)
 
 
 def _hypothesis_line(h: dict[str, Any]) -> str:
@@ -3549,6 +3665,9 @@ def _hypothesis_line(h: dict[str, Any]) -> str:
 
 
 def _plan(args: argparse.Namespace) -> int:
+    expected = _expect_scope(args)
+    if expected is not None and (args.check or args.estimate):
+        raise plan.PlanError("--expect-scope goes with making a plan; --check and --estimate read everything from the plan file")
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
     if args.rules is not None and (args.check or args.estimate):
@@ -3569,7 +3688,7 @@ def _plan(args: argparse.Namespace) -> int:
         else:
             for line in estimate.lines(est):
                 print(t(line))
-        return 0
+        return campaign.ESTIMATE_MADE
     if args.workers is not None or args.per_target is not None:
         raise plan.PlanError("--workers and --per-target go with --estimate")
     if args.check:
@@ -3670,7 +3789,7 @@ def _plan(args: argparse.Namespace) -> int:
         print(f"record: {path}")
         if args.calls_out:
             print(f"calls: {args.calls_out} ({len(doc['candidates'])}, ranked; run them with knight run --calls)")
-    return 0 if doc["candidates"] else 1
+    return campaign.PLAN_MADE if doc["candidates"] else campaign.PLAN_EMPTY
 
 
 def _osint_run(args: argparse.Namespace) -> int:
@@ -4076,6 +4195,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing; with --calls, print each call's command, both hashes and the gate's answer before the name lookup, and write nothing")
+    run_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; with --calls, once the run credential's next renewal reads a scope "
+                         "signed again, no further call starts, and a call whose tool is already running runs to its end")
     run_cmd.add_argument("--detach", action="store_true", help="hand the --calls file to knightd, starting it when none runs, and return once its calls are queued; knight status shows them")
     run_cmd.add_argument("--interactive", action="store_true", help="with --detach: queue the calls in the interactive class, P2, which only the operator sets")
     run_cmd.add_argument("--background", action="store_true", help="with --detach: queue the calls in the background class, P4")
@@ -4125,6 +4246,10 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
     findings_cmd.add_argument("--at", type=int, metavar="SEQ", help="read the chain only up to and including this entry (default: every entry)")
+    findings_cmd.add_argument("--goal-check", choices=findings.GOAL_SEVERITIES, metavar="SEVERITY",
+                              help="with --since: print one JSON object saying whether a finding is verified at or above this ZAP risk "
+                                   f"({', '.join(findings.GOAL_SEVERITIES)}), as finding ids and verdict entry numbers alone; exit 0 when one is, 1 when none")
+    findings_cmd.add_argument("--since", type=int, metavar="SEQ", help="with --goal-check: count only a verdict entry after this chain entry")
     _passphrase_option(findings_cmd)
     findings_cmd.set_defaults(func=_findings)
 
@@ -4139,6 +4264,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
     verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
+    verify_cmd.add_argument("--json", action="store_true", help="with --dry-run and not with --ai: print the plan as one JSON object of finding ids, the number of calls and each call's "
+                            "timeout in seconds for every group, and a fixed reason code for every candidate it skips; no URL and no reason text")
     signed_cmd = verify_cmd.add_mutually_exclusive_group()
     signed_cmd.add_argument("--emit-calls", metavar="FOLDER",
                             help="write the three replay calls of each request whose findings came from exploit class work to FOLDER, "
@@ -4154,6 +4281,8 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--max-turns", type=int, metavar="N", help="with --ai: the most turns of each attack (default: the profile's)")
     verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve for one of "
                             "the calls --dry-run prints; give one for each call the gate would refuse without one, the remove included")
+    verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the run credential's next renewal reads a scope "
+                            "signed again, no further replay call starts, and one whose tool is already running runs to its end")
     _passphrase_option(verify_cmd)
     verify_cmd.set_defaults(func=_verify_findings)
 
@@ -4263,6 +4392,8 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
     plan_cmd.add_argument("--rules", metavar="ID", help=f"the rule set to plan with (default {plan.RULES}); ai-1 and mcp-1 add the agent fingerprint probe and the ai or mcp lane's calls on what the signed scope lists, and plan with the advisor off; --check and --estimate read the set from the plan")
+    plan_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; the planner compares it where it reads the scope file, "
+                          "before the plan's key, any entry the plan writes or an advisor round")
     _passphrase_option(plan_cmd)
     plan_cmd.set_defaults(func=_plan)
 
@@ -4275,6 +4406,16 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument("engagement")
     reconcile_cmd.add_argument("--json", action="store_true", help="print what was done and what was left as JSON")
     reconcile_cmd.set_defaults(func=_reconcile)
+
+    campaign_cmd = sub.add_parser("campaign", help="the campaign loop: Knight starts its own turns under the scope's signed goal and loop limits, until a stop stands")
+    campaign_sub = campaign_cmd.add_subparsers(dest="campaign_command", required=True)
+    campaign_start = campaign_sub.add_parser("start", help="start a loop under a scope with a campaign block, at the ask level, under file custody: turns of plan, estimate, reserve and run, and the verify step when the scope switches it on, the rule sets in turn, until a stop stands")
+    campaign_start.add_argument("engagement")
+    campaign_start.add_argument("--scope", required=True)
+    campaign_start.add_argument("--pub", required=True)
+    campaign_start.add_argument("--rules", action="append", required=True, metavar="ID", help="a rule set the loop plans with; give it once per rule set; the loop takes them in turn, one plan a turn")
+    campaign_start.add_argument("--pacing", choices=sorted(campaign.PACINGS), default=campaign.PACING, help=f"the run step's workers and calls at once per target (default {campaign.PACING})")
+    campaign_start.set_defaults(func=_campaign_start)
 
     status_cmd = sub.add_parser("status", help="show whether knightd holds its lock, the state of its dead man's switch, each engagement's pause flag and its calls waiting in the queue, and the command each unfinished call has in flight and for how long, read from files without writing queue.db and without asking knightd")
     status_cmd.add_argument("engagement", nargs="?")

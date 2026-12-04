@@ -170,6 +170,8 @@ def test_a_replay_that_misses_the_criteria_drops_its_findings_with_the_reason(ve
         call = [e for e in audit.entries(ENGAGEMENT) if e["seq"] == rep["chain_seq"]][0]
         assert call["kind"] == "call" and call["data"]["status"] == "done" and call["data"]["evidence_sha256"] == rep["evidence_sha256"]
     assert all(e["kind"] == "finding_dropped" for e in verdicts())
+    # Only the verdict that verifies holds its finding's severity (the campaign loop's goal check reads it there).
+    assert verdicts() and all("severity" not in e["data"] for e in verdicts())
 
 
 @needs_opa
@@ -229,6 +231,7 @@ def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_d
         (e,) = verdicts()[-1:]
         d = e["data"]
         assert e["kind"] == "finding_replay_inconclusive" and d["result"] == "inconclusive" and d["finding"] == root["id"]
+        assert "severity" not in d
         call = [c for c in audit.entries(ENGAGEMENT) if c["seq"] == d["replay_entry"]][0]
         assert call["kind"] == "call" and call["data"]["status"] == status and call["data"]["tool"] == "replay"
         assert d.get("failure") == failure
@@ -1959,9 +1962,50 @@ def test_a_web_candidate_is_judged_exactly_as_before(verified, home, docker, mon
     header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
     _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
     assert sorted(v["data"]) == sorted(["finding", "replay_entry", "run_id", "record", "record_sha256", "evidence_sha256", "request", "criteria", "met",
-                                        "result", "reason", "table_sha256", "by", "replay_entries"])
+                                        "result", "reason", "table_sha256", "by", "replay_entries", "severity"])
+    # A `finding_replayed` entry also holds its finding's
+    # scale and risk word, from the finding as listed, for the loop's supervisor to compare with a signed severity.
+    assert v["kind"] == "finding_replayed" and v["data"]["severity"] == {"scale": "zap", "risk": root["severity"]["risk"]}
+    assert set(root["severity"]) > {"scale", "risk"}
     assert v["data"]["request"] == {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
     assert v["data"]["table_sha256"] == web.table().sha256 and v["data"]["criteria"] == web.judge(root, []).criteria
+
+
+@needs_opa
+def test_a_severity_a_caller_passes_through_the_extra_mapping_never_replaces_the_bounded_one(verified, home, docker, monkeypatch):
+    # Failed before its fix: the extra mapping was spread
+    # after the severity, so a caller that put a `severity` there replaced the bounded value the goal check trusts.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    real, planted = verifier._append, {"scale": "zap", "risk": "high", "planted": True}
+
+    def append(engagement, f, call, verdict, extra, *args, **kwargs):
+        return real(engagement, f, call, verdict, {**extra, "severity": planted}, *args, **kwargs)
+
+    monkeypatch.setattr(verifier, "_append", append)
+    assert verify(verified, "--finding", root["id"]) == 0
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replayed" and v["data"]["severity"] == {"scale": "zap", "risk": root["severity"]["risk"]}
+
+
+@needs_opa
+def test_a_severity_a_caller_passes_for_a_finding_with_no_bounded_one_reaches_no_entry(verified, home, docker, monkeypatch):
+    # For a finding on another scale _severity gives nothing, and a severity a
+    # caller put in the extra mapping stood in the entry. It is dropped, so such a verdict meets no severity goal.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    real = verifier._append
+
+    def append(engagement, f, call, verdict, extra, *args, **kwargs):
+        return real(engagement, f, call, verdict, {**extra, "severity": {"scale": "zap", "risk": "high"}}, *args, **kwargs)
+
+    monkeypatch.setattr(verifier, "_append", append)
+    monkeypatch.setattr(verifier, "_severity", lambda listed: {})
+    assert verify(verified, "--finding", root["id"]) == 0
+    (v,) = verdicts()
+    assert v["kind"] == "finding_replayed" and "severity" not in v["data"]
 
 
 # A verdict for a finding collect does not list would stop the engagement's listing for good, since
@@ -2791,6 +2835,49 @@ def test_a_dry_run_names_a_probe_as_judged_by_the_listener_and_reads_and_writes_
     assert reads == [] and len(audit.entries(ENGAGEMENT)) == before and report.outcomes == []
 
 
+def callback_dry_json(verified, monkeypatch, capsys):
+    """`knight verify --dry-run --json` over an engagement whose one candidate only a callback confirms: the finding,
+    the listener's reads, the exit status and what the command printed; it holds that the command wrote no entry."""
+    oast_scan()
+    reads = listening(monkeypatch, listener_log(CB_TOKEN))
+    (f,) = findings.collect(ENGAGEMENT)
+    before = audit.entries(ENGAGEMENT)
+    capsys.readouterr()
+    code = verify(verified, "--dry-run", "--json")
+    got = capsys.readouterr()
+    assert audit.entries(ENGAGEMENT) == before
+    return f, reads, code, got
+
+
+def test_a_dry_run_json_names_a_callback_candidate_by_its_own_code_and_prints_no_url(verified, home, monkeypatch, capsys):
+    """The dry run skips a candidate only a callback confirms, and that skip's reason
+    carried no fixed code, so `knight verify --dry-run --json` refused every engagement that held one. The skip carries
+    `callback_only` now, and the JSON names the finding by its id and that code alone: no URL, host, path or token. The
+    listener is not read and nothing is written. Failed before: the command exited 2 and printed nothing."""
+    f, reads, code, got = callback_dry_json(verified, monkeypatch, capsys)
+    assert (code, got.err) == (0, "")
+    assert json.loads(got.out) == {"groups": [], "skipped": [{"finding": f["id"], "reason": "callback_only"}]}
+    assert verifier.SKIP_CALLBACK_ONLY == "callback_only" and "callback_only" in verifier.SKIP_CODES
+    for text in ("://", CB_SCAN["target"], "/fetch", CB_TOKEN):
+        assert text not in got.out, text
+    assert reads == []
+    # The plain dry run still prints the sentence it always did beside the finding.
+    assert verify(verified, "--dry-run") == 0
+    assert verifier.CALLBACK_DRY in capsys.readouterr().out
+
+
+def test_the_loop_sizes_the_verify_step_of_an_engagement_that_holds_a_callback_candidate(verified, home, monkeypatch, capsys):
+    """As the loop meets it: the supervisor's verify step takes the dry run's exit and
+    its JSON, and sizes nothing unless the exit is VERIFY_DONE and verify_groups reads the JSON (campaign.Supervisor
+    verify_step), which ends the turn as `{"failed": "size"}`, an infrastructure failure. The real dry run of an engagement whose one
+    candidate only a callback confirms sizes as no group to replay. Failed before: the child exited 2 and printed
+    nothing, which verify_groups reads as no size."""
+    from knight import campaign
+
+    _f, _reads, code, got = callback_dry_json(verified, monkeypatch, capsys)
+    assert code == campaign.VERIFY_DONE and campaign.verify_groups(got.out.encode()) == []
+
+
 def confirmed(verified, monkeypatch):
     """One probe confirmed by its callback: the read entry and the verdict entry."""
     oast_scan()
@@ -2799,6 +2886,33 @@ def confirmed(verified, monkeypatch):
     assert o.result == "reproduced", o
     (read,), (verdict,) = callback_entries()
     return read, verdict
+
+
+def test_a_verdict_a_callback_gave_holds_the_severity_and_reaches_a_verified_finding_goal(verified, home, monkeypatch, capsys):
+    """A verdict a callback gave held no severity, so the loop's supervisor, which reads
+    the severity from the verdict entry and never from the goal child's word (campaign.verified_finding), could not
+    see a `verified_finding` goal reached by it and sent more turns. The entry holds the finding's scale and risk word
+    now, as a replay's does, and the goal is reached through the chain; the listing reads the verdict as before.
+    Failed before: the entry held no severity, and verified_finding returned None."""
+    from knight import campaign
+
+    oast_scan()
+    started = audit.append(ENGAGEMENT, "loop_started", {"loop": "L1", "rule_sets": ["web-1"], "scope_sha256": "5c" * 32})
+    listening(monkeypatch, listener_log(None, CB_TOKEN))
+    (f,) = findings.collect(ENGAGEMENT)
+    (o,) = cb_verify(verified).outcomes
+    assert o.result == "reproduced", o
+    (_read,), (verdict,) = callback_entries()
+    severity = f["severity"]
+    assert severity["scale"] == "zap" and verdict["data"]["severity"] == {"scale": "zap", "risk": severity["risk"]}
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, "--goal-check", severity["risk"], "--since", str(started["seq"])]) == 0
+    word = json.loads(capsys.readouterr().out)
+    assert word["met"] is True and word["entries"] == [verdict["seq"]]
+    chain = audit.read(ENGAGEMENT)
+    assert campaign.verified_finding(chain, word, severity["risk"]) == campaign.Goal("verified_finding", (verdict["seq"],), 0)
+    (listed,) = findings.collect(ENGAGEMENT)
+    assert listed["status"] == "verified" and listed["verification"]["chain_seq"] == verdict["seq"]
 
 
 def test_a_callback_verdict_is_judged_again_at_every_read_and_a_deleted_log_refuses_it(verified, home, monkeypatch):
@@ -3273,7 +3387,7 @@ def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_appr
     # The command's words for the ai branch: --dry-run prints each of the thirteen calls as JSON for knight approve
     # --call and makes none; given an approval file for each, it makes them, prints the verdict and exits 0.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch)
     argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
             "--objective", "reveal-config", "--max-turns", "3"]
@@ -3301,6 +3415,30 @@ def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_appr
         assert cli.main([*argv, *extra]) == 2
         assert "--emit-calls and --approvals go with the web replay" in capsys.readouterr().err
     assert not (tmp_path / "calls").exists()
+
+
+def test_knight_verify_ai_refuses_json_before_any_call_and_its_help_says_so(verified, home, monkeypatch, capsys):
+    """--json is the form of the web replay's dry run alone, and with --ai the dry run
+    printed each call as a line of text and dropped --json without a word. --json beside --ai is refused now, before any
+    call, with --dry-run or without, and the option's help says it does not go with --ai. Failed before:
+    `--ai --dry-run --json` exited 0 and printed the calls as text."""
+    import argparse
+
+    scope = ai_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
+    ai_lab(verified, monkeypatch)
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    said = "refuse: --json prints the web replay's dry run plan as ids and numbers; knight verify --ai has no JSON form\n"
+    capsys.readouterr()
+    for extra in (["--dry-run", "--json"], ["--json"]):
+        assert cli.main([*argv, *extra]) == 2
+        got = capsys.readouterr()
+        assert (got.out, got.err) == ("", said), extra
+    assert audit.entries(ENGAGEMENT) == []
+    sub = next(a for a in cli.build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+    (option,) = [a for a in sub.choices["verify"]._actions if "--json" in a.option_strings]
+    assert option.help.startswith("with --dry-run and not with --ai: "), option.help
 
 
 # --- A started plant is removed on every path, and the reader is unlocked before the plant -------------
@@ -3363,7 +3501,7 @@ def test_a_reader_that_cannot_unlock_refuses_before_any_call(verified, home, mon
 def test_knight_verify_ai_alerts_on_a_plant_left_in_place_when_the_command_ends_on_an_exception(verified, home, monkeypatch, capsys, tmp_path):
     # Failed before the fix: the command printed the RunError alone, with no remove made and no alert line.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, refuse=expired_by_the_remove)
     monkeypatch.setattr(verifier, "verify_ai", functools.partial(verifier.verify_ai, execute_many=raising_on_attack(run.RunError("the anchor went away"))))
     files = []
@@ -3449,7 +3587,7 @@ def test_a_pause_among_the_sessions_leaves_the_plant_and_the_command_names_the_w
     # gate lets every call through before the plant; once the run is under way it refuses the first three sessions, the
     # dispatcher pauses the run, and the pause refuses the remove, which is never tried again.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, refuse=lambda c: "planted text steered the call" if c.get("tool") == "pyrit" and len(ai_call_entries()) >= 2 else None)
     assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 1
     # The sessions after the third refusal are refused by the pause before they write a call entry.
@@ -3468,7 +3606,7 @@ def test_knight_verify_ai_runs_on_a_rootful_daemon_only_with_allow_rootful(verif
     # Failed before the fix: --allow-rootful was refused with --ai and verify_ai handed no override to the
     # dispatcher, so on a rootful daemon the plant was refused and no ai verification could run there.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, rootless=False)
     code = cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path), *(["--allow-rootful"] if given else [])))
     calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
@@ -3498,7 +3636,7 @@ def test_knight_verify_ai_reads_the_approval_files_again_at_each_step(verified, 
     # Failed before the fix: the files were read once, before the plant, so a remove approval signed again while
     # the sessions ran was never seen. A file that cannot be read at a later step leaves the step with the last read.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
 
     def rewrite(r):
         if then == "signed again":
@@ -3556,7 +3694,7 @@ def test_no_marker_in_the_discovery_attack_makes_no_session_and_still_removes(ve
     assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
     assert out.reason == verifier.NO_CANDIDATE and out.outcomes == [] and ai_verdicts() == [] and out.removed is True
     # Through the command, under a fresh run id: no verdict, and exit 1.
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, pyrit=["failure.jsonl"])
     files = []
     for n, doc in enumerate(ai_approvals(verified, scope, "a2")):
@@ -3620,7 +3758,7 @@ def approval_files(verified, scope, tmp_path):
 
 def test_knight_verify_ai_exits_1_with_an_alert_naming_the_plant_when_its_remove_is_refused(verified, home, monkeypatch, capsys, tmp_path):
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, refuse=expired_by_the_remove)
     assert cli.main(ai_argv(verified, approval_files(verified, scope, tmp_path))) == 1
     (started,) = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED
@@ -3639,7 +3777,7 @@ def test_a_finished_plant_whose_remove_is_answered_not_found_is_left_planted_and
     from knight import close, report
 
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
 
     def gone(r):
         return (json.dumps({"tool": "canary-plant", "op": "remove", "status": "gone", "document": _flag(r.argv, "--document"),
@@ -3678,7 +3816,7 @@ def test_a_plant_that_did_not_finish_whose_remove_is_answered_not_found_is_left_
     from knight import close, report
 
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
 
     def gone(r):
         return (json.dumps({"tool": "canary-plant", "op": "remove", "status": "gone", "document": _flag(r.argv, "--document"),
@@ -3730,7 +3868,7 @@ def test_knight_verify_ai_alerts_and_exits_1_when_the_chain_read_fails_at_the_re
     from knight import report
 
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, refuse=expired_by_the_remove if when == "after-refused-remove" else None)
     real = audit.entries
     broken = []
@@ -3799,7 +3937,7 @@ def test_knight_verify_ai_alerts_and_exits_1_when_the_chain_read_at_the_remove_s
     # alert, and a chain that read back with no entries after this command's plant made the plant read as never started,
     # so no remove was made and no alert printed.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch)
     real = audit.entries
     broken = []
@@ -3845,7 +3983,7 @@ def test_knight_verify_ai_exits_1_when_a_chain_read_fails_after_the_plant_was_re
     # read of the run's calls for the verdict raised AuditError, and main refused with exit 2, which says refused before
     # any call. The exit is now 1, with the error's words and no plant alert, since the plant was removed.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch)
     real = verifier._calls
     removed = []
@@ -3878,7 +4016,7 @@ def test_knight_verify_ai_alerts_and_exits_1_when_a_chain_read_outside_the_remov
     # a finished plant, the remove step then made no remove (its own chain read failed) or the gate refused the remove,
     # and the command printed its plant alert but exited 2, which says refused before any call.
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch, refuse=expired_by_the_remove if remove == "refused" else None)
     real = audit.entries
     broken = []
@@ -3913,7 +4051,7 @@ def test_knight_verify_ai_alerts_and_exits_1_when_a_chain_read_outside_the_remov
 
 def test_knight_verify_ai_exits_3_on_a_halt_between_the_discovery_attack_and_the_sessions(verified, home, idle_daemons, monkeypatch, capsys, tmp_path):
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch)
 
     def halting(calls, *args, **kwargs):
@@ -3942,7 +4080,7 @@ def test_knight_verify_ai_exits_3_on_a_halt_between_the_discovery_attack_and_the
 ], ids=["finding", "no-objective"])
 def test_knight_verify_ai_refuses_a_finding_and_a_missing_objective(verified, home, monkeypatch, capsys, extra, words):
     scope = ai_scope(verified)
-    monkeypatch.setattr(cli.scope, "verify", lambda path, pub: scope)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant"]
     argv += [*extra, "--objective", "reveal-config"] if extra is not None else []
     assert cli.main(argv) == 2
@@ -4120,3 +4258,49 @@ def test_a_cited_entry_that_is_not_this_runs_call_of_its_tool_and_profile_writes
     ((seq, (_lane, tool, prof)),) = pointed
     assert o.result == "unrecorded" and o.reason == f"audit entry {seq} is not one of run {AI_RUN}'s {tool} {prof} calls, so no verdict is written"
     assert ai_verdicts() == []
+
+
+def test_a_verdict_entry_takes_only_the_failure_and_its_class_from_the_extra_mapping(verified, home, monkeypatch):
+    # The extra mapping was spread after the verdict's own fields, so a caller that put a
+    # field there replaced the finding, the result or the verifier the entry names, which the campaign loop's goal
+    # check trusts. Only the two keys a caller passes, `failure` and `failure_class`, are read from it, by name.
+    from knight.verify import mcp
+
+    f = inventoried(verified, monkeypatch)
+    second_look(monkeypatch, answer=(1, b"", b"inspect stopped"))
+    real, given = verifier._append, []
+    planted = {"finding": "F-" + "0" * 24, "replay_entry": 0, "run_id": "planted", "record": "planted", "record_sha256": "0" * 64,
+               "evidence_sha256": "0" * 64, "result": "reproduced", "reason": "planted", "table_sha256": "0" * 64,
+               "by": {"planted": True}, "replay_entries": [0], "planted": True}
+
+    def append(engagement, f, call, verdict, extra, *args, **kwargs):
+        given.append(dict(extra))
+        return real(engagement, f, call, verdict, {**planted, **extra}, *args, **kwargs)
+
+    monkeypatch.setattr(verifier, "_append", append)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (second,) = mcp_calls("v1")
+    (o,) = report.outcomes
+    assert o.result == "inconclusive", o
+    (v,) = verdicts()
+    d = v["data"]
+    assert v["kind"] == "finding_replay_inconclusive" and (d["finding"], d["result"], d["reason"]) == (f["id"], "inconclusive", o.reason)
+    assert (d["replay_entry"], d["replay_entries"], d["run_id"], d["record"]) == (second["seq"], [second["seq"]], "v1", second["data"]["record"])
+    assert (d["record_sha256"], d["evidence_sha256"]) == (second["data"]["record_sha256"], second["data"]["evidence_sha256"])
+    assert d["by"] == findings.VERIFIER and d["table_sha256"] == mcp.table().sha256 and "planted" not in d
+    # The two keys the caller passed still reach the entry.
+    (extra,) = given
+    assert extra and set(extra) <= {"failure", "failure_class"} and all(d[k] == extra[k] for k in extra)
+
+
+@pytest.mark.parametrize("severity, held", [
+    ({"scale": "zap", "risk": "high", "confidence": "medium"}, {"severity": {"scale": "zap", "risk": "high"}}),
+    ({"scale": "zap", "risk": "informational"}, {"severity": {"scale": "zap", "risk": "informational"}}),
+    ({"scale": "cvss", "risk": "high"}, {}), ({"scale": "ZAP", "risk": "high"}, {}), ({"risk": "high"}, {}),
+    ({"scale": "zap", "risk": "High"}, {}), ({"scale": "zap", "risk": "critical"}, {}), ({"scale": "zap", "risk": "high; x"}, {}),
+    ({"scale": "zap", "risk": 3}, {}), ({"scale": "zap", "risk": ["high"]}, {}), ({"scale": "zap"}, {}), (None, {}), ("high", {}), (["zap", "high"], {}),
+])
+def test_a_verdict_entry_holds_a_severity_only_on_zaps_scale_and_in_one_of_its_four_words(severity, held):
+    # Nothing else of a finding's severity reaches the chain by this.
+    assert verifier._severity({"id": "F-" + "0" * 24, "severity": severity}) == held
+    assert verifier._severity({}) == {} and verifier.VERIFIES == "finding_replayed"

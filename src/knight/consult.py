@@ -572,10 +572,11 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
 # --- a plan with the advisor ------------------------------------------------------
 
 
-def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, config: dict[str, Any] | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None) -> dict[str, Any]:
+def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, config: dict[str, Any] | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None, expect_scope: str | None = None) -> dict[str, Any]:
     """`plan.make` with the advisor configured in knight.toml (or `config`): one advisor round when it is on, none when it is off.
 
-    `transport` and `environ` stand in for the network and the environment in tests.
+    `transport` and `environ` stand in for the network and the environment in tests. `expect_scope` goes to `plan.make`,
+    which refuses a scope of another hash where it reads the scope file, so before the advisor is asked.
     """
     try:
         config = load_config(weights_path) if config is None else config
@@ -586,4 +587,4 @@ def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path |
     def advise(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         return consult(engagement, recorded, chosen, transport=transport, environ=environ)
 
-    return plan.make(engagement, scope_path, pub, weights_path, advise=None if config["provider"] == "off" else advise)
+    return plan.make(engagement, scope_path, pub, weights_path, advise=None if config["provider"] == "off" else advise, expect_scope=expect_scope)

@@ -1235,6 +1235,8 @@ TMP = "a test's own temporary folder"
 # folders in their own temporary folders: a site folder alone, the src and the current folder of a copied tree, or all
 # three ahead of tests/noanchor.
 BY_HAND = {("src/knight/knightd.py", "str(where.parent)"): ("src",),
+           # The campaign loop's children run the supervisor's own Knight: the folder its package was imported from.
+           ("src/knight/campaign.py", "KNIGHT_SRC"): ("src",),
            ("scripts/check_repo.py", "kept_on_path(tuple(sys.path))"): (),
            ("tests/test_check_repo_tracked.py", "str(site)"): (TMP,),
            ("tests/test_check_repo_tracked.py", "os.pathsep.join(['src', os.curdir])"): (TMP,),

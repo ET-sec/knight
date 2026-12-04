@@ -337,7 +337,11 @@ def advisor_refused(rules: str) -> str:
     return f"the advisor is refused under rule set {rules}: its view and its checks read web-1's rules, so it runs only under web-1; plan with the advisor off"
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT) -> dict[str, Any]:
+# Why a command given --expect-scope refuses a scope signed under another hash; the two hashes follow it.
+ANOTHER_SCOPE = scope.ANOTHER_SCOPE
+
+
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT, expect_scope: str | None = None) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
     `advise` is the advisor round (`consult.make_plan` passes it when the
@@ -353,6 +357,13 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     `rules` is the id of the rule set to plan with, as the caller names it (`knight plan --rules`), never taken from the
     scope, a record or a model. An advisor round runs only under web-1, and is refused under any other set before
     anything is read.
+
+    `expect_scope` is the hash `knight plan --expect-scope` names (decision.scope_sha256). A scope that verifies under
+    another hash is refused where the scope file is read, here: before the plan's key is made, before the plan writes
+    anything to the chain and before the advisor is asked. The file is read once, and scope.verify compares its hash
+    before the passkey half writes anything, so a scope that is not the expected one leaves no passkey state behind
+    and a scope swapped in after that read is never the one the plan is made from.
+    A dry run reads it read only. None plans under whatever scope verifies.
     """
     if dry_run and advise is not None:
         raise PlanError("a dry run plans with the rules alone, since an advisor round records its call")
@@ -369,11 +380,17 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     if frozen:
         raise PlanError(f"rule set {rule_set.id} is frozen and this checkout differs from it: {'; '.join(frozen)}")
     try:
-        # Read only in a dry run, as knightd verifies, so no passkey state is written.
-        verified = scope.verify(scope_path, pub, read_only=True) if dry_run else scope.verify(scope_path, pub)
+        # Read only in a dry run, as knightd verifies, so no passkey state is written. With a hash expected the one read
+        # is compared before any passkey state is written (scope.verify), so nothing is written for another scope.
+        if dry_run:
+            verified = scope.verify(scope_path, pub, read_only=True, expected=expect_scope)
+        else:
+            verified = scope.verify(scope_path, pub, expected=expect_scope)
         signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
     except (OSError, ValueError) as exc:
         raise PlanError(f"cannot read the scope, its signature or the key: {exc}") from exc
+    except scope.AnotherScope as exc:
+        raise PlanError(str(exc)) from exc
     if verified.get("engagement") != engagement:
         raise PlanError(f"{scope_path} is for {verified.get('engagement')!r}, not {engagement!r}")
     # Say plainly why the gate would refuse everything, before the preflight blames the rules.

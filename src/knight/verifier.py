@@ -120,6 +120,8 @@ NEEDS_APPROVALS = "needs a signed approval for each of its three replay calls"
 # The verdict kinds by the result each states, and the kinds that move a finding (findings.TRANSITIONS).
 KINDS = {result: kind for kind, result in findings.VERDICTS.items()}
 MOVES = frozenset(row[1] for row in findings.TRANSITIONS)
+# The verdict kind that makes a finding verified, the one whose entry holds the finding's severity (_severity).
+VERIFIES = KINDS["reproduced"]
 # The sends each web replay call asks for: a request's three calls of one send give the replies a verdict needs.
 CALL_SENDS = findings.CALL_SENDS
 # The one lane whose findings get a control send: a web finding whose row reads the reply's body (web.control_for).
@@ -142,10 +144,45 @@ CALLBACK_DRY = ("no replay call: only a callback confirms this rule, and knight 
                 "which sends the target nothing")
 # Why a callback candidate is not judged when the daemon its scan's listener runs on cannot be reached.
 CALLBACK_NO_DAEMON = "the daemon Knight's callback listener runs on cannot be reached, so the listener was not read"
+# The fixed codes `knight verify --dry-run --json` names a skipped candidate by, one for each way `plan` and `_signed`
+# leave a candidate out: its lane's row has no replay hook (NO_HOOK); the lane's hook says the finding is not replayable,
+# as a rule with no row in the criteria table or a path the replay tool would refuse; it repeats exploit class work and
+# no approvals folder was given; or the approval for one of its calls cannot be read. `verify` adds a fifth: a candidate
+# only a callback confirms gets no replay call (CALLBACK_DRY). The sentence beside each
+# code is for a person and may hold a finding's text, so the JSON prints the code alone.
+SKIP_NO_HOOK = "no_replay_for_lane"
+SKIP_NOT_REPLAYABLE = "not_replayable"
+SKIP_NEEDS_APPROVAL = "needs_approval"
+SKIP_APPROVAL_UNREADABLE = "approval_unreadable"
+SKIP_CALLBACK_ONLY = "callback_only"
+SKIP_CODES = (SKIP_NO_HOOK, SKIP_NOT_REPLAYABLE, SKIP_NEEDS_APPROVAL, SKIP_APPROVAL_UNREADABLE, SKIP_CALLBACK_ONLY)
+# Why `knight verify` refuses --json anywhere but beside --dry-run: only the dry run's plan has a JSON form (`dry_json`).
+JSON_WITH_DRY_RUN = "--json prints the dry run's plan as ids and numbers; give it with --dry-run"
+# Why `knight verify` refuses --json beside --ai: the ai branch's dry run prints its calls as text for signing, and has
+# no JSON form.
+JSON_NOT_WITH_AI = "--json prints the web replay's dry run plan as ids and numbers; knight verify --ai has no JSON form"
 
 
 class VerifierError(Exception):
     """knight verify refuses before it makes any call."""
+
+
+class Why(str):
+    """Why a candidate is not replayed: the sentence `knight verify` prints, carrying the fixed code (SKIP_CODES) its
+    dry run's JSON names the skip by. It is that sentence wherever a str is read, so every reader of `Report.skipped`
+    reads what it read before."""
+
+    code: str
+
+    def __new__(cls, text: str, code: str) -> Why:
+        if code not in SKIP_CODES:
+            raise ValueError(f"{code!r} is no skip code")
+        self = super().__new__(cls, text)
+        self.code = code
+        return self
+
+    def __getnewargs__(self) -> tuple[str, str]:  # type: ignore[override]
+        return str(self), self.code
 
 
 @dataclass
@@ -274,11 +311,11 @@ def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], l
             continue
         hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
         if hook is None:
-            skipped.append((f, NO_HOOK.format(lane=f["lane"])))
+            skipped.append((f, Why(NO_HOOK.format(lane=f["lane"]), SKIP_NO_HOOK)))
             continue
         why = hook(f)
         if why is not None:
-            skipped.append((f, why))
+            skipped.append((f, Why(why, SKIP_NOT_REPLAYABLE)))
             continue
         loc = f.get("location")
         if not _located(loc):
@@ -336,14 +373,14 @@ def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], appr
             kept.append(g)
             continue
         said = f"found by {g.source[0]}/{g.source[1]}, {SIGNED_ONLY} class work, so it {NEEDS_APPROVALS}"
-        why = said if approvals is None else None
+        why = Why(said, SKIP_NEEDS_APPROVAL) if approvals is None else None
         signed: list[dict[str, Any]] = []
         if approvals is not None:
             for n, name in enumerate(g.names(), 1):
                 try:
                     signed.append(approval.load_json(approvals / name, "approval"))
                 except approval.ApprovalError as exc:
-                    why = f"{said}, and the approval for replay call {n} of {web.SENDS} cannot be read: {exc}"
+                    why = Why(f"{said}, and the approval for replay call {n} of {web.SENDS} cannot be read: {exc}", SKIP_APPROVAL_UNREADABLE)
                     break
         if why is not None:
             skipped += [(f, why) for f in g.findings]
@@ -351,6 +388,38 @@ def _signed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], appr
         g.approvals = signed
         kept.append(g)
     return kept
+
+
+def dry_json(report: Report, engagement: str, run_id: str) -> dict[str, Any]:
+    """What a dry run planned, as `knight verify --dry-run --json` prints it: finding ids, whole numbers and fixed codes.
+
+    `groups` lists, in the order the calls would be made, each group's finding ids, the number of calls it makes and the
+    timeout in seconds of each call, read from the profile of the call the group's row shapes (`Group.calls`), so a
+    caller can bound the step before it starts. `skipped` lists each candidate that is not replayed with the code of
+    its reason (SKIP_CODES). Nothing a target wrote is in it: no URL, path, host, title or reason sentence. An id that
+    is not of the minted shape, and a reason that carries no code, are refused, never printed. It reads the report, the
+    profiles and, for an mcp or scout group, the engagement's chain, from which that group's target is taken (the
+    finding's newest source call), and it writes nothing.
+    """
+    groups = []
+    for g in report.groups:
+        calls = g.calls(engagement, run_id)
+        seconds = [profile.load(c["lane"], c["tool"], catalog_profile=c.get("profile") or None).timeout_seconds for c in calls]
+        groups.append({"findings": [_minted(f) for f in g.findings], "calls": len(calls), "timeout_seconds": seconds})
+    skipped = []
+    for f, why in report.skipped:
+        if not isinstance(why, Why):
+            raise VerifierError("a skipped candidate's reason carries no fixed code, so the dry run's JSON names none of them")
+        skipped.append({"finding": _minted(f), "reason": why.code})
+    return {"groups": groups, "skipped": skipped}
+
+
+def _minted(f: dict[str, Any]) -> str:
+    """The finding's id when it is of the shape Knight mints (profile.FINDING_ID, a hash and no text of a target's)."""
+    fid = f.get("id")
+    if not isinstance(fid, str) or profile.FINDING_ID.fullmatch(fid) is None:
+        raise VerifierError("a finding's id is not of the shape Knight mints, so the dry run's JSON prints none")
+    return fid
 
 
 def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, folder: Path,
@@ -438,7 +507,7 @@ def verify(
     groups = _signed(groups, skipped, approvals)
     report = Report(groups, skipped, callbacks=callbacks(engagement, only))
     if dry_run:
-        report.skipped += [(f, CALLBACK_DRY) for f in report.callbacks]
+        report.skipped += [(f, Why(CALLBACK_DRY, SKIP_CALLBACK_ONLY)) for f in report.callbacks]
         return report
     if not groups:
         # No request to replay; the candidates only a callback confirms are still judged, on one read of the listener.
@@ -720,6 +789,10 @@ def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict
         "reason": verdict.reason,
         "table_sha256": verdict.criteria_sha256,
         "by": dict(findings.VERIFIER),
+        # The finding's scale and risk word, as a replay's verdict holds them (_append), so the campaign loop sees a
+        # verified_finding goal a callback reached. The reader of a callback verdict
+        # (findings._callback_judged_again) holds its callback block to its four fields and reads no other key by name.
+        **(_severity(listed[fid]) if KINDS[verdict.result] == VERIFIES else {}),
     }
     row = findings.lane_row(f.get("lane"), f"finding {fid}")
 
@@ -872,6 +945,26 @@ def _failure_class(data: dict[str, Any], result: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _severity(listed: dict[str, Any]) -> dict[str, Any]:
+    """What a `finding_replayed` entry holds of its finding's severity: the scale and the risk word, read from the
+    finding as findings.collect lists it at the head, when the scale is ZAP's and the word is one of its four
+    (findings.GOAL_SEVERITIES).
+
+    The campaign loop's supervisor reads the chain and never a finding's record, so this is what it compares with the
+    signed severity of a `verified_finding` goal (campaign.verified_finding). A finding on another scale, or with no
+    word that scale knows, gives nothing: its entry meets no severity goal, and no other text reaches the chain by
+    this. No other reader of a verdict entry reads the key.
+    """
+    severity = listed.get("severity")
+    if isinstance(severity, dict) and severity.get("scale") == "zap" and isinstance(severity.get("risk"), str) and severity["risk"] in findings.GOAL_SEVERITIES:
+        return {"severity": {"scale": "zap", "risk": severity["risk"]}}
+    return {}
+
+
+# The keys a verdict entry takes from its caller's `extra` (_append): why a replay call failed, and its failure class.
+EXTRA_KEYS = ("failure", "failure_class")
+
+
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: Any, extra: dict[str, Any],
             replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None) -> Outcome:
     """Append one verdict entry for a finding findings.collect lists at the head, under a check that no verdict moved
@@ -881,7 +974,8 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
 
     `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
-    verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given."""
+    verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given.
+    Of `extra` the entry takes only the keys EXTRA_KEYS names."""
     fid = f["id"]
     row = findings.lane_row(f.get("lane"), f"finding {fid}")
     part = row.verify if row.verify is not None else _part(row, f)
@@ -914,7 +1008,11 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         "table_sha256": part.table_sha256(),
         "by": dict(findings.VERIFIER),
         **({"replay_entries": [e["seq"] for e in cited]} if replays is not None else {}),
-        **extra,
+        # Only the keys EXTRA_KEYS names are read from `extra`, by name, and the bounded severity goes in last, so
+        # nothing a caller passes stands in place of the finding, its verdict, its calls or the verifier the entry
+        # names, where the goal check reads.
+        **{k: extra[k] for k in EXTRA_KEYS if k in extra},
+        **(_severity(listed[fid]) if KINDS[verdict.result] == VERIFIES else {}),
     }
     by = f.get("found_by") or {}
     # A web active-scan finding's replays carry replay.active, not replay.request, so match this finding's own

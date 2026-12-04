@@ -5650,3 +5650,189 @@ def test_a_later_pyrit_call_reports_the_finding_again_only_when_done_on_its_targ
     assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) is None
     later = pyrit_scan(run_id="p4")
     assert row.reported_after(f, first["seq"], audit.entries(ENGAGEMENT), None) == later["seq"]
+
+
+# The campaign loop's goal check. `knight findings ENGAGEMENT --goal-check SEVERITY --since SEQ` prints
+# one JSON object of four fixed keys, each value Knight's own: a bool, finding ids, chain entry numbers and a count. The
+# loop's supervisor reads that line, so no title, excerpt, path or other text a target wrote may be in it.
+def goal_check(capsys, *args):
+    capsys.readouterr()
+    code = cli.main(["findings", ENGAGEMENT, *args])
+    got = capsys.readouterr()
+    return code, got.out, got.err
+
+
+def csp_verified():
+    """The Content-Security-Policy finding at /, replayed and verified; the finding as listed and its verdict entry."""
+    scan()
+    f = csp_at_root()
+    v = verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    return by_id(f["id"]), v
+
+
+def test_the_goal_check_prints_no_field_a_target_wrote(home, capsys):
+    f, v = csp_verified()
+    assert f["severity"] == {"scale": "zap", "risk": "medium", "confidence": "high"}
+    code, out, err = goal_check(capsys, "--goal-check", "medium", "--since", "0")
+    assert (code, err) == (0, "")
+    # One line of four fixed keys and nothing else: the whole of standard output is this object.
+    assert out == json.dumps({"entries": [v["seq"]], "findings": [f["id"]], "met": True, "not_judged": 0}, sort_keys=True) + "\n"
+    # Said outright for each text field of the record a target can write, and for the names of the fields that hold them.
+    loc = f["location"]
+    for text in (f["title"], f["evidence_excerpt"], f["attack"], loc["host"], loc["url"], SCAN["target"], v["data"]["reason"],
+                 "title", "evidence", "location", "reason"):
+        assert text is None or text not in out, text
+    # The id is a hash Knight made, of a fixed shape.
+    assert f["id"].startswith("F-") and len(f["id"]) == 26 and set(f["id"][2:]) <= set("0123456789abcdef")
+
+
+def test_a_finding_verified_before_since_does_not_meet_the_goal(home, capsys):
+    f, v = csp_verified()
+    not_met = json.dumps({"entries": [], "findings": [], "met": False, "not_judged": 0}, sort_keys=True) + "\n"
+    # The verdict entry must lie after the entry --since names: a verdict at that entry itself was already there when the loop started.
+    assert goal_check(capsys, "--goal-check", "low", "--since", str(v["seq"])) == (1, not_met, "")
+    assert goal_check(capsys, "--goal-check", "low", "--since", str(v["seq"] + 5)) == (1, not_met, "")
+    code, out, _err = goal_check(capsys, "--goal-check", "low", "--since", str(v["seq"] - 1))
+    assert code == 0 and json.loads(out) == {"met": True, "findings": [f["id"]], "entries": [v["seq"]], "not_judged": 0}
+    # Read at an entry before the verdict, the finding is a candidate there and meets nothing.
+    assert goal_check(capsys, "--goal-check", "low", "--since", "0", "--at", str(v["seq"] - 1)) == (1, not_met, "")
+
+
+def test_a_candidate_finding_does_not_meet_the_goal(home, capsys):
+    scan()
+    not_met = json.dumps({"entries": [], "findings": [], "met": False, "not_judged": 0}, sort_keys=True) + "\n"
+    assert {f["status"] for f in findings.collect(ENGAGEMENT)} == {"candidate"}
+    assert goal_check(capsys, "--goal-check", "informational", "--since", "0") == (1, not_met, "")
+    # An inconclusive verdict moves nothing, and a drop is no verified finding.
+    f = csp_at_root()
+    verdict("finding_replay_inconclusive", f, replay(f, "mixed.jsonl", run_id="v1"))
+    assert goal_check(capsys, "--goal-check", "informational", "--since", "0") == (1, not_met, "")
+    verdict("finding_dropped", f, replay(f, "10038-negative.jsonl", run_id="v2"))
+    assert by_id(f["id"])["status"] == "dropped"
+    assert goal_check(capsys, "--goal-check", "informational", "--since", "0") == (1, not_met, "")
+
+
+def test_a_verified_finding_below_the_severity_does_not_meet_the_goal(home, capsys):
+    f, v = csp_verified()
+    met = {"met": True, "findings": [f["id"]], "entries": [v["seq"]], "not_judged": 0}
+    for word, want in (("informational", met), ("low", met), ("medium", met),
+                       ("high", {"met": False, "findings": [], "entries": [], "not_judged": 0})):
+        code, out, _err = goal_check(capsys, "--goal-check", word, "--since", "0")
+        assert (code, json.loads(out)) == (0 if want["met"] else 1, want), word
+    # The scale is ZAP's four risk words, in ZAP's order, and no other word is taken.
+    assert findings.GOAL_SEVERITIES == parse.ZAP_RISK == ("informational", "low", "medium", "high")
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["findings", ENGAGEMENT, "--goal-check", "critical", "--since", "0"])
+    assert refused.value.code == 2
+
+
+def test_a_finding_on_another_scale_is_not_judged(home):
+    f, v = csp_verified()
+    # A verified finding whose severity is on another lane's scale has no ZAP risk to compare: it is counted, never met.
+    other = {**f, "id": "F-" + "0" * 24, "lane": "mcp", "severity": {"scale": "signals", "signals": ["odd_name"]}}
+    assert findings.goal_check([other], "informational", 0) == {"met": False, "findings": [], "entries": [], "not_judged": 1}
+    assert findings.goal_check([other, f], "medium", 0) == {"met": True, "findings": [f["id"]], "entries": [v["seq"]], "not_judged": 1}
+    # Counted only when it is a verified finding whose verdict lies after the entry --since names: one the goal could have turned on.
+    assert findings.goal_check([other], "informational", v["seq"])["not_judged"] == 0
+    assert findings.goal_check([{**other, "status": "candidate", "verification": None}], "informational", 0)["not_judged"] == 0
+    # A risk word that is not one of ZAP's four, or a severity block of the wrong shape, is not judged either.
+    for severity in ({"scale": "zap", "risk": "critical", "confidence": "high"}, {"scale": "zap"}, None, "high"):
+        assert findings.goal_check([{**f, "severity": severity}], "informational", 0) == {"met": False, "findings": [], "entries": [], "not_judged": 1}
+    with pytest.raises(findings.FindingError, match="not a severity the goal check judges"):
+        findings.goal_check([f], "critical", 0)
+
+
+def test_a_verified_ai_finding_on_the_canary_scale_is_not_judged(home):
+    # Where the loop meets the ai lane: knight verify --ai verifies an ai finding, whose
+    # severity is a canary count, so the goal check counts it not judged and it never meets a goal on ZAP's scale.
+    f, v = csp_verified()
+    ai_finding = {**f, "id": "F-" + "1" * 24, "lane": "ai", "severity": {"scale": "canary", "canary_markers": 3, "attempts": 10}}
+    assert findings.goal_check([ai_finding], "informational", 0) == {"met": False, "findings": [], "entries": [], "not_judged": 1}
+    assert findings.goal_check([ai_finding, f], "medium", 0) == {"met": True, "findings": [f["id"]], "entries": [v["seq"]], "not_judged": 1}
+
+
+def test_the_goal_check_lists_ids_and_entries_in_one_order_and_takes_a_tester_rejection_for_no_goal(tmp_path, home, keys, capsys):
+    f, v = csp_verified()
+    twin = {**f, "id": "F-" + "f" * 24, "verification": {**f["verification"], "chain_seq": v["seq"] + 7}}
+    got = findings.goal_check([twin, f], "low", 0)
+    # Each entry number sits at its finding's place, so the reader can pair them.
+    assert got == {"met": True, "findings": [twin["id"], f["id"]], "entries": [v["seq"] + 7, v["seq"]], "not_judged": 0}
+    # A verified finding the tester of record rejected is dropped, and meets nothing.
+    path = signed(tmp_path, keys)
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    not_met = json.dumps({"entries": [], "findings": [], "met": False, "not_judged": 0}, sort_keys=True) + "\n"
+    assert goal_check(capsys, "--goal-check", "low", "--since", "0") == (1, not_met, "")
+
+
+@pytest.mark.parametrize("args, said", [
+    (["--goal-check", "low"], "--goal-check and --since go together"),
+    (["--since", "0"], "--goal-check and --since go together"),
+    (["--goal-check", "low", "--since", "0", "--json"], "--goal-check prints its own JSON object and takes neither --json nor --status"),
+    (["--goal-check", "low", "--since", "0", "--status", "verified"], "--goal-check prints its own JSON object and takes neither --json nor --status"),
+    (["--goal-check", "low", "--since", "-1"], "--since is a chain entry number, 0 or more"),
+])
+def test_the_goal_check_refuses_a_half_given_or_mixed_request_and_prints_nothing(home, capsys, args, said):
+    csp_verified()
+    assert goal_check(capsys, *args) == (2, "", f"refuse: {said}\n")
+
+
+def test_the_goal_check_refuses_a_finding_no_row_holds_as_the_listing_does(home, monkeypatch, capsys):
+    scan()
+    collect = findings.collect
+
+    def relaned(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        found[-1]["lane"] = "no-such-lane"
+        return found
+
+    monkeypatch.setattr(findings, "collect", relaned)
+    code, out, err = goal_check(capsys, "--goal-check", "low", "--since", "0")
+    assert (code, out) == (2, "") and "which the lane table does not hold" in err
+
+
+def test_the_goal_check_refuses_an_id_that_is_not_of_the_minted_shape_and_prints_none(home, monkeypatch, capsys):
+    f, v = csp_verified()
+    # A finding id is a hash Knight mints. One of any other shape could carry a target's text, so it is refused whole.
+    for bad in ("F-1/../x", "F-" + "0" * 23, "F-" + "0" * 25, "F-" + "G" * 24, "F-" + "0" * 24 + "\n", "x" + f["id"], None, 7):
+        with pytest.raises(findings.FindingError, match="not of the shape Knight mints"):
+            findings.goal_check([{**f, "id": bad}], "low", 0)
+        # Beside a sound finding too: no part of the answer is given.
+        with pytest.raises(findings.FindingError, match="not of the shape Knight mints"):
+            findings.goal_check([f, {**f, "id": bad}], "low", 0)
+    assert findings.GOAL_ID.pattern == "F-[0-9a-f]{24}"
+    collect = findings.collect
+
+    def renamed(*args, **kwargs):
+        found = collect(*args, **kwargs)
+        for g in found:
+            if g["id"] == f["id"]:
+                g["id"] = "F-<title>"
+        return found
+
+    monkeypatch.setattr(findings, "collect", renamed)
+    code, out, err = goal_check(capsys, "--goal-check", "low", "--since", "0")
+    assert (code, out) == (2, "") and "<title>" not in err
+    assert err == "refuse: a verified finding's id is not of the shape Knight mints, so the goal check prints none\n"
+
+
+def test_the_goal_check_prints_no_line_about_a_record_left_not_judged(home, monkeypatch, capsys):
+    f, v = csp_verified()
+    collect = findings.collect
+
+    def capped_too(engagement, upto=None, capped=None, **kwargs):
+        found = collect(engagement, upto, **kwargs)
+        if capped is not None:
+            capped.append("record-with-capped-secrets.json")
+        return found
+
+    monkeypatch.setattr(findings, "collect", capped_too)
+    monkeypatch.setattr(findings, "unjudged", lambda *a, **k: [("record-not-read.json", "unread", "origin")])
+    # The listing names both records, on standard error beside --json.
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, "--json"]) == 0
+    said = capsys.readouterr().err
+    assert "not judged: record record-not-read.json" in said and "not judged: record record-with-capped-secrets.json: secrets capped" in said
+    # The goal check names neither, on either stream: its one line is the whole of what it prints.
+    code, out, err = goal_check(capsys, "--goal-check", "low", "--since", "0")
+    assert (code, err) == (0, "")
+    assert out == json.dumps({"entries": [v["seq"]], "findings": [f["id"]], "met": True, "not_judged": 0}, sort_keys=True) + "\n"

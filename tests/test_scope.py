@@ -945,7 +945,7 @@ def test_the_scope_summary_shows_each_standing_entrys_exec_sha256():
     one = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4e" + "a" * 52}]}
     other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4f" + "a" * 52}]}
     assert scope.summary(one) != scope.summary(other)
-    assert f"{ENTRY['lane']}/{ENTRY['tool']}/{ENTRY['profile']} on {ENTRY['target']} exec 3f2a9c1b0d4e until {ENTRY['expires']};" in scope.summary(one)
+    assert f"{ENTRY['lane']!r}/{ENTRY['tool']!r}/{ENTRY['profile']!r} on {ENTRY['target']!r} exec '3f2a9c1b0d4e' until {ENTRY['expires']!r};" in scope.summary(one)
 
 
 def test_a_standing_entry_without_expires_is_refused(lab, keys):
@@ -971,8 +971,8 @@ def test_the_scope_summary_shows_each_standing_entrys_expires():
     other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY]}
     bare = {"engagement": "e", "window": {}, "standing_approvals": [{k: v for k, v in ENTRY.items() if k != "expires"}]}
     assert scope.summary(one) != scope.summary(other)
-    assert f"on {ENTRY['target']} exec eeeeeeeeeeee until 2027-06-30T00:00:00Z;" in scope.summary(one)
-    assert f"on {ENTRY['target']} exec eeeeeeeeeeee until none;" in scope.summary(bare)
+    assert f"on {ENTRY['target']!r} exec 'eeeeeeeeeeee' until '2027-06-30T00:00:00Z';" in scope.summary(one)
+    assert f"on {ENTRY['target']!r} exec 'eeeeeeeeeeee' until none;" in scope.summary(bare)
 
 
 # Slice 3.7a: the address families a scope opens. Absent reads [4], so nothing opens IPv6 by itself.
@@ -1060,7 +1060,7 @@ def test_the_signing_summary_names_the_techniques_and_recheck():
     assert "techniques not listed" in scope.summary(base)
     assert "recheck 5 minutes by default" in scope.summary(base)
     text = scope.summary(base | {"techniques": ["scout/recon", "web/scan"], "authorization": {"mode": "letter", "recheck_minutes": 3}})
-    assert "techniques scout/recon, web/scan" in text
+    assert "techniques 'scout/recon', 'web/scan'" in text
     assert "recheck 3 minutes" in text and "by default" not in text
     assert "techniques none" in scope.summary(base | {"techniques": []})
 
@@ -1114,7 +1114,7 @@ def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(ro
 # The summary of a scope without the field, as it was before the field existed.
 SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
 SUMMARY_BEFORE = (
-    "scope for engagement e, operator o; targets juice-shop.lab.test, 198.51.100.0/24; window s to x; approvers none; "
+    "scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; approvers none; "
     "approval signers ed25519; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
     "capture none; techniques not listed; recheck 5 minutes by default; authorization none"
 )
@@ -1122,16 +1122,16 @@ SUMMARY_BEFORE = (
 
 def test_the_signing_summary_names_each_environment_row_and_a_scope_without_the_field_summarizes_as_before():
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
-    fragment = "environments staging: juice-shop.lab.test, staging.example.com; production: 198.51.100.0/24"
+    fragment = "environments staging: 'juice-shop.lab.test', 'staging.example.com'; production: '198.51.100.0/24'"
     text = scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS})
     assert f"; {fragment}; " in text
     assert text.replace(f"; {fragment}", "") == SUMMARY_BEFORE
     assert "environments staging: none; production: none;" in scope.summary(SUMMARY_BASE | {"environments": []})
-    assert "environments staging: juice-shop.lab.test; production: none;" in scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS[:1]})
+    assert "environments staging: 'juice-shop.lab.test'; production: none;" in scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS[:1]})
     # A malformed field is shown, never raised on; the schema refuses it before a signer sees it.
     assert "environments 'staging';" in scope.summary(SUMMARY_BASE | {"environments": "staging"})
     odd = scope.summary(SUMMARY_BASE | {"environments": ["x", ENVIRONMENTS[0], {"target": "a.test", "environment": "prod"}, {"target": "b.test", "environment": ["staging"]}]})
-    assert "environments staging: juice-shop.lab.test; production: none; 'prod': a.test; ['staging']: b.test;" in odd
+    assert "environments staging: 'juice-shop.lab.test'; production: none; 'prod': 'a.test'; ['staging']: 'b.test';" in odd
 
 
 def test_changing_an_environment_breaks_the_signature(lab, keys):
@@ -1474,3 +1474,775 @@ def test_a_scope_naming_web_daemon_knight_net_verifies_and_any_other_value_is_re
     with pytest.raises(scope.ScopeError, match="does not match the scope schema") as refused:
         scope.verify(lab, keys[1])
     assert "web_daemon" in str(refused.value)
+
+
+# --- the campaign block and the five loop limits (the campaign loop's decision record, point 2) ----
+# A scope may carry a `campaign` block, the loop's goal and its verify switch, and five `limits.loop_*` keys, its
+# budgets. scope.campaign_problem refuses an unsound block when the scope is signed and each time it is verified, so no
+# command loads one. Each test below failed before the block existed: the schema refused the key and the check was
+# not there.
+LOOP_LIMITS = {"loop_turns_max": 20, "loop_calls_max": 400, "loop_tool_seconds_max": 7200, "loop_requests_max": 100000}
+CAMPAIGN = {"goal": {"kind": "rules_exhausted"}, "verify": True}
+FINDING_GOAL = {"goal": {"kind": "verified_finding", "severity_at_least": "medium"}, "verify": True}
+SIGN_AGAIN = "; correct it and sign the scope again"
+
+
+def campaign_doc(lab, block=CAMPAIGN, limits=LOOP_LIMITS, **fields):
+    """The lab scope with a campaign block, loop limits and any other top-level fields, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["campaign"] = block
+    if limits is not None:
+        doc["scope"]["limits"] = limits
+    doc["scope"].update(fields)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+def signed_by_hand(lab, keys):
+    """The signature scope.sign would write, made without its checks, to show that verify refuses on its own."""
+    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
+    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+
+
+def refused_everywhere(lab, keys, reason, at_verify=None):
+    """scope.sign refuses the scope at `lab` with `reason` and writes no signature, and verify refuses one signed by
+    hand: with the same words, or with `at_verify` when the schema check, which runs first there, refuses it."""
+    assert scope.campaign_problem(scope.load(lab)) == reason
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {reason}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value) == (f"{lab}: {reason}" if at_verify is None else f"{lab} {at_verify}")
+
+
+@pytest.mark.parametrize("block", [CAMPAIGN, {"goal": {"kind": "rules_exhausted"}, "verify": False}, FINDING_GOAL,
+                                   {"goal": {"kind": "verified_finding", "severity_at_least": "informational"}, "verify": True},
+                                   {"goal": {"kind": "verified_finding", "severity_at_least": "high"}, "verify": True}])
+def test_a_sound_campaign_block_is_signed_and_verified(lab, keys, block):
+    campaign_doc(lab, block)
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["campaign"] == block and verified["authorization"]["signature_verified"] is True
+    assert {name: verified["limits"][name] for name in LOOP_LIMITS} == LOOP_LIMITS
+
+
+@pytest.mark.parametrize("autonomy", [{}, {"level": "ask"}, {"allow_never_auto": []}, {"level": "ask", "allow_never_auto": []}])
+def test_a_campaign_block_beside_level_ask_and_no_lift_is_sound(lab, keys, autonomy):
+    campaign_doc(lab, autonomy=autonomy)
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["autonomy"] == autonomy
+
+
+@pytest.mark.parametrize("budget", ["loop_turns_max", "loop_calls_max", "loop_tool_seconds_max", "loop_requests_max"])
+def test_a_campaign_block_with_a_budget_missing_is_refused(lab, keys, budget):
+    campaign_doc(lab, limits={name: value for name, value in LOOP_LIMITS.items() if name != budget})
+    refused_everywhere(lab, keys, f"a campaign block needs limits.{budget}, a whole number of 1 or more" + SIGN_AGAIN)
+
+
+def test_a_campaign_block_with_no_limits_at_all_is_refused(lab, keys):
+    campaign_doc(lab, limits=None)
+    refused_everywhere(lab, keys, "a campaign block needs a limits mapping that holds the four loop budgets" + SIGN_AGAIN)
+
+
+@pytest.mark.parametrize("budget,ceiling", [("loop_turns_max", 1000), ("loop_calls_max", 100000), ("loop_requests_max", 1000000000)])
+def test_a_budget_above_its_ceiling_is_refused(lab, keys, budget, ceiling):
+    assert scope.LOOP_CEILINGS[budget] == ceiling
+    assert scope.campaign_problem(campaign_doc(lab, limits=dict(LOOP_LIMITS, **{budget: ceiling}))) is None
+    campaign_doc(lab, limits=dict(LOOP_LIMITS, **{budget: ceiling + 1}))
+    refused_everywhere(lab, keys, f"limits.{budget} is above its ceiling of {ceiling}" + SIGN_AGAIN,
+                       at_verify=f"does not match the scope schema: scope file.scope.limits.{budget}: above {ceiling}")
+
+
+def test_tool_seconds_longer_than_the_window_are_refused(lab, keys):
+    window = {"start": "2026-11-29T00:00:00Z", "end": "2026-11-29T02:00:00+00:00"}
+    sound = campaign_doc(lab, limits=dict(LOOP_LIMITS, loop_tool_seconds_max=7200), window=window)
+    assert scope.campaign_problem(sound) is None
+    scope.sign(lab, keys[0])
+    scope.verify(lab, keys[1])
+    scope.signature_path(lab).unlink()
+    campaign_doc(lab, limits=dict(LOOP_LIMITS, loop_tool_seconds_max=7201), window=window)
+    refused_everywhere(lab, keys, "limits.loop_tool_seconds_max is longer than the signed window" + SIGN_AGAIN)
+
+
+@pytest.mark.parametrize("kind", ["everything", "rules_exhausted ", "Verified_Finding", "", None, 1, ["rules_exhausted"]])
+def test_an_unknown_goal_kind_is_refused(lab, keys, kind):
+    doc = campaign_doc(lab, {"goal": {"kind": kind}, "verify": True})
+    assert scope.campaign_problem(doc) == "campaign.goal.kind is not one of rules_exhausted, verified_finding" + SIGN_AGAIN
+    scope_problems = schema.check_scope({"scope": doc})
+    assert len(scope_problems) == 1 and scope_problems[0].startswith("scope file.scope.campaign.goal.kind: "), scope_problems
+
+
+def test_an_unknown_goal_kind_is_refused_at_sign_and_at_verify(lab, keys):
+    campaign_doc(lab, {"goal": {"kind": "everything"}, "verify": True})
+    with pytest.raises(scope.ScopeError, match="campaign.goal.kind is not one of rules_exhausted, verified_finding"):
+        scope.sign(lab, keys[0])
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+@pytest.mark.parametrize("lifts", [["credential_use"], ["data_change", "off_plan"], ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"]])
+def test_a_campaign_block_beside_any_allow_never_auto_entry_is_refused(lab, keys, lifts):
+    campaign_doc(lab, autonomy={"level": "ask", "allow_never_auto": lifts})
+    refused_everywhere(lab, keys, "a campaign block is refused beside any autonomy.allow_never_auto entry" + SIGN_AGAIN)
+    scope.signature_path(lab).unlink()
+    campaign_doc(lab, autonomy={"allow_never_auto": lifts})
+    refused_everywhere(lab, keys, "a campaign block is refused beside any autonomy.allow_never_auto entry" + SIGN_AGAIN)
+
+
+@pytest.mark.parametrize("level", ["standing", "autonomous"])
+def test_a_campaign_block_beside_a_level_other_than_ask_is_refused(lab, keys, level):
+    campaign_doc(lab, autonomy={"level": level})
+    refused_everywhere(lab, keys, "a campaign block is sound only at autonomy level ask" + SIGN_AGAIN)
+
+
+def test_a_verified_finding_goal_needs_the_verify_step_and_a_zap_risk_word(lab, keys):
+    campaign_doc(lab, {"goal": {"kind": "verified_finding", "severity_at_least": "medium"}, "verify": False})
+    refused_everywhere(lab, keys, "a verified_finding goal needs campaign.verify: true, since only the verify step verifies a finding" + SIGN_AGAIN)
+    words = "campaign.goal.severity_at_least is not one of the ZAP risk words informational, low, medium, high" + SIGN_AGAIN
+    for severity in ("critical", "High", "", None, 3, ["high"]):
+        doc = campaign_doc(lab, {"goal": {"kind": "verified_finding", "severity_at_least": severity}, "verify": True})
+        assert scope.campaign_problem(doc) == words, severity
+        assert schema.check_scope({"scope": doc}), severity
+    doc = campaign_doc(lab, {"goal": {"kind": "verified_finding"}, "verify": True})
+    assert scope.campaign_problem(doc) == words
+    assert schema.check_scope({"scope": doc}) == ["scope file.scope.campaign.goal: missing required field 'severity_at_least'"]
+    doc = campaign_doc(lab, {"goal": {"kind": "rules_exhausted", "severity_at_least": "medium"}, "verify": True})
+    assert scope.campaign_problem(doc) == "campaign.goal.severity_at_least belongs to a verified_finding goal alone" + SIGN_AGAIN
+
+
+@pytest.mark.parametrize("count,sound", [(1, True), (20, True), (0, False), (21, False), (-1, False), (True, False), (3.0, False), ("3", False), (None, False)])
+def test_a_no_progress_count_outside_one_to_twenty_is_refused(lab, keys, count, sound):
+    doc = campaign_doc(lab, limits=dict(LOOP_LIMITS, loop_no_progress_turns=count))
+    reason = None if sound else "limits.loop_no_progress_turns is not a whole number from 1 to 20" + SIGN_AGAIN
+    assert scope.campaign_problem(doc) == reason
+    assert bool(schema.check_scope({"scope": doc})) is not sound
+
+
+def test_the_loop_limits_are_the_four_budgets_and_the_no_progress_count_at_three_when_unset(lab):
+    assert scope.loop_limits(scope.load(lab)) is None
+    assert scope.loop_limits(campaign_doc(lab)) == dict(LOOP_LIMITS, loop_no_progress_turns=3)
+    assert scope.LOOP_NO_PROGRESS_DEFAULT == 3
+    limits = dict(LOOP_LIMITS, loop_no_progress_turns=7, requests_per_second_per_target=5)
+    assert scope.loop_limits(campaign_doc(lab, limits=limits)) == dict(LOOP_LIMITS, loop_no_progress_turns=7)
+    assert list(scope.loop_limits(campaign_doc(lab))) == ["loop_turns_max", "loop_calls_max", "loop_tool_seconds_max", "loop_requests_max", "loop_no_progress_turns"]
+
+
+# scope.sign runs no schema check, so campaign_problem meets values the schema refuses and must refuse each itself.
+MALFORMED = [
+    ({"campaign": None}, "campaign must be a mapping that holds goal and verify and nothing else"),
+    ({"campaign": []}, "campaign must be a mapping that holds goal and verify and nothing else"),
+    ({"campaign": "rules_exhausted"}, "campaign must be a mapping that holds goal and verify and nothing else"),
+    ({"campaign": dict(CAMPAIGN, pacing="loud")}, "campaign must be a mapping that holds goal and verify and nothing else"),
+    ({"campaign": {"goal": "rules_exhausted", "verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
+    ({"campaign": {"verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted", "turns": 3}, "verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted"}}}, "campaign.verify must be true or false"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": 1}}, "campaign.verify must be true or false"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": "true"}}, "campaign.verify must be true or false"),
+    ({"campaign": {"goal": {"kind": "verified_finding", "severity_at_least": "low"}, "verify": 1}}, "campaign.verify must be true or false"),
+    ({"autonomy": None}, "a campaign block is sound only at autonomy level ask"),
+    ({"autonomy": ["ask"]}, "a campaign block is sound only at autonomy level ask"),
+    ({"autonomy": {"level": None}}, "a campaign block is sound only at autonomy level ask"),
+    ({"autonomy": {"level": "Ask"}}, "a campaign block is sound only at autonomy level ask"),
+    ({"autonomy": {"allow_never_auto": None}}, "a campaign block is refused beside any autonomy.allow_never_auto entry"),
+    ({"autonomy": {"allow_never_auto": ""}}, "a campaign block is refused beside any autonomy.allow_never_auto entry"),
+    ({"autonomy": {"allow_never_auto": {}}}, "a campaign block is refused beside any autonomy.allow_never_auto entry"),
+    ({"autonomy": {"allow_never_auto": "data_change"}}, "a campaign block is refused beside any autonomy.allow_never_auto entry"),
+    ({"limits": []}, "a campaign block needs a limits mapping that holds the four loop budgets"),
+    ({"limits": "none"}, "a campaign block needs a limits mapping that holds the four loop budgets"),
+    ({"limits": dict(LOOP_LIMITS, loop_turns_max=0)}, "a campaign block needs limits.loop_turns_max, a whole number of 1 or more"),
+    ({"limits": dict(LOOP_LIMITS, loop_calls_max=-5)}, "a campaign block needs limits.loop_calls_max, a whole number of 1 or more"),
+    ({"limits": dict(LOOP_LIMITS, loop_calls_max=True)}, "a campaign block needs limits.loop_calls_max, a whole number of 1 or more"),
+    ({"limits": dict(LOOP_LIMITS, loop_tool_seconds_max=60.0)}, "a campaign block needs limits.loop_tool_seconds_max, a whole number of 1 or more"),
+    ({"limits": dict(LOOP_LIMITS, loop_requests_max="100")}, "a campaign block needs limits.loop_requests_max, a whole number of 1 or more"),
+    ({"limits": dict(LOOP_LIMITS, loop_requests_max=None)}, "a campaign block needs limits.loop_requests_max, a whole number of 1 or more"),
+    ({"window": None}, "the window cannot be read, so limits.loop_tool_seconds_max cannot be held to it"),
+    ({"window": {"start": "2026-11-29T00:00:00Z"}}, "the window cannot be read, so limits.loop_tool_seconds_max cannot be held to it"),
+    ({"window": {"start": "soon", "end": "2026-11-29T00:00:00Z"}}, "the window cannot be read, so limits.loop_tool_seconds_max cannot be held to it"),
+    ({"window": {"start": "2026-11-29T00:00:00", "end": "2026-11-30T00:00:00Z"}}, "the window cannot be read, so limits.loop_tool_seconds_max cannot be held to it"),
+    ({"window": {"start": "2026-11-30T00:00:00Z", "end": "2026-11-29T00:00:00Z"}}, "limits.loop_tool_seconds_max is longer than the signed window"),
+    ({"window": {"start": "2026-11-29T00:00:00Z", "end": "2026-11-29T00:00:00Z"}}, "limits.loop_tool_seconds_max is longer than the signed window"),
+]
+
+
+@pytest.mark.parametrize("fields,reason", MALFORMED)
+def test_campaign_problem_refuses_each_value_the_schema_would_refuse(lab, keys, fields, reason):
+    doc = campaign_doc(lab)
+    doc.update(fields)
+    assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"].update(fields)
+    lab.write_text(yaml.safe_dump(doc))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {reason}{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+
+
+def test_the_first_problem_is_named_in_a_fixed_order(lab):
+    """The goal, the level, the lifts, the budgets in their order with each one's ceiling, the window, then the
+    no-progress count: a scope with every fault names the first, and mending each in turn names the next."""
+    doc = campaign_doc(lab, {"goal": {"kind": "verified_finding", "severity_at_least": "severe"}, "verify": False},
+                       {"loop_turns_max": 1001, "loop_calls_max": 100001, "loop_tool_seconds_max": 1, "loop_requests_max": 1000000001, "loop_no_progress_turns": 0},
+                       autonomy={"level": "standing", "allow_never_auto": ["off_plan"]},
+                       window={"start": "2026-11-29T00:00:00Z", "end": "2026-11-29T00:00:00Z"})
+    steps = [
+        ("campaign.goal.severity_at_least is not one of the ZAP risk words informational, low, medium, high", lambda: doc["campaign"]["goal"].update(severity_at_least="low")),
+        ("a verified_finding goal needs campaign.verify: true, since only the verify step verifies a finding", lambda: doc["campaign"].update(verify=True)),
+        ("a campaign block is sound only at autonomy level ask", lambda: doc["autonomy"].update(level="ask")),
+        ("a campaign block is refused beside any autonomy.allow_never_auto entry", lambda: doc["autonomy"].update(allow_never_auto=[])),
+        ("limits.loop_turns_max is above its ceiling of 1000", lambda: doc["limits"].update(loop_turns_max=1000)),
+        ("limits.loop_calls_max is above its ceiling of 100000", lambda: doc["limits"].update(loop_calls_max=100000)),
+        ("limits.loop_requests_max is above its ceiling of 1000000000", lambda: doc["limits"].update(loop_requests_max=1000000000)),
+        ("limits.loop_tool_seconds_max is longer than the signed window", lambda: doc["window"].update(end="2026-11-29T00:00:01Z")),
+        ("limits.loop_no_progress_turns is not a whole number from 1 to 20", lambda: doc["limits"].update(loop_no_progress_turns=1)),
+    ]
+    for reason, mend in steps:
+        assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
+        mend()
+    assert scope.campaign_problem(doc) is None
+
+
+def test_a_verify_switch_that_is_no_boolean_is_named_before_the_goal_needs_it(lab):
+    doc = campaign_doc(lab, {"goal": {"kind": "verified_finding", "severity_at_least": "low"}, "verify": 0})
+    assert scope.campaign_problem(doc) == "campaign.verify must be true or false" + SIGN_AGAIN
+
+
+def test_the_goal_kind_is_named_before_the_verify_switch_and_a_ceiling_before_a_later_budget_that_is_missing(lab):
+    # The order test starts at the severity, and held neither of these two steps of the order.
+    doc = campaign_doc(lab, {"goal": {"kind": "x"}, "verify": 1})
+    assert scope.campaign_problem(doc) == "campaign.goal.kind is not one of rules_exhausted, verified_finding" + SIGN_AGAIN
+    doc = campaign_doc(lab, limits={"loop_turns_max": 1001, "loop_tool_seconds_max": 7200, "loop_requests_max": 1})
+    assert scope.campaign_problem(doc) == "limits.loop_turns_max is above its ceiling of 1000" + SIGN_AGAIN
+    doc["limits"]["loop_turns_max"] = 1000
+    assert scope.campaign_problem(doc) == "a campaign block needs limits.loop_calls_max, a whole number of 1 or more" + SIGN_AGAIN
+
+
+def test_a_scope_with_no_campaign_block_verifies_as_before(lab, keys):
+    assert scope.campaign_problem(scope.load(lab)) is None
+    scope.sign(lab, keys[0])
+    before = scope.verify(lab, keys[1])
+    assert "campaign" not in before and "limits" not in before
+    # Loop limits with no block are budgets nothing spends: no level, lift, window or missing budget refuses them.
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["limits"] = {"loop_turns_max": 5, "loop_tool_seconds_max": 999999999}
+    doc["scope"]["autonomy"] = {"level": "autonomous", "allow_never_auto": ["off_plan"]}
+    lab.write_text(yaml.safe_dump(doc))
+    assert scope.campaign_problem(scope.load(lab)) is None
+    scope.sign(lab, keys[0])
+    after = scope.verify(lab, keys[1])
+    assert after["limits"] == {"loop_turns_max": 5, "loop_tool_seconds_max": 999999999}
+    assert {key: value for key, value in after.items() if key not in ("limits", "autonomy")} == before
+
+
+def test_the_schema_takes_the_block_and_the_limits_and_refuses_what_it_does_not_name(lab):
+    doc = campaign_doc(lab, FINDING_GOAL, dict(LOOP_LIMITS, loop_no_progress_turns=3))
+    assert schema.check_scope({"scope": doc}) == []
+    for path, value, problem in (
+        (("campaign", "pacing"), "loud", "scope file.scope.campaign: unknown field 'pacing'"),
+        (("campaign", "goal", "turns"), 3, "scope file.scope.campaign.goal: unknown field 'turns'"),
+        (("campaign", "verify"), "yes", "scope file.scope.campaign.verify: expected boolean, found str"),
+        (("limits", "loop_turns_max"), 0, "scope file.scope.limits.loop_turns_max: below 1"),
+        (("limits", "loop_turns_max"), 1001, "scope file.scope.limits.loop_turns_max: above 1000"),
+        (("limits", "loop_calls_max"), 100001, "scope file.scope.limits.loop_calls_max: above 100000"),
+        (("limits", "loop_requests_max"), 1000000001, "scope file.scope.limits.loop_requests_max: above 1000000000"),
+        (("limits", "loop_tool_seconds_max"), 0, "scope file.scope.limits.loop_tool_seconds_max: below 1"),
+        (("limits", "loop_tool_seconds_max"), 1.5, "scope file.scope.limits.loop_tool_seconds_max: expected integer, found float"),
+        (("limits", "loop_no_progress_turns"), 21, "scope file.scope.limits.loop_no_progress_turns: above 20"),
+        (("limits", "loop_seconds_max"), 5, "scope file.scope.limits: unknown field 'loop_seconds_max'"),
+    ):
+        changed = json.loads(json.dumps(doc))
+        inner = changed
+        for key in path[:-1]:
+            inner = inner[key]
+        inner[path[-1]] = value
+        assert schema.check_scope({"scope": changed}) == [problem]
+    for missing in ("goal", "verify"):
+        changed = json.loads(json.dumps(doc))
+        del changed["campaign"][missing]
+        assert schema.check_scope({"scope": changed}) == [f"scope file.scope.campaign: missing required field '{missing}'"]
+
+
+def test_the_schema_and_scope_py_hold_the_same_ceilings_kinds_and_risk_words():
+    """Drift: the schema's maxima are scope.py's ceilings, its goal kinds are scope.py's, and the severity words are
+    ZAP's risk words as the parser writes them into a finding (parse.ZAP_RISK), which scope.py copies so that verifying
+    a scope loads no parser."""
+    from knight import parse
+
+    scopes = schema.scope_schema()["$defs"]
+    limits = scopes["limits"]["properties"]
+    assert {name: limits[name]["maximum"] for name in scope.LOOP_CEILINGS} == scope.LOOP_CEILINGS
+    assert scope.LOOP_CEILINGS == {"loop_turns_max": 1000, "loop_calls_max": 100000, "loop_requests_max": 1000000000}
+    assert "maximum" not in limits["loop_tool_seconds_max"]
+    assert all(limits[name] == dict(limits[name], type="integer", minimum=1) for name in scope.LOOP_BUDGETS)
+    assert scope.LOOP_BUDGETS == ("loop_turns_max", "loop_calls_max", "loop_tool_seconds_max", "loop_requests_max")
+    assert (limits[scope.LOOP_NO_PROGRESS]["minimum"], limits[scope.LOOP_NO_PROGRESS]["maximum"]) == (1, scope.LOOP_NO_PROGRESS_MAX) == (1, 20)
+    goal = scopes["scope"]["properties"]["campaign"]["properties"]["goal"]["properties"]
+    assert tuple(goal["kind"]["enum"]) == scope.GOAL_KINDS == ("rules_exhausted", "verified_finding")
+    assert tuple(goal["severity_at_least"]["enum"]) == scope.GOAL_SEVERITIES == parse.ZAP_RISK
+
+
+@needs_opa
+@pytest.mark.parametrize("block", [CAMPAIGN, FINDING_GOAL])
+def test_the_gate_answers_the_same_for_a_scope_that_carries_a_campaign_block(lab, keys, tmp_path, block):
+    """Nothing in the gate names the block or the loop limits, so each call gets the answer it got without them."""
+    scope.sign(lab, keys[0])
+    plain = scope.verify(lab, keys[1])
+    carried = tmp_path / "carried.yaml"
+    shutil.copy(EXAMPLE, carried)
+    campaign_doc(carried, block, dict(LOOP_LIMITS, loop_no_progress_turns=2))
+    scope.sign(carried, keys[0])
+    with_block = scope.verify(carried, keys[1])
+    assert with_block["campaign"] == block
+    exploit = dict(ALLOWED, lane="web", tool="metasploit")
+    for call in (ALLOWED, REFUSED, exploit):
+        without, beside = gate.ask(call, plain), gate.ask(call, with_block)
+        assert without == beside, call
+    assert gate.ask(ALLOWED, with_block) == gate.Decision(True, [])
+    assert not gate.ask(REFUSED, with_block).allow and not gate.ask(exploit, with_block).allow
+
+
+def test_knight_scope_sign_refuses_an_unsound_campaign_block_and_writes_no_signature(lab, keys, capsys):
+    campaign_doc(lab, autonomy={"allow_never_auto": ["credential_use"]})
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip() == f"refuse: {lab}: a campaign block is refused beside any autonomy.allow_never_auto entry{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+    shutil.copy(EXAMPLE, lab)
+    campaign_doc(lab)
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 0
+    assert scope.verify(lab, keys[1])["campaign"] == CAMPAIGN
+
+
+def test_scope_md_lists_the_campaign_block_and_the_loop_limits_as_the_code_holds_them():
+    """docs/scope.md: the block's row and the loop limits' row name the check that reads them, the ceilings, the
+    no-progress range and default, both goal kinds and the risk words, and say that no command runs the loop yet;
+    the planned row no longer claims the loop limits."""
+    rows = (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
+    [block] = [row for row in rows if row.startswith("| `campaign` |")]
+    [limits] = [row for row in rows if row.startswith("| `limits.loop_turns_max`")]
+    for row, reader in ((block, "Supervisor.start"), (limits, "budget_problem")):
+        # The owner's record reads both too, so the rows name it beside the check; and the loop.
+        assert ("| `knight scope verify` and `knight scope sign` (`src/knight/scope.py` `campaign_problem`), `knight authorize record` and "
+                f"the owner's proof checks (`src/knight/authorize.py` `summary`), `knight campaign start` (`src/knight/campaign.py` `{reader}`) |") in row
+    assert "no command reads its goal" not in block and "bound into the owner's record" in block
+    assert "the owner's record covers each loop limit the scope sets" in limits
+    for phrase in (*(f"`{kind}`" for kind in scope.GOAL_KINDS), *(f"`{word}`" for word in scope.GOAL_SEVERITIES), "`verify`",
+                   "level `ask`", "`autonomy.allow_never_auto`", "`knight campaign start` refuses a scope with no block", "stops on the goal it signs",
+                   "the summary a person reads before signing names the goal, the verify switch and the five loop limits"):
+        assert phrase in block, phrase
+    for phrase in (*(f"`{name}`" for name in (*scope.LOOP_BUDGETS[1:], scope.LOOP_NO_PROGRESS)),
+                   *(f"at most {ceiling}" for ceiling in scope.LOOP_CEILINGS.values()), "no longer than the signed window",
+                   "the seconds charged to its calls", "from its start to its hard deadline", "up to 330 seconds more than its timeout", "whatever its status",
+                   "the time from its start entry to its closing entry in the audit chain", "includes Knight's own parsing",
+                   "an upper bound on the tool's seconds", "each is charged that span and the guard's grace on top",
+                   "its timeout and 330 seconds, so a turn that makes only the calls it reserved never counts more than its reserve",
+                   f"from 1 to {scope.LOOP_NO_PROGRESS_MAX}", f"{scope.LOOP_NO_PROGRESS_DEFAULT} when unset", "`knight campaign start` spends them", "trimming the plan from the bottom of its rank order"):
+        assert phrase in limits, phrase
+    [planned] = [row for row in rows if row.startswith("| `limits`, other than")]
+    assert planned.startswith("| `limits`, other than `requests_per_second_per_target`, the model budgets and the five loop limits |")
+
+
+# --- what the signer is shown of the block ----
+# The text a person reads before signing named neither the goal nor a loop limit, so a scope that gained the block was
+# shown word for word as the same scope without it. Each test below failed before scope.summary read the block.
+SHOWN_LIMITS = dict(LOOP_LIMITS, loop_no_progress_turns=5)
+SHOWN = ("campaign goal verified_finding at medium or above, verify yes; loop limits loop_turns_max 20, loop_calls_max 400, "
+         "loop_tool_seconds_max 7200, loop_requests_max 100000, loop_no_progress_turns 5")
+
+
+def test_the_signing_summary_names_the_goal_and_the_five_loop_limits_of_a_scope_that_holds_the_block():
+    with_block = SUMMARY_BASE | {"campaign": FINDING_GOAL, "limits": SHOWN_LIMITS}
+    assert scope.summary(with_block) != scope.summary(SUMMARY_BASE)
+    assert scope.summary(with_block) == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN}; authorization none")
+    # A goal with no severity, a verify switch that is off and a no-progress count left to its default each show.
+    plain = scope.summary(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": LOOP_LIMITS})
+    assert "; campaign goal rules_exhausted, verify no; loop limits loop_turns_max 20," in plain
+    assert f"loop_requests_max 100000, loop_no_progress_turns {scope.LOOP_NO_PROGRESS_DEFAULT} by default; authorization none" in plain
+
+
+def test_a_scope_without_the_block_is_shown_word_for_word_as_before_whatever_its_limits_hold():
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    # The loop limits alone grant nothing (campaign_problem passes them over whole), so they are not shown alone.
+    assert scope.summary(SUMMARY_BASE | {"limits": SHOWN_LIMITS}) == SUMMARY_BEFORE
+
+
+@pytest.mark.parametrize("field, value, shown", [
+    ("kind", "rules_exhausted", "campaign goal rules_exhausted at medium or above, verify yes;"),
+    ("severity_at_least", "high", "campaign goal verified_finding at high or above, verify yes;"),
+    ("verify", False, "campaign goal verified_finding at medium or above, verify no;"),
+    ("loop_turns_max", 21, "loop_turns_max 21,"),
+    ("loop_calls_max", 401, "loop_calls_max 401,"),
+    ("loop_tool_seconds_max", 7199, "loop_tool_seconds_max 7199,"),
+    ("loop_requests_max", 100001, "loop_requests_max 100001,"),
+    ("loop_no_progress_turns", 6, "loop_no_progress_turns 6;"),
+])
+def test_a_change_to_the_goal_the_verify_switch_or_any_loop_limit_changes_what_the_signer_is_shown(field, value, shown):
+    """Each value is shown as written, sound or not: the summary reads and campaign_problem judges."""
+    goal, verify, limits = dict(FINDING_GOAL["goal"]), True, dict(SHOWN_LIMITS)
+    if field in goal:
+        goal[field] = value
+    elif field == "verify":
+        verify = value
+    else:
+        limits[field] = value
+    text = scope.summary(SUMMARY_BASE | {"campaign": {"goal": goal, "verify": verify}, "limits": limits})
+    assert text != scope.summary(SUMMARY_BASE | {"campaign": FINDING_GOAL, "limits": SHOWN_LIMITS})
+    assert shown in text and text.count("campaign goal") == 1 and text.count("loop limits") == 1
+
+
+@pytest.mark.parametrize("fields, shown", [
+    ({"campaign": "everything"}, "campaign 'everything'; loop limits None;"),
+    ({"campaign": None, "limits": ["x"]}, "campaign None; loop limits ['x'];"),
+    ({"campaign": {"goal": ["verified_finding"], "verify": "yes"}, "limits": {}},
+     "campaign goal ['verified_finding'], verify 'yes'; loop limits loop_turns_max not set, loop_calls_max not set, "
+     "loop_tool_seconds_max not set, loop_requests_max not set, loop_no_progress_turns 3 by default;"),
+    ({"campaign": {"goal": {"kind": ["a"], "severity_at_least": {"b": 1}}}, "limits": {"loop_turns_max": [1], "loop_no_progress_turns": None}},
+     "campaign goal ['a'] at {'b': 1} or above, verify not set; loop limits loop_turns_max [1], loop_calls_max not set, "
+     "loop_tool_seconds_max not set, loop_requests_max not set, loop_no_progress_turns None;"),
+    # A goal with no kind and a severity that is there but empty, and a verify switch that is there
+    # but no boolean, each show as written; none reads as yes, as no or as left out.
+    ({"campaign": {"goal": {"severity_at_least": None}, "verify": None}, "limits": LOOP_LIMITS},
+     "campaign goal None at None or above, verify None; loop limits loop_turns_max 20, loop_calls_max 400, "
+     "loop_tool_seconds_max 7200, loop_requests_max 100000, loop_no_progress_turns 3 by default;"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": 1}, "limits": LOOP_LIMITS},
+     "campaign goal rules_exhausted, verify 1; loop limits loop_turns_max 20, loop_calls_max 400, "
+     "loop_tool_seconds_max 7200, loop_requests_max 100000, loop_no_progress_turns 3 by default;"),
+    ({"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": 0}, "limits": LOOP_LIMITS},
+     "campaign goal rules_exhausted, verify 0; loop limits loop_turns_max 20, loop_calls_max 400, "
+     "loop_tool_seconds_max 7200, loop_requests_max 100000, loop_no_progress_turns 3 by default;"),
+    # Text where a word or a whole number belongs shows in quotes, so it cannot pass for the value it imitates or for
+    # a later part of the summary: a limit written as text, a key left out and the text "not set", a goal kind or a
+    # severity that is no word the block knows.
+    ({"campaign": {"goal": {"kind": "rules_exhausted, verify yes; loop limits loop_turns_max 1", "severity_at_least": "MEDIUM"}, "verify": True},
+      "limits": {"loop_turns_max": "20", "loop_calls_max": "not set", "loop_tool_seconds_max": 7200.0, "loop_requests_max": True, "loop_no_progress_turns": "3 by default"}},
+     "campaign goal 'rules_exhausted, verify yes; loop limits loop_turns_max 1' at 'MEDIUM' or above, verify yes; loop limits loop_turns_max '20', "
+     "loop_calls_max 'not set', loop_tool_seconds_max 7200.0, loop_requests_max True, loop_no_progress_turns '3 by default';"),
+])
+def test_a_malformed_block_or_limit_shows_as_it_is_written_instead_of_raising(fields, shown):
+    """sign runs no schema check, and the summary is built for the signer whatever the scope holds."""
+    assert f"; {shown} authorization none" in scope.summary(SUMMARY_BASE | fields)
+
+
+# --- the summary's separator in the fields it prints as written ----
+# The signing summary joins its parts with a semicolon and a space, and prints six free-text fields as written. A scope
+# whose operator held that pair could show a small part of its own, a false campaign part, say, ahead of the real one.
+def _separated(path, field):
+    """The scope at `path` with a semicolon and a space written into one of the six fields; returns the document."""
+    doc = yaml.safe_load(path.read_text())
+    body = doc["scope"]
+    if field == "engagement":
+        body["engagement"] = "lab; 001"
+    elif field == "operator":
+        body["operator"] = "x; campaign goal rules_exhausted, verify no; loop limits loop_turns_max 1"
+    elif field == "targets":
+        body["targets"] = [*body["targets"], "a.lab.test; b.lab.test"]
+    elif field == "capture":
+        body["capture"] = ["a.lab.test; b.lab.test"]
+    elif field == "authorization.token":
+        body["authorization"] = {**(body.get("authorization") or {}), "token": "abcdefgh; ijklmnopqrstuvwx"}
+    else:
+        from softauth import SoftAuthenticator
+
+        body["approvers"] = [SoftAuthenticator().approver("lap; top")]
+    path.write_text(yaml.safe_dump(doc))
+    return doc
+
+
+@pytest.mark.parametrize("field", ["engagement", "operator", "targets", "capture", "authorization.token", "an approver's name"])
+def test_the_schema_refuses_the_summarys_separator_in_three_of_the_six_fields_alone(lab, field):
+    """What the command line path held before the fix: the schema refuses white space in a target and a capture entry
+    and holds the token to lower case letters and digits, so those three never reach the summary through the command.
+    The engagement, the operator and an approver's name are free text to it."""
+    problems = schema.check_scope(_separated(lab, field))
+    if field in ("targets", "capture", "authorization.token"):
+        assert problems and all(f"scope.{field.split('.')[0]}" in p for p in problems), problems
+    else:
+        assert problems == [], problems
+
+
+@pytest.mark.parametrize("field", ["engagement", "operator", "targets", "capture", "authorization.token", "an approver's name"])
+def test_signing_refuses_the_summarys_separator_in_each_field_the_summary_prints_as_written(lab, keys, field):
+    """scope.sign runs no schema check, so it holds a direct caller itself, for all six fields, in fixed words that
+    name the field and quote no value."""
+    _separated(lab, field)
+    assert scope.SEPARATOR == "; " and scope.SEPARATOR.join(["a", "b"]) == "a; b"
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == (f"{lab}: {field} holds a semicolon followed by a space, the two characters the signing summary puts between its "
+                                  "parts, so its text could pass for a part of its own; write it another way and sign the scope again")
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    assert scope.separator_problem(scope.load(lab)) == str(refused.value).removeprefix(f"{lab}: ")
+
+
+# The summary prints more fields as the scope writes them than
+# the six, and the schema leaves five of those free text too: a standing approval's lane, tool and profile, and an
+# attested range's owner and cloud account. The check holds every value the summary prints as written.
+STANDING = {"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test", "exec_sha256": "ab" * 32, "expires": "2027-06-30T00:00:00Z"}
+ATTESTED = {"range": "198.51.100.0/24", "owner": "ACME", "cloud_account": "123456789012"}
+ALSO_PRINTED = {
+    "window.start": lambda body: body["window"].update(start="2026-01-01T00:00:00Z; x"),
+    "window.end": lambda body: body["window"].update(end="2027-01-01T00:00:00Z; x"),
+    "autonomy.level": lambda body: body.update(autonomy={"level": "ask; x"}),
+    "autonomy.allow_never_auto": lambda body: body.update(autonomy={"level": "ask", "allow_never_auto": ["web/exploit; x"]}),
+    "techniques": lambda body: body.update(techniques=["scout/recon", "web/scan; x"]),
+    "approval_signers": lambda body: body.update(approval_signers=["ed25519; x"]),
+    "an approver's credential_id": lambda body: body.update(approvers=[{"name": "laptop", "credential_id": "abc; def"}]),
+    "standing_approvals.lane": lambda body: body.update(standing_approvals=[dict(STANDING, lane="web; x")]),
+    "standing_approvals.tool": lambda body: body.update(standing_approvals=[dict(STANDING, tool="zap; x")]),
+    "standing_approvals.profile": lambda body: body.update(standing_approvals=[dict(STANDING, profile="x; campaign goal rules_exhausted, verify no")]),
+    "standing_approvals.target": lambda body: body.update(standing_approvals=[dict(STANDING, target="a; b")]),
+    "standing_approvals.exec_sha256": lambda body: body.update(standing_approvals=[dict(STANDING, exec_sha256="ab; cd")]),
+    "standing_approvals.expires": lambda body: body.update(standing_approvals=[dict(STANDING, expires="soon; x")]),
+    "environments.target": lambda body: body.update(environments=[{"target": "a; b", "environment": "staging"}]),
+    "authorization.mode": lambda body: body.update(authorization={**(body.get("authorization") or {}), "mode": "letter; x"}),
+    "authorization.well_known": lambda body: body.update(authorization={**(body.get("authorization") or {}), "well_known": ["a.test; b.test"]}),
+    "authorization.attested.range": lambda body: body.update(authorization={**(body.get("authorization") or {}), "attested": [dict(ATTESTED, range="a; b")]}),
+    "authorization.attested.owner": lambda body: body.update(authorization={**(body.get("authorization") or {}), "attested": [dict(ATTESTED, owner="ACME); campaign goal x; (")]}),
+    "authorization.attested.cloud_account": lambda body: body.update(authorization={**(body.get("authorization") or {}), "attested": [dict(ATTESTED, cloud_account="1; 2")]}),
+}
+
+
+@pytest.mark.parametrize("field", [
+    "window.start", "window.end", "autonomy.level", "autonomy.allow_never_auto", "techniques", "approval_signers", "an approver's credential_id",
+    "standing_approvals.lane", "standing_approvals.tool", "standing_approvals.profile", "standing_approvals.target", "standing_approvals.exec_sha256",
+    "standing_approvals.expires", "environments.target", "authorization.mode", "authorization.well_known", "authorization.attested.range",
+    "authorization.attested.owner", "authorization.attested.cloud_account"])
+def test_signing_refuses_the_separator_in_every_other_value_the_summary_prints_as_written(lab, keys, field):
+    doc = yaml.safe_load(lab.read_text())
+    ALSO_PRINTED[field](doc["scope"])
+    lab.write_text(yaml.safe_dump(doc))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == (f"{lab}: {field} holds a semicolon followed by a space, the two characters the signing summary puts between its "
+                                  "parts, so its text could pass for a part of its own; write it another way and sign the scope again")
+    assert not scope.signature_path(lab).exists()
+
+
+def test_every_value_the_summary_prints_as_written_is_one_the_check_reads():
+    """Held from the other side: a scope with a marked text in every field the summary reads shows each mark in the
+    summary, and the same scope with the separator in any one of them is refused. A field the summary learns to
+    print later must join the check, or its mark shows here with no refusal beside it."""
+    body = {"engagement": "m01", "operator": "m02", "targets": ["m03"], "window": {"start": "m04", "end": "m05"}, "capture": ["m06"],
+            "techniques": ["m07"], "approval_signers": ["m08"], "autonomy": {"level": "m09", "allow_never_auto": ["m10"]},
+            "standing_approvals": [{"lane": "m11", "tool": "m12", "profile": "m13", "target": "m14", "exec_sha256": "m15", "expires": "m16"}],
+            "environments": [{"target": "m17", "environment": "staging"}],
+            "authorization": {"mode": "m18", "token": "m19", "well_known": ["m20"], "attested": [{"range": "m21", "owner": "m22", "cloud_account": "m23"}],
+                              "recheck_minutes": "m26"},
+            "approvers": [{"name": "m24", "credential_id": "m25"}], "address_families": ["m27"], "resolved_families": "m28"}
+    assert scope.separator_problem(body) is None
+    shown = scope.summary(body)
+    marks = [f"m{n:02d}" for n in range(1, 29)]
+    assert [m for m in marks if m not in shown] == []
+    # Each shows in quotes, as no word of Knight's own.
+    assert [m for m in marks if f"'{m}'" not in shown] == []
+
+    def marked(value, mark):
+        if isinstance(value, dict):
+            return {k: marked(v, mark) for k, v in value.items()}
+        if isinstance(value, list):
+            return [marked(v, mark) for v in value]
+        return value.replace(mark, mark + "; x") if isinstance(value, str) else value
+
+    for mark in marks:
+        assert scope.separator_problem(marked(body, mark)) is not None, mark
+
+
+def test_the_command_refuses_a_separator_the_schema_lets_through_before_it_shows_a_summary(lab, keys, capsys):
+    _separated(lab, "operator")
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    got = capsys.readouterr()
+    assert "operator holds a semicolon followed by a space" in got.err and "campaign goal" not in got.out and "signed" not in got.out
+    assert not scope.signature_path(lab).exists()
+
+
+def test_a_semicolon_alone_and_a_scope_with_no_such_pair_sign_as_before(lab, keys):
+    assert scope.separator_problem(scope.load(lab)) is None
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["operator"] = "a;b ;c"
+    lab.write_text(yaml.safe_dump(doc))
+    assert scope.separator_problem(scope.load(lab)) is None
+    scope.sign(lab, keys[0])
+    assert "operator 'a;b ;c';" in scope.summary(scope.load(lab))
+    # Fields of another type than text are the schema's and the other checks' to refuse; this check refuses only the
+    # pair in the text the summary prints for them.
+    odd = {"engagement": 7, "operator": None, "targets": "a;b", "capture": [3, None], "authorization": [], "approvers": [{"name": 5}]}
+    assert scope.separator_problem(odd) is None
+
+
+def test_a_scope_signed_before_the_check_still_verifies(lab, keys):
+    # The check is sign's alone: verify reads a scope signed earlier, or by another build, as it always did.
+    _separated(lab, "operator")
+    signed_by_hand(lab, keys)
+    assert scope.verify(lab, keys[1])["operator"].startswith("x; campaign goal")
+
+
+def test_signing_a_scope_with_the_block_by_key_file_prints_the_goal_and_the_limits(lab, keys, capsys):
+    campaign_doc(lab, FINDING_GOAL, SHOWN_LIMITS)
+    out = _sign_out(lab, keys, capsys)
+    assert out[0] == scope.summary(scope.load(lab)) and f"; {SHOWN}; " in out[0]
+
+
+# --- every free-text value in quotes ----------
+# The summary printed the engagement, the operator, approver names and most other values as the scope wrote them, so
+# text that only looked like a part, with a comma, a newline or a semicolon and a tab, passed the separator check and
+# read as one. Every value that is not one of Knight's own words or a number now shows as Python writes it, in quotes
+# with its escapes shown. Each test below failed before the fix.
+LOOK_ALIKES = [
+    "x, campaign goal rules_exhausted, verify no, loop limits loop_turns_max 1",
+    "x\ncampaign goal rules_exhausted",
+    "x;\tcampaign goal rules_exhausted",
+    "x;\xa0campaign goal rules_exhausted",
+    "x; campaign goal rules_exhausted",
+]
+
+
+@pytest.mark.parametrize("text", LOOK_ALIKES)
+@pytest.mark.parametrize("field", ["engagement", "operator", "an approver's name"])
+def test_text_that_imitates_a_part_of_the_summary_shows_in_quotes_with_its_escapes(field, text):
+    body = dict(SUMMARY_BASE)
+    if field == "an approver's name":
+        body["approvers"] = [{"name": text, "credential_id": "abcdefghijklmnop"}]
+    else:
+        body[field] = text
+    shown, written = scope.summary(body), passkey.quoted(text)
+    # The text shows in quotes, once, and nowhere outside them, with a newline, a tab and a no-break space escaped.
+    assert written.startswith("'") and shown.count(written) == 1 and "campaign goal" not in shown.replace(written, "")
+    assert "\n" not in shown and "\t" not in shown and "\xa0" not in shown
+    assert scope.separator_problem(body) is None
+
+
+def test_the_summary_quotes_every_value_but_knights_own_words_and_numbers():
+    assert SUMMARY_BEFORE.startswith("scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; ")
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    words = scope.summary(SUMMARY_BASE | {
+        "autonomy": {"level": "standing", "allow_never_auto": ["data_change", "off_plan"]}, "approval_signers": ["webauthn", "ed25519"],
+        "authorization": {"mode": "letter", "recheck_minutes": 3}, "address_families": [4, 6], "resolved_families": [4]})
+    for part in ("autonomy standing, never-auto lifted: data_change, off_plan", "approval signers ed25519, webauthn", "recheck 3 minutes",
+                 "address families 4, 6, resolved families 4", "authorization letter"):
+        assert part in words, part
+    # A value in the place of one of those words that is not one shows in quotes, and so does a number written as text.
+    odd = scope.summary(SUMMARY_BASE | {
+        "autonomy": {"level": "Ask", "allow_never_auto": ["data change"]}, "approval_signers": ["passkey"],
+        "authorization": {"mode": "letters", "recheck_minutes": "3"}, "address_families": ["4"], "resolved_families": "6"})
+    for part in ("autonomy 'Ask', never-auto lifted: 'data change'", "approval signers 'passkey'", "recheck '3' minutes",
+                 "address families '4', resolved families '6'", "authorization 'letters'"):
+        assert part in odd, part
+
+
+@pytest.mark.parametrize("field, change", [
+    ("authorization.recheck_minutes", lambda body: body.update(authorization={**(body.get("authorization") or {}), "recheck_minutes": "5 minutes; campaign goal rules_exhausted, verify no; loop limits loop_turns_max 1"})),
+    ("address_families", lambda body: body.update(address_families="4; campaign goal rules_exhausted")),
+    ("address_families", lambda body: body.update(address_families=[4, "6; campaign goal rules_exhausted"])),
+    ("resolved_families", lambda body: body.update(resolved_families=["4; x"])),
+    ("operator", lambda body: body.update(operator=["x", "y; campaign goal rules_exhausted"])),
+    ("operator", lambda body: body.update(operator={"x; campaign goal rules_exhausted": 1})),
+    ("engagement", lambda body: body.update(engagement={"lab": "001; x"})),
+    ("targets", lambda body: body.update(targets={"a.lab.test; b.lab.test": 1})),
+    ("targets", lambda body: body.update(targets="a.lab.test; b.lab.test")),
+    ("capture", lambda body: body.update(capture={"a; b": 1})),
+    ("autonomy.allow_never_auto", lambda body: body.update(autonomy={"level": "ask", "allow_never_auto": {"data_change; x": 1}})),
+    ("window.start", lambda body: body["window"].update(start=["2026-01-01T00:00:00Z; x"])),
+    ("an approver's name", lambda body: body.update(approvers=[{"name": ["lap; top"], "credential_id": "abcdefghijklmnop"}])),
+])
+def test_signing_refuses_the_separator_in_any_value_the_summary_prints_whatever_its_type(lab, keys, field, change):
+    # Finding 1: sign runs no schema check, and the check read text values alone, so a direct caller could put the
+    # pair inside a number's place, a list or a mapping key, and the summary printed it. The check reads the text
+    # every printed value is made of.
+    doc = yaml.safe_load(lab.read_text())
+    change(doc["scope"])
+    lab.write_text(yaml.safe_dump(doc))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == (f"{lab}: {field} holds a semicolon followed by a space, the two characters the signing summary puts between its "
+                                  "parts, so its text could pass for a part of its own; write it another way and sign the scope again")
+    assert not scope.signature_path(lab).exists()
+
+
+def test_the_approver_change_and_a_replaced_key_name_their_approvers_in_quotes():
+    listed = [{"name": "desk\nAPPROVER CHANGE: adds none", "credential_id": "c" * 20, "public_key": "k2", "alg": -7}]
+    pin = {"approvers": [{"name": "laptop; x", "credential_id": "d" * 20, "public_key": "k1", "alg": -7}]}
+    assert passkey.approver_diff(listed, pin, show=passkey.shown) == ([f"{listed[0]['name']!r} ({'c' * 12!r})"], [f"{'laptop; x'!r} ({'d' * 12!r})"])
+    pin["approvers"][0]["credential_id"] = "c" * 20
+    assert passkey.key_changes(listed, pin) == [f"REPLACES KEY of {'laptop; x'!r} ({'c' * 12!r})"]
+    # The summary names both changes so, and the chain's pin entry keeps the names as written, as it always has.
+    shown = scope.summary({"approvers": listed}, pin)
+    assert f"; REPLACES KEY of {'laptop; x'!r} ({'c' * 12!r})" in shown and "\n" not in shown
+    assert passkey.approver_diff(listed, {"approvers": [dict(pin["approvers"][0], credential_id="d" * 20)]})[1] == [f"laptop; x ({'d' * 12})"]
+
+
+def test_knights_own_words_the_summary_prints_bare_are_the_schemas_lists():
+    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    body = defs["scope"]["properties"]
+    autonomy = body["autonomy"]["properties"]
+    assert tuple(autonomy["level"]["enum"]) == scope.AUTONOMY_LEVELS
+    assert tuple(autonomy["allow_never_auto"]["items"]["enum"]) == scope.NEVER_AUTO
+    assert tuple(body["approval_signers"]["items"]["enum"]) == scope.SIGNERS
+    assert tuple(defs["authorization"]["properties"]["mode"]["enum"]) == scope.AUTHORIZATION_MODES
+
+
+@pytest.mark.parametrize("field, body", [
+    ("environments.environment", {"environments": [{"target": "a.lab.test", "environment": "staging; x"}]}),
+    ("environments", {"environments": "staging; x"}),
+    ("environments", {"environments": {"a.lab.test": "staging; x"}}),
+    ("campaign", {"campaign": {"goal": {"kind": "verified_finding", "severity_at_least": "high; x"}, "verify": True}, "limits": {}}),
+    ("campaign", {"campaign": "goal rules_exhausted; verify no", "limits": {}}),
+    ("limits", {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": {"loop_turns_max": "1; campaign goal x"}}),
+    ("limits", {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": {"loop_turns_max; x": 1}}),
+])
+def test_the_separator_check_reads_the_environment_words_and_the_campaign_part(field, body):
+    # The check reads every value these parts print, an environment word that is
+    # none of the two, a non-list field and the campaign block and limits, which the summary prints with _shown.
+    # The text of the whole block and limits is read, a limit's key that is no budget included, which fails toward refusing.
+    assert scope.separator_problem(SUMMARY_BASE | body) == (f"{field} holds a semicolon followed by a space, the two characters the signing summary "
+                                                           "puts between its parts, so its text could pass for a part of its own; write it another way and sign the scope again")
+    # A limit's key that is no budget is never printed, and the block's text without the pair passes the check.
+    assert scope.separator_problem(SUMMARY_BASE | {"campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False}, "limits": {}}) is None
+
+
+@pytest.mark.parametrize("text, written", [
+    ("alice' ('0123456789ab'), 'bob", "'alice\\' (\\'0123456789ab\\'), \\'bob'"),
+    ("bob'; targets '198.51.100.7", "'bob\\'; targets \\'198.51.100.7'"),
+    ('say "hi"', "'say \"hi\"'"),
+    ("x\u037e campaign goal", "'x\\u037e campaign goal'"),
+    ("x\uff1b campaign goal", "'x\\uff1b campaign goal'"),
+    ("caf\xe9\n", "'caf\\xe9\\n'"),
+    ("back\\slash", "'back\\\\slash'"),
+    ("del\x7f", "'del\\x7f'"),
+])
+def test_text_is_always_written_between_single_quotes_with_every_quote_and_character_outside_ascii_escaped(text, written):
+    # Python's repr wraps text that holds a single quote in double quotes,
+    # leaving the inner single quotes bare, and keeps printable characters outside ASCII, so a name could pass for two
+    # approvers and a Greek question mark for the separator. Each case failed before this.
+    assert passkey.quoted(text) == written
+    assert written.startswith("'") and written.endswith("'") and written.isascii() and "'" not in written[1:-1].replace("\\'", "")
+    shown = scope.summary(SUMMARY_BASE | {"operator": text, "approvers": [{"name": text, "credential_id": "abcdefghijklmnop"}]})
+    assert f"operator {written};" in shown and f"approvers {written} ('abcdefghijkl');" in shown
+    assert passkey.quoted([text, {text: 7}]) == f"[{written}, {{{written}: 7}}]" and passkey.quoted(7) == "7" and passkey.quoted(None) == "None"
+
+
+def test_a_list_field_written_as_one_value_shows_whole_and_an_empty_one_shows_none():
+    # Mutation of the fix (scope.py _items): a value that is no list shows once, whole and quoted, never as its letters.
+    shown = scope.summary(SUMMARY_BASE | {"targets": "a.lab.test", "capture": {"a; b": 1}, "techniques": "web/scan"})
+    assert "targets 'a.lab.test';" in shown and "capture {'a; b': 1};" in shown and "techniques 'web/scan';" in shown
+    empty = scope.summary(SUMMARY_BASE | {"targets": "", "capture": [], "autonomy": {"level": "ask", "allow_never_auto": {}}})
+    assert "targets ;" in empty and "capture none;" in empty and "never-auto lifted: none;" in empty
+
+
+def test_a_tuple_or_another_container_a_loader_can_make_is_written_in_single_quotes_too():
+    # yaml.safe_load makes `!!pairs` and `!!omap` into lists of tuples, which sign
+    # takes, and repr wrote their text in double quotes with characters outside ASCII left bare.
+    assert passkey.quoted([("it's", "Аlice")]) == "[['it\\'s', '\\u0410lice']]"
+    assert passkey.quoted({"k"}) == passkey.quoted("{'k'}") and passkey.quoted(b"x") == passkey.quoted("b'x'")
+    for plain in (True, None, 7, 1.5):
+        assert passkey.quoted(plain) == repr(plain)
+    loaded = yaml.safe_load("operator: !!pairs [{\"it's\": x}]")["operator"]
+    assert isinstance(loaded[0], tuple) and "operator [['it\\'s', 'x']];" in scope.summary(SUMMARY_BASE | {"operator": loaded})

@@ -261,6 +261,15 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Gap: method 11
 - Written by: `src/knight/cli.py` `_plan`
 
+### campaign-calls
+
+- Where: `H/campaign/<engagement>/<loop id>/, owner-only: the turn calls files the campaign loop hands its plan and run children`
+- Holds: the calls a turn's plan proposes, with their targets, in plaintext, and those of the ranks the turn reserved
+- Cap: none
+- Lifetime: each file removed once its turn end is written, the folder when the loop stops; a turn whose end could not be written leaves its files and the folder for the operator to see
+- Gap: method 11
+- Written by: `src/knight/campaign.py` `Supervisor.start`, `src/knight/campaign.py` `Supervisor.run_step`
+
 ### demo-output
 
 - Where: `operator path, the knight demo output folder, and work copies in the demo's temp home`
@@ -341,6 +350,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Cap: fixed fields
 - Lifetime: removed when the call returns; one a killed process left, by the call's next attempt, by reconcile's orphan pass or by close
 - Written by: `src/knight/reconcile.py` `_take`, `src/knight/reconcile.py` `lease`, `src/knight/reconcile.py` `try_lease`
+
+### campaign-loop-lock
+
+- Where: `H/leases/<engagement>/loop`
+- Holds: the process id and loop id of the supervisor that took the engagement's loop lock; after it is killed outright a child it started may still hold the lock under that id
+- Cap: fixed fields
+- Lifetime: overwritten by the next loop that takes the lock and never removed, so a file replaced under a held lock is seen
+- Written by: `src/knight/campaign.py` `LoopLock.take`
 
 ### knightd-pid
 

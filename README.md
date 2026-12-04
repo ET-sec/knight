@@ -126,7 +126,7 @@ echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target
 knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/scan.json
 ```
 
-For many calls at once, put them in a JSON array or JSON Lines file and pass `--calls calls.jsonl --workers 4 --per-target 1`; each line prints its outcome and the exit code reports the worst one.
+For many calls at once, put them in a JSON array or JSON Lines file and pass `--calls calls.jsonl --workers 4 --per-target 1`; each line prints its outcome, and the exit code is 3 when a call was halted, else 4 when a worker of the dispatcher died, else 2 when one was refused, else 1 when one failed, else 0.
 
 It prints `done`, the evidence hash, the number of port records and the run record path under `~/.knight` (or `$KNIGHT_HOME`). `knight assets lab-001 r1` then prints the inventory, read only from records the engagement's audit chain names:
 

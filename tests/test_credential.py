@@ -510,6 +510,29 @@ def test_a_failed_check_revokes_at_once_without_retrying(home, monkeypatch, case
         assert renew_failures() == []
 
 
+def test_a_recheck_that_refuses_another_scope_revokes_at_once_and_is_never_retried(home, monkeypatch):
+    # knight run --calls and knight verify with --expect-scope: the recheck raises scope.ScopeError when the scope on disk
+    # verifies and is another than the run began under. That is a failed check, never one of TRANSIENT: no retry, no
+    # wait, and the scope that was refused is never adopted.
+    from knight import scope as scopes
+
+    said = "the scope on disk is another than --expect-scope names: its hash is b, not a"
+
+    def another():
+        raise scopes.ScopeError(said)
+
+    assert not issubclass(scopes.ScopeError, credential.TRANSIENT)
+    c = credential.RunCredential("lab-001", {"r1"}, another, SCOPE)
+    waits = waits_of(c, monkeypatch)
+    assert not c.renew()
+    assert waits == [] and renew_failures() == []
+    assert c.revoked_reason == f"scope no longer verifies: {said}"
+    assert c.scope is SCOPE
+    assert kinds() == ["credential_issue", "credential_revoke"]
+    with pytest.raises(credential.CredentialError, match="no longer verifies"):
+        c.check()
+
+
 def test_a_renewal_that_raises_out_of_the_renewer_revokes(home, monkeypatch):
     # Anything renew lets escape ended the renewer's thread in silence; now it revokes, so the run stops starting calls.
     c = cred()

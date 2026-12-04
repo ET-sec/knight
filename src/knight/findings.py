@@ -167,6 +167,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import re
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -242,6 +243,11 @@ CALLBACK_FIELDS = ("source_entry", "read_entry", "interaction_index", "interacti
 # A reproduce block a callback verdict fills holds that block and three fields more, the read's own: the run that read
 # the listener, the read's chain entry and the hash of the log it sealed. It holds no replay field.
 CALLBACK_REPRODUCE_FIELDS = ("callback", "run_id", "chain_seq", "evidence_sha256")
+# The severities `goal_check` judges, lowest first: ZAP's four risk words and no other. Another lane's measure (a canary
+# count, signal words, failed checks, an auth value) has no place on this scale, so `goal_check` counts it not judged.
+GOAL_SEVERITIES = parse.ZAP_RISK
+# The whole of an id `goal_check` prints: the shape every finding id is minted in, a hash and no text of a target's.
+GOAL_ID = re.compile(r"F-[0-9a-f]{24}")
 # The lane, tool and profile of a replay call, as a reproduce block names them. replay.request is proxied
 # and is the default. A finding from ZAP's active scan (exploit class) replays through its own non-proxied
 # profile, replay.active, on knight-net alone (gate.rego replay_active_net): a scan sends many
@@ -2040,6 +2046,47 @@ def lifecycle(engagement: str, upto: int | None = None, ai: bool = True) -> dict
     """
     _found, life, _capped = _read(engagement, upto, ai=ai)
     return {k: life[k] for k in sorted(life)}
+
+
+def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[str, Any]:
+    """Whether the findings `collect` gave hold one that reaches a `verified_finding` goal, as ids and entry numbers alone.
+
+    A finding reaches it when its status is `verified`, its verdict entry lies
+    after chain entry `since`, and its ZAP risk is `severity` or above
+    (`GOAL_SEVERITIES`, lowest first). The answer has four keys and no other:
+    `met`; `findings`, the ids of the findings that reach it, in the order
+    given; `entries`, the verdict entry number of each, at its finding's
+    place; and `not_judged`, how many verified findings with a verdict after
+    `since` carry no ZAP risk word, so their severity could not be compared.
+    Such a finding never reaches the goal. Nothing a target wrote is in the
+    answer: no title, excerpt, path, host or reason, and an id that is not of
+    the minted shape is refused, never printed. A candidate, a dropped finding
+    and a verdict at or before `since` count for nothing.
+    """
+    if severity not in GOAL_SEVERITIES:
+        raise FindingError(f"{severity!r} is not a severity the goal check judges; it judges {', '.join(GOAL_SEVERITIES)}")
+    floor = GOAL_SEVERITIES.index(severity)
+    ids: list[str] = []
+    seqs: list[int] = []
+    not_judged = 0
+    for f in rows:
+        ver = f.get("verification")
+        seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+        if f.get("status") != "verified" or type(seq) is not int or seq <= since:
+            continue
+        sev = f.get("severity")
+        risk = sev.get("risk") if isinstance(sev, dict) and sev.get("scale") == "zap" else None
+        if risk not in GOAL_SEVERITIES:
+            not_judged += 1
+            continue
+        if GOAL_SEVERITIES.index(risk) < floor:
+            continue
+        fid = f.get("id")
+        if not isinstance(fid, str) or GOAL_ID.fullmatch(fid) is None:
+            raise FindingError("a verified finding's id is not of the shape Knight mints, so the goal check prints none")
+        ids.append(fid)
+        seqs.append(seq)
+    return {"met": bool(ids), "findings": ids, "entries": seqs, "not_judged": not_judged}
 
 
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,

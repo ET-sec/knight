@@ -110,7 +110,7 @@ Every `knight scope verify` and every approval spend records the settings in for
 
 The scope's passkey signature is kept beside it as `<scope>.passkey.json`, next to `<scope>.sig`. Approvals and batches carry theirs under `passkey`. Each covers the same canonical bytes the ed25519 signature covers: the challenge is their SHA-256.
 
-Before every passkey touch for a scope, the summary names its targets, window and approvers (with credential ID prefixes), and every field that grants authority: approval signers, attestation, autonomy level and the never-auto effects it lifts, standing approvals, each with the first 12 characters of its `exec_sha256`, and capture segments.
+Before every passkey touch for a scope, the summary names its targets, window and approvers (with credential ID prefixes), and every field that grants authority: approval signers, attestation, autonomy level and the never-auto effects it lifts, standing approvals, each with the first 12 characters of its `exec_sha256`, and capture segments. Every value the scope wrote that is not one of Knight's own words, such as `ask` or `letter`, a whole number or a yes or no switch shows between single quotes, with every quote, backslash and character outside printable ASCII written as its escape, so no name, operator or other text can pass for a part of the summary; the approver names it prints from the engagement's pin are quoted the same way. `knight scope sign` also refuses a scope where any of its own values the summary prints holds a semicolon followed by a space, the two characters it puts between its parts.
 
 ## Continue after a crash
 

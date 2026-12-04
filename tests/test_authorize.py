@@ -161,6 +161,100 @@ def test_a_scope_without_the_roe_fields_keeps_its_summary_hash():
     assert authorize.summary_sha256({**sc, "address_families": [4, 6]}) == "41e111828777137c7070c2b511270bcf2b39c73976f32c698bb62cb50a17e9af"
 
 
+# The campaign loop's goal and budgets join the owner's record when the scope has a campaign block (the campaign loop's
+# decision record, point 3): the block as written, and under `loop_limits` each of the five limits.loop_* keys the
+# scope sets. Nothing else in limits joins, and a scope with no block keeps the record its owner already published.
+CAMPAIGN_BLOCK = {"goal": {"kind": "verified_finding", "severity_at_least": "medium"}, "verify": True}
+LOOP_BUDGETS = {"loop_turns_max": 20, "loop_calls_max": 400, "loop_tool_seconds_max": 7200, "loop_requests_max": 100000}
+
+
+def test_a_scope_with_no_campaign_block_keeps_its_published_summary_hash():
+    # The first value is the one test_a_scope_without_the_roe_fields_keeps_its_summary_hash pins, computed before the
+    # campaign block existed. Loop limits with no block are budgets nothing spends, and stay out as every limit does.
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    assert authorize.summary_sha256(sc) == "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
+    assert not {"campaign", "loop_limits"} & set(authorize.summary(sc))
+    idle = {**sc, "limits": {**LOOP_BUDGETS, "loop_no_progress_turns": 5}}
+    assert authorize.summary(idle) == authorize.summary(sc)
+    assert authorize.summary_sha256(idle) == "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
+
+
+def test_adding_a_campaign_block_changes_the_summary_hash():
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    base = authorize.summary_sha256(sc)
+    looped = {**sc, "campaign": CAMPAIGN_BLOCK, "limits": LOOP_BUDGETS}
+    assert authorize.summary(looped) == {**authorize.summary(sc), "campaign": CAMPAIGN_BLOCK, "loop_limits": LOOP_BUDGETS}
+    assert authorize.summary_sha256(looped) != base
+    # Pinned, so a later change to how the block or the limits join is a change every published record would feel.
+    assert authorize.summary_sha256(looped) == "70344deb20cd192a7318235ab5d82f436c0c0b0b0daa2153d8e4d9ea21a1ea96"
+    # Each part of the goal counts, and so does the verify switch.
+    seen = {authorize.summary_sha256(looped)}
+    for block in ({"goal": {"kind": "verified_finding", "severity_at_least": "high"}, "verify": True},
+                  {"goal": {"kind": "rules_exhausted"}, "verify": True}, {"goal": {"kind": "rules_exhausted"}, "verify": False}):
+        changed = {**looped, "campaign": block}
+        assert authorize.summary(changed)["campaign"] == block
+        seen.add(authorize.summary_sha256(changed))
+    assert len(seen) == 4 and base not in seen
+
+
+@pytest.mark.parametrize("budget", [*LOOP_BUDGETS, "loop_no_progress_turns"])
+def test_changing_one_loop_budget_changes_the_summary_hash(budget):
+    limits = {**LOOP_BUDGETS, "loop_no_progress_turns": 4}
+    looped = {**letter(), "campaign": CAMPAIGN_BLOCK, "limits": limits}
+    raised = {**looped, "limits": {**limits, budget: limits[budget] + 1}}
+    assert authorize.summary(raised)["loop_limits"] == {**limits, budget: limits[budget] + 1}
+    assert authorize.summary(looped)["loop_limits"] == limits
+    assert authorize.summary_sha256(raised) != authorize.summary_sha256(looped)
+    # A budget left out is not the same record as one written, and the no-progress count joins only when the scope sets it.
+    dropped = {**looped, "limits": {name: value for name, value in limits.items() if name != budget}}
+    assert budget not in authorize.summary(dropped)["loop_limits"]
+    assert authorize.summary_sha256(dropped) != authorize.summary_sha256(looped)
+
+
+def test_changing_the_request_rate_alone_does_not():
+    looped = {**letter(), "campaign": CAMPAIGN_BLOCK, "limits": {**LOOP_BUDGETS, "requests_per_second_per_target": 5}}
+    base = authorize.summary_sha256(looped)
+    assert authorize.summary(looped)["loop_limits"] == LOOP_BUDGETS
+    assert "limits" not in authorize.summary(looped)
+    for limits in ({"requests_per_second_per_target": 50}, {}, {"model_calls_max": 3, "wall_clock_max": "2h", "steps_per_job_max": 9}):
+        assert authorize.summary_sha256({**looped, "limits": {**LOOP_BUDGETS, **limits}}) == base
+    assert authorize.summary_sha256({**looped, "limits": {**LOOP_BUDGETS, "loop_turns_max": 21}}) != base
+
+
+@pytest.mark.parametrize("limits", [None, [], "none", 7])
+def test_the_summary_of_an_unverified_scope_whose_limits_are_no_mapping_holds_no_loop_limit(limits):
+    # knight authorize record reads a scope it has not verified, so the summary takes any value without raising. Such
+    # a scope is refused when it is signed and when it is verified (scope.campaign_problem).
+    sc = {**letter(), "campaign": CAMPAIGN_BLOCK, "limits": limits}
+    assert authorize.summary(sc) == {**authorize.summary(letter()), "campaign": CAMPAIGN_BLOCK, "loop_limits": {}}
+    bare = {**letter(), "campaign": None}
+    assert authorize.summary(bare) == {**authorize.summary(letter()), "campaign": None, "loop_limits": {}}
+
+
+def test_the_loop_limits_the_owners_record_covers_are_the_five_scope_py_names():
+    from knight import scope as scope_file
+
+    every = {name: 2 for name in (*scope_file.LOOP_BUDGETS, scope_file.LOOP_NO_PROGRESS)}
+    sc = {**letter(), "campaign": CAMPAIGN_BLOCK, "limits": {**every, "concurrent_lanes": 2, "loop_other": 1}}
+    assert authorize.summary(sc)["loop_limits"] == every and len(every) == 5
+
+
+def test_scope_md_says_the_owners_record_covers_the_campaign_block_and_the_loop_limits():
+    page = (Path(__file__).resolve().parents[1] / "docs" / "scope.md").read_text(encoding="utf-8")
+    [proof] = [line for line in page.splitlines() if line.startswith("- **A Domain Name System (DNS) record**")]
+    from knight import scope as scope_file
+
+    five = (*scope_file.LOOP_BUDGETS, scope_file.LOOP_NO_PROGRESS)
+    listed = ", ".join(f"`{name}`" for name in five[1:-1])
+    for phrase in ("the `campaign` block and, as `loop_limits`, each of the five loop limits the scope sets",
+                   f"(`limits.{five[0]}`, {listed} and `{five[-1]}`) when the scope has a `campaign` block",
+                   "needs its owner's record published again", "any other key of `limits` does not",
+                   "neither do loop limits in a scope with no `campaign` block",
+                   "`knight authorize record` prints the block and the loop limits"):
+        assert phrase in proof, phrase
+    assert "changing an operator setting such as `limits` does not" not in page
+
+
 def test_address_families_and_resolved_families_join_the_summary_only_when_present():
     # Slice 3.7a: a scope without the family fields keeps the summary it had, so no signed owner record moves.
     assert authorize.SUMMARY_FIELDS == ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
@@ -2793,6 +2887,22 @@ def test_cli_record_prints_every_kind_of_target(tmp_path, capsys):
     assert "-n knight-scope" in out
 
 
+def test_cli_record_names_the_campaign_goal_and_the_loop_limits_it_binds(tmp_path, capsys):
+    limits = {**LOOP_BUDGETS, "requests_per_second_per_target": 5}
+    path, _ = write_scope(tmp_path, letter() | {"campaign": CAMPAIGN_BLOCK, "limits": limits})
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert ('  campaign: {"goal": {"kind": "verified_finding", "severity_at_least": "medium"}, "verify": true}\n'
+            '  limits, the loop limits alone: {"loop_calls_max": 400, "loop_requests_max": 100000, "loop_tool_seconds_max": 7200, "loop_turns_max": 20}\n') in out
+    assert f"authorization summary SHA-256: {authorize.summary_sha256(letter() | {'campaign': CAMPAIGN_BLOCK, 'limits': limits})}" in out
+    # A scope with no block prints neither line, so the output its operators know is unchanged.
+    (tmp_path / "plain").mkdir()
+    plain, _ = write_scope(tmp_path / "plain", letter() | {"limits": limits})
+    assert cli.main(["authorize", "record", str(plain)]) == 0
+    out = capsys.readouterr().out
+    assert "campaign" not in out and "loop" not in out
+
+
 def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):
     sc = letter(recheck_minutes=3) | {"capture": ["10.20.0.0/24"], "techniques": ["scout/recon", "web/scan"]}
     path, _ = write_scope(tmp_path, sc)
@@ -3561,7 +3671,7 @@ def test_a_letter_mode_call_without_the_callback_is_refused_by_the_gate(lab):
 def test_the_passkey_summary_shows_how_the_owner_proves_authorization():
     sc = letter(well_known=["www.example.test"], attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s", "cloud_account": "acct-1"}])
     text = scope.summary(sc)
-    assert f"authorization letter, owner's record token {LABEL}, file proof for www.example.test, attested 10.20.0.0/24 (Client, account acct-1)" in text
+    assert f"authorization letter, owner's record token {LABEL!r}, file proof for 'www.example.test', attested '10.20.0.0/24' ('Client', account 'acct-1')" in text
     assert "authorization none" in scope.summary({"window": {}})
 
 

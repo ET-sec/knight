@@ -193,6 +193,69 @@ def test_the_egress_authoritys_make_and_end_entries_never_make_a_plan_stale(home
     assert decision.moved(audit.read("lab-001"), {"seq": head["seq"], "hash": head["hash"]}) == []
 
 
+# The campaign loop writes seven entry kinds of its own (the campaign loop's decision record, point 5). Each records
+# what the loop is about to do or has done and changes no fact a plan was made from, so each is in decision.NO_FACT.
+LOOP_KINDS = ("loop_started", "loop_turn", "loop_reserve", "loop_turn_end", "loop_paused", "loop_resumed", "loop_stopped")
+
+
+def test_a_loop_reserve_between_a_plan_record_and_its_claim_does_not_make_the_plan_stale(home, tmp_path, keys, capsys, docker):
+    # Failed before: the loop writes its reserve after the plan is recorded and before the run child claims the plan's
+    # first call, so the claim was refused with "is stale: entry 3 (loop_reserve) landed after it was made" and no
+    # plan the loop made could ever run.
+    path, _, calls = planned(tmp_path, keys, capsys)
+    plan_entry = next(e for e in audit.read("lab-001") if e["kind"] == "plan")
+    reserve = audit.append("lab-001", "loop_reserve", {"loop": "l1", "turn": 1, "step": "run", "plan_sha256": plan_entry["data"]["sha256"],
+                                                      "plan_entry": plan_entry["seq"], "ranks": [1], "run_id": "r9"})
+    assert reserve["seq"] > plan_entry["seq"]
+    result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert result.status == "done", result.reasons
+    after = [e["kind"] for e in audit.read("lab-001") if e["seq"] > reserve["seq"]]
+    assert after.count("call_started") == 1 and after[-1] == "call", after
+
+
+@pytest.mark.parametrize("kind", LOOP_KINDS)
+def test_each_loop_kind_is_skipped_by_moved(home, kind):
+    assert decision.NO_FACT.count(kind) == 1
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    audit.append("lab-001", kind, {"loop": "l1"})
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in entries] == ["note", kind]
+    assert decision.moved(entries, {"seq": head["seq"], "hash": head["hash"]}) == []
+
+
+def test_the_loop_kinds_in_the_list_are_the_seven_and_no_other():
+    assert tuple(kind for kind in decision.NO_FACT if kind.startswith("loop")) == LOOP_KINDS
+
+
+@pytest.mark.parametrize("kind", ["loop_note", "loop", "loop_", "loop_reserved", "loop_reserve ", "loop_turn_ended", "LOOP_TURN", "loopturn", "a_loop_turn"])
+def test_an_unknown_kind_that_starts_with_loop_still_makes_a_plan_stale(home, kind):
+    # The list holds whole kinds. A kind that only looks like one of the loop's is a fact, as any unknown kind is, so
+    # nothing can pass as the loop's bookkeeping by its name's first letters.
+    assert kind not in decision.NO_FACT
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    audit.append("lab-001", kind, {"loop": "l1"})
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in decision.moved(entries, {"seq": head["seq"], "hash": head["hash"]})] == [kind]
+
+
+def test_a_stale_plan_is_named_stale_for_a_kind_that_only_looks_like_the_loops(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    audit.append("lab-001", "loop_reserved", {"loop": "l1"})
+    result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert result.status == "refused" and "(loop_reserved) landed after it was made" in result.reasons[0]
+
+
+def test_how_knight_decides_and_the_glossary_name_the_loop_entries_among_those_that_change_no_fact():
+    root = Path(__file__).resolve().parents[1]
+    [line] = [row for row in (root / "docs" / "how-knight-decides.md").read_text(encoding="utf-8").splitlines() if row.startswith("  - A plan that reproduces can still be stale.")]
+    listed = ", ".join(f"`{kind}`" for kind in LOOP_KINDS[:-1]) + f" and `{LOOP_KINDS[-1]}`"
+    assert f"and the campaign loop's seven entries ({listed}; `knight campaign start` writes all but `loop_paused` and `loop_resumed`, which nothing writes yet), the one list `decision.NO_FACT` that claims use too" in line
+    [row] = [row for row in (root / "docs" / "glossary.md").read_text(encoding="utf-8").splitlines() if row.startswith("| Stale plan |")]
+    assert "the campaign loop's own entries" in row
+
+
 def test_a_plan_head_that_is_not_in_the_chain_is_refused(home):
     audit.append("lab-001", "note", {})
     entries = audit.read("lab-001")
