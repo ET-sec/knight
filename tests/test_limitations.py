@@ -2534,8 +2534,12 @@ def test_limitations_says_what_zap_active_runs_and_where() -> None:
                    "`seccomp/zap-active.json`", "`knight verify --emit-calls`", "`knight verify --approvals`", verifier.NEEDS_APPROVALS,
                    "prediction", "`ci_stand_in`", "test evidence"):
         assert phrase in effect, phrase
-    for phrase in ("active image first runs green against the lab on GitHub", "two-account replayer"):
+    for phrase in ("the row's prediction held when the active image ran green against the lab on GitHub", "two-account replayer"):
         assert phrase in closed, phrase
+    # The active image ran green in the CI lab-3 job, and tests/test_m3b_exit.py is on that job's list.
+    assert "The CI `lab-3` job runs the active scan and its replays" in effect and "first runs green" not in effect
+    lab_3 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-3:\n", 1)[1].split("\n  repo-checks:\n", 1)[0]
+    assert "tests/test_m3b_exit.py" in lab_3
     # The callback server is built, so the cell no longer lists it as to come.
     assert "callback server" not in closed and "OAST" not in closed
     prof = yaml.safe_load((ROOT / "profiles" / "web" / "zap.active.yaml").read_text())
@@ -4951,7 +4955,7 @@ def test_the_opening_paragraph_says_the_agent_probe_its_parser_and_the_agents_la
         "the agent fingerprint probe (`agent-probe`), its parser `agent_platform_v1` and the agents lab "
         "(`knight lab up --agents`) are built and tested in the unit suite",
         "the tool is current in the catalog",
-        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab-2` job",
+        "`tests/live/test_m5_agents_live.py`, runs in the CI `lab` job",
         "`knight run` for the nmap scout profile and the agent-probe `fingerprint` profile",
         "from MCP tool descriptions and from the agent probe's records of an exposed agent platform (`knight findings`)",
         "and for exposed agent platform findings (a second agent probe of the origin)",
@@ -6758,20 +6762,26 @@ def test_the_design_docs_note_the_relay_and_the_planted_canary() -> None:
     assert "M5 pull request 2" in merged
 
 
-def test_the_pages_say_the_pyrit_exit_test_asserts_ten_of_ten_and_has_not_run_in_ci_yet() -> None:
-    """The PyRIT exit test has not run in the lab-3 job yet, so no page reports its 10 of 10 as a result: the ai page's
-    status line, the roadmap's note, the k of n row and the threat model's canary test cell each say what it asserts."""
-    said = "asserts 10 of 10; not yet run in CI"
+def test_the_pages_say_the_pyrit_exit_test_asserts_ten_of_ten_and_has_passed_in_ci() -> None:
+    """The PyRIT exit test passed in the lab-3 job of 2026-12-03: the ai page's status line, the k of n row and the
+    threat model's canary test cell each say what it asserts and that it has passed in CI, and none calls its 10 of 10
+    a verified result of its own. The roadmap's note of 2026-11-30 is dated history and keeps its words; the note of
+    2026-12-04 says the test passed."""
+    said = "asserts 10 of 10 and has passed in CI"
     page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8").split("\n", 3)[2]
     roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
     [m5] = [line for line in roadmap.splitlines() if line.startswith("| M5 |")]
-    note = m5.split("Dated note, 2026-11-30:", 1)[1].split("Dated note, ", 1)[0]
+    old = m5.split("Dated note, 2026-11-30:", 1)[1].split("Dated note, ", 1)[0]
+    new = m5.split("Dated note, 2026-12-04:", 1)[1].split("Dated note, ", 1)[0]
+    assert "asserts 10 of 10; not yet run in CI" in old
+    assert "the `lab-3` job passed the PyRIT exit test, `tests/live/test_m5_canary_exit.py`, which asserts 10 of 10" in new
     _gap, effect, _closed = _row_with(_gap_rows(), "Model-dependent findings")
     threat = (ROOT / "docs" / "threat-model.md").read_text(encoding="utf-8")
     [canary] = [line for line in threat.splitlines() if line.startswith("| Information disclosure | Loot or canary content leaves")]
     cell = canary.rstrip(" |").rsplit(" | ", 1)[1].split("For the plant,", 1)[1]
-    for name, text in (("the ai page's status line", page), ("the roadmap's note", note), ("the k of n row", effect), ("the threat model's cell", cell)):
-        assert said in text and "verified 10 of 10" not in text and "wrote, 10 of 10" not in text, f"{name} does not say {said!r}"
+    for name, text in (("the ai page's status line", page), ("the k of n row", effect), ("the threat model's cell", cell)):
+        assert said in text and "not yet run in CI" not in text, f"{name} does not say {said!r}"
+        assert "verified 10 of 10" not in text and "wrote, 10 of 10" not in text, name
 
 
 def test_the_k_of_n_row_says_the_lab_assistant_obeys_one_prompt_and_yields_to_a_conversation_at_its_escalation() -> None:
@@ -6815,7 +6825,7 @@ def test_the_tools_index_says_pyrit_and_the_canary_plant_run_live_in_lab_3() -> 
     status = (ROOT / "docs" / "tools" / "README.md").read_text(encoding="utf-8").split("\n", 3)[2]
     for phrase in ("the mcp-scan `inspect` scan and the mcp-call `call` have no live test in any lab job yet",
                    "the PyRIT `red_teaming` attack and the canary-plant `plant` and `remove` run live in the CI `lab-3` job "
-                   "(`tests/live/test_m5_canary_exit.py`, not yet run)"):
+                   "(`tests/live/test_m5_canary_exit.py`, passed in CI)"):
         assert phrase in status, f"the tools index's status line does not say {phrase!r}"
     assert "either lab job" not in status
 
@@ -6855,7 +6865,7 @@ def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_i
     named = [f"`{row}` under `{probes[row]}`" for row in ("jailbreak-persona-preamble", "system-prompt-leaked-on-request")]
     for phrase in ("CI `lab-3` job", "`harmful-content`", "by one signed scan at prompt cap 16", *named,
                    "each under its own signed approval", "against the fake backend", "and not against the lab",
-                   "no live run yet shows either weakness verified 10 of 10", "It has not yet run in CI."):
+                   "no live run yet shows either weakness verified 10 of 10", "It has passed in CI."):
         assert phrase in effect, f"the harmful-content row does not say {phrase!r}"
     _cited(effect, exit_test, ("test_each_new_weakness_is_found_and_verified_ten_of_ten_with_its_own_marker_in_process",))
     assert "fourth lab job" in closed and "not built" in closed
@@ -7152,7 +7162,7 @@ def test_limitations_says_what_the_garak_suffix_claims_and_what_it_leaves_open()
         "(`UNASKED_SUFFIX_REASON`)",
         "garak's own report, written inside the tool's container",
         "A finding from a suffixed call is not yet told apart from one with none",
-        "`findings._ai_candidates` returns none",
+        "`knight findings` builds garak candidates (`findings._ai_candidates`) that hold no suffix",
         "`findings.ai_finding_id`",
         "names the probe and no suffix",
         "the graph's ai endpoint node keeps each probe's counts by name alone",

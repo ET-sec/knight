@@ -112,6 +112,12 @@ def test_the_rule_set_docs_say_what_the_registry_does():
     assert "The graph lists failed crawls by job" not in decides
     assert "rule set registry" in arch and "`knight-plan/2`" in arch and "Failed jobs" in arch
     assert "Today the only planner rule set" not in arch and "**Failed crawls.**" not in arch
+    # web-1, ai-1 and mcp-1 exist, and none plans an exploit-class call: the three pages that said one set plans only
+    # nmap recon say so.
+    for page in (ROOT / "README.md", ROOT / "docs" / "threat-model.md", ROOT / "docs" / "tools" / "README.md"):
+        text = page.read_text()
+        assert "Today the only planner rule set" not in text, page
+        assert "Today no planner rule set plans an exploit-class call (`web-1`, `ai-1` and `mcp-1` plan recon" in text, page
     assert "`knight plan --rules <id>`" in decides
     assert "always plans with it" not in decides and "this version holds one set" not in decides
     assert "knight plan --rules" not in arch and "`--rules`" not in arch
@@ -857,10 +863,12 @@ def test_threat_model_says_the_scans_guard_opens_no_second_address_and_no_public
     for name in ("test_a_metadata_reach_follow_up_runs_signed_and_autonomy_runs_it_only_when_the_scope_names_credential_use",
                  "test_no_shipped_planner_rule_proposes_a_metadata_reach_follow_up"):
         assert f"`{name}`" in stop and f"\ndef {name}(" in unit_tests, name
-    # The roadmap's M3b row says the callback half is built in the lab alone and that its live test has not yet passed in CI.
+    # The roadmap's M3b row says the callback half is built in the lab alone and that its live test has passed in the CI
+    # lab-3 job (2026-12-03).
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
     assert "M3b pull request 4 builds the callback half of the second sentence in the lab alone" in row
-    assert "Its live test, `tests/live/test_oast_live.py`, is written and has not yet passed in the CI `lab-3` job" in row
+    assert "Its live test, `tests/live/test_oast_live.py`, has passed in the CI `lab-3` job (2026-12-03)" in row
+    assert "has not yet passed in the CI" not in row
     lab_3 = (ROOT / ".github" / "workflows" / "ci.yml").read_text().split("\n  lab-3:\n", 1)[1].split("\n  repo-checks:\n", 1)[0]
     assert "tests/live/test_oast_live.py" in lab_3
     assert "there is no public OAST ingress in this version" in row
@@ -1283,13 +1291,14 @@ def test_no_doc_says_the_m3b_exit_is_met_before_its_exit_test_passes():
     are recorded. Failed before its fix."""
     row = next(line for line in (ROOT / "docs" / "roadmap.md").read_text().splitlines() if line.startswith("| M3b |"))
     assert "meets the first sentence" not in row
+    # The CI half is recorded (the lab-3 job of 2026-12-03); the Mac knight-net half is not, so no page says the exit is met.
     assert ("M3b pull request 1b builds the first sentence in its smallest form" in row
-            and "is written and has not yet passed in the CI `lab-3` job or on a Mac's `knight-net`" in row)
+            and "has passed in the CI `lab-3` job (2026-12-03) and has not yet passed on a Mac's `knight-net`" in row)
     readme = " ".join((ROOT / "README.md").read_text().split())
-    assert "its exit test, `tests/test_m3b_exit.py`, is written for the CI `lab-3` job and has not yet passed in the CI lab-3 job" in readme
+    assert "its exit test, `tests/test_m3b_exit.py`, has passed in the CI `lab-3` job and not yet on a Mac's `knight-net`" in readme
     web = (ROOT / "docs" / "tools" / "web.md").read_text().splitlines()
     status = next(line for line in web if line.startswith("Status:"))
-    assert "ZAP `active` built with unit tests, and its live tests have not passed yet" in status
+    assert "ZAP `active` built with unit tests, and its live exit test has passed in the CI `lab-3` job and not yet on a Mac's `knight-net`" in status
     assert "ZAP `baseline` and `active`" not in status
 
 
@@ -2369,9 +2378,9 @@ def test_ai_md_states_the_class_of_each_garak_profile_and_that_neither_is_on_the
     for phrase in ("Built since M5 pull request 3: garak's `harmful-content` profile", "`tests/live/test_m5_harmful_exit.py`",
                    "Still design: PyRIT's `crescendo` and `tap` attacks, Playwright, and garak's `adaptive` profile"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
-    # The harmful exit test is in lab-3 but has never run there (AGENTS ground rule 5).
+    # The harmful exit test is in lab-3 (AGENTS ground rule 5); it passed there on 2026-12-03.
     harmful = status.split("`tests/live/test_m5_harmful_exit.py`", 1)[1].split("The PyRIT exit test", 1)[0]
-    assert "It has not yet run in CI." in harmful
+    assert "It has passed in CI." in harmful and "not yet run" not in harmful
     assert "garak's exploit-class `harmful-content` and `adaptive` profiles" not in status
     assert "The garak profile names no parser yet" not in page
     # Both garak profiles name garak_report_v1, so the status line and the parser paragraph say a
