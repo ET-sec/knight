@@ -19166,7 +19166,10 @@ def _held_answer(out: bytes, code: int = 0, held=("stdout", "stderr"), then=None
     return answer
 
 
-def _unparsed(monkeypatch):
+def _held_unparsed(monkeypatch):
+    """Fail the test if a held call's incomplete stream reaches the nmap parser. Named apart from the older _unparsed,
+    which fails a test whose output reaches the parser sandbox, so neither serves the other's callers."""
+
     def never(data):
         raise AssertionError("an incomplete stream reached the parser")
 
@@ -19174,7 +19177,7 @@ def _unparsed(monkeypatch):
 
 
 def test_a_plain_call_whose_pipe_was_held_fails_output_held_and_keeps_what_was_read_unparsed(verified, home, monkeypatch):
-    _unparsed(monkeypatch)
+    _held_unparsed(monkeypatch)
     fake = _unwrapped_nmap(monkeypatch)
     fake.answers["nmap.service_scan"] = _held_answer(NMAP_XML[:40], code=3)
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -19199,7 +19202,7 @@ def test_a_plain_call_whose_pipe_was_held_with_nothing_read_keeps_no_evidence(ve
 
 
 def test_a_framed_call_whose_pipe_was_held_removes_its_members_and_keeps_nothing(verified, home, monkeypatch):
-    _unparsed(monkeypatch)
+    _held_unparsed(monkeypatch)
     fake = _framed_nmap(monkeypatch)
     staged, linked = _staged(monkeypatch)
     fake.answers["nmap.service_scan"] = _held_answer(fakebackend.framed([("scan.xml", MEMBER)])[:60])

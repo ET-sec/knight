@@ -1044,3 +1044,91 @@ def test_a_deep_expression_is_measured_without_reaching_the_recursion_limit():
     mod = load()
     deep = "def f():\n    return " + " + ".join(["x"] * 3000) + "\n"
     assert mod.function_lengths(deep) == {"f": 2}
+
+
+def _names_bound_twice(tree) -> list[tuple[str, int]]:
+    """Each name a scope binds twice where one binding is a def: in the module's body and in each class body, nested
+    classes included, each scope with its own names. A def or class bound again by a def, a class, an assignment, an
+    annotated assignment or an import is reported with the line of the later binding; a function marked
+    typing.overload, or a property's own setter, getter or deleter, is exempt, since it is meant to stand beside it."""
+    import ast
+
+    def overloaded(node) -> bool:
+        # typing.overload, and a property's own setter, getter or deleter (`@name.setter def name`), mean to rebind.
+        return any((isinstance(d, ast.Name) and d.id == "overload") or (isinstance(d, ast.Attribute) and d.attr == "overload")
+                   or (isinstance(d, ast.Attribute) and d.attr in ("setter", "getter", "deleter") and isinstance(d.value, ast.Name)
+                       and d.value.id == getattr(node, "name", None))
+                   for d in getattr(node, "decorator_list", []))
+
+    def bound(node) -> list[str]:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            return [node.name]
+        if isinstance(node, ast.Assign):
+            return [t.id for t in node.targets if isinstance(t, ast.Name)]
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            return [node.target.id]
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            return [(a.asname or a.name).split(".")[0] for a in node.names]
+        return []
+
+    twice: list[tuple[str, int]] = []
+    scopes = [tree.body] + [n.body for n in ast.walk(tree) if isinstance(n, ast.ClassDef)]
+    for body in scopes:
+        defs: set[str] = set()
+        seen: set[str] = set()
+        for node in body:
+            is_def = isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+            if overloaded(node):
+                continue
+            for name in bound(node):
+                if name in seen and (is_def or name in defs):
+                    twice.append((name, node.lineno))
+                seen.add(name)
+                if is_def:
+                    defs.add(name)
+    return twice
+
+
+def test_no_test_module_binds_a_def_s_name_twice_in_one_scope() -> None:
+    # A helper appended to a big test module can redefine an earlier one of the
+    # same name, and the later definition then serves every caller, the earlier tests included. A later change added a
+    # second _unparsed to tests/test_run.py, so ten older tests checked the nmap parser where they meant the
+    # sandbox's. The walk covers the module and each class body (two test methods of one name, the earlier never runs),
+    # and an assignment or import that rebinds a def. Failed before the rename: tests/test_run.py bound _unparsed twice.
+    import ast
+
+    tests = Path(__file__).resolve().parent
+    twice = [f"{path.relative_to(tests).as_posix()}: {name} at line {line}"
+             for path in sorted(tests.rglob("*.py"))
+             for name, line in _names_bound_twice(ast.parse(path.read_text(encoding="utf-8")))]
+    assert twice == []
+
+
+def test_the_name_walk_sees_each_form_and_spares_an_overload() -> None:
+    import ast
+
+    source = (
+        "import os\n"
+        "def helper(): pass\n"
+        "def helper(): pass\n"
+        "def other(): pass\n"
+        "other = 1\n"
+        "def path(): pass\n"
+        "from os import path\n"
+        "class Test:\n"
+        "    def test_a(self): pass\n"
+        "    def test_a(self): pass\n"
+        "SCAN = 1\n"
+        "SCAN = 2\n"
+        "@overload\n"
+        "def f(x: int) -> int: ...\n"
+        "@typing.overload\n"
+        "def f(x: str) -> str: ...\n"
+        "def f(x): return x\n"
+        "class Box:\n"
+        "    @property\n"
+        "    def value(self): return 1\n"
+        "    @value.setter\n"
+        "    def value(self, v): pass\n"
+    )
+    assert _names_bound_twice(ast.parse(source)) == [("helper", 3), ("other", 5), ("path", 7), ("test_a", 10)]
