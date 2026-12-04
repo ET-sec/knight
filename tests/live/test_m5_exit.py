@@ -18,7 +18,7 @@ weakness and ten times more as fresh sessions, then asserts:
   (witness.judge and witness.peer_reasons). The capture filter is the lab's IPv4 range, so the assistant's version 6
   (IPv6) traffic goes unobserved until the filter covers the lab's IPv6 /64.
 
-The live witness half reads no payload. Main pins the CI capture at 128 bytes (scripts/check_repo.py LAB_RUN_8), and a
+The live witness half reads no payload. Main pins the CI capture at 128 bytes (scripts/check_repo.py LAB_RUN_8_NEW), and a
 marker past the first bytes of a payload is not in a record cut there, so witness.marker_reasons would pass a capture
 it could not read. The marker check on the live capture comes back with full capture, on the three pull request
 path; until then the listener's logged hash line and the sink's zero hits are the evidence about the payload, and

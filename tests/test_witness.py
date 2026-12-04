@@ -699,7 +699,7 @@ def test_a_pcap_cut_at_128_bytes_cannot_witness_the_marker():
 def test_full_capture_at_65535_bytes_keeps_a_full_request():
     # The snap length full capture brings back keeps a whole lab request in one record: the assistant's largest request
     # (its head and body caps) behind a cooked header, the largest IPv4 header and the largest TCP header. This holds
-    # the target and reads no workflow: main pins the CI capture at 128 bytes (scripts/check_repo.py LAB_RUN_8) until
+    # the target and reads no workflow: main pins the CI capture at 128 bytes (scripts/check_repo.py LAB_RUN_8_NEW) until
     # the three pull request path restores full capture, and that path puts the ci.yml check back.
     full = 65535
     server = (ROOT / "lab" / "assistant" / "server.py").read_text(encoding="utf-8")

@@ -59,36 +59,31 @@ def _lab_modules(doc, job="lab"):
 
 
 def _set_live_modules(job, modules):
-    """The job's live step runs `modules`, in the form it holds (today's or the hang dump form)."""
-    step = _live_step(job["steps"])
-    step["run"] = _live_run(modules, 15, dump=str(step["run"]).startswith(DUMP_OPEN))
+    """The job's live step runs `modules`, in the one form check_lab_list takes."""
+    _live_step(job["steps"])["run"] = _live_run(modules, 15)
 
 
-def _live_run(modules, durations, dump):
-    """The live step's run over `modules` in one of the two forms check_lab_list takes, built from constants."""
-    if dump:
-        return DUMP_OPEN + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
-    return "python -m pytest -q -rs " + " ".join(modules) + f" --durations={durations}"
+def _live_run(modules, durations):
+    """The live step's run over `modules` in the hang dump form, the one form check_lab_list takes,
+    built from constants."""
+    return DUMP_OPEN + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
 
-def _put_form(doc, form):
-    """Every lab job of `doc` in one of the two forms, whatever ci.yml holds: "today" is
-    today's live step, LAB_RUN_8 and no listing step; "dump" is the hang dump live step with its unbuffered env,
-    LAB_RUN_8_NEW and the listing step right before the lab goes down."""
+def _put_form(doc):
+    """Every lab job of `doc` in the one form, built from constants, never from what ci.yml
+    holds: the hang dump live step with its unbuffered env, LAB_RUN_8_NEW and the listing step right before the lab
+    goes down."""
     mod = _module(REPO)
-    dump = form == "dump"
     for job in _lab_jobs(doc).values():
         step = _live_step(job["steps"])
         run = str(step["run"])
         durations = int(re.search(r"--durations=(\d+)", run).group(1))
-        step["run"] = _live_run([w for w in shlex.split(run) if w.endswith(".py")], durations, dump)
-        env = {k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}
-        step["env"] = {**env, "PYTHONUNBUFFERED": "1"} if dump else env
-        _start_step(job)["run"] = mod.LAB_RUN_8_NEW if dump else mod.LAB_RUN_8
+        step["run"] = _live_run([w for w in shlex.split(run) if w.endswith(".py")], durations)
+        step["env"] = {**{k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}, "PYTHONUNBUFFERED": "1"}
+        _start_step(job)["run"] = mod.LAB_RUN_8_NEW
         job["steps"] = [s for s in job["steps"] if s != mod.LAB_LISTING_STEP]
-        if dump:
-            at = next(i for i, s in enumerate(job["steps"]) if s.get("name") == "Take the lab down")
-            job["steps"].insert(at, dict(mod.LAB_LISTING_STEP))
+        at = next(i for i, s in enumerate(job["steps"]) if s.get("name") == "Take the lab down")
+        job["steps"].insert(at, dict(mod.LAB_LISTING_STEP))
 
 
 def _add_lab_job(doc, name, modules, break_step=None):
@@ -110,16 +105,16 @@ def _add_lab_job(doc, name, modules, break_step=None):
     doc["jobs"][name] = job
 
 
-@pytest.fixture(params=["today", "dump"])
-def lab_list(tmp_path, request):
-    """A tree with the real ci.yml, its lab jobs put in one of the two forms check_lab_list takes (each test runs on
-    both, whichever ci.yml holds), and the test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
+@pytest.fixture
+def lab_list(tmp_path):
+    """A tree with the real ci.yml, its lab jobs put in the one form check_lab_list takes (whatever ci.yml holds), and
+    the test modules. `edit(doc)` rewrites the loaded ci.yml before the check;
     `run(line_edit)` is the shorthand that rewrites the single lab job's live step run line."""
     mod = _module(tmp_path)
     _copy(tmp_path, [CI, *_tests()])
     path = tmp_path / CI
     doc = yaml.safe_load(path.read_text())
-    _put_form(doc, request.param)
+    _put_form(doc)
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
@@ -1219,6 +1214,11 @@ JOUST_EDITS = ("env", "step", "upload", "take_down")
 # reach it in CI; the digests stand in for a frozen copy of the two lists.
 BEFORE_JOUST_SHA256 = "c4cc3b874afa035643bafbbf08d00a7885c0fa9384dca77f2815b5450ae2532e"
 JOUST_SHA256 = "bc52b89f66aa669f02d25756d69b9bf7d38425285de3f968527b4a477770c8db"
+# The narrowing change of the lab path changed both shapes by three edits and nothing else: the capture
+# start takes -B 32768, the live env `PYTHONUNBUFFERED`, and the listing step sits right before the take-down. The
+# digests of the narrowed shapes are frozen here, and _unnarrow, which undoes those three edits, gives back the two above.
+BEFORE_JOUST_NARROWED_SHA256 = "a1261e0afa3e1663ea06fff9b126000c90e539544323db8e1960440e9f444cdb"
+JOUST_NARROWED_SHA256 = "ca935e02c27b8191cab6bf851fe6ecfd1b5ab579e4dc3f7b7020f0f7baa2c8e2"
 
 
 def _named(steps, prefix):
@@ -1362,13 +1362,13 @@ HYBRIDS = {
 }
 
 # Where each hybrid's error points: the shape of the hybrid's own length, the pinned step's place in that constant,
-# and lab-2's own number for that step, which is the same but past the lab-only steps. In LAB_STEPS (16 steps) the
-# live step is 10, the stop of the capture witness 11 and the Falco step 12; in LAB_STEPS_BEFORE_JOUST (15) the live
-# step is 10, the upload 12 and the take-down 15, lab-2's 13.
+# and lab-2's own number for that step, which is the same but past the lab-only steps. In LAB_STEPS (17 steps) the
+# live step is 10, the stop of the capture witness 11 and the Falco step 12; in LAB_STEPS_BEFORE_JOUST (16) the live
+# step is 10, the upload 12, the listing step 15 and the take-down 16, lab-2's 14.
 HYBRID_POINTERS = {
     "joust_env_without_the_step": ("LAB_STEPS_BEFORE_JOUST", 10, 10),
     "the_step_without_the_env": ("LAB_STEPS", 10, 10),
-    "take_down_alone": ("LAB_STEPS_BEFORE_JOUST", 15, 13),
+    "take_down_alone": ("LAB_STEPS_BEFORE_JOUST", 16, 14),
     "upload_path_alone": ("LAB_STEPS_BEFORE_JOUST", 12, 12),
     "the_step_alone": ("LAB_STEPS", 10, 10),
     "every_edit_but_the_step": ("LAB_STEPS_BEFORE_JOUST", 10, 10),
@@ -1413,12 +1413,28 @@ def _shape_sha256(steps):
     return hashlib.sha256(json.dumps(steps, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _unnarrow(mod, steps):
+    """`steps` less the narrowing change's three edits: the listing step out, the capture start without -B 32768 and the
+    live env without `PYTHONUNBUFFERED`, each found exactly once."""
+    out = [copy.deepcopy(s) for s in steps if s != mod.LAB_LISTING_STEP]
+    assert len(out) == len(steps) - 1
+    starts = [s for s in out if s.get("run") == mod.LAB_RUN_8_NEW]
+    lives = [s for s in out if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"]
+    assert len(starts) == 1 and len(lives) == 1 and lives[0]["env"].get("PYTHONUNBUFFERED") == "1"
+    starts[0]["run"] = mod.LAB_RUN_8_NEW.replace(" -U -B 32768 -s 128 ", " -U -s 128 ", 1)
+    lives[0]["env"] = {k: v for k, v in lives[0]["env"].items() if k != "PYTHONUNBUFFERED"}
+    return out
+
+
 def test_the_two_pinned_shapes_are_the_frozen_ones():
     # LAB_STEPS_BEFORE_JOUST is main's LAB_STEPS before the widen, whole; LAB_STEPS is part 3's; the second is the
-    # first with part 3's four edits and nothing else; each live step takes its env from its own constant.
+    # first with part 3's four edits and nothing else; each live step takes its env from its own constant. Both carry
+    # the narrowing change's three edits and nothing else beside.
     mod = _module(REPO)
-    assert _shape_sha256(mod.LAB_STEPS_BEFORE_JOUST) == BEFORE_JOUST_SHA256
-    assert _shape_sha256(mod.LAB_STEPS) == JOUST_SHA256
+    assert _shape_sha256(mod.LAB_STEPS_BEFORE_JOUST) == BEFORE_JOUST_NARROWED_SHA256
+    assert _shape_sha256(mod.LAB_STEPS) == JOUST_NARROWED_SHA256
+    assert _shape_sha256(_unnarrow(mod, mod.LAB_STEPS_BEFORE_JOUST)) == BEFORE_JOUST_SHA256
+    assert _shape_sha256(_unnarrow(mod, mod.LAB_STEPS)) == JOUST_SHA256
     widened = {"steps": copy.deepcopy(mod.LAB_STEPS_BEFORE_JOUST)}
     _joust(widened)
     assert widened["steps"] == mod.LAB_STEPS
@@ -1442,7 +1458,7 @@ def test_a_job_on_neither_shape_names_both_in_its_error(lab_list):
     assert len(count) == 1 and "LAB_STEPS)" in count[0] and "LAB_STEPS_BEFORE_JOUST)" in count[0], errors
     assert len(differ) == 1 and "of LAB_STEPS_BEFORE_JOUST" in differ[0] and "LAB_STEPS and LAB_STEPS_BEFORE_JOUST" in differ[0], errors
     # Each count is the length of the shape it names, less the lab-only steps for a lab-<n> job.
-    assert "the lab-2 job has 15 steps, not 14 (LAB_STEPS) or 13 (LAB_STEPS_BEFORE_JOUST);" in count[0], errors
+    assert "the lab-2 job has 16 steps, not 15 (LAB_STEPS) or 14 (LAB_STEPS_BEFORE_JOUST);" in count[0], errors
 
 
 def test_a_lab_job_on_neither_length_gives_each_shape_s_whole_count(lab_list):
@@ -1454,7 +1470,7 @@ def test_a_lab_job_on_neither_length_gives_each_shape_s_whole_count(lab_list):
     errors = lab_list.edit(_from_before(extra))
     count = [e for e in errors if "the lab job has" in e]
     assert len(count) == 1, errors
-    assert "the lab job has 17 steps, not 16 (LAB_STEPS) or 15 (LAB_STEPS_BEFORE_JOUST);" in count[0], errors
+    assert "the lab job has 18 steps, not 17 (LAB_STEPS) or 16 (LAB_STEPS_BEFORE_JOUST);" in count[0], errors
 
 
 @pytest.mark.parametrize("shape", ["joust", "before"])
@@ -1476,12 +1492,12 @@ def test_a_lab_n_that_keeps_the_lab_only_steps_is_refused(lab_list, shape):
 
 
 @pytest.mark.parametrize(("shape", "local", "pinned", "constant"), [
-    ("before", 13, 15, "LAB_STEPS_BEFORE_JOUST"),
-    ("joust", 14, 16, "LAB_STEPS"),
+    ("before", 14, 16, "LAB_STEPS_BEFORE_JOUST"),
+    ("joust", 15, 17, "LAB_STEPS"),
 ])
 def test_a_lab_n_step_mismatch_names_the_step_s_place_in_the_pinned_shape(lab_list, shape, local, pinned, constant):
-    # lab-2 omits the lab-only steps, so its take-down is its step 13 (14 on the joust shape) but the
-    # pinned shape's step 15 (16). The message gives the step's place in the constant it names, which is the take-down,
+    # lab-2 omits the lab-only steps, so its take-down is its step 14 (15 on the joust shape) but the
+    # pinned shape's step 16 (17). The message gives the step's place in the constant it names, which is the take-down,
     # not the gVisor runtime tests that sit at lab-2's own index in the constant.
     def edit(doc):
         if shape == "joust":
@@ -1586,9 +1602,10 @@ def test_one_job_mixed_inside_itself_before_the_joust_is_refused_by_the_restart_
 
 
 
-# --- The hang dump, the capture buffer and the container listing: while their three pull
-# request path runs, the live step takes exactly two forms with their env, the capture start step exactly two bodies,
-# and the listing step is accepted byte for byte right before the lab goes down; nothing else passes.
+# --- The hang dump, the capture buffer and the container listing: the live step takes
+# exactly the hang dump form with its unbuffered env, the capture start step exactly the 32 MiB body, and every lab job
+# holds the listing step byte for byte right before the lab goes down; the forms the lab jobs held before, and
+# anything else, are refused.
 START_STEP = "Start the capture witness on the runner's own network namespace, outside every container"
 DUMP_OPEN = "timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v "
 DUMP_CLOSE = " -o faulthandler_timeout=900"
@@ -1598,16 +1615,15 @@ def _start_step(job):
     return next(s for s in job["steps"] if s.get("name") == START_STEP)
 
 
-def _form_run(job, dump):
-    """The job's live run rebuilt in one form from its own modules and durations, whichever form it holds."""
+def _job_modules(job):
+    """The job's live modules and its durations figure, read from its own live step."""
     run = str(_live_step(job["steps"])["run"])
-    durations = int(re.search(r"--durations=(\d+)", run).group(1))
-    return _live_run([w for w in shlex.split(run) if w.endswith(".py")], durations, dump)
+    return [w for w in shlex.split(run) if w.endswith(".py")], int(re.search(r"--durations=(\d+)", run).group(1))
 
 
 def _with_dump(job, run_change=lambda r: r, env=("PYTHONUNBUFFERED", "1")):
     step = _live_step(job["steps"])
-    step["run"] = run_change(_form_run(job, dump=True))
+    step["run"] = run_change(_live_run(*_job_modules(job)))
     step["env"] = {k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}
     if env is not None:
         step["env"] = {**step["env"], env[0]: env[1]}
@@ -1639,7 +1655,7 @@ def test_the_live_step_in_the_hang_dump_form_passes_in_every_lab_job(lab_list):
 ], ids=["a_later_abort", "an_earlier_abort", "another_signal", "another_kill_after", "no_v", "no_u", "no_faulthandler",
         "another_dump_value", "no_dump", "a_second_dump", "another_option", "the_dump_before_the_modules", "dash_k",
         "no_timeout"])
-def test_a_live_step_off_the_two_forms_is_refused(lab_list, change):
+def test_a_live_step_off_its_one_form_is_refused(lab_list, change):
     errors = lab_list.edit(lambda d: _with_dump(d["jobs"]["lab"], change))
     assert _refused(errors), errors
 
@@ -1651,20 +1667,69 @@ def test_the_hang_dump_form_without_its_unbuffered_env_is_refused(lab_list, env)
     assert _refused(errors), errors
 
 
-def test_todays_form_with_the_unbuffered_env_is_refused(lab_list):
-    def unbuffered(d):
-        job = d["jobs"]["lab"]
-        step = _live_step(job["steps"])
-        step["run"] = _form_run(job, dump=False)
-        step["env"] = {**step["env"], "PYTHONUNBUFFERED": "1"}
+# The forms every lab job held before the hang dump path: each of the three pieces alone, in one job
+# and in every job, is refused. Each is built from its own text here, not from a check_repo constant, since the
+# narrowing removes the old ones.
+OLD_RUN_OPEN = "python -m pytest -q -rs "
 
-    errors = lab_list.edit(unbuffered)
-    assert any("goes with the hang dump form alone" in e for e in errors), errors
+
+def _old_live_step(job, env=False):
+    """The job's live step back on the plain form; with `env`, still unbuffered, else with that env key gone too."""
+    step = _live_step(job["steps"])
+    modules, durations = _job_modules(job)
+    step["run"] = OLD_RUN_OPEN + " ".join(modules) + f" --durations={durations}"
+    if not env:
+        step["env"] = {k: v for k, v in step["env"].items() if k != "PYTHONUNBUFFERED"}
+
+
+def _old_start(job):
+    """The capture start back on libpcap's default buffer: the 32 MiB body less its -B."""
+    mod = _module(REPO)
+    body = mod.LAB_RUN_8_NEW.replace(" -U -B 32768 -s 128 ", " -U -s 128 ", 1)
+    assert body != mod.LAB_RUN_8_NEW and "-B" not in body.split("tcpdump -i any", 1)[1].split("\n", 1)[0]
+    _start_step(job)["run"] = body
+
+
+def _no_listing(job):
+    mod = _module(REPO)
+    assert mod.LAB_LISTING_STEP in job["steps"]
+    job["steps"] = [s for s in job["steps"] if s != mod.LAB_LISTING_STEP]
+
+
+def _old_job(job):
+    _old_live_step(job)
+    _old_start(job)
+    _no_listing(job)
+
+
+OLD_PIECES = {
+    "the_plain_live_run": _old_live_step,
+    "the_plain_live_run_unbuffered": lambda j: _old_live_step(j, env=True),
+    "the_start_without_its_buffer": _old_start,
+    "no_listing_step": _no_listing,
+    "all_three_old": _old_job,
+}
+
+
+@pytest.mark.parametrize("where", ["lab", "lab-2", "every_lab_job"])
+@pytest.mark.parametrize("piece", list(OLD_PIECES))
+def test_the_old_form_of_each_piece_is_refused(lab_list, piece, where):
+    def edit(d):
+        if where == "every_lab_job":
+            _both(d, OLD_PIECES[piece])
+        else:
+            OLD_PIECES[piece](d["jobs"][where])
+
+    errors = lab_list.edit(edit)
+    jobs = list(_lab_jobs(yaml.safe_load((lab_list.root / CI).read_text()))) if where == "every_lab_job" else [where]
+    for job in jobs:
+        assert any(f"the {job} job" in e and ("exact form" in e or "differs from the pinned lab step" in e
+                                               or "steps, not" in e) for e in errors), (job, errors)
 
 
 def test_the_capture_start_with_the_32_mib_buffer_passes_in_every_lab_job(lab_list):
     mod = _module(REPO)
-    assert mod.LAB_RUN_8_NEW.replace(" -B 32768", "", 1) == mod.LAB_RUN_8 and " -U -B 32768 -s 128 " in mod.LAB_RUN_8_NEW
+    assert mod.LAB_RUN_8_NEW.count(" -U -B 32768 -s 128 --nano ") == 1
     assert lab_list.edit(lambda d: _both(d, lambda j: _start_step(j).__setitem__("run", mod.LAB_RUN_8_NEW))) == []
 
 
@@ -1679,7 +1744,7 @@ def test_the_capture_start_with_the_32_mib_buffer_passes_in_every_lab_job(lab_li
 def test_a_capture_start_with_any_other_buffer_is_refused(lab_list, change):
     mod = _module(REPO)
     body = mod.LAB_RUN_8_NEW.replace(*change)
-    assert body not in (mod.LAB_RUN_8, mod.LAB_RUN_8_NEW), change
+    assert body != mod.LAB_RUN_8_NEW, change
     errors = lab_list.edit(lambda d: _both(d, lambda j: _start_step(j).__setitem__("run", body)))
     assert any("differs from the pinned lab step" in e for e in errors), errors
 
