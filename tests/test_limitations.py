@@ -5974,6 +5974,12 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
                                "test_every_check_passes_on_the_clean_reports_server",
                                "test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it"))
     assert "intake, which takes requests with no token, takes both foreign requests" in effect
+    # The live origin test verifies intake's candidate; failed before it on this phrase.
+    for phrase in ("`knight verify` then replays the candidate by one fresh origin run of intake with no signature, and it is verified",
+                   "the capture shows the replay call reached intake's address alone",
+                   "No live run shows a dropped origin finding, since no lab server changes its answer between two runs"):
+        assert phrase in effect, phrase
+    _cited(effect, EXIT_TEST, ("test_the_live_origin_test_verifies_intakes_candidate_with_no_signature",))
     _cited(effect, FUZZ_TESTS, ("test_the_client_dials_only_the_approved_address",))
     # The row and its closing column state the rule and the planned fix in words anybody can follow.
     for text in (effect, closed):
@@ -5982,33 +5988,140 @@ def test_limitations_says_the_live_exit_test_finds_w4_and_w3_and_the_rest_waits_
     assert "list methods without a token" in closed and "call_token" not in closed, closed
 
 
-def test_limitations_says_fuzz_findings_are_unverified_candidates_and_the_two_hashes_are_one_observation() -> None:
-    """Row 12 and decision 12: the fuzz finding types are candidates knight verify never replays, verdicts for W2 and
-    W3 are part 6's and W4 has none, and the fuzz hash and the mcp-scan hash read the same bytes."""
+def test_limitations_says_each_fuzz_type_is_verified_by_a_fresh_run_and_an_observed_rug_pull_is_never_verified() -> None:
+    """knight verify judges an origin finding on a
+    fresh origin run, a rug pull that rests on a failed stability check on a fresh definitions run and an internal
+    authorization server on a fresh authorization run; knight findings lists each verified or dropped and the report
+    prints each verdict in words of its own; the audience type waits in its skip words; a rug pull two runs' lists
+    alone make is observed and never verified; and the fuzz hash and the mcp-scan hash read the same
+    bytes. docs/tools/mcp.md and the row on the server deciding say the same. Failed before the fix: each said the
+    rug pull and the internal server waited in their skip words and W4 had no verdict. The audience
+    finding is judged on a fresh audience run under its own approval, so the row names the observed rug
+    pull alone and its closing cell accepts it; failed before the fix on the row's new title."""
     from knight import findings
 
     assert set(findings.MCP_FUZZ_TYPES) == {"mcp.rug_pull", "mcp.token_audience_not_validated", "mcp.auth_metadata_internal_server",
                                             "mcp.origin_not_validated"}
-    assert "was not found by mcp-scan's inspect, so no second inventory can judge it" in (ROOT / "src" / "knight" / "findings.py").read_text(encoding="utf-8")
-    gap, effect, closed = _row_with(_gap_rows(), "MCP fuzz findings are candidates that nothing verifies")
+    skip = "finding, and knight verify judges no fresh mcp-fuzz run of that type yet"
+    assert skip in (ROOT / "src" / "knight" / "findings.py").read_text(encoding="utf-8")
+    observed = ("is observed, not verified: two mcp-fuzz runs listed different tools at their first listing, and no request sent again "
+                "can show what the server served before; knight verify does not judge it")
+    gap, effect, closed = _row_with(_gap_rows(), "A rug pull two runs alone observed is a candidate that nothing verifies")
+    audience = ("`knight verify` replays an `mcp.token_audience_not_validated` finding by one fresh audience run of the same server, "
+                "under a signed approval for that one call at every autonomy level")
     for phrase in ("`mcp.rug_pull`, `mcp.token_audience_not_validated`, `mcp.auth_metadata_internal_server` or "
                    "`mcp.origin_not_validated` (`findings.MCP_FUZZ_TYPES`)",
-                   "`knight verify` replays none of them",
+                   "`knight verify` replays an `mcp.origin_not_validated` finding an origin run found by one fresh mcp-fuzz origin run of "
+                   "the same server",
+                   "an `mcp.rug_pull` finding that rests on a failed stability check by three fresh definitions runs of one knight verify",
+                   "an `mcp.auth_metadata_internal_server` finding an authorization run found by one fresh authorization run",
+                   "Knight never connects to an authorization server a document names",
+                   "`knight findings` lists each verified or dropped on its verdict",
+                   audience,
+                   "on a token the operator adds again to the slot of the server the source call named (`judge_audience`)",
+                   "a finding with no approval, or whose slot would open no token, is skipped before any call",
+                   "rests on the operator's word for whom the token was made, and the report names that server by its scope id",
+                   f"A rug pull that rests on two records' differing tools lists alone, with no failed stability check, {observed}",
+                   "The report prints each verdict in words of its own: section 4 names the fresh run, what it gave and the criteria "
+                   "row that judged it, and section 6 says what the fresh run of a dropped one gave",
                    "A rug pull is also made when two mcp-fuzz records of the same server hold whole tools lists with "
                    "different hashes",
                    "the first record's hash is the first contact, and later ones fold into the same finding",
-                   "Verdicts for the first two, W2 and W3, come with the replay client in the pull request after "
-                   "M5-key-route",
-                   "W4 has no verdict",
-                   "An `mcp.origin_not_validated` finding is found and not verified: it stays a candidate, since no fuzz "
-                   "finding has a verdict path yet",
                    "two readings of the same bytes by two tools Knight ships",
                    "one observation and not a second source"):
         assert phrase in effect, phrase
+    for gone in ("replays none of the other three", "W4 has no verdict", "no second inventory can judge it", "does not yet print",
+                 "the finding is an `mcp.rug_pull` finding, and knight verify", skip, "comes with the audience replay"):
+        assert gone not in effect, gone
     _cited(effect, FUZZ_TESTS, ("test_the_definitions_hash_equals_the_agent_scan_parser_hash_on_one_document",))
-    _cited(effect, ROOT / "tests" / "test_findings.py", ("test_two_vouched_definitions_records_of_one_origin_with_different_hashes_make_a_rug_pull_candidate_and_the_first_record_is_first_contact",))
-    assert closed.startswith("The pull request after M5-key-route: "), closed
+    _cited(effect, ROOT / "tests" / "test_findings.py", ("test_two_vouched_definitions_records_of_one_origin_with_different_hashes_make_a_rug_pull_candidate_and_the_first_record_is_first_contact",
+                                                         "test_a_written_origin_verdict_stands_and_the_fresh_run_folds_in_as_a_source",
+                                                         "test_a_written_rug_pull_verdict_on_three_fresh_runs_stands_and_a_later_stable_run_folds_in",
+                                                         "test_a_written_internal_server_verdict_of_either_result_stands",
+                                                         "test_a_rug_pull_on_two_runs_alone_is_observed_and_skipped_in_fixed_words",
+                                                         "test_a_written_audience_verdict_stands_and_names_the_tokens_server"))
+    _cited(effect, ROOT / "tests" / "test_report.py", ("test_a_verified_origin_finding_prints_its_fresh_run_in_section_4_in_both_tiers",
+                                                       "test_a_dropped_origin_finding_prints_its_fresh_run_in_section_6_in_both_tiers",
+                                                       "test_a_rug_pull_two_runs_alone_observed_is_labelled_observed_and_never_verified",
+                                                       "test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_both_tiers"))
+    _cited(effect, ROOT / "tests" / "test_verifier.py", ("test_knight_verify_runs_the_fresh_origin_run_and_appends_a_verdict_that_cites_both_runs",
+                                                         "test_knight_verify_judges_a_rug_pull_and_an_internal_server_on_their_fresh_runs",
+                                                         "test_an_audience_group_without_its_approval_is_skipped_before_any_call",
+                                                         "test_an_audience_group_whose_slot_holds_no_token_is_skipped_before_any_call",
+                                                         "test_knight_verify_judges_an_audience_finding_on_one_fresh_run_under_its_own_approval"))
+    assert closed == "Accepted: no request sent again can show what a server served before", closed
+    section = " ".join(_fuzz_section().split())
+    for phrase in ("`knight verify` replays an `mcp.origin_not_validated` finding an origin run found by one fresh origin run of the same server",
+                   "an `mcp.rug_pull` finding that rests on a failed stability check by three fresh definitions runs of one knight verify",
+                   "an `mcp.auth_metadata_internal_server` finding an authorization run found by one fresh authorization run",
+                   "`knight findings` lists each verified or dropped on its verdict",
+                   "the report prints each verdict in words of its own in both tiers",
+                   f"A rug pull that rests on two records' differing tools lists alone {observed}",
+                   "`knight verify` replays an `mcp.token_audience_not_validated` finding by one fresh audience run of the same server under "
+                   "a signed approval for that one call, asked at every autonomy level",
+                   "`knight verify --emit-calls` writes the call file to sign",
+                   "a finding with no approval, or whose slot would open no token, is skipped before any call",
+                   "The verdict rests on the operator's word for whom the token was made, as the finding does"):
+        assert phrase in section, phrase
+    for gone in ("replays none of them", "The other three stay candidates", "the third has none", "does not yet print", skip,
+                 "Its verdict comes with the audience replay"):
+        assert gone not in section, gone
+    _gap, decides, _closed = _row_with(_gap_rows(), "The server decides whether its MCP finding is verified or dropped")
+    assert ("The same holds for an `mcp.origin_not_validated` finding, judged on one fresh mcp-fuzz origin run of the same server "
+            "(`src/knight/verify/mcp_fuzz.py` `judge_origin`)") in decides, decides
+    # A rug pull is judged on three fresh runs (Y6) and an audience finding is never dropped (Y5).
+    assert ("for an internal authorization server finding, judged on one fresh authorization run (`judge_internal`): a server "
+            "whose metadata document names no internal authorization server gets its finding dropped") in decides, decides
+    assert ("and for a rug pull, judged on three fresh definitions runs of one knight verify (`judge_rug_pull`, `RUG_RUNS`): a "
+            "server whose tools stay stable on each of the three gets its finding dropped") in decides, decides
+    assert ("An `mcp.token_audience_not_validated` finding, judged on one fresh audience run (`judge_audience`), is never dropped: a "
+            "server that refuses the operator's token on the fresh run, with the garbage token refused, leaves it inconclusive "
+            "(`AUDIENCE_REFUSED`)") in decides, decides
+    for gone in ("judged on one fresh definitions or authorization run", "with the garbage token refused, gets its finding dropped"):
+        assert gone not in decides, gone
 
+
+def test_the_rug_pull_words_name_the_newest_failing_runs_first_whole_list_and_which_later_run_keeps_a_drop() -> None:
+    """A rug pull's fresh run is compared with the first whole
+    tools list of the newest run of the finding whose check failed, and the reason words, the catalog comment, the row
+    and docs/tools/mcp.md say so; a later run keeps a drop only when its two stability checks passed, its every tools list
+    answered whole and it serves that list alone. The
+    internal server's reason says the run read no document, the audience sentence names why the fresh audience run
+    counts whatever it reported, and verifier.py names both skips of an audience group. Failed before its fix: each
+    said the finding's first tools list, or the older words."""
+    from knight.verify import mcp_fuzz
+
+    newest = "the first whole tools list of the newest run of the finding whose check failed"
+    for words in (mcp_fuzz.RUG_REPRODUCED, mcp_fuzz.RUG_NOT_REPRODUCED, mcp_fuzz.RUG_MOVED):
+        assert newest in words and "the finding's first" not in words, words
+    assert mcp_fuzz.INTERNAL_GONE == ("the run read no metadata document, and it records the status of the last well-known path it "
+                                      "read alone, so it cannot show that every well-known path answered 404")
+    catalog = " ".join(line.strip().lstrip("#").strip() for line in (ROOT / "catalog" / "verification.yaml").read_text(encoding="utf-8").splitlines())
+    assert f"The fresh definitions run's first tools list is {newest}, and a check the finding lists fails again: reproduced." in catalog
+    verifier = " ".join((ROOT / "src" / "knight" / "verifier.py").read_text(encoding="utf-8").split())
+    assert "so a group with no approval, or whose slot would open no token, is skipped before any call" in verifier
+    assert "a group with neither" not in verifier
+    _gap, effect, _closed = _row_with(_gap_rows(), "A rug pull two runs alone observed is a candidate that nothing verifies")
+    for text in (effect, " ".join(_fuzz_section().split())):
+        for phrase in (f"fresh run must start from {newest}",
+                       "its first tools list is compared with the first whole tools list of the newest such run",
+                       "A later definitions run of the same server whose two stability checks passed, whose every tools list "
+                       "answered whole and which serves that list alone shows no rug pull of its own, so it neither reopens a "
+                       "dropped rug pull nor makes its verdict stale",
+                       "a run that serves any other list, or two lists, reopens the drop, or makes the verdict stale when it comes "
+                       "between the fresh run and the verdict",
+                       "A server whose tool list changed for good then leaves the rug pull a candidate, since a fresh run that starts "
+                       "from the new list is inconclusive",
+                       "since that fresh audience run, a run that can report the internal finding, comes after its fresh "
+                       "authorization run, whatever it reported"):
+            assert phrase in text, phrase
+        for gone in ("start from the finding's first tools list", "reports the internal finding again after its fresh authorization run",
+                     "shows no rug pull of its own neither reopens", "fails no check and serves that list alone"):
+            assert gone not in text, gone
+    _cited(effect, ROOT / "tests" / "test_findings.py", ("test_a_definitions_run_that_shows_a_rug_pull_again_reopens_the_drop",
+                                                         "test_a_run_is_quiet_only_on_the_first_list_of_the_newest_earlier_run_whose_check_failed"))
+    _cited(effect, ROOT / "tests" / "test_verify_mcp.py",
+           ("test_a_rug_pull_whose_failing_run_errored_its_first_tools_list_is_compared_from_its_first_whole_list",))
 
 def test_limitations_says_the_fuzz_clients_network_rules_are_its_own_code_behind_the_guard() -> None:
     """The egress proxy is built but no MCP profile opts into it, so the guard and the
@@ -6296,7 +6409,9 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
                    "started with `--downstream`, forwards each call's token to the lab's downstream API",
                    "on the real gate and run loop with a fake container backend",
                    "The read-only replay client of the design",
-                   "holds no verdict row for `mcp.rug_pull` or `mcp.token_audience_not_validated`",
+                   # knight verify judges both types on fresh mcp-fuzz runs, which call no tool.
+                   "`knight verify` judges `mcp.rug_pull` and `mcp.token_audience_not_validated` on fresh mcp-fuzz runs, "
+                   "which list tools and present a token and call no tool",
                    # `presented` means a token frame was taken, not that a request went out.
                    "The output's `auth` word `presented` means the run took a token frame, not that any request went "
                    "out: a run whose first connect fails prints `presented` all the same",
@@ -7395,3 +7510,92 @@ def test_the_cut_build_row_says_what_is_killed_and_what_is_not_measured(real_run
     assert "start_new_session=True" in inspect.getsource(images._run_build)
     assert "os.killpg(proc.pid, signal.SIGKILL)" in inspect.getsource(images._cut_build)
     assert images.BUILD_SLICE == 5.0 and "except BaseException:" in inspect.getsource(images._run_build)
+
+
+def test_the_docs_say_the_rules_for_a_rug_pull_drop_an_audience_finding_and_a_record_unread_after_the_plan() -> None:
+    """The row on the fuzz types and docs/tools/mcp.md say that a rug pull is dropped
+    only when each of three fresh runs shows the tools stable (Y6, RUG_FEWER), that a fresh audience run whose server
+    refuses the token never drops the finding (Y5, AUDIENCE_REFUSED), what knight verify needs before it takes a fresh
+    audience run (Y8, AUDIENCE_NEEDS) and that a record unread after the plan skips the finding (Y7, UNBUILT); the
+    audience row and the audience_enforced line say a refusal drops nothing; each stability check line says a compared
+    list that is not whole is error with partial (Y1); and the comment on the fresh runs constant names the rug pull's three. Failed before
+    Y10: each said the older words, or nothing."""
+    from knight import report, verifier
+    from knight.verify import mcp_fuzz
+
+    assert mcp_fuzz.RUG_RUNS == 3 and mcp_fuzz.RUG_FEWER and mcp_fuzz.AUDIENCE_REFUSED and report.AUDIENCE_NEEDS and verifier.UNBUILT
+    rows = _gap_rows()
+    _gap, effect, _closed = _row_with(rows, "A rug pull two runs alone observed is a candidate that nothing verifies")
+    section = " ".join(_fuzz_section().split())
+    for text in (effect, section):
+        for phrase in ("A rug pull is dropped only when each of its three fresh runs shows the tools stable, so one run on which the "
+                       "server served its tools unchanged drops nothing",
+                       "a drop on fewer than three is inconclusive (`RUG_FEWER`)",
+                       "Report section 6 says what knight verify needs before it takes the fresh audience run of a candidate with no "
+                       "verdict (`report.AUDIENCE_NEEDS`), since a skip writes no chain entry",
+                       "A fresh audience run whose server refuses the operator's token, with the garbage token refused, leaves the "
+                       "finding inconclusive and never drops it (`AUDIENCE_REFUSED`): a refused token cannot be told from one that "
+                       "expired, was revoked or is another token",
+                       "A source record that read at the plan and cannot be read when the call is built skips the finding in fixed "
+                       "words (`verifier.UNBUILT`) and makes no call"):
+            assert phrase in text, phrase
+    assert ("a run with no whole list builds no rug pull, and a fresh run holding a tools list that is not whole is inconclusive "
+            "(`RUG_PARTIAL`)") in section
+    _cited(effect, ROOT / "tests" / "test_verify_mcp.py",
+           ("test_a_rug_pull_is_dropped_only_when_each_of_three_fresh_runs_shows_the_tools_stable",
+            "test_a_fresh_audience_run_whose_server_refuses_the_operators_token_is_inconclusive_and_never_not_reproduced"))
+    _cited(effect, ROOT / "tests" / "test_findings.py", ("test_a_rug_pull_drop_on_one_stable_fresh_run_does_not_hold",
+                                                         "test_an_audience_finding_is_never_dropped_and_a_drop_built_for_one_is_named"))
+    _cited(effect, ROOT / "tests" / "test_verifier.py", ("test_knight_verify_drops_a_rug_pull_only_on_three_stable_fresh_runs",
+                                                         "test_a_source_record_unread_after_the_plan_skips_the_finding_in_fixed_words_and_makes_no_call"))
+    _cited(effect, ROOT / "tests" / "test_report.py", ("test_an_audience_finding_whose_server_refuses_the_token_stays_a_candidate_and_section_6_says_why",
+                                                       "test_section_6_says_what_knight_verify_needs_for_an_audience_candidate_with_no_verdict"))
+    refused = ("A refused token cannot be told from one that expired or was revoked either, so a fresh audience run that refuses it "
+               "never drops an audience finding (`judge_audience`, `AUDIENCE_REFUSED`)")
+    _gap, audience, _closed = _row_with(rows, "The MCP audience check takes the operator's word for the audience")
+    assert refused in audience, audience
+    lines = {line.split("|")[1].strip(): line for line in _fuzz_section().splitlines() if line.startswith("| `")}
+    assert refused in lines["`audience_enforced`"], lines["`audience_enforced`"]
+    assert ("Two whole lists that differ fail it; otherwise the first compared list that is not whole makes it `error`, with `partial` "
+            "when that list was cut or names a next page Knight does not follow and its fault word when it failed, never `pass`") in lines[
+        "`definitions_stable_in_session`"]
+    assert ("with `error`, and `partial` or the fault word, for a compared list that is not whole the same way"
+            in lines["`definitions_stable_across_sessions`"])
+    source = (ROOT / "src" / "knight" / "verify" / "mcp_fuzz.py").read_text(encoding="utf-8")
+    assert "RUNS = 1  # fresh runs any verdict but a rug pull's rests on (RUG_RUNS):" in source
+
+
+def test_the_docs_say_round_5bs_rules_for_the_runs_that_reopen_the_runs_named_and_the_rug_verdict() -> None:
+    """ The paged list row carries its own title; it and docs/tools/mcp.md say
+    which later runs reopen a rug pull drop (Z1), which runs are named and the stability check's precedence (Z2), and the
+    rug verdict rule, the first reproduced run's verdict else the last's (Z6). Failed before Z5: each said the older
+    words, or nothing."""
+    rows = _gap_rows()
+    _gap, paged, _closed = _row_with(rows, "Knight does not follow a tool list's next page; a paged list is not judged, it is named")
+    assert _gap == "Knight does not follow a tool list's next page; a paged list is not judged, it is named", _gap
+    _gap, rug, _closed = _row_with(rows, "A rug pull two runs alone observed is a candidate that nothing verifies")
+    section = " ".join(_fuzz_section().split())
+    for text in (rug, section):
+        for phrase in ("Every later done definitions run of the finding's server is held to this, a source of the finding or not",
+                       "A fresh run that shows the rug pull makes the verdict reproduced, citing the first run that shows it, "
+                       "whatever a later run shows"):
+            assert phrase in text, phrase
+    assert ("The key is `paged` when a list names a next page, else `cut` when one was cut, else `failed` when one got no answer, "
+            "else `error` when every list is whole and a check is error") in paged, paged
+    assert "otherwise it is `error` at the first compared list that is not whole" in paged, paged
+    assert "`paged` before `cut`, then `failed` and `error`" in section, section
+
+
+def test_the_mcp_fuzz_client_names_itself_and_a_known_gaps_row_says_so() -> None:
+    """mcp-fuzz sends its own name in clientInfo and in its
+    User-Agent, so a server that keys on the name can serve Knight stable tool lists and every other client the pulled
+    ones, and three quiet fresh runs do not help. A Known gaps row says so in the client's own strings, and that
+    changing the name is the owner's call. Failed before: no row named the fuzz client's name."""
+    source = (ROOT / "mcpfuzz" / "client.py").read_text(encoding="utf-8")
+    name = re.search(r'^CLIENT_NAME = "([^"]+)"$', source, re.M)
+    agent = re.search(r'^USER_AGENT = "([^"]+)"$', source, re.M)
+    assert name and agent, "mcpfuzz/client.py sets no CLIENT_NAME or USER_AGENT string"
+    _gap, row, _closed = _row_with(_gap_rows(), "The MCP fuzz client names itself")
+    for phrase in (f'`{{"name": "{name.group(1)}"', f"`User-Agent: {agent.group(1)}`", "three fresh definitions runs",
+                   "Changing the name is the owner's call"):
+        assert phrase in row, phrase

@@ -57,7 +57,10 @@ install_seconds = 450.44
 # Measured on run 47091893550: 373.315 s. Plus 60 s, projected, for a later change's origin live test: three
 # mcp-fuzz origin calls of three requests each, a container start apiece, and the intake service started beside
 # reports by the mcp profile. The 60 s is a projection, replaced after lab-2's first run with it.
-"tests/live/test_m5_exit.py" = 433.315
+# Plus 30 s, projected, for a later change: the origin live test's knight verify replay, one more mcp-fuzz origin
+# call at the 20 s each of the 60 s above, and 10 s for knight findings, the report in both tiers and the witness read.
+# 433.315 + 30 = 463.315. Not measured; replaced after lab-2's first run with it.
+"tests/live/test_m5_exit.py" = 463.315
 "tests/live/test_memory_record_live.py" = 15.511
 "tests/live/test_guard_counts_live.py" = 102.341
 

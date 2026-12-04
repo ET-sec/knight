@@ -2,16 +2,21 @@
 
 The definitions run is the first. One session lists the server's tools `relists` times, then its resources, resource
 templates and prompts once each; a fresh session then lists each of the four once. Every list gives one definitions
-record: its session, its list word, its count and its SHA-256 (client.hash_definitions for the tools, client.hash_list
-for the rest), or a failed status and the client's closed fault word. The first tools list is the hash at first
-contact.
+record: its session, its list word, its count and its SHA-256 (for the tools, Session.list's digest over
+client.hash_definitions and client.hash_list, so every field of every tool counts; client.hash_list for the rest), or
+a failed status and the client's closed fault word. The first tools list is the hash at first contact. The checks
+compare that recorded hash and nothing else.
 
 Two check records judge the tools lists. definitions_stable_in_session compares every tools list of the first session
 with the first one; definitions_stable_across_sessions compares the fresh session's tools list with that first one. A
-check fails when a list that answered gives another hash, and names that list's request and reply by their SHA-256.
-Otherwise it is error when any list it compares failed, since a list that did not answer shows nothing, and pass only
-when every one answered with the same hash. The other lists are hashed and recorded for the parser, never judged
-here, since a server need not offer them. A record holds hashes, counts, status codes and closed words, never text a
+check fails when a whole list (answered, not cut, naming no next page) gives another hash than the first whole one,
+and names that list's request and reply by their SHA-256. Otherwise it is error at the first list it compares that is
+not whole: with the client's fault word for a list that failed, since a list that did not answer shows nothing, and
+with PARTIAL for one that answered but was cut or names a next page, since the client follows no cursor and its hash
+covers the first page alone, so a tool changed on a later page shows in no hash. A partial list whose hash differs
+from a whole one's is error too, never a fail: the paging alone can make the hashes differ. A check passes only when
+every list it compares is whole with the same hash. The other lists are hashed and recorded for the parser, never
+judged here, since a server need not offer them. A record holds hashes, counts, status codes and closed words, never text a
 server sent.
 
 The authorization run sends one initialize with no token and reads the reply's `WWW-Authenticate` challenges
@@ -75,6 +80,8 @@ IN_SESSION = "definitions_stable_in_session"
 ACROSS_SESSIONS = "definitions_stable_across_sessions"
 PASS, FAIL, ERROR, SKIPPED = "pass", "fail", "error", "skipped"
 CHANGED = "changed"
+# The detail of a stability check that compared a list that answered but was cut or names a next page.
+PARTIAL = "partial"
 BASIS = "observed"
 OTHER_LISTS = tuple(method for method in client.LISTS if method is not client.Method.TOOLS_LIST)
 
@@ -112,16 +119,24 @@ def judged(word: str, result: str, listing: client.Listing, detail: str | None) 
     }
 
 
+def _whole(listing: client.Listing) -> bool:
+    """Whether a list answered whole: not failed, not cut, and naming no next page."""
+    return listing.status == "ok" and not listing.cut and not listing.more
+
+
 def stability(word: str, listings: list[client.Listing]) -> dict[str, Any]:
-    """fail at the first answered list whose hash is not the first answered one's; else error at the first list that
-    failed; else pass, naming the last list compared."""
-    answered = [listing for listing in listings if listing.status == "ok"]
-    for listing in answered[1:]:
-        if listing.definitions_sha256 != answered[0].definitions_sha256:
+    """fail at the first whole list whose hash is not the first whole one's; else error at the first list that is not
+    whole, with its fault word when it failed and PARTIAL when it answered but was cut or names a next page; else pass,
+    naming the last list compared."""
+    whole = [listing for listing in listings if _whole(listing)]
+    for listing in whole[1:]:
+        if listing.definitions_sha256 != whole[0].definitions_sha256:
             return judged(word, FAIL, listing, CHANGED)
     for listing in listings:
         if listing.status != "ok":
             return judged(word, ERROR, listing, listing.fault)
+        if not _whole(listing):
+            return judged(word, ERROR, listing, PARTIAL)
     return judged(word, PASS, listings[-1], None)
 
 

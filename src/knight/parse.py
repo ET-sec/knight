@@ -2468,12 +2468,17 @@ MCP_FUZZ_WORDS = (
     "changed", "connect_failed", "control", "cut", "deadline",
     "link_local", "loopback", "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result",
     "no_session", "no_session_id", "no_token", "no_token_unknown", "not_fetched", "not_found", "not_header_mismatch",
-    "not_http", "not_json", "not_object", "older_revision", "open", "other", "other_refusal", "private", "refused_all",
-    "reset", "rpc_error", "send_failed", "server_error", "session_id", "short", "sse", "status", "timeout",
-    "tls_failed", "token_refused", "token_required", "too_many", "unspecified", "version",
+    "not_http", "not_json", "not_object", "older_revision", "open", "other", "other_refusal", "partial", "private",
+    "refused_all", "reset", "rpc_error", "send_failed", "server_error", "session_id", "short", "sse", "status",
+    "timeout", "tls_failed", "token_refused", "token_required", "too_many", "unspecified", "version",
 )
 # The keys an https server record adds at its end: the run's tls facts and the words of its handshakes that failed.
 MCP_FUZZ_TLS_KEYS = ("tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_faults", "tls_suite")
+# The detail a stability check is error with when a tools list it compares answered but was cut or names a next page
+# (mcpfuzz/checks.py PARTIAL). The client writes it on the two stability checks with result error alone, and never as a
+# listing's fault, so it is read there alone.
+MCP_FUZZ_PARTIAL = "partial"
+MCP_FUZZ_STABILITY = ("definitions_stable_in_session", "definitions_stable_across_sessions")
 # The origin run's three checks, and the faults the client gives a request that got no status line. The origin run
 # writes each check's result, status and detail only in the combinations _fuzz_origin_written takes. A handshake that
 # failed over https is such a fault too.
@@ -2746,6 +2751,8 @@ def _fuzz_definitions(line: dict[str, Any], at: str) -> dict[str, Any]:
         "more": _fuzz_bool(line["more"], f"{at}: more"),
         "fault": _fuzz_word(line["fault"], MCP_FUZZ_WORDS, True, f"{at}: fault"),
     }
+    if record["fault"] == MCP_FUZZ_PARTIAL:
+        raise ParseError(f"{at}: fault is not a word the client writes for a listing")
     # A listing that worked has a count and a hash and no fault; one that failed has a fault and neither.
     answered = (record["count"] is not None, record["definitions_sha256"] is not None, record["fault"] is None)
     if answered != ((True,) * 3 if status == "ok" else (False,) * 3):
@@ -2793,6 +2800,8 @@ def _fuzz_check(line: dict[str, Any], at: str) -> dict[str, Any]:
     if record["check"] in MCP_FUZZ_ORIGIN_CHECKS and not _fuzz_origin_written(
             record["check"], record["state"], record["http_status"], record["detail"]):
         raise ParseError(f"{at}: result, http_status and detail are not a combination the origin run writes")
+    if record["detail"] == MCP_FUZZ_PARTIAL and (record["check"] not in MCP_FUZZ_STABILITY or record["state"] != "error"):
+        raise ParseError(f"{at}: detail is not a word the client writes for this check and result")
     return record
 
 
@@ -2846,7 +2855,8 @@ def mcp_fuzz_v1(data: bytes) -> list[dict[str, Any]]:
     that is not 64 lowercase hexadecimal characters, a whole number out of its range or written as a float, a key
     repeated, a listing whose status disagrees with its count, hash and fault, a session past the server's, an
     authorization server marked fetched or past the count, a capability declared, a check word given twice, an origin
-    check whose result, status and detail are not a combination the origin run writes, a blank line, a carriage
+    check whose result, status and detail are not a combination the origin run writes, the word partial anywhere but
+    as the detail of a stability check that is error, a blank line, a carriage
     return, more than MCP_FUZZ_LINES lines, or a server record that is not the last line and the only one, refuses
     the whole output. A refusal names a line and a key, never a value.
     """

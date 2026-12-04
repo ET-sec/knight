@@ -8,7 +8,8 @@ imported, so a broken table stops only what judges or parses a replay and
 never the kill switch. A table that is missing or malformed raises
 VerifyError, so no replay is judged by a rule that was not written down.
 `table().sha256` is the SHA-256 of the canonical JSON of the table's web part (its
-version and web rows; verify/ai.py reads the ai rows), and every verdict carries it.
+version and web rows; verify/ai.py reads the ai rows), and every web verdict carries it;
+every other verdict carries the hash of the part or row that judged it.
 
 `replayable(finding)` says why a finding cannot be judged (no row for its
 rule in its source's section, a variant or scheme the row does not judge,
@@ -276,8 +277,9 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
         return [f"{TABLE_PATH}: the file holds one top-level key, verification"]
     body = doc["verification"]
-    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "scout"} or type(body["version"]) is not int or body["version"] < 1:
-        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
+    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "mcp_fuzz", "scout"} or type(body["version"]) is not int or body["version"] < 1:
+        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz and scout "
+                "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them)"]
     web = body["web"]
     sections = set(SOURCES.values()) | {CALLBACK_SECTION}
     if (not isinstance(web, dict) or SOURCES[BASELINE] not in web or not set(web) <= sections
@@ -293,8 +295,9 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
 
 def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
-    checked against; VerifyError says what is wrong. The ai, mcp and scout rows (verify/ai.py, verify/mcp.py and
-    verify/scout.py) are left out, so the web part's hash is the one every web verdict carried before they came."""
+    checked against; VerifyError says what is wrong. The ai, mcp, mcp_fuzz and scout rows (verify/ai.py, verify/mcp.py,
+    verify/mcp_fuzz.py and verify/scout.py) are left out, so the web part's hash is the one every web verdict carried
+    before they came."""
     try:
         doc = yaml.safe_load((root / TABLE_PATH).read_text(encoding="utf-8"))
         schema = json.loads((root / FINDING_SCHEMA).read_text(encoding="utf-8"))

@@ -6496,3 +6496,21 @@ def test_a_one_handshake_line_with_no_handshake_is_read_and_one_that_read_a_stat
     assert parse.tls_one_facts({**none, "http_status": None}, "t")["tls_fault"] is None
     with pytest.raises(parse.ParseError, match="do not agree"):
         parse.tls_one_facts({**none, "http_status": 201}, "t")
+
+
+def test_a_stability_check_is_read_as_error_with_partial_and_partial_is_refused_on_any_other_record():
+    # mcpfuzz/checks.py stability is error with the closed word partial when a
+    # tools list it compares answered but was cut or names a next page. Failed before: partial was in no closed set, so
+    # the parser refused the output whole. The parser takes the word on the two stability checks with result error
+    # alone, and nowhere else: never on a pass or a fail, on another check, or as a listing's fault.
+    for at, word in ((10, "definitions_stable_in_session"), (11, "definitions_stable_across_sessions")):
+        records = parse.mcp_fuzz_v1(fuzz_with("fuzz-definitions.jsonl", at, result="error", detail="partial"))
+        assert (records[at]["check"], records[at]["state"], records[at]["detail"]) == (word, "error", "partial")
+    detail = "line {n}: detail is not a word the client writes for this check and result"
+    for at, result in ((10, "pass"), (10, "fail"), (11, "skipped")):
+        refused = _fuzz_refused(fuzz_with("fuzz-definitions.jsonl", at, result=result, detail="partial"))
+        assert refused == f"{parse.MCP_FUZZ} {detail.format(n=at + 1)}" and "partial" not in refused
+    refused = _fuzz_refused(fuzz_with("fuzz-authorization.jsonl", 2, result="error", detail="partial"))
+    assert refused == f"{parse.MCP_FUZZ} {detail.format(n=3)}"
+    refused = _fuzz_refused(fuzz_with("fuzz-definitions.jsonl", 4, fault="partial"))
+    assert refused == f"{parse.MCP_FUZZ} line 5: fault is not a word the client writes for a listing"

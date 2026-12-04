@@ -165,9 +165,15 @@ def test_the_full_tier_never_reads_hidden(made):
 # turn_hashes), its closed words (red_teaming, user) and Knight's PyRIT title; the count and hash are measured from the
 # canary's own output, not itemized against the old list. 525 -> 526, the
 # field name suffix: garak_report_v1 records now name the suffix key their run carried, None
-# for the canary's garak call, and every field name is a closed word of the sanitized tier.
-EXCUSED_COUNT = 526
-EXCUSED_SHA256 = "f957f9f394ef13e189e54051246956ca6ac597c23fa279e1f90624e830ddc079"
+# for the canary's garak call, and every field name is a closed word of the sanitized tier. 526 -> 554, the
+# verified fuzz findings (re-anchored onto main): the canary's authorization run and a new origin
+# run each get a fresh run and a verdict, and a new audience run gets its fresh run, so the leaves add the run ids m5
+# to m9, the origin and audience findings' types, titles and check words, the detail words accepted and other_refusal,
+# the reproduce block's field names control, control_state, first_http_status, first_request_sha256 and
+# foreign_server, its value reports (canary.MCP_FOREIGN, the test's own word), the server record's protocol version
+# 2025-11-25 and the verdicts' fixed reasons; the count and hash are measured from the canary's own output.
+EXCUSED_COUNT = 554
+EXCUSED_SHA256 = "e88a91df548c433ad8f41a389878dd7d7abf667f86414949e870efd2fce803b9"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -196,8 +202,10 @@ OWN_MARKED = {"number": 23, "time": 2}
 # words and times: the body, record, evidence and criteria hashes its two probe records, its chain entries and its
 # verdict hold, and the times those entries carry. The four counts are measured from the merged canary output. The PyRIT record
 # adds 93 report own words (the hashes its record, its chain entry and its finding hold) and 14 times,
-# measured from the canary's own output.
-OWN_READ = {"report own": 5494, "number": 24, "time": 1065, "signature": 99}
+# measured from the canary's own output. The verified fuzz and audience findings add 734
+# report own words and 100 times: the hashes and times of the origin and audience runs, their fresh runs, their
+# chain entries and the three verdicts, measured from the canary's own output on main.
+OWN_READ = {"report own": 6228, "number": 24, "time": 1165, "signature": 99}
 
 
 def test_every_excuse_is_named_and_pinned(made):

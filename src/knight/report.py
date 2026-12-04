@@ -143,8 +143,13 @@ finding for, since it does not say its turns were sent to the endpoint its
 call names, it does not hold exactly one conversation of the red_teaming
 attack, or that conversation's canary marker count or outcome word is not
 one the parser writes (`findings.pyrit_unread`, `PYRIT_UNREAD_WORDS`), the endpoint named by a keyed `E-` handle of its scope
-id in the sanitized tier (`AI_ENDPOINT_KIND`), what the
-latest plan skipped, the tester's
+id in the sanitized tier (`AI_ENDPOINT_KIND`), a "Not judged" line for
+each MCP server a done mcp-fuzz call holds a tools list that is not whole
+of, or a stability check in error, with no failed check
+(`findings.mcp_fuzz_no_whole`), saying in fixed words (`NO_WHOLE_LIST`)
+that a list was paged, cut or got no answer, or that a check ended in
+error, so Knight never takes the run to show the server's tools stable,
+what the latest plan skipped, the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
@@ -348,6 +353,7 @@ from knight.gate import repo_root
 from knight.scope import _private_key, _public_key
 from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
+from knight.verify import mcp_fuzz
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 from knight.canary import PATTERN as CANARY_MARKER
@@ -2064,7 +2070,7 @@ def _mcp_capped(f: dict[str, Any]) -> list[Part]:
 
 
 def mcp_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
-    """The chain entry of the second inventory an mcp finding's reproduce block rests on, if it has one."""
+    """The chain entry of the second inventory or fresh mcp-fuzz run an mcp finding's reproduce block rests on, if it has one."""
     seq = (f.get("reproduce") or {}).get("chain_seq")
     return [seq] if type(seq) is int else []
 
@@ -2072,7 +2078,9 @@ def mcp_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
 def mcp_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified mcp finding, between its heading and the tester's notes: the server and tool,
     the signal words and description hashes, its sources, the second inventory and the verdict, with the closed words
-    for what changed between the two inventories."""
+    for what changed between the two inventories. A finding of a fuzz type prints its fresh run (`_mcp_fuzz_section4`)."""
+    if f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
+        return _mcp_fuzz_section4(chain, f)
     loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
     rep, ver = f["reproduce"], f["verification"]
     seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
@@ -2125,19 +2133,114 @@ def _mcp_atlas(chain: _Chain, f: dict[str, Any]) -> Line:
     return _fact(claim, *said, ".")
 
 
+# The line a verified fuzz finding of each type a fresh run judges adds under its verdict, in both tiers: what the
+# verdict does not rest on. Its parts read the finding's reproduce block.
+def _mcp_fuzz_origin_note(rep: dict[str, Any]) -> list[Part]:
+    host = rep.get("host_state")
+    return ["The control passed in both runs; the Host check was ", _v(host, "name") if host is not None else "not in the run",
+            ", recorded and judging nothing."]
+
+
+def _mcp_fuzz_internal_note(rep: dict[str, Any]) -> list[Part]:
+    classes = findings._mcp_words(rep.get("host_classes"), findings.MCP_FUZZ_INTERNAL)
+    return ["The metadata document named the finding's authorization server again with host ", "classes " if len(classes) > 1 else "class ",
+            _v(", ".join(classes), "name"), "; Knight never connected to it."]
+
+
+def _mcp_fuzz_audience_note(rep: dict[str, Any]) -> list[Part]:
+    # The server is a scope id, printed as the report prints any MCP server's scope id.
+    return ["The garbage token was refused in both runs; the operator's token was made for MCP server ", _v(rep.get("foreign_server"), "name"),
+            " on the operator's word, and Knight never connected to that server."]
+
+
+MCP_FUZZ_NOTES = {mcp_fuzz.ORIGIN_TYPE: _mcp_fuzz_origin_note, mcp_fuzz.INTERNAL_TYPE: _mcp_fuzz_internal_note,
+                  mcp_fuzz.AUDIENCE_TYPE: _mcp_fuzz_audience_note}
+
+
+def _mcp_fuzz_status(status: Any, head: str) -> list[Part]:
+    """`head` and an HTTP status, or nothing when the check got none (a document that was not read)."""
+    return [head, str(status)] if type(status) is int else []
+
+
+def _mcp_fuzz_gave(rep: dict[str, Any]) -> list[Part]:
+    """What a fresh run gave the judged check: its word, state, detail and status, each when it has one."""
+    detail, status = rep.get("detail"), rep.get("http_status")
+    inner: list[Part] = [*([_v(detail, "name")] if detail is not None else []), *(_mcp_fuzz_status(status, ", HTTP " if detail is not None else "HTTP "))]
+    return [_v(rep.get("check"), "name"), " ", _v(rep.get("state"), "name"), *([" (", *inner, ")"] if inner else [])]
+
+
+def _mcp_fuzz_section4(chain: _Chain, f: dict[str, Any]) -> list[Line]:
+    """Section 4's lines for one verified mcp finding of a fuzz type: the server, the check the first run failed with
+    its status (an origin or audience check failed as accepted), the basis and sources in both tiers; the request and reply hashes and the fresh run in the full tier
+    alone; and the verdict, the criteria row that judged it and the type's note (MCP_FUZZ_NOTES) in both. No line
+    names a tool, a description or an inventory, which a fuzz finding has none of."""
+    loc, std, by = f["location"], f["standards"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
+    kind = std["type"]
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", MCP server ", _v(loc["url"], "url"), "."),
+        _fact(seen, "Found by: ", _v(by["tool"], "name"), " ", _v(by.get("profile"), "name"), ", check ", _v(rep.get("check"), "name"),
+              " fail (accepted)" if kind in (mcp_fuzz.ORIGIN_TYPE, mcp_fuzz.AUDIENCE_TYPE) else " fail", *_mcp_fuzz_status(rep.get("first_http_status"), ", HTTP "), "."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    lines.append(_fact(seen, "Request and reply hashes: request SHA-256 ", *_mcp_hashes(std.get("request_sha256s")), ", reply SHA-256 ",
+                       *_mcp_hashes(std.get("response_sha256s")), ".", full_only=True))
+    fresh = chain.claim("call", [rep["chain_seq"]], [_record_sha(chain, rep["chain_seq"]), rep.get("evidence_sha256")])
+    lines.append(_fact(fresh, "Replayed by: ", _v(rep["tool"], "name"), " ", _v(rep["profile"], "name"), " call ", _v(rep["run_id"], "id"),
+                       f", entry {rep['chain_seq']}, evidence ", _v(rep.get("evidence_sha256"), "hash"), ", criteria row SHA-256 ",
+                       _v(rep.get("criteria_sha256"), "hash"), ".", full_only=True))
+    judged = chain.claim("finding", [ver["chain_seq"], rep["chain_seq"]], [ver.get("evidence_sha256")])
+    lines.append(_fact(judged, "Verified: ", _v(ver["result"], "name"), ": a fresh ", _v(rep["profile"], "name"), " run gave ", _v(rep.get("check"), "name"),
+                       " ", _v(rep.get("state"), "name"), *_mcp_fuzz_status(rep.get("http_status"), " with HTTP "), " again, judged by ", mcp_fuzz.TABLE_PATH,
+                       " mcp_fuzz.", _v(kind.removeprefix("mcp."), "name"), f" at audit chain entry {ver['chain_seq']}."))
+    note = MCP_FUZZ_NOTES.get(kind)
+    if note is not None:
+        lines.append(_fact(judged, *note(rep)))
+    return lines
+
+
+def _mcp_fuzz_runs(chain: _Chain, ver: dict[str, Any]) -> list[int]:
+    """The fresh run entries a fuzz drop names in replay_entries, read from its chain entry: a rug pull's drop rests on
+    three (mcp_fuzz.RUG_RUNS), any other type's on one. The reader (findings._mcp_fuzz_judged_again) lists no drop that
+    names none, so this reads them as written."""
+    return list(chain.by_seq[ver["chain_seq"]]["data"]["replay_entries"])
+
+
+def _mcp_fuzz_dropped(ver: dict[str, Any], rep: dict[str, Any], refs: list[int]) -> list[Part]:
+    """Section 6's words for a fuzz finding a verifier dropped: what the fresh run gave, at each fresh run entry the
+    verdict names (`refs`, a rug pull's three), and the verdict."""
+    if len(refs) > 1:
+        at = ", ".join(str(n) for n in refs[:-1]) + f" and {refs[-1]}"
+        gave: list[Part] = ["the fresh ", _v(rep.get("profile"), "name"), f" runs at audit chain entries {at} each gave ", *_mcp_fuzz_gave(rep)]
+    else:
+        gave = ["a fresh ", _v(rep.get("profile"), "name"), " run gave ", *_mcp_fuzz_gave(rep), f" at audit chain entry {rep.get('chain_seq')}"]
+    return [*gave, "; result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}."]
+
+
 def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]], renderer: str) -> tuple[list[Line], str | None]:
     """Section 6's lines for the mcp findings that are not in section 4, one each: a verifier's drop with the closed words
     for what changed between the two inventories and which of gone or no signal it rests on, a tester's rejection with
-    the tester's reason, or a candidate with why it is one. A finding at the description hash cap says so. No line
-    prints a criteria table, so the hash is None."""
+    the tester's reason, or a candidate with why it is one. A finding at the description hash cap says so. A fuzz
+    finding a verifier dropped says what its fresh run gave, citing each fresh run its verdict names
+    (`_mcp_fuzz_dropped`, `_mcp_fuzz_runs`). No line prints a criteria table, so
+    the hash is None: a fuzz verdict's criteria row hash is in section 4's full tier and in the reproduce block."""
     lines: list[Line] = []
     for f in rows:
         seqs = _finding_seqs([f], renderer)
         head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ": "]
         rejected = _rejection(f["id"], chain.entries)
         ver, rep = f.get("verification"), f.get("reproduce") or {}
-        if f["status"] == "dropped" and ver and ver.get("result") != "rejected":
-            said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
+        if f["status"] == "dropped" and ver and ver.get("result") != "rejected" and f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
+            runs = _mcp_fuzz_runs(chain, ver)
+            said: list[Part] = ["Dropped:", *head, *_mcp_fuzz_dropped(ver, rep, runs)]
+            seqs.append(ver["chain_seq"])
+            seqs += runs
+        elif f["status"] == "dropped" and ver and ver.get("result") != "rejected":
+            said = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
                                 f" at audit chain entry {ver['chain_seq']}, judged on the second inventory at audit chain entry {rep.get('chain_seq')}",
                                 *[f"; {word}" for word in findings._mcp_words(rep.get("changed"), findings.MCP_CHANGES)], ".",
                                 *[_sentence(word) for word in findings.mcp_dropped_words(rep)]]
@@ -2148,45 +2251,86 @@ def mcp_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             seqs.append(rejected["seq"])
         else:
             why, cited = _mcp_why_candidate(f, life.get(f["id"], []), renderer)
-            said = ["Not verified:", *head, why]
+            said = ["Not verified:", *head, *why]
             seqs += cited
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said, *_mcp_capped(f)))
     return lines, None
 
 
-def _mcp_why_candidate(f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[str, list[int]]:
+# What knight verify needs before it takes a fresh audience run, in section 6 for an audience candidate with no
+# verdict: it skips the group otherwise (verifier._signed, _keyed), and a skip writes no chain entry, so the report
+# cannot tell a skip from a verify not yet run.
+AUDIENCE_NEEDS = ("knight verify takes one only under a signed approval for its one replay call (knight verify --approvals) "
+                  "and while the token slot of the server its token was made for opens a token; it skips the finding "
+                  "otherwise and writes no chain entry for the skip")
+
+
+def _mcp_why_candidate(f: dict[str, Any], named: list[dict[str, Any]], renderer: str) -> tuple[list[Part], list[int]]:
     """Why an mcp candidate is still one, in Knight's words alone: no verdict yet, an inconclusive one, a drop a later
     inventory reopened, a verdict that named other inventories than those that reported the finding before its second
     inventory, or a verdict an inventory newer than its second inventory overtook. The entries it cites. A candidate of
-    a fuzz type has no verdict, since knight verify judges none (findings._mcp_replayable), and says what it is
-    (`_mcp_fuzz`)."""
-    if f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
-        said = "".join(p if isinstance(p, str) else p.text for p in _mcp_fuzz(f))
-        return f"knight verify judges no finding mcp-fuzz made yet, so no verdict was recorded; {said}.", []
+    a fuzz type says the same of its fresh run, with an inconclusive verdict's reason when it is one of the fixed
+    reasons (`_mcp_fuzz_reason`), or, for a type no fresh run judges yet, or a candidate with no verdict that knight
+    verify skips (findings._mcp_replayable), says so, the latter in the skip's own fixed words; an audience candidate
+    with no verdict adds what knight verify needs to take its fresh run (AUDIENCE_NEEDS); a rug
+    pull two runs' tools lists alone make says it is observed and never verified (findings.mcp_fuzz_observed); each
+    adds what it is (`_mcp_fuzz`). The sentence is parts, so the sanitized tier prints each hash and finding id in it
+    by its handle, as section 10 does (R3S1)."""
+    kind = f["standards"].get("type")
+    fuzz = kind in findings.MCP_FUZZ_TYPES
+    said: list[Part] = ["; ", *_mcp_fuzz(f), "."] if fuzz else []
+    if fuzz and findings.mcp_fuzz_observed(f):
+        return [f"observed, not verified: {findings.MCP_FUZZ_OBSERVED}", *said], []
+    if fuzz and kind not in findings.MCP_FUZZ_REPLAYS:
+        return [f"knight verify judges no fresh mcp-fuzz run of an {kind} finding yet, so no verdict was recorded", *said], []
+    look = f"fresh {findings.MCP_FUZZ_REPLAYS[kind]} run" if fuzz else "second inventory"
+    runs, later, newer = ("mcp-fuzz runs", "a later mcp-fuzz run", "an mcp-fuzz run") if fuzz else ("inventories", "a later inventory", "an inventory")
     verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
+    skipped = findings._mcp_replayable(f) if fuzz and not verdicts else None
+    if skipped is not None:
+        # A fuzz candidate knight verify skips, in its fixed words: no fresh run will judge it as it stands (R3C6).
+        # Its words begin with the finding's id, which prints as an id, so the sanitized tier keys it.
+        return ["knight verify skips it, so no verdict was recorded: finding ", _v(f["id"], "id"),
+                skipped.removeprefix(f"finding {f['id']}"), *said], []
     if not verdicts:
-        return "knight verify has taken no second inventory of it, so no verdict was recorded.", []
+        needs = f", and {AUDIENCE_NEEDS}" if kind == mcp_fuzz.AUDIENCE_TYPE else ""
+        return [f"knight verify has taken no {look} of it, so no verdict was recorded{needs}", *(said or ["."])], []
     last = verdicts[-1]
     cited = _verdict_cites(last, renderer)
     if last["kind"] == "finding_replay_inconclusive":
-        return f"knight verify's verdict at audit chain entry {last['seq']} was inconclusive, so it is still a candidate.", cited
+        reason = _mcp_fuzz_reason(last) if fuzz else None
+        if reason is not None:
+            return [f"knight verify's verdict at audit chain entry {last['seq']} was inconclusive: {reason}; it is still a candidate."], cited
+        return [f"knight verify's verdict at audit chain entry {last['seq']} was inconclusive, so it is still a candidate."], cited
     again = _mcp_reopened_by(f, last) if renderer not in DROPS_FINAL else None
     if again is not None:
-        return (f"knight verify dropped it at audit chain entry {last['seq']}, and a later inventory at audit chain entry {again} reported it again, "
-                "so it is a candidate once more."), [*cited, again]
+        return [f"knight verify dropped it at audit chain entry {last['seq']}, and {later} at audit chain entry {again} reported it again, "
+                "so it is a candidate once more."], [*cited, again]
     if not _mcp_named_all(f, last):
-        return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since the inventories it names are not those that "
-                "reported the finding before its second inventory."), cited
-    return (f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since an inventory newer than its second inventory "
-            "reported the finding."), cited
+        return [f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since the {runs} it names are not those that "
+                f"reported the finding before its {look}."], cited
+    return [f"knight verify's verdict at audit chain entry {last['seq']} moved nothing, since {newer} newer than its {look} "
+            "reported the finding."], cited
+
+
+def _mcp_fuzz_reason(v: dict[str, Any]) -> str | None:
+    """An inconclusive fuzz verdict's reason when it is one of the fixed reasons a judge or the mcp row writes
+    (mcp_fuzz.fixed_reason, findings.MCP_FUZZ_ROW_REASONS); None for any other, such as a run's failure words, which
+    the report does not print."""
+    reason = (v.get("data") or {}).get("reason")
+    if reason in findings.MCP_FUZZ_ROW_REASONS or mcp_fuzz.fixed_reason(reason):
+        return str(reason)
+    return None
 
 
 def _mcp_named_all(f: dict[str, Any], v: dict[str, Any]) -> bool:
     """Whether an mcp verdict's source_entries are every source the finding had before its second inventory, the first
-    of the mcp reader's two stale rules (findings._verdicts); a verdict that fails it moved nothing."""
+    of the mcp reader's two stale rules (findings._verdicts); a verdict that fails it moved nothing. A rug pull's fresh
+    runs, which the verdict names as its replay entries, are sources of the finding and are not counted."""
     d = v.get("data") or {}
-    ref = d.get("replay_entry")
-    return type(ref) is int and d.get("source_entries") == sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref)
+    ref, refs = d.get("replay_entry"), d.get("replay_entries")
+    own = refs if isinstance(refs, list) else []
+    return type(ref) is int and d.get("source_entries") == sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < ref and s["chain_seq"] not in own)
 
 
 def _mcp_reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
@@ -2194,25 +2338,37 @@ def _mcp_reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
     nothing. The drop moved the finding only when it passes both of the mcp reader's stale rules (findings._verdicts):
     it names every source the finding had before its second inventory, and no source arrived between that inventory and
     the drop. A drop that moved it leaves a candidate only once a source newer than the drop arrives, and the first such
-    source is the inventory that reopened it."""
+    source is the inventory that reopened it. A rug pull's source that showed no rug pull of its own
+    (findings.mcp_fuzz_quiet) is neither a source between the two nor one that reopened it, as the reader reads it, and
+    a definitions run of its server that is no source of it but is not quiet (findings.mcp_fuzz_unquiet) is both."""
     if drop.get("kind") != "finding_dropped" or not _mcp_named_all(f, drop):
         return None
-    ref = drop["data"]["replay_entry"]
-    if any(ref < s["chain_seq"] < drop["seq"] for s in f["sources"]):
+    try:
+        quiet, others = findings.mcp_fuzz_quiet(f), findings.mcp_fuzz_unquiet(f)
+    except (records.RecordError, findings.FindingError) as exc:
+        raise ReportError(f"the report is not rendered: the sources of finding {f['id']} cannot be read: {exc}") from exc
+    ref, refs = drop["data"]["replay_entry"], drop["data"].get("replay_entries") or [drop["data"]["replay_entry"]]
+    if any(ref < s["chain_seq"] < drop["seq"] and s["chain_seq"] not in quiet for s in f["sources"]):
         return None
-    later = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"]]
+    if any(refs[0] < n < drop["seq"] and n not in refs for n in others):
+        return None
+    later = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"] and s["chain_seq"] not in quiet]
+    later += [n for n in others if n > drop["seq"]]
     return min(later) if later else None
 
 
 def mcp_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
     """Section 10's line for one mcp candidate: the server, the tool, its signal words, description hashes and sources;
-    for a candidate of a fuzz type, the server, what it is (`_mcp_fuzz`) and its sources."""
+    for a candidate of a fuzz type, the server, what it is (`_mcp_fuzz`) and its sources, and for an observed rug pull
+    that it is observed and never verified (findings.mcp_fuzz_observed)."""
     said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", "]
     if f["standards"].get("type") in findings.MCP_FUZZ_TYPES:
         said += _mcp_fuzz(f)
     else:
         said += [*_mcp_tool(f), ", signals ", _mcp_signals(f["severity"].get("signals")), ", description SHA-256 ", *_mcp_hashes(f["standards"].get("description_sha256s"))]
     said.append(f", {_plural(len(f['sources']), 'source', 'sources')}.")
+    if findings.mcp_fuzz_observed(f):
+        said.append(f" Observed, not verified: {findings.MCP_FUZZ_OBSERVED}.")
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
 
 
@@ -2561,6 +2717,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     lines += _no_tools(chain, calls)
     if renderer not in NO_AI:
         lines += _ai_not_judged(chain, calls)
+    lines += _no_whole_list(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -2835,6 +2992,42 @@ def _no_tools(chain: _Chain, calls: list[Ran]) -> list[Line]:
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "No tool listed: ", *named, ", target ",
                            _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'inspect call', 'inspect calls')}: the server lists "
                            "no tools, so Knight had no tool of it to judge."))
+    return lines
+
+
+# Why section 7 says a definitions run cannot show the server's tools stable, by findings.mcp_fuzz_no_whole's key:
+# Knight's MCP client follows no next page, so a run with a tools list that is not whole, or a stability check in error,
+# cannot show every definition the server served.
+NO_WHOLE_LIST = {
+    "paged": "a tools list it served named a next page Knight does not follow",
+    "cut": "a tools list it served was cut",
+    "failed": "a tools list it asked for got no answer",
+    "error": "a stability check it ran ended in error",
+}
+
+
+def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's line for each MCP server a done mcp-fuzz call holds a tools list that is not whole of, or a stability
+    check in error, with no failed check (findings.mcp_fuzz_no_whole), one per server, target and key: the server named by the id the harness set on the
+    call and the rest in fixed words (NO_WHOLE_LIST), so a server whose lists Knight could not read whole never reads as
+    one whose tools stayed the same."""
+    groups: dict[tuple[str | None, str, str], list[Ran]] = {}
+    for c in calls:
+        d, body = c[1], c[2]
+        if (d.get("lane"), d.get("tool")) != ("mcp", findings.MCP_FUZZ_SOURCE):
+            continue
+        key = findings.mcp_fuzz_no_whole(body)
+        if key is not None:
+            call = body.get("call")
+            server = call.get("mcp_server") if isinstance(call, dict) else None
+            groups.setdefault((server if isinstance(server, str) else None, str(d.get("target")), key), []).append(c)
+    lines: list[Line] = []
+    for (server, _target, key), group in groups.items():
+        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        them = "it" if len(group) == 1 else "them"
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not judged: ", *named, ", target ",
+                           _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'definitions run', 'definitions runs')}: "
+                           f"{NO_WHOLE_LIST[key]}, so Knight never takes {them} to show the server's tools stable."))
     return lines
 
 
@@ -3226,8 +3419,10 @@ PUBLIC_HASH_LANES: dict[str, str] = {
            "target's own page, which the sanitized tier already cuts",
     "ai": "from knight.report/6 on, the evidence SHA-256 of every call of the lane: garak's, PyRIT's and the canary plant's output "
           "holds a model's or the target's words or Knight's fresh plant text, which a reader could guess and hash",
-    "mcp": "the evidence SHA-256 of every call of the lane and every description SHA-256 a finding names: a server's tool list "
-           "and its descriptions are what the server hands any client",
+    "mcp": "the evidence SHA-256 of every call of the lane, every description SHA-256 a finding names, and every hash an "
+           "mcp-fuzz finding or its verdict names: a server's tool list and its descriptions are what the server hands any "
+           "client, and an authorization server's URL and the requests, replies and tools lists of a public protocol are "
+           "guessable",
     "scout": "from knight.report/6 on, every evidence SHA-256 a finding names in its sources, its second probe and its verdict: "
              "a platform's default page is public text",
 }
@@ -3235,9 +3430,10 @@ PUBLIC_HASH_LANES: dict[str, str] = {
 
 def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], renderer: str) -> tuple[Value, ...]:
     """Each SHA-256 the report may print of guessable public text, as a value of kind PUBLIC_HASH_KIND, by the rules of
-    PUBLIC_HASH_LANES: the evidence SHA-256 of every lane mcp call the chain holds, and every description SHA-256 an mcp
-    finding names; from knight.report/6 on, then the evidence SHA-256 of every lane ai call, then each evidence SHA-256
-    a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
+    PUBLIC_HASH_LANES: the evidence SHA-256 of every lane mcp call the chain holds, every description SHA-256 an mcp
+    finding names, and every hash an mcp-fuzz finding or its verdict names (findings.MCP_FUZZ_HASHES, and the verdict's
+    request and authorization server hashes; R3S1); from knight.report/6 on, then the evidence SHA-256 of every lane ai
+    call, then each evidence SHA-256 a scout finding names. A record's SHA-256 holds Knight's run id and times, and Knight's and the operator's own hashes
     hold no public text, so neither is one."""
 
     def evidence(lane: str) -> list[Any]:
@@ -3248,11 +3444,12 @@ def _public_hashes(entries: list[dict[str, Any]], found: list[dict[str, Any]], r
     for f in found:
         if f.get("lane") != "mcp":
             continue
-        for block, keys in ((f.get("standards"), ("description_sha256s",)),
-                            (f.get("reproduce"), ("description_sha256s", "first_description_sha256s"))):
+        for block, keys in ((f.get("standards"), ("description_sha256s", *findings.MCP_FUZZ_HASHES)),
+                            (f.get("reproduce"), ("description_sha256s", "first_description_sha256s", "auth_server_sha256s",
+                                                  "request_sha256", "first_request_sha256"))):
             for key in keys:
                 listed = block.get(key) if isinstance(block, dict) else None
-                held += listed if isinstance(listed, list) else []
+                held += listed if isinstance(listed, list) else [listed]
     if renderer not in NO_AI:
         held += evidence("ai")
         for f in found:

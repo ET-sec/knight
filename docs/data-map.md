@@ -620,8 +620,8 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### emit-calls-files
 
 - Where: `the folder knight verify --emit-calls names, one file per replay call (the group lowest finding id and the ordinal)`
-- Holds: the replay calls of exploit-source groups, each the call inputs and its argument hash, for knight approve --call; no client content, no evidence and no secret
-- Cap: three files per exploit-source finding group
+- Holds: the replay calls of exploit-source groups and the fresh audience run of an mcp-fuzz audience finding, each the call inputs and its argument hash, for knight approve --call; no client content, no evidence and no secret
+- Cap: three files per exploit-source finding group, one per audience finding group
 - Lifetime: the operator's, in a folder the operator names outside the Knight home; Knight makes them and never removes them
 - Written by: `src/knight/verifier.py` `emit_calls`
 

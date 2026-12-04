@@ -3061,10 +3061,11 @@ def _graph(args: argparse.Namespace) -> int:
 
 
 # How knight findings names a record it judges nothing of, by findings.unjudged's kind: an inspect record whose
-# inventory it judges no tool of, a garak record whose probes it does not read, and a PyRIT record whose conversation it
-# does not read.
+# inventory it judges no tool of, a garak record whose probes it does not read, a PyRIT record whose conversation it
+# does not read, and an mcp-fuzz record that cannot show its server's tools stable (a tools list not whole, or a
+# stability check in error).
 UNJUDGED = {"unread": "inventory unread", "server_error": "server error", "no_tools": "tools listed", "probes_unread": "probes unread",
-            "pyrit_unread": "conversation unread"}
+            "pyrit_unread": "conversation unread", "no_whole_list": "tools not shown stable"}
 # Why a garak record's probes were not read, by findings.AI_UNREAD's key, in fixed words in place of the key.
 UNJUDGED_AI = {
     "origin": "the record does not say which AI endpoint its probes were sent to",
@@ -4267,13 +4268,14 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.set_defaults(func=_findings)
 
     verify_cmd = sub.add_parser("verify", help="replay each distinct request of the web lane's candidate findings three times, take one second mcp-scan "
-                                "inspect of each MCP server the mcp lane's candidates were found on, or with --ai run the ai lane's plant, attack, sessions and remove, and record a "
+                                "inspect of each MCP server the mcp lane's candidates were found on and fresh mcp-fuzz runs of the server of each "
+                                "mcp-fuzz finding a fresh run judges (three for a rug pull, one for the other types), or with --ai run the ai lane's plant, attack, sessions and remove, and record a "
                                 "verdict for every finding it covers; exit 1 when any is inconclusive or no verdict could be recorded for it (unrecorded), and with --ai when no "
                                 "verdict was written or the plant was not removed, 2 when refused before any call, 3 when halted")
     verify_cmd.add_argument("engagement")
     verify_cmd.add_argument("--scope", required=True)
     verify_cmd.add_argument("--pub", required=True, help="the operator's public key")
-    verify_cmd.add_argument("--run-id", required=True, help="the run id the replay and second inventory calls are made under")
+    verify_cmd.add_argument("--run-id", required=True, help="the run id the replay, second inventory and fresh mcp-fuzz calls are made under")
     verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
     verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
@@ -4281,8 +4283,9 @@ def build_parser() -> argparse.ArgumentParser:
                             "timeout in seconds for every group, and a fixed reason code for every candidate it skips; no URL and no reason text")
     signed_cmd = verify_cmd.add_mutually_exclusive_group()
     signed_cmd.add_argument("--emit-calls", metavar="FOLDER",
-                            help="write the three replay calls of each request whose findings came from exploit class work to FOLDER, "
-                                 "one file each for knight approve --call; send nothing")
+                            help="write the three replay calls of each request whose findings came from exploit class work, and the "
+                                 "one fresh run of each mcp-fuzz audience finding group, to FOLDER, one file each for knight approve --call; "
+                                 "send nothing")
     signed_cmd.add_argument("--approvals", metavar="FOLDER",
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
     verify_cmd.add_argument("--allow-rootful", action="store_true",

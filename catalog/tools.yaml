@@ -515,7 +515,7 @@ catalog:
         audience: [credential_use]
       single_port: [definitions, authorization, protocol, audience, origin]
       last_reviewed: 2026-10-13
-      notes: Knight's own list-only MCP client in mcpfuzz/, which never sends tools/call, declares no client capability and prints hashes, counts and closed words only. The audience profile presents a token the tester owns, made for another in-scope server, so it carries credential_use and needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles; its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call
+      notes: Knight's own list-only MCP client in mcpfuzz/, which never sends tools/call, declares no client capability and prints hashes, counts and closed words only. The audience profile presents a token the tester owns, made for another in-scope server, so it carries credential_use and needs a signed approval unless the signed scope names credential_use under autonomy.allow_never_auto, which then also lifts it for jwt_tool's live and nuclei's default-logins profiles (knight verify's fresh audience run of a finding needs one whatever allow_never_auto says); its token comes once on standard input from the sealed slot knight mcp key add fills, spent by the call
     mcp-call:
       lanes: [mcp]
       class: exploit

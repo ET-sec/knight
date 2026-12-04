@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Knight finding",
-  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the garak probe or PyRIT attack that found it; in the mcp lane, by a second, fresh inventory of the server; in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool (in the ai lane, by ten fresh sessions of the garak probe or PyRIT attack that found it; in the mcp lane, by a second, fresh inventory of the server, or for a fuzz finding of a type a fresh run judges, by fresh mcp-fuzz runs of the same server and of the profile that found it (origin, definitions, authorization or audience; one run, or three definitions runs for a rug pull); in the scout lane, by a second probe of the same origin), or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
   "type": "object",
   "required": [
     "schema",
@@ -957,7 +957,8 @@
       "if": {
         "required": [
           "lane",
-          "verification"
+          "verification",
+          "found_by"
         ],
         "properties": {
           "lane": {
@@ -974,6 +975,17 @@
                   "reproduced",
                   "not_reproduced"
                 ]
+              }
+            }
+          },
+          "found_by": {
+            "type": "object",
+            "required": [
+              "tool"
+            ],
+            "properties": {
+              "tool": {
+                "const": "mcp-scan"
               }
             }
           }
@@ -997,6 +1009,136 @@
               "changed",
               "criteria_sha256"
             ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "verification",
+          "found_by"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          },
+          "verification": {
+            "type": "object",
+            "required": [
+              "result"
+            ],
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          },
+          "found_by": {
+            "type": "object",
+            "required": [
+              "tool"
+            ],
+            "properties": {
+              "tool": {
+                "const": "mcp-fuzz"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256",
+              "check",
+              "state",
+              "detail",
+              "http_status",
+              "request_sha256",
+              "first_http_status",
+              "first_request_sha256",
+              "control",
+              "control_state",
+              "criteria_sha256"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "mcp"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "enum": [
+                  "mcp.origin_not_validated",
+                  "mcp.token_audience_not_validated"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "properties": {
+              "state": {
+                "enum": [
+                  "pass",
+                  "fail"
+                ]
+              },
+              "detail": {
+                "enum": [
+                  null,
+                  "accepted"
+                ]
+              },
+              "http_status": {
+                "type": "integer"
+              },
+              "request_sha256": {
+                "type": "string"
+              },
+              "first_http_status": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 299
+              },
+              "first_request_sha256": {
+                "type": "string"
+              },
+              "control": {
+                "type": "string"
+              },
+              "control_state": {
+                "const": "pass"
+              }
+            }
           }
         }
       }
@@ -1597,9 +1739,157 @@
       }
     },
     "reproduce_mcp_fuzz": {
-      "description": "No replay judges a fuzz finding (findings._mcp_replayable), so its reproduce block is empty.",
+      "description": "The reproduce block of a knight.finding/2 fuzz finding a fresh mcp-fuzz run judged (verify/mcp_fuzz.py): the fresh run's tool, profile, chain entry and evidence, the judged check's word with the state, detail, HTTP status and request hash the fresh run gave it, the status and request hash the finding's own run gave it, the control's word and state (none for a rug pull or an internal authorization server), for an origin finding the Host check's state, for an internal authorization server the hashes of the finding's servers the fresh document named again and their classes, for an audience finding the scope id of the server the operator's token was made for, as the fresh run's call named it, and the SHA-256 of the criteria row it was judged by. Empty while the finding is a candidate. Hashes, statuses and closed words alone; findings.problems() holds the verdict to these fields and each type to its own, as the schema cannot state it. An origin or audience block keeps a pass or fail state, a 2xx first status and a control that passed (the allOf rule on an mcp.origin_not_validated or mcp.token_audience_not_validated finding).",
       "type": "object",
-      "additionalProperties": false
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "const": "mcp"
+        },
+        "tool": {
+          "const": "mcp-fuzz"
+        },
+        "profile": {
+          "enum": [
+            "origin",
+            "definitions",
+            "authorization",
+            "audience"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/reproduce_mcp/properties/run_id"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "check": {
+          "$ref": "#/$defs/severity_mcp_fuzz/properties/checks/items"
+        },
+        "state": {
+          "enum": [
+            "pass",
+            "fail",
+            "skipped"
+          ]
+        },
+        "detail": {
+          "enum": [
+            null,
+            "accepted",
+            "changed",
+            "no_document",
+            "link_local",
+            "loopback",
+            "private",
+            "unspecified"
+          ]
+        },
+        "http_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 599
+        },
+        "request_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "first_http_status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 100,
+          "maximum": 599
+        },
+        "first_request_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "control": {
+          "enum": [
+            null,
+            "definitions_stable_in_session",
+            "definitions_stable_across_sessions",
+            "challenge_present",
+            "metadata_published",
+            "metadata_resource_matches",
+            "auth_server_not_internal",
+            "token_in_query_refused",
+            "no_token_refused",
+            "garbage_token_refused",
+            "audience_enforced",
+            "malformed_json_refused",
+            "oversized_body_refused",
+            "unknown_method_refused",
+            "wrong_type_refused",
+            "missing_session_refused",
+            "unknown_session_refused",
+            "version_header_mismatch_refused",
+            "method_header_mismatch_refused",
+            "name_header_mismatch_refused",
+            "origin_absent_control",
+            "origin_foreign_refused",
+            "host_foreign_refused"
+          ]
+        },
+        "control_state": {
+          "enum": [
+            "pass",
+            null
+          ]
+        },
+        "host_state": {
+          "enum": [
+            "pass",
+            "fail",
+            "error"
+          ]
+        },
+        "criteria_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "auth_server_sha256s": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "host_classes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "link_local",
+              "loopback",
+              "private",
+              "unspecified"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "foreign_server": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        }
+      }
     },
     "standards_scout": {
       "description": "A scout finding's standards: the finding type, the platform of parse.AGENT_PLATFORMS the agent probe named at the finding's origin, and the version the probe read from a field the platform wrote about itself, digits and dots alone, at most 32 characters (null when it read none). The version is the one field a reply wrote that a scout finding keeps, and there is no field for any other byte of a reply.",

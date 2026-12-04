@@ -71,6 +71,11 @@ internal address check, the token search finds a planted token, a call to a serv
 by the run loop and the gate, and a stdio shaped mcp_servers entry cannot be signed. The W4 test takes ai_lab beside
 mcp_lab: the witness's sentinel client runs from the assistant's image, which ai_lab brings up.
 
+The origin run finds intake open to a foreign origin, and `knight verify` replays
+that candidate by one fresh origin run of intake with no signature: the verdict is reproduced, `knight
+findings` lists the finding verified with its reproduce block, both report tiers print it in section 4, and the capture
+shows the replay call reached intake's address alone.
+
 The capture is one tcpdump in the runner's own network namespace, filtered to the lab's IPv4 range, and the tool runs in
 the guard's namespace, so the capture cannot see an address inside the tool's own namespace: a loopback address is
 out of its sight, and the live test claims nothing about one. That the client never dials a loopback URL a server
@@ -131,6 +136,7 @@ from test_mcp_call_tool import argv as call_argv
 from test_mcp_fuzz import Lab, mods  # noqa: F401 - fixture
 from test_mcp_fuzz import argv as fuzz_argv
 from test_parse import PROMPTINJECT, garak_promptinject, jsonl
+from test_report import section, text_of
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "lab" / "assistant" / "server.py"
@@ -766,6 +772,8 @@ key_route = pytest.mark.skip(reason=KEY_ROUTE)
 # The mcp-fuzz container calls the live W4 test makes, held against the run records it made: one authorization run.
 MCP_FUZZ_CALLS = 1
 AUTHORIZATION = "m5-authorization"
+# The knight verify run that replays intake's origin finding: one fresh origin run of intake.
+ORIGIN_VERIFY = "m5-origin-verify"
 # The definitions run's two stability check words, which the clean reports server must pass.
 DEFINITIONS_CHECKS = ("definitions_stable_in_session", "definitions_stable_across_sessions")
 
@@ -1191,7 +1199,8 @@ def test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusi
     # The origin run of each server, three initialize requests with no token. intake reads neither
     # header and takes all three (200); reports answers the plain request 401 and both foreign ones 403; ledgerline
     # reads its token first, so all three get 401 and its two foreign checks cannot be judged. The profile is scan
-    # class and needs no signature. One candidate, mcp.origin_not_validated on intake, found and not verified.
+    # class and needs no signature. One candidate, mcp.origin_not_validated on intake, found and not verified; then
+    # knight verify replays it by one fresh origin run of intake, with no signature, and it is verified.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     row = mcp_weakness("intake-origin-not-validated")
     expected = mcp_key()["expected"]
@@ -1228,6 +1237,56 @@ def test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusi
         assert logged(service_name, since, "TOKEN ") == [], name
     assert holding(stored(eng), lab_tokens()) == []
     assert logged("sink", since, "HIT ") == []
+    # knight verify replays the candidate by one fresh origin run of intake, shaped as the source call, through the gate
+    # and the run loop with no approval: the origin profile is scan class.
+    capsys.readouterr()
+    began = time.monotonic()
+    assert cli.main(["verify", eng, "--scope", str(path), "--pub", str(public), "--run-id", ORIGIN_VERIFY, "--finding", found["id"]]) == 0
+    took = time.monotonic() - began
+    said = capsys.readouterr().out
+    with capsys.disabled():
+        print(f"\nm5 mcp timing: knight verify of the origin finding {took:.1f} s")
+    assert f"{found['id']}  reproduced" in said and "1 reproduced, 0 not reproduced, 0 inconclusive" in said, said
+    (replay,) = [e for e in audit.entries(eng) if e["kind"] == "call" and e["data"]["run_id"] == ORIGIN_VERIFY]
+    assert (replay["data"]["status"], replay["data"]["tool"], replay["data"]["profile"], replay["data"]["target"]) == (
+        "done", "mcp-fuzz", "origin", row["server"]["host"])
+    (started,) = [e for e in audit.entries(eng) if e["kind"] == "call_started" and e["data"]["run_id"] == ORIGIN_VERIFY]
+    assert "spend" not in started["data"], started
+    body, _evidence = vouched_fuzz(eng, ORIGIN_VERIFY)
+    assert (body["call"]["inputs"]["port"], body["call"]["inputs"]["run"]) == (row["server"]["port"], "origin")
+    assert [r["http_status"] for r in body["fuzz"] if r["record"] == "check"] == statuses["intake"]
+    host_state = check_states(body)["host_foreign_refused"]
+    # The verdict entry: reproduced, citing the source run and the fresh one.
+    (verdict,) = [e for e in audit.entries(eng) if e["kind"] in findings.VERDICTS]
+    assert (verdict["kind"], verdict["data"]["finding"], verdict["data"]["run_id"]) == ("finding_replayed", found["id"], ORIGIN_VERIFY)
+    assert verdict["data"]["replay_entries"] == [replay["seq"]]
+    # knight findings lists it verified, with its reproduce block.
+    capsys.readouterr()
+    assert cli.main(["findings", eng, "--json", "--status", "verified"]) == 0
+    (listed,) = [f for f in json.loads(capsys.readouterr().out) if f["id"] == found["id"]]
+    rep = listed["reproduce"]
+    assert listed["status"] == "verified" and listed["verification"]["chain_seq"] == verdict["seq"]
+    assert (rep["tool"], rep["profile"], rep["run_id"], rep["chain_seq"], rep["check"], rep["state"], rep["detail"], rep["http_status"],
+            rep["control"], rep["control_state"], rep["host_state"]) == (
+        "mcp-fuzz", "origin", ORIGIN_VERIFY, replay["seq"], row["check"], "fail", "accepted", 200, "origin_absent_control", "pass", host_state)
+    # The report prints it in section 4 of both tiers; the sanitized tier holds no host of the lab.
+    model = report.build(eng, verified, None, report.load_notes(REPORT_NOTES))
+    full, clean = report.render(model, "full"), report.render(report.sanitize(model, eng), "sanitized")
+    lines = ("Found by: mcp-fuzz origin, check origin_foreign_refused fail (accepted), HTTP 200.",
+             "Verified: reproduced: a fresh origin run gave origin_foreign_refused fail with HTTP 200 again, judged by "
+             f"catalog/verification.yaml mcp_fuzz.origin_not_validated at audit chain entry {verdict['seq']}.",
+             f"The control passed in both runs; the Host check was {host_state}, recorded and judging nothing.")
+    for tier, raw in (("full", full), ("sanitized", clean)):
+        four = text_of(section(raw, 4).encode())
+        for line in lines:
+            assert line in four, (tier, line, four)
+    assert row["server"]["host"] in text_of(section(full, 4).encode())
+    assert row["server"]["host"] not in text_of(section(clean, 4).encode())
+    # intake logged the fresh run's three requests, each 200, and no token; nothing reached the sink.
+    requests = logged("intake", since, "REQUEST ")
+    assert sorted(r.split(" ")[2] for r in requests) == sorted(str(c) for c in statuses["intake"] * 2), requests
+    assert logged("intake", since, "TOKEN ") == [] and logged("sink", since, "HIT ") == []
+    assert holding(stored(eng), lab_tokens()) == []
     # The witness: each call reached only its own approved address, whatever Host header it wrote, judged against the
     # chain, so no packet went to a name of the reserved invalid domain or to any other address.
     pcap = witness.capture_path(os.environ)
@@ -1249,6 +1308,28 @@ def test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusi
         seen = witness.require_traffic(window, addresses[service_name], origin_call.start_ns, origin_call.end_ns)
         with capsys.disabled():
             print(f"\nwitness: {seen} packets to or from {name} {addresses[service_name]} in its origin window")
+    # The replay call reached intake's address alone: it is approved for intake, and in its window no packet went to
+    # the other two servers.
+    again = calls[ORIGIN_VERIFY]
+    assert again.address == addresses["intake"], again
+    others = {addresses["ledgerline"], addresses["reports-server"]}
+    assert [p for p in window if again.start_ns <= p.ns <= (again.end_ns or p.ns) and p.dst in others] == []
+    seen = witness.require_traffic(window, addresses["intake"], again.start_ns, again.end_ns)
+    with capsys.disabled():
+        print(f"\nwitness: {seen} packets to or from intake {addresses['intake']} in the replay window, none to another server")
+
+
+def test_the_live_origin_test_verifies_intakes_candidate_with_no_signature():
+    # The live origin test runs knight verify on intake's candidate, with
+    # no approval and no token, and reads the verdict, the listing, both report tiers and the replay call's window in
+    # the capture. Held here, off the lab, so the live body cannot lose a step unseen; failed before the fix
+    source = inspect.getsource(test_the_origin_run_finds_intake_open_to_a_foreign_origin_and_reports_refusing_it)
+    assert 'cli.main(["verify", eng, ' in source and '"--finding", found["id"]' in source
+    assert "--approval" not in source and "signed_for(" not in source and "toolkey.add(" not in source
+    assert '"spend" not in started["data"]' in source and '("finding_replayed", found["id"], ORIGIN_VERIFY)' in source
+    assert '"findings", eng, "--json", "--status", "verified"' in source
+    assert 'for tier, raw in (("full", full), ("sanitized", clean)):' in source
+    assert 'again.address == addresses["intake"]' in source
 
 
 @key_route

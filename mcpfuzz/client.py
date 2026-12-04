@@ -40,6 +40,12 @@ client keeps the peer facts of its handshakes as closed words, hashes and counts
 
 Nothing a server sends is printed or kept past the call that read it: a caller gets status codes, counts, SHA-256
 hashes and closed words. fuzz.py is the entry that prints them.
+
+A list's hash covers every item whole. A tools list's is a digest over two hashes (Session.list): hash_definitions,
+the agent_scan_inspect_v1 hash of each tool's name, description and input schema, and hash_list, over each whole tool
+object, so a hint, a title or an output schema that changes moves it too. A tools list with an input schema nested past
+SCHEMA_DEPTH is failed, since hash_definitions hashes such a schema as "", and so is one that names a tool twice, since
+both hashes sort their entries and a swap of the two definitions would move neither.
 """
 
 from __future__ import annotations
@@ -1043,7 +1049,16 @@ class Session:
         return self._call(Method.PING, None).fault
 
     def list(self, method: Method) -> Listing:
-        """Send one list request, once: no cursor is followed, and `more` says the server named a next page."""
+        """Send one list request, once: no cursor is followed, and `more` says the server named a next page.
+
+        A tools list's hash is the SHA-256 of the canonical JSON of two hashes: hash_definitions, which checks the list
+        as agent_scan_inspect_v1 reads it and is that parser's hash, and hash_list, over each whole tool object. So a
+        change to any field of any tool moves it: a hint, a title or an output schema as much as a name, a description
+        or an input schema. A tools list hash_definitions refuses, one with an input schema nested past SCHEMA_DEPTH,
+        which hash_definitions would hash as "", or one that names a tool twice, is failed with bad_list, so it is
+        never whole: both hashes sort their entries, so a swap of two definitions under one name would move neither,
+        and a host that keeps the first or the last of a repeated name would take the other. Any other list's hash is
+        hash_list's, and one it refuses is failed with bad_list too."""
         if not isinstance(method, Method):
             raise TypeError("a method is a member of Method")
         if method not in LISTS:
@@ -1066,7 +1081,14 @@ class Session:
         if len(items) > MAX_ITEMS:
             return failed("too_many")
         try:
-            digest = hash_definitions(items) if method is Method.TOOLS_LIST else hash_list(items)
+            if method is Method.TOOLS_LIST:
+                inspected = hash_definitions(items)
+                names = [tool["name"] for tool in items]
+                if len(set(names)) != len(names) or any(_deep(tool["inputSchema"]) for tool in items):
+                    return failed("bad_list")
+                digest = _sha(_canonical([inspected, hash_list(items)]))
+            else:
+                digest = hash_list(items)
         except ValueError:
             return failed("bad_list")
         more = answer.result.get("nextCursor") is not None

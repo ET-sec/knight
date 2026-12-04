@@ -612,14 +612,15 @@ def test_the_table_is_hashed_and_one_key_holds_it():
 
 
 def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
-    # The table file holds the web, ai, mcp and scout parts; the web check takes the mcp and scout parts (verify/mcp.py
-    # and verify/scout.py check them) and still refuses a part no judge reads.
+    # The table file holds the web, ai, mcp, mcp_fuzz and scout parts; the web check takes the mcp, mcp_fuzz and scout
+    # parts (verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them) and still refuses a part no judge reads.
     full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
-    assert {"version", "web", "ai", "mcp", "scout"} == set(full["verification"])
+    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout"} == set(full["verification"])
     assert web.table_problems(full, web.table().kinds) == []
     full["verification"]["re"] = {}
     assert web.table_problems(full, web.table().kinds) == [
-        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp and scout (verify/ai.py, verify/mcp.py and verify/scout.py check them)"]
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz and scout "
+        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
@@ -1859,7 +1860,8 @@ def test_json_goes_only_with_the_dry_run(verified, home, capsys, tmp_path):
 def test_each_way_a_candidate_is_skipped_has_one_fixed_code():
     from knight import verifier
 
-    assert verifier.SKIP_CODES == ("no_replay_for_lane", "not_replayable", "needs_approval", "approval_unreadable", "callback_only")
+    assert verifier.SKIP_CODES == ("no_replay_for_lane", "not_replayable", "needs_approval", "approval_unreadable", "callback_only",
+                                   "source_unread", "token_not_ready")
     why = verifier.Why("ZAP rule 10109 has no row", "not_replayable")
     # The reason reads and compares as the text it always was, and carries its code beside it.
     assert why == "ZAP rule 10109 has no row" and isinstance(why, str) and why.code == "not_replayable"

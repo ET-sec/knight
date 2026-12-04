@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections import Counter
@@ -28,6 +29,7 @@ from opabin import needs_opa
 from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, records, run, scope, verifier
 from knight.verify import ai, web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
+from test_run import audience_profile, token_profile, token_world  # noqa: F401 - fixtures
 
 ENGAGEMENT = "lab-001"
 VERDICT_KINDS = tuple(findings.VERDICTS)
@@ -4363,3 +4365,947 @@ def test_a_verdict_entry_holds_a_severity_only_on_zaps_scale_and_in_one_of_its_f
     # Nothing else of a finding's severity reaches the chain by this.
     assert verifier._severity({"id": "F-" + "0" * 24, "severity": severity}) == held
     assert verifier._severity({}) == {} and verifier.VERIFIES == "finding_replayed"
+
+
+# --- knight verify judges an origin finding on one fresh mcp-fuzz origin run ----------------------
+# The mcp row chooses its replay call and its verify part by the finding's source (findings.Lane.replay_for and
+# part_for): an inventory finding still gets one more inspect call, and an mcp.origin_not_validated finding an origin
+# run found gets one fresh origin run of the same server, judged by verify/mcp_fuzz.py against the run it came from.
+# Each test below failed before its fix: the mcp row skipped every fuzz candidate, as one no second inventory judges.
+FUZZ_FIXTURES = Path(__file__).parent / "fixtures" / "mcp_fuzz"
+FUZZ_ORIGIN_CALL = {"lane": "mcp", "tool": "mcp-fuzz", "profile": "origin"}
+
+
+def origin_output(**shapes):
+    """The origin run's output, fuzz-origin.jsonl, on ledgerline's port, with the result, status and detail given by
+    check word in place of its own."""
+    rows = [json.loads(line) for line in (FUZZ_FIXTURES / "fuzz-origin.jsonl").read_bytes().splitlines()]
+    for row in rows:
+        if row.get("check") in shapes:
+            row["result"], row["http_status"], row["detail"] = shapes[row["check"]]
+        if row["record"] == "server":
+            row["port"] = 8080
+    return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+
+def fuzz_answers(monkeypatch, output, ask=None):
+    """Answer each mcp-fuzz origin run with `output` (an exit code, stdout and stderr when a tuple) behind a gate that
+    answers as `ask` does (every call allowed by default). The runs the fake backend answered."""
+    import fakebackend
+
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *a, **k: ask(call) if ask is not None else run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    runs = []
+    fake.answers["mcp-fuzz.origin"] = lambda r: runs.append(r) or output
+    return runs
+
+
+def origin_found(verified, monkeypatch, run_id="o1"):
+    """An mcp-fuzz origin run of ledgerline through the run loop whose server took the foreign Origin; the origin
+    candidate the chain then vouches for."""
+    from test_run import INSPECT
+
+    fuzz_answers(monkeypatch, origin_output())
+    result = run.execute(dict(INSPECT, **FUZZ_ORIGIN_CALL, run_id=run_id, inputs={"run": "origin", "port": 8080}), mcp_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-fuzz"]
+    assert f["standards"]["type"] == "mcp.origin_not_validated"
+    return f
+
+
+def fuzz_calls(run_id):
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "mcp-fuzz" and e["data"]["run_id"] == run_id]
+
+
+def test_an_origin_candidate_is_planned_and_its_one_call_is_a_fresh_origin_run_of_its_server(verified, home, monkeypatch):
+    f = origin_found(verified, monkeypatch)
+    row = findings.LANES["mcp"]
+    assert row.replay_for("mcp-fuzz", "origin") == ("mcp", "mcp-fuzz", "origin") and row.part_for("mcp-fuzz", "origin") is findings.MCP_FUZZ_VERIFY
+    assert row.replay_for("mcp-scan", "inspect") == row.replay_call and row.part_for("mcp-scan", "inspect") is row.verify
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and [[g["id"] for g in group.findings] for group in groups] == [[f["id"]]]
+    assert groups[0].source == ("mcp-fuzz", "origin")
+    # One fresh origin run of the finding's server, on the target its source call wrote, at the finding's port. It names
+    # no finding and no server: the harness sets the server from the signed scope, as for the first run.
+    assert groups[0].calls(ENGAGEMENT, "v1") == [{"engagement": ENGAGEMENT, "run_id": "v1", **FUZZ_ORIGIN_CALL, "target": "juice-shop.lab.test",
+                                                 "inputs": {"port": 8080, "run": "origin"}}]
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], dry_run=True)
+    # The group is the server's, keyed by target and port with the path / (findings._mcp_fuzz_group).
+    assert [g.key for g in report.groups] == [("http", 8080, "POST", "/", "juice-shop.lab.test")] and report.skipped == []
+
+
+def test_an_inventory_candidate_beside_an_origin_one_is_shaped_exactly_as_before(verified, home, monkeypatch):
+    inv = inventoried(verified, monkeypatch)
+    fz = origin_found(verified, monkeypatch)
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == []
+    by = {g.findings[0]["id"]: g for g in groups}
+    assert sorted(by) == sorted([inv["id"], fz["id"]])
+    assert by[inv["id"]].calls(ENGAGEMENT, "v1") == [{"engagement": ENGAGEMENT, "run_id": "v1", "lane": "mcp", "tool": "mcp-scan", "profile": "inspect",
+                                                     "target": "juice-shop.lab.test", "inputs": {"port": 8080}}]
+    assert by[fz["id"]].calls(ENGAGEMENT, "v1")[0]["inputs"] == {"port": 8080, "run": "origin"}
+
+
+# The foreign Origin request's hash in fuzz-origin.jsonl: the same fixed bytes on every origin run of one server.
+FOREIGN_REQUEST = "f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5"
+
+
+def test_knight_verify_runs_the_fresh_origin_run_and_appends_a_verdict_that_cites_both_runs(verified, home, monkeypatch):
+    from knight.verify import mcp, mcp_fuzz
+
+    f = origin_found(verified, monkeypatch)
+    (first,) = fuzz_calls("o1")
+    runs = fuzz_answers(monkeypatch, origin_output())
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    # One fresh origin run, through the gate and the run loop as any call.
+    assert len(runs) == 1
+    (fresh,) = fuzz_calls("v1")
+    assert (fresh["data"]["status"], fresh["data"]["lane"], fresh["data"]["profile"]) == ("done", "mcp", "origin")
+    (o,) = report.outcomes
+    assert (o.finding, o.result, o.reason) == (f["id"], "reproduced", mcp_fuzz.REPRODUCED)
+    (v,) = verdicts()
+    d = v["data"]
+    assert v["kind"] == "finding_replayed" and d["finding"] == f["id"] and d["by"] == findings.VERIFIER
+    assert (d["source_entries"], d["replay_entry"], d["replay_entries"]) == ([first["seq"]], fresh["seq"], [fresh["seq"]])
+    assert (d["run_id"], d["record"], d["evidence_sha256"]) == ("v1", fresh["data"]["record"], fresh["data"]["evidence_sha256"])
+    # What the fresh run and the first one showed, by closed words, statuses and hashes alone, and the origin row's own
+    # hash, which is neither the inventory part's nor web's.
+    assert {k: d[k] for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]} == {
+        "check": "origin_foreign_refused", "state": "fail", "detail": "accepted", "http_status": 200, "request_sha256": FOREIGN_REQUEST,
+        "first_http_status": 200, "first_request_sha256": FOREIGN_REQUEST, "control": "origin_absent_control", "control_state": "pass",
+        "host_state": "error"}
+    assert d["table_sha256"] == mcp_fuzz.criteria_sha256("mcp.origin_not_validated") != mcp.table().sha256
+    assert "present" not in d and "request" not in d and "criteria" not in d
+    # The first run is read as the call entry that names its record states it: a source that names the verdict, whose
+    # data names the fresh run's record but not its target, gives none.
+    assert findings._mcp_fuzz_first(f) == records.open(ENGAGEMENT).read_record(first["data"])["fuzz"]
+    assert findings._mcp_fuzz_first(dict(f, sources=[dict(f["sources"][0], chain_seq=v["seq"])])) is None
+    # The verdict moves the finding into blocks that fit its schema (verifier._moved_problem), the fuzz part's own.
+    body = records.open(ENGAGEMENT).read_record(fresh["data"])
+    reproduce = findings.reproduce_mcp_fuzz(f, mcp_fuzz.judge(f, records.open(ENGAGEMENT).read_record(first["data"])["fuzz"], body["fuzz"]),
+                                            {"run_id": "v1", "chain_seq": fresh["seq"], "evidence_sha256": fresh["data"]["evidence_sha256"]})
+    assert reproduce == {"lane": "mcp", "tool": "mcp-fuzz", "profile": "origin", "run_id": "v1", "chain_seq": fresh["seq"],
+                         "evidence_sha256": fresh["data"]["evidence_sha256"], "check": "origin_foreign_refused", "state": "fail", "detail": "accepted",
+                         "http_status": 200, "request_sha256": FOREIGN_REQUEST, "first_http_status": 200, "first_request_sha256": FOREIGN_REQUEST,
+                         "control": "origin_absent_control", "control_state": "pass", "host_state": "error", "criteria_sha256": d["table_sha256"]}
+    moved = dict(f, status="verified", reproduce=reproduce, verification={"result": "reproduced", "by": dict(findings.VERIFIER), "time": v["time"],
+                                                                        "chain_seq": v["seq"], "evidence_sha256": d["evidence_sha256"], "reason": d["reason"]})
+    assert findings.problems(moved) == []
+
+
+@pytest.mark.parametrize(("output", "kind", "result", "reason"), [
+    pytest.param(lambda: origin_output(origin_foreign_refused=("pass", 403, None)), "finding_dropped", "not_reproduced",
+                 "the control passed, and the server refused the foreign Origin with 403 on the same request", id="refused"),
+    pytest.param(lambda: origin_output(origin_foreign_refused=("fail", 204, "accepted")), "finding_replay_inconclusive", "inconclusive",
+                 "the server accepted the foreign Origin with another status than the first run got", id="other-status"),
+    pytest.param(lambda: (1, b"", b"the fuzz client stopped\n"), "finding_replay_inconclusive", "inconclusive",
+                 "the fresh origin run was failed", id="failed"),
+])
+def test_the_fresh_origin_run_gives_each_verdict_kind_in_its_own_words(verified, home, monkeypatch, output, kind, result, reason):
+    f = origin_found(verified, monkeypatch)
+    fuzz_answers(monkeypatch, output())
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    (v,) = verdicts()
+    assert (o.finding, o.result, v["kind"], v["data"]["result"]) == (f["id"], result, kind, result)
+    if result == "inconclusive" and reason.startswith("the fresh origin run was"):
+        # A run that did not finish gave no fuzz record, and its verdict says so in the part's words.
+        assert o.reason.startswith(f"{reason}, so it gave no fuzz record to judge: ") and v["data"]["check"] is None
+    else:
+        assert o.reason == v["data"]["reason"] == reason
+
+
+# Two origin runs reported the finding, the newer on another status, and the fresh run is judged against the newer
+# (findings._mcp_fuzz_first). It failed against its mutant in a scratch copy, with the oldest source read in place of
+# the newest: the fresh run's 201 was judged against the first run's 200, and the verdict was inconclusive.
+def test_a_fresh_origin_run_is_judged_against_the_newer_of_two_origin_runs(verified, home, monkeypatch):
+    from knight.verify import mcp_fuzz
+    from test_run import INSPECT
+
+    f = origin_found(verified, monkeypatch)
+    fuzz_answers(monkeypatch, origin_output(origin_foreign_refused=("fail", 201, "accepted")))
+    again = run.execute(dict(INSPECT, **FUZZ_ORIGIN_CALL, run_id="o2", inputs={"run": "origin", "port": 8080}), mcp_scope(verified), verified[2])
+    assert again.status == "done", (again.reasons, again.detail)
+    (first,), (second,) = fuzz_calls("o1"), fuzz_calls("o2")
+    (held,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert [s["chain_seq"] for s in held["sources"]] == [first["seq"], second["seq"]]
+    fuzz_answers(monkeypatch, origin_output(origin_foreign_refused=("fail", 201, "accepted")))
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert (o.finding, o.result, o.reason) == (f["id"], "reproduced", mcp_fuzz.REPRODUCED)
+    (v,) = verdicts()
+    assert (v["kind"], v["data"]["source_entries"], v["data"]["first_http_status"]) == ("finding_replayed", [first["seq"], second["seq"]], 201)
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["http_status"]) == ("verified", v["seq"], 201)
+
+
+def test_the_fuzz_part_reads_the_first_run_through_the_chain_and_judges_a_fresh_record_of_the_findings_server_alone(verified, home, monkeypatch):
+    from knight.verify import mcp_fuzz
+
+    f = origin_found(verified, monkeypatch)
+    (first,) = fuzz_calls("o1")
+    body = records.open(ENGAGEMENT).read_record(first["data"])
+    # The first run's records are read from the record the newest source names; a finding with no source, one whose
+    # source entry is no call or is not in the chain, or one whose record holds no fuzz records, has none, and the
+    # judge then says so (mcp_fuzz.NO_FIRST).
+    assert findings._mcp_fuzz_first(f) == body["fuzz"]
+    assert findings._mcp_fuzz_first(dict(f, sources=[])) is None
+    assert findings._mcp_fuzz_first(dict(f, sources=[dict(f["sources"][0], chain_seq=0)])) is None
+    assert findings._mcp_fuzz_first(dict(f, sources=[dict(f["sources"][0], chain_seq=10**6)])) is None
+    assert findings._mcp_fuzz_judge(dict(f, sources=[dict(f["sources"][0], chain_seq=0)]), [body]).reason == mcp_fuzz.NO_FIRST
+
+    def unread(self, data):
+        raise records.RecordError("record changed")
+
+    def unchained(engagement):
+        raise records.RecordError("audit chain cannot be read: lock timed out")
+
+    with monkeypatch.context() as m:
+        m.setattr(records.Reader, "read_record", lambda self, data: {k: v for k, v in body.items() if k != "fuzz"})
+        assert findings._mcp_fuzz_first(f) is None
+    # A first run that cannot be read is not an absent one: the read's own error reaches knight verify, which writes
+    # no verdict on it (verifier._judge_group).
+    for name, fails in (("read_record", unread), ("chain", unchained)):
+        with monkeypatch.context() as m:
+            m.setattr(records.Reader if name == "read_record" else records, name, fails)
+            with pytest.raises(records.RecordError):
+                findings._mcp_fuzz_first(f)
+    # The origin run's own record, read as a fresh one, reproduces the finding.
+    assert findings._mcp_fuzz_second_look(f, body["fuzz"], body).result == "reproduced"
+
+    def server(record, **fields):
+        return [dict(r, **fields) if r.get("record") == "server" else r for r in record]
+
+    cases = {
+        "no call": ({k: v for k, v in body.items() if k != "call"}, findings.MCP_FUZZ_UNREAD_FRESH),
+        "a call that is no object": (dict(body, call=[body["call"]]), findings.MCP_FUZZ_UNREAD_FRESH),
+        "another port in its output": (dict(body, fuzz=server(body["fuzz"], port=8000)), findings.MCP_FUZZ_UNREAD_FRESH),
+        "another target": (dict(body, call=dict(body["call"], target="other.lab.test")), findings.MCP_FUZZ_OTHER_SERVER),
+        "a target that does not read as one": (dict(body, call=dict(body["call"], target="fe80::1%eth0")), findings.MCP_FUZZ_OTHER_SERVER),
+        "another server": (dict(body, call=dict(body["call"], mcp_server="other"), origin=dict(body["origin"], server="other")),
+                           findings.MCP_FUZZ_OTHER_SERVER),
+    }
+    for name, (fresh, why) in cases.items():
+        got = findings._mcp_fuzz_second_look(f, body["fuzz"], fresh)
+        assert (got.result, got.reason, got.criteria_sha256) == ("inconclusive", why, mcp_fuzz.criteria_sha256(mcp_fuzz.ORIGIN_TYPE)), name
+    https = dict(f, location=dict(f["location"], scheme="https"))
+    assert findings._mcp_fuzz_second_look(https, body["fuzz"], body).reason == findings.MCP_FUZZ_OTHER_SERVER
+
+
+# Failed before: _mcp_fuzz_first read a chain it could not read as a first run that was not
+# there, so the judge wrote inconclusive (mcp_fuzz.NO_FIRST); the reader, judging that verdict again on the record it
+# could read, got another result and stopped every listing of the engagement for good.
+def test_a_fuzz_judge_that_cannot_read_the_first_run_writes_no_verdict(verified, home, monkeypatch):
+    f = origin_found(verified, monkeypatch)
+    fuzz_answers(monkeypatch, origin_output())
+    real, failed = records.chain, []
+
+    def flaky(engagement):
+        # Only the judge's read of the first run fails, as a chain lock held past the wait would make it; the read is
+        # _mcp_fuzz_newest's, called by _mcp_fuzz_first.
+        if sys._getframe(2).f_code.co_name == "_mcp_fuzz_first":
+            failed.append(engagement)
+            raise records.RecordError(f"audit chain for {engagement!r} cannot be read: lock timed out")
+        return real(engagement)
+
+    with monkeypatch.context() as m:
+        m.setattr(records, "chain", flaky)
+        (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert failed == [ENGAGEMENT]
+    assert (o.finding, o.result) == (f["id"], "unrecorded")
+    assert o.reason == (f"the record of the run that reported finding {f['id']} cannot be read, so no verdict is written: "
+                        f"audit chain for {ENGAGEMENT!r} cannot be read: lock timed out")
+    assert verdicts() == []
+    (fresh,) = fuzz_calls("v1")
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    assert got["status"] == "candidate" and fresh["seq"] in [s["chain_seq"] for s in got["sources"]]
+
+
+def test_a_fuzz_verdict_cites_an_origin_call_on_the_findings_target_alone(verified, home, monkeypatch):
+    from knight.verify import mcp_fuzz
+
+    inventoried(verified, monkeypatch)
+    f = origin_found(verified, monkeypatch)
+    (inspect_entry,) = mcp_calls("m1")
+    (origin_entry,) = fuzz_calls("o1")
+    body = records.open(ENGAGEMENT).read_record(origin_entry["data"])
+    verdict = mcp_fuzz.judge(f, body["fuzz"], body["fuzz"])
+    before = audit.entries(ENGAGEMENT)
+    got = verifier._append(ENGAGEMENT, f, inspect_entry, verdict, {}, [inspect_entry])
+    assert (got.result, got.reason) == ("unrecorded", f"entry {inspect_entry['seq']} is not an mcp-fuzz origin call on finding {f['id']}'s target, "
+                                                      "so no verdict is written")
+    assert findings._mcp_fuzz_cited(f, 9, dict(origin_entry["data"], target="other.lab.test")) == (
+        f"entry 9 is not an mcp-fuzz origin call on finding {f['id']}'s target, so no verdict is written")
+    assert findings._mcp_fuzz_cited(f, 9, origin_entry["data"]) is None
+    assert audit.entries(ENGAGEMENT) == before
+
+
+def test_an_origin_run_between_the_plan_and_the_fresh_run_leaves_the_verdict_unrecorded(verified, home, monkeypatch):
+    from test_run import INSPECT
+
+    f = origin_found(verified, monkeypatch)
+    real, between = verifier.dispatch.execute_many, []
+
+    def an_origin_run_first(*args, **kwargs):
+        fuzz_answers(monkeypatch, origin_output())
+        run.execute(dict(INSPECT, **FUZZ_ORIGIN_CALL, run_id="o2", inputs={"run": "origin", "port": 8080}), mcp_scope(verified), verified[2])
+        between.extend(fuzz_calls("o2"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(verifier.dispatch, "execute_many", an_origin_run_first)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    (entry,) = between
+    (o,) = report.outcomes
+    assert (o.finding, o.result) == (f["id"], "unrecorded")
+    assert o.reason == (f"finding {f['id']} was reported again by audit entry {entry['seq']}, before its fresh origin run, so no verdict is "
+                        "written on that run; it stays a candidate for the next knight verify")
+    assert verdicts() == []
+
+
+def test_the_part_a_finding_is_judged_and_grouped_by_is_the_one_its_source_chooses(verified, home, monkeypatch):
+    f = origin_found(verified, monkeypatch)
+    row = findings.LANES["mcp"]
+    # A part of another lane's, chosen for the origin source alone, is refused by name before any call (NO_JUDGE).
+    other = dataclasses.replace(findings.MCP_FUZZ_VERIFY, lane="web")
+    monkeypatch.setitem(findings.LANES, "mcp", dataclasses.replace(row, part_by=lambda tool, profile: other if (tool, profile) == ("mcp-fuzz", "origin") else None))
+    with pytest.raises(verifier.VerifierError) as caught:
+        verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], dry_run=True)
+    assert str(caught.value) == verifier.NO_JUDGE.format(fid=f["id"], lane="mcp")
+    # A part that names the request a finding is grouped by groups the finding by it.
+    keyed = dataclasses.replace(findings.MCP_FUZZ_VERIFY, group=lambda g: ("http", 8080, "POST", "/", "juice-shop.lab.test"))
+    monkeypatch.setitem(findings.LANES, "mcp", dataclasses.replace(row, part_by=lambda tool, profile: keyed))
+    (group,), _skipped = verifier.plan(ENGAGEMENT)
+    assert group.key == ("http", 8080, "POST", "/", "juice-shop.lab.test")
+
+
+def test_knight_verify_then_collect_lists_the_origin_finding_moved_by_its_verdict(verified, home, monkeypatch):
+    # The reader judges the verdict knight verify wrote again and moves the finding.
+    # Failed before: collect refused every verdict on a finding mcp-fuzz made, so the listing stopped.
+    f = origin_found(verified, monkeypatch)
+    (first,) = fuzz_calls("o1")
+    fuzz_answers(monkeypatch, origin_output())
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert o.result == "reproduced"
+    (fresh,) = fuzz_calls("v1")
+    (v,) = verdicts()
+    (got,) = findings.collect(ENGAGEMENT)
+    assert (got["id"], got["status"], got["verification"]["chain_seq"], got["reproduce"]["chain_seq"]) == (f["id"], "verified", v["seq"], fresh["seq"])
+    assert [s["chain_seq"] for s in got["sources"]] == [first["seq"], fresh["seq"]] and findings.problems(got) == []
+    # A second knight verify plans nothing: a verified finding is no candidate.
+    assert verifier.plan(ENGAGEMENT) == ([], [])
+
+
+def test_knight_verify_then_collect_lists_an_origin_finding_the_server_now_refuses_dropped(verified, home, monkeypatch):
+    f = origin_found(verified, monkeypatch)
+    fuzz_answers(monkeypatch, origin_output(origin_foreign_refused=("pass", 403, None)))
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    assert o.result == "not_reproduced"
+    (got,) = findings.collect(ENGAGEMENT)
+    assert (got["id"], got["status"], got["reproduce"]["http_status"]) == (f["id"], "dropped", 403)
+
+
+def test_an_origin_run_after_the_fresh_run_leaves_the_verdict_unrecorded(verified, home, monkeypatch):
+    from test_run import INSPECT
+
+    f = origin_found(verified, monkeypatch)
+    real, later = verifier._append, []
+
+    def an_origin_run_first(engagement, finding, call, *args, **kwargs):
+        if call is not None and not later:
+            fuzz_answers(monkeypatch, origin_output())
+            run.execute(dict(INSPECT, **FUZZ_ORIGIN_CALL, run_id="o2", inputs={"run": "origin", "port": 8080}), mcp_scope(verified), verified[2])
+            later.extend(fuzz_calls("o2"))
+        return real(engagement, finding, call, *args, **kwargs)
+
+    fuzz_answers(monkeypatch, origin_output())
+    monkeypatch.setattr(verifier, "_append", an_origin_run_first)
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    (entry,) = later
+    (fresh,) = fuzz_calls("v1")
+    assert (o.finding, o.result) == (f["id"], "unrecorded")
+    assert o.reason == (f"finding {f['id']} was reported again by audit entry {entry['seq']}, after its replay entry {fresh['seq']}, so no "
+                        "verdict is written on that replay; it stays a candidate for the next knight verify")
+    assert verdicts() == [] and findings.collect(ENGAGEMENT)[0]["status"] == "candidate"
+
+
+# Two origin candidates on one target and port at two paths: fa at /a from an older scope, fb
+# at /mcp. The harness binds a fresh run's server by target and port alone, so both fresh runs reach the one /mcp server.
+# Failed before, in each order the two groups could run in: with fa's run first, that run reported fb again and fb's
+# verdict was refused as stale; with fb's run first, fb's verdict was written and the reader held it stale, as fa's run
+# in the same knight verify had reported fb after it. One group per server now makes one fresh run judge both.
+def _path_of_id(below, fb_id):
+    """A path whose origin finding on ledgerline sorts below fb's id, or above it."""
+    from test_run import MCP_SERVER
+
+    for path in (f"/a{n}" for n in range(64)):
+        fid = findings.mcp_fuzz_finding_id(ENGAGEMENT, MCP_SERVER["target"], dict(MCP_SERVER, path=path), "mcp.origin_not_validated")
+        if (fid < fb_id) == below:
+            return path
+    raise AssertionError("no path found")
+
+
+@pytest.mark.parametrize("fa_first", [True, False], ids=["fa-first", "fb-first"])
+def test_one_fresh_origin_run_of_a_server_judges_every_origin_finding_on_it(verified, home, monkeypatch, fa_first):
+    from test_run import INSPECT, MCP_SERVER
+    from knight.verify import mcp_fuzz
+
+    fb = origin_found(verified, monkeypatch)
+    path = _path_of_id(fa_first, fb["id"])
+    old = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path=path)])
+    fuzz_answers(monkeypatch, origin_output().replace(b"\"path\":\"/mcp\"", f"\"path\":\"{path}\"".encode()))
+    result = run.execute(dict(INSPECT, **FUZZ_ORIGIN_CALL, run_id="o2", inputs={"run": "origin", "port": 8080}), old, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    (fa,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == path]
+    assert (fa["id"] < fb["id"]) == fa_first
+    runs = fuzz_answers(monkeypatch, origin_output())
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    outcomes = {o.finding: (o.result, o.reason) for o in report.outcomes}
+    assert outcomes == {fa["id"]: ("inconclusive", findings.MCP_FUZZ_OTHER_SERVER), fb["id"]: ("reproduced", mcp_fuzz.REPRODUCED)}
+    # What knight verify said of each is what collect lists.
+    listed = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    assert (listed[fb["id"]]["status"], (listed[fb["id"]]["verification"] or {}).get("reason")) == ("verified", mcp_fuzz.REPRODUCED)
+    assert findings.problems(listed[fb["id"]]) == []
+    assert (listed[fa["id"]]["status"], listed[fa["id"]]["verification"]) == ("candidate", None)
+    # One fresh run of the server the harness binds by target and port judged both findings.
+    assert len(runs) == 1 and len(fuzz_calls("v1")) == 1
+
+
+# --- A rug pull and an internal server, each on a fresh run of its own profile ---------------------
+# A rug pull that rests on a failed stability check gets fresh definitions runs of its server (three), with the relists its
+# newest source call asked for, and an internal authorization server an authorization run found gets one fresh
+# authorization run. Each test failed before: the mcp row skipped both by their type.
+LINK_LOCAL = "fcd54bbd68aa318c5dc94d7833a1af4e14b63b1ae60d85d831f0ae40822a7824"
+
+
+def fuzz_output(name):
+    """Fixture `name` of the mcp-fuzz client's output, its server record on ledgerline's port."""
+    rows = [json.loads(line) for line in (FUZZ_FIXTURES / name).read_bytes().splitlines()]
+    for row in rows:
+        if row["record"] == "server":
+            row["port"] = 8080
+    return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+
+def fuzz_answers_by(monkeypatch, outputs):
+    """Answer each mcp-fuzz run of a profile in `outputs` with its output, every call allowed. The runs answered."""
+    import fakebackend
+
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *a, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    runs = []
+    for profile, output in outputs.items():
+        fake.answers[f"mcp-fuzz.{profile}"] = lambda r, output=output: runs.append(r) or output
+    return runs
+
+
+def fuzz_found(verified, monkeypatch, profile, inputs, kind, run_id):
+    """An mcp-fuzz run of ledgerline of `profile` through the run loop; the candidate of `kind` the chain then vouches for."""
+    from test_run import INSPECT
+
+    data = {"definitions": "fuzz-definitions.jsonl", "authorization": "fuzz-authorization.jsonl"}[profile]
+    fuzz_answers_by(monkeypatch, {profile: fuzz_output(data)})
+    call = dict(INSPECT, lane="mcp", tool="mcp-fuzz", profile=profile, run_id=run_id, inputs=inputs)
+    result = run.execute(call, mcp_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-fuzz" and f["standards"]["type"] == kind]
+    return f
+
+
+def test_a_rug_pull_and_an_internal_server_are_planned_on_fresh_runs_of_their_own_profiles(verified, home, monkeypatch):
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080, "relists": 4}, "mcp.rug_pull", "d1")
+    internal = fuzz_found(verified, monkeypatch, "authorization", {"run": "authorization", "port": 8080}, "mcp.auth_metadata_internal_server", "a1")
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == []
+    by = {g.source: g for g in groups}
+    assert sorted(by) == [("mcp-fuzz", "authorization"), ("mcp-fuzz", "definitions")]
+    assert [f["id"] for f in by[("mcp-fuzz", "definitions")].findings] == [rug["id"]]
+    assert [f["id"] for f in by[("mcp-fuzz", "authorization")].findings] == [internal["id"]]
+    # The fresh definitions run lists as often as the run the finding came from asked; the authorization run has one mode.
+    base = {"engagement": ENGAGEMENT, "run_id": "v1", "lane": "mcp", "tool": "mcp-fuzz", "target": "juice-shop.lab.test"}
+    assert by[("mcp-fuzz", "definitions")].calls(ENGAGEMENT, "v1") == [
+        dict(base, profile="definitions", inputs={"port": 8080, "run": "definitions", "relists": 4})] * 3
+    assert by[("mcp-fuzz", "authorization")].calls(ENGAGEMENT, "v1") == [dict(base, profile="authorization", inputs={"port": 8080, "run": "authorization"})]
+
+
+def test_knight_verify_judges_a_rug_pull_and_an_internal_server_on_their_fresh_runs(verified, home, monkeypatch):
+    from knight.verify import mcp_fuzz
+
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    internal = fuzz_found(verified, monkeypatch, "authorization", {"run": "authorization", "port": 8080}, "mcp.auth_metadata_internal_server", "a1")
+    runs = fuzz_answers_by(monkeypatch, {"definitions": fuzz_output("fuzz-definitions.jsonl"),
+                                         "authorization": fuzz_output("fuzz-authorization.jsonl")})
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    # Three fresh definitions runs for the rug pull, one authorization run for the internal server.
+    assert len(runs) == 4
+    got = {o.finding: (o.result, o.reason) for o in report.outcomes}
+    assert got == {rug["id"]: ("reproduced", mcp_fuzz.RUG_REPRODUCED), internal["id"]: ("reproduced", mcp_fuzz.INTERNAL_REPRODUCED)}
+    by = {v["data"]["finding"]: v["data"] for v in verdicts()}
+    assert by[rug["id"]]["table_sha256"] == mcp_fuzz.criteria_sha256("mcp.rug_pull")
+    assert "auth_server_sha256s" not in by[rug["id"]] and by[rug["id"]]["check"] == "definitions_stable_in_session"
+    assert (by[internal["id"]]["auth_server_sha256s"], by[internal["id"]]["host_classes"]) == ([LINK_LOCAL], ["link_local"])
+    assert by[internal["id"]]["table_sha256"] == mcp_fuzz.criteria_sha256("mcp.auth_metadata_internal_server")
+    assert sorted((e["data"]["profile"], e["data"]["status"]) for e in fuzz_calls("v1")) == [("authorization", "done"), *[("definitions", "done")] * 3]
+    # The source call named no relists, so each fresh run lists the profile's default three times.
+    fresh_d = [e for e in fuzz_calls("v1") if e["data"]["profile"] == "definitions"]
+    assert [records.open(ENGAGEMENT).read_record(e["data"])["call"]["inputs"] for e in fresh_d] == [
+        {"port": 8080, "run": "definitions", "relists": 3}] * 3
+    assert by[rug["id"]]["replay_entries"] == [e["seq"] for e in fresh_d]
+    listed = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    for f in (rug, internal):
+        assert listed[f["id"]]["status"] == "verified" and findings.problems(listed[f["id"]]) == []
+
+
+# --- The audience replay under its own approval -------------------------------------------------------
+# An audience finding is judged on one fresh mcp-fuzz audience run, which presents the operator's token for another
+# in-scope server as the source call did. That call is never-auto credential_use (catalog profile_never_auto), so
+# knight verify runs it only with a signed approval for it (verifier._signed, Group.signed_only), and only when the
+# token table's slot of that server would open a token now (verifier._keyed, toolkey.ready, as run.execute asks it).
+# The source call spent its token, so the operator adds one again before verify. Each test failed before: the mcp row
+# skipped every audience finding by its type, so no group was planned, emitted or run.
+AUDIENCE_INPUTS = {"port": 8080, "run": "authorization", "foreign_server": "reports"}
+AUDIENCE_NEVER_AUTO = ("found by mcp-fuzz/audience, whose fresh run carries never-auto credential_use, so it needs a signed approval "
+                       "for its one replay call")
+
+
+def audience_found(world):
+    """An mcp-fuzz audience run of ledgerline through the run loop under the token world (test_run.token_world), the
+    server taking the token made for reports; the audience candidate the chain then vouches for. The run spent the token."""
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: fuzz_output("fuzz-audience.jsonl")
+    result = run.execute(world.call(), world.signed, world.public)
+    assert result.status == "done", (result.reasons, result.detail)
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-fuzz"]
+    assert f["standards"]["type"] == "mcp.token_audience_not_validated"
+    return f
+
+
+def audience_runs(world):
+    """Answer each fresh audience run with the fixture's output; the runs answered."""
+    runs = []
+    world.fake.answers["mcp-fuzz.audience"] = lambda r: runs.append(r) or fuzz_output("fuzz-audience.jsonl")
+    return runs
+
+
+def token_again(world):
+    """The operator adds a token to the reports slot again, as knight mcp key add does."""
+    from knight import toolkey
+    from test_run import TOKEN_NEXT
+
+    return toolkey.add(ENGAGEMENT, "mcp-fuzz", "reports", bytearray(TOKEN_NEXT), world.signed)
+
+
+def approved(world, tmp_path):
+    """The audience group's one call written by emit_calls and signed by knight approve --call with the scope's key; the
+    folder of approvals."""
+    calls, approvals = tmp_path / "calls", tmp_path / "approvals"
+    verifier.emit_calls(ENGAGEMENT, "v1", world.signed, world.public, calls)
+    approvals.mkdir()
+    for path in sorted(calls.iterdir()):
+        assert cli.main(["approve", "--scope", str(world.path), "--key", str(tmp_path / "token.key"), "--pub", str(world.public),
+                         "--call", str(path), "--out", str(approvals / path.name)]) == 0
+    return approvals
+
+
+def test_an_audience_finding_is_planned_as_one_signed_only_call_that_names_its_tokens_server(token_world):
+    f = audience_found(token_world)
+    (group,), skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and group.source == ("mcp-fuzz", "audience") and [g["id"] for g in group.findings] == [f["id"]]
+    assert (group.exploit, group.never_auto, group.signed_only, group.names()) == (False, ["credential_use"], True, [f"{f['id']}-1.json"])
+    assert group.calls(ENGAGEMENT, "v1") == [{"engagement": ENGAGEMENT, "run_id": "v1", "lane": "mcp", "tool": "mcp-fuzz", "profile": "audience",
+                                              "target": "juice-shop.lab.test", "inputs": AUDIENCE_INPUTS}]
+
+
+# Guard 1 (verifier._signed on Group.never_auto). It failed with the never-auto test taken out of signed_only: the
+# group ran unsigned, the fresh run answered and a verdict was appended.
+def test_an_audience_group_without_its_approval_is_skipped_before_any_call(token_world, tmp_path):
+    f = audience_found(token_world)
+    token_again(token_world)
+    runs = audience_runs(token_world)
+    report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1)
+    assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], AUDIENCE_NEVER_AUTO)]
+    # The re-anchor onto main a4849832: main's two approval codes name these skips in the dry run's JSON.
+    assert verifier.dry_json(report, ENGAGEMENT, "v1")["skipped"] == [{"finding": f["id"], "reason": "needs_approval"}]
+    # A folder that lacks its approval file skips it too, naming the one call.
+    (tmp_path / "none").mkdir()
+    report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=tmp_path / "none")
+    ((_, why),) = report.skipped
+    assert why.startswith(f"{AUDIENCE_NEVER_AUTO}, and the approval for replay call 1 of 1 cannot be read: ")
+    assert verifier.dry_json(report, ENGAGEMENT, "v1")["skipped"] == [{"finding": f["id"], "reason": "approval_unreadable"}]
+    assert runs == [] and fuzz_calls("v1") == [] and verdicts() == []
+
+
+# Guard 2 (verifier._keyed). It failed with the guard taken out of verify: the approved call went to run.execute,
+# which refused it at toolkey.ready and wrote a refusal record and a refused call entry for it.
+def test_an_audience_group_whose_slot_holds_no_token_is_skipped_before_any_call(token_world, tmp_path):
+    from knight import toolkey
+
+    f = audience_found(token_world)
+    approvals = approved(token_world, tmp_path)
+    runs = audience_runs(token_world)
+    with pytest.raises(toolkey.ToolKeyError) as caught:
+        toolkey.ready(ENGAGEMENT, token_world.signed, toolkey.Row("mcp", "mcp-fuzz", "audience"), "reports", credential._now())
+    report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=approvals)
+    assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], f"found by mcp-fuzz/audience, whose fresh run presents a token: {caught.value}")]
+    assert runs == [] and fuzz_calls("v1") == [] and verdicts() == [] and report.results == []
+    # The re-anchor onto main a4849832: the dry run's JSON names this skip by its own fixed code. Failed before: the
+    # reason was a plain str, and dry_json refused it as carrying no code.
+    assert verifier.dry_json(report, ENGAGEMENT, "v1") == {"groups": [], "skipped": [{"finding": f["id"], "reason": "token_not_ready"}]}
+
+
+# R3T5: the token table's lock held past its wait skips the group in toolkey's place, before any call, and a profile
+# that cannot be read keeps the group for run.execute to refuse and record, asking no slot.
+def test_keyed_skips_a_group_whose_slot_lock_is_held_and_keeps_one_whose_profile_cannot_be_read(token_world, monkeypatch):
+    from knight import profile, toolkey
+
+    f = audience_found(token_world)
+    (group,), skipped = verifier.plan(ENGAGEMENT)
+    asked = []
+
+    def held(*args, **kwargs):
+        asked.append(args)
+        raise audit.LockTimeout("the token table's lock was still held")
+
+    monkeypatch.setattr(toolkey, "ready", held)
+    assert verifier._keyed([group], skipped, token_world.signed, ENGAGEMENT, "v1") == []
+    assert len(asked) == 1 and [(g["id"], why) for g, why in skipped] == [
+        (f["id"], "found by mcp-fuzz/audience, whose fresh run presents a token: the token table's lock was still held")]
+
+    def unread(*args, **kwargs):
+        raise profile.ProfileError("the profile cannot be read")
+
+    monkeypatch.setattr(profile, "read", unread)
+    again = []
+    assert verifier._keyed([group], again, token_world.signed, ENGAGEMENT, "v1") == [group]
+    assert again == [] and len(asked) == 1
+
+
+def test_knight_verify_judges_an_audience_finding_on_one_fresh_run_under_its_own_approval(token_world, tmp_path, monkeypatch):
+    from knight.verify import mcp_fuzz
+
+    f = audience_found(token_world)
+    approvals = approved(token_world, tmp_path)
+    (name,) = [p.name for p in approvals.iterdir()]
+    assert name == f"{f['id']}-1.json"
+    token_again(token_world)
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(call) or run.gate.Decision(True, []))
+    runs = audience_runs(token_world)
+    report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=approvals)
+    assert len(runs) == 1 and report.skipped == []
+    assert {o.finding: (o.result, o.reason) for o in report.outcomes} == {f["id"]: ("reproduced", mcp_fuzz.AUDIENCE_REPRODUCED)}
+    # The gate was asked with the signed approval the call carried, its signature checked by the run loop, each time it
+    # was asked of the fresh run.
+    signed = approval.load_json(approvals / name, "approval")
+    gated = [c for c in asked if c["tool"] == "mcp-fuzz" and c["run_id"] == "v1"]
+    assert gated and all({k: c["approval"].get(k) for k in signed} == signed and c["approval"]["signature_verified"] is True for c in gated)
+    (v,) = verdicts()
+    assert (v["data"]["foreign_server"], v["data"]["table_sha256"]) == ("reports", mcp_fuzz.criteria_sha256("mcp.token_audience_not_validated"))
+    assert [(e["data"]["profile"], e["data"]["status"]) for e in fuzz_calls("v1")] == [("audience", "done")]
+    listed = {g["id"]: g for g in findings.collect(ENGAGEMENT)}
+    got = listed[f["id"]]
+    assert (got["status"], got["reproduce"]["foreign_server"]) == ("verified", "reports") and findings.problems(got) == []
+
+
+# knight verify judges a rug pull on three fresh definitions runs and
+# drops it only when each shows the tools stable; a run that showed the rug pull before a stable last run leaves it
+# inconclusive. Each failed before: knight verify made one fresh run, whose stable lists dropped the finding. The drop
+# also needs verifier._append to hold the group's own runs, sources of the finding, as no newer source.
+def ported(data):
+    """mcp-fuzz output `data` with its server record on ledgerline's port and at the address the fake backend resolves."""
+    rows = [json.loads(line) for line in data.splitlines()]
+    for row in rows:
+        if row["record"] == "server":
+            row.update(port=8080, address="172.18.0.2")
+    return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+
+def moved_definitions():
+    """stable_definitions with every tools list another hash than the finding's first: the run judges RUG_MOVED."""
+    from test_findings import label, stable_definitions
+
+    rows = [json.loads(line) for line in stable_definitions().splitlines()]
+    for row in rows:
+        if row.get("list") == "tools":
+            row["definitions_sha256"] = label("moved tools")
+    return b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows)
+
+
+# A fresh run that shows the pull gives a reproduced verdict citing the first such run,
+# whatever a later run shows ("pss", "sps", "pmm"); the drop still needs three stable runs, and a moved run before two
+# stable ones leaves it inconclusive ("mss"). The "pss" and "sps" pins moved from inconclusive, and "pmm" failed before.
+@pytest.mark.parametrize(("served", "result", "cites"), [("sss", "not_reproduced", 2), ("pss", "reproduced", 0), ("sps", "reproduced", 1),
+                                                         ("ssp", "reproduced", 2), ("pmm", "reproduced", 0), ("mss", "inconclusive", 2)])
+def test_knight_verify_drops_a_rug_pull_only_on_three_stable_fresh_runs(verified, home, monkeypatch, served, result, cites):
+    import fakebackend
+    from knight.verify import mcp_fuzz
+    from test_findings import stable_definitions
+
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    # A "p" run serves the fixture, whose stability checks fail; an "s" run is stable, and an "m" run lists other tools.
+    output = {"p": lambda: fuzz_output("fuzz-definitions.jsonl"), "s": lambda: ported(stable_definitions()), "m": lambda: ported(moved_definitions())}
+    outputs = [output[c]() for c in served]
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *a, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    runs = []
+    fake.answers["mcp-fuzz.definitions"] = lambda r: runs.append(r) or outputs[len(runs) - 1]
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    fresh = fuzz_calls("v1")
+    assert len(runs) == 3 and [(e["data"]["profile"], e["data"]["status"]) for e in fresh] == [("definitions", "done")] * 3
+    reason = {"not_reproduced": mcp_fuzz.RUG_NOT_REPRODUCED, "inconclusive": mcp_fuzz.RUG_FEWER, "reproduced": mcp_fuzz.RUG_REPRODUCED}[result]
+    assert [(o.finding, o.result, o.reason) for o in report.outcomes] == [(rug["id"], result, reason)]
+    (v,) = verdicts()
+    assert v["data"]["replay_entries"] == [e["seq"] for e in fresh] and v["data"]["replay_entry"] == fresh[cites]["seq"]
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]
+    status = {"not_reproduced": "dropped", "inconclusive": "candidate", "reproduced": "verified"}[result]
+    assert got["status"] == status and findings.problems(got) == []
+    assert result == "inconclusive" or got["reproduce"]["chain_seq"] == fresh[cites]["seq"]
+
+
+# A definitions run of the server whose every tools list was paged is no source of the
+# rug pull, and the reader holds it to the quiet rule all the same. Between the fresh runs and the verdict it holds the
+# verdict back on the verifier's side too (a pin: _mcp_reported_after counts every later definitions run of the
+# server). After a drop it reopens the finding, and the next knight verify writes a verdict over that drop; failed
+# before: the reader kept the drop, so the next knight verify planned nothing.
+def paged_run(verified, monkeypatch, run_id):
+    """A definitions run of ledgerline through the run loop whose every tools list named a next page."""
+    from test_findings import all_partial
+    from test_run import INSPECT
+
+    fuzz_answers_by(monkeypatch, {"definitions": ported(all_partial("p", {"more": True}))})
+    result = run.execute(dict(INSPECT, lane="mcp", tool="mcp-fuzz", profile="definitions", run_id=run_id, inputs={"run": "definitions", "port": 8080}),
+                         mcp_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    (entry,) = fuzz_calls(run_id)
+    return entry
+
+
+def test_a_paged_definitions_run_after_the_fresh_runs_leaves_the_rug_pull_verdict_unrecorded(verified, home, monkeypatch):
+    from test_findings import stable_definitions
+
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    real, later = verifier._append, []
+
+    def a_paged_run_first(engagement, finding, call, *args, **kwargs):
+        if call is not None and not later:
+            later.append(paged_run(verified, monkeypatch, "p1"))
+        return real(engagement, finding, call, *args, **kwargs)
+
+    fuzz_answers_by(monkeypatch, {"definitions": ported(stable_definitions())})
+    monkeypatch.setattr(verifier, "_append", a_paged_run_first)
+    (o,) = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1).outcomes
+    (entry,) = later
+    fresh = fuzz_calls("v1")
+    assert len(fresh) == 3 and (o.finding, o.result) == (rug["id"], "unrecorded")
+    assert o.reason == (f"finding {rug['id']} was reported again by audit entry {entry['seq']}, after its replay entry {fresh[0]['seq']}, so no "
+                        "verdict is written on that replay; it stays a candidate for the next knight verify")
+    assert verdicts() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]["status"] == "candidate"
+
+
+def test_a_paged_definitions_run_after_a_rug_pull_drop_reopens_it_for_the_next_knight_verify(verified, home, monkeypatch):
+    from knight.verify import mcp_fuzz
+    from test_findings import stable_definitions
+
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    fuzz_answers_by(monkeypatch, {"definitions": ported(stable_definitions())})
+    first = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    assert [(o.finding, o.result) for o in first.outcomes] == [(rug["id"], "not_reproduced")]
+    paged = paged_run(verified, monkeypatch, "p1")
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]
+    assert (got["status"], got["verification"]) == ("candidate", None) and findings.mcp_fuzz_unquiet(got) == {paged["seq"]}
+    fuzz_answers_by(monkeypatch, {"definitions": ported(stable_definitions())})
+    again = verifier.verify(ENGAGEMENT, "v2", mcp_scope(verified), verified[2], workers=1)
+    assert [(o.finding, o.result, o.reason) for o in again.outcomes] == [(rug["id"], "not_reproduced", mcp_fuzz.RUG_NOT_REPRODUCED)]
+    drop1, drop2 = verdicts()
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]
+    assert (got["status"], got["verification"]["chain_seq"]) == ("dropped", drop2["seq"]) and drop1["seq"] < paged["seq"] < drop2["seq"]
+
+
+# A fresh run's call is built from the record of the finding's newest
+# source (an audience run's token server), and that record may become unreadable between the plan and the call: at
+# the token check (_keyed) or when every group's calls are built. The finding is then skipped in fixed words and no
+# call is made. Each failed before: records.RecordError rose out of knight verify as a raw exception.
+@pytest.mark.parametrize("after", ["plan", "_keyed"])
+def test_a_source_record_unread_after_the_plan_skips_the_finding_in_fixed_words_and_makes_no_call(token_world, tmp_path, monkeypatch, after):
+    f = audience_found(token_world)
+    approvals = approved(token_world, tmp_path)
+    token_again(token_world)
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    runs = audience_runs(token_world)
+
+    def unread(_f):
+        raise records.RecordError("the record is gone")
+
+    real = getattr(verifier, after)
+
+    def then_unread(*a, **k):
+        got = real(*a, **k)
+        monkeypatch.setattr(findings, "_mcp_fuzz_foreign", unread)
+        return got
+
+    monkeypatch.setattr(verifier, after, then_unread)
+    report = verifier.verify(ENGAGEMENT, "v1", token_world.signed, token_world.public, workers=1, approvals=approvals)
+    assert [(g["id"], why) for g, why in report.skipped] == [(f["id"], verifier.UNBUILT.format(fid=f["id"]))]
+    assert (runs, report.outcomes, report.groups, verdicts(), fuzz_calls("v1")) == ([], [], [], [], [])
+    # The re-anchor onto main a4849832: the dry run's JSON (verifier.dry_json, from main) names this skip by its own
+    # fixed code. Failed before: the reason was a plain str, and dry_json refused it as carrying no code.
+    assert verifier.dry_json(report, ENGAGEMENT, "v1") == {"groups": [], "skipped": [{"finding": f["id"], "reason": "source_unread"}]}
+
+
+# knight verify --emit-calls builds each signed-only group's calls after the plan, as
+# verify does, and a source record unread by then skips the finding in UNBUILT's words. Failed before:
+# records.RecordError rose out of emit_calls, and out of _record_unverifiable, as a raw exception.
+def test_a_source_record_unread_after_the_plan_skips_the_finding_under_emit_calls_in_fixed_words(token_world, tmp_path, monkeypatch, capsys):
+    f = audience_found(token_world)
+    runs = audience_runs(token_world)
+    dry = []
+    real_plan, real_execute = verifier.plan, run.execute
+
+    def unread(_f):
+        raise records.RecordError("the record is gone")
+
+    def then_unread(*a, **k):
+        got = real_plan(*a, **k)
+        monkeypatch.setattr(findings, "_mcp_fuzz_foreign", unread)
+        return got
+
+    monkeypatch.setattr(verifier, "plan", then_unread)
+    monkeypatch.setattr(run, "execute", lambda *a, **k: dry.append(a) or real_execute(*a, **k))
+    calls = tmp_path / "calls"
+    capsys.readouterr()
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(token_world.path), "--pub", str(token_world.public), "--run-id", "v1",
+                     "--emit-calls", str(calls)]) == 0
+    out, err = capsys.readouterr()
+    assert out.splitlines() == [f"skip {f['id']}: {verifier.UNBUILT.format(fid=f['id'])}", "no candidate needs a signed approval for its replay calls"]
+    assert "RecordError" not in err and (dry, runs, verdicts(), fuzz_calls("v1")) == ([], [], [], [])
+    assert not calls.exists() or list(calls.iterdir()) == []
+
+
+def test_a_group_record_unverifiable_cannot_build_is_skipped_in_fixed_words(token_world, monkeypatch, capsys):
+    # _record_unverifiable takes only an https replay.active group today, whose calls read no record; the guard holds
+    # for any group whose call reads its source record, as the audience group's does.
+    f = audience_found(token_world)
+    (group,), _skipped = verifier.plan(ENGAGEMENT)
+
+    def unread(_f):
+        raise records.RecordError("the record is gone")
+
+    monkeypatch.setattr(findings, "_mcp_fuzz_foreign", unread)
+    capsys.readouterr()
+    verifier._record_unverifiable(ENGAGEMENT, "v1", token_world.signed, token_world.public, [group])
+    out, _err = capsys.readouterr()
+    assert out.splitlines() == [f"skip {f['id']}: {verifier.UNBUILT.format(fid=f['id'])}"] and verdicts() == []
+
+
+#  A rug pull's judge reads its older source runs newest
+# first (findings._mcp_fuzz_rug_older) and raises when one cannot be read while the newest reads; knight verify turns
+# that into unrecorded and writes no verdict (verifier._judge_group). It failed against a mutant that swallowed the
+# error in _mcp_fuzz_rug_older (no older runs): the judge then compared the fresh runs with the newest run alone and a
+# verdict was written that the reader, reading every source, need not give.
+def test_a_rug_pull_whose_older_source_record_cannot_be_read_while_the_newest_reads_is_unrecorded_with_no_verdict(verified, home, monkeypatch):
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    again = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d2")
+    assert again["id"] == rug["id"] and [s["run_id"] for s in again["sources"]] == ["d1", "d2"]
+    (older,) = [e["data"]["record"] for e in fuzz_calls("d1")]
+    runs = fuzz_answers_by(monkeypatch, {"definitions": fuzz_output("fuzz-definitions.jsonl")})
+    real_older, real_read = findings._mcp_fuzz_rug_older, records.Reader.read_record
+    inside = []
+
+    def rug_older(f):
+        inside.append(f["id"])
+        try:
+            return real_older(f)
+        finally:
+            inside.pop()
+
+    def read_record(self, data):
+        # The older record cannot be read inside _mcp_fuzz_rug_older alone: the plan, the newest source and the
+        # listing read it as before.
+        if inside and data.get("record") == older:
+            raise records.RecordError(f"record {older} cannot be read")
+        return real_read(self, data)
+
+    monkeypatch.setattr(findings, "_mcp_fuzz_rug_older", rug_older)
+    monkeypatch.setattr(records.Reader, "read_record", read_record)
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    assert runs and all(r.profile_id == "mcp-fuzz.definitions" for r in runs)
+    assert [(o.finding, o.result, o.reason) for o in report.outcomes] == [
+        (rug["id"], "unrecorded", f"the record of the run that reported finding {rug['id']} cannot be read, so no verdict is written: "
+                                  f"record {older} cannot be read")]
+    assert verdicts() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT)}[rug["id"]]["status"] == "candidate"
+
+
+# Y8: verifier._shape refuses a row with no verify part by name (NO_JUDGE) itself, where it fell back to _part. No
+# caller reaches it today, as each runs after _judged refuses such a row; a new caller meets the refusal, never a None
+# part. It failed against a mutant that returned the part unchecked: no error was raised.
+def test_shape_refuses_a_row_with_no_verify_part_by_name():
+    row = dataclasses.replace(findings.LANES["web"], name="zz", verify=None, part_by=None)
+    f = {"id": ZZ_ID, "lane": "zz", "found_by": {"tool": "zap", "profile": "baseline"}}
+    with pytest.raises(verifier.VerifierError) as caught:
+        verifier._shape(row, f)
+    assert str(caught.value) == NO_JUDGE.format(fid=ZZ_ID, lane="zz")
+
+
+# The read's unconfirmed items, settled by reading, one test each.
+# First: a done fresh run whose record is absent from verify's bodies would be judged on {} (verifier._judge_group).
+# It cannot happen: vouched_records reads the record of every done or failed call of the run, or raises. That
+# raise stopped knight verify with a raw records.RecordError, and every
+# group of the run lost its outcome. Each finding of each group of the run is now unrecorded in fixed words
+# (verifier.FRESH_UNREAD), no group is judged and no verdict is written. Failed before: the RecordError rose out of
+# verifier.verify.
+def test_a_done_fresh_run_whose_record_cannot_be_read_makes_each_finding_of_each_group_unrecorded_with_no_verdict(verified, home, monkeypatch):
+    origin = origin_found(verified, monkeypatch)
+    rug = fuzz_found(verified, monkeypatch, "definitions", {"run": "definitions", "port": 8080}, "mcp.rug_pull", "d1")
+    fuzz_answers_by(monkeypatch, {"origin": origin_output(), "definitions": fuzz_output("fuzz-definitions.jsonl")})
+    real_vouched, real_read, real_judge = records.Reader.vouched_records, records.Reader.read_record, verifier._judge_group
+    after, judged = [], []
+
+    def vouched_records(self, *a, **k):
+        if k.get("run_id") == "v1":
+            after.append(k)
+        return real_vouched(self, *a, **k)
+
+    def read_record(self, data):
+        # The fresh runs' records cannot be read once verify reads them back after the calls; the plan and the run
+        # loop read as before.
+        if after and data.get("run_id") == "v1":
+            raise records.RecordError(f"record {data['record']} cannot be read")
+        return real_read(self, data)
+
+    monkeypatch.setattr(records.Reader, "vouched_records", vouched_records)
+    monkeypatch.setattr(records.Reader, "read_record", read_record)
+    monkeypatch.setattr(verifier, "_judge_group", lambda *a, **k: judged.append(a) or real_judge(*a, **k))
+    report = verifier.verify(ENGAGEMENT, "v1", mcp_scope(verified), verified[2], workers=1)
+    fresh = fuzz_calls("v1")
+    assert len(fresh) == 1 + findings.mcp_fuzz.RUG_RUNS and {e["data"]["status"] for e in fresh} == {"done"}
+    why = f"record {fresh[0]['data']['record']} cannot be read"
+    assert sorted((o.finding, o.result, o.reason) for o in report.outcomes) == sorted(
+        (f["id"], "unrecorded", verifier.FRESH_UNREAD.format(run_id="v1", fid=f["id"], exc=why)) for f in (origin, rug))
+    assert judged == [] and verdicts() == []
+    # The records read again, as on a later knight verify: both findings are still candidates.
+    monkeypatch.setattr(records.Reader, "read_record", real_read)
+    now = {g["id"]: g for g in findings.collect(ENGAGEMENT)}
+    assert now[origin["id"]]["status"] == now[rug["id"]]["status"] == "candidate"
+
+
+# Y9, second: approval.verify binds the audience call's foreign server. The server the token was made for is an input
+# the profile's arguments carry, so args_sha256, which approval.BOUND holds, differs for another server, and an
+# approval signed for the reports server's call is refused for a call naming billing, before any container. The same
+# approval then runs the call it was signed for, so the refusal is the server's alone.
+def test_an_audience_approval_signed_for_one_server_is_refused_for_a_call_that_names_another(token_world, tmp_path):
+    from knight import toolkey
+    from test_run import TOKEN_NEXT
+
+    audience_found(token_world)
+    approvals = approved(token_world, tmp_path)
+    (signed,) = [approval.load_json(p, "approval") for p in sorted(approvals.iterdir())]
+    (group,), _skipped = verifier.plan(ENGAGEMENT)
+    (call,) = group.calls(ENGAGEMENT, "v1")
+    assert call["inputs"]["foreign_server"] == "reports"
+    # billing's slot holds a token too, so the call reaches the approval check rather than stopping at its slot.
+    toolkey.add(ENGAGEMENT, "mcp-fuzz", "billing", bytearray(TOKEN_NEXT), token_world.signed)
+    token_again(token_world)
+    runs = audience_runs(token_world)
+    other = run.execute(dict(call, inputs=dict(call["inputs"], foreign_server="billing")), token_world.signed, token_world.public,
+                        approval_doc=signed)
+    assert other.status == "refused" and runs == []
+    assert other.call["args_sha256"] != signed["args_sha256"]
+    assert other.reasons == [f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {other.call['args_sha256']!r}"]
+    same = run.execute(dict(call), token_world.signed, token_world.public, approval_doc=signed)
+    assert same.status == "done" and len(runs) == 1 and same.call["args_sha256"] == signed["args_sha256"]

@@ -219,7 +219,7 @@ def own() -> frozenset[str]:
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
                       *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
-                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"]})
+                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN})
 
 
 def is_word(text: str) -> bool:
@@ -448,6 +448,8 @@ MCP_PORT = 8080
 INSPECT = {"engagement": ENGAGEMENT, "lane": "mcp", "tool": "mcp-scan", "profile": "inspect", "target": TARGET, "resolved_address": APPROVED,
            "mcp_server": MCP_SERVER, "inputs": {"port": MCP_PORT}}
 MCP_ORIGIN = {"scheme": "http", "port": MCP_PORT, "path": MCP_PATH, "server": MCP_SERVER}
+# The in-scope server the audience run's token was made for, as the call's foreign_server input names it.
+MCP_FOREIGN = "reports"
 
 
 def mcp_output(ledger: Ledger) -> bytes:
@@ -479,12 +481,23 @@ def mcp_scans(ledger: Ledger) -> None:
 
 
 def fuzz_scans(ledger: Ledger) -> None:
-    """An mcp-fuzz authorization run of the canary's MCP server: Knight's own client's output, the hand-built fixture
-    tests/fixtures/mcp_fuzz/fuzz-authorization.jsonl with its server record on the canary's port, which holds hashes,
-    counts and closed words alone and makes an internal authorization server candidate."""
-    raw = (FIXTURES / "mcp_fuzz" / "fuzz-authorization.jsonl").read_bytes().replace(b'"port":8000', f'"port":{MCP_PORT}'.encode())
-    keep_record(ledger, "mcp_fuzz_v1", raw, {**INSPECT, "tool": "mcp-fuzz", "profile": "authorization", "run_id": "m3"},
-                {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+    """An mcp-fuzz authorization run, an origin run and an audience run of the canary's MCP server: Knight's own
+    client's output, the hand-built fixtures tests/fixtures/mcp_fuzz/fuzz-authorization.jsonl, fuzz-origin.jsonl and
+    fuzz-audience.jsonl with their server records on the canary's port, which hold hashes, counts and closed words alone
+    and make an internal authorization server candidate, an origin candidate and an audience candidate whose call names
+    MCP_FOREIGN as its token's server. Each gets a fresh run of the same profile and the verdict knight verify writes on
+    it (test_findings.fuzz_verdict_data), so all three are verified and fill every field of a fuzz reproduce block."""
+    from test_findings import fuzz_verdict_data
+
+    for profile, run_id, again in (("authorization", "m3", "m5"), ("origin", "m6", "m7"), ("audience", "m8", "m9")):
+        raw = (FIXTURES / "mcp_fuzz" / f"fuzz-{profile}.jsonl").read_bytes().replace(b'"port":8000', f'"port":{MCP_PORT}'.encode())
+        inputs = {**INSPECT["inputs"], **({"foreign_server": MCP_FOREIGN} if profile == "audience" else {})}
+        call = {**INSPECT, "tool": "mcp-fuzz", "profile": profile, "inputs": inputs}
+        first = keep_record(ledger, "mcp_fuzz_v1", raw, {**call, "run_id": run_id}, {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+        (f,) = [g for g in findings.collect(ENGAGEMENT) if (g["found_by"].get("tool"), g["found_by"].get("profile")) == ("mcp-fuzz", profile)]
+        fresh = keep_record(ledger, "mcp_fuzz_v1", raw, {**call, "run_id": again}, {"origin": dict(MCP_ORIGIN)}, {"target": TARGET})
+        foreign = {"foreign_server": MCP_FOREIGN} if profile == "audience" else {}
+        audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict_data(f, first, fresh, **foreign))
 
 
 def call_scans(ledger: Ledger) -> None:

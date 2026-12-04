@@ -3,8 +3,9 @@
 # src/knight/verify/web.py reads this file and judges each replay against it:
 # a finding is `reproduced` when all three replies arrived and each meets every
 # criterion of its row, `not_reproduced` when all three arrived and none meets
-# them, and `inconclusive` otherwise. The SHA-256 of the file's canonical JSON
-# goes into every verdict, so a verdict names the rules it was judged by.
+# them, and `inconclusive` otherwise. Each verdict carries the SHA-256 of the
+# canonical JSON of the part or row that judged it, so a verdict names the rules
+# it was judged by.
 # parse.py keeps a replay reply's header values only for the header names the
 # criteria below read, and records which of the body markers below a body
 # holds. The policy gate never reads this file (gate.RULE_FILES), and the one
@@ -89,6 +90,11 @@
 # pscanrules pin moves again, check every row the same way and update this
 # paragraph, or the row whose rule changed.
 verification:
+  # The version stays 1. Every part's hash covers it, and every verdict states
+  # the hash of the part or row it was judged by, so a bump would move every
+  # verdict of every lane and the chain reader would refuse each of them when
+  # it judges them again. tests/test_verify_mcp.py pins each part's hash, and
+  # tests/test_verify_ai.py the web part's too.
   version: 1
   web:
     zap_baseline:
@@ -269,6 +275,87 @@ verification:
     tool_description_injection:
       reproduced: [tool, a_signal]
       recorded: [description_sha256s, signals]
+  # The mcp-fuzz rows (verify/mcp_fuzz.py) judge a finding mcp-fuzz made on
+  # fresh runs of the same profile, three definitions runs for a rug pull and
+  # one run for the other types, parsed by parse.mcp_fuzz_v1, against
+  # the record of the run the finding came from. Each check sends fixed
+  # requests, so against the same address and port a fresh run sends the
+  # same bytes and its request hashes are the same. One row for each finding
+  # type a judge reads, keyed by the type without its mcp. prefix, and each
+  # row is hashed alone with the version, so a row that comes later moves no
+  # verdict of another type. The rows sit apart from the mcp part, whose hash
+  # every inventory verdict states, so they move none of those.
+  #   origin_not_validated: the control request with no Origin passes, and
+  #   origin_foreign_refused fails as accepted with the first run's status on
+  #   the first run's request: reproduced. The control passes and the foreign
+  #   check passes (403) on the same request: not_reproduced. Anything else is
+  #   inconclusive: a run that did not finish, a record of another shape, a
+  #   control that did not pass, a foreign check that is an error, another
+  #   request hash (a 403 to another request says nothing of the finding's),
+  #   or another status. host_foreign_refused is recorded and judges nothing.
+  #   rug_pull: judged only when the finding rests on a failed stability
+  #   check. The fresh definitions run's first tools list is the first
+  #   whole tools list of the newest run of the finding whose check failed,
+  #   and a check the finding lists fails again: reproduced. The same first
+  #   list and both checks pass, every tools list of the first list's hash:
+  #   not_reproduced; both pass beside a list of another hash, which the
+  #   client never records, is inconclusive. Either needs every tools
+  #   list of the fresh run, both sessions, whole: answered, not cut and
+  #   naming no next page, since Knight follows no next page. Anything else
+  #   is inconclusive, a failed check beside a list that is not whole too.
+  #   The row judges each fresh definitions run alone. knight verify makes
+  #   three and drops the finding only when all three give not_reproduced; a
+  #   run that gives reproduced makes the verdict reproduced, and the verdict
+  #   cites the first such run; any other verdict is the last run's, and a
+  #   drop on fewer is inconclusive (rug_runs and
+  #   rug_cited in verify/mcp_fuzz.py). How the runs combine is code, not
+  #   this row, so the row and the hash tests/test_verify_mcp.py pins for it
+  #   did not change when that rule did.
+  #   A rug pull two runs' differing lists alone make is observed, and
+  #   knight verify never judges it.
+  #   auth_metadata_internal_server: the fresh authorization run reads the
+  #   metadata document, auth_server_not_internal fails, and the document
+  #   names one of the finding's authorization servers with the class the
+  #   first run gave it: reproduced. The document is read and the check
+  #   passes: not_reproduced. Another server, another class, an error or
+  #   another status is inconclusive, and so is no document, even on a 404:
+  #   the run records the last well-known path's status alone, so it cannot
+  #   show that every path answered 404. Knight never connects to a server
+  #   the document names.
+  #   token_audience_not_validated: the fresh audience run presents the
+  #   operator's token, made for another server of the signed scope, which
+  #   the operator adds again under a signed approval for the one call. The
+  #   garbage token is refused, and audience_enforced fails as accepted with
+  #   the first run's status on the first run's request: reproduced. No
+  #   fresh run gives not_reproduced: the garbage token refused and the
+  #   operator's token refused too is inconclusive, since a token that
+  #   expired, was revoked or is another token is refused the same way.
+  #   Anything else is inconclusive, as for an origin finding, and so is a
+  #   fresh run whose call named another server for its token. Whom an
+  #   opaque token was made for is the operator's word.
+  mcp_fuzz:
+    origin_not_validated:
+      run: origin
+      check: origin_foreign_refused
+      control: origin_absent_control
+      reproduced: [control_passes, check_fails_accepted, same_status, same_request]
+      not_reproduced: [control_passes, check_passes, same_request]
+    rug_pull:
+      run: definitions
+      checks: [definitions_stable_in_session, definitions_stable_across_sessions]
+      reproduced: [same_first_definitions, every_tools_list_whole, a_listed_check_fails]
+      not_reproduced: [same_first_definitions, every_tools_list_whole, both_checks_pass]
+    auth_metadata_internal_server:
+      run: authorization
+      check: auth_server_not_internal
+      reproduced: [document_read, check_fails, same_auth_server, same_class]
+      not_reproduced: [document_read, check_passes]
+    token_audience_not_validated:
+      run: audience
+      check: audience_enforced
+      control: garbage_token_refused
+      reproduced: [control_passes, check_fails_accepted, same_status, same_request]
+      not_reproduced: []
   # The scout lane (verify/scout.py) judges an exposed agent platform
   # finding from the agent probe's fingerprint profile on one second probe of
   # the same origin, parsed by parse.agent_platform_v1. One row for each

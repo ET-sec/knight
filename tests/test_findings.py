@@ -23,7 +23,7 @@ import sealed
 import yaml
 
 from knight import audit, authenticator, cli, decision, findings, loot, parse, records, run, sarif, scope, verifier
-from knight.verify import ai, mcp, scout, web
+from knight.verify import ai, mcp, mcp_fuzz, scout, web
 import test_verify_ai as ai_lab
 import test_verify_mcp as mcp_lab
 from softauth import SoftAuthenticator
@@ -2346,7 +2346,7 @@ def test_a_pyrit_verdict_fills_a_pyrit_reproduce_block_and_no_other_work_is_fill
 # --- the lane table: one row per lane a finding can have ---------------------------------------
 
 LANE_PARTS = ("name", "field", "parsers", "build", "fold", "problems", "replay_call", "replay_calls", "judged_again", "blocks", "reported_after", "replayable", "listing", "section4_intro", "section4", "section6",
-              "section10", "replay_seqs", "verify")
+              "section10", "replay_seqs", "verify", "replay_by", "part_by")
 
 
 def test_the_lane_table_holds_exactly_the_lanes_the_finding_schema_allows():
@@ -2374,6 +2374,8 @@ def test_each_row_of_the_lane_table_has_every_part():
         assert isinstance(row.section4_intro, str) and row.section4_intro, lane
         # A lane knight verify does not replay has no hook.
         assert row.replayable is None or callable(row.replayable), lane
+        # A row that chooses its replay call or part by the finding's source has a function for it (the mcp row).
+        assert all(getattr(row, part) is None or callable(getattr(row, part)) for part in ("replay_by", "part_by")), lane
     with pytest.raises(dataclasses.FrozenInstanceError):
         findings.LANES["web"].field = "pages"
 
@@ -3938,6 +3940,13 @@ def forged_source_entries(f, second, _web):
     return {"source_entries": [second["seq"] - 1, second["seq"] + 1]}
 
 
+def cited_fuzz_call(f, second, _web):
+    """A done mcp-fuzz origin call, made now, cited as the second inventory: the mcp row reads it, so it is among the
+    replays a verdict is judged on, and it is no inspect call."""
+    fuzz = origin_scan("z1")
+    return {"replay_entry": fuzz["seq"], "replay_entries": [fuzz["seq"]]}
+
+
 MCP_FORGED = {
     "written by a tester": (lambda f, s, w: {"by": {"kind": "tester", "name": "x"}}, "was not written by knight verify"),
     "a result its kind does not state": (lambda f, s, w: {"result": "not_reproduced"}, "states result 'not_reproduced', and that kind states reproduced"),
@@ -3951,6 +3960,7 @@ MCP_FORGED = {
     "a change that did not happen": (lambda f, s, w: {"changed": [mcp.SIGNALS_CHANGED]}, "does not hold when its second inventory is judged again"),
     "another table": (lambda f, s, w: {"table_sha256": web.table().sha256}, "does not hold when its second inventory is judged again"),
     "a source the finding never had": (forged_source_entries, "names source entries"),
+    "a done mcp-fuzz call": (cited_fuzz_call, "which is not a done mcp-scan inspect call the audit chain vouches for"),
 }
 
 
@@ -4166,6 +4176,9 @@ MCP_FORGED_MORE = {
     "signals the inventory did not raise": (lambda f, s, w: {"signals": ["odd_name"]}, "does not hold when its second inventory is judged again"),
     "first signals the finding did not hold": (lambda f, s, w: {"first_signals": ["odd_name"]}, "does not hold when its second inventory is judged again"),
     "source entries in descending order": (descending_sources, "which are not entries before its second inventory in ascending chain order"),
+    # The inventory's twin of the fuzz row's case in FUZZ_FORGED.
+    "a source named twice": (lambda f, s, w: {"source_entries": [f["sources"][0]["chain_seq"]] * 2},
+                             "which are not entries before its second inventory in ascending chain order"),
     "no second inventory": (lambda f, s, w: {"replay_entry": None, "replay_entries": []},
                             "names replay entries [], which is not the one second inventory entry its replay_entry names"),
 }
@@ -4200,6 +4213,50 @@ def test_an_inconclusive_mcp_verdict_citing_a_finished_inspect_call_the_chain_do
         findings.LANES["mcp"].judged_again(records.open(ENGAGEMENT), f, v, {}, {second["seq"]: second})
     assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
                                  f"{second['seq']}, which is not a done mcp-scan inspect call the audit chain vouches for")
+
+
+# An inconclusive verdict on a second inventory that cites a done mcp-fuzz call is refused by name. The mcp row reads
+# the mcp-fuzz calls too, to judge a fuzz verdict, so such a call is among its replays; it is still no inspect call, and
+# no inventory verdict rests on it.
+def test_an_inconclusive_mcp_verdict_citing_a_done_mcp_fuzz_call_stops_the_listing_by_name(home):
+    inspect_scan()
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["found_by"]["tool"] == "mcp-scan"]
+    fuzz = origin_scan("v1")
+    d = fuzz["data"]
+    blank = dict.fromkeys(("present", "description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed"))
+    # The fields verifier._append writes for an inventory verdict (mcp_verdict_data), built here since a fuzz record
+    # holds no inventory to judge.
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", {
+        "finding": f["id"], "replay_entry": fuzz["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+        "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]], **blank, "result": "inconclusive",
+        "reason": findings.MCP_UNREAD_SECOND, "table_sha256": mcp.table().sha256, "by": dict(VERIFIER), "replay_entries": [fuzz["seq"]]})
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{fuzz['seq']}, which is not a done mcp-scan inspect call the audit chain vouches for")
+
+
+# The inventory's twin of the origin test on an unfinished entry: only an inspect call that
+# did not finish lets an inconclusive inventory verdict move nothing unjudged; an mcp-fuzz call that failed, or an
+# entry that is no call, is refused by name.
+@pytest.mark.parametrize("case", ["a failed mcp-fuzz call", "an entry that is no call"])
+def test_an_inconclusive_mcp_verdict_on_an_unfinished_entry_that_is_no_inspect_call_stops_the_listing(home, case):
+    inspect_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("v1")
+    if case == "an entry that is no call":
+        cited = audit.append(ENGAGEMENT, "observation", {**second["data"], "status": "failed"})
+    else:
+        call = dict(mcp_lab.CALL, run_id="r1", tool="mcp-fuzz", profile="origin", resolved_address=FUZZ_ADDRESS)
+        run.write_record(run.Result("failed", call, reasons=["origin run stopped"]), {"origin": dict(MCP_ORIGIN)})
+        cited = last_call()
+    blank = dict.fromkeys(("present", "description_sha256s", "signals", "first_description_sha256s", "first_signals", "changed"))
+    v = mcp_verdict("finding_replay_inconclusive", f, second, replay_entry=cited["seq"], replay_entries=[cited["seq"]], result="inconclusive",
+                    reason=findings.MCP_UNREAD_SECOND, **blank)
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{cited['seq']}, which is not a done mcp-scan inspect call the audit chain vouches for")
 
 
 # --- Rules no test held --------------------------------------------------------------------------------
@@ -4726,15 +4783,17 @@ def clean_definitions(sha, tag, path="/mcp"):
                       check("definitions_stable_across_sessions", "pass", f"{tag} across"), server_line(2, path))
 
 
-def fuzz_scan(run_id="f1", data=None, profile="definitions", origin=MCP_ORIGIN, past=None):
+def fuzz_scan(run_id="f1", data=None, profile="definitions", origin=MCP_ORIGIN, past=None, inputs=None):
     """A finished mcp-fuzz run of ledgerline that printed `data`, fuzz-definitions.jsonl by default: its record written
     with the origin the run loop gives it (none when `origin` is None) and its call entry appended, as inspect_scan does.
-    `past` maps a check word to fields set on its parsed record before the record is written, past the parser."""
+    `past` maps a check word to fields set on its parsed record before the record is written, past the parser, and
+    `inputs`, when given, are the call's inputs."""
     data = fuzz_bytes("fuzz-definitions.jsonl") if data is None else data
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, data)
     fuzz = [{"target": mcp_lab.CALL["target"], **r, **(past or {}).get(r.get("check"), {})} for r in parse.mcp_fuzz_v1(data)]
-    call = dict(mcp_lab.CALL, run_id=run_id, tool="mcp-fuzz", profile=profile, resolved_address=FUZZ_ADDRESS)
+    call = dict(mcp_lab.CALL, run_id=run_id, tool="mcp-fuzz", profile=profile, resolved_address=FUZZ_ADDRESS,
+                **({} if inputs is None else {"inputs": dict(inputs)}))
     run.write_record(run.Result("done", call, evidence_sha256=ev, fuzz=fuzz), {} if origin is None else {"origin": dict(origin)})
     return last_call()
 
@@ -4989,24 +5048,1418 @@ def fuzz_verdict(f, second, source):
             "table_sha256": mcp.table().sha256, "by": dict(VERIFIER), "replay_entries": [second["seq"]]}
 
 
-def test_the_mcp_row_replays_no_fuzz_candidate_with_the_inspect_judge_and_says_why_in_fixed_words(home):
+def test_the_mcp_row_replays_no_fuzz_candidate_with_the_inspect_judge_and_says_why_in_fixed_words(home, monkeypatch):
+    # The audience type has a judge of its own; with it taken out of MCP_FUZZ_REPLAYS it stands for a type that
+    # waits for one.
+    monkeypatch.setattr(findings, "MCP_FUZZ_REPLAYS", {k: v for k, v in findings.MCP_FUZZ_REPLAYS.items() if k != "mcp.token_audience_not_validated"})
     inspect_scan()
-    source = fuzz_scan()
+    source = fuzz_scan("f1", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
     (inv,) = [f for f in findings.collect(ENGAGEMENT) if f["found_by"]["tool"] == "mcp-scan"]
     (fz,) = fuzz_findings()
-    words = f"finding {fz['id']} was not found by mcp-scan's inspect, so no second inventory can judge it"
+    # A finding of a type no fresh run judges waits for its judge, and says so by its type.
+    words = f"finding {fz['id']} is an mcp.token_audience_not_validated finding, and knight verify judges no fresh mcp-fuzz run of that type yet"
     assert findings.LANES["mcp"].replayable(fz) == words
     # knight verify plans a second inventory of the inspect finding alone, and says why it skips the fuzz one.
     groups, skipped = verifier.plan(ENGAGEMENT)
     assert [[g["id"] for g in group.findings] for group in groups] == [[inv["id"]]]
     assert skipped == [(fz, words)]
-    # A verdict on a fuzz candidate is refused in fixed words before any inventory is judged on it.
+    # A verdict on a fuzz candidate no fresh run judges is refused in fixed words before any run is judged on it.
     second = inspect_scan("m2")
     entry = audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict(fz, second, source))
     with pytest.raises(findings.FindingError) as caught:
         findings.collect(ENGAGEMENT)
-    assert str(caught.value) == (f"audit entry {entry['seq']}, a finding_replayed verdict for finding {fz['id']}, names a finding "
-                                 "mcp-fuzz made, and no second inventory judges one")
+    assert str(caught.value) == (f"audit entry {entry['seq']}, a finding_replayed verdict for finding {fz['id']}, names an "
+                                 "mcp.token_audience_not_validated finding mcp-fuzz's audience run made, and no fresh mcp-fuzz run judges one")
+
+
+# --- The mcp row chooses its replay call and part by the finding's source ------------------------
+# knight verify judges an origin finding an origin run found on one fresh origin run (findings.MCP_FUZZ_VERIFY), and
+# skips every other fuzz type by its type until its judge comes. A verdict fills the closed reproduce block of
+# reproduce_mcp_fuzz, which findings.problems holds to the rules below. Each test failed before its fix: the mcp row
+# skipped every fuzz candidate as one no second inventory judges, and a fuzz finding's reproduce block held nothing.
+FOREIGN_REQUEST = "f1b8a87028dc4dacca49773af5566065959d3d5d269974ed12dc75f7491c1de5"
+OTHER_HASH = "0" * 64
+
+
+def test_the_fuzz_types_with_no_judge_yet_are_skipped_by_their_type_in_fixed_words(home, monkeypatch):
+    # The audience type has a judge of its own; with it taken out of MCP_FUZZ_REPLAYS it stands for a type that
+    # waits for one.
+    monkeypatch.setattr(findings, "MCP_FUZZ_REPLAYS", {k: v for k, v in findings.MCP_FUZZ_REPLAYS.items() if k != "mcp.token_audience_not_validated"})
+    fuzz_scan("f1", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
+    (fz,) = fuzz_findings()
+    kind = "mcp.token_audience_not_validated"
+    words = f"finding {fz['id']} is an {kind} finding, and knight verify judges no fresh mcp-fuzz run of that type yet"
+    assert fz["standards"]["type"] == kind and findings.LANES["mcp"].replayable(fz) == words
+    assert verifier.plan(ENGAGEMENT) == ([], [(fz, words)])
+
+
+# A rug pull that rests on a failed stability check is judged by a fresh definitions run, and an
+# internal authorization server an authorization run found by a fresh authorization run. Each test failed before: the
+# mcp row skipped both by their type.
+def test_a_rug_pull_on_a_failed_check_and_an_internal_server_finding_are_replayed_by_their_own_runs(home):
+    fuzz_scan("f1")
+    fuzz_scan("a1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    by = {f["standards"]["type"]: f for f in fuzz_findings()}
+    rug, internal = by["mcp.rug_pull"], by["mcp.auth_metadata_internal_server"]
+    row = findings.LANES["mcp"]
+    assert row.replayable(rug) is None and row.replayable(internal) is None
+    assert findings.MCP_FUZZ_REPLAYS == {"mcp.origin_not_validated": "origin", "mcp.rug_pull": "definitions",
+                                         "mcp.auth_metadata_internal_server": "authorization", "mcp.token_audience_not_validated": "audience"}
+    for run_ in ("origin", "definitions", "authorization"):
+        part = findings.MCP_FUZZ_PARTS[run_]
+        assert (row.replay_for("mcp-fuzz", run_), row.part_for("mcp-fuzz", run_)) == (("mcp", "mcp-fuzz", run_), part)
+        assert part.which(1, 1) == f"the fresh {run_} run" and part.group is findings.MCP_FUZZ_VERIFY.group
+    assert findings.MCP_FUZZ_PARTS["origin"] is findings.MCP_FUZZ_VERIFY
+    assert findings.MCP_FUZZ_PARTS["definitions"].table_sha256() == mcp_fuzz.criteria_sha256("mcp.rug_pull")
+    assert findings.MCP_FUZZ_PARTS["authorization"].table_sha256() == mcp_fuzz.criteria_sha256("mcp.auth_metadata_internal_server")
+    groups, skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and sorted((g.source, [f["id"] for f in g.findings]) for g in groups) == [
+        (("mcp-fuzz", "authorization"), [internal["id"]]), (("mcp-fuzz", "definitions"), [rug["id"]])]
+
+
+def test_an_internal_server_finding_an_audience_run_found_waits_for_a_run_that_can_judge_it(home):
+    fuzz_scan("f1", fuzz_bytes("fuzz-authorization.jsonl"), profile="audience")
+    (fz,) = fuzz_findings()
+    assert (fz["standards"]["type"], fz["found_by"]["profile"]) == ("mcp.auth_metadata_internal_server", "audience")
+    words = f"finding {fz['id']} was not found by mcp-fuzz's authorization run, so no fresh authorization run can judge it"
+    assert findings.LANES["mcp"].replayable(fz) == words
+    assert verifier.plan(ENGAGEMENT) == ([], [(fz, words)])
+
+
+def test_a_rug_pull_on_two_runs_alone_is_observed_and_skipped_in_fixed_words(home):
+    # Two runs' differing first tools lists and no failed check is an observation. Nothing sent
+    # again shows what the server served before, so knight verify never judges it.
+    fuzz_scan("f1", clean_definitions(label("tools a"), "a"))
+    fuzz_scan("f2", clean_definitions(label("tools b"), "b"))
+    (rug,) = fuzz_findings()
+    assert rug["severity"]["checks"] == [] and rug["standards"]["definitions_sha256s"] == [label("tools a"), label("tools b")]
+    assert findings.MCP_FUZZ_OBSERVED == ("two mcp-fuzz runs listed different tools at their first listing, and no request sent again "
+                                          "can show what the server served before; knight verify does not judge it")
+    words = f"finding {rug['id']} is observed, not verified: {findings.MCP_FUZZ_OBSERVED}"
+    assert findings.LANES["mcp"].replayable(rug) == words and findings.mcp_fuzz_observed(rug)
+    assert verifier.plan(ENGAGEMENT) == ([], [(rug, words)])
+
+
+def test_an_origin_candidate_is_replayed_by_an_origin_run_alone(home):
+    fuzz_scan("f1", fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
+    (f,) = fuzz_findings()
+    row = findings.LANES["mcp"]
+    assert row.replayable(f) is None
+    assert (row.replay_for("mcp-fuzz", "origin"), row.part_for("mcp-fuzz", "origin")) == (("mcp", "mcp-fuzz", "origin"), findings.MCP_FUZZ_VERIFY)
+    # Every other source keeps the row's own call and part: the inventory's, for which the verify part is the row's.
+    for tool, profile in (("mcp-scan", "inspect"), ("mcp-fuzz", "protocol"), (None, None)):
+        assert (row.replay_for(tool, profile), row.part_for(tool, profile)) == (row.replay_call, row.verify)
+    # An origin finding that names another profile (none does: only the origin run writes the origin checks) has no
+    # fresh origin run to judge it.
+    other = dict(f, found_by=dict(f["found_by"], profile="definitions"))
+    assert row.replayable(other) == f"finding {f['id']} was not found by mcp-fuzz's origin run, so no fresh origin run can judge it"
+
+
+def verified_origin(result="reproduced"):
+    """An origin finding as a verdict on a fresh origin run at entry 5, written at entry 7, would leave it, its source
+    the origin run at entry 3: every field as reproduce_mcp_fuzz fills it."""
+    entry = fuzz_scan("f1", fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
+    (f,) = fuzz_findings()
+    assert entry["seq"] < 5
+    first = parse.mcp_fuzz_v1(fuzz_bytes("fuzz-origin.jsonl"))
+    fresh = first if result == "reproduced" else parse.mcp_fuzz_v1(origin_output(origin_foreign_refused=("pass", 403, None)))
+    verdict = mcp_fuzz.judge(f, first, fresh)
+    assert verdict.result == result
+    evidence = "e" * 64
+    reproduce = findings.reproduce_mcp_fuzz(f, verdict, {"run_id": "v1", "chain_seq": 5, "evidence_sha256": evidence})
+    status = "verified" if result == "reproduced" else "dropped"
+    return dict(f, status=status, reproduce=reproduce, verification={"result": result, "by": dict(VERIFIER), "time": "2026-12-02T00:00:00Z",
+                                                                     "chain_seq": 7, "evidence_sha256": evidence, "reason": verdict.reason})
+
+
+def test_a_fresh_origin_runs_reproduce_block_is_closed_and_every_verdict_of_either_result_fits(home):
+    f = verified_origin()
+    assert findings.problems(f) == []
+    assert sorted(f["reproduce"]) == sorted([*findings.MCP_FUZZ_REPRODUCE_FIELDS, "host_state"])
+    assert (f["reproduce"]["tool"], f["reproduce"]["profile"], f["reproduce"]["criteria_sha256"]) == (
+        "mcp-fuzz", "origin", mcp_fuzz.criteria_sha256("mcp.origin_not_validated"))
+    dropped = verified_origin("not_reproduced")
+    assert findings.problems(dropped) == [] and (dropped["reproduce"]["state"], dropped["reproduce"]["http_status"]) == ("pass", 403)
+    # The block is closed, and holds closed words, statuses and hashes alone.
+    assert findings.problems(dict(f, reproduce=dict(f["reproduce"], excerpt="x"))) == ["finding.reproduce: unknown field 'excerpt'"]
+    # An inconclusive verdict fills no block.
+    with pytest.raises(findings.FindingError) as caught:
+        findings.reproduce_mcp_fuzz(f, mcp_fuzz.judge(f, None, None), {"run_id": "v1", "chain_seq": 5, "evidence_sha256": "e" * 64})
+    assert str(caught.value) == "an inconclusive verdict fills no reproduce block"
+    # A fuzz type no fresh run judges, or a finding of another lane, gets none either.
+    entry = {"run_id": "v1", "chain_seq": 5, "evidence_sha256": "e" * 64}
+    verdict = mcp_fuzz.judge(f, parse.mcp_fuzz_v1(fuzz_bytes("fuzz-origin.jsonl")), parse.mcp_fuzz_v1(fuzz_bytes("fuzz-origin.jsonl")))
+    for lane, kind in (("mcp", "mcp.tool_poisoning"), ("web", "mcp.origin_not_validated")):
+        with pytest.raises(findings.FindingError) as caught:
+            findings.reproduce_mcp_fuzz(dict(f, lane=lane, standards=dict(f["standards"], type=kind)), verdict, entry)
+        assert str(caught.value) == f"an mcp-fuzz verdict fills no reproduce block of a finding of lane {lane!r} and type {kind!r}"
+
+
+# Each field a fuzz verdict's reproduce block states is one the schema requires. It failed
+# against its mutants in a scratch copy: with the schema's fuzz verdict rule taken out, or one required name dropped,
+# a block that missed the field fit.
+@pytest.mark.parametrize("key", findings.MCP_FUZZ_REPRODUCE_FIELDS)
+def test_a_fuzz_verdicts_reproduce_block_that_misses_a_field_is_refused_by_the_schema(home, key):
+    f = verified_origin()
+    doc = dict(f, reproduce={k: v for k, v in f["reproduce"].items() if k != key})
+    assert findings.problems(doc) == [f"finding.reproduce: missing required field '{key}'"]
+
+
+def _set(block, **fields):
+    return lambda f: dict(f, **{block: dict(f[block], **fields)})
+
+
+@pytest.mark.parametrize(("result", "change", "problem"), [
+    ("reproduced", _set("reproduce", check="origin_absent_control"),
+     "finding.reproduce.check: 'origin_absent_control' is not 'origin_foreign_refused', the check an mcp.origin_not_validated finding is judged by"),
+    ("reproduced", _set("reproduce", control="host_foreign_refused"),
+     "finding.reproduce.control: 'host_foreign_refused' is not 'origin_absent_control', the control an mcp.origin_not_validated finding is judged by"),
+    ("reproduced", _set("reproduce", request_sha256=OTHER_HASH),
+     "finding.reproduce.request_sha256: not the first run's request hash, so the fresh run did not send the finding's request"),
+    ("reproduced", _set("reproduce", request_sha256=OTHER_HASH, first_request_sha256=OTHER_HASH),
+     "finding.reproduce.first_request_sha256: not one of the finding's request hashes"),
+    ("reproduced", _set("reproduce", http_status=201),
+     "finding.verification.result: reproduced needs the check failed as accepted on the first run's status"),
+    ("reproduced", _set("reproduce", state="pass", detail=None),
+     "finding.verification.result: reproduced needs the check failed as accepted on the first run's status"),
+    ("not_reproduced", _set("reproduce", state="fail", detail="accepted", http_status=200),
+     "finding.verification.result: not_reproduced needs the check passed"),
+    ("reproduced", _set("verification", chain_seq=5), "finding.verification.chain_seq: 5 is not after the fresh run's entry, 5"),
+    ("reproduced", _set("verification", evidence_sha256=OTHER_HASH),
+     f"finding.verification.evidence_sha256: {OTHER_HASH} is not the fresh run's {'e' * 64}"),
+    ("reproduced", lambda f: dict(f, sources=[*f["sources"], dict(f["sources"][0], chain_seq=6, run_id="o2")]),
+     "finding.reproduce.chain_seq: 5 is not after 6, the last source the finding had at its verdict"),
+    ("reproduced", lambda f: dict(f, reproduce={k: v for k, v in f["reproduce"].items() if k != "host_state"}),
+     "finding.reproduce.host_state: an origin verdict states the Host check's state"),
+    # A source at the fresh run's own entry with another run is an earlier source,
+    # on a verdict of either result; only the fresh run's own source (its entry, run and evidence) is excluded.
+    ("reproduced", lambda f: dict(f, sources=[*f["sources"], dict(f["sources"][0], chain_seq=5, run_id="o2", evidence_sha256="e" * 64)]),
+     "finding.reproduce.chain_seq: 5 is not after 5, the last source the finding had at its verdict"),
+    ("not_reproduced", lambda f: dict(f, sources=[*f["sources"], dict(f["sources"][0], chain_seq=5, run_id="o2", evidence_sha256="e" * 64)]),
+     "finding.reproduce.chain_seq: 5 is not after 5, the last source the finding had at its verdict"),
+    ("not_reproduced", _set("verification", evidence_sha256=OTHER_HASH),
+     f"finding.verification.evidence_sha256: {OTHER_HASH} is not the fresh run's {'e' * 64}"),
+    ("not_reproduced", _set("reproduce", state="pass", detail="accepted"),
+     "finding.verification.result: not_reproduced needs the check passed"),
+    # A tester's rejection keeps the verified finding's reproduce block, and comes after the fresh run's entry too.
+    ("reproduced", lambda f: dict(f, status="dropped", verification={"result": "rejected", "by": {"kind": "tester", "name": "tester-1"},
+                                                                     "time": "2026-12-02T00:00:00Z", "chain_seq": 5, "evidence_sha256": None,
+                                                                     "reason": "r"}),
+     "finding.verification.chain_seq: 5 is not after the fresh run's entry, 5"),
+])
+def test_a_fuzz_verdict_that_breaks_a_rule_the_schema_cannot_state_is_named_by_it(home, result, change, problem):
+    assert findings.problems(change(verified_origin(result))) == [problem]
+
+
+def test_a_fuzz_type_no_fresh_run_judges_holds_no_reproduce_block(home, monkeypatch):
+    block = verified_origin()["reproduce"]
+    # The audience type has a judge of its own; with it taken out of MCP_FUZZ_REPLAYS it stands for a type that
+    # waits for one.
+    monkeypatch.setattr(findings, "MCP_FUZZ_REPLAYS", {k: v for k, v in findings.MCP_FUZZ_REPLAYS.items() if k != "mcp.token_audience_not_validated"})
+    fuzz_scan("f2", fuzz_bytes("fuzz-audience.jsonl"), profile="audience")
+    (aud,) = [f for f in fuzz_findings() if f["standards"]["type"] == "mcp.token_audience_not_validated"]
+    moved = dict(aud, status="verified", reproduce=block, verification={"result": "reproduced", "by": dict(VERIFIER), "time": "2026-12-02T00:00:00Z",
+                                                                       "chain_seq": 7, "evidence_sha256": block["evidence_sha256"], "reason": "r"})
+    assert findings.problems(moved) == ["finding.reproduce: an mcp.token_audience_not_validated finding has no fresh run that judges it, so "
+                                        "its reproduce block is empty"]
+
+
+# --- The rug pull and internal server verdicts --------------------------------------------------------
+# A rug pull is judged by a fresh definitions run and an internal authorization server by a fresh authorization run
+# (verify/mcp_fuzz.py judge_rug_pull and judge_internal). Their reproduce blocks name that run, the check, its state
+# and the first run's status, with no control and no Host check; an internal one names the servers named again and
+# their classes. Each test failed before: reproduce_mcp_fuzz filled no block for either type, and problems() and the
+# reader refused one.
+LINK_LOCAL = "fcd54bbd68aa318c5dc94d7833a1af4e14b63b1ae60d85d831f0ae40822a7824"
+NAMED_SERVER = "0897d843611f471d453eb84be4a7d60040d13e027304b8978074957bf250a6b3"
+
+
+def stable_runs(run_id="v1"):
+    """The entries of three stable fresh definitions runs of one knight verify, `run_id`: a rug pull drop rests on all
+    three (mcp_fuzz.RUG_RUNS)."""
+    return [fuzz_scan(run_id, stable_definitions()) for _ in range(mcp_fuzz.RUG_RUNS)]
+
+
+def stable_definitions():
+    """fuzz-definitions.jsonl with every tools list its first and both stability checks passed."""
+    rows = [json.loads(line) for line in fuzz_bytes("fuzz-definitions.jsonl").splitlines()]
+    first = next(r["definitions_sha256"] for r in rows if r.get("list") == "tools")
+    for row in rows:
+        if row.get("list") == "tools":
+            row.update(count=3, definitions_sha256=first)
+        if row.get("record") == "check":
+            row.update(result="pass", detail=None)
+    return fuzz_lines(*rows)
+
+
+def plain_authorization():
+    """fuzz-authorization.jsonl whose document names a public authorization server alone, so the check passed."""
+    rows = [json.loads(line) for line in fuzz_bytes("fuzz-authorization.jsonl").splitlines()]
+    for row in rows:
+        if row.get("source") == "document":
+            row.update(auth_servers=[{"url_sha256": NAMED_SERVER, "host_class": "name", "fetched": False}], auth_servers_count=1)
+        if row.get("check") == "auth_server_not_internal":
+            row.update(result="pass", detail=None)
+    return fuzz_lines(*rows)
+
+
+def gone_authorization(status=404):
+    """fuzz-authorization.jsonl as a run that read no metadata document, its last well-known path answering `status`."""
+    rows = [json.loads(line) for line in fuzz_bytes("fuzz-authorization.jsonl").splitlines()]
+    rows = [r for r in rows if r.get("source") != "document"]
+    for row in rows:
+        if row.get("check") == "metadata_published":
+            row.update(result="fail", http_status=status, detail="not_found")
+        if row.get("check") in ("metadata_resource_matches", "auth_server_not_internal"):
+            row.update(result="skipped", http_status=None, request_sha256=None, response_sha256=None, detail="no_document")
+    return fuzz_lines(*rows)
+
+
+def fuzz_verdict_data(f, first, fresh, **change):
+    """origin_verdict_data for a finding of any type a fresh run judges, with an internal verdict's servers and classes.
+    `fresh` is the fresh run's entry, or for a rug pull the entries of its fresh runs of one knight verify in chain
+    order, whose verdicts give one together (mcp_fuzz.rug_runs) naming every run."""
+    if isinstance(fresh, list):
+        reader = records.open(ENGAGEMENT)
+        then = reader.read_record(first["data"])["fuzz"]
+        looks = [mcp_fuzz.judge(f, then, reader.read_record(r["data"])["fuzz"]) for r in fresh]
+        got = mcp_fuzz.rug_runs(looks)
+        # A reproduced rug pull cites the first run that shows it, every other verdict the last (R5C2).
+        cited = next((r for r, v in zip(fresh, looks, strict=True) if v.result == "reproduced"), fresh[-1]) if got.result == "reproduced" else fresh[-1]
+        data = origin_verdict_data(f, first, cited, replay_entries=[r["seq"] for r in fresh], result=got.result, reason=got.reason,
+                                   **{k: getattr(got, k) for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]})
+        return {**data, **change}
+    data = origin_verdict_data(f, first, fresh)
+    if f["standards"]["type"] == "mcp.auth_metadata_internal_server":
+        reader = records.open(ENGAGEMENT)
+        got = mcp_fuzz.judge(f, reader.read_record(first["data"])["fuzz"], reader.read_record(fresh["data"])["fuzz"])
+        data |= {k: getattr(got, k) for k in findings.MCP_FUZZ_INTERNAL_FIELDS}
+    return {**data, **change}
+
+
+def verified_fuzz(kind, result="reproduced"):
+    """A rug pull or an internal server finding as a verdict on a fresh run at entry 5, written at entry 7, would
+    leave it: every field as reproduce_mcp_fuzz fills it."""
+    rug = kind == "mcp.rug_pull"
+    data = fuzz_bytes("fuzz-definitions.jsonl" if rug else "fuzz-authorization.jsonl")
+    entry = fuzz_scan("f1", data, profile="definitions" if rug else "authorization")
+    (f,) = fuzz_findings()
+    assert entry["seq"] < 5 and f["standards"]["type"] == kind
+    first = parse.mcp_fuzz_v1(data)
+    fresh = first if result == "reproduced" else parse.mcp_fuzz_v1(stable_definitions() if rug else plain_authorization())
+    verdict = mcp_fuzz.judge(f, first, fresh)
+    assert verdict.result == result
+    evidence = "e" * 64
+    reproduce = findings.reproduce_mcp_fuzz(f, verdict, {"run_id": "v1", "chain_seq": 5, "evidence_sha256": evidence})
+    return dict(f, status="verified" if result == "reproduced" else "dropped", reproduce=reproduce,
+                verification={"result": result, "by": dict(VERIFIER), "time": "2026-12-02T00:00:00Z", "chain_seq": 7,
+                              "evidence_sha256": evidence, "reason": verdict.reason})
+
+
+def test_a_rug_pull_verdicts_reproduce_block_names_the_definitions_run_and_no_control(home):
+    f = verified_fuzz("mcp.rug_pull")
+    assert findings.problems(f) == []
+    rep = f["reproduce"]
+    assert sorted(rep) == sorted(findings.MCP_FUZZ_REPRODUCE_FIELDS)
+    assert (rep["profile"], rep["check"], rep["state"], rep["detail"], rep["control"], rep["control_state"], rep["criteria_sha256"]) == (
+        "definitions", "definitions_stable_in_session", "fail", "changed", None, None, mcp_fuzz.criteria_sha256("mcp.rug_pull"))
+    dropped = verified_fuzz("mcp.rug_pull", "not_reproduced")
+    assert findings.problems(dropped) == [] and (dropped["reproduce"]["state"], dropped["reproduce"]["detail"]) == ("pass", None)
+
+
+@pytest.mark.parametrize("result", ["reproduced", "not_reproduced"])
+def test_a_rug_pull_verdict_may_hold_a_source_between_its_fresh_run_and_the_verdict(home, result):
+    # R3C2: a stable definitions run between the fresh run (5) and the verdict (7) is a source the reader judges
+    # against its record (_mcp_fuzz_quiet), so the document alone refuses no such source. Failed before the fix, which
+    # held the fresh run not after 6. A source at the fresh run's own entry with another run is still refused, and so is
+    # one between them on any other type (the origin case of
+    # test_a_fuzz_verdict_that_breaks_a_rule_the_schema_cannot_state_is_named_by_it).
+    f = verified_fuzz("mcp.rug_pull", result)
+    between = dict(f, sources=[*f["sources"], dict(f["sources"][0], chain_seq=6, run_id="q1")])
+    assert findings.problems(between) == []
+    same = dict(f, sources=[*f["sources"], dict(f["sources"][0], chain_seq=5, run_id="q1", evidence_sha256="e" * 64)])
+    assert findings.problems(same) == ["finding.reproduce.chain_seq: 5 is not after 5, the last source the finding had at its verdict"]
+
+
+def test_an_internal_server_verdicts_reproduce_block_names_the_servers_named_again(home):
+    f = verified_fuzz("mcp.auth_metadata_internal_server")
+    assert findings.problems(f) == []
+    rep = f["reproduce"]
+    assert sorted(rep) == sorted([*findings.MCP_FUZZ_REPRODUCE_FIELDS, *findings.MCP_FUZZ_INTERNAL_FIELDS])
+    assert (rep["profile"], rep["check"], rep["state"], rep["detail"], rep["control"], rep["auth_server_sha256s"], rep["host_classes"]) == (
+        "authorization", "auth_server_not_internal", "fail", "link_local", None, [LINK_LOCAL], ["link_local"])
+    dropped = verified_fuzz("mcp.auth_metadata_internal_server", "not_reproduced")
+    assert findings.problems(dropped) == [] and (dropped["reproduce"]["state"], dropped["reproduce"]["auth_server_sha256s"]) == ("pass", [])
+    # R3C1, failed before the fix (it held no problem): no document, its last path answering 404, gives inconclusive,
+    # since the run's record cannot show every well-known path answered 404, so no drop rests on it.
+    gone = dict(dropped, reproduce=dict(dropped["reproduce"], state="skipped", detail="no_document", http_status=None, request_sha256=None))
+    assert findings.problems(gone) == ["finding.verification.result: not_reproduced needs the check passed"]
+
+
+@pytest.mark.parametrize(("kind", "result", "change", "problem"), [
+    ("mcp.rug_pull", "reproduced", _set("reproduce", profile="origin"),
+     "finding.reproduce.profile: 'origin' is not 'definitions', the run that judges an mcp.rug_pull finding"),
+    ("mcp.rug_pull", "reproduced", lambda f: dict(f, severity={"scale": "checks", "checks": ["definitions_stable_across_sessions"]}),
+     "finding.reproduce.check: 'definitions_stable_in_session' is not a check the finding rests on"),
+    ("mcp.rug_pull", "reproduced", _set("reproduce", control="origin_absent_control", control_state="pass"),
+     "finding.reproduce.control: an mcp.rug_pull verdict judges no control"),
+    ("mcp.rug_pull", "reproduced", _set("reproduce", state="pass", detail=None),
+     "finding.verification.result: reproduced needs a stability check the finding rests on failed as changed"),
+    ("mcp.rug_pull", "not_reproduced", _set("reproduce", state="fail", detail="changed"),
+     "finding.verification.result: not_reproduced needs the check passed"),
+    ("mcp.rug_pull", "reproduced", _set("reproduce", auth_server_sha256s=[], host_classes=[]),
+     "finding.reproduce.auth_server_sha256s: only an internal authorization server verdict names one"),
+    ("mcp.auth_metadata_internal_server", "reproduced", _set("reproduce", profile="definitions"),
+     "finding.reproduce.profile: 'definitions' is not 'authorization', the run that judges an mcp.auth_metadata_internal_server finding"),
+    ("mcp.auth_metadata_internal_server", "reproduced", _set("reproduce", check="metadata_published"),
+     "finding.reproduce.check: 'metadata_published' is not 'auth_server_not_internal', the check an mcp.auth_metadata_internal_server finding is judged by"),
+    ("mcp.auth_metadata_internal_server", "reproduced", _set("reproduce", auth_server_sha256s=[OTHER_HASH]),
+     "finding.verification.result: reproduced needs the check failed on an internal authorization server the finding names, with its class"),
+    ("mcp.auth_metadata_internal_server", "reproduced", _set("reproduce", host_classes=["private"]),
+     "finding.verification.result: reproduced needs the check failed on an internal authorization server the finding names, with its class"),
+    ("mcp.auth_metadata_internal_server", "not_reproduced", _set("reproduce", state="skipped", detail=None),
+     "finding.verification.result: not_reproduced needs the check passed"),
+    ("mcp.auth_metadata_internal_server", "reproduced", lambda f: dict(f, reproduce={k: v for k, v in f["reproduce"].items() if k != "host_classes"}),
+     "finding.reproduce.auth_server_sha256s: an internal authorization server verdict names the servers named again and their classes"),
+])
+def test_a_rug_or_internal_verdict_that_breaks_its_rule_is_named(home, kind, result, change, problem):
+    assert findings.problems(change(verified_fuzz(kind, result))) == [problem]
+
+
+def test_a_written_rug_pull_verdict_on_three_fresh_runs_stands_and_a_later_stable_run_folds_in(home):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = [fuzz_scan("v1") for _ in range(3)]
+    v = audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"]["profile"], got["verification"]["chain_seq"]) == ("verified", "definitions", v["seq"])
+    assert findings.problems(got) == [] and got["verification"]["reason"] == mcp_fuzz.RUG_REPRODUCED
+    assert got["reproduce"]["chain_seq"] == fresh[0]["seq"]
+    assert got["sources"] == [fuzz_source(first), *map(fuzz_source, fresh)]
+    # A later definitions run whose lists all match its first folds in as first contact, and the verdict stands on
+    # the same blocks, as a verified origin finding's does.
+    later = fuzz_scan("f2", stable_definitions())
+    again = by_id(f["id"])
+    assert (again["status"], again["reproduce"], again["verification"]) == ("verified", got["reproduce"], got["verification"])
+    assert findings.problems(again) == [] and again["sources"] == [*got["sources"], fuzz_source(later)]
+
+
+def test_a_written_rug_pull_drop_stands(home):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["verification"]["reason"]) == ("dropped", v["seq"], mcp_fuzz.RUG_NOT_REPRODUCED)
+    # The stable fresh runs are first contacts the finding folds in as sources of its own.
+    assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first), *map(fuzz_source, fresh)]
+
+
+# R3C2: every definitions run that lists the tools makes a first-contact rug pull, so a stable run after a drop is a
+# source of the dropped finding. A fuzz source is quiet, so that it neither reopens a drop nor is newer for the stale
+# rule, only when its own candidate holds no failed check and its own whole tools lists are exactly the first whole
+# list of the newest earlier source whose check failed (findings._mcp_fuzz_quiet; R4C1, R4C2, S4-1).
+def test_a_stable_definitions_run_after_a_rug_pull_drop_neither_reopens_it_nor_reports_it_again(home):
+    # Probe P1, failed before the fix: the stable run f2 reopened the drop as a candidate.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    dropped = by_id(f["id"])
+    later = fuzz_scan("f2", stable_definitions())
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"], got["reproduce"]) == ("dropped", dropped["verification"], dropped["reproduce"])
+    assert got["verification"]["chain_seq"] == v["seq"] and got["sources"] == [*dropped["sources"], fuzz_source(later)]
+    assert findings.mcp_fuzz_quiet(got) == {*(r["seq"] for r in fresh), later["seq"]}
+
+
+# fuzz-definitions.jsonl's first tools list, A, and the pulled list it changed to, B.
+TOOLS_A = "71dd455a370c1c7680d3ed9406b641e20c0109e0d7613f3b48d7c71e0b62021a"
+TOOLS_B = "3a56cc025d93530969cb21a5c1cbe070ca2c3a8801af648409f342ac2dbf9640"
+
+
+def errored_then_two_lists(tag):
+    """A definitions run whose first tools list got the fault rpc_error, whose other lists of the first session gave A
+    and whose second session's gave B: both checks error on the failed list, so the run fails no check (probe Q3,
+    route (a) of probe q1)."""
+    failed = dict(tools_list(1, TOOLS_A, f"{tag}0"), status="failed", count=None, definitions_sha256=None, fault="rpc_error")
+    return fuzz_lines(failed, tools_list(1, TOOLS_A, f"{tag}1"), tools_list(1, TOOLS_A, f"{tag}2"), tools_list(2, TOOLS_B, f"{tag}3"),
+                      check("definitions_stable_in_session", "error", f"{tag}0", "rpc_error"),
+                      check("definitions_stable_across_sessions", "error", f"{tag}0", "rpc_error"), server_line(2))
+
+
+def cut_change(tag):
+    """A definitions run whose whole tools lists all gave A, and whose second list, cut by the client, hashed another
+    part: the in-session check failed on it."""
+    cut = dict(tools_list(1, label("part"), f"{tag}2"), cut=True)
+    return fuzz_lines(tools_list(1, TOOLS_A, f"{tag}1"), cut, tools_list(1, TOOLS_A, f"{tag}3"), tools_list(2, TOOLS_A, f"{tag}4"),
+                      check("definitions_stable_in_session", "fail", f"{tag}2", "changed"),
+                      check("definitions_stable_across_sessions", "pass", f"{tag}4"), server_line(2))
+
+
+# The runs that report a dropped rug pull again: each but the first two failed before the last fix, since the one
+# before counted a run quiet when its lists were among those earlier sources held, and the finding holds the pulled
+# list B too.
+NEWS = {"a failed check": lambda: fuzz_bytes("fuzz-definitions.jsonl"), "a new tools list hash": lambda: clean_definitions(label("moved"), "m"),
+        "a failed check on one whole list": lambda: cut_change("c"),
+        "the pulled list from first contact": lambda: clean_definitions(TOOLS_B, "b"),
+        "an errored first list, then A and B": lambda: errored_then_two_lists("e")}
+
+
+@pytest.mark.parametrize("news", list(NEWS))
+def test_a_definitions_run_that_shows_a_rug_pull_again_reopens_the_drop(home, news):
+    # The condition the quiet rule keeps: a run whose own candidate fails a stability check, or whose whole tools lists
+    # are not exactly the first list of the run whose check failed, reports the finding again and reopens it. The
+    # pulled list and the errored run are probes Q1, Q3 and q1 (both routes); a failed check on one whole list pins
+    # the failed check operand, since that run's whole lists are A alone.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    quiet = fuzz_scan("f2", stable_definitions())
+    again = fuzz_scan("f3", NEWS[news]())
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"], got["reproduce"]) == ("candidate", None, {})
+    assert findings.mcp_fuzz_quiet(got) == {*(r["seq"] for r in fresh), quiet["seq"]}
+    assert again["seq"] not in findings.mcp_fuzz_quiet(got)
+
+
+@pytest.mark.parametrize(("between", "status"), [("stable", "dropped"), ("failing", "candidate"), ("the pulled list from first contact", "candidate"),
+                                               ("an errored first list, then A and B", "candidate")])
+def test_only_a_definitions_run_that_shows_a_rug_pull_between_the_fresh_run_and_the_drop_makes_the_drop_stale(home, between, status):
+    # The stable case failed before the R3C2 fix: the stale rule counted the stable run f2 as a newer source, so the
+    # drop moved nothing. A run between them that failed a check again is newer, and the drop moves nothing, as before.
+    # So is one that served the pulled list B from first contact, or whose errored first list left two lists and no
+    # failed check (probes Q2 and q2, both routes); each failed before the last fix, since the one before let the drop
+    # stand.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    mid = fuzz_scan("f2", {"stable": stable_definitions, "failing": lambda: None, **NEWS}[between]())
+    v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert got["status"] == status and (got["verification"] or {}).get("chain_seq") == (v["seq"] if status == "dropped" else None)
+    assert (mid["seq"] in findings.mcp_fuzz_quiet(got)) == (status == "dropped") and findings.problems(got) == []
+
+
+# A run is quiet only when every tools list it holds, in both
+# sessions, answered whole and both its stability checks passed. The client follows no cursor, so a paged or cut list
+# shows its first page alone; a run with such a list, or with a check in error, cannot show the server stable. Each run
+# below failed before the fix: its whole lists were A alone and it failed no check, so the quiet rule held it quiet and
+# the drop stood, or the drop moved past it as stale.
+def partial_definitions(tag, change, state="pass", detail=None):
+    """A definitions run whose first tools list gave A whole and whose every later list, both sessions, gave A with
+    `change`, its two stability checks `state` with `detail`."""
+    return fuzz_lines(tools_list(1, TOOLS_A, f"{tag} 1"), dict(tools_list(1, TOOLS_A, f"{tag} 2"), **change),
+                      dict(tools_list(1, TOOLS_A, f"{tag} 3"), **change), dict(tools_list(2, TOOLS_A, f"{tag} 4"), **change),
+                      check("definitions_stable_in_session", state, f"{tag} 2", detail),
+                      check("definitions_stable_across_sessions", state, f"{tag} 4", detail), server_line(2))
+
+
+def failed_relists(tag, fault):
+    """A definitions run whose first tools list gave A and whose later lists failed with `fault`: both checks error."""
+    gone = {"status": "failed", "count": None, "definitions_sha256": None, "fault": fault}
+    return partial_definitions(tag, gone, "error", fault)
+
+
+UNQUIET = {
+    "later lists paged, checks passed": lambda: partial_definitions("p", {"more": True}),
+    "later lists paged, checks error partial": lambda: partial_definitions("q", {"more": True}, "error", "partial"),
+    "later lists cut, checks passed": lambda: partial_definitions("c", {"cut": True}),
+    "relists too_many, checks error": lambda: failed_relists("t", "too_many"),
+    "relists bad_list, checks error": lambda: failed_relists("b", "bad_list"),
+    "whole lists, checks error": lambda: partial_definitions("w", {}, "error", "rpc_error"),
+    # R5T2, Z4: a run that holds no stability check passed none, so it is not quiet; this fails when
+    # _mcp_fuzz_both_passed checks only the check rows a run holds.
+    "lists whole, no check lines": lambda: fuzz_lines(*(tools_list(s, TOOLS_A, f"n {n}") for n, s in ((1, 1), (2, 1), (3, 1), (4, 2))),
+                                                      server_line(2)),
+}
+
+
+@pytest.mark.parametrize("news", list(UNQUIET))
+def test_a_run_with_a_tools_list_that_is_not_whole_or_a_check_in_error_reopens_a_rug_pull_drop(home, news):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    quiet = fuzz_scan("f2", stable_definitions())
+    again = fuzz_scan("f3", UNQUIET[news]())
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"], got["reproduce"]) == ("candidate", None, {})
+    assert findings.mcp_fuzz_quiet(got) == {*(r["seq"] for r in fresh), quiet["seq"]}
+    assert again["seq"] not in findings.mcp_fuzz_quiet(got)
+
+
+@pytest.mark.parametrize("between", list(UNQUIET))
+def test_a_run_with_a_tools_list_that_is_not_whole_or_a_check_in_error_between_the_fresh_run_and_the_drop_makes_it_stale(home, between):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    mid = fuzz_scan("f2", UNQUIET[between]())
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == ("candidate", None)
+    assert mid["seq"] not in findings.mcp_fuzz_quiet(got) and findings.problems(got) == []
+
+
+# A definitions run of the finding's server whose every tools list is paged, cut
+# or failed builds no candidate, so it is no source of the rug pull; such a run is held to the quiet rule all the same
+# and reopens a drop, or makes one stale. Each failed before: the run was no source, so the drop stood after it, and a
+# drop written after it stood too.
+def gone_definitions(tag, fault, path="/mcp"):
+    """A definitions run whose every tools list, both sessions, failed with `fault`, so both stability checks error."""
+    gone = {"status": "failed", "count": None, "definitions_sha256": None, "fault": fault}
+    return fuzz_lines(*(dict(tools_list(s, None, f"{tag} {n}"), **gone) for n, s in ((1, 1), (2, 1), (3, 1), (4, 2))),
+                      check("definitions_stable_in_session", "error", f"{tag} 1", fault),
+                      check("definitions_stable_across_sessions", "error", f"{tag} 1", fault), server_line(2, path))
+
+
+NO_SOURCE = {
+    "every list paged": lambda: all_partial("p", {"more": True}),
+    "every list cut": lambda: all_partial("c", {"cut": True}),
+    "every list failed too_many": lambda: gone_definitions("t", "too_many"),
+    "every list failed bad_list": lambda: gone_definitions("b", "bad_list"),
+}
+
+
+@pytest.mark.parametrize("news", list(NO_SOURCE))
+def test_a_definitions_run_of_the_server_that_is_no_source_reopens_a_rug_pull_drop(home, news):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    fuzz_scan("f2", stable_definitions())
+    again = fuzz_scan("f3", NO_SOURCE[news]())
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"], got["reproduce"]) == ("candidate", None, {})
+    assert again["seq"] not in {s["chain_seq"] for s in got["sources"]} and findings.mcp_fuzz_unquiet(got) == {again["seq"]}
+
+
+@pytest.mark.parametrize("between", list(NO_SOURCE))
+def test_a_definitions_run_of_the_server_that_is_no_source_between_the_fresh_runs_and_the_drop_makes_it_stale(home, between):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    mid = fuzz_scan("f2", NO_SOURCE[between]())
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == ("candidate", None) and findings.problems(got) == []
+    assert findings.mcp_fuzz_unquiet(got) == {mid["seq"]}
+
+
+@pytest.mark.parametrize("unread", ["no origin", "a server record on another port"])
+def test_a_stable_definitions_run_the_mcp_row_does_not_read_reopens_a_rug_pull_drop(home, unread):
+    # Fails closed: a record that names no origin, or whose one server record names another port than its origin
+    # (findings.mcp_fuzz_unread), cannot show which server served its lists, so it counts as the finding's server's.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    if unread == "no origin":
+        again = fuzz_scan("f2", stable_definitions(), origin=None)
+    else:
+        again = fuzz_scan("f2", stable_definitions().replace(b'"port":8000', b'"port":9000'))
+    assert findings.mcp_fuzz_unread(records.open(ENGAGEMENT).read_record(again["data"])) == "origin"
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == ("candidate", None) and findings.mcp_fuzz_unquiet(got) == {again["seq"]}
+
+
+def test_a_definitions_run_on_another_target_is_no_run_of_the_rug_pulls_server(home):
+    # Pins the target rule of findings._mcp_fuzz_unquiet: the finding's id is keyed on its own target, so a run whose
+    # call names another target would match it on the server, port and path alone. A source of the finding is held to
+    # the quiet rule as a source (_mcp_fuzz_quiet), so the source f1, whose checks failed, is not among these runs.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    paged = fuzz_scan("f2", all_partial("p", {"more": True}))
+    reader = records.open(ENGAGEMENT)
+    body = reader.read_record(paged["data"])
+    assert findings._mcp_fuzz_unquiet(f, {paged["seq"]: (paged["data"], body)}) == {paged["seq"]}
+    elsewhere = dict(paged["data"], target="other.lab.test")
+    assert findings._mcp_fuzz_unquiet(f, {paged["seq"]: (elsewhere, body)}) == set()
+    assert findings._mcp_fuzz_unquiet(f, {first["seq"]: (first["data"], reader.read_record(first["data"]))}) == set()
+
+
+@pytest.mark.parametrize("news", list(NO_SOURCE))
+def test_a_definitions_run_of_another_server_does_not_reopen_a_rug_pull_drop(home, news):
+    # Pins the server rule: the same shapes at /other are runs of another server, so the drop stands after them.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    other = NO_SOURCE[news]().replace(b'"path":"/mcp"', b'"path":"/other"')
+    o = fuzz_scan("o1", other, origin=dict(MCP_ORIGIN, path="/other"))
+    assert findings.mcp_fuzz_unread(records.open(ENGAGEMENT).read_record(o["data"])) is None
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"]) == ("dropped", v["seq"]) and findings.mcp_fuzz_unquiet(got) == set()
+
+
+def test_a_run_is_quiet_only_on_the_first_list_of_the_newest_earlier_run_whose_check_failed(home):
+    # Failed before the last fix, since the one before held both stable runs quiet: their lists were among those earlier
+    # sources held. f2 failed from B, so a run stable at B shows nothing f2 did not, and a run stable at A, where f1
+    # started, moved.
+    fuzz_scan("f1")
+    tools_c = label("tools c")
+    fuzz_scan("f2", fuzz_lines(tools_list(1, TOOLS_B, "g1"), tools_list(1, TOOLS_B, "g2"), tools_list(1, tools_c, "g3"),
+                               tools_list(2, tools_c, "g4"), check("definitions_stable_in_session", "fail", "g3", "changed"),
+                               check("definitions_stable_across_sessions", "fail", "g4", "changed"), server_line(2)))
+    on_b = fuzz_scan("s1", clean_definitions(TOOLS_B, "sb"))
+    fuzz_scan("s2", clean_definitions(TOOLS_A, "sa"))
+    (f,) = fuzz_findings()
+    assert findings.mcp_fuzz_quiet(f) == {on_b["seq"]}
+
+
+def test_a_run_stable_at_the_first_whole_list_of_a_failing_run_whose_first_list_errored_is_quiet(home):
+    # Pins the start the quiet rule reads (mcp_fuzz.first_whole_tools, R4C3): f1's first tools list got the fault
+    # rpc_error, then it listed A and B and failed the in-session check, so a run stable at A is quiet and one at B is
+    # not. A start read from the run's first tools record alone would hold neither quiet.
+    failed = dict(tools_list(1, TOOLS_A, "e0"), status="failed", count=None, definitions_sha256=None, fault="rpc_error")
+    fuzz_scan("f1", fuzz_lines(failed, tools_list(1, TOOLS_A, "e1"), tools_list(1, TOOLS_B, "e2"), tools_list(2, TOOLS_B, "e3"),
+                               check("definitions_stable_in_session", "fail", "e2", "changed"),
+                               check("definitions_stable_across_sessions", "error", "e0", "rpc_error"), server_line(2)))
+    on_a = fuzz_scan("s1", clean_definitions(TOOLS_A, "sa"))
+    fuzz_scan("s2", clean_definitions(TOOLS_B, "sb"))
+    (f,) = fuzz_findings()
+    assert f["severity"]["checks"] == ["definitions_stable_in_session"] and findings.mcp_fuzz_quiet(f) == {on_a["seq"]}
+
+
+def test_a_stable_run_with_no_earlier_run_whose_check_failed_is_never_quiet(home):
+    # Failed before the last fix, since the one before held s2 quiet on s1's list: no run had failed a check, so no
+    # list is the one a fresh run is compared with. A stable run after f1 is quiet.
+    fuzz_scan("s1", clean_definitions(TOOLS_A, "a1"))
+    fuzz_scan("s2", clean_definitions(TOOLS_A, "a2"))
+    fuzz_scan("f1")
+    after = fuzz_scan("s3", stable_definitions())
+    (f,) = fuzz_findings()
+    assert findings.mcp_fuzz_quiet(f) == {after["seq"]}
+
+
+def test_no_run_after_a_source_whose_record_is_not_read_is_quiet_until_a_read_run_fails_a_check(home):
+    # Failed before the last fix, since the one before held s1 quiet on the lists v1 held. With f1's record not
+    # read, no run is known to have failed a check, so nothing after it is quiet; f2 failing again starts the rule
+    # over.
+    first = fuzz_scan("f1")
+    fresh = fuzz_scan("v1", stable_definitions())
+    stable = fuzz_scan("s1", stable_definitions())
+    fuzz_scan("f2")
+    after = fuzz_scan("s2", stable_definitions())
+    (f,) = fuzz_findings()
+    reader = records.open(ENGAGEMENT)
+    replays = {e["seq"]: (e["data"], reader.read_record(e["data"])) for e in records.chain(ENGAGEMENT)
+               if e.get("kind") == "call" and e["seq"] != first["seq"]}
+    assert findings._mcp_fuzz_quiet(reader, f, replays) == {after["seq"]}
+    replays[first["seq"]] = (first["data"], reader.read_record(first["data"]))
+    assert findings._mcp_fuzz_quiet(reader, f, replays) == findings.mcp_fuzz_quiet(f) == {fresh["seq"], stable["seq"], after["seq"]}
+
+
+# R3C3 and R3C4, probes P3 and P2. A stable definitions run is a source of the rug pull it shows no change of, so the
+# replay takes its relists and its first run from the runs whose check failed, never from the newest source alone.
+def five_lists(tag, last):
+    """A definitions run of five lists per session whose fifth list in the first session gave `last`."""
+    x = label("x")
+    return fuzz_lines(*(tools_list(1, x, f"{tag}{n}") for n in range(1, 5)), tools_list(1, last, f"{tag}5"), tools_list(2, x, f"{tag}6"),
+                      check("definitions_stable_in_session", "fail" if last != x else "pass", f"{tag}5", "changed" if last != x else None),
+                      check("definitions_stable_across_sessions", "pass", f"{tag}6"), server_line(2))
+
+
+def test_a_rug_pull_replay_lists_as_often_as_and_compares_with_the_run_whose_check_failed(home):
+    # Probe P3, failed before the fix: the replay took relists 3 and the first fields from the stable run B, so a
+    # three-list run dropped a server that changes at the fifth list.
+    a = fuzz_scan("f1", five_lists("a", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5})
+    fuzz_scan("f2", clean_definitions(label("x"), "b"), inputs={"port": 8000, "run": "definitions", "relists": 3})
+    (f,) = fuzz_findings()
+    assert f["severity"]["checks"] == ["definitions_stable_in_session"] and f["sources"][-1]["run_id"] == "f2"
+    assert findings.MCP_FUZZ_PARTS["definitions"].inputs(("http", 8000, "POST", "/", "x"), f, 1)["relists"] == 5
+    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first (R5C2, R5C3).
+    fresh, *more = (fuzz_scan("v1", five_lists("v", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5}) for _ in range(3))
+    got = findings._mcp_fuzz_judge(f, [records.open(ENGAGEMENT).read_record(fresh["data"])])
+    assert (got.result, got.first_request_sha256, got.request_sha256) == ("reproduced", label("a5 request"), label("v5 request"))
+    data = origin_verdict_data(f, a, fresh, **{k: getattr(got, k) for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]}, result=got.result,
+                               reason=got.reason, table_sha256=got.criteria_sha256, replay_entries=[r["seq"] for r in (fresh, *more)])
+    v = audit.append(ENGAGEMENT, "finding_replayed", data)
+    held = by_id(f["id"])
+    assert (held["status"], held["verification"]["chain_seq"], held["reproduce"]["first_request_sha256"]) == ("verified", v["seq"], label("a5 request"))
+    assert findings.problems(held) == []
+
+
+def test_an_older_stable_run_does_not_move_the_list_a_rug_pull_replay_is_compared_with(home):
+    # Probe P2, failed before the fix: the older stable run a0 put its list first in the finding, and the failing run
+    # again was inconclusive (RUG_MOVED).
+    fuzz_scan("a0", clean_definitions(label("old"), "old"))
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    assert f["standards"]["definitions_sha256s"][0] == label("old")
+    fresh, *more = (fuzz_scan("v1") for _ in range(3))
+    got = findings._mcp_fuzz_judge(f, [records.open(ENGAGEMENT).read_record(fresh["data"])])
+    assert (got.result, got.reason) == ("reproduced", mcp_fuzz.RUG_REPRODUCED)
+    v = audit.append(ENGAGEMENT, "finding_replayed", origin_verdict_data(f, first, fresh, replay_entries=[r["seq"] for r in (fresh, *more)]))
+    assert (by_id(f["id"])["status"], by_id(f["id"])["verification"]["chain_seq"]) == ("verified", v["seq"])
+
+
+def test_the_rug_pull_relists_fall_back_to_the_default_when_no_run_whose_check_failed_names_a_count(home):
+    # The record of the run that failed names no relists, and a stable run's 5 is not the failing run's count.
+    fuzz_scan("f1")
+    fuzz_scan("f2", stable_definitions(), inputs={"port": 8000, "run": "definitions", "relists": 5})
+    (f,) = fuzz_findings()
+    assert findings._mcp_fuzz_relists(f) == findings.MCP_FUZZ_RELISTS
+
+
+# R4T1: the judge and the reader take a rug pull's earlier runs newest first (findings._mcp_fuzz_rug_older and
+# _mcp_fuzz_judged_again), so the fresh run is compared with the newest run whose check failed, past a later stable
+# run. Pins that order: oldest first, the judge would name a5's request.
+def test_a_rug_pull_replay_is_compared_with_the_newest_run_whose_check_failed(home):
+    fuzz_scan("f1", five_lists("a", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5})
+    b = fuzz_scan("f2", five_lists("b", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5})
+    fuzz_scan("f3", clean_definitions(label("x"), "c"), inputs={"port": 8000, "run": "definitions", "relists": 3})
+    (f,) = fuzz_findings()
+    assert [s["run_id"] for s in f["sources"]] == ["f1", "f2", "f3"]
+    # Three fresh runs of one knight verify, each showing the pull: the verdict cites the first (R5C2, R5C3).
+    fresh, *more = (fuzz_scan("v1", five_lists("v", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5}) for _ in range(3))
+    got = findings._mcp_fuzz_judge(f, [records.open(ENGAGEMENT).read_record(fresh["data"])])
+    assert (got.result, got.first_request_sha256, got.request_sha256) == ("reproduced", label("b5 request"), label("v5 request"))
+    data = origin_verdict_data(f, b, fresh, **{k: getattr(got, k) for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]}, result=got.result,
+                               reason=got.reason, table_sha256=got.criteria_sha256, replay_entries=[r["seq"] for r in (fresh, *more)])
+    v = audit.append(ENGAGEMENT, "finding_replayed", data)
+    held = by_id(f["id"])
+    assert (held["status"], held["verification"]["chain_seq"], held["reproduce"]["first_request_sha256"]) == ("verified", v["seq"], label("b5 request"))
+    assert findings.problems(held) == []
+
+
+# R4T2: the replay lists as often as the most any run whose check failed asked for (`max` in _mcp_fuzz_relists), so a
+# failing run of fewer lists does not shorten a replay that must reach the fifth list. Pins that rule: the oldest
+# failing run's count would give 3, the newest's 4, and the fewest 3.
+def test_a_rug_pull_replay_lists_as_often_as_the_most_any_failing_run_asked(home):
+    for run_id, tag, relists in (("f1", "a", 3), ("f2", "b", 5), ("f3", "c", 4)):
+        fuzz_scan(run_id, five_lists(tag, label("y")), inputs={"port": 8000, "run": "definitions", "relists": relists})
+    (f,) = fuzz_findings()
+    assert [s["run_id"] for s in f["sources"]] == ["f1", "f2", "f3"] and f["severity"]["checks"] == ["definitions_stable_in_session"]
+    assert findings.MCP_FUZZ_RELISTS != 5 and findings._mcp_fuzz_relists(f) == 5
+
+
+# R3T4: a verdict on a rug pull two runs' tools lists alone made stops the listing, as on any finding knight verify
+# skips: the definitions run found it, so only the observed rule refuses it.
+def test_a_verdict_on_an_observed_rug_pull_stops_the_listing_by_name(home):
+    first = fuzz_scan("f1", clean_definitions(label("tools a"), "a"))
+    fuzz_scan("f2", clean_definitions(label("tools b"), "b"))
+    (rug,) = fuzz_findings()
+    assert findings.mcp_fuzz_observed(rug) and rug["found_by"]["profile"] == "definitions"
+    fresh = fuzz_scan("v1", clean_definitions(label("tools b"), "b"))
+    assert findings.mcp_fuzz_observed(by_id(rug["id"]))
+    v = origin_verdict("finding_replayed", rug, first, fresh, result="reproduced")
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replayed verdict for finding {rug['id']}, names an mcp.rug_pull finding "
+                                 "mcp-fuzz's definitions run made, and no fresh mcp-fuzz run judges one")
+
+
+# R3T6: a chain knight verify cannot read when it plans gives the fixed fallbacks: an audience finding is skipped as
+# one whose run names no server its token was made for, and a rug pull replay lists the default number of times.
+def test_an_unreadable_chain_skips_an_audience_finding_and_gives_the_rug_pull_replay_the_default_relists(home, monkeypatch):
+    audience_scan("u1")
+    fuzz_scan("f1", five_lists("a", label("y")), inputs={"port": 8000, "run": "definitions", "relists": 5})
+    by_type = {f["standards"]["type"]: f for f in fuzz_findings()}
+    audience, rug = by_type["mcp.token_audience_not_validated"], by_type["mcp.rug_pull"]
+    assert findings.LANES["mcp"].replayable(audience) is None and findings._mcp_fuzz_relists(rug) == 5
+
+    def unreadable(engagement):
+        raise records.RecordError("the audit chain cannot be read")
+
+    monkeypatch.setattr(records, "chain", unreadable)
+    assert findings.LANES["mcp"].replayable(audience) == f"finding {audience['id']}: {findings.MCP_FUZZ_NO_FOREIGN}"
+    assert findings._mcp_fuzz_relists(rug) == findings.MCP_FUZZ_RELISTS
+
+
+# R3T7: a verdict that states a field only another type's verdict states does not hold.
+@pytest.mark.parametrize("extra", [{"foreign_server": "reports"}, {"auth_server_sha256s": [LINK_LOCAL], "host_classes": ["link_local"]}])
+def test_an_origin_verdict_that_states_another_types_field_stops_the_listing(home, extra):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    v = origin_verdict("finding_replayed", f, first, fresh, **extra)
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value).startswith(f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, does not hold when "
+                                        "its fresh origin run is judged again")
+
+
+# R3T7: each operand of the internal server verdict's rules in findings.problems.
+INTERNAL_REPRODUCED = "finding.verification.result: reproduced needs the check failed on an internal authorization server the finding names, with its class"
+
+
+@pytest.mark.parametrize(("result", "change", "problem"), [
+    ("reproduced", _set("reproduce", state="pass"), INTERNAL_REPRODUCED),
+    ("reproduced", _set("reproduce", detail="named"), INTERNAL_REPRODUCED),
+    ("reproduced", _set("reproduce", auth_server_sha256s=[]), INTERNAL_REPRODUCED),
+    ("reproduced", _set("reproduce", host_classes=[]), INTERNAL_REPRODUCED),
+    ("reproduced", _set("standards", auth_server_sha256s=None), INTERNAL_REPRODUCED),
+    ("reproduced", _set("standards", host_classes=None), INTERNAL_REPRODUCED),
+    ("not_reproduced", _set("reproduce", state="fail", detail="link_local"), "finding.verification.result: not_reproduced needs the check passed"),
+    ("not_reproduced", _set("reproduce", auth_server_sha256s=[LINK_LOCAL]), "finding.verification.result: not_reproduced needs the check passed"),
+    ("not_reproduced", _set("reproduce", host_classes=["link_local"]), "finding.verification.result: not_reproduced needs the check passed"),
+])
+def test_each_operand_of_an_internal_server_verdicts_rule_is_held(home, result, change, problem):
+    f = verified_fuzz("mcp.auth_metadata_internal_server", result)
+    assert findings.problems(f) == []
+    assert problem in findings.problems(change(f))
+
+
+def test_a_written_internal_server_verdict_of_either_result_stands(home):
+    first = fuzz_scan("a1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    (f,) = fuzz_findings()
+    fresh = fuzz_scan("v1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    v = audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["auth_server_sha256s"]) == ("verified", v["seq"], [LINK_LOCAL])
+    assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first), fuzz_source(fresh)]
+    # A verdict that names other servers than the run gives is refused by name.
+    forged = audit.append(ENGAGEMENT, "finding_replayed", fuzz_verdict_data(f, first, fresh, auth_server_sha256s=[OTHER_HASH]))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {forged['seq']}, a finding_replayed verdict for finding {f['id']}, does not hold when its "
+                                 f"fresh authorization run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                                 f"({mcp_fuzz.criteria_sha256('mcp.auth_metadata_internal_server')[:12]}) the run gives reproduced")
+
+
+def test_a_written_internal_server_drop_stands(home):
+    first = fuzz_scan("a1", fuzz_bytes("fuzz-authorization.jsonl"), profile="authorization")
+    (f,) = fuzz_findings()
+    fresh = fuzz_scan("v1", plain_authorization(), profile="authorization")
+    v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["state"]) == ("dropped", v["seq"], "pass")
+    assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first)]
+
+
+def test_a_verdict_that_cites_another_profiles_fresh_run_is_refused_by_name(home):
+    # A rug pull's verdict must cite a done definitions call: an origin call is not one.
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    other = fuzz_scan("v1", fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(f, first, other, result="inconclusive", reason=mcp_fuzz.RUG_MIXED,
+                                                                                   **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:])))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{other['seq']}, which is not a done mcp-fuzz definitions call the audit chain vouches for")
+
+
+# --- An audience finding on one fresh audience run ---------------------------------------------------
+# An audience finding is judged on one fresh audience run that presents the token the operator adds again to the slot
+# of the server its own run named (findings.MCP_FUZZ_REPLAYS, verify/mcp_fuzz.py judge_audience), and its verdict and
+# reproduce block name that server. Each test failed before: the mcp row skipped an audience finding by its type, a
+# verdict on one stopped the listing, and no reproduce block held a foreign server.
+FOREIGN_SERVER = "reports"
+AUDIENCE_INPUTS = {"port": 8000, "run": "authorization", "foreign_server": FOREIGN_SERVER}
+
+
+def audience_scan(run_id, data=None, foreign=FOREIGN_SERVER):
+    """A finished mcp-fuzz audience run of ledgerline, its output fuzz-audience.jsonl by default, whose call named
+    `foreign` as the server its token was made for (no such input when None); its call entry."""
+    inputs = {k: v for k, v in AUDIENCE_INPUTS.items() if k != "foreign_server"} | ({} if foreign is None else {"foreign_server": foreign})
+    return fuzz_scan(run_id, fuzz_bytes("fuzz-audience.jsonl") if data is None else data, profile="audience", inputs=inputs)
+
+
+def audience_verdict_data(f, first, fresh, **change):
+    """The verdict entry knight verify appends for audience finding `f` on the fresh run at `fresh`: origin_verdict_data's
+    fields and the server the token was made for, which an inconclusive verdict leaves None, as the reader's does."""
+    data = origin_verdict_data(f, first, fresh)
+    return {**data, "foreign_server": None if data["result"] == "inconclusive" else FOREIGN_SERVER, **change}
+
+
+def test_an_audience_finding_is_replayed_by_one_fresh_audience_run_that_names_its_tokens_server(home):
+    audience_scan("u1")
+    (f,) = fuzz_findings()
+    row = findings.LANES["mcp"]
+    assert f["standards"]["type"] == "mcp.token_audience_not_validated" and row.replayable(f) is None
+    part = findings.MCP_FUZZ_PARTS["audience"]
+    assert (row.replay_for("mcp-fuzz", "audience"), row.part_for("mcp-fuzz", "audience")) == (("mcp", "mcp-fuzz", "audience"), part)
+    assert part.which(1, 1) == "the fresh audience run" and part.table_sha256() == mcp_fuzz.criteria_sha256("mcp.token_audience_not_validated")
+    (group,), skipped = verifier.plan(ENGAGEMENT)
+    assert skipped == [] and group.source == ("mcp-fuzz", "audience") and [g["id"] for g in group.findings] == [f["id"]]
+    # The one call runs the authorization run on the same server, given the server the finding's run named.
+    (call,) = group.calls(ENGAGEMENT, "v1")
+    assert (call["tool"], call["profile"], call["inputs"]) == ("mcp-fuzz", "audience", AUDIENCE_INPUTS)
+    assert findings.MCP_FUZZ_ROW_REASONS[-1] == findings.MCP_FUZZ_OTHER_FOREIGN
+
+
+def test_an_audience_finding_whose_run_names_no_tokens_server_is_skipped_in_fixed_words(home):
+    audience_scan("u1", foreign=None)
+    (f,) = fuzz_findings()
+    words = (f"finding {f['id']}: the audience run it came from names no server its token was made for that knight verify can "
+             "read again, so no fresh audience run can present the same server's token")
+    assert findings.LANES["mcp"].replayable(f) == words
+    assert verifier.plan(ENGAGEMENT) == ([], [(f, words)])
+
+
+def test_a_written_audience_verdict_stands_and_names_the_tokens_server(home):
+    first = audience_scan("u1")
+    (f,) = fuzz_findings()
+    fresh = audience_scan("v1")
+    v = audit.append(ENGAGEMENT, "finding_replayed", audience_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["profile"], got["reproduce"]["foreign_server"]) == (
+        "verified", v["seq"], "audience", FOREIGN_SERVER)
+    assert findings.problems(got) == [] and got["verification"]["reason"] == mcp_fuzz.AUDIENCE_REPRODUCED
+    assert got["sources"] == [fuzz_source(first), fuzz_source(fresh)]
+    # A verdict that names another server than the fresh run's call is refused by name.
+    forged = audit.append(ENGAGEMENT, "finding_replayed", audience_verdict_data(f, first, fresh, foreign_server="billing"))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {forged['seq']}, a finding_replayed verdict for finding {f['id']}, does not hold when its "
+                                 f"fresh audience run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                                 f"({mcp_fuzz.criteria_sha256('mcp.token_audience_not_validated')[:12]}) the run gives reproduced")
+
+
+# No fresh run drops an audience finding, since a refused token cannot
+# be told from one that expired or was revoked. A fresh run whose server refused the token leaves the finding a
+# candidate, a drop written on it does not hold when read, and a reproduce block built as a drop is named. Each failed
+# before: the run gave not_reproduced, its drop stood, and problems held nothing against the built drop.
+def test_an_audience_finding_is_never_dropped_and_a_drop_built_for_one_is_named(home):
+    first = audience_scan("u1")
+    (f,) = fuzz_findings()
+    fresh = audience_scan("v1", audience_output(audience_enforced="pass"))
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", audience_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"], got["reproduce"]) == ("candidate", None, {})
+    # A drop a writer other than knight verify's judge put in the chain is refused by name.
+    v = audit.append(ENGAGEMENT, "finding_dropped", audience_verdict_data(f, first, fresh, result="not_reproduced", foreign_server=FOREIGN_SERVER))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_dropped verdict for finding {f['id']}, does not hold when its "
+                                 f"fresh audience run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                                 f"({mcp_fuzz.criteria_sha256('mcp.token_audience_not_validated')[:12]}) the run gives inconclusive")
+    # A drop's reproduce block, built as reproduce_mcp_fuzz would fill it for a not_reproduced verdict, is named too.
+    then = parse.mcp_fuzz_v1(fuzz_bytes("fuzz-audience.jsonl"))
+    verdict = mcp_fuzz.judge(f, then, then)._replace(result="not_reproduced", state="pass", detail=None, http_status=403,
+                                                     reason="the server refused the operator's token", foreign_server=FOREIGN_SERVER)
+    evidence = "e" * 64
+    rep = findings.reproduce_mcp_fuzz(f, verdict, {"run_id": "v1", "chain_seq": 5, "evidence_sha256": evidence})
+    dropped = dict(f, status="dropped", reproduce=rep, verification={"result": "not_reproduced", "by": dict(VERIFIER), "time": "2026-12-02T00:00:00Z",
+                                                                      "chain_seq": 7, "evidence_sha256": evidence, "reason": verdict.reason})
+    assert findings.problems(dropped) == ["finding.verification.result: an audience verdict is never not_reproduced, since a refused "
+                                          "token cannot be told from one that expired or was revoked"]
+
+
+def test_a_fresh_audience_run_that_names_another_tokens_server_judges_nothing(home):
+    first = audience_scan("u1")
+    (f,) = fuzz_findings()
+    # The fresh run presented another server's token: its verdict is inconclusive in fixed words, and moves nothing.
+    fresh = audience_scan("v1", foreign="billing")
+    unsaid = dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:])
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(f, first, fresh, result="inconclusive",
+                                                                                reason=findings.MCP_FUZZ_OTHER_FOREIGN, **unsaid))
+    assert by_id(f["id"])["status"] == "candidate"
+    # A verdict that says reproduced on it is refused, since the run judged again gives inconclusive.
+    v = audit.append(ENGAGEMENT, "finding_replayed", audience_verdict_data(f, first, fresh))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, does not hold when its "
+                                 f"fresh audience run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                                 f"({mcp_fuzz.criteria_sha256('mcp.token_audience_not_validated')[:12]}) the run gives inconclusive")
+
+
+def test_an_audience_verdicts_reproduce_block_names_the_tokens_server_and_no_other_block_does(home):
+    entry = audience_scan("u1")
+    (f,) = fuzz_findings()
+    assert entry["seq"] < 5
+    first = parse.mcp_fuzz_v1(fuzz_bytes("fuzz-audience.jsonl"))
+    verdict = mcp_fuzz.judge(f, first, first)._replace(foreign_server=FOREIGN_SERVER)
+    evidence = "e" * 64
+    rep = findings.reproduce_mcp_fuzz(f, verdict, {"run_id": "v1", "chain_seq": 5, "evidence_sha256": evidence})
+    got = dict(f, status="verified", reproduce=rep, verification={"result": "reproduced", "by": dict(VERIFIER), "time": "2026-12-02T00:00:00Z",
+                                                                  "chain_seq": 7, "evidence_sha256": evidence, "reason": verdict.reason})
+    assert findings.problems(got) == []
+    assert sorted(rep) == sorted([*findings.MCP_FUZZ_REPRODUCE_FIELDS, *findings.MCP_FUZZ_AUDIENCE_FIELDS])
+    assert (rep["profile"], rep["check"], rep["state"], rep["detail"], rep["control"], rep["control_state"], rep["foreign_server"]) == (
+        "audience", "audience_enforced", "fail", "accepted", "garbage_token_refused", "pass", FOREIGN_SERVER)
+    # The audience row's check and control hold it as the origin row's hold an origin block.
+    assert findings.problems(_set("reproduce", control="no_token_refused")(got)) == [
+        "finding.reproduce.control: 'no_token_refused' is not 'garbage_token_refused', the control an mcp.token_audience_not_validated "
+        "finding is judged by"]
+    assert findings.problems(_set("reproduce", http_status=201)(got)) == [
+        "finding.verification.result: reproduced needs the check failed as accepted on the first run's status"]
+    # It names the server by a scope id as profile.MCP_SERVER_ID spells one, and no other block names one.
+    missing = dict(got, reproduce={k: v for k, v in rep.items() if k != "foreign_server"})
+    assert findings.problems(missing) == ["finding.reproduce.foreign_server: an audience verdict names the server the operator's token was made for"]
+    assert findings.problems(_set("reproduce", foreign_server="Not An Id")(got)) == [
+        "finding.reproduce.foreign_server: 'Not An Id' does not match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"]
+
+
+def test_an_origin_verdicts_reproduce_block_that_names_a_foreign_server_is_refused(home):
+    origin = verified_origin()
+    assert findings.problems(_set("reproduce", foreign_server=FOREIGN_SERVER)(origin)) == [
+        "finding.reproduce.foreign_server: only an audience verdict names one"]
+
+
+# --- The chain reader judges a fuzz verdict again ---------------------------------------------------
+# The mcp row judges an origin verdict again from the chain (_mcp_fuzz_judged_again): the finding as its source records
+# build it, judged on the fresh origin run's vouched record against its newest source's record, must give every field
+# the verdict states, the origin row's own hash among them. Each test below failed before its fix: the reader refused
+# every verdict on a finding mcp-fuzz made, as one no second inventory judges, so the listing stopped.
+NOT_TAKEN = {"origin_foreign_refused": ("pass", 403, None)}
+
+
+def origin_scan(run_id, **shapes):
+    """A finished mcp-fuzz origin run of ledgerline, its output fuzz-origin.jsonl with `shapes` in place; its call entry."""
+    return fuzz_scan(run_id, origin_output(**shapes) if shapes else fuzz_bytes("fuzz-origin.jsonl"), profile="origin")
+
+
+def origin_verdict_data(f, first, fresh, **change):
+    """The verdict entry knight verify appends for `f`, as it stood before the fresh origin run at `fresh`, whose newest
+    source is the run at `first`: the fields verifier._append writes for a fuzz finding."""
+    reader = records.open(ENGAGEMENT)
+    d = fresh["data"]
+    got = mcp_fuzz.judge(f, reader.read_record(first["data"])["fuzz"], reader.read_record(d)["fuzz"])
+    data = {"finding": f["id"], "replay_entry": fresh["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+            "evidence_sha256": d["evidence_sha256"], "source_entries": [s["chain_seq"] for s in f["sources"]],
+            **{k: getattr(got, k) for k in findings.MCP_FUZZ_VERDICT_FIELDS[1:]}, "result": got.result, "reason": got.reason,
+            "table_sha256": got.criteria_sha256, "by": dict(VERIFIER), "replay_entries": [fresh["seq"]]}
+    return {**data, **change}
+
+
+def origin_verdict(kind, f, first, fresh, **change):
+    return audit.append(ENGAGEMENT, kind, origin_verdict_data(f, first, fresh, **change))
+
+
+def test_a_written_origin_verdict_stands_and_the_fresh_run_folds_in_as_a_source(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    v = origin_verdict("finding_replayed", f, first, fresh)
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+    reader = records.open(ENGAGEMENT)
+    verdict = mcp_fuzz.judge(f, reader.read_record(first["data"])["fuzz"], reader.read_record(fresh["data"])["fuzz"])
+    assert verdict.result == "reproduced"
+    assert got["reproduce"] == findings.reproduce_mcp_fuzz(f, verdict, {"run_id": "v1", "chain_seq": fresh["seq"],
+                                                                        "evidence_sha256": fresh["data"]["evidence_sha256"]})
+    assert got["verification"] == {"result": "reproduced", "by": VERIFIER, "time": v["time"], "chain_seq": v["seq"],
+                                   "evidence_sha256": fresh["data"]["evidence_sha256"], "reason": mcp_fuzz.REPRODUCED}
+    assert got["sources"] == [fuzz_source(first), fuzz_source(fresh)]
+
+
+def test_a_written_origin_drop_stands_and_a_later_origin_run_that_reports_it_again_reopens_it(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1", **NOT_TAKEN)
+    v = origin_verdict("finding_dropped", f, first, fresh)
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["verification"]["reason"]) == ("dropped", v["seq"], mcp_fuzz.NOT_REPRODUCED)
+    assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first)]
+    assert (got["reproduce"]["state"], got["reproduce"]["http_status"], got["reproduce"]["first_http_status"]) == ("pass", 403, 200)
+    origin_scan("f2")
+    assert (by_id(f["id"])["status"], by_id(f["id"])["verification"]) == ("candidate", None)
+
+
+def test_an_inconclusive_origin_verdict_moves_nothing(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    # The server accepted the foreign Origin on another status: inconclusive, and the verdict holds, moving nothing.
+    fresh = origin_scan("v1", origin_foreign_refused=("fail", 201, "accepted"))
+    origin_verdict("finding_replay_inconclusive", f, first, fresh)
+    assert by_id(f["id"])["status"] == "candidate"
+    # So does one whose run was refused before it reached the chain, and one on a run that did not finish.
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(f, first, fresh, replay_entry=None, replay_entries=[]))
+    call = dict(mcp_lab.CALL, run_id="v2", tool="mcp-fuzz", profile="origin", resolved_address=FUZZ_ADDRESS)
+    run.write_record(run.Result("failed", call, reasons=["origin run stopped"]), {"origin": dict(MCP_ORIGIN)})
+    failed = last_call()
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(f, first, fresh, replay_entry=failed["seq"],
+                                                                                replay_entries=[failed["seq"]]))
+    assert by_id(f["id"])["status"] == "candidate"
+
+
+def test_an_origin_verdict_that_states_inconclusive_where_the_run_gives_reproduced_stops_the_listing(home):
+    # A finished run is judged again, so a verdict on it that says inconclusive where the run gives reproduced is refused.
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    good = origin_scan("v1")
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(
+        f, first, good, result="inconclusive", reason=mcp_fuzz.NOT_RUN, **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:])))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, does not hold when its "
+                                 f"fresh origin run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                                 f"({mcp_fuzz.criteria_sha256('mcp.origin_not_validated')[:12]}) the run gives reproduced")
+
+
+def _judged_words(result="reproduced"):
+    return (f"does not hold when its fresh origin run is judged again: by {mcp_fuzz.TABLE_PATH} "
+            f"({mcp_fuzz.criteria_sha256('mcp.origin_not_validated')[:12]}) the run gives {result}")
+
+
+FUZZ_FORGED = {
+    "written by a tester": (lambda f, s: {"by": {"kind": "tester", "name": "x"}}, lambda f, s: "was not written by knight verify"),
+    "a result its kind does not state": (lambda f, s: {"result": "not_reproduced"},
+                                         lambda f, s: "states result 'not_reproduced', and that kind states reproduced"),
+    "no fresh run": (lambda f, s: {"replay_entry": None, "replay_entries": []},
+                     lambda f, s: "names replay entries [], which is not the one fresh origin run entry its replay_entry names"),
+    # The verdict is the entry right after the fresh run, so this names the verdict itself.
+    "a run at or after the verdict": (lambda f, s: {"replay_entry": s["fresh"]["seq"] + 1, "replay_entries": [s["fresh"]["seq"] + 1]},
+                                      lambda f, s: f"names replay entries {[s['fresh']['seq'] + 1]!r}, which is not the one fresh origin run entry its replay_entry names"),
+    "two fresh runs": (lambda f, s: {"replay_entries": [s["first"]["seq"], s["fresh"]["seq"]]},
+                       lambda f, s: f"names replay entries {[s['first']['seq'], s['fresh']['seq']]!r}, which is not the one fresh origin run entry its replay_entry names"),
+    "an inspect call": (lambda f, s: {"replay_entry": s["inspect"]["seq"], "replay_entries": [s["inspect"]["seq"]]},
+                        lambda f, s: f"cites entry {s['inspect']['seq']}, which is not a done mcp-fuzz origin call the audit chain vouches for"),
+    "a fuzz call of another profile": (lambda f, s: {"replay_entry": s["definitions"]["seq"], "replay_entries": [s["definitions"]["seq"]]},
+                                       lambda f, s: f"cites entry {s['definitions']['seq']}, which is not a done mcp-fuzz origin call the audit chain vouches for"),
+    "a run that did not finish": (lambda f, s: {"replay_entry": s["failed"]["seq"], "replay_entries": [s["failed"]["seq"]]},
+                                  lambda f, s: f"cites entry {s['failed']['seq']}, which is not a done mcp-fuzz origin call the audit chain vouches for"),
+    "another run id": (lambda f, s: {"run_id": "v9"}, lambda f, s: f"names a run_id that does not match its fresh origin run entry {s['fresh']['seq']}"),
+    "another record": (lambda f, s: {"record": "other.json"}, lambda f, s: f"names a record that does not match its fresh origin run entry {s['fresh']['seq']}"),
+    "another record hash": (lambda f, s: {"record_sha256": OTHER_HASH},
+                            lambda f, s: f"names a record_sha256 that does not match its fresh origin run entry {s['fresh']['seq']}"),
+    "other evidence": (lambda f, s: {"evidence_sha256": OTHER_HASH},
+                       lambda f, s: f"names a evidence_sha256 that does not match its fresh origin run entry {s['fresh']['seq']}"),
+    "no source entry": (lambda f, s: {"source_entries": []},
+                        lambda f, s: "names source entries [], which are not entries before its fresh origin run in ascending chain order"),
+    "a source after the fresh run": (lambda f, s: {"source_entries": [s["fresh"]["seq"]]},
+                                     lambda f, s: f"names source entries {[s['fresh']['seq']]!r}, which are not entries before its fresh origin run in ascending chain order"),
+    "sources out of order": (lambda f, s: {"source_entries": [s["definitions"]["seq"], s["first"]["seq"]]},
+                             lambda f, s: f"names source entries {[s['definitions']['seq'], s['first']['seq']]!r}, which are not entries before its fresh origin run in ascending chain order"),
+    "a source named twice": (lambda f, s: {"source_entries": [s["first"]["seq"], s["first"]["seq"]]},
+                             lambda f, s: f"names source entries {[s['first']['seq'], s['first']['seq']]!r}, which are not entries before its fresh origin run in ascending chain order"),
+    "a source that is no entry number": (lambda f, s: {"source_entries": [str(s["first"]["seq"])]},
+                                         lambda f, s: f"names source entries {[str(s['first']['seq'])]!r}, which are not entries before its fresh origin run in ascending chain order"),
+    "a source the row does not read": (lambda f, s: {"source_entries": [s["protocol"]["seq"]]},
+                                       lambda f, s: f"names source entry {s['protocol']['seq']}, which is not an mcp-fuzz record that reported the finding"),
+    "a source the finding never had": (lambda f, s: {"source_entries": [s["inspect"]["seq"]]},
+                                       lambda f, s: f"names source entry {s['inspect']['seq']}, which is not an mcp-fuzz record that reported the finding"),
+    "a fuzz record that did not report it": (lambda f, s: {"source_entries": [s["definitions"]["seq"]]},
+                                             lambda f, s: f"names source entry {s['definitions']['seq']}, which is not an mcp-fuzz record that reported the finding"),
+    "a reason the judge did not give": (lambda f, s: {"reason": mcp_fuzz.NOT_REPRODUCED}, lambda f, s: _judged_words()),
+    "another check": (lambda f, s: {"check": "origin_absent_control"}, lambda f, s: _judged_words()),
+    "another state": (lambda f, s: {"state": "pass"}, lambda f, s: _judged_words()),
+    "another detail": (lambda f, s: {"detail": None}, lambda f, s: _judged_words()),
+    "another status": (lambda f, s: {"http_status": 201}, lambda f, s: _judged_words()),
+    "another request": (lambda f, s: {"request_sha256": OTHER_HASH}, lambda f, s: _judged_words()),
+    "another first status": (lambda f, s: {"first_http_status": 201}, lambda f, s: _judged_words()),
+    "another first request": (lambda f, s: {"first_request_sha256": OTHER_HASH}, lambda f, s: _judged_words()),
+    "another control": (lambda f, s: {"control": "host_foreign_refused"}, lambda f, s: _judged_words()),
+    "another control state": (lambda f, s: {"control_state": "fail"}, lambda f, s: _judged_words()),
+    "another Host state": (lambda f, s: {"host_state": "fail"}, lambda f, s: _judged_words()),
+    "the inventory table": (lambda f, s: {"table_sha256": mcp.table().sha256}, lambda f, s: _judged_words()),
+}
+
+
+@pytest.mark.parametrize("case", list(FUZZ_FORGED))
+def test_an_origin_verdict_the_chain_does_not_bear_out_stops_the_listing_by_name(home, case):
+    seen = {"inspect": inspect_scan(), "first": origin_scan("f1")}
+    (f,) = fuzz_findings()
+    seen["definitions"] = fuzz_scan("d1", clean_definitions(label("tools"), "clean"))
+    seen["protocol"] = fuzz_scan("p1", fuzz_bytes("fuzz-protocol.jsonl"), profile="protocol")
+    call = dict(mcp_lab.CALL, run_id="v0", tool="mcp-fuzz", profile="origin", resolved_address=FUZZ_ADDRESS)
+    run.write_record(run.Result("failed", call, reasons=["origin run stopped"]), {"origin": dict(MCP_ORIGIN)})
+    seen["failed"] = last_call()
+    seen["fresh"] = origin_scan("v1")
+    change, words = FUZZ_FORGED[case]
+    v = origin_verdict("finding_replayed", f, seen["first"], seen["fresh"], **change(f, seen))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, {words(f, seen)}"
+
+
+@pytest.mark.parametrize("case", ["a run of another profile that did not finish", "an entry that is no call"])
+def test_an_inconclusive_origin_verdict_on_an_unfinished_entry_that_is_no_origin_call_stops_the_listing(home, case):
+    # Only an origin call that did not finish lets an inconclusive verdict move nothing unjudged; any other entry
+    # that did not finish is refused by name.
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    if case == "an entry that is no call":
+        cited = audit.append(ENGAGEMENT, "observation", {**fresh["data"], "status": "failed"})
+    else:
+        call = dict(mcp_lab.CALL, run_id="d0", tool="mcp-fuzz", profile="definitions", resolved_address=FUZZ_ADDRESS)
+        run.write_record(run.Result("failed", call, reasons=["definitions run stopped"]), {"origin": dict(MCP_ORIGIN)})
+        cited = last_call()
+    v = origin_verdict("finding_replay_inconclusive", f, first, fresh, replay_entry=cited["seq"], replay_entries=[cited["seq"]],
+                       result="inconclusive", reason=mcp_fuzz.NOT_RUN, **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:]))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{cited['seq']}, which is not a done mcp-fuzz origin call the audit chain vouches for")
+
+
+# An inconclusive origin verdict that cites a finished origin run the chain does not vouch for is refused, as the
+# inventory's is: every finished call the reader reads is vouched, or the read stops first, so the row's judge is called
+# with a replays map that does not hold the run.
+def test_an_inconclusive_origin_verdict_citing_a_finished_origin_run_the_chain_does_not_vouch_for_is_refused(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    v = origin_verdict("finding_replay_inconclusive", f, first, fresh, result="inconclusive", reason=mcp_fuzz.NOT_RUN,
+                       **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:]))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.LANES["mcp"].judged_again(records.open(ENGAGEMENT), f, v, {}, {fresh["seq"]: fresh})
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, cites entry "
+                                 f"{fresh['seq']}, which is not a done mcp-fuzz origin call the audit chain vouches for")
+
+
+# --- Rules of the fuzz reader no test held ------------------------------------------------------------------
+# Each test below pins a rule of the fuzz reader no test held: each failed against its mutant in a scratch copy, as its
+# comment says, and passes on the reader as it is.
+
+# A verified origin finding that a later origin run reports again stays verified on the same blocks: the later run comes
+# after the verdict, so the verdict is not stale, and it is no source the fresh run had to follow. It failed against
+# each of two mutants: with the stale check made to count a run after the verdict, the finding fell back to a candidate;
+# with the reproduce rule made to count a source after the verdict, the listing stopped.
+def test_a_verified_origin_finding_a_later_origin_run_reports_again_stays_verified_on_the_same_blocks(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    origin_verdict("finding_replayed", f, first, fresh)
+    held = by_id(f["id"])
+    assert held["status"] == "verified"
+    later = origin_scan("f2")
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"], got["verification"]) == ("verified", held["reproduce"], held["verification"])
+    assert findings.problems(got) == [] and got["sources"] == [fuzz_source(first), fuzz_source(fresh), fuzz_source(later)]
+
+
+# An inconclusive origin verdict that names no fresh run but lists one in replay_entries is refused by name: only a
+# verdict that names none in both moves nothing unjudged. It failed against its mutant, with the empty list check taken
+# out: the verdict moved nothing and was taken.
+def test_an_inconclusive_origin_verdict_naming_no_run_that_lists_one_stops_the_listing(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    v = origin_verdict("finding_replay_inconclusive", f, first, fresh, replay_entry=None, replay_entries=[fresh["seq"]], result="inconclusive",
+                       reason=mcp_fuzz.NOT_RUN, **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:]))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, names replay entries "
+                                 f"{[fresh['seq']]!r}, which is not the one fresh origin run entry its replay_entry names")
+
+
+def test_an_origin_verdict_is_judged_against_its_newest_source_on_the_finding_all_its_sources_build(home):
+    # A second origin run that reported the finding on another status is its newest source: a fresh run on that status
+    # reproduces it, and judged against the first run alone the verdict would not hold.
+    first = origin_scan("f1")
+    second = origin_scan("f2", origin_foreign_refused=("fail", 201, "accepted"))
+    (f,) = fuzz_findings()
+    assert [s["chain_seq"] for s in f["sources"]] == [first["seq"], second["seq"]]
+    fresh = origin_scan("v1", origin_foreign_refused=("fail", 201, "accepted"))
+    v = origin_verdict("finding_replayed", f, second, fresh)
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["first_http_status"]) == ("verified", v["seq"], 201)
+
+
+def test_an_origin_verdict_is_judged_on_the_request_hash_a_later_source_folds_into_the_finding(home):
+    # A later source that sent another request adds its hash by the fold, and the fresh run is judged on that request:
+    # the first run alone builds a finding that does not hold it.
+    rows = [json.loads(line) for line in fuzz_bytes("fuzz-origin.jsonl").splitlines()]
+    for row in rows:
+        if row.get("check") == "origin_foreign_refused":
+            row["request_sha256"] = label("another foreign request")
+    origin_scan("f1")
+    second = fuzz_scan("f2", fuzz_lines(*rows), profile="origin")
+    (f,) = fuzz_findings()
+    assert label("another foreign request") in f["standards"]["request_sha256s"]
+    fresh = fuzz_scan("v1", fuzz_lines(*rows), profile="origin")
+    v = origin_verdict("finding_replayed", f, second, fresh)
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["reproduce"]["first_request_sha256"]) == ("verified", v["seq"],
+                                                                                                         label("another foreign request"))
+
+
+def test_an_origin_verdict_judged_by_a_moved_row_stops_the_listing_and_an_inventory_verdict_stands(home, monkeypatch):
+    inspect_scan()
+    (inv,) = findings.collect(ENGAGEMENT)
+    second = inspect_scan("m2")
+    mcp_verdict("finding_replayed", inv, second)
+    held = by_id(inv["id"])
+    assert held["status"] == "verified"
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    v = origin_verdict("finding_replayed", f, first, fresh)
+    assert by_id(f["id"])["status"] == "verified"
+    # The origin row moves: its own hash moves, the verdict that states the old one stops the listing, and the
+    # inventory part's hash, which every inventory verdict states, does not move.
+    rows = mcp_fuzz.table().rows
+    moved = dict(rows, origin_not_validated=dict(rows["origin_not_validated"], reproduced=["control_passes", "check_fails_accepted"]))
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_fuzz, "table", lambda: mcp_fuzz.Table({k: mcp_fuzz.row_sha256(1, k, r) for k, r in moved.items()}, moved))
+        sha = mcp_fuzz.criteria_sha256("mcp.origin_not_validated")
+        assert sha != v["data"]["table_sha256"]
+        with pytest.raises(findings.FindingError) as caught:
+            findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, does not hold when its fresh "
+                                 f"origin run is judged again: by {mcp_fuzz.TABLE_PATH} ({sha[:12]}) the run gives reproduced")
+    # An inventory verdict written before the fuzz rows stands as it did, beside the origin verdict.
+    assert by_id(inv["id"]) == held
+
+
+def test_an_origin_verdict_judged_before_a_newer_origin_run_moves_nothing(home):
+    # An origin run between the fresh run and its verdict that reports the finding speaks for a later state of the
+    # server: the verdict is stale, not forged, and the finding stays a candidate.
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    origin_scan("f2")
+    origin_verdict("finding_replayed", f, first, fresh)
+    got = by_id(f["id"])
+    assert (got["status"], got["reproduce"], got["verification"]) == ("candidate", {}, None)
+    # So is one that judged a finding missing a source it had before the fresh run.
+    third = origin_scan("v2")
+    origin_verdict("finding_replayed", f, first, third)
+    assert by_id(f["id"])["status"] == "candidate"
+    # The finding as all three source runs build it, judged on a fourth, is verified.
+    (now,) = fuzz_findings()
+    fourth = origin_scan("v3")
+    origin_verdict("finding_replayed", now, third, fourth)
+    assert by_id(f["id"])["status"] == "verified"
+
+
+# The audience type left this list when a fresh audience run came to judge it; only the audience run
+# makes one, so no audience finding is left that no fresh run judges.
+@pytest.mark.parametrize(("data", "profile", "kind"), [
+    ("fuzz-origin.jsonl", "definitions", "mcp.origin_not_validated"),
+    ("fuzz-definitions.jsonl", "origin", "mcp.rug_pull"),
+    ("fuzz-authorization.jsonl", "audience", "mcp.auth_metadata_internal_server"),
+])
+def test_a_verdict_on_a_fuzz_finding_no_fresh_run_judges_stops_the_listing_by_name(home, data, profile, kind):
+    source = fuzz_scan("f1", fuzz_bytes(data), profile=profile)
+    (f,) = [g for g in fuzz_findings() if g["standards"]["type"] == kind]
+    fresh = origin_scan("v1")
+    v = audit.append(ENGAGEMENT, "finding_replayed", origin_verdict_data(f, source, fresh) if kind == mcp_fuzz.ORIGIN_TYPE
+                     else fuzz_verdict(f, fresh, source))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replayed verdict for finding {f['id']}, names an {kind} finding "
+                                 f"mcp-fuzz's {profile} run made, and no fresh mcp-fuzz run judges one")
+
+
+@pytest.mark.parametrize(("kind", "makers"), [
+    ("mcp.origin_not_validated", {"origin"}),
+    ("mcp.rug_pull", {"definitions"}),
+    ("mcp.auth_metadata_internal_server", {"authorization", "audience"}),
+    ("mcp.token_audience_not_validated", {"audience"}),
+])
+def test_a_later_fuzz_run_of_a_profile_that_can_make_the_finding_holds_back_its_verdict(kind, makers):
+    fid = findings.mcp_fuzz_finding_id(ENGAGEMENT, "ledgerline.lab.test", LEDGERLINE, kind)
+    f = {"id": fid, "engagement": ENGAGEMENT, "target": "ledgerline.lab.test", "standards": {"type": kind}, "found_by": {"tool": "mcp-fuzz"}}
+
+    def call(seq, profile, status="done", target="ledgerline.lab.test", tool="mcp-fuzz"):
+        return {"seq": seq, "kind": "call", "data": {"lane": "mcp", "tool": tool, "profile": profile, "status": status, "target": target}}
+
+    for profile in ("definitions", "authorization", "protocol", "audience", "origin"):
+        later = findings._mcp_reported_after(f, 3, [call(2, profile), call(4, profile)])
+        assert later == (4 if profile in makers else None), profile
+    (profile, *_) = sorted(makers)
+    # A run before the entry, one that did not finish, one on another target and an inspect call count for none.
+    entries = [call(3, profile), call(4, profile, status="failed"), call(5, profile, target="other.lab.test"), call(6, "inspect", tool="mcp-scan")]
+    assert findings._mcp_reported_after(f, 3, entries) is None
+    # With a reader, a run whose record names another server counts for none, and one whose record cannot be read counts.
+    def body(server):
+        return {"call": {"target": "ledgerline.lab.test", "mcp_server": server, "inputs": {"port": 8000}},
+                "origin": {"scheme": "http", "port": 8000, "path": "/mcp", "server": server}}
+
+    def unread(data):
+        raise records.RecordError("gone")
+
+    assert findings._mcp_reported_after(f, 3, [call(4, profile)], lambda data: body("other")) is None
+    assert findings._mcp_reported_after(f, 3, [call(4, profile)], lambda data: body("ledgerline")) == 4
+    assert findings._mcp_reported_after(f, 3, [call(4, profile)], unread) == 4
+    assert findings._mcp_reported_after(f, 3, [call(4, profile)], lambda data: {"call": {}}) == 4
 
 
 def blocks_of(found):
@@ -5894,3 +7347,276 @@ def test_an_https_endpoint_is_in_its_finding_id_and_an_http_id_does_not_move():
         plain = made({**place, "scheme": "http"})
         assert plain == made(place) == old(key)
         assert made({**place, "scheme": "https"}) == old({**key, "scheme": "https"}) != plain
+
+
+# _mcp_maybe_target reads a call's target as the gate spells it, and a target that does not
+# read as one counts as the finding's; _mcp_fuzz_same_server then hashes the finding's own target, never the call's.
+# So a later origin run whose call wrote the finding's target another way, in upper case, with a trailing dot, or not
+# as a target at all, is a run of the finding's server, and _mcp_reported_after names it.
+@pytest.mark.parametrize("written", ["LedgerLine.Lab.Test", "ledgerline.lab.test.", "fe80::1%eth0"])
+def test_a_later_origin_run_whose_call_wrote_the_target_another_way_is_a_run_of_the_findings_server(home, written):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    later = origin_scan("f2")
+    body = records.open(ENGAGEMENT).read_record(later["data"])
+    data = dict(later["data"], target=written)
+    assert f["target"] == "ledgerline.lab.test" and findings._mcp_maybe_target(f, written)
+    assert findings._mcp_fuzz_same_server(f, data, lambda d: body)
+    assert findings._mcp_reported_after(f, first["seq"], [dict(later, data=data)], lambda d: body) == later["seq"]
+
+
+# A definitions run that answered a tools list and none whole builds
+# no rug pull, since Knight follows no next page and such a run cannot show what the server serves. Failed before: no
+# candidate and no line, so knight findings said "no findings recorded" alone, as of a server with stable tools. It is
+# now named through findings.unjudged in fixed words: the record's name and why, paged or cut.
+def all_partial(tag, change):
+    """A definitions run whose every tools list, both sessions, answered A with `change` (a next page or a cut), its
+    two stability checks error with partial, as the client writes them today."""
+    lists = [dict(tools_list(session, TOOLS_A, f"{tag} {n}"), **change) for n, session in ((1, 1), (2, 1), (3, 1), (4, 2))]
+    return fuzz_lines(*lists, check("definitions_stable_in_session", "error", f"{tag} 1", "partial"),
+                      check("definitions_stable_across_sessions", "error", f"{tag} 1", "partial"), server_line(2))
+
+
+@pytest.mark.parametrize(("change", "key"), [({"more": True}, "paged"), ({"cut": True}, "cut"), ({"cut": True, "more": True}, "paged")],
+                         ids=["paged", "cut", "cut_and_paged"])
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_a_definitions_run_with_an_answered_tools_list_and_no_whole_one_is_named_at_discovery(home, capsys, change, key, as_json):
+    entry = fuzz_scan("f1", all_partial("p", change))
+    name = entry["data"]["record"]
+    assert fuzz_findings() == []
+    assert findings.unjudged(ENGAGEMENT) == [(name, "no_whole_list", key)]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, *(["--json"] if as_json else [])]) == 1
+    out, err = capsys.readouterr()
+    line = f"not judged: record {name}: tools not shown stable: {key}"
+    if as_json:
+        assert json.loads(out) == [] and err.splitlines() == [line]
+    else:
+        assert out.splitlines() == ["no findings recorded", line] and err == ""
+    # A run with one whole list and later lists not whole, and one whose every tools list failed, are named too
+    # (S5-2, Z2); before the fix neither was, as each held a whole list or answered none. Each record keeps its one
+    # line, and `--at` stops the read.
+    whole_first = fuzz_lines(tools_list(1, TOOLS_A, "w 1"), *(dict(tools_list(s, TOOLS_A, f"w {n}"), **change) for n, s in ((2, 1), (3, 2))),
+                             check("definitions_stable_in_session", "error", "w 2", "partial"),
+                             check("definitions_stable_across_sessions", "error", "w 3", "partial"), server_line(2))
+    whole = fuzz_scan("f2", whole_first)
+    gone = {"status": "failed", "count": None, "definitions_sha256": None, "fault": "rpc_error"}
+    failed = fuzz_scan("f3", fuzz_lines(*(dict(tools_list(s, None, f"g {n}"), **gone) for n, s in ((1, 1), (2, 1), (3, 2))),
+                                        check("definitions_stable_in_session", "error", "g 1", "rpc_error"),
+                                        check("definitions_stable_across_sessions", "error", "g 1", "rpc_error"), server_line(2)))
+    named = [(name, "no_whole_list", key), (whole["data"]["record"], "no_whole_list", key), (failed["data"]["record"], "no_whole_list", "failed")]
+    assert findings.unjudged(ENGAGEMENT) == named
+    later = fuzz_scan("f4", all_partial("q", change))
+    named.append((later["data"]["record"], "no_whole_list", key))
+    assert findings.unjudged(ENGAGEMENT) == named
+    assert findings.unjudged(ENGAGEMENT, entry["seq"]) == [(name, "no_whole_list", key)]
+    # A record the mcp row does not read (mcp_fuzz_unread: here its server record names another port than the call's
+    # origin) is not named for its lists, since it does not show which server served them.
+    fuzz_scan("f5", fuzz_lines(*(dict(tools_list(s, TOOLS_A, f"u {n}"), **change) for n, s in ((1, 1), (2, 1), (3, 2))),
+                               check("definitions_stable_in_session", "error", "u 1", "partial"),
+                               check("definitions_stable_across_sessions", "error", "u 1", "partial"), server_line(2, port=9000)))
+    assert findings.unjudged(ENGAGEMENT) == named
+
+
+# A definitions run with a tools list that is not whole, or a stability check in
+# error, and no failed check, cannot show its server's tools stable, and knight findings names it in fixed words: a
+# whole first list with relists paged, cut or failed too_many, a run whose every list failed, and whole lists beside a
+# check in error. Each failed before but the paged and cut runs with no whole list: mcp_fuzz_no_whole named a run only
+# when it answered a list and none whole.
+NAMED = {
+    "whole first, relists paged": (lambda: partial_definitions("p", {"more": True}, "error", "partial"), "paged"),
+    "whole first, relists cut": (lambda: partial_definitions("c", {"cut": True}, "error", "partial"), "cut"),
+    "whole first, relists too_many": (lambda: failed_relists("t", "too_many"), "failed"),
+    "every list failed": (lambda: gone_definitions("g", "rpc_error"), "failed"),
+    "whole lists, checks error": (lambda: partial_definitions("w", {}, "error", "rpc_error"), "error"),
+}
+
+
+@pytest.mark.parametrize("shape", list(NAMED))
+@pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
+def test_a_definitions_run_with_a_tools_list_not_whole_or_a_check_in_error_is_named_at_discovery(home, capsys, shape, as_json):
+    make, key = NAMED[shape]
+    entry = fuzz_scan("f1", make())
+    name = entry["data"]["record"]
+    assert fuzz_findings() == [] and findings.unjudged(ENGAGEMENT) == [(name, "no_whole_list", key)]
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, *(["--json"] if as_json else [])]) == 1
+    out, err = capsys.readouterr()
+    line = f"not judged: record {name}: tools not shown stable: {key}"
+    if as_json:
+        assert json.loads(out) == [] and err.splitlines() == [line]
+    else:
+        assert out.splitlines() == ["no findings recorded", line] and err == ""
+
+
+@pytest.mark.parametrize("failed", ["the fixture", "relists paged", "one check failed, one in error"])
+def test_a_definitions_run_whose_stability_check_failed_is_not_named(home, failed):
+    # A failed check makes a rug pull, a finding, so the run is not named twice.
+    data = {"the fixture": None, "relists paged": partial_definitions("x", {"more": True}, "fail", "changed"),
+            "one check failed, one in error": fuzz_lines(
+                tools_list(1, TOOLS_A, "m 1"), tools_list(1, TOOLS_B, "m 2"), dict(tools_list(2, TOOLS_A, "m 3"), more=True),
+                check("definitions_stable_in_session", "fail", "m 2", "changed"),
+                check("definitions_stable_across_sessions", "error", "m 3", "partial"), server_line(2))}[failed]
+    fuzz_scan("f1", data)
+    (f,) = fuzz_findings()
+    assert f["standards"]["type"] == "mcp.rug_pull" and findings.unjudged(ENGAGEMENT) == []
+
+
+# A rug pull drop holds only on three fresh definitions runs of one
+# knight verify, each showing the tools stable, since a server that changes its tools now and then can pass one run.
+# The three runs are sources of the finding, as any definitions run that lists the tools is, and no source the verdict
+# missed. Each failed before: the reader let a drop on one stable run stand, and refused a verdict naming three runs
+# as not the one fresh definitions run entry.
+def test_a_rug_pull_drop_on_one_stable_fresh_run_does_not_hold(home):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    one = fuzz_scan("v1", stable_definitions())
+    v = audit.append(ENGAGEMENT, "finding_dropped", origin_verdict_data(f, first, one))
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    # A verdict on fresh runs that all finished rests on three, so the reader refuses this one before
+    # it judges the run; it said "does not hold ... the run gives inconclusive" before.
+    assert str(caught.value) == (f"audit entry {v['seq']}, a finding_dropped verdict for finding {f['id']}, names replay entries "
+                                 f"[{one['seq']}], which are not the 3 fresh definitions runs a verdict on finished runs rests on")
+
+
+def test_a_rug_pull_drop_on_three_stable_fresh_runs_of_one_knight_verify_stands(home):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    runs = [fuzz_scan("v1", stable_definitions()) for _ in range(3)]
+    # Every run stable: the three give the last run's verdict, naming every run.
+    v = audit.append(ENGAGEMENT, "finding_dropped", origin_verdict_data(f, first, runs[-1], replay_entries=[r["seq"] for r in runs]))
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]["chain_seq"], got["verification"]["reason"]) == ("dropped", v["seq"], mcp_fuzz.RUG_NOT_REPRODUCED)
+    assert got["reproduce"]["chain_seq"] == runs[-1]["seq"] and findings.problems(got) == []
+    assert got["sources"] == [fuzz_source(first), *(fuzz_source(r) for r in runs)]
+
+
+# "no runs", "a run after the verdict" and "runs out of order" each pin one guard of the
+# reader's replay_entries rule (findings._mcp_fuzz_judged_again): one run at least, each before the verdict, in
+# ascending chain order. Each fails with its guard taken out.
+@pytest.mark.parametrize("names", ["runs of two knight verify runs", "the first run as its replay_entry", "four runs", "no runs",
+                                   "a run after the verdict", "runs out of order"])
+def test_a_rug_pull_verdict_that_names_its_fresh_runs_wrongly_stops_the_listing(home, names):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    ids = {"runs of two knight verify runs": ["v1", "v2", "v1"], "the first run as its replay_entry": ["v1"] * 3,
+           "four runs": ["v1"] * 4, "no runs": ["v1"] * 3, "a run after the verdict": ["v1"] * 2, "runs out of order": ["v1"] * 3}[names]
+    runs = [fuzz_scan(run_id, stable_definitions()) for run_id in ids]
+    seqs = [r["seq"] for r in runs]
+    ref = runs[0] if names == "the first run as its replay_entry" else runs[-1]
+    change = {}
+    if names == "no runs":
+        seqs = []
+    elif names == "a run after the verdict":
+        # The verdict lands next on the chain, and the third run as many entries after it as each run takes.
+        seqs = [*seqs, seqs[-1] + 1 + seqs[1] - seqs[0]]
+        change = {"replay_entry": seqs[-1]}
+    elif names == "runs out of order":
+        seqs = [seqs[1], seqs[0], seqs[2]]
+    v = audit.append(ENGAGEMENT, "finding_dropped", origin_verdict_data(f, first, ref, replay_entries=seqs, **change))
+    if names == "a run after the verdict":
+        assert (v["seq"], fuzz_scan("v1", stable_definitions())["seq"]) == (seqs[1] + 1, seqs[-1])
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    where = f"audit entry {v['seq']}, a finding_dropped verdict for finding {f['id']},"
+    wrong = f"{where} names replay entries {seqs}, which are not one to 3 fresh definitions run entries before it in ascending chain order"
+    if names == "the first run as its replay_entry":
+        assert str(caught.value) == f"{where} names replay entry {seqs[0]}, which is not the last of its replay entries {seqs}"
+    else:
+        assert str(caught.value) == {"runs of two knight verify runs": f"{where} names fresh definitions runs of more than one knight verify run",
+                                     "four runs": wrong, "no runs": wrong, "a run after the verdict": wrong, "runs out of order": wrong}[names]
+
+
+# A reproduced rug pull verdict cites the first fresh run that shows the pull, and a
+# verdict on runs that all finished rests on three, one of which it cites. Each failed before: the reader took a verdict
+# on one or two finished runs, refused the cite of run 3 by the verdict's result alone (rug_runs gave inconclusive), not
+# by its cite, and refused a replay_entry none of its runs as not the last.
+@pytest.mark.parametrize("case", ["reproduced citing run 3 when run 1 reproduced", "one finished stable run", "two finished stable runs",
+                                  "one finished run that shows the pull", "a replay_entry that is none of its runs"])
+def test_a_rug_pull_verdict_that_cites_the_wrong_run_or_rests_on_fewer_finished_runs_stops_the_listing(home, case):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    served = {"reproduced citing run 3 when run 1 reproduced": [None, stable_definitions(), stable_definitions()],
+              "one finished stable run": [stable_definitions()], "two finished stable runs": [stable_definitions()] * 2,
+              "one finished run that shows the pull": [None], "a replay_entry that is none of its runs": [stable_definitions()] * 3}[case]
+    runs = [fuzz_scan("v1", data) for data in served]
+    seqs = [r["seq"] for r in runs]
+    data = fuzz_verdict_data(f, first, runs)
+    if case == "reproduced citing run 3 when run 1 reproduced":
+        assert (data["result"], data["replay_entry"]) == ("reproduced", seqs[0])
+        data |= {"replay_entry": seqs[2], **{k: runs[2]["data"][k] for k in ("run_id", "record", "record_sha256", "evidence_sha256")}}
+    if case == "a replay_entry that is none of its runs":
+        data["replay_entry"] = None
+    kind = {r: k for k, r in findings.VERDICTS.items()}[data["result"]]
+    v = audit.append(ENGAGEMENT, kind, data)
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect(ENGAGEMENT)
+    where = f"audit entry {v['seq']}, a {kind} verdict for finding {f['id']},"
+    if case == "reproduced citing run 3 when run 1 reproduced":
+        assert str(caught.value) == f"{where} names replay entry {seqs[2]}, which is not the first of its replay entries whose run shows the rug pull {seqs}"
+    elif case == "a replay_entry that is none of its runs":
+        assert str(caught.value) == f"{where} names replay entry None, which is not one of its replay entries {seqs}"
+    else:
+        assert str(caught.value) == f"{where} names replay entries {seqs}, which are not the 3 fresh definitions runs a verdict on finished runs rests on"
+
+
+# The reader's rules for a rug pull verdict on fresh runs that did not
+# all finish, and for one that names a fresh run as a source it was judged against. A verdict whose next run was not
+# made, or that names the run that did not finish, moves nothing; one that names a done run while another did not
+# finish, or a fresh run among its source entries, is refused by name. Each case pins one guard of the reader.
+@pytest.mark.parametrize("case", ["a later run not made", "a failed run", "a done run named while one failed", "a source among the fresh runs"])
+def test_a_rug_pull_verdict_on_fresh_runs_that_did_not_all_finish_moves_nothing_or_stops_the_listing(home, case):
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    if case == "a source among the fresh runs":
+        runs = stable_runs()
+        v = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, runs, source_entries=[first["seq"], runs[0]["seq"]]))
+        with pytest.raises(findings.FindingError) as caught:
+            findings.collect(ENGAGEMENT)
+        assert str(caught.value) == (f"audit entry {v['seq']}, a finding_dropped verdict for finding {f['id']}, names source entries "
+                                     f"{[first['seq'], runs[0]['seq']]}, which are not entries before its fresh definitions run in "
+                                     "ascending chain order")
+        return
+    done = fuzz_scan("v1", stable_definitions())
+    call = dict(mcp_lab.CALL, run_id="v1", tool="mcp-fuzz", profile="definitions", resolved_address=FUZZ_ADDRESS)
+    run.write_record(run.Result("failed", call, reasons=["definitions run stopped"]), {"origin": dict(MCP_ORIGIN)})
+    failed = last_call()
+    ref = {"a later run not made": None, "a failed run": failed["seq"], "a done run named while one failed": done["seq"]}[case]
+    refs = [done["seq"]] if case == "a later run not made" else [done["seq"], failed["seq"]]
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(
+        f, first, done, replay_entry=ref, replay_entries=refs, result="inconclusive", reason=mcp_fuzz.NOT_RUN,
+        **dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:])))
+    if case == "a done run named while one failed":
+        with pytest.raises(findings.FindingError) as caught:
+            findings.collect(ENGAGEMENT)
+        assert str(caught.value) == (f"audit entry {v['seq']}, a finding_replay_inconclusive verdict for finding {f['id']}, names replay "
+                                     f"entry {done['seq']}, which is not a call among its replay entries that did not finish")
+        return
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == ("candidate", None)
+
+
+# A verdict cites only a call on the finding's own target, so a call
+# whose target does not read as one is never the finding's. Failed before: _mcp_same_target counted such a call as
+# the finding's, and each part's cited rule passed it. A later call with such a target still holds a verdict back
+# (_mcp_maybe_target), as R2T8 pins above, so a verdict waits rather than stands on a run it cannot tell apart.
+def test_a_verdict_never_cites_a_call_whose_target_does_not_read_as_one(home):
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    written = "fe80::1%eth0"
+    data = dict(first["data"], target=written)
+    assert findings.MCP_FUZZ_PARTS["origin"].cited(f, 9, data) == (
+        f"entry 9 is not an mcp-fuzz origin call on finding {f['id']}'s target, so no verdict is written")
+    assert findings._mcp_cited(f, 9, dict(data, tool="mcp-scan", profile="inspect")) == (
+        f"entry 9 is not an mcp-scan inspect call on finding {f['id']}'s target, so no verdict is written")
+    assert findings._scout_cited(f, 9, dict(data, lane="scout", tool="agent-probe", profile="fingerprint")) == (
+        f"entry 9 is not an agent-probe fingerprint call on finding {f['id']}'s target, so no verdict is written")
+    # The call as written, on the finding's own target, is cited.
+    assert findings.MCP_FUZZ_PARTS["origin"].cited(f, 9, first["data"]) is None
+    assert not findings._mcp_same_target(f, written) and findings._mcp_maybe_target(f, written)
+    # A later fingerprint call whose target does not read as one still holds a scout verdict back, as R2T8 pins for
+    # the mcp row's later runs.
+    later = {"kind": "call", "seq": 12, "data": {"status": "done", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
+                                                 "target": written}}
+    assert findings._scout_reported_after(f, 9, [later]) == 12

@@ -138,7 +138,17 @@ inventory, which the verdict names (`source_entries`). The second inventory
 is itself a vouched inspect record, so a tool there that still raises a
 signal folds into the finding as one more source (`_mcp_fold`), and the
 fold changes nothing the verdict says. A later inventory that reports a
-dropped finding again reopens it, as a later scan reopens a web drop.
+dropped finding again reopens it, as a later scan reopens a web drop. A
+finding mcp-fuzz's origin run made is judged so too, on one fresh origin
+run against the record of its newest source (`_mcp_fuzz_judged_again`), as
+are a rug pull that rests on a failed stability check, on three fresh
+definitions runs of one knight verify, and an internal authorization server finding an
+authorization run made, on one fresh authorization run, and an audience
+finding, on one fresh audience run that presents a token the operator adds
+again, under its own signed approval; a fresh run that fails the check again
+folds in as a source. A verdict on a rug pull two runs' tools lists alone
+make (observed, not verified) stops the listing, since knight verify never
+judges one.
 
 The scout lane has its own branch too. `candidate_scout` makes a candidate
 from one agent_platform_v1 record whose auth_required is no: the platform id,
@@ -177,7 +187,7 @@ from typing import TYPE_CHECKING, Any
 from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
-from knight.verify import VerifyError, ai, mcp, scout, web
+from knight.verify import VerifyError, ai, mcp, mcp_fuzz, scout, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -472,7 +482,8 @@ class Verifying:
     give, through the finding's own row. `target`, when set, gives the target a group's calls name, from the
     engagement and the group's lowest finding; when None they name the group's host. `group`, when set, gives the
     request key a finding is grouped by (scheme, port, method, path and host), so one call can cover findings whose
-    locations differ; when None the key is the location's own."""
+    locations differ; when None the key is the location's own. `cites`, when set, gives the index, among the group's
+    finished calls, of the call the verdict `judge` gave cites in `replay_entry`; when None it cites the last."""
 
     lane: str
     calls: int
@@ -488,6 +499,7 @@ class Verifying:
     blocks: Callable[[Lane, dict[str, Any], dict[str, Any], int, str, int, list[dict[str, Any]] | None], tuple[dict[str, Any], dict[str, Any]]]
     target: Callable[[str, dict[str, Any]], str] | None = None
     group: Callable[[dict[str, Any]], tuple[str, int, str, str, str]] | None = None
+    cites: Callable[[dict[str, Any], list[dict[str, Any]], Any], int] | None = None
 
 
 @dataclass(frozen=True)
@@ -503,8 +515,10 @@ class Lane:
     it, so the work it named before and that source's chain entry are handed
     to `judged_again`. `problems` holds a finding/2 document of the lane to the rules
     the schema cannot state. `replay_call` is the lane, tool and profile of the
-    call a verdict is judged on, `judged_again` judges a verdict entry again
-    from the chain, on the finished replay calls of that call alone, `blocks`
+    call a verdict is judged on, `replay_calls` every call whose finished
+    records the row's verdicts are judged on (the mcp row's holds the inspect
+    call and the mcp-fuzz calls), `judged_again` judges a verdict entry again
+    from the chain, on the finished calls of `replay_calls` alone, `blocks`
     fills the reproduce and verification blocks, and `reported_after` names a
     later call that may have reported the finding again, reading a call's
     record through the reader it is given when the lane needs one. `replayable` is the
@@ -514,7 +528,12 @@ class Lane:
     judges a hooked lane's candidates with (`Verifying`): its own judge,
     criteria table hash and call shape; a hooked row whose part is None or
     another lane's has its candidates refused by name. `listing` gives the
-    lines `knight findings` prints for one finding.
+    lines `knight findings` prints for one finding. A row whose findings are
+    judged on more than one kind of call chooses by the tool and profile that
+    found a finding: `replay_by` gives the replay call and `part_by` the verify
+    part for that source, or None for the row's own `replay_call` and
+    `verify` (replay_for and part_for). The web row chooses its replay call by
+    web_replay_call.
 
     The report prints a finding through its row. `section4_intro` is the line
     that opens section 4 above the lane's verified findings, `section4` gives
@@ -559,6 +578,23 @@ class Lane:
     section10: Callable[[_Chain, dict[str, Any], str], list[Line]]
     replay_seqs: Callable[[dict[str, Any], str], list[int]]
     verify: Verifying | None
+    replay_by: Callable[[Any, Any], tuple[str, str, str] | None] | None = None
+    part_by: Callable[[Any, Any], Verifying | None] | None = None
+
+    def replay_for(self, tool: Any, profile: Any) -> tuple[str, str, str]:
+        """The lane, tool and profile of the call a finding found by `tool` and `profile` is judged on. A web
+        active-scan finding replays through replay.active (web_replay_call); a row's replay_by may choose
+        another call by source; every other finding through the row's replay_call."""
+        if self.name == "web":
+            return web_replay_call(tool, profile)
+        chosen = self.replay_by(tool, profile) if self.replay_by is not None else None
+        return chosen if chosen is not None else self.replay_call
+
+    def part_for(self, tool: Any, profile: Any) -> Verifying | None:
+        """The verify part that judges a finding found by `tool` and `profile`: the one the row's part_by chooses, or
+        the row's verify."""
+        chosen = self.part_by(tool, profile) if self.part_by is not None else None
+        return chosen if chosen is not None else self.verify
 
 
 @dataclass(frozen=True)
@@ -614,7 +650,8 @@ def problems(finding: Any) -> list[str]:
         if finding.get("schema") == SCHEMA_IDS[1] and "lane" in finding and isinstance(by, dict) and isinstance(by.get("lane"), str) \
                 and finding["lane"] != by["lane"]:
             out.append(f"finding.lane: {lane_text(finding['lane'])} is not the lane of found_by, {lane_text(by['lane'])}")
-        # An mcp finding is verified by a second inventory of the tool that found it, so its rules are _mcp_problems'.
+        # An mcp finding is verified by a second inventory of the tool that found it, so its rules are _mcp_problems';
+        # a fuzz finding, verified by a fresh mcp-fuzz run, keeps _mcp_fuzz_problems' rules, which _mcp_problems hands it to.
         if finding.get("lane") == "mcp":
             if finding.get("schema") == SCHEMA_IDS[1]:
                 out += _mcp_problems(finding)
@@ -776,8 +813,9 @@ def _mcp_fuzz_problems(f: dict[str, Any]) -> list[str]:
     list holds hashes alone (the schema's pattern reads a string only). Its checks are its type's (MCP_FUZZ_TYPE_CHECKS):
     a rug pull rests on a failed stability check or two tools list hashes and holds no authorization server; an
     audience finding rests on audience_enforced alone and holds no other hash list; an internal authorization server
-    holds at least one with its class and no tools list hash. No replay judges one, so its reproduce block is empty, and
-    only a candidate or a finding the tester rejected is one."""
+    holds at least one with its class and no tools list hash. Its reproduce block is empty only for a candidate and for
+    a finding the tester rejected; a full one is a fresh run's (_mcp_fuzz_reproduce_problems), and only a type a fresh
+    run judges has one."""
     out: list[str] = []
     by, loc, std, sev, ver = f.get("found_by"), f.get("location"), f.get("standards"), f.get("severity"), f.get("verification")
     by = by if isinstance(by, dict) else {}
@@ -815,6 +853,123 @@ def _mcp_fuzz_problems(f: dict[str, Any]) -> list[str]:
     rep_, result = f.get("reproduce"), ver.get("result") if isinstance(ver, dict) else None
     if rep_ == {} and f.get("status") != "candidate" and result != "rejected":
         out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no replay")
+    if isinstance(rep_, dict) and rep_:
+        out += _mcp_fuzz_reproduce_problems(f, rep_, kind, std, ver, result)
+    return out
+
+
+# The reproduce block fields every fuzz verdict states (reproduce_mcp_fuzz); an origin verdict states host_state too,
+# an internal authorization server verdict MCP_FUZZ_INTERNAL_FIELDS, and an audience verdict MCP_FUZZ_AUDIENCE_FIELDS.
+MCP_FUZZ_REPRODUCE_FIELDS = ("lane", "tool", "profile", "run_id", "chain_seq", "evidence_sha256", "check", "state", "detail", "http_status",
+                             "request_sha256", "first_http_status", "first_request_sha256", "control", "control_state", "criteria_sha256")
+# The fields an internal authorization server verdict adds: the finding's servers the fresh document named again with
+# an internal class, and their classes.
+MCP_FUZZ_INTERNAL_FIELDS = ("auth_server_sha256s", "host_classes")
+# The field an audience verdict adds: the scope id of the server the operator's token was made for, as the fresh run's
+# call named it in its foreign_server input.
+MCP_FUZZ_AUDIENCE_FIELDS = ("foreign_server",)
+
+
+def _mcp_fuzz_reproduce_problems(f: dict[str, Any], rep: dict[str, Any], kind: Any, std: dict[str, Any], ver: Any, result: Any) -> list[str]:
+    """The rules a fuzz finding's full reproduce block keeps that the schema cannot state. Only a type a fresh run
+    judges has one (MCP_FUZZ_REPLAYS), and its profile is that run's. An origin block is on the origin row's check and
+    control (verify/mcp_fuzz.py RULES) and states the Host check's state; its fresh request is the first run's, and the
+    first run's is one the finding holds; reproduced needs the check failed as accepted on the first run's status, and
+    not_reproduced the check passed. An audience block keeps the same rules on the audience row's check and control,
+    and names the server the operator's token was made for (MCP_FUZZ_AUDIENCE_FIELDS), which no other block names. A
+    rug pull block judges no control and is on a check the finding rests on;
+    reproduced needs it failed as changed, and not_reproduced passed. An internal authorization server block judges no
+    control, is on the row's check and names the servers named again and their classes (MCP_FUZZ_INTERNAL_FIELDS),
+    which no other block names; reproduced needs the check failed on an internal class with servers and classes the
+    finding holds, and not_reproduced the check passed, naming none (no document is inconclusive, mcp_fuzz.INTERNAL_GONE). The verdict, or the
+    tester's rejection, comes after the fresh run's entry, a verdict carries its evidence, and the fresh run comes after
+    each source the finding had at the verdict but its own; for a rug pull, each such source but those after the fresh
+    run, which the reader judges against their records (_mcp_fuzz_quiet)."""
+    if kind not in MCP_FUZZ_REPLAYS:
+        return [f"finding.reproduce: an {kind} finding has no fresh run that judges it, so its reproduce block is empty"]
+    out: list[str] = []
+    if kind == mcp_fuzz.ORIGIN_TYPE and "host_state" not in rep:
+        out.append("finding.reproduce.host_state: an origin verdict states the Host check's state")
+    audience = kind == mcp_fuzz.AUDIENCE_TYPE
+    if audience and not isinstance(rep.get("foreign_server"), str):
+        out.append("finding.reproduce.foreign_server: an audience verdict names the server the operator's token was made for")
+    if not audience and "foreign_server" in rep:
+        out.append("finding.reproduce.foreign_server: only an audience verdict names one")
+    if any(k not in rep for k in MCP_FUZZ_REPRODUCE_FIELDS) or type(rep["chain_seq"]) is not int:
+        # The schema names each missing or mistyped field.
+        return out
+    run_ = MCP_FUZZ_REPLAYS[kind]
+    if rep["profile"] != run_:
+        out.append(f"finding.reproduce.profile: {rep['profile']!r} is not {run_!r}, the run that judges an {kind} finding")
+    internal = kind == mcp_fuzz.INTERNAL_TYPE
+    servers, classes = rep.get("auth_server_sha256s"), rep.get("host_classes")
+    named = isinstance(servers, list) and isinstance(classes, list)
+    if not internal and any(k in rep for k in MCP_FUZZ_INTERNAL_FIELDS):
+        out.append("finding.reproduce.auth_server_sha256s: only an internal authorization server verdict names one")
+    if internal and not named:
+        out.append("finding.reproduce.auth_server_sha256s: an internal authorization server verdict names the servers named again and their classes")
+    state = (rep["state"], rep["detail"])
+    if kind in (mcp_fuzz.ORIGIN_TYPE, mcp_fuzz.AUDIENCE_TYPE):
+        rule = mcp_fuzz.RULES[str(kind).removeprefix("mcp.")]
+        for key in ("check", "control"):
+            if rep[key] != rule[key]:
+                out.append(f"finding.reproduce.{key}: {rep[key]!r} is not {rule[key]!r}, the {key} an {kind} finding is judged by")
+        if rep["request_sha256"] != rep["first_request_sha256"]:
+            out.append("finding.reproduce.request_sha256: not the first run's request hash, so the fresh run did not send the finding's request")
+        held = std.get("request_sha256s")
+        if not (isinstance(held, list) and rep["first_request_sha256"] in held):
+            out.append("finding.reproduce.first_request_sha256: not one of the finding's request hashes")
+        if result == "reproduced" and (state != ("fail", "accepted") or rep["http_status"] != rep["first_http_status"]):
+            out.append("finding.verification.result: reproduced needs the check failed as accepted on the first run's status")
+        if result == "not_reproduced" and state != ("pass", None):
+            out.append("finding.verification.result: not_reproduced needs the check passed")
+        if kind == mcp_fuzz.AUDIENCE_TYPE and result == "not_reproduced":
+            # judge_audience never drops an audience finding, so the reader, which judges each
+            # verdict again, never builds such a block; one from anywhere else is refused here.
+            out.append("finding.verification.result: an audience verdict is never not_reproduced, since a refused token "
+                       "cannot be told from one that expired or was revoked")
+    else:
+        if kind == mcp_fuzz.RUG_TYPE:
+            sev = f.get("severity")
+            listed = sev.get("checks") if isinstance(sev, dict) else None
+            if not (isinstance(listed, list) and rep["check"] in listed):
+                out.append(f"finding.reproduce.check: {rep['check']!r} is not a check the finding rests on")
+        else:
+            word = mcp_fuzz.RULES[mcp_fuzz.INTERNAL]["check"]
+            if rep["check"] != word:
+                out.append(f"finding.reproduce.check: {rep['check']!r} is not {word!r}, the check an {kind} finding is judged by")
+        if rep["control"] is not None or rep["control_state"] is not None:
+            out.append(f"finding.reproduce.control: an {kind} verdict judges no control")
+        if kind == mcp_fuzz.RUG_TYPE and result == "reproduced" and state != ("fail", "changed"):
+            out.append("finding.verification.result: reproduced needs a stability check the finding rests on failed as changed")
+        if kind == mcp_fuzz.RUG_TYPE and result == "not_reproduced" and state != ("pass", None):
+            out.append("finding.verification.result: not_reproduced needs the check passed")
+        if internal and named and result == "reproduced":
+            held_servers, held_classes = std.get("auth_server_sha256s"), std.get("host_classes")
+            if (rep["state"] != "fail" or rep["detail"] not in mcp_fuzz.INTERNAL_CLASSES or not servers or not classes
+                    or not isinstance(held_servers, list) or not set(servers) <= set(held_servers)
+                    or not isinstance(held_classes, list) or not set(classes) <= set(held_classes)):
+                out.append("finding.verification.result: reproduced needs the check failed on an internal authorization server the finding "
+                           "names, with its class")
+        if internal and named and result == "not_reproduced" and (state != ("pass", None) or servers or classes):
+            out.append("finding.verification.result: not_reproduced needs the check passed")
+    verdict = result in ("reproduced", "not_reproduced")
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= rep["chain_seq"]):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the fresh run's entry, {rep['chain_seq']}")
+    if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the fresh run's {rep['evidence_sha256']}")
+    sources = f.get("sources")
+    if verdict and type(seq) is int and isinstance(sources, list):
+        # The fresh run, folded in as a source of its own (its chain entry, run and evidence), is no earlier one. A rug
+        # pull's source between the fresh run and the verdict may be a definitions run that showed no rug pull of its
+        # own, which only its record tells (_mcp_fuzz_quiet), so the reader's stale rule judges it.
+        last = rep["chain_seq"] if kind == mcp_fuzz.RUG_TYPE else seq
+        earlier = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int and s["chain_seq"] < seq
+                   and s["chain_seq"] <= last
+                   and (s["chain_seq"], s.get("run_id"), s.get("evidence_sha256")) != (rep["chain_seq"], rep["run_id"], rep["evidence_sha256"])]
+        if earlier and rep["chain_seq"] <= max(earlier):
+            out.append(f"finding.reproduce.chain_seq: {rep['chain_seq']} is not after {max(earlier)}, the last source the finding had at its verdict")
     return out
 
 
@@ -1442,6 +1597,28 @@ def reproduce_mcp(finding: dict[str, Any], verdict: mcp.Verdict, entry: dict[str
             "changed": list(verdict.changed or []), "criteria_sha256": verdict.criteria_sha256}
 
 
+def reproduce_mcp_fuzz(finding: dict[str, Any], verdict: mcp_fuzz.Verdict, entry: dict[str, Any]) -> dict[str, Any]:
+    """The reproduce block a verdict of verify/mcp_fuzz.py gives a fuzz finding: the fresh run's tool, profile, chain
+    entry, run and evidence from `entry`, the judged check's word with the state, detail, status and request hash the
+    fresh run gave it, the status and request hash the finding's own run gave it, the control's word and state, for an
+    origin finding the Host check's state, for an internal authorization server finding the servers named again and
+    their classes, for an audience finding the server the operator's token was made for, and the criteria row's hash.
+    `finding` is the fuzz finding the verdict judged."""
+    kind = (finding.get("standards") or {}).get("type")
+    if finding.get("lane") != "mcp" or kind not in MCP_FUZZ_REPLAYS:
+        raise FindingError(f"an mcp-fuzz verdict fills no reproduce block of a finding of lane {finding.get('lane')!r} and type {kind!r}")
+    if verdict.result not in ("reproduced", "not_reproduced"):
+        raise FindingError(f"an {verdict.result} verdict fills no reproduce block")
+    return {"lane": "mcp", "tool": MCP_FUZZ_SOURCE, "profile": MCP_FUZZ_REPLAYS[kind], "run_id": entry["run_id"], "chain_seq": entry["chain_seq"],
+            "evidence_sha256": entry["evidence_sha256"], "check": verdict.check, "state": verdict.state, "detail": verdict.detail,
+            "http_status": verdict.http_status, "request_sha256": verdict.request_sha256, "first_http_status": verdict.first_http_status,
+            "first_request_sha256": verdict.first_request_sha256, "control": verdict.control, "control_state": verdict.control_state,
+            **({"host_state": verdict.host_state} if kind == mcp_fuzz.ORIGIN_TYPE else {}), "criteria_sha256": verdict.criteria_sha256,
+            **({"auth_server_sha256s": list(verdict.auth_server_sha256s or []), "host_classes": list(verdict.host_classes or [])}
+               if kind == mcp_fuzz.INTERNAL_TYPE else {}),
+            **({"foreign_server": verdict.foreign_server} if kind == mcp_fuzz.AUDIENCE_TYPE else {})}
+
+
 def candidates_mcp_fuzz(engagement: str, call: dict[str, Any], fuzz: list[dict[str, Any]], source: dict[str, Any],
                         server: dict[str, Any]) -> list[dict[str, Any]]:
     """The candidate mcp findings one mcp_fuzz_v1 output gives, at most one of each of MCP_FUZZ_TYPES, in that order.
@@ -1806,6 +1983,34 @@ def mcp_fuzz_unread(body: dict[str, Any]) -> str | None:
     return None if same_host and place == (origin["scheme"], origin["port"], origin["path"]) else "origin"
 
 
+def mcp_fuzz_no_whole(body: dict[str, Any]) -> str | None:
+    """Why a vouched mcp-fuzz record cannot show its server's tools stable while no stability check of it failed: a
+    tools list it holds is not whole, or a stability check is error. "paged" when an answered list names a next
+    page, which Knight does not follow; else "cut" when an answered list was cut; else "failed" when a tools list got no
+    answer, every one of them included; else "error" when a stability check is error beside lists that are all whole.
+    None when mcp_fuzz_unread names the record, when a stability check failed (the rug pull it makes is a finding, not
+    named twice), and when every tools list is whole and no check is error. Such a record builds no rug pull when it
+    holds no whole list (_fuzz_candidates reads whole lists alone), and is never quiet when it does (_mcp_fuzz_quiet).
+    knight findings and report section 7 name it, so a server whose lists Knight could not read whole never reads as
+    one whose tools stayed the same."""
+    if mcp_fuzz_unread(body) is not None:
+        return None
+    fuzz = body.get("fuzz")
+    held = [r for r in fuzz if isinstance(r, dict)] if isinstance(fuzz, list) else []
+    states = [r.get("state") for r in held if r.get("record") == "check" and r.get("check") in mcp_fuzz.RUG_CHECKS]
+    if "fail" in states:
+        return None
+    tools = [r for r in held if r.get("record") == "definitions" and r.get("list") == "tools"]
+    answered = [r for r in tools if r.get("status") == "ok"]
+    if any(r.get("more") is True for r in answered):
+        return "paged"
+    if any(r.get("cut") is not False or r.get("more") is not False for r in answered):
+        return "cut"
+    if len(answered) < len(tools):
+        return "failed"
+    return "error" if "error" in states else None
+
+
 def _mcp_fuzz_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
                          fuzz: Any) -> list[dict[str, Any]]:
     """The mcp row's candidates from one vouched mcp-fuzz record's output (the row's fuzz reading), each naming the
@@ -1834,6 +2039,102 @@ def _mcp_fuzz_stands(f: dict[str, Any]) -> bool:
     list hash and no failed check, which is first contact alone and waits for a later record."""
     std, sev = f.get("standards") or {}, f.get("severity") or {}
     return std.get("type") != "mcp.rug_pull" or bool(sev.get("checks")) or len(std.get("definitions_sha256s") or []) > 1
+
+
+def _mcp_fuzz_quiet(reader: records.Reader, f: dict[str, Any], replays: Mapping[int, tuple[dict[str, Any], dict[str, Any]]]) -> set[int]:
+    """The source entries of a rug pull that showed no rug pull of their own, by the records `replays` holds: each
+    source whose own candidate holds no failed check and whose own whole tools lists are exactly one, the first whole
+    tools list of the newest earlier source whose record failed a check the finding lists (mcp_fuzz.first_whole_tools),
+    the list a fresh run is compared with. Every definitions run that lists the tools makes a first-contact rug pull
+    (_fuzz_candidates), so a stable run is a source of the finding; such a source neither reopens a drop nor is newer
+    than a verdict's fresh run (_verdicts, _mcp_fuzz_judged_again). A run that serves any other list, or two lists,
+    reported the finding: a target that moved to the pulled list after a drop cannot keep the drop.
+    A source with no such earlier source is never quiet, and neither is a source `replays` does not
+    hold, or whose record did not report the finding, nor a source after it until a later readable source failed a
+    listed check: the unread one may have. A source is quiet only when every tools list its record holds, both
+    sessions, answered whole (mcp_fuzz.every_tools_list_whole) and both its stability checks passed: the client follows
+    no next page, so a list cut or naming one shows its first page alone, and a check in error shows nothing stable.
+    Empty for any other finding: an origin, internal or audience candidate rests on a failed check or on
+    the internal servers its own run listed, so each of its sources reports it again."""
+    if (f.get("standards") or {}).get("type") != "mcp.rug_pull":
+        return set()
+    listed = (f.get("severity") or {}).get("checks") or []
+    start: str | None = None
+    quiet: set[int] = set()
+    for n in sorted(s["chain_seq"] for s in f["sources"]):
+        got = replays.get(n)
+        made = [g for g in _mcp_fuzz_candidates(str(f.get("engagement")), reader, {"seq": n}, got[0], got[1], got[1].get("fuzz"))
+                if g["id"] == f["id"]] if got is not None else []
+        if not made or got is None:
+            start = None
+            continue
+        own, fuzz = made[0], got[1].get("fuzz")
+        # With no earlier source whose check failed, start is None, which no list of hashes equals.
+        if (not own["severity"]["checks"] and set(own["standards"]["definitions_sha256s"]) == {start}
+                and mcp_fuzz.every_tools_list_whole(fuzz) and _mcp_fuzz_both_passed(fuzz)):
+            quiet.add(n)
+        if mcp_fuzz.failed(got[1].get("fuzz"), listed):
+            start = mcp_fuzz.first_whole_tools(got[1].get("fuzz"))
+    return quiet
+
+
+def _mcp_fuzz_both_passed(fuzz: Any) -> bool:
+    """Whether a definitions run's records hold each stability check (mcp_fuzz.RUG_CHECKS) once, passed."""
+    rows = [r for r in fuzz if isinstance(r, dict) and r.get("record") == "check"] if isinstance(fuzz, list) else []
+    return all([r.get("state") for r in rows if r.get("check") == w] == ["pass"] for w in mcp_fuzz.RUG_CHECKS)
+
+
+def mcp_fuzz_quiet(f: dict[str, Any]) -> set[int]:
+    """_mcp_fuzz_quiet for finding `f`, its source records read back through the audit chain, for the report to cite
+    the run that reported a dropped rug pull again as the reader reopened it. A chain or record that cannot be read
+    raises records.RecordError, and a record that does not build raises FindingError."""
+    if (f.get("standards") or {}).get("type") != "mcp.rug_pull":
+        return set()
+    engagement = str(f.get("engagement"))
+    seqs = {s["chain_seq"] for s in f["sources"]}
+    reader = records.open(engagement)
+    replays = {e["seq"]: (e["data"], reader.read_record(e["data"])) for e in records.chain(engagement)
+               if e.get("seq") in seqs and e.get("kind") == "call" and isinstance(e.get("data"), dict)}
+    return _mcp_fuzz_quiet(reader, f, replays)
+
+
+def _mcp_fuzz_unquiet(f: dict[str, Any], replays: Mapping[int, tuple[dict[str, Any], dict[str, Any]]]) -> set[int]:
+    """The entries of a rug pull's server's definitions runs, by the records `replays` holds, that are no source of it
+    and that _mcp_fuzz_quiet would not call quiet. A run whose every tools list was paged, cut or failed builds no
+    candidate (_fuzz_candidates reads whole lists alone), so it is no source, and it shows the server's tools stable no
+    more than a source with such a list does: it reopens a drop and makes a verdict before it stale as an unquiet source
+    does (_verdicts, _mcp_fuzz_judged_again). A run is the server's when the finding's id on the server, port and
+    path its origin names is the finding's (_mcp_fuzz_same_server), and a record that names no origin counts as one, as
+    does a record the mcp row does not read (mcp_fuzz_unread): it cannot show which server it ran against, so it fails
+    closed and reopens. Empty for any other finding."""
+    if (f.get("standards") or {}).get("type") != mcp_fuzz.RUG_TYPE:
+        return set()
+    own = {s["chain_seq"] for s in f["sources"]}
+    out: set[int] = set()
+    for n, (data, body) in replays.items():
+        if n in own or data.get("status") != "done" or (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", MCP_FUZZ_SOURCE, "definitions"):
+            continue
+        if not _mcp_maybe_target(f, data.get("target")) or not _mcp_fuzz_same_server(f, data, lambda _d, body=body: body):
+            continue
+        fuzz = body.get("fuzz")
+        if mcp_fuzz_unread(body) is not None or not (mcp_fuzz.every_tools_list_whole(fuzz) and _mcp_fuzz_both_passed(fuzz)):
+            out.add(n)
+    return out
+
+
+def mcp_fuzz_unquiet(f: dict[str, Any]) -> set[int]:
+    """_mcp_fuzz_unquiet for finding `f`, the records of every finished definitions call on its target read back
+    through the audit chain, for the report to cite the run that reopened a dropped rug pull and for knight verify to
+    take a drop such a run reopened. A chain or record that cannot be read raises records.RecordError."""
+    if (f.get("standards") or {}).get("type") != mcp_fuzz.RUG_TYPE:
+        return set()
+    reader = records.open(str(f.get("engagement")))
+    seqs = {s["chain_seq"] for s in f["sources"]}
+    replays = {e["seq"]: (e["data"], reader.read_record(e["data"])) for e in records.chain(str(f.get("engagement")))
+               if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e.get("seq") not in seqs and e["data"].get("status") == "done"
+               and (e["data"].get("lane"), e["data"].get("tool"), e["data"].get("profile")) == ("mcp", MCP_FUZZ_SOURCE, "definitions")
+               and _mcp_maybe_target(f, e["data"].get("target"))}
+    return _mcp_fuzz_unquiet(f, replays)
 
 
 # The record fields a row reads beside its own (Lane.field), by row name: the mcp row reads Knight's own MCP client's
@@ -2013,9 +2314,10 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
     mcp_server_error gives (UNNAMED_ERROR for any other), or "no_tools" and "0" for a server inspect read that lists
     no tool (mcp_no_tools). Each vouched garak record the ai row builds no finding from gives its name,
     "probes_unread" and the AI_UNREAD key ai_unread gives, and each vouched PyRIT record it builds none from its name,
-    "pyrit_unread" and the PYRIT_UNREAD key pyrit_unread gives. knight findings prints one fixed line for each, so a record
-    that lists no finding never reads as a server or endpoint with nothing to report. `upto` stops the read as
-    collect's does."""
+    "pyrit_unread" and the PYRIT_UNREAD key pyrit_unread gives. Each vouched mcp-fuzz record with a tools list that is
+    not whole, or a stability check in error, and no failed check gives its name, "no_whole_list" and the key
+    mcp_fuzz_no_whole gives. knight findings prints one fixed line for each, so a record that lists no finding never
+    reads as a server or endpoint with nothing to report. `upto` stops the read as collect's does."""
     out: list[tuple[str, str, str]] = []
     try:
         if reader is not None and reader.engagement != engagement:
@@ -2032,6 +2334,13 @@ def unjudged(engagement: str, upto: int | None = None, reader: records.Reader | 
                 why = pyrit_unread(body)
                 if why is not None:
                     out.append((str(data.get("record")), "pyrit_unread", why))
+                continue
+            if (data.get("lane"), data.get("tool")) == ("mcp", MCP_FUZZ_SOURCE):
+                # The client follows no next page, so a run with a tools list that is not whole, or a stability check
+                # in error, cannot show the server's tools stable; it is named here.
+                partial = mcp_fuzz_no_whole(body)
+                if partial is not None:
+                    out.append((str(data.get("record")), "no_whole_list", partial))
                 continue
             if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", *MCP_SOURCE) or body.get("inventory") is None:
                 continue
@@ -2233,6 +2542,20 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         for s in f["sources"]:
             sourced.setdefault(s["chain_seq"], []).append(f["id"])
     reopenable: set[str] = set()
+    quieted: dict[str, set[int]] = {}
+
+    def quiet(f: dict[str, Any]) -> set[int]:
+        if f["id"] not in quieted:
+            quieted[f["id"]] = _mcp_fuzz_quiet(reader, f, replays.get("mcp", {})) if f.get("lane") == "mcp" else set()
+        return quieted[f["id"]]
+
+    unquieted: dict[str, set[int]] = {}
+
+    def unquiet(f: dict[str, Any]) -> set[int]:
+        if f["id"] not in unquieted:
+            unquieted[f["id"]] = _mcp_fuzz_unquiet(f, replays.get("mcp", {})) if f.get("lane") == "mcp" else set()
+        return unquieted[f["id"]]
+
     for entry in entries:
         kind, data = entry.get("kind"), entry.get("data")
         if not isinstance(data, dict):
@@ -2245,8 +2568,13 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             # candidate, as a stale replay (below) leaves a verdict moving nothing, so the next knight verify replays it
             # and a target cannot make a drop permanent. It reopens here, at the scan's own entry, so an entry between
             # the drop and the scan is read against the drop, as knight verify's append check read it.
-            for fid in sourced.get(entry["seq"], []):
-                if fid in reopenable:
+            # A definitions run that showed no rug pull of its own is a source of a rug pull and reopens nothing.
+            # A definitions run of a rug pull's server that is no source of it, its every tools list paged, cut or
+            # failed, reopens it as an unquiet source does (_mcp_fuzz_unquiet).
+            fuzzed = (data.get("lane"), data.get("tool"), data.get("profile")) == ("mcp", MCP_FUZZ_SOURCE, "definitions")
+            others = [fid for fid in sorted(reopenable) if fuzzed and entry["seq"] in unquiet(found[fid])]
+            for fid in [*sourced.get(entry["seq"], []), *others]:
+                if fid in reopenable and (fid in others or entry["seq"] not in quiet(found[fid])):
                     reopenable.discard(fid)
                     found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
             continue
@@ -2449,9 +2777,10 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
-    # two. The mcp and scout lanes have a single replay call, which the pooling already pins, so no extra check is owed;
-    # the ai lane's verdicts are knight verify --ai's AI_VERDICT entries, which its own row judges (_ai_judged_again), so
-    # none reaches this function.
+    # two. The scout lane has a single replay call, which the pooling already pins, so no extra check is owed; the mcp
+    # row pools the inspect call and the mcp-fuzz calls and judges its verdicts in _mcp_judged_again, which checks the
+    # cited call's lane, tool and profile itself; the ai lane's verdicts are knight verify --ai's AI_VERDICT entries,
+    # which its own row judges (_ai_judged_again), so none reaches this function.
     want_call = web_replay_call(by.get("tool"), by.get("profile")) if own.name == REPLAY_CALL[0] else None
     header = host_header(loc["host"], loc["scheme"], loc["port"])
     _, sha256 = request_bytes(loc["method"], loc["path"], header)
@@ -3306,11 +3635,23 @@ def _mcp_entry(f: dict[str, Any], verdict: mcp.Verdict) -> dict[str, Any]:
 
 
 def _mcp_same_target(f: dict[str, Any], target: Any) -> bool:
-    """Whether a call's target is the finding's; one that does not read as a target counts as the finding's."""
+    """Whether a call's target is the finding's. One that does not read as a target is not: a verdict may cite only a
+    call on the finding's own target, so it fails closed (_mcp_maybe_target is the open rule)."""
     try:
         return records.canonical_target(str(target)) == f["target"]
     except records.RecordError:
+        return False
+
+
+def _mcp_maybe_target(f: dict[str, Any], target: Any) -> bool:
+    """Whether a call may be on the finding's target: _mcp_same_target, and one that does not read as a target counts
+    as the finding's. A later call that may report the finding again holds a verdict back (_mcp_reported_after), so
+    an unreadable target counts there, and a verdict waits rather than stands on a run it cannot tell apart."""
+    try:
+        records.canonical_target(str(target))
+    except records.RecordError:
         return True
+    return _mcp_same_target(f, target)
 
 
 def _mcp_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
@@ -3338,11 +3679,48 @@ def _mcp_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: 
 
 
 def _mcp_replayable(f: dict[str, Any]) -> str | None:
-    """knight verify takes a second inventory of every mcp candidate mcp-scan's inspect found."""
+    """knight verify takes a second inventory of every mcp candidate mcp-scan's inspect found, and fresh mcp-fuzz runs
+    of every fuzz candidate of a type a fresh run judges (MCP_FUZZ_REPLAYS) that the same profile found: three
+    definitions runs for a rug pull, one run for every other type. A rug pull
+    two runs' tools lists alone make is observed and never judged (mcp_fuzz_observed); a fuzz candidate another
+    profile found waits for a run that can judge it; an audience candidate whose run names no server its token was
+    made for, as the record of its newest source holds it, has no fresh run that can present the same server's token:
+    each is skipped in fixed words. Whether that server is still in the signed scope, and its slot holds a token, is
+    knight verify's to ask before any call (verifier._keyed)."""
     by = f.get("found_by") or {}
+    kind = (f.get("standards") or {}).get("type")
+    if mcp_fuzz_observed(f):
+        return f"finding {f['id']} is observed, not verified: {MCP_FUZZ_OBSERVED}"
+    if kind in MCP_FUZZ_REPLAYS:
+        run_ = MCP_FUZZ_REPLAYS[kind]
+        if (by.get("tool"), by.get("profile")) != (MCP_FUZZ_SOURCE, run_):
+            return f"finding {f['id']} was not found by mcp-fuzz's {run_} run, so no fresh {run_} run can judge it"
+        if kind == mcp_fuzz.AUDIENCE_TYPE:
+            try:
+                foreign = _mcp_fuzz_foreign(f)
+            except records.RecordError:
+                foreign = None
+            if foreign is None:
+                return f"finding {f['id']}: {MCP_FUZZ_NO_FOREIGN}"
+        return None
+    if kind in MCP_FUZZ_TYPES:
+        return f"finding {f['id']} is an {kind} finding, and knight verify judges no fresh mcp-fuzz run of that type yet"
     if (by.get("tool"), by.get("profile")) != MCP_SOURCE:
         return f"finding {f['id']} was not found by mcp-scan's inspect, so no second inventory can judge it"
     return None
+
+
+# Why knight verify never judges a rug pull that rests on two runs' differing first tools lists alone:
+# no request sent again can show what a server served before.
+MCP_FUZZ_OBSERVED = ("two mcp-fuzz runs listed different tools at their first listing, and no request sent again can show what the "
+                     "server served before; knight verify does not judge it")
+
+
+def mcp_fuzz_observed(f: dict[str, Any]) -> bool:
+    """Whether `f` is a rug pull that rests on no failed stability check, only on two tools lists whose hashes differ:
+    an observation, labelled so in the report and never verified."""
+    sev = f.get("severity")
+    return (f.get("standards") or {}).get("type") == mcp_fuzz.RUG_TYPE and isinstance(sev, dict) and sev.get("checks") == []
 
 
 def _mcp_blocks(f: dict[str, Any], verdict: mcp.Verdict, run_id: Any, ref: int, evidence: Any, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -3353,21 +3731,324 @@ def _mcp_blocks(f: dict[str, Any], verdict: mcp.Verdict, run_id: Any, ref: int, 
     return reproduce, verification
 
 
+# The mcp row's fuzz verify parts. knight verify judges a fuzz finding of a type a fresh run judges on fresh mcp-fuzz
+# runs of the finding's server, of the profile that found it (MCP_FUZZ_REPLAYS): an mcp.origin_not_validated finding on
+# one origin run, an mcp.rug_pull that rests on a failed stability check on three definitions runs, and an
+# mcp.auth_metadata_internal_server finding on an authorization run (verify/mcp_fuzz.py). Each is judged against the
+# record of the newest run the finding rests on, since the finding holds hashes alone and the judge compares what that
+# run got. The fresh run is a new call the gate, guard, argument hash and run credential judge as any call, and never a
+# replay of a finding's input. An audience finding is judged on one fresh audience run that presents the token the
+# operator adds again to the slot of the server the source call named, under a signed approval for that one call
+# (verifier._signed), asked at every autonomy level whatever the scope's allow_never_auto says; verifier._keyed keeps
+# it only when that slot would open a token.
+MCP_FUZZ_ORIGIN_SOURCE = (MCP_FUZZ_SOURCE, "origin")
+MCP_FUZZ_ORIGIN_CALL = ("mcp", *MCP_FUZZ_ORIGIN_SOURCE)
+# The profile of the fresh run that judges each fuzz type a judge reads.
+MCP_FUZZ_REPLAYS = {mcp_fuzz.ORIGIN_TYPE: "origin", mcp_fuzz.RUG_TYPE: "definitions", mcp_fuzz.INTERNAL_TYPE: "authorization",
+                    mcp_fuzz.AUDIENCE_TYPE: "audience"}
+# The run input each fresh run's profile takes: the audience profile runs the authorization run given a foreign server.
+MCP_FUZZ_RUN_INPUT = {"audience": "authorization"}
+# The fields a verdict of a type adds after MCP_FUZZ_VERDICT_FIELDS, which no verdict of another type holds.
+MCP_FUZZ_EXTRA_FIELDS = {mcp_fuzz.INTERNAL_TYPE: MCP_FUZZ_INTERNAL_FIELDS, mcp_fuzz.AUDIENCE_TYPE: MCP_FUZZ_AUDIENCE_FIELDS}
+# The verdict entry fields a fuzz verdict carries beside the ones every verdict has, in the order written; an internal
+# authorization server verdict carries MCP_FUZZ_INTERNAL_FIELDS after them.
+MCP_FUZZ_VERDICT_FIELDS = ("source_entries", "check", "state", "detail", "http_status", "request_sha256", "first_http_status",
+                           "first_request_sha256", "control", "control_state", "host_state")
+# Why a fresh run gives no verdict on a finding, in fixed words with the run's profile: a record the mcp row does not
+# read, or one read from another server than the finding's.
+MCP_FUZZ_UNREAD_FRESH_OF = "the fresh {run} run's record is not one the mcp row reads, so it cannot judge the finding"
+MCP_FUZZ_OTHER_SERVER_OF = "the fresh {run} run was read from another MCP server than the finding's, so it cannot judge the finding"
+MCP_FUZZ_UNREAD_FRESH = MCP_FUZZ_UNREAD_FRESH_OF.format(run="origin")
+MCP_FUZZ_OTHER_SERVER = MCP_FUZZ_OTHER_SERVER_OF.format(run="origin")
+# Why a fresh audience run gives no verdict: its call named another server for the token than the finding's run did.
+MCP_FUZZ_OTHER_FOREIGN = ("the fresh audience run presented a token for another server than the finding's run named, so it cannot judge "
+                          "the finding")
+# Why knight verify skips an audience finding whose run names no server its token was made for.
+MCP_FUZZ_NO_FOREIGN = ("the audience run it came from names no server its token was made for that knight verify can read again, so no "
+                       "fresh audience run can present the same server's token")
+# The fixed words of every fresh run's reasons the mcp row writes, for the report.
+MCP_FUZZ_ROW_REASONS = (*(w.format(run=r) for r in MCP_FUZZ_REPLAYS.values() for w in (MCP_FUZZ_UNREAD_FRESH_OF, MCP_FUZZ_OTHER_SERVER_OF)),
+                        MCP_FUZZ_OTHER_FOREIGN)
+# How many times a fresh definitions run lists the tools when the run the finding came from names no count it may
+# take: the profile's default (profiles/mcp/mcp-fuzz.definitions.yaml, checks.RELISTS).
+MCP_FUZZ_RELISTS = 3
+
+
+def _mcp_fuzz_newest(f: dict[str, Any]) -> dict[str, Any] | None:
+    """The vouched run record the finding's newest source names, read back through the audit chain; None when there is
+    none: no source, or a source entry that is not a call in the chain. A chain or record that cannot be read raises
+    records.RecordError."""
+    seqs = [s["chain_seq"] for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int]
+    if not seqs:
+        return None
+    engagement = str(f.get("engagement"))
+    entry = next((e for e in records.chain(engagement) if e.get("seq") == max(seqs)), None)
+    data = entry.get("data") if isinstance(entry, dict) and entry.get("kind") == "call" else None
+    if not isinstance(data, dict):
+        return None
+    # The reader opens a record only as the entry that names it states it (its run, hash and target).
+    body: dict[str, Any] = records.open(engagement).read_record(data)
+    return body
+
+
+def _mcp_fuzz_bodies(f: dict[str, Any]) -> list[dict[str, Any]]:
+    """The vouched run records the finding's sources name, read back through the audit chain, newest first; a source
+    entry that is not a call in the chain gives none. A chain or record that cannot be read raises
+    records.RecordError."""
+    seqs = {s["chain_seq"] for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int}
+    engagement = str(f.get("engagement"))
+    reader = records.open(engagement)
+    entries = [e for e in records.chain(engagement) if e.get("seq") in seqs and e.get("kind") == "call" and isinstance(e.get("data"), dict)]
+    return [reader.read_record(e["data"]) for e in sorted(entries, key=lambda e: -e["seq"])]
+
+
+def _mcp_fuzz_rug_older(f: dict[str, Any]) -> list[Any]:
+    """The fuzz records of a rug pull's source runs before its newest, newest first, for the judge to find the run whose
+    check failed (mcp_fuzz.judge_rug_pull); none for any other type. A chain or record that cannot be read raises
+    records.RecordError."""
+    if (f.get("standards") or {}).get("type") != mcp_fuzz.RUG_TYPE:
+        return []
+    return [body.get("fuzz") for body in _mcp_fuzz_bodies(f)[1:]]
+
+
+def _mcp_fuzz_first(f: dict[str, Any]) -> Any:
+    """The fuzz records of the run the finding's newest source names, read back through the audit chain: the first run
+    a fresh one is compared with. None when there is none: no source, a source entry that is not a call in the chain,
+    or a record with no fuzz records. A chain or record that cannot be read raises records.RecordError, so knight
+    verify writes no verdict on it (verifier._judge_group); judged as no first run, the verdict would be inconclusive,
+    and the reader, which reads the record, would hold it forged."""
+    body = _mcp_fuzz_newest(f)
+    return None if body is None else body.get("fuzz")
+
+
+def _mcp_fuzz_relists(f: dict[str, Any]) -> int:
+    """How many times the fresh definitions run lists the tools: the most any source run whose record failed a check
+    the finding rests on asked, each a whole number from 3 to 5 or MCP_FUZZ_RELISTS when its call names none, so the
+    fresh run lists as often as the run that saw the change. MCP_FUZZ_RELISTS when no such record is read, or a
+    record cannot be read."""
+    listed = (f.get("severity") or {}).get("checks") or []
+    try:
+        bodies = _mcp_fuzz_bodies(f)
+    except records.RecordError:
+        return MCP_FUZZ_RELISTS
+    asked = []
+    for body in bodies:
+        if not mcp_fuzz.failed(body.get("fuzz"), listed):
+            continue
+        call = body.get("call")
+        inputs = call.get("inputs") if isinstance(call, dict) else None
+        got = inputs.get("relists") if isinstance(inputs, dict) else None
+        asked.append(got if type(got) is int and 3 <= got <= 5 else MCP_FUZZ_RELISTS)
+    return max(asked, default=MCP_FUZZ_RELISTS)
+
+
+def _mcp_fuzz_foreign_in(body: Any) -> str | None:
+    """The server an audience run's token was made for, as the run record `body`'s call names it in its foreign_server
+    input (run.foreign_servers set it from the signed scope); None when it names none."""
+    call = body.get("call") if isinstance(body, dict) else None
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    got = inputs.get("foreign_server") if isinstance(inputs, dict) else None
+    return got if isinstance(got, str) and got else None
+
+
+def _mcp_fuzz_foreign(f: dict[str, Any]) -> str | None:
+    """The server the token of the run of the finding's newest source was made for, read back through the audit chain;
+    None when it names none. A chain or record that cannot be read raises records.RecordError."""
+    return _mcp_fuzz_foreign_in(_mcp_fuzz_newest(f))
+
+
+def _mcp_fuzz_run(f: dict[str, Any]) -> str:
+    """The profile of the fresh run that judges `f`, by its type; origin for a type none judges, whose verdict the
+    origin judge leaves inconclusive."""
+    return MCP_FUZZ_REPLAYS.get(str((f.get("standards") or {}).get("type")), "origin")
+
+
+def _mcp_fuzz_second_look(f: dict[str, Any], first: Any, body: dict[str, Any], foreign: str | None = None,
+                          older: list[Any] | None = None) -> mcp_fuzz.Verdict:
+    """The verdict a fresh record gives on `f`, the finding as it stood before the record, whose newest source run
+    wrote the fuzz records `first`: verify/mcp_fuzz.py's judge on the record's fuzz records, or inconclusive in fixed
+    words when the mcp row does not read the record (mcp_fuzz_unread) or the record's server is not the finding's. For
+    an audience finding `foreign` is the server the newest source run's token was made for: a fresh run whose call named
+    another, or none, is inconclusive, and the verdict names the fresh run's. A rug pull's judge reads the fuzz records
+    of the finding's earlier source runs too, `older`, newest first (mcp_fuzz.judge_rug_pull)."""
+    run_ = _mcp_fuzz_run(f)
+    if not isinstance(body.get("call"), dict) or mcp_fuzz_unread(body) is not None:
+        return _mcp_fuzz_inconclusive(f, MCP_FUZZ_UNREAD_FRESH_OF.format(run=run_))
+    origin = _mcp_origin(body, "")
+    try:
+        target = records.canonical_target(str(body["call"].get("target")))
+    except records.RecordError:
+        return _mcp_fuzz_inconclusive(f, MCP_FUZZ_OTHER_SERVER_OF.format(run=run_))
+    server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+    kind = str((f.get("standards") or {}).get("type"))
+    # The id hashes the target, server, port and path, so a record of another target or server gives another id.
+    if origin["scheme"] != (f.get("location") or {}).get("scheme") or mcp_fuzz_finding_id(str(f.get("engagement")), target, server, kind) != f.get("id"):
+        return _mcp_fuzz_inconclusive(f, MCP_FUZZ_OTHER_SERVER_OF.format(run=run_))
+    if kind != mcp_fuzz.AUDIENCE_TYPE:
+        return mcp_fuzz.judge(f, first, body.get("fuzz"), older or [])
+    fresh_foreign = _mcp_fuzz_foreign_in(body)
+    if fresh_foreign is None or fresh_foreign != foreign:
+        return _mcp_fuzz_inconclusive(f, MCP_FUZZ_OTHER_FOREIGN)
+    verdict = mcp_fuzz.judge(f, first, body.get("fuzz"))
+    return verdict if verdict.result == "inconclusive" else verdict._replace(foreign_server=fresh_foreign)
+
+
+def _mcp_fuzz_group(f: dict[str, Any]) -> tuple[str, int, str, str, str]:
+    """The request key knight verify groups a fuzz finding by: its server's scheme, port and host, with method POST and
+    the path /. The harness binds a fresh run's server by target and port alone (profile.mcp_server), so findings of one
+    target and port at two paths, one from an older scope, are judged on one fresh run of the server the scope names
+    now. Two such runs in one knight verify would each report the other's finding again, and its verdict would be
+    refused or held stale. The mcp row reads an origin of scheme http alone (_mcp_origin). Findings judged by runs of
+    two profiles have two sources, so they are two groups."""
+    loc = f["location"]
+    return (loc["scheme"], loc["port"], "POST", "/", loc["host"])
+
+
+def _mcp_fuzz_rug_looks(f: dict[str, Any], bodies: list[dict[str, Any]]) -> list[mcp_fuzz.Verdict]:
+    """Each fresh definitions run's own verdict on rug pull `f`, its record in `bodies`, in chain order."""
+    first, older = _mcp_fuzz_first(f), _mcp_fuzz_rug_older(f)
+    return [_mcp_fuzz_second_look(f, first, body, None, older) for body in bodies]
+
+
+def _mcp_fuzz_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> mcp_fuzz.Verdict:
+    """The verdict the fresh runs' records `bodies`, in chain order, give on `f`: the last run's, and for a rug pull
+    every run's together (mcp_fuzz.rug_runs), so it is dropped only when each of its RUG_RUNS runs shows the tools
+    stable, and reproduced when any run shows the rug pull."""
+    kind = (f.get("standards") or {}).get("type")
+    if kind == mcp_fuzz.RUG_TYPE:
+        return mcp_fuzz.rug_runs(_mcp_fuzz_rug_looks(f, bodies))
+    first = _mcp_fuzz_first(f)
+    foreign = _mcp_fuzz_foreign(f) if kind == mcp_fuzz.AUDIENCE_TYPE else None
+    return _mcp_fuzz_second_look(f, first, bodies[-1], foreign, _mcp_fuzz_rug_older(f))
+
+
+def _mcp_fuzz_cites(f: dict[str, Any], bodies: list[dict[str, Any]], verdict: mcp_fuzz.Verdict) -> int:
+    """The index of the fresh run, among `bodies` in chain order, a verdict on `f` cites in replay_entry: for a rug pull
+    reproduced, the first run that shows it (mcp_fuzz.rug_cited); otherwise the last."""
+    if (f.get("standards") or {}).get("type") != mcp_fuzz.RUG_TYPE or verdict.result != "reproduced":
+        return len(bodies) - 1
+    return mcp_fuzz.rug_cited(_mcp_fuzz_rug_looks(f, bodies))
+
+
+def _mcp_fuzz_inconclusive(f: dict[str, Any], why: str) -> mcp_fuzz.Verdict:
+    kind = str((f.get("standards") or {}).get("type"))
+    table = mcp_fuzz.criteria_sha256(kind if kind in MCP_FUZZ_REPLAYS else mcp_fuzz.ORIGIN_TYPE)
+    return mcp_fuzz.Verdict("inconclusive", None, None, None, None, None, None, None, None, None, None, table, why)
+
+
+def _mcp_fuzz_entry(f: dict[str, Any], verdict: mcp_fuzz.Verdict) -> dict[str, Any]:
+    """A fuzz verdict's own fields: the finding's source entries when it was judged, so a reader rebuilds the finding as
+    it stood before the fresh run, and what the fresh run and the first one showed; for an internal authorization
+    server, the servers named again and their classes, and for an audience finding the server the token was made for
+    (MCP_FUZZ_EXTRA_FIELDS)."""
+    extra = MCP_FUZZ_EXTRA_FIELDS.get(str((f.get("standards") or {}).get("type")), ())
+    return {"source_entries": [s["chain_seq"] for s in f["sources"]],
+            **{k: getattr(verdict, k) for k in MCP_FUZZ_VERDICT_FIELDS[1:]},
+            **{k: getattr(verdict, k) for k in extra}}
+
+
+def _mcp_fuzz_verify_blocks(row: Lane, f: dict[str, Any], data: dict[str, Any], ref: int, time: str, seq: int,
+                            held: list[dict[str, Any]] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    verdict = mcp_fuzz.Verdict(result=data["result"], criteria_sha256=data["table_sha256"], reason=data["reason"],
+                               **{k: data[k] for k in MCP_FUZZ_VERDICT_FIELDS[1:]}, **{k: data.get(k) for k in MCP_FUZZ_INTERNAL_FIELDS},
+                               foreign_server=data.get("foreign_server"))
+    return _mcp_fuzz_blocks(f, verdict, data["run_id"], ref, data["evidence_sha256"], time, seq)
+
+
+def _mcp_fuzz_blocks(f: dict[str, Any], verdict: mcp_fuzz.Verdict, run_id: Any, ref: int, evidence: Any, time: str,
+                     seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq` on the fresh run at entry `ref` fills in `f`, the
+    finding as it stood before that run (reproduce_mcp_fuzz)."""
+    reproduce = reproduce_mcp_fuzz(f, verdict, {"run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence})
+    verification = {"result": verdict.result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": verdict.reason}
+    return reproduce, verification
+
+
+def _mcp_fuzz_part(run_: str, kind: str) -> Verifying:
+    """The fuzz verify part of the fresh `run_` run that judges a finding of type `kind`: its call's inputs, the run's
+    name in a reason, the call a verdict may cite, and the type's criteria row. A rug pull is judged on
+    mcp_fuzz.RUG_RUNS fresh definitions runs, every other type on one (mcp_fuzz.RUNS)."""
+    runs = mcp_fuzz.RUG_RUNS if kind == mcp_fuzz.RUG_TYPE else mcp_fuzz.RUNS
+
+    def which(ordinal: int, of: int) -> str:
+        return f"the fresh {run_} run" if of == 1 else f"fresh {run_} run {ordinal} of {of}"
+
+    def inputs(key: tuple[Any, ...], f: dict[str, Any], n: int) -> dict[str, Any]:
+        # The finding's server's port, as any mcp-fuzz call names it, and the profile's one mode; a definitions run
+        # lists as often as the run the finding came from (_mcp_fuzz_relists), and an audience run names the server
+        # its run's token was made for (_mcp_fuzz_foreign). The call's target is _mcp_target's, and the harness sets
+        # its mcp_server, and the foreign server's id, from the signed scope.
+        extra: dict[str, Any] = {"relists": _mcp_fuzz_relists(f)} if run_ == "definitions" else {}
+        if run_ == "audience":
+            extra = {"foreign_server": _mcp_fuzz_foreign(f)}
+        return {"port": key[1], "run": MCP_FUZZ_RUN_INPUT.get(run_, run_), **extra}
+
+    def table_sha256() -> str:
+        return mcp_fuzz.criteria_sha256(kind)
+
+    def cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+        if (data.get("lane"), data.get("tool"), data.get("profile")) != ("mcp", MCP_FUZZ_SOURCE, run_) or not _mcp_same_target(f, data.get("target")):
+            return f"entry {n} is not an mcp-fuzz {run_} call on finding {f['id']}'s target, so no verdict is written"
+        return None
+
+    def fresh(f: dict[str, Any], listed: dict[str, Any], ref: int | None) -> str | None:
+        # The finding knight verify judged is the one before the fresh run: a run that reported it between the listing
+        # knight verify planned from and the fresh run leaves the verdict judging an older finding.
+        had = {s["chain_seq"] for s in f["sources"]}
+        newer = sorted(s["chain_seq"] for s in listed["sources"] if s["chain_seq"] not in had and (ref is None or s["chain_seq"] < ref))
+        if newer:
+            return (f"finding {f['id']} was reported again by audit entry {newer[0]}, before its fresh {run_} run, so no verdict is written "
+                    "on that run; it stays a candidate for the next knight verify")
+        return None
+
+    return Verifying(lane="mcp", calls=runs, which=which, gave="fuzz record", inputs=inputs, judge=_mcp_fuzz_judge,
+                     inconclusive=_mcp_fuzz_inconclusive, table_sha256=table_sha256, entry=_mcp_fuzz_entry, cited=cited, fresh=fresh,
+                     blocks=_mcp_fuzz_verify_blocks, target=_mcp_target, group=_mcp_fuzz_group, cites=_mcp_fuzz_cites)
+
+
+# One fuzz verify part for each fresh run's profile, and the origin run's by its old name.
+MCP_FUZZ_PARTS = {run_: _mcp_fuzz_part(run_, kind) for kind, run_ in MCP_FUZZ_REPLAYS.items()}
+MCP_FUZZ_VERIFY = MCP_FUZZ_PARTS["origin"]
+
+
+def _mcp_fuzz_cited(f: dict[str, Any], n: int, data: dict[str, Any]) -> str | None:
+    """Why the entry a verdict on `f` cites is not a call of its fresh run, by its type's part; None when it is one."""
+    return MCP_FUZZ_PARTS[_mcp_fuzz_run(f)].cited(f, n, data)
+
+
+def _mcp_replay_by(tool: Any, profile: Any) -> tuple[str, str, str] | None:
+    """The fresh mcp-fuzz run of the same profile for a finding a run of a profile in MCP_FUZZ_PARTS found; None for
+    every other source, the mcp row's replay_call."""
+    return ("mcp", MCP_FUZZ_SOURCE, str(profile)) if tool == MCP_FUZZ_SOURCE and profile in MCP_FUZZ_PARTS else None
+
+
+def _mcp_part_by(tool: Any, profile: Any) -> Verifying | None:
+    """The fuzz verify part for a finding a run of a profile in MCP_FUZZ_PARTS found; None for every other source, the
+    mcp row's verify."""
+    return MCP_FUZZ_PARTS[str(profile)] if tool == MCP_FUZZ_SOURCE and profile in MCP_FUZZ_PARTS else None
+
+
 def _mcp_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
                         read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
     """The first finished mcp-scan inspect call after entry `ref` that may be an inventory of the finding's server, or
-    None.
+    None; for a finding mcp-fuzz made, the first finished mcp-fuzz call of a profile whose run can make its type
+    (MCP_FUZZ_MAKERS) that may be a run of its server.
 
-    Such a call may report the finding again, and a verdict on an inventory it is newer than then moves nothing when it
-    is read. The chain entry names no server, so `read` opens the call's run record (records.Reader.read_record), and
-    the call counts only when the server, port and path its origin names are the finding's (_mcp_same_origin). With no
-    reader, any inspect call on the target counts, and a target that does not read as one counts as the finding's."""
+    Such a call may report the finding again, and a verdict on an inventory or a fresh run it is newer than then moves
+    nothing when it is read. The chain entry names no server, so `read` opens the call's run record
+    (records.Reader.read_record), and the call counts only when the server, port and path its origin names are the
+    finding's (_mcp_same_origin, _mcp_fuzz_same_server). With no reader, any such call on the target counts, and a
+    target that does not read as one counts as the finding's."""
+    fuzz = (f.get("found_by") or {}).get("tool") == MCP_FUZZ_SOURCE
+    kind = str((f.get("standards") or {}).get("type"))
+    calls = {("mcp", MCP_FUZZ_SOURCE, p) for p in MCP_FUZZ_MAKERS.get(kind, ())} if fuzz else {("mcp", *MCP_SOURCE)}
+    same = _mcp_fuzz_same_server if fuzz else _mcp_same_origin
     for e in entries:
         d, seq = e.get("data"), e.get("seq")
         if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
             continue
-        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == ("mcp", *MCP_SOURCE) and _mcp_same_target(f, d.get("target")):
-            if read is None or _mcp_same_origin(f, d, read):
+        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) in calls and _mcp_maybe_target(f, d.get("target")):
+            if read is None or same(f, d, read):
                 return seq
     return None
 
@@ -3420,8 +4101,8 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
     if (f.get("found_by") or {}).get("tool") == MCP_FUZZ_SOURCE:
-        # knight verify replays no fuzz candidate (_mcp_replayable), so a verdict on one was never its own.
-        raise FindingError(f"{where} names a finding mcp-fuzz made, and no second inventory judges one")
+        # A finding mcp-fuzz made is judged on a fresh mcp-fuzz run, never on a second inventory.
+        return _mcp_fuzz_judged_again(reader, f, entry, replays, by_seq)
     if data.get("by") != VERIFIER:
         raise FindingError(f"{where} was not written by knight verify")
     if data.get("result") != VERDICTS[kind]:
@@ -3433,11 +4114,12 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
         return None
     if type(ref) is not int or not 0 <= ref < seq or refs != [ref]:
         raise FindingError(f"{where} names replay entries {refs!r}, which is not the one second inventory entry its replay_entry names")
-    if ref not in replays:
-        call = by_seq.get(ref) or {}
-        cdata = call.get("data") if isinstance(call.get("data"), dict) else {}
-        if (inconclusive and call.get("kind") == "call" and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) == ("mcp", *MCP_SOURCE)
-                and cdata.get("status") != "done"):
+    call = by_seq.get(ref) or {}
+    cdata = call.get("data") if isinstance(call.get("data"), dict) else {}
+    # The row's replays hold the mcp-fuzz calls too, for a fuzz verdict, so a cited replay must also be an inspect call.
+    inspect_call = call.get("kind") == "call" and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) == ("mcp", *MCP_SOURCE)
+    if ref not in replays or not inspect_call:
+        if inconclusive and inspect_call and cdata.get("status") != "done":
             # A second inventory that was refused or failed leaves no inventory, so its verdict can only be inconclusive.
             return None
         raise FindingError(f"{where} cites entry {ref}, which is not a done mcp-scan inspect call the audit chain vouches for")
@@ -3463,6 +4145,162 @@ def _mcp_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str
         return None
     own = lane_row(f.get("lane"), f"finding {f['id']}")
     return own.blocks(before, got, cdata["run_id"], ref, reader.evidence_digest(body, cdata["record"]), entry["time"], seq)
+
+
+# The mcp-fuzz profiles whose run can make each fuzz type, so a later finished call of one of them on the finding's
+# server may report it again: the authorization and audience runs both run the metadata checks.
+MCP_FUZZ_MAKERS = {
+    "mcp.rug_pull": ("definitions",),
+    "mcp.token_audience_not_validated": ("audience",),
+    "mcp.auth_metadata_internal_server": ("authorization", "audience"),
+    mcp_fuzz.ORIGIN_TYPE: ("origin",),
+}
+# The mcp-fuzz calls whose vouched records the mcp row reads to judge a fuzz verdict again: the runs a source of a fuzz
+# finding comes from, and the fresh run of each profile a fuzz part replays among them.
+MCP_FUZZ_CALLS = tuple(("mcp", MCP_FUZZ_SOURCE, profile) for profile in ("definitions", "authorization", "audience", "origin"))
+
+
+def _mcp_fuzz_same_server(f: dict[str, Any], data: dict[str, Any], read: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
+    """Whether the run record chain entry `data` names is a run of fuzz finding `f`'s server: the id mcp_fuzz_finding_id
+    gives the finding's type on the server, port and path the record's origin names is the finding's own. A record that
+    cannot be read, or that names no origin, counts as one, so a later run is never missed."""
+    try:
+        origin = _mcp_origin(read(data), str(data.get("record")))
+        server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+        kind = str((f.get("standards") or {}).get("type"))
+        return mcp_fuzz_finding_id(str(f.get("engagement")), str(f.get("target")), server, kind) == f.get("id")
+    except (records.RecordError, FindingError):
+        return True
+
+
+def _mcp_fuzz_before(reader: records.Reader, f: dict[str, Any], where: str, seqs: list[int],
+                     replays: dict[int, tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """`f` as the mcp-fuzz records at `seqs` alone build it: the finding before its fresh run, by the mcp row's own fuzz
+    build and fold. FindingError when one of them is not a vouched mcp-fuzz record that reported it."""
+    built: list[dict[str, Any]] = []
+    for n in seqs:
+        held = replays.get(n)
+        made = [g for g in _mcp_fuzz_candidates(str(f.get("engagement")), reader, {"seq": n}, held[0], held[1], held[1].get("fuzz"))
+                if g["id"] == f["id"]] if held is not None else []
+        if not made:
+            raise FindingError(f"{where} names source entry {n}, which is not an mcp-fuzz record that reported the finding")
+        built.append(made[0])
+    # The verdict names at least one source entry, which _mcp_fuzz_judged_again checks first.
+    before, *later = built
+    for g in later:
+        _mcp_fuzz_fold(before, g)
+    return before
+
+
+def _mcp_fuzz_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any],
+                           replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a fuzz verdict entry gives once it holds; FindingError says why it does not.
+
+    The checks are the inventory's (_mcp_judged_again), in the same order. The verdict names the fresh mcp-fuzz runs of
+    the profile that judges the finding's type (MCP_FUZZ_REPLAYS) in `replay_entries`, one run for most types and for a
+    rug pull mcp_fuzz.RUG_RUNS of one knight verify, or one to RUG_RUNS when one did not finish; in `replay_entry` the
+    last of them, or for a reproduced rug pull the first that shows it (mcp_fuzz.rug_cited); and the finding's source
+    entries when it was judged, all before the first fresh run. A rug pull is judged again on every fresh run together
+    (mcp_fuzz.rug_runs), and its fresh runs, sources of the finding as any definitions run that lists the tools is, are
+    no source the verdict missed. An inconclusive verdict whose run never reached the chain, or whose
+    run did not finish, moves nothing. Otherwise the finding as its source records build it is judged again on the
+    fresh run's vouched record against the newest source's record (verify/mcp_fuzz.py), and every field the verdict
+    states must be what that gives, the type's row hash among them, so a moved row raises. A verdict on a fresh run older than a source the finding had at the verdict, other
+    than the fresh run itself and a rug pull's source that showed no rug pull of its own (_mcp_fuzz_quiet), or whose
+    source entries miss a source the finding had before it, moves nothing."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    kind_of, profile = (f.get("standards") or {}).get("type"), (f.get("found_by") or {}).get("profile")
+    if kind_of not in MCP_FUZZ_REPLAYS or profile != MCP_FUZZ_REPLAYS[kind_of] or mcp_fuzz_observed(f):
+        # knight verify skips such a finding (_mcp_replayable), so a verdict on one was never its own.
+        raise FindingError(f"{where} names an {kind_of} finding mcp-fuzz's {profile} run made, and no fresh mcp-fuzz run judges one")
+    run_ = MCP_FUZZ_REPLAYS[kind_of]
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    ref, refs = data.get("replay_entry"), data.get("replay_entries")
+    inconclusive = kind == "finding_replay_inconclusive"
+    if ref is None and inconclusive and refs == []:
+        # The fresh run was refused or halted before it had a chain entry; nothing to judge, and the verdict moves nothing.
+        return None
+    # A rug pull is judged on RUG_RUNS fresh runs, each a source of the finding as every definitions run that lists the
+    # tools is; every other type on one.
+    runs = mcp_fuzz.RUG_RUNS if kind_of == mcp_fuzz.RUG_TYPE else mcp_fuzz.RUNS
+    if runs == 1 and (type(ref) is not int or not 0 <= ref < seq or refs != [ref]):
+        raise FindingError(f"{where} names replay entries {refs!r}, which is not the one fresh {run_} run entry its replay_entry names")
+    if not (isinstance(refs, list) and 1 <= len(refs) <= runs and all(type(n) is int and 0 <= n < seq for n in refs)
+            and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
+        raise FindingError(f"{where} names replay entries {refs!r}, which are not one to {runs} fresh {run_} run entries before it "
+                           "in ascending chain order")
+    if ref is None and inconclusive:
+        # A later fresh run was not made after the first finished; the runs that finished give no verdict without it.
+        return None
+    unfinished = []
+    for n in refs:
+        call = by_seq.get(n) or {}
+        cdata: dict[str, Any] = call["data"] if isinstance(call.get("data"), dict) else {}
+        fresh_call = call.get("kind") == "call" and (cdata.get("lane"), cdata.get("tool"), cdata.get("profile")) == ("mcp", MCP_FUZZ_SOURCE, run_)
+        if n in replays and fresh_call:
+            continue
+        if inconclusive and fresh_call and cdata.get("status") != "done":
+            # A fresh run that was refused or failed left no record to judge, so its verdict can only be inconclusive.
+            unfinished.append(n)
+            continue
+        raise FindingError(f"{where} cites entry {n}, which is not a done mcp-fuzz {run_} call the audit chain vouches for")
+    if unfinished:
+        if ref not in unfinished:
+            raise FindingError(f"{where} names replay entry {ref}, which is not a call among its replay entries that did not finish")
+        return None
+    # Every fresh run finished: a rug pull's verdict rests on all RUG_RUNS of them.
+    if len(refs) != runs:
+        raise FindingError(f"{where} names replay entries {refs}, which are not the {runs} fresh {run_} runs a verdict on finished "
+                           "runs rests on")
+    if ref not in refs:
+        raise FindingError(f"{where} names replay entry {ref}, which is not one of its replay entries {refs}")
+    if len({replays[n][0].get("run_id") for n in refs}) > 1:
+        raise FindingError(f"{where} names fresh {run_} runs of more than one knight verify run")
+    cdata, body = replays[ref]
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != cdata.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its fresh {run_} run entry {ref}")
+    named = data.get("source_entries")
+    if not (isinstance(named, list) and named and all(type(n) is int and 0 <= n < refs[0] for n in named) and all(a < b for a, b in zip(named, named[1:], strict=False))):
+        raise FindingError(f"{where} names source entries {named!r}, which are not entries before its fresh {run_} run in ascending chain order")
+    before = _mcp_fuzz_before(reader, f, where, named, replays)
+    # The fresh runs themselves are sources of a rug pull, never a source the verdict missed, whichever of them it cites.
+    had = sorted(s["chain_seq"] for s in f["sources"] if s["chain_seq"] < refs[-1] and s["chain_seq"] not in refs)
+    between = {s["chain_seq"] for s in f["sources"] if refs[-1] < s["chain_seq"] < seq}
+    # A definitions run of a rug pull's server that is no source, after the first fresh run and not one of them, is
+    # held to the quiet rule as a source is (_mcp_fuzz_unquiet); knight verify holds back on any such run.
+    others = {n for n in _mcp_fuzz_unquiet(f, replays) if refs[0] < n < seq and n not in refs}
+    if had != named or others or (between and not between <= _mcp_fuzz_quiet(reader, f, replays)):
+        # A run the verdict did not judge reported the finding before the verdict: stale, not forged. A definitions run
+        # that showed no rug pull of its own reported nothing the verdict did not judge.
+        return None
+    newest = replays[named[-1]][1]
+    older = [replays[n][1].get("fuzz") for n in reversed(named[:-1])] if kind_of == mcp_fuzz.RUG_TYPE else []
+    if kind_of == mcp_fuzz.RUG_TYPE:
+        looks = [_mcp_fuzz_second_look(before, newest.get("fuzz"), replays[n][1], None, older) for n in refs]
+        got, want = mcp_fuzz.rug_runs(looks), refs[mcp_fuzz.rug_cited(looks)]
+    else:
+        got, want = _mcp_fuzz_second_look(before, newest.get("fuzz"), body, _mcp_fuzz_foreign_in(newest), older), refs[-1]
+    if ref != want:
+        # A reproduced rug pull cites the first run that shows it, every other verdict the last run.
+        which = "the first of its replay entries whose run shows the rug pull" if got.result == "reproduced" else "the last of its replay entries"
+        raise FindingError(f"{where} names replay entry {ref}, which is not {which} {refs}")
+    # An internal authorization server verdict states the servers named again and their classes, an audience verdict
+    # the server the token was made for, and no other verdict states either.
+    extra = MCP_FUZZ_EXTRA_FIELDS.get(str(kind_of), ())
+    others = [k for fields in MCP_FUZZ_EXTRA_FIELDS.values() for k in fields if k not in extra]
+    stated = [data.get(k) for k in ("result", "reason", *MCP_FUZZ_VERDICT_FIELDS[1:], "table_sha256", *extra)]
+    if ([got.result, got.reason, *(getattr(got, k) for k in MCP_FUZZ_VERDICT_FIELDS[1:]), got.criteria_sha256, *(getattr(got, k) for k in extra)] != stated
+            or any(k in data for k in others)):
+        raise FindingError(f"{where} does not hold when its fresh {run_} run is judged again: by {mcp_fuzz.TABLE_PATH} "
+                           f"({got.criteria_sha256[:12]}) the run gives {got.result}")
+    if got.result == "inconclusive":
+        return None
+    return _mcp_fuzz_blocks(before, got, cdata["run_id"], ref, reader.evidence_digest(body, cdata["record"]), entry["time"], seq)
 
 
 def _mcp_words(words: Any, closed: tuple[str, ...]) -> list[str]:
@@ -3500,7 +4338,7 @@ def _mcp_listing(f: dict[str, Any]) -> list[str]:
 def _mcp_fuzz_listing(f: dict[str, Any]) -> list[str]:
     """The lines `knight findings` prints for one mcp finding of a fuzz type: its id, status and title, the server's url,
     the type and the failed check words of the closed set, each hash list that holds a hash, the internal host classes,
-    and the tester's rejection when one moved it. A fuzz finding holds no text a server wrote, and none is printed."""
+    and the verdict or rejection that moved it. A fuzz finding holds no text a server wrote, and none is printed."""
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     checks = ", ".join(_mcp_words(sev.get("checks"), parse.MCP_FUZZ_CHECKS)) or "none"
@@ -3889,7 +4727,7 @@ def _scout_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, A
         d, seq = e.get("data"), e.get("seq")
         if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
             continue
-        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == ("scout", *SCOUT_SOURCE) and _mcp_same_target(f, d.get("target")):
+        if d.get("status") == "done" and (d.get("lane"), d.get("tool"), d.get("profile")) == ("scout", *SCOUT_SOURCE) and _mcp_maybe_target(f, d.get("target")):
             if read is None or _scout_same_origin(f, d, read):
                 return seq
     return None
@@ -4094,13 +4932,14 @@ LANES: dict[str, Lane] = {
         fold=_mcp_fold,
         problems=_mcp_problems,
         replay_call=("mcp", *MCP_SOURCE),
-        replay_calls=(("mcp", *MCP_SOURCE),),
+        # The mcp-fuzz calls too: a fuzz verdict is judged again on the vouched records of its sources and fresh run.
+        replay_calls=(("mcp", *MCP_SOURCE), *MCP_FUZZ_CALLS),
         judged_again=_mcp_judged_again,
         blocks=_mcp_blocks,
         reported_after=_mcp_reported_after,
         replayable=_mcp_replayable,
         listing=_mcp_listing,
-        section4_intro="Only MCP findings a second inventory of the same server, in a fresh session, reproduced appear here.",
+        section4_intro="Only MCP findings a second look at the same server reproduced appear here: a second inventory, or a fresh mcp-fuzz run of the run that found it.",
         section4=_mcp_section4,
         section6=_mcp_section6,
         section10=_mcp_section10,
@@ -4108,6 +4947,9 @@ LANES: dict[str, Lane] = {
         verify=Verifying(lane="mcp", calls=mcp.INVENTORIES, which=_mcp_which, gave="inventory", inputs=_mcp_inputs, judge=_mcp_judge,
                          inconclusive=_mcp_inconclusive, table_sha256=_mcp_table_sha256, entry=_mcp_entry, cited=_mcp_cited,
                          fresh=_mcp_fresh, blocks=_mcp_verify_blocks, target=_mcp_target),
+        # A fuzz finding a fresh run judges is judged by the fuzz part of its profile; every other mcp finding on the row's own.
+        replay_by=_mcp_replay_by,
+        part_by=_mcp_part_by,
     ),
     "scout": Lane(
         name="scout",

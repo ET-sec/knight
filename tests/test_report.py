@@ -1190,9 +1190,489 @@ def test_an_mcp_fuzz_candidate_prints_its_type_checks_and_hashes_and_its_own_tit
     for raw in (full, clean):
         said = text_of(raw)
         six = text_of(section(raw, 6).encode())
-        assert f"{f['title']} at " in six and f": knight verify judges no finding mcp-fuzz made yet, so no verdict was recorded; {words}." in six, six
+        assert f"{f['title']} at " in six and ": knight verify has taken no fresh authorization run of it, so no verdict was recorded; " in six, six
         assert "second inventory" not in six, six
         assert not [w for w in ("tool name SHA-256", "description SHA-256", "signals none", "MCP finding, title withheld") if w in said], said
+    # R3S1: the full tier prints each hash as it is. The sanitized tier prints each as its keyed handle, in section 6's
+    # sentence too: an authorization server's SHA-256 beside its host class, and the request and reply hashes of a
+    # public protocol, are hashes of guessable text. Failed before the fix, which printed them plain in section 6.
+    assert f"; {words}." in text_of(section(full, 6).encode())
+    six = text_of(section(clean, 6).encode())
+    assert not [h for h in (req, resp, auth) if h.encode() in clean], six
+    assert re.search(r"request SHA-256 P-[0-9a-f]+, response SHA-256 P-[0-9a-f]+, authorization server SHA-256 P-[0-9a-f]+, "
+                     r"host classes link_local\.", six), six
+
+
+# A verified or dropped origin finding printed through the inventory
+# printers, so section 4 read "tool name SHA-256 (empty)", "the tool was gone" and "judged on the second inventory", and
+# section 6 named a second inventory too, in both tiers. A fuzz finding now prints its fresh run in words of its own.
+# Each test failed before the fix at its first assert on a fuzz line.
+MCP_INTRO = "Only MCP findings a second look at the same server reproduced appear here: a second inventory, or a fresh mcp-fuzz run of the run that found it."
+INVENTORY_WORDS = ("tool name SHA-256", "the tool was gone", "the tool was there", "second inventory", "Inventoried again", "Description signals",
+                   "Between the two inventories")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def origin_lines(verified, kind, **fresh_shapes):
+    """An origin candidate from run f1, a fresh origin run v1 with `fresh_shapes`, and a verdict of `kind` on it; the
+    finding as listed, the two call entries, the verdict entry and both tiers, each linted."""
+    from test_findings import fuzz_findings, origin_scan, origin_verdict
+
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1", **fresh_shapes)
+    v = origin_verdict(kind, f, first, fresh)
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    full, clean = mcp_both_tiers(verified)
+    return got, first, fresh, v, full, clean
+
+
+def test_a_verified_origin_finding_prints_its_fresh_run_in_section_4_in_both_tiers(verified, home):
+    f, first, fresh, v, full, clean = origin_lines(verified, "finding_replayed")
+    assert f["status"] == "verified"
+    rep = f["reproduce"]
+    (req,), (resp,) = f["standards"]["request_sha256s"], f["standards"]["response_sha256s"]
+    found = "Found by: mcp-fuzz origin, check origin_foreign_refused fail (accepted), HTTP 200."
+    said = (f"Verified: reproduced: a fresh origin run gave origin_foreign_refused fail with HTTP 200 again, judged by "
+            f"catalog/verification.yaml mcp_fuzz.origin_not_validated at audit chain entry {v['seq']}.")
+    control = "The control passed in both runs; the Host check was error, recorded and judging nothing."
+    four = text_of(section(full, 4).encode())
+    for line in (MCP_INTRO, "Affected: ledgerline.lab.test, MCP server http://ledgerline.lab.test:8000/mcp.", found, "Basis: observed.",
+                 f"Source: run f1, record {first['data']['record']}, evidence {first['data']['evidence_sha256']}.",
+                 f"Request and reply hashes: request SHA-256 {req}, reply SHA-256 {resp}.",
+                 f"Replayed by: mcp-fuzz origin call v1, entry {fresh['seq']}, evidence {fresh['data']['evidence_sha256']}, "
+                 f"criteria row SHA-256 {rep['criteria_sha256']}.",
+                 said, control):
+        assert line in four, (line, four)
+    clean_four = text_of(section(clean, 4).encode())
+    for line in (MCP_INTRO, found, "Basis: observed.", said, control):
+        assert line in clean_four, (line, clean_four)
+    assert "Affected: " in clean_four and "ledgerline.lab.test" not in clean_four and not HEX64.search(clean_four), clean_four
+    assert "Request and reply hashes" not in clean_four and "Replayed by" not in clean_four, clean_four
+    for four_ in (four, clean_four):
+        assert not [w for w in INVENTORY_WORDS if w in four_.replace(MCP_INTRO, "")], four_
+
+
+def test_a_dropped_origin_finding_prints_its_fresh_run_in_section_6_in_both_tiers(verified, home):
+    from test_findings import NOT_TAKEN
+
+    f, _first, fresh, v, full, clean = origin_lines(verified, "finding_dropped", **NOT_TAKEN)
+    assert f["status"] == "dropped"
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": a fresh origin run gave origin_foreign_refused pass (HTTP 403) at audit chain entry {fresh['seq']}; result not_reproduced "
+                f"by knight verify at audit chain entry {v['seq']}.") in six, six
+        assert "Dropped: finding " in six and not [w for w in INVENTORY_WORDS if w in six], six
+    assert f"Dropped: finding {f['id']}, {f['title']} at {f['location']['url']}: a fresh origin run" in text_of(section(full, 6).encode())
+
+
+def test_an_inconclusive_origin_verdict_prints_the_judges_reason_in_section_6_in_both_tiers(verified, home):
+    from knight.verify import mcp_fuzz
+
+    f, _first, _fresh, v, full, clean = origin_lines(verified, "finding_replay_inconclusive", origin_absent_control=("error", 403, "refused_all"))
+    assert f["status"] == "candidate"
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert "Not verified: finding " in six, six
+        assert f"knight verify's verdict at audit chain entry {v['seq']} was inconclusive: {mcp_fuzz.CONTROL}; it is still a candidate." in six, six
+        assert not [w for w in INVENTORY_WORDS if w in six], six
+
+
+# R3T1: a fuzz verdict's reason is printed only when it is one of the fixed reasons (report._mcp_fuzz_reason). An
+# inconclusive verdict on a fresh run the run loop refused carries verifier._why_not_done's words, which hold the run
+# loop's own reasons; section 6 prints the verdict without them, in both tiers.
+def test_an_inconclusive_fuzz_verdict_with_a_reason_no_judge_writes_prints_no_reason_in_section_6(verified, home):
+    from knight.verify import mcp_fuzz
+    from test_findings import fuzz_findings, origin_scan, origin_verdict_data
+
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    words = "replay call 1 of 1 was refused, so it gave no mcp-fuzz run to judge: halted by the operator"
+    assert not mcp_fuzz.fixed_reason(words)
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive",
+                     origin_verdict_data(f, first, fresh, replay_entry=None, replay_entries=[], result="inconclusive", reason=words))
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert f"knight verify's verdict at audit chain entry {v['seq']} was inconclusive, so it is still a candidate." in six, six
+        assert "halted by the operator" not in six and "was refused" not in six and not [w for w in INVENTORY_WORDS if w in six], six
+
+
+def test_a_count_reason_is_fixed_only_with_a_whole_number_in_it():
+    from knight.verify import mcp_fuzz
+
+    count = mcp_fuzz.SERVER_COUNT_OF.replace("{run}", "origin")
+    assert mcp_fuzz.fixed_reason(count.replace("{n}", "2"))
+    for n in ("two", "", "-1", "2 or 3", "\u0662"):
+        assert not mcp_fuzz.fixed_reason(count.replace("{n}", n)), n
+    assert not mcp_fuzz.fixed_reason(None) and not mcp_fuzz.fixed_reason(["the origin run"])
+
+
+# R3T3: section 6 names a fuzz drop a later run reopened, and a fuzz verdict a run newer than its fresh run overtook, in
+# the fuzz words and with none of the inventory's, in both tiers.
+def test_section_6_says_a_later_mcp_fuzz_run_reopened_a_dropped_origin_finding(verified, home):
+    from test_findings import NOT_TAKEN, fuzz_findings, origin_scan, origin_verdict
+
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1", **NOT_TAKEN)
+    v = origin_verdict("finding_dropped", f, first, fresh)
+    again = origin_scan("f2")
+    assert [g["status"] for g in fuzz_findings()] == ["candidate"]
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify dropped it at audit chain entry {v['seq']}, and a later mcp-fuzz run at audit chain entry {again['seq']} "
+                "reported it again, so it is a candidate once more.") in six, six
+        assert "Not verified: finding " in six and not [w for w in INVENTORY_WORDS if w in six], six
+
+
+def test_section_6_says_a_fuzz_verdict_an_mcp_fuzz_run_newer_than_its_fresh_run_overtook_moved_nothing(verified, home):
+    from test_findings import fuzz_findings, origin_scan, origin_verdict
+
+    first = origin_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = origin_scan("v1")
+    origin_scan("f2")
+    v = origin_verdict("finding_replayed", f, first, fresh)
+    assert [g["status"] for g in fuzz_findings()] == ["candidate"]
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify's verdict at audit chain entry {v['seq']} moved nothing, since an mcp-fuzz run newer than its fresh "
+                "origin run reported the finding.") in six, six
+        assert "Not verified: finding " in six and not [w for w in INVENTORY_WORDS if w in six], six
+
+
+def test_an_origin_candidate_with_no_verdict_says_no_fresh_origin_run_was_taken(verified, home):
+    from test_findings import fuzz_findings, origin_scan
+
+    origin_scan("f1")
+    (f,) = fuzz_findings()
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert ": knight verify has taken no fresh origin run of it, so no verdict was recorded; type mcp.origin_not_validated, checks " in six, six
+        assert "judges no finding mcp-fuzz made yet" not in six and not [w for w in INVENTORY_WORDS if w in six], six
+
+
+# A rug pull is judged on a fresh definitions run and an internal authorization server on a fresh
+# authorization run, and the report prints each in its own words; a rug pull two runs alone observed says it is
+# observed and never verified. Each test failed before: both types printed as types no fresh run judges.
+def fuzz_lines_of(verified, kind, first_data, profile, fresh_data):
+    """A candidate of `kind` from run f1 of `profile`, a fresh run v1 that printed `fresh_data`, and the verdict knight
+    verify writes on it; the finding as listed, the fresh call entry, the verdict entry and both tiers."""
+    from test_findings import fuzz_findings, fuzz_scan, fuzz_verdict_data
+
+    first = fuzz_scan("f1", first_data, profile=profile)
+    (f,) = [g for g in fuzz_findings() if g["standards"]["type"] == kind]
+    fresh = fuzz_scan("v1", fresh_data, profile=profile)
+    # A rug pull's verdict rests on three fresh runs of one knight verify, and a reproduced one cites the first (R5C2, R5C3).
+    more = [fuzz_scan("v1", fresh_data, profile=profile) for _ in range(2)] if kind == "mcp.rug_pull" else []
+    data = fuzz_verdict_data(f, first, [fresh, *more] if more else fresh)
+    v = audit.append(ENGAGEMENT, {r: k for k, r in findings.VERDICTS.items()}[data["result"]], data)
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    full, clean = mcp_both_tiers(verified)
+    return got, fresh, v, full, clean
+
+
+def test_a_verified_rug_pull_and_internal_server_print_their_fresh_runs_in_section_4_in_both_tiers(verified, home):
+    from test_findings import fuzz_bytes
+
+    f, _fresh, v, full, clean = fuzz_lines_of(verified, "mcp.rug_pull", fuzz_bytes("fuzz-definitions.jsonl"), "definitions",
+                                              fuzz_bytes("fuzz-definitions.jsonl"))
+    assert f["status"] == "verified"
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        for line in ("Found by: mcp-fuzz definitions, check definitions_stable_in_session fail, HTTP 200.",
+                     "Verified: reproduced: a fresh definitions run gave definitions_stable_in_session fail with HTTP 200 again, judged by "
+                     f"catalog/verification.yaml mcp_fuzz.rug_pull at audit chain entry {v['seq']}."):
+            assert line in four, (line, four)
+        assert "The control passed" not in four and "(accepted)" not in four, four
+
+
+def test_a_verified_internal_server_says_knight_never_connected_to_it_in_both_tiers(verified, home):
+    from test_findings import fuzz_bytes
+
+    data = fuzz_bytes("fuzz-authorization.jsonl")
+    f, _fresh, v, full, clean = fuzz_lines_of(verified, "mcp.auth_metadata_internal_server", data, "authorization", data)
+    assert f["status"] == "verified"
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        for line in ("Found by: mcp-fuzz authorization, check auth_server_not_internal fail, HTTP 200.",
+                     "Verified: reproduced: a fresh authorization run gave auth_server_not_internal fail with HTTP 200 again, judged by "
+                     f"catalog/verification.yaml mcp_fuzz.auth_metadata_internal_server at audit chain entry {v['seq']}.",
+                     "The metadata document named the finding's authorization server again with host class link_local; Knight never "
+                     "connected to it."):
+            assert line in four, (line, four)
+    assert not HEX64.search(text_of(section(clean, 4).encode()))
+
+
+# An audience finding is judged on a fresh audience run under its own approval, and the report prints
+# its check failed as accepted and the server the operator's token was made for, by its scope id. Each test failed
+# before: the check printed as a plain fail and no line named the token's server.
+def audience_lines_of(verified, fresh_data=None):
+    """An audience candidate from run u1, a fresh audience run v1 that printed `fresh_data` (the fixture's by default),
+    and the verdict knight verify writes on it; the finding as listed, the fresh call entry, the verdict entry and both tiers."""
+    from test_findings import audience_scan, audience_verdict_data, fuzz_findings
+
+    first = audience_scan("u1")
+    (f,) = fuzz_findings()
+    fresh = audience_scan("v1", fresh_data)
+    data = audience_verdict_data(f, first, fresh)
+    v = audit.append(ENGAGEMENT, {"reproduced": "finding_replayed", "not_reproduced": "finding_dropped",
+                                  "inconclusive": "finding_replay_inconclusive"}[data["result"]], data)
+    (got,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == f["id"]]
+    full, clean = mcp_both_tiers(verified)
+    return got, fresh, v, full, clean
+
+
+def test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_both_tiers(verified, home):
+    from test_findings import FOREIGN_SERVER
+
+    f, _fresh, v, full, clean = audience_lines_of(verified)
+    assert f["status"] == "verified"
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        for line in ("Found by: mcp-fuzz audience, check audience_enforced fail (accepted), HTTP 200.",
+                     "Verified: reproduced: a fresh audience run gave audience_enforced fail with HTTP 200 again, judged by "
+                     f"catalog/verification.yaml mcp_fuzz.token_audience_not_validated at audit chain entry {v['seq']}.",
+                     f"The garbage token was refused in both runs; the operator's token was made for MCP server {FOREIGN_SERVER} on the "
+                     "operator's word, and Knight never connected to that server."):
+            assert line in four, (line, four)
+    assert not HEX64.search(text_of(section(clean, 4).encode()))
+
+
+def test_an_audience_finding_whose_server_refuses_the_token_stays_a_candidate_and_section_6_says_why(verified, home):
+    # Failed before, the verdict was a drop that section 6 printed as
+    # not_reproduced. A refused token cannot be told from one that expired or was revoked, so the finding stays a candidate.
+    from knight.verify import mcp_fuzz
+    from test_findings import audience_output
+
+    data = audience_output(audience_enforced="pass")
+    line = next(x for x in data.split(b"\n") if b'"check":"audience_enforced"' in x)
+    f, _fresh, v, full, clean = audience_lines_of(verified, data.replace(line, line.replace(b'"http_status":200', b'"http_status":401')))
+    assert f["status"] == "candidate" and v["kind"] == "finding_replay_inconclusive"
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify's verdict at audit chain entry {v['seq']} was inconclusive: {mcp_fuzz.AUDIENCE_REFUSED}; it is still a "
+                "candidate.") in six, six
+        assert "not_reproduced" not in six, six
+
+
+def test_an_internal_server_whose_fresh_run_read_no_document_stays_a_candidate_and_section_6_says_why(verified, home):
+    # R3C1, failed before the fix (the verdict was a drop): the record holds the last well-known path's status alone,
+    # so no document on a 404 is inconclusive, and section 6 prints its fixed reason and no status.
+    from knight.verify import mcp_fuzz
+    from test_findings import fuzz_bytes, gone_authorization
+
+    f, _fresh, v, full, clean = fuzz_lines_of(verified, "mcp.auth_metadata_internal_server", fuzz_bytes("fuzz-authorization.jsonl"),
+                                              "authorization", gone_authorization())
+    assert f["status"] == "candidate" and v["kind"] == "finding_replay_inconclusive"
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify's verdict at audit chain entry {v['seq']} was inconclusive: {mcp_fuzz.INTERNAL_GONE}; it is still a "
+                "candidate.") in six, six
+        assert "HTTP None" not in six and "not_reproduced" not in six, six
+
+
+def test_a_rug_pull_two_runs_alone_observed_is_labelled_observed_and_never_verified(verified, home):
+    from test_findings import clean_definitions, fuzz_scan, label
+
+    fuzz_scan("f1", clean_definitions(label("tools a"), "a"))
+    fuzz_scan("f2", clean_definitions(label("tools b"), "b"))
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["severity"]["checks"] == []
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert f": observed, not verified: {findings.MCP_FUZZ_OBSERVED}; type mcp.rug_pull, checks none" in six, six
+        assert "knight verify has taken no" not in six, six
+    ten = text_of(section(full, 10).encode())
+    assert f"Observed, not verified: {findings.MCP_FUZZ_OBSERVED}." in ten, ten
+    # R4T3: the full tier prints each tools list hash, and the sanitized tier prints it by its handle alone. Pins that
+    # the hashes reach section 6 through _v(h, "hash"), which the scrubber keys.
+    for h in (label("tools a"), label("tools b")):
+        assert h.encode() in full and h.encode() not in clean
+    assert ", definitions SHA-256 " + label("tools a") in text_of(section(full, 6).encode())
+    assert re.search(r", definitions SHA-256 P-[0-9a-f]{12}, P-[0-9a-f]{12}", text_of(section(clean, 6).encode()))
+
+
+def test_a_rug_pull_candidate_on_a_failed_check_says_no_fresh_definitions_run_was_taken(verified, home):
+    from test_findings import fuzz_scan
+
+    fuzz_scan("f1")
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert ": knight verify has taken no fresh definitions run of it, so no verdict was recorded; type mcp.rug_pull, checks " in six, six
+
+
+# A rug pull drop rests on three fresh runs (mcp_fuzz.RUG_RUNS), and section 6 cites each
+# of them from the verdict's replay_entries in both tiers (report._mcp_fuzz_runs). Failed before: it cited the last run
+# alone, as for a finding judged on one fresh run.
+def test_section_6_cites_each_of_a_dropped_rug_pulls_three_fresh_runs_in_both_tiers(verified, home):
+    from test_findings import fuzz_findings, fuzz_scan, fuzz_verdict_data, stable_runs
+
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    drop = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    a, b, c = (r["seq"] for r in fresh)
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": the fresh definitions runs at audit chain entries {a}, {b} and {c} each gave definitions_stable_in_session pass (HTTP 200); "
+                f"result not_reproduced by knight verify at audit chain entry {drop['seq']}.") in six, six
+        assert "a fresh definitions run gave" not in six, six
+
+
+def test_section_6_names_the_run_that_showed_a_dropped_rug_pull_again_and_never_a_stable_one(verified, home):
+    # R3C2, probe P1. A stable definitions run between the fresh run and the drop (q1) and one after the drop (q2) are
+    # sources that showed no rug pull: before the fix the reader reopened the drop on q2 and section 6 said a later
+    # run reported it again. Once f3 fails a check again it reopens the drop, and section 6 cites f3, not q1 or q2.
+    from test_findings import fuzz_findings, fuzz_scan, fuzz_verdict_data, stable_definitions, stable_runs
+
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    fuzz_scan("q1", stable_definitions())
+    drop = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    fuzz_scan("q2", stable_definitions())
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert f"result not_reproduced by knight verify at audit chain entry {drop['seq']}." in six, six
+        assert "reported it again" not in six, six
+    again = fuzz_scan("f3")
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify dropped it at audit chain entry {drop['seq']}, and a later mcp-fuzz run at audit chain entry {again['seq']} "
+                "reported it again, so it is a candidate once more.") in six, six
+
+
+def test_section_6_names_a_run_stable_at_the_pulled_list_that_reopened_a_dropped_rug_pull(verified, home):
+    # Failed before the fix: a run stable at B, the list the server changed to, kept the drop,
+    # since the finding held B, and section 6 named no run. The fresh run started from A and the later run served B,
+    # so the drop is reopened and section 6 cites that run.
+    from test_findings import TOOLS_B, clean_definitions, fuzz_findings, fuzz_scan, fuzz_verdict_data, stable_runs
+
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    drop = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    again = fuzz_scan("f2", clean_definitions(TOOLS_B, "b"))
+    assert [g["status"] for g in fuzz_findings()] == ["candidate"]
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify dropped it at audit chain entry {drop['seq']}, and a later mcp-fuzz run at audit chain entry {again['seq']} "
+                "reported it again, so it is a candidate once more.") in six, six
+
+
+# A definitions run whose every tools list was paged is no source of the rug pull and
+# reopens its drop all the same (findings.mcp_fuzz_unquiet); section 6 cites that run as the one that reopened it.
+# Failed before: the reader kept the drop, and section 6 gave the drop's words.
+@pytest.mark.parametrize("also_between", [False, True], ids=["after", "between_and_after"])
+def test_section_6_names_a_paged_run_that_is_no_source_as_the_run_that_reopened_a_dropped_rug_pull(verified, home, also_between):
+    # With such a run between the fresh runs and the drop as well, the drop moved nothing, and section 6 says so.
+    from test_findings import all_partial, fuzz_findings, fuzz_scan, fuzz_verdict_data, stable_runs
+
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    if also_between:
+        fuzz_scan("m1", all_partial("m", {"cut": True}))
+    drop = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    again = fuzz_scan("f2", all_partial("p", {"more": True}))
+    assert [g["status"] for g in fuzz_findings()] == ["candidate"]
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        if also_between:
+            assert (f": knight verify's verdict at audit chain entry {drop['seq']} moved nothing, since an mcp-fuzz run newer than its "
+                    "fresh definitions run reported the finding.") in six, six
+            continue
+        assert (f": knight verify dropped it at audit chain entry {drop['seq']}, and a later mcp-fuzz run at audit chain entry {again['seq']} "
+                "reported it again, so it is a candidate once more.") in six, six
+
+
+# R4T4: section 6 gives a fuzz candidate knight verify skips the skip's words only while it has no verdict (the `not
+# verdicts` operand of _mcp_why_candidate). An audience finding judged inconclusive, then reported again by a run that
+# names no server its token was made for, says the verdict was inconclusive; without the operand it read as skipped,
+# as if no verdict had been recorded.
+def test_section_6_gives_an_inconclusive_fuzz_verdict_over_the_skip_of_a_later_source(verified, home):
+    from test_findings import audience_scan, by_id, fuzz_findings, origin_verdict_data
+
+    first = audience_scan("u1")
+    (f,) = fuzz_findings()
+    fresh = audience_scan("v1", foreign="billing")
+    unsaid = dict.fromkeys(findings.MCP_FUZZ_VERDICT_FIELDS[1:])
+    v = audit.append(ENGAGEMENT, "finding_replay_inconclusive", origin_verdict_data(f, first, fresh, result="inconclusive",
+                                                                                    reason=findings.MCP_FUZZ_OTHER_FOREIGN, **unsaid))
+    audience_scan("u2", foreign=None)
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and findings._mcp_replayable(got) == f"finding {f['id']}: {findings.MCP_FUZZ_NO_FOREIGN}"
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (f": knight verify's verdict at audit chain entry {v['seq']} was inconclusive: {findings.MCP_FUZZ_OTHER_FOREIGN}; it is "
+                "still a candidate.") in six, six
+        assert "knight verify skips it" not in six, six
+
+
+# R4T5: _mcp_reopened_by renders no report when the sources of a dropped rug pull cannot be read back, and says so in
+# a ReportError, never a bare RecordError or FindingError. Pins the wrap: the chain and the fold each raise.
+@pytest.mark.parametrize("broken", ["chain", "record"])
+def test_a_dropped_rug_pull_whose_sources_cannot_be_read_renders_no_report(home, monkeypatch, broken):
+    from test_findings import by_id, fuzz_findings, fuzz_scan, fuzz_verdict_data, stable_runs
+
+    report = importlib.import_module("knight.report")
+    first = fuzz_scan("f1")
+    (f,) = fuzz_findings()
+    fresh = stable_runs()
+    drop = audit.append(ENGAGEMENT, "finding_dropped", fuzz_verdict_data(f, first, fresh))
+    got = by_id(f["id"])
+    assert got["status"] == "dropped" and report._mcp_reopened_by(got, drop) is None
+
+    def unreadable(engagement):
+        raise records.RecordError("the audit chain cannot be read")
+
+    def unbuilt(reader, f, replays):
+        raise findings.FindingError("the record does not build")
+
+    with monkeypatch.context() as m:
+        if broken == "chain":
+            m.setattr(records, "chain", unreadable)
+        else:
+            m.setattr(findings, "_mcp_fuzz_quiet", unbuilt)
+        with pytest.raises(report.ReportError) as err:
+            report._mcp_reopened_by(got, drop)
+    said = "the audit chain cannot be read" if broken == "chain" else "the record does not build"
+    assert str(err.value) == f"the report is not rendered: the sources of finding {f['id']} cannot be read: {said}"
+
+
+# R3C6 and R3D8: a fuzz candidate knight verify skips says so in section 6, in the skip's fixed words, and not that no
+# fresh run has been taken yet, as if one would come. An internal authorization server an audience run found first,
+# and an audience finding whose run names no server its token was made for. Failed before the fix.
+@pytest.mark.parametrize(("fixture", "kind"), [("fuzz-authorization.jsonl", "mcp.auth_metadata_internal_server"),
+                                               ("fuzz-audience.jsonl", "mcp.token_audience_not_validated")])
+def test_section_6_says_why_knight_verify_skips_a_fuzz_candidate(verified, home, fixture, kind):
+    from test_findings import fuzz_bytes, fuzz_scan
+
+    fuzz_scan("f1", fuzz_bytes(fixture), profile="audience")
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["standards"]["type"] == kind]
+    why = findings._mcp_replayable(f)
+    assert why is not None and why.startswith(f"finding {f['id']}")
+    tail = why.removeprefix(f"finding {f['id']}")
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert ": knight verify skips it, so no verdict was recorded: finding " in six and f"{tail}; type {kind}, " in six, six
+        assert "has taken no fresh" not in six, six
+    assert f"skips it, so no verdict was recorded: {why}; " in text_of(section(full, 6).encode())
 
 
 # The sanitized tier prints a fuzz title as written, one of Knight's fixed lines (report.FIXED_TITLES), so
@@ -4369,7 +4849,7 @@ def test_a_verified_and_a_dropped_mcp_finding_print_in_sections_4_and_6_by_close
     model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
     full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
     four, six = text_of(section(full, 4).encode()), text_of(section(full, 6).encode())
-    assert "Only MCP findings a second inventory of the same server, in a fresh session, reproduced appear here." in four
+    assert MCP_INTRO in four
     assert "Between the two inventories: the description changed between two inventories." in four
     assert f"judged on the second inventory at audit chain entry {second_seq}." in four and "Knight keeps no word of a description." in four
     assert f"Dropped: finding {gone['id']}" in six and "; the description changed between two inventories." in six
@@ -5374,7 +5854,8 @@ def test_section_6_never_says_a_later_inventory_reopened_an_mcp_drop_that_moved_
     assert drop["data"]["source_entries"] == [f["sources"][0]["chain_seq"]] and by_id(f["id"])["status"] == "candidate"
     later = inspect_scan("m3")
     life = findings.lifecycle(ENGAGEMENT)[f["id"]]
-    why, cited = report._mcp_why_candidate(by_id(f["id"]), life, report.RENDERER)
+    parts, cited = report._mcp_why_candidate(by_id(f["id"]), life, report.RENDERER)
+    why = "".join(p if isinstance(p, str) else p.text for p in parts)
     assert why == (f"knight verify's verdict at audit chain entry {drop['seq']} moved nothing, since the inventories it names are not those "
                    "that reported the finding before its second inventory.")
     assert later["seq"] not in cited and unnamed["seq"] < second["seq"]
@@ -7814,3 +8295,66 @@ def test_the_methodology_names_the_calls_that_reached_a_legacy_suite(verified, h
     shown = text_of(section(full, 3).encode())
     assert ("Lane mcp, tool mcp-call, profile call: 1 finished call reached the far end over a legacy TLS suite (a key "
             "exchange with no forward secrecy, or SHA-1 message authentication), recorded and not refused.") in shown, shown
+
+
+# Section 7 names a definitions run that answered a tools list and
+# none whole, in fixed words, one line per server, target and reason. Failed before: the section held no line for it,
+# so the server read as one with stable tools.
+def test_section_7_names_a_definitions_run_with_no_whole_tools_list_in_both_tiers(verified, home):
+    from test_findings import all_partial, fuzz_scan
+
+    report = importlib.import_module("knight.report")
+    fuzz_scan("f1", all_partial("p", {"more": True}))
+    fuzz_scan("f2", all_partial("q", {"more": True}))
+    fuzz_scan("f3", all_partial("c", {"cut": True}))
+    assert findings.collect(ENGAGEMENT) == []
+    full, clean = mcp_both_tiers(verified)
+    paged = (f"Not judged: MCP server ledgerline, target ledgerline.lab.test, 2 definitions runs: {report.NO_WHOLE_LIST['paged']}, "
+             "so Knight never takes them to show the server's tools stable.")
+    cut = (f"Not judged: MCP server ledgerline, target ledgerline.lab.test, 1 definitions run: {report.NO_WHOLE_LIST['cut']}, "
+           "so Knight never takes it to show the server's tools stable.")
+    seven = text_of(section(full, 7).encode())
+    assert paged in seven and cut in seven, seven
+    clean_seven = text_of(section(clean, 7).encode())
+    for key in ("paged", "cut"):
+        assert f": {report.NO_WHOLE_LIST[key]}, so Knight never takes " in clean_seven, clean_seven
+
+
+# Section 7 names a definitions run with a whole first list and relists paged, cut or
+# failed too_many, and one with whole lists and a check in error, in both tiers; a run whose check failed is not named.
+# Failed before: mcp_fuzz_no_whole named only a run with no whole list, so section 7 held no line for these.
+@pytest.mark.parametrize(("shape", "key"), [("whole first, relists paged", "paged"), ("whole first, relists cut", "cut"),
+                                            ("whole first, relists too_many", "failed"), ("whole lists, checks error", "error")])
+def test_section_7_names_a_definitions_run_with_a_whole_first_list_and_a_list_not_whole_in_both_tiers(verified, home, shape, key):
+    from test_findings import NAMED, fuzz_scan, partial_definitions
+
+    report = importlib.import_module("knight.report")
+    fuzz_scan("f1", NAMED[shape][0]())
+    fuzz_scan("f2", partial_definitions("x", {"more": True}, "fail", "changed"))
+    full, clean = mcp_both_tiers(verified)
+    line = (f"Not judged: MCP server ledgerline, target ledgerline.lab.test, 1 definitions run: {report.NO_WHOLE_LIST[key]}, "
+            "so Knight never takes it to show the server's tools stable.")
+    seven = text_of(section(full, 7).encode())
+    assert line in seven and seven.count("Not judged: MCP server") == 1, seven
+    clean_seven = text_of(section(clean, 7).encode())
+    assert f": {report.NO_WHOLE_LIST[key]}, so Knight never takes it to show the server's tools stable." in clean_seven, clean_seven
+    assert clean_seven.count("Not judged: ") == 1, clean_seven
+
+
+#  knight verify skips an audience group with no signed
+# approval for its call, or whose token slot opens no token now (verifier._signed, _keyed), and a skip writes no chain
+# entry, so the report cannot tell a skip from a verify not yet run. Section 6 says in fixed words
+# (report.AUDIENCE_NEEDS) what knight verify needs before it takes a fresh audience run. Failed before: section 6 said
+# no fresh audience run had been taken, as if one would come.
+def test_section_6_says_what_knight_verify_needs_for_an_audience_candidate_with_no_verdict(verified, home):
+    from test_findings import audience_scan
+
+    report = importlib.import_module("knight.report")
+    audience_scan("u1")
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["standards"]["type"] == "mcp.token_audience_not_validated"]
+    assert findings._mcp_replayable(f) is None
+    full, clean = mcp_both_tiers(verified)
+    for raw in (full, clean):
+        six = text_of(section(raw, 6).encode())
+        assert (": knight verify has taken no fresh audience run of it, so no verdict was recorded, and "
+                f"{report.AUDIENCE_NEEDS}; type mcp.token_audience_not_validated, ") in six, six
