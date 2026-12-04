@@ -1807,6 +1807,29 @@ def test_an_unresolvable_name_is_refused(verified, home, docker):
     assert "cannot resolve" in result.reasons[0]
 
 
+CONFLICT = b'docker: Error response from daemon: Conflict. The container name "/x" is already in use by container "y".\n'
+
+
+@needs_opa
+def test_a_lookup_whose_docker_run_exits_125_is_knights_own_refusal_never_the_targets(verified, home, docker, monkeypatch):
+    # docker run exits 125 for any refusal of the daemon, a container of the same name among them, so the
+    # lookup's container never ran and found nothing. The call was refused "cannot resolve", class target_caused, as if
+    # the name were at fault; now it is refused infra_transient in fixed words, and no address is taken.
+    real = FakeDocker.__call__
+
+    def refused(self, cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "run" and cmd[cmd.index("--name") + 1].endswith("-resolve"):
+            self.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 125, b"", CONFLICT)
+        return real(self, cmd, **kwargs)
+
+    monkeypatch.setattr(FakeDocker, "__call__", refused)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == failure.INFRA_TRANSIENT
+    assert result.reasons == [run.LOOKUP_REFUSED]
+    assert "resolved_address" not in result.call and docker.guards == []
+
+
 @needs_opa
 def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_path, home, docker, quiet_host):
     s = scope.load(EXAMPLE)
@@ -7439,6 +7462,56 @@ def test_a_call_id_that_is_not_32_hex_is_refused_before_any_entry(verified, home
         run.execute(dict(SCAN), verified[0], verified[2], call_id=given)
     assert leased == [] and docker.calls == []
     assert not audit.chain_path("lab-001").exists()
+
+
+@needs_opa
+def test_a_lease_file_a_hard_kill_left_does_not_refuse_the_next_attempt_at_the_call(verified, home, docker, monkeypatch):
+    # Failed before its fix: a worker killed after it took the call's lease and before the call's start
+    # leaves the lease file with no lock on it, and knightd hands the next attempt the same call id. reconcile.lease
+    # made the file with an exclusive create, so that attempt raised FileExistsError out of run.execute and the call
+    # was refused for good (dispatch.raised). Now the attempt takes the lease over, since no live process holds its
+    # lock, holds it through the gate and the tool, and removes the file as it returns.
+    from knight import reconcile
+
+    given = "fedcba9876543210" * 2
+    left = reconcile.lease_path("lab-001", given)
+    paths.private_dir(left.parent)
+    left.write_bytes(b"")
+    left.chmod(0o600)
+    assert run._lease_held("lab-001", given) is False
+    held = []
+    inner = run._execute
+
+    def watched(*args, **kwargs):
+        held.append(run._lease_held("lab-001", kwargs["call_id"]))
+        return inner(*args, **kwargs)
+
+    monkeypatch.setattr(run, "_execute", watched)
+    result = run.execute(dict(SCAN), verified[0], verified[2], call_id=given)
+    assert result.status == "done", result.reasons
+    assert held == [True]
+    (start,) = _starts()
+    assert start["data"]["call_id"] == given == _calls()[-1]["call_id"] == json.loads(sealed.text(result.record))["call_id"]
+    assert len(docker.calls) == 2 and not left.exists()
+
+
+@needs_opa
+def test_a_call_whose_lease_another_holder_has_is_refused_before_any_entry_and_keeps_the_holders_file(verified, home, docker):
+    # A pin, but for the error's name: taking over a lease file that was left must not let a second
+    # attempt run a call a holder still has. It raises LeaseHeld before the gate, the chain or any container, and the
+    # holder's lease file stays where it is; dispatch.raised records the refusal as infra_fatal, as it did before.
+    from knight import reconcile
+
+    given = "0123456789abcdef" * 2
+    with reconcile.lease("lab-001", given):
+        left = reconcile.lease_path("lab-001", given)
+        theirs = left.stat()
+        with pytest.raises(reconcile.LeaseHeld) as raised:
+            run.execute(dict(SCAN), verified[0], verified[2], call_id=given)
+        assert failure.of_error(raised.value, failure.INFRA_FATAL) == failure.INFRA_FATAL
+        assert docker.calls == [] and not audit.chain_path("lab-001").exists()
+        assert os.path.samestat(left.stat(), theirs) and run._lease_held("lab-001", given) is True
+    assert not left.exists()
 
 
 # --- The commit refuses at the last moment, and a stop after it keeps the tool from starting ---------

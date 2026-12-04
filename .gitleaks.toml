@@ -45,8 +45,16 @@ paths = ['''docs/research/''', '''package-lock\.json''', '''^config/authorizatio
 id = "local-home-path"
 description = "Absolute path from a personal machine"
 regex = '''/(Users|home)/[a-z][a-z0-9_-]+/'''
-[rules.allowlist]
+[[rules.allowlists]]
 regexes = ['''/(Users|home)/(runner|user|you|alice|bob|example)/''']
+
+# The one bundle record the repository ships is not a personal machine path. The pattern pins that exact file,
+# anchored so it clears only the repo-relative name and not an absolute path that embeds it; any other personal
+# path still fires. The target is the line, since the record prefix sits outside the rule's own match, so a second
+# personal path elsewhere on a line that names this record is cleared with it, the one limit the design records.
+[[rules.allowlists]]
+regexTarget = "line"
+regexes = ['''(?:^|[^\w./-])(?:\./)?demo/home/audit/lab-001\.jsonl(?:$|[^\w.-])''']
 
 [[rules]]
 id = "generic-api-key"

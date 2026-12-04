@@ -3736,6 +3736,12 @@ UNSHIMMED_CHILDREN = {
         " child imports json and os only",
     ("tests/test_replay.py", "run"):
         "replay/replay.py runs under -I as it runs inside its image, and imports the standard library only",
+    ("tests/bundlefix.py", "plain_python"):
+        "checker/knight_check.py runs under -I and -S as a client runs it, with neither Knight nor an installed package"
+        " on its path, and imports the standard library only",
+    ("tests/bundlefix.py", "bare_python"):
+        "checker/knight_check.py runs with no option that guards its import path, as a client who was handed a bundle"
+        " runs it, to show that a file planted beside it is never imported; it imports the standard library only",
 }
 
 _Pos = tuple[int, int]
@@ -5881,6 +5887,7 @@ SECURITY_MODULES = (
     "src/knight/events.py",
     "src/knight/eventlog.py",
     "src/knight/broker.py",
+    "src/knight/bundle.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

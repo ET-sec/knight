@@ -273,6 +273,7 @@ jobs:
           tests/test_admission.py
           tests/test_advisor_plan.py
           tests/test_authenticator.py
+          tests/test_bundle.py
           tests/test_changelog.py
           tests/test_check_quickstart.py
           tests/test_check_repo_attack.py
@@ -365,6 +366,7 @@ jobs:
           tests/test_check_python_cleanup.py
           tests/test_check_repo_metrics.py
           tests/test_check_repo_tracked.py
+          tests/test_checker.py
           tests/test_commitsvc.py
           tests/test_conftest_umask.py
           tests/test_consult.py

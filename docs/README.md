@@ -35,6 +35,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [trust/](trust/README.md) | Every way to approve, sign in and prove the target's owner agreed: what each method proves, whether it is phishing resistant, what leaves the machine, and which are built or planned |
 | [osint.md](osint.md) | Design for the organization-level open source intelligence (OSINT) lane, and what is built: sources, terms, hard lines on personal data, and how findings stay candidates until signed into scope |
 | [report.md](report.md) | The findings report: `knight report render`, `lint` and `sign`, the full and sanitized tiers, what lint checks, the tester's notes file, the Static Analysis Results Interchange Format (SARIF) export, and the HyperText Markup Language (HTML) and Portable Document Format (PDF) formats named but not built |
+| [bundle.md](bundle.md) | The engagement bundle: `knight bundle export` and `knight bundle witness`, what a bundle holds, how its reader checks it with the stand-alone checker, and what that checker cannot check |
 | [ci.md](ci.md) | `knight ci` and `knight report sarif`: the run a continuous integration (CI) job makes under a signed scope, its exit codes, what it refuses before any call, the pull request diff, the job's evidence key, and what the SARIF file holds and never holds |
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |

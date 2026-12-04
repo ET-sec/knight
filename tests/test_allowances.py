@@ -38,6 +38,7 @@ IDS = [
     "t1-19-ci-readable-keys",
     "t1-20-doctor-signing-key",
     "t1-21-upstream-signatures",
+    "t1-22-bundle",
     "t1-23-signer-format-1",
     "t2-01-egress-tool-side",
     "t2-06-lima-ssh",
@@ -169,6 +170,7 @@ PLACES = {
     "t1-19-ci-readable-keys": ({("src/knight/ci.py", s) for s in ("readable_keys", "_private_key", "RAW_ED25519_BYTES")}, OPERATOR),
     "t1-20-doctor-signing-key": ({("src/knight/doctor.py", "signing_key")}, OPERATOR),
     "t1-21-upstream-signatures": ({("src/knight/supply.py", "verify_openpgp"), ("src/knight/supply.py", "GOSUMDB")}, ("upstream-signature", "ed25519")),
+    "t1-22-bundle": ({("src/knight/bundle.py", "sign"), ("checker/knight_check.py", "ed25519_verify")}, OPERATOR),
     "t1-23-signer-format-1": ({("src/knight/signer.py", "verify_classical")}, OPERATOR),
     # The TLS 1.3 floor closed TLS 1.2 on Knight's own link to the proxy and to the hosts it chooses.
     "t2-01-egress-tool-side": ({("egress/serve.py", "server_context"), ("src/knight/egress.py", "Authority.make"), ("src/knight/egress.py", "Authority._sign")}, ("classical-tls-group", "ecdsa-p256", "classical-certificate")),

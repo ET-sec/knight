@@ -415,6 +415,144 @@ def test_a_failed_reconcile_keeps_the_engagement_paused_with_its_rows_untouched(
     assert flag is not None and flag["reason"] == "reconcile_failed"
 
 
+def test_a_start_whose_lease_cannot_be_taken_keeps_the_engagement_paused_as_a_failed_reconcile(monkeypatch, signed, capsys):
+    """Failed before its change: once reconcile's passes went on past a lease they could not take,
+    a start left that way no longer stopped the restart. knightd finished its row as abandoned and paused the
+    engagement as an ordinary restart, which one signed continue lifts, with that start open and its containers not
+    looked at. Before, reconcile raised there and the engagement stayed paused as a failed reconcile; it does again,
+    now after both passes ran and every entry is written."""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    unreached, dead, leased, waiting = admitted(signed, kf.calls(4))
+    with writer() as store:
+        for call_id in (unreached, dead, leased):
+            assert store.lease(call_id, 1)
+    not_looked_at, settled = start(unreached), start(dead)
+    # What stands at the first start's lease path is a named pipe, so its lease cannot be taken.
+    path = reconcile.lease_path(ENG, unreached)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.mkfifo(path, 0o600)
+    orphan = secrets.token_hex(16)
+    kept = fake.place(ENG, "scout", role="guard", call_id=unreached)
+    gone = fake.place(ENG, "scout", role="guard", call_id=dead)
+    swept = fake.place(ENG, "scout", role="guard", call_id=orphan)
+    before = stored()
+    capsys.readouterr()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        # Every row is as the dead knightd left it, as when reconcile raised.
+        assert stored() == before and [before[i].state for i in (unreached, dead, leased, waiting)] == ["leased", "leased", "leased", "queued"]
+        assert sched("requeue") == []
+        # Both passes ran to their end: the other start has its outcome, and what the orphan pass removed is recorded.
+        entries = audit.entries(ENG)
+        abandoned = [e["data"] for e in entries if e["kind"] == "call" and e["data"].get("status") == reconcile.ABANDONED]
+        assert [(d["call_id"], d["start_entry"], d["containers_removed"]) for d in abandoned] == [(dead, settled["seq"], [gone.id])]
+        (killed,) = [e["data"] for e in entries if e["kind"] == audit.ORPHAN_KILLED]
+        assert [(c["call_id"], c["containers"]) for c in killed["calls"]] == [(orphan, [swept.id])]
+        assert [w["seq"] for w in audit.open_starts(entries)] == [not_looked_at["seq"]]
+        assert (kept.state, gone.state, swept.state) == ("running", "removed", "removed")
+        err = capsys.readouterr().err
+        assert "its lease could not be taken" in err and "the engagement stays paused" in err
+        # Continue runs the restart again and is refused while the pipe stands, with nothing lifted.
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["reconcile_failed"]
+        assert daemon.holds.reason(ENG) == "reconcile_failed" and stored() == before
+        flag = control.read_pause(ENG)
+        assert flag is not None and flag["reason"] == "reconcile_failed"
+        # The pipe removed, the same continue settles the start it could not look at, and the engagement goes on.
+        path.unlink()
+        assert kf.signed_continue(signed)["refused"] == []
+        wait_for(lambda: counted("done") == 2, what="the two calls that never reached their commit to run")
+        rows = stored()
+        assert (rows[unreached].state, rows[dead].state, kept.state) == ("abandoned", "abandoned", "removed")
+        assert audit.open_starts(audit.entries(ENG)) == []
+    assert sorted(seen.ids) == sorted([leased, waiting])
+
+
+def test_a_lease_only_the_orphan_pass_could_not_take_keeps_the_restart_paused_as_a_failed_reconcile(monkeypatch, signed, capsys):
+    """The other side of the test above: a lease only the orphan pass could not take. A call with no open start whose
+    lease cannot be taken is left by the orphan pass and named, and the restart stays paused as a failed reconcile,
+    with no row requeued: knightd cannot tell that call from a leased row's last attempt, whose next attempt would meet
+    its containers by name. The orphan pass still removes what it could and records it. (In an older Knight the restart
+    went on to its ordinary pause.)"""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    leased, waiting = admitted(signed, kf.calls(2))
+    with writer() as store:
+        assert store.lease(leased, 1)
+    stuck, orphan = "a" * 32, "b" * 32
+    path = reconcile.lease_path(ENG, stuck)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.mkfifo(path, 0o600)
+    kept = fake.place(ENG, "scout", role="guard", call_id=stuck)
+    swept = fake.place(ENG, "scout", role="guard", call_id=orphan)
+    capsys.readouterr()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        rows = stored()
+        assert (rows[leased].state, rows[waiting].state) == ("leased", "queued")
+        assert sched("requeue") == []
+        (killed,) = [e["data"] for e in audit.entries(ENG) if e["kind"] == audit.ORPHAN_KILLED]
+        assert [(c["call_id"], c["containers"]) for c in killed["calls"]] == [(orphan, [swept.id])]
+        assert (kept.state, swept.state) == ("running", "removed")
+        err = capsys.readouterr().err
+        assert f"call {stuck} on " in err and "its lease could not be taken" in err and "the engagement stays paused" in err
+    flag = control.read_pause(ENG)
+    assert flag is not None and flag["reason"] == "reconcile_failed"
+
+
+@pytest.mark.parametrize("why", ["lease", "daemon"])
+def test_a_leased_row_whose_left_containers_the_orphan_pass_could_not_sweep_is_never_requeued(monkeypatch, signed, capsys, why):
+    """knightd died with a call leased, its lookup's guard, holder and
+    container up and no start written. The orphan pass could not sweep them: the call's lease could not be taken (a
+    pipe stands at its path) or the daemon did not answer its listing. Requeued then, the call's next attempt runs under
+    the same call id, attempt and run id, so it meets those containers by name and removes or reads them. Now the
+    restart stays paused as a failed reconcile, the row stays leased and nothing is requeued or run, the containers are
+    untouched, and continue is refused the same way; once a reconcile has swept them, continue requeues and runs it."""
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
+    seen = Seen()
+    monkeypatch.setattr(run, "execute", seen)
+    left, waiting = admitted(signed, kf.calls(2))
+    with writer() as store:
+        assert store.lease(left, 1)
+    # What the dead attempt left: its lease file, and its lookup's three containers on the lanes daemon.
+    path = reconcile.lease_path(ENG, left)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if why == "lease":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_bytes(b"")
+        fake.down = "the drill's daemon is down"
+    boxes = [fake.place(ENG, "scout", role=role, run_id="r1", state=state, call_id=left)
+             for role, state in (("guard", "running"), ("holder", "exited"), ("tool", "exited"))]
+    before = stored()
+    capsys.readouterr()
+    with kf.running() as daemon:
+        assert daemon.holds.reason(ENG) == "reconcile_failed"
+        assert stored() == before and (before[left].state, before[waiting].state) == ("leased", "queued")
+        assert sched("requeue") == [] and seen.ids == []
+        assert [b.state for b in boxes] == ["running", "exited", "exited"]
+        assert [e for e in audit.entries(ENG) if e["kind"] == audit.ORPHAN_KILLED] == []
+        err = capsys.readouterr().err
+        assert "could not sweep" in err and "the engagement stays paused" in err
+        found = proceed()
+        assert [r["reason_code"] for r in found["refused"]] == ["reconcile_failed"]
+        assert daemon.holds.reason(ENG) == "reconcile_failed" and stored() == before and sched("requeue") == []
+        assert [b.state for b in boxes] == ["running", "exited", "exited"]
+        # Mended: the pipe gone or the daemon up again, the same continue sweeps the call's containers, then requeues it.
+        if why == "lease":
+            path.unlink()
+        else:
+            fake.down = None
+        assert kf.signed_continue(signed)["refused"] == []
+        assert [b.state for b in boxes] == ["removed", "removed", "removed"]
+        (killed,) = [e["data"] for e in audit.entries(ENG) if e["kind"] == audit.ORPHAN_KILLED]
+        assert [(c["call_id"], sorted(c["containers"])) for c in killed["calls"]] == [(left, sorted(b.id for b in boxes))]
+        assert [e["data"]["count"] for e in sched("requeue")] == [1]
+        wait_for(lambda: counted("done") == 2, what="both calls to run once the left containers were swept")
+    assert sorted(seen.ids) == sorted([left, waiting])
+
+
 def test_continue_after_a_failed_reconcile_settles_what_the_dead_knightd_left(monkeypatch, signed):
     fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address=ADDRESS))
     seen = Seen()

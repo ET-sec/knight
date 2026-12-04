@@ -7,8 +7,13 @@ Before this module only `knight halt` closed such a commit, by stopping the whol
 
 Leases. run.execute and osint.execute each hold an exclusive flock on $KNIGHT_HOME/leases/<engagement>/<call id> from before the call's
 first entry until it returns (`lease`), and the operating system drops the lock when the process dies, however it
-dies. Reconcile acts on a call only when it takes that lock without waiting (`try_lease`), and holds it while it
-acts, so a call whose process still runs is never touched. A start with no call id, written before calls had one,
+dies. The lock is the holder, never the file: a process killed before its call's start and before any container of
+the call leaves its lease file with nothing to bring reconcile to it, and the call's next attempt, which knightd runs
+under the same call id, takes the file over, while an attempt at a lease whose lock is held raises LeaseHeld (`lease`).
+Reconcile acts on a call only when it takes that lock without waiting (`try_lease`), and holds it while it
+acts, so a call whose process still runs is never touched. A lease it cannot take at all, since what stands at its
+path is no ordinary file or the open fails, leaves that one call or start as it is, reported in `left`, and both
+passes go on to the rest. A start with no call id, written before calls had one,
 has no lease and no label to find its containers by; reconcile reports it and leaves it to knight halt. A lease is
 a file under one $KNIGHT_HOME: a run under another home, on the same daemon and engagement, is not seen as live.
 
@@ -45,6 +50,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -62,23 +68,45 @@ ABANDONED = "abandoned"
 # osint.LANE and osint.QUERY, named here since osint imports this module for its lease.
 OSINT_LANE, OSINT_QUERY = "osint", "osint_query"
 KILL_CONFIRMED, DEADLINE_PASSED = "kill_confirmed", "deadline_passed"
+# How many times an attempt at a lease opens its file again when the file it locked is no longer the one at the path
+# (`_take`). Each such miss means a holder returned in that instant, so a few cover any real run of them.
+LEASE_TRIES = 4
 
 
 class ReconcileError(Exception):
-    """Reconcile acted on nothing: the engagement cannot name a folder, or its audit chain does not verify."""
+    """Reconcile acted on nothing: the engagement cannot name a folder, or its audit chain does not verify. From `lease` and `try_lease` it is a lease that was not taken: one that is held (LeaseHeld), or one whose file is not an ordinary file."""
+
+
+class LeaseHeld(ReconcileError):
+    """A call's lease was asked for while its lock was held, or could not be taken in LEASE_TRIES opens (`lease`, `_take`): nothing was taken and nothing was removed."""
 
 
 @dataclass
 class Report:
-    """What one reconcile did (`done`), what it left open or could not confirm (`left`), and the entries it wrote."""
+    """What one reconcile did (`done`), what it left open or could not confirm (`left`), and the entries it wrote.
+
+    `unreached` holds the entry number of each open start the pass could not look at, since its lease could not be
+    taken at all (`_settle`): each is in `left` too. knightd's restart reads it to keep its engagement paused as a
+    failed reconcile (knightd.py `recover_engagement`). A start whose call is live is in `left` alone.
+
+    `unswept` names each call and each daemon the orphan pass could not sweep: a call whose lease could not be taken
+    at all or whose containers the daemon did not confirm removed, and a daemon that did not answer its listing or
+    listed past the cap. Each is in `left` too. A lanes daemon that could not be named is in `left` alone: a call
+    names its daemon the same way (container.backend), so a knightd that cannot name it could not have started a call's
+    container there either. knightd's restart reads it as it reads
+    `unreached`: a call it requeued runs under the same call id, attempt and run id, so its next attempt
+    would meet the containers its last one left, by name.
+    """
 
     engagement: str
     done: list[str] = field(default_factory=list)
     left: list[str] = field(default_factory=list)
     entries: list[int] = field(default_factory=list)
+    unreached: list[int] = field(default_factory=list)
+    unswept: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"engagement": self.engagement, "done": self.done, "left": self.left, "entries": self.entries}
+        return {"engagement": self.engagement, "done": self.done, "left": self.left, "entries": self.entries, "unreached": self.unreached, "unswept": self.unswept}
 
 
 def lease_path(engagement: str, call_id: str) -> Path:
@@ -94,15 +122,20 @@ def lease_path(engagement: str, call_id: str) -> Path:
 def lease(engagement: str, call_id: str) -> Iterator[None]:
     """Hold the lease of a call this process runs, from before its first entry until it returns.
 
-    The file is new, since the call id is, and the lock is taken at once; the operating system drops it when the
-    process dies. On return the file is removed, then the lock dropped, so a reconcile that opened it meanwhile
+    The lock is taken at once, without waiting, and the operating system drops it when the process dies. A lease file
+    that is there already is taken over when its lock is free: a process killed after it took the lease, before its
+    call's start and before any container of the call, leaves the file with no start and no container, so no pass of
+    reconcile visits it, and knightd hands the call's next attempt the same call id. When the lock is held, by the
+    process that runs the call or, at that moment, by a reconcile, a close, a halt's stopped step (audit.py
+    `_stopped`) or a knight-net call's check of an unanswered start (run.py `_lease_held`), this raises LeaseHeld and touches nothing. On return the file is removed, then the lock dropped, so a reconcile that opened it meanwhile
     finds it held and one that comes later finds no file and the call's outcome in the chain.
     """
     path = lease_path(engagement, call_id)
     paths.private_dir(path.parent)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = _take(path)
+    if fd is None:
+        raise LeaseHeld(f"the lease of call {call_id} of engagement {engagement} is held, by the process that runs the call or, at this moment, by a reconcile, a close, a halt's stopped step or a knight-net check of an unanswered start; a call has one holder")
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield
     finally:
         _drop(path, fd)
@@ -113,17 +146,62 @@ def try_lease(engagement: str, call_id: str) -> Iterator[bool]:
     """Take a call's lease without waiting: True while this process holds it, False when a live process does."""
     path = lease_path(engagement, call_id)
     paths.private_dir(path.parent)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
+    fd = _take(path)
+    if fd is None:
         yield False
         return
     try:
         yield True
     finally:
         _drop(path, fd)
+
+
+def _take(path: Path) -> int | None:
+    """Open and lock the lease file at `path` without waiting: its descriptor, or None when its lock is held.
+
+    The lock says whether a holder lives, never the file: one a dead process left is locked like a new one. The open
+    follows no link, waits on nothing and takes no terminal, and what it opened must be an ordinary file: a named pipe
+    or a device at the path raises ReconcileError, neither locked nor removed, and a folder or a socket fails the open
+    itself. A holder that returns removes its file and then drops its lock (`_drop`), so a file opened a
+    moment before can be locked once no path names it, and that lock would keep no later attempt out. So the locked
+    file must still be the one at the path, else it is closed and the open is made again, LEASE_TRIES times at most;
+    past that the lease reads as held, the answer that touches nothing. Only a holder that passed this check removes
+    the file, so two processes never hold one call.
+    """
+    for _ in range(LEASE_TRIES):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ReconcileError(f"the lease of call {path.name} of engagement {path.parent.name} is not an ordinary file, so it is neither locked nor removed")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _at(path, fd):
+                return fd
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+    return None
+
+
+def _at(path: Path, fd: int) -> bool:
+    """Whether the open file `fd` is the one `path` names now, following no link."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.lstat(path))
+    except FileNotFoundError:
+        return False
+
+
+def _not_taken(exc: Exception, engagement: str, call_id: str) -> str:
+    """Why taking one call's lease raised, and the step that clears it: the words a pass that leaves that call and goes on reports.
+
+    The step never says to remove an ordinary file: the error may be one of the open alone (its owner, its mode, no
+    descriptor left), with a live call's lease at the path, and a lease removed under its holder reads as free.
+    """
+    return (f"{type(exc).__name__}: {exc}; see what stands at leases/{engagement}/{call_id} under the Knight home and remove it only if it is "
+            f"not an ordinary file, since an ordinary file there may be the lease of a call that still runs, then run knight reconcile {engagement} again")
 
 
 def _drop(path: Path, fd: int) -> None:
@@ -172,7 +250,14 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
     if not isinstance(call_id, str) or not daemons.CALL_ID.fullmatch(call_id):
         report.left.append(f"{what}: a start with no call id, so no lease or label ties a container to it; knight halt {engagement} reaches it")
         return
-    with try_lease(engagement, call_id) as free:
+    with contextlib.ExitStack() as held:
+        try:
+            free = held.enter_context(try_lease(engagement, call_id))
+        except (ReconcileError, OSError) as exc:
+            # One lease that cannot be taken leaves its own start open and stops no other.
+            report.left.append(f"{what}: its lease could not be taken, so the start is left as it is: {_not_taken(exc, engagement, call_id)}")
+            report.unreached.append(seq)
+            return
         if not free:
             report.left.append(f"{what}: call {call_id} is live, its process holds its lease; left alone")
             return
@@ -339,11 +424,20 @@ def _orphans(engagement: str, report: Report) -> None:
             listing = box.labelled(engagement)
         except daemons.DaemonError as exc:
             report.left.append(f"{where} was not swept for orphans: {exc}")
+            report.unswept.append(where)
             continue
         if listing.more:
             report.left.append(f"{where} {daemons.cut(listing, 'containers')}; run knight reconcile {engagement} again")
+            report.unswept.append(where)
         for call_id in sorted({c for c in listing.calls.values() if c} - open_calls):
-            with try_lease(engagement, call_id) as free:
+            with contextlib.ExitStack() as held:
+                try:
+                    free = held.enter_context(try_lease(engagement, call_id))
+                except (ReconcileError, OSError) as exc:
+                    # The call is left and the pass goes on, so the entry for what it already removed is always written.
+                    report.left.append(f"call {call_id} on {where}: its lease could not be taken, so the call is left as it is: {_not_taken(exc, engagement, call_id)}")
+                    report.unswept.append(f"call {call_id} on {where}")
+                    continue
                 if not free:
                     report.left.append(f"call {call_id} on {where} is live, its process holds its lease; left alone")
                     continue
@@ -353,8 +447,10 @@ def _orphans(engagement: str, report: Report) -> None:
                     ids = list(exc.done)
                     unconfirmed.append({"daemon": {"name": daemon.name, "host": daemon.host}, "call_id": call_id, "containers": list(exc.left), "reason": str(exc)})
                     report.left.append(f"call {call_id} on {where}: {exc}")
+                    report.unswept.append(f"call {call_id} on {where}")
                 except daemons.DaemonError as exc:
                     report.left.append(f"call {call_id} on {where}: {exc}")
+                    report.unswept.append(f"call {call_id} on {where}")
                     continue
             if ids:
                 killed.append({"daemon": {"name": daemon.name, "host": daemon.host}, "call_id": call_id, "containers": ids})

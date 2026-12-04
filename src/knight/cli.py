@@ -3223,6 +3223,45 @@ def _report_sign(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bundle_export(args: argparse.Namespace) -> int:
+    from knight import bundle
+
+    try:
+        # The bundle's own read comes first, so a closed engagement is refused in its own words before any scope check.
+        got = bundle.contents(args.engagement, full=Path(args.full), notes=Path(args.notes), scope_path=Path(args.scope), pub=Path(args.pub))
+        if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(got.verified_scope):
+            raise bundle.BundleError("this scope does not accept the key file alone; drop --no-passkey")
+        listed = [] if args.no_passkey else passkey.approvers(got.verified_scope)
+        # The folder is looked at before the key or a passkey is asked for anything.
+        why = bundle.out_refusal(Path(args.out))
+        if why is not None:
+            raise bundle.BundleError(why)
+        signed = bundle.sign(got, key=Path(args.key), pub=Path(args.pub), passkey_signer=_signer(args) if listed else None)
+        written = bundle.write(Path(args.out), got, signed)
+        print(t(bundle.DISCLOSURE.format(out=args.out, engagement=args.engagement)), file=sys.stderr)
+        bundle.check_written(Path(args.out))
+    except bundle.BundleError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(f"wrote the bundle of engagement {t(args.engagement)} at audit chain entry {got.head['seq']}: {len(written)} files in {t(args.out)}")
+    print(f"operator key fingerprint, to compare with the engagement letter: {got.operator_key}")
+    print("Knight's checker passes it: every check it can make held")
+    return 0
+
+
+def _bundle_witness(args: argparse.Namespace) -> int:
+    from knight import bundle
+
+    try:
+        kept = bundle.witness(Path(args.folder), Path(args.sig), Path(args.client_key))
+    except bundle.BundleError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    print(f"kept the client's signature over the manifest of {t(args.folder)}: {', '.join(t(p) for p in kept.written)}")
+    print(f"client key fingerprint, to compare with the key the client holds: {kept.fingerprint}")
+    return 0
+
+
 def _demo(args: argparse.Namespace) -> int:
     demo.run(Path(args.out), show=lambda line: print(t(line)))
     return 0
@@ -4164,6 +4203,28 @@ def build_parser() -> argparse.ArgumentParser:
     rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     _passphrase_option(rsign)
     rsign.set_defaults(func=_report_sign)
+
+    bundle_cmd = sub.add_parser("bundle", help="the engagement bundle a client checks with checker/knight_check.py (decision 0047)")
+    bundle_sub = bundle_cmd.add_subparsers(dest="action", required=True)
+    bexport = bundle_sub.add_parser("export", help="write the whole chain, the signed scope, the full tier and its signature, the notes, the checker "
+                                    "and a manifest the operator signs into a new or empty folder outside the Knight home, owner-only; before close only")
+    bexport.add_argument("engagement")
+    bexport.add_argument("--full", required=True, help="the full tier's file, signed with knight report sign")
+    bexport.add_argument("--notes", required=True, help="the notes file the report was rendered with")
+    bexport.add_argument("--scope", required=True)
+    bexport.add_argument("--key", required=True, help="the operator's private key")
+    bexport.add_argument("--pub", required=True, help="the operator's public key")
+    bexport.add_argument("--out", required=True, metavar="DIR", help="a new or empty folder outside the Knight home, only you can write")
+    bexport.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    bexport.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    _passphrase_option(bexport)
+    bexport.set_defaults(func=_bundle_export)
+    bwitness = bundle_sub.add_parser("witness", help="keep the client's signature over the bundle's manifest.json, made with ssh-keygen -Y sign "
+                                     "-n knight-bundle and an ssh-ed25519 key, and the client's public key line under witness/, once ssh-keygen verifies it")
+    bwitness.add_argument("folder", help="the bundle folder knight bundle export wrote")
+    bwitness.add_argument("--sig", required=True, help="the client's signature file over manifest.json")
+    bwitness.add_argument("--client-key", required=True, help="the client's ssh-ed25519 public key file, one line")
+    bwitness.set_defaults(func=_bundle_witness)
 
     ci_cmd = sub.add_parser("ci", help="run recon and scan jobs under the signed scope with no approval, replay the candidates, write the report "
                             "as SARIF, and exit 2 when a verified finding is at or above --fail-on, 1 on any error, else 0")

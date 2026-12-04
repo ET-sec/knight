@@ -140,11 +140,141 @@ def test_gitleaks_finds_nothing_under_demo_with_the_stock_rules(tmp_path):
     assert scanned.returncode == 0, scanned.stdout + scanned.stderr
 
 
-def test_no_gitleaks_allowance_names_the_demo():
-    assert "demo" not in (ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+# A home prefix the secret scanner's local-home-path rule does not match on its own, since the rule needs a name and
+# a trailing slash after it; each test joins it to a name, so no source line in this file holds a literal personal path.
+_HOME = "/home/"
+_AUDIT = _HOME + "audit/"
+_MALLORY = _HOME + "mallory/"
+_ADMIN = _HOME + "admin/"
+_EVE = _HOME + "eve/"
+# The one record file the demo bundle ships, built from the bundle's own chain name so a rename cannot leave the
+# allowance pinned to a stale path; a commit message or a file may name it, and the allowance below clears it.
+_DEMO_RECORD = "demo/home/" + demo_build.CHAIN
+# The allowance pattern and the whole allowance line in .gitleaks.toml, built from the record so the tests and the
+# config cannot drift, and so this source file holds no personal-path literal of its own. The pattern is anchored at
+# both ends, so it clears the repo-relative record name alone and never an absolute path that embeds it.
+_DEMO_PATTERN = r"(?:^|[^\w./-])(?:\./)?" + _DEMO_RECORD.replace(".", r"\.") + r"(?:$|[^\w.-])"
+_DEMO_ALLOWANCE = "regexes = ['''" + _DEMO_PATTERN + "''']"
+
+
+def _secret_matches_in_message(text: str, report: Path) -> list[str]:
+    """The sorted Match values gitleaks reports for `text` read as a commit message, as the secrets job reads them.
+    The job pipes `git log --format=%B`, which ends every message with a newline, and gitleaks stdin skips a final
+    line that has none, so the newline is ensured here."""
+    if not text.endswith("\n"):
+        text += "\n"
+    subprocess.run(
+        ["gitleaks", "stdin", "--no-banner", "--config", str(ROOT / ".gitleaks.toml"),
+         "--report-format", "json", "--report-path", str(report)],
+        input=text, capture_output=True, text=True, check=False,
+    )
+    return sorted(finding["Match"] for finding in json.loads(report.read_text(encoding="utf-8")))
+
+
+def _secret_matches_in_file(text: str, folder: Path, report: Path) -> list[str]:
+    """The sorted Match values gitleaks reports for a file that holds `text`, as the history scan reads a file. The
+    file is alone in its own folder, so the json report of a sibling call is never scanned in with it."""
+    src = folder / "src"
+    src.mkdir(exist_ok=True)
+    (src / "notes.txt").write_text(text, encoding="utf-8")
+    subprocess.run(
+        ["gitleaks", "dir", str(src), "--no-banner", "--config", str(ROOT / ".gitleaks.toml"),
+         "--report-format", "json", "--report-path", str(report)],
+        cwd=src, capture_output=True, text=True, check=False,
+    )
+    return sorted(finding["Match"] for finding in json.loads(report.read_text(encoding="utf-8")))
+
+
+def test_the_only_gitleaks_line_that_names_the_demo_is_the_one_record_file_allowance():
+    """Exactly one allowance in .gitleaks.toml names the demo bundle, the one record file pattern,
+    and nothing else in the file names it; the bundle is cleared there, never by a .gitleaksignore entry."""
+    config = (ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+    naming_demo = [line.strip() for line in config.splitlines() if "demo" in line]
+    assert naming_demo == [_DEMO_ALLOWANCE], naming_demo
+    # The demo bundle is cleared by the one .gitleaks.toml allowance above, never by a .gitleaksignore entry; the file
+    # holds unrelated fingerprints today, so the check holds whether or not it exists.
     ignore = ROOT / ".gitleaksignore"
-    if ignore.exists():
-        assert "demo/" not in ignore.read_text(encoding="utf-8")
+    assert not ignore.exists() or "demo" not in ignore.read_text(encoding="utf-8")
+
+
+def test_the_home_path_rule_holds_exactly_its_two_allowances_so_a_third_cannot_ride_in():
+    """The rule's allowances are pinned whole, the existing username one and the one
+    demo record one, so no carve-out, extra pattern or silencing key (a broad paths or stopwords) can be added to the
+    rule unseen."""
+    config = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+    rule = next(r for r in config["rules"] if r["id"] == "local-home-path")
+    assert rule["allowlists"] == [
+        {"regexes": ["/(Users|home)/(runner|user|you|alice|bob|example)/"]},
+        {"regexTarget": "line", "regexes": [_DEMO_PATTERN]},
+    ]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_a_message_that_names_the_demo_record_file_passes_the_secret_scan(tmp_path):
+    """Row test (a): the kind of line commit c2b1ea67 carries, which names the demo record file, is not flagged."""
+    assert _secret_matches_in_message(f"the bundle holds {_DEMO_RECORD} and manifest.json", tmp_path / "r.json") == []
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_a_home_path_without_the_demo_record_is_still_flagged_in_a_message_and_a_file(tmp_path):
+    """Row test (b): a home path with no demo record on the line still fires."""
+    text = f"the log at {_AUDIT}notes.txt holds it"
+    assert _secret_matches_in_message(text, tmp_path / "m.json") == [_AUDIT]
+    assert _secret_matches_in_file(text, tmp_path, tmp_path / "f.json") == [_AUDIT]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_a_differently_named_home_path_is_still_flagged_in_a_message_and_a_file(tmp_path):
+    """Row test (c): a real personal path of another name still fires, in a message and in a file."""
+    text = f"a key sits at {_MALLORY}secret today"
+    assert _secret_matches_in_message(text, tmp_path / "m.json") == [_MALLORY]
+    assert _secret_matches_in_file(text, tmp_path, tmp_path / "f.json") == [_MALLORY]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_a_line_that_names_the_demo_record_and_a_second_home_path_does_not_flag_the_second(tmp_path):
+    """The known, accepted limit (LIMITATIONS.md). The allowance matches the whole
+    line, not the one path's own value, so a second personal path sharing the line is not flagged. gitleaks 8.30.1
+    cannot bind the allowance to a single finding's value, so this limit is pinned, not silent."""
+    line = f"the bundle {_DEMO_RECORD} sits beside {_MALLORY}secret on one line"
+    assert _secret_matches_in_message(line, tmp_path / "m.json") == []
+    assert _secret_matches_in_file(line, tmp_path, tmp_path / "f.json") == []
+    # The clear is the record's own doing: the same line with the record name replaced does flag the second path, so
+    # the empty result above is not a scan that silently found nothing.
+    without = line.replace(_DEMO_RECORD, "manifest.json")
+    assert _secret_matches_in_message(without, tmp_path / "p.json") == [_MALLORY]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_an_absolute_path_that_embeds_the_demo_record_is_still_flagged_in_a_message_and_a_file(tmp_path):
+    """The allowance is anchored, so it clears only the repo-relative record name, never an absolute checkout path
+    that embeds it; such a path still fires its personal-home segments."""
+    text = f"a trace names {_EVE}knight/{_DEMO_RECORD} today"
+    assert _secret_matches_in_message(text, tmp_path / "m.json") == [_AUDIT, _EVE]
+    assert _secret_matches_in_file(text, tmp_path, tmp_path / "f.json") == [_AUDIT, _EVE]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_a_record_on_one_line_does_not_clear_a_home_path_on_another_line(tmp_path):
+    """The allowance is line scoped, so when the secrets job pipes every branch message as one stdin, a first line
+    that names the record does not clear a personal path on a later line."""
+    text = f"the bundle holds {_DEMO_RECORD}\nand a key at {_MALLORY}secret elsewhere"
+    assert _secret_matches_in_message(text, tmp_path / "m.json") == [_MALLORY]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+@pytest.mark.parametrize(
+    "text, matches",
+    [
+        (f"the log at {_AUDIT}other.log here", [_AUDIT]),
+        (f"a key at {_MALLORY}secret today", [_MALLORY]),
+        (f"data under {_ADMIN}store now", [_ADMIN]),
+    ],
+)
+def test_the_home_allowance_still_behaves_for_every_line_that_does_not_name_the_demo_record(text, matches, tmp_path):
+    """Converting the single [rules.allowlist] to [[rules.allowlists]] to add the demo record
+    allowance changed no line that does not name that record; each still fires exactly as before the change."""
+    assert _secret_matches_in_message(text, tmp_path / "r.json") == matches
 
 
 def test_the_readme_says_the_demo_keys_are_made_at_run_time_from_a_public_seed_and_protect_nothing():
@@ -362,9 +492,9 @@ def test_knight_demo_writes_both_signed_tiers_their_signatures_and_the_metrics_f
     assert code == 0, err
     full, clean = _tiers(out)
     names = sorted(p.name for p in out.iterdir())
-    assert names == sorted([full.name, full.name + ".sig.json", clean.name, clean.name + ".sig.json", "metrics.json"])
+    assert names == sorted([full.name, full.name + ".sig.json", clean.name, clean.name + ".sig.json", "metrics.json", demo.BUNDLE_OUT])
     for name in names:
-        assert stat.S_IMODE((out / name).stat().st_mode) == 0o600, name
+        assert stat.S_IMODE((out / name).stat().st_mode) == (0o700 if name == demo.BUNDLE_OUT else 0o600), name
     raw = (out / "metrics.json").read_bytes()
     doc = json.loads(raw)
     assert raw == metrics.render(doc)
@@ -578,8 +708,19 @@ def test_the_demo_makes_a_new_key_each_run_and_leaves_no_key_in_the_output(home,
             with pytest.raises(InvalidSignature):
                 keys[1 - n].verify(signature, statement)  # type: ignore[union-attr]
         for path in out.rglob("*"):
+            if path.is_dir():
+                continue
+            raw = path.read_bytes()
+            assert b"PRIVATE KEY" not in raw, path
+            # The bundle's one key file is the run's public key, and its checker copy names the armor it reads.
+            if path == out / demo.BUNDLE_OUT / "public" / "operator.pub.pem":
+                assert raw == keys[n].public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo), path
+                continue
             assert not path.name.lower().endswith((".key", ".pem", ".pub")) and "private" not in path.name.lower(), path
-            assert PEM not in path.read_bytes(), path
+            if path == out / demo.BUNDLE_OUT / "knight_check.py":
+                assert raw == (ROOT / "checker" / "knight_check.py").read_bytes()
+                continue
+            assert PEM not in raw, path
     assert len(made) >= 2 and all(not path.exists() for path in made), made
 
 
@@ -914,8 +1055,11 @@ def test_the_demo_report_signature_verifies_only_under_the_run_key(home, tmp_pat
     real = report.lint
     seen: dict[str, tuple[list[str], list[str], list[str]]] = {}
 
-    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False) -> list[str]:  # noqa: A002 - report.lint's names
-        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed)
+    def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False) -> list[str]:  # noqa: A002 - report.lint's names
+        problems = real(path, engagement, pub=pub, scope=scope, notes=notes, signed=signed, read_only=read_only)
+        if read_only:
+            # The bundle's own lint, after the demo's two; the test is about those two.
+            return problems
         copy = other / f"scope-{len(seen)}.yaml"
         shutil.copyfile(scope, copy)
         sign_scope(copy, other_key)
@@ -1676,8 +1820,11 @@ def test_the_demo_output_files_and_signature_statement_hold_no_advisor_score(hom
     assert lines == demo.advisor_scores(root / "config" / "models.toml") and len(lines) == 3 and NEWEST in said, lines
     words = [word.encode() for word in (*PLANTED, check_repo.UNMEASURED, check_repo.UNFILLED)]
     full, clean = _tiers(out)
-    written = sorted(out.iterdir())
-    assert [p.name for p in written] == sorted([full.name, full.name + ".sig.json", clean.name, clean.name + ".sig.json", demo.METRICS])
+    written = sorted(p for p in out.rglob("*") if p.is_file())
+    assert sorted(p.name for p in out.iterdir()) == sorted([full.name, full.name + ".sig.json", clean.name, clean.name + ".sig.json", demo.METRICS,
+                                                           demo.BUNDLE_OUT])
+    # The bundle's files too: the demo exports it from the same temporary home, and no score reaches it either.
+    assert out / demo.BUNDLE_OUT / "manifest.json" in written
     for path in written:
         raw = path.read_bytes()
         assert not [word for word in words if word in raw], path.name
@@ -1813,3 +1960,48 @@ def test_the_demo_line_says_the_counts_a_status_alone_would_hide():
                             "recorded in entry 9")
     shared = demo.verdict_line({"seq": 9, "data": {**data, "status": "alerted", "matched": 1, "highest_priority": "Error", "shared": 1}})
     assert shared.endswith("threshold Warning; matched alerts another step also matched: 1; recorded in entry 9")
+
+
+# --- The demo ends by exporting its bundle --------------------------------------------------------
+
+
+def test_the_demo_bundle_passes_the_stand_alone_checker_run_as_its_own_process(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    folder = out / demo.BUNDLE_OUT
+    doc = json.loads((folder / "manifest.json").read_bytes())
+    # The recorded chain, and after it the entries the demo's own render and sign appended in its temporary home.
+    recorded = (DEMO / "home" / "audit" / f"{demo_build.ENGAGEMENT}.jsonl").read_bytes()
+    kept = (folder / "chain" / f"{demo_build.ENGAGEMENT}.jsonl").read_bytes()
+    assert doc["engagement"] == demo_build.ENGAGEMENT and kept.startswith(recorded) and doc["head"]["seq"] > manifest()["head"]["seq"]
+    # The checker of this repository, as its own process with nothing of Knight on its path, as a client runs it.
+    proc = subprocess.run(["python3", "-I", str(ROOT / "checker" / "knight_check.py"), str(folder)], capture_output=True,
+                          timeout=600, check=False, cwd=tmp_path, env={"PATH": os.defpath})
+    assert proc.returncode == 0, proc.stdout.decode() + proc.stderr.decode()
+    assert "every check this tool can make held" in proc.stdout.decode()
+    # The command it prints names Knight's own checker by its whole path, so it runs from any folder.
+    assert f"to check it with Knight's own checker: python3 -I {demo.engagement_bundle.checker_path()} {folder}" in said.splitlines()
+
+
+def test_the_demo_bundle_says_it_is_a_demo_and_its_key_protects_nothing(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    out = tmp_path / "demo-out"
+    code, said, err = _knight_demo(out, capsys)
+    assert code == 0, err
+    readme = (out / demo.BUNDLE_OUT / "README.txt").read_text(encoding="utf-8")
+    assert readme.startswith(demo.BUNDLE_NOTICE + "\n\n")
+    for words in ("knight demo", "throwaway", "protects nothing", "proves nothing about any real engagement"):
+        assert words in demo.BUNDLE_NOTICE, words
+    assert "its operator key was a throwaway and its fingerprint protects nothing" in said
+
+
+def test_the_demo_refuses_an_output_folder_in_the_knight_home_or_one_others_can_write(home, tmp_path, capsys):  # noqa: F811 - a fixture
+    # Its bundle is written while the temporary home is the Knight home, so the real home is held apart before that.
+    inside = home / "demo-out"
+    code, _said, err = _knight_demo(inside, capsys)
+    assert code != 0 and "is inside the Knight home" in err and not inside.exists()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    code, _said, err = _knight_demo(shared, capsys)
+    assert code != 0 and "is one other users can write" in err and list(shared.iterdir()) == []

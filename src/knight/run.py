@@ -687,6 +687,13 @@ class NotResolvedError(RunError):
     """The name lookup ran and found no address."""
 
 
+# The exit docker run gives for any refusal of the daemon, before the container's own command runs (container.py's
+# exit table), and the fixed words a name lookup refused that way is refused with.
+DOCKER_REFUSED = 125
+LOOKUP_REFUSED = ("the name lookup's container did not start: docker run exited with 125, a refusal of the Docker daemon such as a "
+                  "container of the same name, so the lookup never ran and no address is taken; the target is not at fault")
+
+
 @dataclass
 class Result:
     status: str  # "dry_run", "refused", "done", "failed" or "halted"
@@ -2456,6 +2463,10 @@ def resolve(
         # start beside a guard Knight could not confirm gone.
         raise container.UnstoppedError(outcome.cleanup)
     proc = outcome.proc
+    if proc is not None and proc.returncode == DOCKER_REFUSED:
+        # docker run exits 125 for any refusal of the daemon, a container of the same name among them, so the lookup
+        # never ran: Knight's own failure, never the name's. RunError is refused infra_transient by the caller.
+        raise RunError(LOOKUP_REFUSED)
     # The memory verdict for the lookup's container (OOM-FC), read as a tool's is: a list scan a memory kill cut short
     # can still exit 0 with part of its output, so no address is taken from a run either source counted a kill in (the
     # verdict killed, at any exit), nor from one that exited 0 while the verdict is unknown. A lookup that exited

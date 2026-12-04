@@ -756,6 +756,9 @@ def live_call(engagement):
                 os.read(done_r, 1)
         finally:
             os._exit(0)
+    # The parent keeps no writing end of this pipe, so a child that ends before it holds the lease reads as an end of
+    # file here and fails the test at once; it used to be a wait with no end.
+    os.close(held_w)
     try:
         assert os.read(held_r, 1) == b"1"
         yield call_id
@@ -781,6 +784,32 @@ def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_d
         assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
     # Once that process has returned, its lease is free and close goes on.
     assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
+def test_close_goes_on_past_a_lease_file_a_killed_process_left_and_removes_it(home, tmp_path, keys, idle_daemons):
+    # A pin, which passed before it: a process killed while it held a call's lease, before the call's
+    # start, leaves the lease file with its lock free and nothing in the chain. Close's check for a live call takes
+    # that lease, finds no holder and removes the file, so the file left behind neither stops the close nor outlives it.
+    from knight import reconcile
+
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    call_id = secrets.token_hex(16)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            with reconcile.lease(ENGAGEMENT, call_id):
+                os._exit(9)
+        finally:
+            os._exit(3)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    left = reconcile.lease_path(ENGAGEMENT, call_id)
+    assert left.is_file()
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+    assert not left.exists()
 
 
 def test_a_writer_holding_a_card_from_before_close_writes_nothing_after_it(two, keys):

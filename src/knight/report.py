@@ -3926,8 +3926,11 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
     return sanitized or _name(value) not in names
 
 
-def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False) -> list[str]:
+def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False) -> list[str]:
     """The problems that keep the report at `path` from linting; none when every rule holds.
+
+    With `read_only`, the scope is verified as knightd verifies it (scope.verify's read_only), so the lint writes
+    nothing: `knight bundle export` lints the report it carries and appends no chain entry.
 
     Raises ReportError when the file, the chain or the notes file cannot be read, and scope.ScopeError when the scope's
     signature does not verify with `pub`.
@@ -3942,7 +3945,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     except records.RecordError as exc:
         raise ReportError(str(exc)) from exc
     loaded = load_notes(notes)
-    verified = verify_scope(Path(scope), Path(pub))
+    verified = verify_scope(Path(scope), Path(pub), read_only=read_only)
     lines = text.split("\n")
     problems: list[str] = []
     # Rule 10 reads the file alone, so it is checked first and every return below carries what it found.

@@ -339,8 +339,8 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Where: `H/leases/<engagement>/<call id>`
 - Holds: the process that holds a call
 - Cap: fixed fields
-- Lifetime: removed when the call returns
-- Written by: `src/knight/reconcile.py` `lease`, `src/knight/reconcile.py` `try_lease`
+- Lifetime: removed when the call returns; one a killed process left, by the call's next attempt, by reconcile's orphan pass or by close
+- Written by: `src/knight/reconcile.py` `_take`, `src/knight/reconcile.py` `lease`, `src/knight/reconcile.py` `try_lease`
 
 ### knightd-pid
 
@@ -576,6 +576,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: nothing kept
 - Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/sandbox.py` `parse`
 
+### bundle-witness-temp
+
+- Where: `temp: a folder of the system temp folder`
+- Holds: an allowed signers file with the client's public key line, and a copy of the client's signature over a bundle's manifest, for ssh-keygen
+- Cap: fixed fields, and the 64 KiB a witness file may hold
+- Lifetime: removed when the check ends
+- Written by: `src/knight/bundle.py` `_ssh_verify`
+
 ### seccomp-copy
 
 - Where: `H/seccomp/<SHA-256>.json, in an owner-only seccomp folder of this user`
@@ -700,3 +708,11 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Cap: nothing kept
 - Lifetime: nothing kept
 - Written by: `src/knight/supply.py` `_open`
+
+### engagement-bundle
+
+- Where: `the folder knight bundle export --out names, new or empty, outside the Knight home, handed to the client`
+- Holds: the engagement's whole audit chain (every target, address and refusal reason), the signed scope and its canonical bytes, the full tier and its signature file, the notes, the operator's public key, the checker, a page on how to run it, the manifest and the operator's signature over it, and later the client's signature over the manifest and the client's public key line
+- Cap: the checker's caps: 64 MiB for the chain, 4 MiB for each other file, 64 files
+- Lifetime: kept by the operator and the client; Knight reads it again only in knight bundle witness, which reads manifest.json and adds witness/, and runs Knight's own checker on it in each of the two commands, never the copy in it; it never removes it
+- Written by: `src/knight/bundle.py` `write`, `src/knight/bundle.py` `witness`

@@ -10,7 +10,8 @@ Secure Hash Algorithm 256 (SHA-256) hash of every other file. `run` replays it a
 2. reads the bundle and checks it against its manifest (`read_bundle`) before it writes anything: a file the manifest
    does not list, a listed file that is missing or has another hash, a symbolic link, more than MAX_FILES files or
    more than MAX_BYTES bytes are refused, and only the bytes it checked are used from then on;
-3. refuses an output folder that exists and is not empty, or a path there that is not a folder;
+3. refuses an output folder that exists and is not empty, or a path there that is not a folder, and one that
+   `knight bundle export` would refuse: inside the Knight home, a link, or of another user or writable by others;
 4. makes a fresh temporary Knight home with `tempfile.mkdtemp` and names it as the Knight home of this process, with
    file custody in its own knight.toml, then copies the bundle's home into it, every folder through
    `paths.private_dir` and every file through `paths.write_private`, since git keeps no owner-only mode;
@@ -28,7 +29,10 @@ Secure Hash Algorithm 256 (SHA-256) hash of every other file. `run` replays it a
     fidelity those entries name, as section 5 of the report counts them;
 12. prints the advisor evaluation scores config/models.toml records (`advisor_scores`): the newest measurement of each
     listed model, and the status of a tier that lists none;
-13. copies both tiers, their signature files and metrics.json into the output folder, owner-only.
+13. copies both tiers, their signature files and metrics.json into the output folder, owner-only;
+14. exports the engagement bundle (bundle.py) into BUNDLE_OUT there, signed with the same throwaway key, with
+    BUNDLE_NOTICE first in its README.txt. It does not run the checker on it, since the demo runs no tool: it prints
+    the command that does, and tests/test_demo.py runs it as its own process.
 
 The demo judges nothing. The build of the bundle (tests/demo_build.py) parsed the alert file, judged each step and wrote
 the verdict entries the frozen chain ends with; the alerts are hand-written sample data, and no sensor recorded them.
@@ -64,6 +68,7 @@ from pathlib import Path
 from typing import Any
 
 from knight import anchor, audit, gate, joust, keystore, metrics, paths, records, report, scope
+from knight import bundle as engagement_bundle
 from knight.output import terminal
 
 ENGAGEMENT = "lab-001"
@@ -85,6 +90,11 @@ ANSWER_KEY = ("lab", "answer-key.yaml")
 MODELS = ("config", "models.toml")
 MODELS_MAX = 1024 * 1024
 METRICS = "metrics.json"
+# The engagement bundle the demo ends with (knight bundle export), in this folder of the output folder.
+BUNDLE_OUT = "bundle"
+BUNDLE_NOTICE = ("This bundle was made by knight demo from a recorded lab engagement, and it proves nothing about any real "
+                 "engagement. Its operator key was a throwaway, made for that one run and removed with it, so the operator "
+                 "key fingerprint in manifest.json protects nothing: anyone could make a bundle like this one.")
 DEFAULT_OUT = "knight-demo"
 # The demo engagement's root is the SHA-256 of this phrase, which says what it is. It is public, so the demo's sealed
 # evidence opens for anyone, and it is never a hexadecimal or base64 constant, so nothing in the repository looks
@@ -416,7 +426,7 @@ def advisor_scores(path: Path) -> list[str]:
 
 @dataclass(frozen=True)
 class Done:
-    """What a demo wrote: the files in the output folder, and its metrics document."""
+    """What a demo wrote: the files in the output folder and its bundle folder, and its metrics document."""
 
     written: list[Path]
     metrics: dict[str, Any]
@@ -490,7 +500,17 @@ def _replay(bundle: Bundle, home: Path, out: Path, show: Callable[[str], None]) 
             written.append(out / name)
     except OSError as exc:
         raise DemoError(f"cannot write into the output folder {out}") from exc
-    return Done(written, doc)
+    # Made in the temporary home, which holds the chain and the throwaway key; it writes no chain entry.
+    try:
+        got = engagement_bundle.contents(ENGAGEMENT, full=files["full"], notes=notes_path, scope_path=scope_path, pub=pub,
+                                         notice=BUNDLE_NOTICE)
+        kept = engagement_bundle.write(out / BUNDLE_OUT, got, engagement_bundle.sign(got, key=key, pub=pub))
+    except engagement_bundle.BundleError as exc:
+        raise DemoError(f"the demo's engagement bundle cannot be made: {exc}") from exc
+    show(f"exported the engagement bundle into {out / BUNDLE_OUT}, {len(kept)} files: its operator key was a throwaway and its "
+         "fingerprint protects nothing")
+    show(f"to check it with Knight's own checker: python3 -I {engagement_bundle.checker_path()} {out / BUNDLE_OUT}")
+    return Done([*written, out / BUNDLE_OUT], doc)
 
 
 def refuse_anchored() -> None:
@@ -515,6 +535,11 @@ def run(out: Path, show: Callable[[str], None] = print) -> Done:
     bundle = read_bundle(gate.repo_root() / BUNDLE)
     out = Path(out).absolute()
     _out_free(out)
+    # The bundle is written while the temporary home is the Knight home, so the folder is held apart from the real
+    # one, and to the owner and mode an export asks of it, before the home is switched.
+    why = engagement_bundle.out_refusal(out)
+    if why is not None:
+        raise DemoError(why)
     ((variable, value),) = paths.home_env(Path(tempfile.mkdtemp(prefix="knight-demo-"))).items()
     home = Path(value)
     before = os.environ.get(variable)

@@ -5619,6 +5619,36 @@ def test_a_lookup_takes_the_call_id_it_is_given(signed, box, monkeypatch):
     assert leased == [given]
 
 
+@needs_opa
+def test_a_lease_file_a_hard_kill_left_does_not_refuse_the_next_attempt_at_the_lookup(signed, box, monkeypatch):
+    # Failed before its fix: as for a call (tests/test_run.py), a worker killed after it took a lookup's
+    # lease and before the lookup's start leaves the lease file with no lock on it, and the next attempt under the same
+    # call id raised FileExistsError out of osint.execute. The lookup takes its lease through reconcile.lease, the one
+    # function run.execute uses, so it takes the file over the same way and holds it while it fetches.
+    given = "0123456789abcdef" * 2
+    left = reconcile.lease_path("lab-001", given)
+    paths.private_dir(left.parent)
+    left.write_bytes(b"")
+    left.chmod(0o600)
+    seen = []
+    fetch = box.container
+
+    def held(cmd, name, timeout, **k):
+        with reconcile.try_lease("lab-001", given) as free:
+            seen.append((name, free))
+        return fetch(cmd, name, timeout, **k)
+
+    monkeypatch.setattr(osint.container, "_container", held)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    done = osint.execute(call(), verified(signed), resolver=lambda host: PUBLIC, sleep=box.sleeps.append, call_id=given)
+    assert done.status == "done", done.reasons
+    assert seen == [(f"knight-{given}-1", False)]
+    (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert start["data"]["call_id"] == given
+    assert [q.get("call_id") for q in entries(osint.QUERY)] == [given]
+    assert not left.exists()
+
+
 # The fake daemon's identity, as an osint start on it records it (tests/fakebackend.py).
 FAKE_DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
 

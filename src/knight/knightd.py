@@ -37,7 +37,8 @@ What this module holds:
     (`CommitService.crashed`), before anything settles them, and a continue past it takes a statement the operator
     signed (control.py). A restart that finds only queued rows writes none. Then `reconcile.reconcile` runs, so
     each open start whose call died with the old knightd gets its outcome. A reconcile that raises keeps the
-    engagement paused (`reconcile_failed`) with its rows untouched.
+    engagement paused (`reconcile_failed`) with its rows untouched, and so does one that could not look at an open
+    start, since its lease could not be taken (its report's `unreached`), once its passes have run to their end.
   - A call reached its commit when the chain holds a `call_started` entry whose `call_id` is the row's: the entry
     run.py and osint.py write before anything runs (commit.py). Such a row is never queued again. It takes the
     final state of its outcome, the last `call` or `osint_query` entry naming that start (`reconcile._outcome`), or
@@ -780,6 +781,20 @@ def recover_engagement(commit: commitsvc.CommitService, engagement: str, holds: 
             return failed(RECONCILE_FAILED)
         for why in report.get("left", []):
             _warn(f"reconcile of {engagement}: {why}")
+        if report.get("unreached"):
+            # An open start reconcile could not look at, since its lease could not be taken: its containers may still
+            # run. Reconcile raised there before its passes learned to go on, and that stop is kept:
+            # both passes have run and every entry is written, and the rows stay as they were.
+            _warn(f"knight reconcile {engagement} could not look at {len(report['unreached'])} of its open starts, so knightd cannot "
+                  "settle the calls the last knightd left; they stay as they were and the engagement stays paused")
+            return failed(RECONCILE_FAILED)
+        if report.get("unswept"):
+            # A call the orphan pass could not sweep, or a daemon it could not list, may hold the containers of a call
+            # that never reached its commit. Requeued, that call would run under the same call id, attempt and run id
+            # and meet those containers by name, so nothing is requeued until a reconcile has swept them.
+            _warn(f"knight reconcile {engagement} could not sweep {', '.join(report['unswept'])} for the containers a dead "
+                  "process left, so knightd requeues no call; the rows stay as they were and the engagement stays paused")
+            return failed(RECONCILE_FAILED)
         entries = _chain(engagement)
         if entries is None:
             return failed(CHAIN_BROKEN)

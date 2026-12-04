@@ -949,17 +949,15 @@ def _stopped(
             notes.append(lifted)
             continue
         try:
-            # Taking the lease is kept apart from removing the container and dropping the lease, so only a failure to open
-            # or lock the lease file reads as "its lease could not be read": the lease file could not be opened or locked
-            # (OSError, an O_NOFOLLOW symlink among them), or the home it lives under could not be resolved (AnchorError,
-            # HomeError among them: a relative or unanchored KNIGHT_HOME the halt is built to run under). Knight cannot
-            # tell whose the container is, so it is left and reported, never removed on a guess, and the daemon still
-            # counts as having answered its kill. A per-call body wrapped so one call's unexpected failure records its
-            # error and goes on, keeping the ids already removed for the earlier calls (finding 4).
+            # Only a failure to take the lease reads as "its lease could not be read": an open or lock that failed (OSError,
+            # an O_NOFOLLOW symlink among them), no ordinary file at the path (ReconcileError, a named pipe; a
+            # label not shaped like a call id is no call, so lease_path never raises here), or a home that could not be
+            # resolved (AnchorError, HomeError among them). Knight cannot tell whose the container is, so it is left and
+            # reported, never removed on a guess. A per-call body: one call's failure records its error and goes on.
             lease = reconcile.try_lease(engagement, call_id)
             try:
                 free = lease.__enter__()
-            except (OSError, AnchorError) as exc:
+            except (OSError, AnchorError, reconcile.ReconcileError) as exc:
                 left += cids
                 notes.append(f"left the stopped containers {daemons.named(cids)} of call {call_id}: its lease could not be read ({exc})")
                 continue

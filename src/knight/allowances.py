@@ -126,6 +126,8 @@ ROWS: tuple[Allowance, ...] = (
          ("upstream-signature", "ed25519"),
          "the upstream chooses the algorithm; Knight cannot add a post-quantum half to another project's signature",
          "never closed by Knight: the hash pins stay the floor, and a signature counts as a second factor only"),
+    _row("t1-22-bundle", _in("src/knight/bundle.py", "sign") + _in("checker/knight_check.py", "ed25519_verify"), ("ed25519",),
+         _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
     _row("t1-23-signer-format-1", _in("src/knight/signer.py", "verify_classical"), ("ed25519",),
          "every site signs format 1 (Ed25519 alone) until P6, so verify_classical takes it for a key not pinned as a "
          "pair; format 1 binds no kind, since it signs the bare bytes",
@@ -196,7 +198,6 @@ ROWS: tuple[Allowance, ...] = (
 # The inventory rows that accept nothing classical-only, so they are no allowance, with the reason.
 NOT_ALLOWANCES: Mapping[str, str] = types.MappingProxyType({
     "t1-04": "keystore FileCustody, passphrase custody and ARGON2ID are symmetric only",
-    "t1-22": "src/knight/bundle.py is not built; when built it signs through knight.signer",
     "t2-02": "the broker's tool side is plain HTTP inside the call's network namespace; no public key cryptography",
     "t2-03": "the model relay is HTTP on 127.0.0.1 and frames over a pipe; no public key cryptography",
     "t2-04": "the callback listener is plain HTTP, and its far end is a target",

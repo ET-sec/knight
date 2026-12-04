@@ -11,11 +11,16 @@ with the dead child's containers `place`d on the parent's fake daemon. Each test
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import secrets
 import shutil
+import socket
+import stat
 import subprocess
+import sys
 import threading
 import time
 import typing
@@ -26,6 +31,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
+import childenv
 import dockerargv
 import dockercli
 import dockerinfo
@@ -207,6 +213,9 @@ def test_a_live_call_is_left_alone(fake, capsys):
                 os.read(done_r, 1)
         finally:
             os._exit(0)
+    # The parent keeps no writing end of this pipe, so a child that ends before it holds the lease reads as an end of
+    # file here and fails the test at once; it used to be a wait with no end.
+    os.close(held_w)
     try:
         assert os.read(held_r, 1) == b"1"
         start = _start(call_id)
@@ -239,6 +248,9 @@ def test_the_orphan_sweep_leaves_alone_a_live_call_that_has_not_committed_yet(fa
                 os.read(done_r, 1)
         finally:
             os._exit(0)
+    # The parent keeps no writing end of this pipe, so a child that ends before it holds the lease reads as an end of
+    # file here and fails the test at once; it used to be a wait with no end.
+    os.close(held_w)
     try:
         assert os.read(held_r, 1) == b"1"
         tool_guard = fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
@@ -2078,3 +2090,629 @@ def test_stopped_caps_the_call_ids_it_drives_and_leaves_the_rest(monkeypatch):
     assert swept == ["id0", "id1"] and sorted(left) == ["id2", "id3", "id4"]
     assert [c[0] for c in box.calls] == [calls["id0"], calls["id1"]]
     assert any("past the 2" in n for n in notes)
+
+
+# --- A lease file a killed process left is taken over once its lock is free ----------------------
+# A process killed after it took its call's lease, before the call's start and before any container of the call,
+# leaves the lease file with no lock, no start and no container, so no pass of reconcile visits it, and knightd hands
+# the same call id to the next attempt. (One that left a container is visited by the orphan pass, which removes both.)
+# reconcile.lease made the file with an exclusive create, so that attempt raised FileExistsError and was refused for
+# good. Each test below failed before the change. Those marked as pins failed only for the new LeaseHeld name or the
+# new error number: what they hold, the old exclusive create held too, and the change must not lose it.
+
+
+def _killed_holding(call_id):
+    """The lease file of `call_id` as a process killed while it held the lease leaves it: there, its lock free."""
+
+    def hold():
+        with reconcile.lease(ENGAGEMENT, call_id):
+            os._exit(9)
+
+    _dies(hold, 9)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    assert path.is_file() and not path.is_symlink()
+    return path
+
+
+@contextlib.contextmanager
+def _held_by_a_live_process(call_id):
+    """The lease of `call_id` held by another process for the length of the block, as a call still running holds it."""
+    held_r, held_w = os.pipe()
+    done_r, done_w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(held_r)
+            os.close(done_w)
+            with reconcile.lease(ENGAGEMENT, call_id):
+                os.write(held_w, b"1")
+                os.read(done_r, 1)
+            os._exit(0)
+        finally:
+            os._exit(3)
+    # The parent keeps no writing end of the first pipe, so a child that ends before it holds the lease reads as an
+    # end of file here, never as a wait.
+    os.close(held_w)
+    os.close(done_r)
+    try:
+        assert os.read(held_r, 1) == b"1", "the child ended before it held the lease"
+        yield
+    finally:
+        os.close(done_w)
+        os.close(held_r)
+        assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
+
+def _once_between_the_open_and_the_lock(monkeypatch, step):
+    """Run `step` once, at the first lock a lease attempt asks for: after it opened the file and before it locks it."""
+    real = fcntl.flock
+    waiting = [step]
+
+    def flock(fd, operation):
+        if waiting:
+            waiting.pop()()
+        return real(fd, operation)
+
+    monkeypatch.setattr(reconcile.fcntl, "flock", flock)
+
+
+def _open_files():
+    """The descriptors this process holds open. The listing's own descriptor is closed by the time each is asked."""
+    found = set()
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            os.fstat(int(name))
+        except OSError:
+            continue
+        found.add(int(name))
+    return found
+
+
+def _counted_locks(monkeypatch):
+    """Every lock asked for through reconcile from here on, as the operation it named."""
+    real = fcntl.flock
+    asked = []
+
+    def flock(fd, operation):
+        asked.append(operation)
+        return real(fd, operation)
+
+    monkeypatch.setattr(reconcile.fcntl, "flock", flock)
+    return asked
+
+
+def test_a_lease_file_a_killed_process_left_is_taken_over_by_the_calls_next_attempt(fake, capsys):
+    call_id = secrets.token_hex(16)
+    path = _killed_holding(call_id)
+    # No start and no container names the call, so reconcile passes the file by, as before (the trace).
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    assert _entries() == before and _leases() == [call_id] and _kill_calls(fake) == []
+    opened = _open_files()
+    with reconcile.lease(ENGAGEMENT, call_id):
+        # The attempt holds the lease as any call does: the file is at its path and a reconcile finds it held.
+        assert path.is_file()
+        with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+            assert free is False
+        assert path.is_file()
+    assert _leases() == [] and _open_files() <= opened
+
+
+def test_a_lease_a_live_process_holds_refuses_a_second_holder_and_keeps_its_file(monkeypatch):
+    # A pin, but for the error's name: the exclusive create refused a second holder too, with FileExistsError.
+    call_id = secrets.token_hex(16)
+    with _held_by_a_live_process(call_id):
+        path = reconcile.lease_path(ENGAGEMENT, call_id)
+        theirs = path.stat()
+        opened = _open_files()
+        asked = _counted_locks(monkeypatch)
+        with pytest.raises(reconcile.LeaseHeld, match=f"the lease of call {call_id} of engagement {ENGAGEMENT} is held, by the process that runs the call or, at this moment, by a reconcile, a close, a halt's stopped step or a knight-net check of an unanswered start; a call has one holder"):
+            with reconcile.lease(ENGAGEMENT, call_id):
+                pytest.fail("a second holder took a lease a live process holds")
+        # The refused attempt asked once, removed nothing and kept no file open: the holder's file is at the path still.
+        assert asked == [fcntl.LOCK_EX | fcntl.LOCK_NB]
+        assert os.path.samestat(path.stat(), theirs) and _open_files() <= opened
+        with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+            assert free is False
+        assert asked == [fcntl.LOCK_EX | fcntl.LOCK_NB] * 2
+        assert os.path.samestat(path.stat(), theirs) and _open_files() <= opened
+    assert _leases() == []
+
+
+def test_a_held_lease_is_a_reconcile_error_so_the_command_line_names_it():
+    # A pin on the new name. dispatch.raised records the type's name as the refusal's reason, and cli.main catches ReconcileError.
+    assert issubclass(reconcile.LeaseHeld, reconcile.ReconcileError)
+    assert not hasattr(reconcile.LeaseHeld, "failure_class")
+
+
+def test_of_the_attempts_racing_for_a_left_lease_file_exactly_one_wins():
+    attempts = 8
+    for _ in range(10):
+        call_id = secrets.token_hex(16)
+        path = reconcile.lease_path(ENGAGEMENT, call_id)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        together, tried, over = threading.Barrier(attempts), threading.Semaphore(0), threading.Event()
+        won, refused, raised = [], [], []
+
+        def attempt(number, call_id=call_id, together=together, tried=tried, over=over, won=won, refused=refused, raised=raised):
+            try:
+                together.wait(30)
+                with reconcile.lease(ENGAGEMENT, call_id):
+                    won.append(number)
+                    tried.release()
+                    # The winner holds its lease until every other attempt has made its try.
+                    assert over.wait(30)
+            except reconcile.LeaseHeld:
+                refused.append(number)
+                tried.release()
+            except BaseException as exc:  # noqa: BLE001 - every other ending fails the test below
+                raised.append(exc)
+                tried.release()
+
+        threads = [threading.Thread(target=attempt, args=(n,)) for n in range(attempts)]
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in threads:
+                assert tried.acquire(timeout=30)
+            held = path.is_file()
+        finally:
+            # Whatever the asserts above found, the winner is let go, so no thread outlives its round with a lease.
+            over.set()
+            for thread in threads:
+                thread.join(30)
+        assert not any(thread.is_alive() for thread in threads)
+        assert raised == []
+        assert len(won) == 1 and sorted(won + refused) == list(range(attempts)) and held
+        assert _leases() == []
+
+
+@pytest.mark.parametrize("target_there", [True, False])
+def test_a_left_lease_file_that_is_a_link_is_refused_and_never_followed(tmp_path, target_there):
+    # A pin, but for the error number: the exclusive create refused a link too, as a file that exists.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = tmp_path / "elsewhere"
+    if target_there:
+        target.write_bytes(b"kept")
+    path.symlink_to(target)
+    opened = _open_files()
+    with pytest.raises(OSError) as refused:
+        with reconcile.lease(ENGAGEMENT, call_id):
+            pytest.fail("a lease was taken through a link")
+    assert refused.value.errno == errno.ELOOP
+    with pytest.raises(OSError) as refused:
+        with reconcile.try_lease(ENGAGEMENT, call_id):
+            pytest.fail("a lease was taken through a link")
+    assert refused.value.errno == errno.ELOOP
+    # Neither attempt made, wrote, locked or removed what the link names, and the link is left as it was found.
+    assert path.is_symlink() and os.readlink(path) == str(target) and _open_files() <= opened
+    assert target.exists() is target_there
+    if target_there:
+        assert target.read_bytes() == b"kept"
+        fd = os.open(target, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
+
+def test_an_attempt_whose_file_was_removed_between_its_open_and_its_lock_holds_a_file_at_the_path(monkeypatch):
+    # A holder that returns removes its file, then drops its lock. An attempt that opened that file a moment before
+    # locks a file no path names, and such a lock keeps no later attempt out. So the attempt opens again.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+    _once_between_the_open_and_the_lock(monkeypatch, path.unlink)
+    opened = _open_files()
+    with reconcile.lease(ENGAGEMENT, call_id):
+        assert path.is_file()
+        with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+            assert free is False
+        with pytest.raises(reconcile.LeaseHeld):
+            with reconcile.lease(ENGAGEMENT, call_id):
+                pytest.fail("two holders of one lease")
+        assert path.is_file()
+    assert _leases() == [] and _open_files() <= opened
+
+
+@pytest.mark.parametrize("how", ["lease", "try_lease"])
+def test_an_attempt_that_locked_a_removed_file_never_takes_or_removes_the_lease_of_the_next_holder(monkeypatch, how):
+    # As above, and a new holder made its file at the path before the attempt locked the old one. The attempt holds
+    # nothing: it is refused, and it does not remove the new holder's file on its way out, which would let a third in.
+    # try_lease had this gap before the change: it answered True and its drop removed the live holder's file.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+    old = path.stat()
+    next_holder = contextlib.ExitStack()
+
+    def the_holder_returns_and_the_next_one_starts():
+        path.unlink()
+        next_holder.enter_context(reconcile.lease(ENGAGEMENT, call_id))
+
+    _once_between_the_open_and_the_lock(monkeypatch, the_holder_returns_and_the_next_one_starts)
+    opened = _open_files()
+    with next_holder:
+        if how == "lease":
+            with pytest.raises(reconcile.LeaseHeld):
+                with reconcile.lease(ENGAGEMENT, call_id):
+                    pytest.fail("two holders of one lease")
+        else:
+            with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+                assert free is False
+        theirs = path.stat()
+        # One descriptor more than before, the next holder's own: the refused attempt kept none.
+        assert not os.path.samestat(theirs, old) and len(_open_files() - opened) == 1
+        with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+            assert free is False
+        assert os.path.samestat(path.stat(), theirs)
+    assert _leases() == []
+
+
+@pytest.mark.parametrize("how", ["lease", "try_lease"])
+def test_an_attempt_whose_file_is_removed_at_every_try_gives_up_as_held(monkeypatch, how):
+    # The bound: an attempt that never finds its locked file at the path stops after LEASE_TRIES opens, four, and
+    # reads the lease as held, the answer that touches nothing, with no file and no open descriptor left behind.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    real = fcntl.flock
+    locks = []
+
+    def flock(fd, operation):
+        locks.append(operation)
+        path.unlink()
+        return real(fd, operation)
+
+    monkeypatch.setattr(reconcile.fcntl, "flock", flock)
+    opened = _open_files()
+    if how == "lease":
+        with pytest.raises(reconcile.LeaseHeld):
+            with reconcile.lease(ENGAGEMENT, call_id):
+                pytest.fail("a lease on a file no path names")
+    else:
+        with reconcile.try_lease(ENGAGEMENT, call_id) as free:
+            assert free is False
+    assert reconcile.LEASE_TRIES == 4 and locks == [fcntl.LOCK_EX | fcntl.LOCK_NB] * 4
+    assert _leases() == [] and _open_files() <= opened
+
+
+@pytest.mark.parametrize("how", ["lease", "try_lease"])
+def test_a_link_put_at_the_path_between_an_attempts_open_and_its_lock_is_never_held_through(monkeypatch, tmp_path, how):
+    # The file the attempt opened is moved away and a link to it is put at the path before the attempt locks it. The
+    # path now names the link, so the locked file is not the one at the path, though the link leads to it: the check
+    # follows no link, the attempt opens again and that open refuses the link.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+    moved = tmp_path / "moved"
+
+    def a_link_takes_its_place():
+        path.rename(moved)
+        path.symlink_to(moved)
+
+    _once_between_the_open_and_the_lock(monkeypatch, a_link_takes_its_place)
+    opened = _open_files()
+    with pytest.raises(OSError) as refused:
+        with getattr(reconcile, how)(ENGAGEMENT, call_id):
+            pytest.fail("a lease was held through a link")
+    assert refused.value.errno == errno.ELOOP
+    assert path.is_symlink() and os.readlink(path) == str(moved) and moved.is_file() and _open_files() <= opened
+
+
+@pytest.mark.parametrize("how", ["lease", "try_lease"])
+@pytest.mark.parametrize("step", ["lock", "look"])
+def test_an_attempt_whose_lock_or_look_fails_raises_that_error_and_keeps_no_file_open(monkeypatch, how, step):
+    # Only a lock another holds reads as held, and only a file that is gone reads as not at the path. Any other error
+    # of the lock, or of the look at the path, is raised as it is, with the attempt's descriptor closed.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+
+    def fails(*args, **kwargs):
+        raise OSError(errno.EIO, "the drive said no")
+
+    with monkeypatch.context() as patched:
+        if step == "lock":
+            patched.setattr(reconcile.fcntl, "flock", fails)
+        else:
+            real = os.lstat
+            patched.setattr(reconcile.os, "lstat", lambda name, *a, **k: fails() if os.fspath(name) == str(path) else real(name, *a, **k))
+        opened = _open_files()
+        with pytest.raises(OSError) as raised:
+            with getattr(reconcile, how)(ENGAGEMENT, call_id):
+                pytest.fail("a lease whose lock or look failed")
+    assert raised.value.errno == errno.EIO and not isinstance(raised.value, reconcile.ReconcileError)
+    assert _open_files() <= opened
+    # The file the attempt made stays, its lock free, and the next attempt takes it over.
+    assert _leases() == [call_id]
+    with reconcile.lease(ENGAGEMENT, call_id):
+        pass
+    assert _leases() == []
+
+
+# What stands at the lease path, and what refuses it: the ordinary-file check for what opens (a named pipe, a device),
+# the open itself for what does not (a folder, a socket).
+NOT_A_FILE = {"pipe": (reconcile.ReconcileError, None), "device": (reconcile.ReconcileError, None), "folder": (IsADirectoryError, errno.EISDIR), "socket": (OSError, errno.ENXIO)}
+
+
+@pytest.mark.parametrize("how", ["lease", "try_lease"])
+@pytest.mark.parametrize("kind", sorted(NOT_A_FILE))
+def test_a_lease_path_that_holds_no_ordinary_file_is_refused_and_left_as_it_is(monkeypatch, how, kind):
+    # Without the exclusive create an attempt opens whatever stands at the path, so one
+    # that is not an ordinary file is refused: never locked, never held and never removed. The open waits on nothing
+    # and takes no terminal, whatever it meets.
+    call_id = secrets.token_hex(16)
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags, keep = [], contextlib.ExitStack()
+    real = os.open
+
+    def watched(name, how_opened, *a, **k):
+        if os.fspath(name) != str(path):
+            return real(name, how_opened, *a, **k)
+        flags.append(how_opened)
+        # The device case: no test can make a device node, so the attempt's own open is given the null device.
+        return real("/dev/null" if kind == "device" else name, how_opened & ~os.O_CREAT if kind == "device" else how_opened, *a, **k)
+
+    with keep:
+        if kind == "pipe":
+            os.mkfifo(path, 0o600)
+        elif kind == "folder":
+            path.mkdir(mode=0o700)
+        elif kind == "socket":
+            # A socket's name is bound from its folder, since the whole path is longer than a socket address holds.
+            listener = keep.enter_context(socket.socket(socket.AF_UNIX))
+            with contextlib.chdir(path.parent):
+                listener.bind(call_id)
+        was = None if kind == "device" else stat.S_IFMT(path.lstat().st_mode)
+        monkeypatch.setattr(reconcile.os, "open", watched)
+        asked = _counted_locks(monkeypatch)
+        opened = _open_files()
+        error, number = NOT_A_FILE[kind]
+        with pytest.raises(error) as refused:
+            with getattr(reconcile, how)(ENGAGEMENT, call_id):
+                pytest.fail("a lease on what is no ordinary file")
+        assert type(refused.value) is error and getattr(refused.value, "errno", None) == number
+        if error is reconcile.ReconcileError:
+            assert str(refused.value) == f"the lease of call {call_id} of engagement {ENGAGEMENT} is not an ordinary file, so it is neither locked nor removed"
+        (how_opened,) = flags
+        assert how_opened & os.O_NONBLOCK and how_opened & os.O_NOCTTY and how_opened & os.O_NOFOLLOW and not how_opened & os.O_EXCL
+        assert asked == [] and _open_files() <= opened
+        assert (not path.exists()) if kind == "device" else stat.S_IFMT(path.lstat().st_mode) == was
+
+
+# The lease's open against a real device. A pipe opened read and
+# write never blocks, so the pipe test above passes with or without the open's own flags, and the device case there
+# opens the null device, which nothing turns into a terminal. A terminal device does: a session leader with no
+# controlling terminal that opens one without O_NOCTTY takes it as its own. Each child below is such a leader.
+_LEASE_ON_A_TERMINAL = """
+import errno, os, pathlib, sys
+from knight import reconcile
+where = pathlib.Path(sys.argv[1])
+if sys.argv[2] == "lease":
+    try:
+        reconcile._take(where)
+        said = "taken"
+    except reconcile.ReconcileError as exc:
+        said = str(exc)
+else:
+    os.close(os.open(where, os.O_RDWR | os.O_NONBLOCK))
+    said = "opened with no O_NOCTTY"
+try:
+    os.close(os.open("/dev/tty", os.O_RDWR))
+    print(said, "and holds a controlling terminal", sep="\\n")
+except OSError as exc:
+    print(said, errno.errorcode.get(exc.errno, exc.errno), sep="\\n")
+"""
+
+
+def test_a_lease_open_meeting_a_terminal_refuses_it_and_never_takes_it_as_the_controlling_terminal(tmp_path):
+    # _take opens what stands at a lease path, which lease and try_lease both call: on a terminal it raises ReconcileError,
+    # leaves the device as it is and gives the process no controlling terminal. The second child is the control: the
+    # same open without O_NOCTTY does take it, so the first child's answer comes from the flag. No device an ordinary
+    # user can make blocks its open, so O_NONBLOCK on a device is held by the flags the test above reads.
+    controller, terminal = os.openpty()
+    try:
+        device = Path(os.ttyname(terminal))
+        assert stat.S_ISCHR(device.stat().st_mode)
+        said = {}
+        for how in ("lease", "control"):
+            proc = subprocess.run([sys.executable, "-c", _LEASE_ON_A_TERMINAL, str(device), how], env=childenv.child_env(tmp_path / "home"),
+                                  capture_output=True, timeout=120, start_new_session=True, check=False)
+            assert proc.returncode == 0, proc.stderr.decode()
+            said[how] = proc.stdout.decode().splitlines()
+        assert said["lease"] == [f"the lease of call {device.name} of engagement {device.parent.name} is not an ordinary file, so it is neither locked nor removed", "ENXIO"]
+        assert said["control"] == ["opened with no O_NOCTTY", "and holds a controlling terminal"]
+        assert stat.S_ISCHR(device.stat().st_mode)
+    finally:
+        os.close(terminal)
+        os.close(controller)
+
+
+# --- One lease path that cannot be taken stops neither pass --------------------------------------
+# Taking one call's lease can raise (what stands at its path is no ordinary file, or
+# the open fails), and nothing caught it, so the pass stopped there: the entry for containers it had already removed
+# was never written, and no later call or start was looked at. Each test below failed before the change.
+
+
+def _no_lease_can_be_taken_at(call_id, kind, tmp_path):
+    """What stands at the lease path of `call_id`: a named pipe, which the ordinary-file check refuses, or a link, which the open refuses."""
+    path = reconcile.lease_path(ENGAGEMENT, call_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if kind == "pipe":
+        os.mkfifo(path, 0o600)
+    else:
+        path.symlink_to(tmp_path / "elsewhere")
+    return path
+
+
+def _still_there(path, kind):
+    return stat.S_ISFIFO(path.lstat().st_mode) if kind == "pipe" else path.is_symlink()
+
+
+def _left_lines(out):
+    return [line.removeprefix("LEFT: ") for line in out.splitlines() if line.startswith("LEFT: ")]
+
+
+@pytest.mark.parametrize("kind", ["pipe", "link"])
+def test_a_halt_sweep_leaves_a_stopped_container_whose_lease_path_is_no_ordinary_file(monkeypatch, real_sweep, real_drop_all, tmp_path, kind):
+    # The real try_lease refuses a named pipe at
+    # the lease path with ReconcileError, which is no OSError, and a link with the open's own OSError. The halt's stopped
+    # step reads both as a lease it could not read: the container is left and reported, never removed on a guess and
+    # never counted unconfirmed, and what stands at the path is neither removed nor unlinked. No stand-in try_lease here:
+    # main's two stand-in tests above raise only OSError and AnchorError, so they never met the pipe's refusal.
+    engine, docker = _sweep_one(monkeypatch)
+    call_id = secrets.token_hex(16)
+    holder = engine.leave(engagement=ENGAGEMENT, lane="scout", role="holder", call=call_id, run="r1")
+    path = _no_lease_can_be_taken_at(call_id, kind, tmp_path)
+    (row,) = _halt_rows()
+    assert row["left"] == [holder] and row["swept"] == [] and "unconfirmed" not in row and row.get("error") is None
+    assert "its lease could not be read" in row["left_why"] and call_id in row["left_why"] and holder in row["left_why"]
+    assert engine.removed == [] and list(engine.exited) == [holder]
+    assert _still_there(path, kind)
+
+
+# The error each kind raises from try_lease, as the pass names it in its line.
+NOT_TAKEN = {"pipe": "ReconcileError: the lease of call {call_id} of engagement lab-001 is not an ordinary file, so it is neither locked nor removed",
+             "link": f"OSError: [Errno {errno.ELOOP}] "}
+# The step each line ends with. It never says to remove an ordinary file, which may be the lease of a live call.
+CLEARS = ("; see what stands at leases/{engagement}/{call_id} under the Knight home and remove it only if it is not an ordinary file, "
+          "since an ordinary file there may be the lease of a call that still runs, then run knight reconcile {engagement} again")
+
+
+@pytest.mark.parametrize("kind", sorted(NOT_TAKEN))
+@pytest.mark.parametrize("comes", ["first", "last"])
+def test_the_orphan_pass_leaves_a_call_whose_lease_cannot_be_taken_and_records_what_it_removed(fake, capsys, tmp_path, kind, comes):
+    # last: the read's case, the pass removed one call's containers and then met the lease it cannot take. first: the
+    # pass goes on past that lease to the next call. Either way the one orphan_killed entry is written for what was
+    # removed, and the call it could not look at is named as left, with the step that clears it.
+    bad, good = ("a" * 32, "b" * 32) if comes == "first" else ("b" * 32, "a" * 32)
+    path = _no_lease_can_be_taken_at(bad, kind, tmp_path)
+    removed = fake.place(ENGAGEMENT, "scout", role="guard", call_id=good)
+    kept = fake.place(ENGAGEMENT, "scout", role="guard", call_id=bad)
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    last = _entries()[-1]
+    assert last["kind"] == "orphan_killed" and _kinds().count("orphan_killed") == 1
+    assert [(c["call_id"], c["containers"]) for c in last["data"]["calls"]] == [(good, [removed.id])] and last["data"]["unconfirmed"] == []
+    assert removed.state == "removed" and kept.state == "running"
+    assert [(e[1], e[2]) for e in _kill_calls(fake)] == [(good, [removed.id])]
+    (left,) = _left_lines(out)
+    assert left.startswith(f"call {bad} on the Docker daemon ") and "its lease could not be taken, so the call is left as it is: " in left
+    assert NOT_TAKEN[kind].format(call_id=bad) in left
+    assert left.endswith(CLEARS.format(engagement=ENGAGEMENT, call_id=bad))
+    # What stood at the path stands there still, and the call whose containers went left no lease file.
+    assert _still_there(path, kind) and _leases() == [bad]
+
+
+@pytest.mark.parametrize("kind", sorted(NOT_TAKEN))
+@pytest.mark.parametrize("comes", ["first", "last"])
+def test_a_settle_leaves_a_start_whose_lease_cannot_be_taken_and_settles_the_others(fake, capsys, tmp_path, kind, comes):
+    # The same for the pass over open starts: the start whose lease cannot be taken stays open and is named as left,
+    # and the other start, before it or after it in the chain, is settled as it would be alone.
+    bad, good = secrets.token_hex(16), secrets.token_hex(16)
+    started = {call_id: _start(call_id, run_id=f"r-{call_id[:4]}") for call_id in ((bad, good) if comes == "first" else (good, bad))}
+    path = _no_lease_can_be_taken_at(bad, kind, tmp_path)
+    removed = fake.place(ENGAGEMENT, "scout", role="guard", call_id=good)
+    kept = fake.place(ENGAGEMENT, "scout", role="guard", call_id=bad)
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    abandoned = [e["data"] for e in _entries() if e["kind"] == "call" and e["data"].get("status") == "abandoned"]
+    assert [(d["call_id"], d["start_entry"], d["containers_removed"]) for d in abandoned] == [(good, started[good]["seq"], [removed.id])]
+    assert [w["seq"] for w in audit.open_starts(_entries())] == [started[bad]["seq"]]
+    assert removed.state == "removed" and kept.state == "running" and "orphan_killed" not in _kinds()
+    assert [(e[1], e[2]) for e in _kill_calls(fake)] == [(good, [removed.id])]
+    (left,) = _left_lines(out)
+    assert left.startswith(f"entry {started[bad]['seq']} (scout/naabu run r-{bad[:4]}): its lease could not be taken, so the start is left as it is: ")
+    assert NOT_TAKEN[kind].format(call_id=bad) in left
+    assert left.endswith(CLEARS.format(engagement=ENGAGEMENT, call_id=bad))
+    assert _still_there(path, kind) and _leases() == [bad]
+
+
+@pytest.mark.parametrize("which", ["settle", "orphans"])
+def test_an_error_under_a_lease_that_was_taken_is_raised_as_before_and_the_lease_is_dropped(fake, monkeypatch, which):
+    # The catch covers the taking of the lease alone. An error of the work done under a
+    # lease that was taken is no lease that could not be taken: it is raised out of reconcile as it was before, never
+    # turned into a line of what was left, and the lease is dropped on the way out.
+    call_id = secrets.token_hex(16)
+    box = fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
+
+    def fails(*args, **kwargs):
+        raise OSError(errno.EIO, "the drive said no")
+
+    if which == "settle":
+        _start(call_id)
+        monkeypatch.setattr(reconcile, "_remove", fails)
+    else:
+        monkeypatch.setattr(fakebackend.FakeBackend, "kill_call", fails)
+    before = _entries()
+    with pytest.raises(OSError) as raised:
+        reconcile.reconcile(ENGAGEMENT)
+    assert raised.value.errno == errno.EIO and str(raised.value).endswith("the drive said no")
+    assert _entries() == before and box.state == "running" and _leases() == []
+
+
+@pytest.mark.parametrize("which", ["settle", "orphans"])
+def test_a_lease_file_the_pass_cannot_open_is_left_where_it_is_and_never_called_removable(fake, capsys, monkeypatch, which):
+    # The open of an ordinary lease file can fail for reasons of its own (its owner, its
+    # mode, no descriptor left) while a live call holds it. The pass leaves that call, and the step it names keeps an
+    # ordinary file where it is: removed under its holder, the lease would read as free to the next reconcile.
+    call_id = secrets.token_hex(16)
+    with _held_by_a_live_process(call_id):
+        path = reconcile.lease_path(ENGAGEMENT, call_id)
+        theirs = path.stat()
+        if which == "settle":
+            _start(call_id)
+        box = fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
+        real = os.open
+
+        def refused(name, *a, **k):
+            if os.fspath(name) == str(path):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real(name, *a, **k)
+
+        before = _entries()
+        with monkeypatch.context() as patched:
+            patched.setattr(reconcile.os, "open", refused)
+            code, out, _ = _reconcile(capsys)
+        assert code == 1, out
+        (left,) = _left_lines(out)
+        assert "its lease could not be taken" in left and f"PermissionError: [Errno {errno.EACCES}] Permission denied" in left
+        assert left.endswith(CLEARS.format(engagement=ENGAGEMENT, call_id=call_id)) and "remove it only if it is not an ordinary file" in left
+        assert _entries() == before and box.state == "running" and _kill_calls(fake) == []
+        assert os.path.samestat(path.stat(), theirs)
+    assert _leases() == []
+
+
+def test_the_report_names_each_start_whose_lease_could_not_be_taken_and_no_call_the_orphan_pass_left(fake, tmp_path):
+    # knightd's restart reads `unreached` to keep its engagement paused as a failed reconcile, and only a
+    # start counts there. A start whose call is live and a start with no call id, written before calls had one, are in
+    # `left` alone. A call with no start that the orphan pass could not lease is in `unswept` too, which
+    # the restart reads as it reads `unreached`, since its next attempt would meet its containers by name.
+    bad, live, orphan = secrets.token_hex(16), secrets.token_hex(16), secrets.token_hex(16)
+    first, second, third = _start(bad, run_id="r-bad"), _start(live, run_id="r-live"), _start(None, run_id="r-old")
+    _no_lease_can_be_taken_at(bad, "pipe", tmp_path)
+    _no_lease_can_be_taken_at(orphan, "link", tmp_path)
+    fake.place(ENGAGEMENT, "scout", role="guard", call_id=orphan)
+    with _held_by_a_live_process(live):
+        report = reconcile.reconcile(ENGAGEMENT)
+    assert report["unreached"] == [first["seq"]] and len(report["left"]) == 4 and report["done"] == [] and report["entries"] == []
+    assert sum("its lease could not be taken" in line for line in report["left"]) == 2
+    assert sum("is live, its process holds its lease" in line for line in report["left"]) == 1
+    assert sum("a start with no call id" in line for line in report["left"]) == 1
+    assert sorted(report) == ["done", "engagement", "entries", "left", "unreached", "unswept"]
+    (unswept,) = report["unswept"]
+    assert unswept.startswith(f"call {orphan} on the Docker daemon ")
+    assert [line for line in report["left"] if line.startswith(unswept)] != []
+    assert [w["seq"] for w in audit.open_starts(_entries())] == [first["seq"], second["seq"], third["seq"]]
+    # With nothing it could not take, the fields are there and empty.
+    quiet = reconcile.reconcile("lab-002")
+    assert quiet["unreached"] == [] and quiet["unswept"] == []

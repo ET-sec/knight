@@ -16,3 +16,4 @@ graft schemas
 graft examples/scope
 graft config
 graft demo
+graft checker

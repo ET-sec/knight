@@ -459,8 +459,9 @@ ROWS: tuple[Row, ...] = (
         where='H/leases/<engagement>/<call id>',
         holds='the process that holds a call',
         cap='fixed fields',
-        lifetime='removed when the call returns',
+        lifetime="removed when the call returns; one a killed process left, by the call's next attempt, by reconcile's orphan pass or by close",
         sites=(
+            ('src/knight/reconcile.py', '_take'),
             ('src/knight/reconcile.py', 'lease'),
             ('src/knight/reconcile.py', 'try_lease'),
         ),
@@ -963,6 +964,29 @@ ROWS: tuple[Row, ...] = (
         lifetime='nothing kept',
         sites=(
             ('src/knight/supply.py', '_open'),
+        ),
+    ),
+    Row(
+        id='engagement-bundle',
+        cls='F',
+        where='the folder knight bundle export --out names, new or empty, outside the Knight home, handed to the client',
+        holds="the engagement's whole audit chain (every target, address and refusal reason), the signed scope and its canonical bytes, the full tier and its signature file, the notes, the operator's public key, the checker, a page on how to run it, the manifest and the operator's signature over it, and later the client's signature over the manifest and the client's public key line",
+        cap="the checker's caps: 64 MiB for the chain, 4 MiB for each other file, 64 files",
+        lifetime="kept by the operator and the client; Knight reads it again only in knight bundle witness, which reads manifest.json and adds witness/, and runs Knight's own checker on it in each of the two commands, never the copy in it; it never removes it",
+        sites=(
+            ('src/knight/bundle.py', 'write'),
+            ('src/knight/bundle.py', 'witness'),
+        ),
+    ),
+    Row(
+        id='bundle-witness-temp',
+        cls='D',
+        where='temp: a folder of the system temp folder',
+        holds="an allowed signers file with the client's public key line, and a copy of the client's signature over a bundle's manifest, for ssh-keygen",
+        cap='fixed fields, and the 64 KiB a witness file may hold',
+        lifetime='removed when the check ends',
+        sites=(
+            ('src/knight/bundle.py', '_ssh_verify'),
         ),
     ),
     Row(
