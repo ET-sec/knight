@@ -26,9 +26,9 @@ runs with `--require-hashes` and `--only-binary=:all:`.
 | snyk-agent-scan | Third party: [snyk/agent-scan](https://github.com/snyk/agent-scan), Apache-2.0, version and hashes pinned in `requirements.txt` |
 | The MCP library and the rest of the tool's requirements | Third party, from PyPI, versions and hashes pinned in `requirements.txt` |
 | `stdio_stub.py` | In house: copied over the MCP library's stdio client, which it replaces with one that refuses |
-| `mcp_client.py` | snyk-agent-scan 0.6.11's `agent_scan/mcp_client.py` with five changes of Knight's, copied over the installed file; Apache-2.0, as upstream |
+| `mcp_client.py` | snyk-agent-scan 0.6.11's `agent_scan/mcp_client.py` with seven changes of Knight's, copied over the installed file; Apache-2.0, as upstream |
 | `mcp_client.patch` | In house: the diff of `mcp_client.py` from the 0.6.11 file, for review; the image does not take it |
-| `run` | In house: four typed arguments in, the tool's inspect mode run on one direct server entry, its JavaScript Object Notation (JSON) result printed on stdout |
+| `run` | In house: four typed arguments in (a fifth, `--server-name`, over https), the tool's inspect mode run on one direct server entry, its JavaScript Object Notation (JSON) result printed on stdout |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile`, the same digest as garak's |
 
 ## How the image is built
@@ -84,9 +84,11 @@ push steps belong to scan. `run` builds a command line that names inspect and
 no other mode, and none of the flags that name an analysis or control server,
 a push key, a config file, a token file, the stdio consent, a skipped
 certificate check or continuous integration (CI) mode. The tool runs with a
-fixed environment of six variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`
-and `PYTHONDONTWRITEBYTECODE`), so no proxy, certificate bundle, Snyk variable
-or other setting reaches it from the container. `--no-skills` keeps it from
+fixed environment of seven variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+`PYTHONDONTWRITEBYTECODE` and `OPENSSL_CONF`, which names the image's group order),
+and over https an eighth, `KNIGHT_SERVER_NAME`, the scope entry's target, so no
+proxy, certificate bundle, Snyk variable or other setting reaches it from the
+container. `--no-skills` keeps it from
 looking for agent skills on disk.
 
 To reach the server, the tool asks once, at exactly the address `run`
@@ -98,7 +100,7 @@ port and nothing else.
 ## The patched MCP client
 
 `mcp_client.py` is the tool's `agent_scan/mcp_client.py` from the 0.6.11
-wheel, whose SHA-256 `mcp_client.patch` names in its header, with six
+wheel, whose SHA-256 `mcp_client.patch` names in its header, with seven
 changes; the header names the upstream lines each one changes.
 `tests/test_agent_scan_image.py` pins the hash of both files, checks
 that the diff taken back from `mcp_client.py` gives the upstream file's hash,
@@ -171,6 +173,16 @@ diff applied to the wheel's own file gives `mcp_client.py`.
    `server_startup`; Knight says the server was not judged. A redirected GET
    or DELETE is logged and not sent again.
 
+7. **https with the pinned bundle and the scope's name** (new
+code after upstream lines 4 and 47 and in the client made after line
+   86). Over https the client checks the server's certificate against the image's
+   pinned bundle, `/opt/knight/cacert.pem`, alone, never the machine's store or
+   certifi, at TLS 1.2 at least, and against the scope entry's target, which `run`
+   hands over in `KNIGHT_SERVER_NAME`; it sends that name as Server Name
+   Indication and in the Host header, while the connection goes to the address. A
+   request with no name is refused before it connects, and, since `run` sets the
+   name on an https run alone, so is a request in clear while it is set.
+
 The installed package's list of file hashes, its `.dist-info/RECORD`, still
 names the upstream file's hash. Nothing in the image reads it: pip is removed
 after the install.
@@ -178,15 +190,16 @@ after the install.
 ## Why the direct form
 
 The tool takes a server either from a config file or as a direct entry on its
-command line. `run` uses the direct entry, `streamable-http:HOST:PORT/PATH`,
-built from its four typed arguments, with the host in brackets when it is an
+command line. `run` uses the direct entry, `streamable-http:HOST:PORT/PATH`, or
+`streamable-https:HOST:PORT/PATH` over https, built from its typed arguments, with the host in brackets when it is an
 Internet Protocol (IP) version 6 address. So no file is written, mounted or
 read, no config file path is ever accepted, and the entry's kind is fixed to
 a network server: the direct form has no way to name a command.
 
-`run` accepts `--scheme` (`http` only), `--host` (an IP address, with no zone),
-`--port` (1 to 65535) and `--path` (the scope schema's endpoint path, at most
-256 characters), each exactly once. Any other argument, a repeated one or a
+`run` accepts `--scheme` (`http` or `https`), `--host` (an IP address, with no
+zone), `--port` (1 to 65535) and `--path` (the scope schema's endpoint path, at
+most 256 characters), each exactly once, and `--server-name` (the scope entry's
+target) at most once, which an https run must take. Any other argument, a repeated one or a
 missing one is refused with fixed words before anything runs.
 
 ## Moving to a new snyk-agent-scan release
@@ -221,7 +234,7 @@ missing one is refused with fixed words before anything runs.
    `stdio_client` from its stdio client module, that the parameters model has
    the stub's fields, and that the tool still catches the client's error as a
    server that failed to start.
-6. Make the same five changes to the new release's `agent_scan/mcp_client.py`
+6. Make the same seven changes to the new release's `agent_scan/mcp_client.py`
    as a new `mcp_client.py`, write its diff from the new file into
    `mcp_client.patch` with that file's SHA-256 in the header, and change the
    two hashes in `tests/test_agent_scan_image.py`. Check that the tool still

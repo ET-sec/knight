@@ -17,6 +17,7 @@ import json
 import re
 import socket
 import socketserver
+import ssl
 import sys
 import threading
 from pathlib import Path
@@ -405,20 +406,20 @@ def test_the_client_dials_only_the_approved_address(mods, standin, connects, cap
     assert by_list["prompts"]["status"] == "ok" and by_list["prompts"]["more"] is True
 
 
-@pytest.mark.parametrize("scheme", ["https", "HTTP", "ws", "ftp", ""])
-def test_a_scheme_other_than_http_is_refused_before_any_connection(mods, standin, connects, capsys, scheme):
+@pytest.mark.parametrize("scheme", ["HTTPS", "HTTP", "ws", "ftp", ""])
+def test_a_scheme_other_than_http_or_https_is_refused_before_any_connection(mods, standin, connects, capsys, scheme):
     client, fuzz = mods
     s = standin()
     code, records, err = run(fuzz, capsys, argv(s.port, scheme=scheme))
     assert code == 2 and records == []
-    assert err == "fuzz: refused: the scheme must be http\n"
+    assert err == "fuzz: refused: the scheme must be http or https\n"
     with pytest.raises(ValueError):
         client.Client(scheme, "127.0.0.1", s.port, "/mcp", rate=RATE)
     assert connects == [] and s.requests == []
 
 
-SHAPE = ("the image takes --scheme, --address, --port, --path and --rate, each once, and at most one --run with the "
-         "flags of its own, and nothing else")
+SHAPE = ("the image takes --scheme, --address, --port, --path and --rate, each once, at most one --server-name, and at "
+         "most one --run with the flags of its own, and nothing else")
 RATE_WORDS = "the rate must be a whole number from 1 to 10000"
 
 
@@ -1698,7 +1699,7 @@ def test_each_shipped_fuzz_profile_prints_exactly_the_record_kinds_and_checks_ru
             lab = Lab("ledgerline", present=None if fname in ("authorization", "origin") else "ledgerline")
             port, close = lab.port, lab.close
         try:
-            values = {"{mcp.scheme}": "http", "{resolved_ip}": "127.0.0.1", "{inputs.port}": str(port),
+            values = {"{mcp.scheme}": "http", "{mcp.server_name}": "ledgerline.lab.test", "{resolved_ip}": "127.0.0.1", "{inputs.port}": str(port),
                       "{mcp.path}": "/mcp", "{limits.requests_per_second_per_target}": str(RATE),
                       "{inputs.foreign_server}": "reports",
                       **{f"{{inputs.{key}}}": str(spec["default"]) for key, spec in doc["inputs"].items()
@@ -3022,7 +3023,8 @@ def test_every_origin_record_the_checks_write_parses_and_every_other_combination
     # which comes only after a status line.
     source = (FOLDER / "client.py").read_text(encoding="utf-8")
     talk = source.split("    def _send(", 1)[1].split("\nclass Session", 1)[0]
-    faults = sorted(set(re.findall(r'"([a-z_]+)"', talk)) & set(parse.MCP_FUZZ_WORDS) - {"short"})
+    # The faults of a TLS handshake are no-status faults too; the cert_ words come from the client's shared table.
+    faults = sorted((set(re.findall(r'"([a-z_]+)"', talk)) & set(parse.MCP_FUZZ_WORDS) - {"short"}) | set(client.TLS_FAULTS))
 
     def reply(status: int | None, fault: str | None = None) -> Any:
         return client.Reply(status, "json", "a" * 64, "b" * 64, False, fault, (), b"")
@@ -3063,3 +3065,287 @@ def test_every_origin_record_the_checks_write_parses_and_every_other_combination
                                                  "a combination the origin run writes"), forged
     assert parse.MCP_FUZZ_ORIGIN_CHECKS == checks.ORIGIN_CHECKS
     assert parse.MCP_FUZZ_NO_STATUS == tuple(faults)
+
+
+# --- https, with the pinned bundle and the scope entry's name ------------------------------
+# Each test below failed before it: the client took http alone, refused --scheme https and --server-name, and never
+# wrapped a connection in TLS. A test authority stands in for the image's bundle (client.BUNDLE), and a TLS stand-in
+# serves a leaf it signed; it reads a request only after its handshake completed, so a client that stops at the
+# certificate leaves its `requests` empty.
+
+NAME = "ledgerline.lab.test"
+THIS_GROUP = "x25519mlkem768" if hasattr(ssl.SSLSocket, "group") else "unknown"
+
+
+@pytest.fixture
+def authority(tmp_path):
+    from tlsstandin import Authority
+    return Authority(tmp_path)
+
+
+@pytest.fixture
+def tls_standin():
+    from tlsstandin import TLSStandIn
+    made: list[Any] = []
+
+    def make(context: Any, answer: Callable[[Any, bytes], bytes | None] | None = None) -> Any:
+        s = TLSStandIn(context, answer or default_answer)
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.close()
+    raised = [repr(error) for s in made for error in s.errors]
+    assert not raised, f"a stand-in's answer raised: {raised}"
+
+
+def https_argv(port: int, *extra: str, name: str = NAME) -> list[str]:
+    return [*argv(port, scheme="https"), "--server-name", name, *extra]
+
+
+def test_an_https_run_checks_the_certificate_against_the_bundle_and_the_scope_name_and_records_the_leaf_hash(
+        mods, authority, tls_standin, connects, capsys, monkeypatch):
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    context, der = authority.leaf(NAME)
+    sni: list[Any] = []
+    context.sni_callback = lambda sock, name, ctx: sni.append(name)
+    s = tls_standin(context)
+    code, records, err = run(fuzz, capsys, https_argv(s.port))
+    assert code == 0 and err == "", err
+    [server] = [r for r in records if r["record"] == "server"]
+    assert server["scheme"] == "https" and list(server)[-7:] == ["tls_version", "tls_groups", "peer_cert_sha256s",
+                                                                  "peer_cert_count", "peer_keys", "tls_faults",
+                                                                  "tls_suite"]
+    assert server["tls_faults"] == []
+    assert (server["tls_version"], server["tls_groups"]) == ("tls1.3", [THIS_GROUP])
+    assert server["peer_cert_sha256s"] == [hashlib.sha256(der).hexdigest()] and server["peer_cert_count"] == 1
+    assert server["peer_keys"] == [{"type": "ecdsa", "size": 256}]
+    assert s.handshakes == server["requests"] and sni == [NAME] * s.handshakes
+    assert {c[:2] for c in connects} == {("127.0.0.1", s.port)}
+    assert all(f"\r\nHost: {NAME}:{s.port}\r\n".encode() in r for r in s.requests)
+    assert all(r["status"] == "ok" for r in records if r["record"] == "definitions")
+
+
+def test_an_http_run_with_a_server_name_keeps_its_records_and_host_as_they_were(mods, standin, capsys):
+    _, fuzz = mods
+    s = standin()
+    code, records, _ = run(fuzz, capsys, [*argv(s.port), "--server-name", NAME])
+    [server] = [r for r in records if r["record"] == "server"]
+    assert code == 0 and "tls_version" not in server
+    assert all(f"\r\nHost: 127.0.0.1:{s.port}\r\n".encode() in r for r in s.requests)
+
+
+@pytest.mark.parametrize("case, word", [("other_name", "cert_name"), ("expired", "cert_expired"),
+                                        ("self_signed", "cert_untrusted"), ("other_authority", "cert_untrusted")])
+def test_a_certificate_that_fails_its_check_sends_no_token_and_the_server_reads_no_request_byte(
+        mods, authority, tls_standin, capsys, monkeypatch, tmp_path, case, word):
+    from tlsstandin import Authority
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    if case == "other_name":
+        context, _ = authority.leaf("reports.lab.test")
+    elif case == "expired":
+        context, _ = authority.leaf(NAME, expired=True)
+    elif case == "self_signed":
+        context, _ = authority.leaf(NAME, self_signed=True)
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        context, _ = Authority(other, "Another authority").leaf(NAME)
+    s = tls_standin(context)
+    monkeypatch.setattr(sys, "stdin", Stdin(frame(FOREIGN)))
+    code, records, err = run(fuzz, capsys, https_argv(s.port, "--run", "authorization", "--foreign-server", "reports"))
+    assert code == 0 and err == "", err
+    [server] = [r for r in records if r["record"] == "server"]
+    assert (server["tls_version"], server["tls_groups"], server["peer_cert_count"], server["peer_keys"],
+            server["tls_faults"], server["tls_suite"]) == (None, [], 0, [], [word], None)
+    assert s.requests == [] and s.handshakes == 0 and s.settled(server["requests"])
+    details = {r.get("detail") for r in records if r["record"] == "check"}
+    assert word in details, details
+
+
+def test_plain_http_on_the_https_port_is_tls_failed_and_carries_no_request(mods, authority, capsys, monkeypatch):
+    from tlsstandin import PlainHTTP
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    s = PlainHTTP()
+    try:
+        code, records, _ = run(fuzz, capsys, https_argv(s.port, "--run", "protocol"))
+    finally:
+        s.close()
+    [server] = [r for r in records if r["record"] == "server"]
+    assert code == 0 and server["tls_faults"] == ["tls_failed"]
+    assert s.read and all(b"POST" not in r and b"jsonrpc" not in r for r in s.read)
+
+
+def test_a_later_probes_failed_handshake_is_error_with_its_word_never_a_fail(mods, authority, tls_standin, capsys,
+                                                                             monkeypatch):
+    # The session opens on two good handshakes, then the server shows a leaf for another name. A
+    # handshake that failed shows nothing of how the server treats the probe, so each check is error with the closed
+    # word as its detail, as a connection the client could not make is; before, verdict called it a fail.
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME)
+    other, _ = authority.leaf("reports.lab.test")
+    named: list[Any] = []
+
+    def later(sock: Any, name: Any, ctx: Any) -> None:
+        named.append(name)
+        if len(named) > 2:
+            sock.context = other
+
+    context.sni_callback = later
+    s = tls_standin(context)
+    code, records, err = run(fuzz, capsys, https_argv(s.port, "--run", "protocol"))
+    assert code == 0 and err == "", err
+    [server] = [r for r in records if r["record"] == "server"]
+    assert server["tls_faults"] == ["cert_name"] and s.handshakes == 2 and len(s.requests) == 2
+    found = {r["check"]: r for r in records if r["record"] == "check"}
+    sent = {word: (r["result"], r["detail"]) for word, r in found.items() if r["result"] != "skipped"}
+    assert "malformed_json_refused" in sent and set(sent.values()) == {("error", "cert_name")}, sent
+
+
+def test_the_context_never_loads_the_default_store(mods, authority, tls_standin, capsys, monkeypatch):
+    client, fuzz = mods
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority.bundle))
+    monkeypatch.setenv("SSL_CERT_DIR", str(authority.bundle.parent))
+    monkeypatch.setattr(client, "BUNDLE", str(ROOT / "config" / "authorization" / "cacert.pem"))
+    context, _ = authority.leaf(NAME)
+    s = tls_standin(context)
+    code, records, _ = run(fuzz, capsys, https_argv(s.port, "--run", "protocol"))
+    [server] = [r for r in records if r["record"] == "server"]
+    assert code == 0 and s.requests == [] and server["tls_faults"] == ["cert_untrusted"]
+    made = client.tls_context()
+    assert made.verify_mode == client.ssl.CERT_REQUIRED and made.check_hostname is True
+    assert made.minimum_version == client.ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("key_type, key", [("rsa", {"type": "rsa", "size": 2048}), ("mldsa", {"type": "mldsa", "size": 65})])
+def test_an_https_run_takes_any_leaf_key_and_tls_1_2(mods, authority, tls_standin, capsys, monkeypatch, key_type, key):
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, key_type=key_type, tls12=key_type == "rsa")
+    code, records, _ = run(fuzz, capsys, https_argv(tls_standin(context).port))
+    [server] = [r for r in records if r["record"] == "server"]
+    assert code == 0 and server["peer_keys"] == [key]
+    assert server["tls_version"] == ("tls1.2" if key_type == "rsa" else "tls1.3")
+
+
+def test_the_origin_over_https_is_the_server_name_and_a_url_with_no_port_names_443(mods, authority, monkeypatch):
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    on_443 = client.Client("https", "127.0.0.1", 443, "/mcp", rate=RATE, name=NAME)
+    on_8443 = client.Client("https", "127.0.0.1", 8443, "/mcp", rate=RATE, name=NAME)
+    assert (on_443.origin, on_8443.origin) == (f"https://{NAME}", f"https://{NAME}:8443")
+    checks = fuzz.checks
+    paths = ["/.well-known/oauth-protected-resource/mcp"]
+    assert checks._same_origin(on_443, f"https://{NAME}{paths[0]}", paths) == paths[0]
+    assert checks._same_origin(on_443, f"https://{NAME}:443{paths[0]}", paths) == paths[0]
+    assert checks._same_origin(on_443, f"https://REPORTS.lab.test{paths[0]}", paths) is None
+    assert checks._same_origin(on_443, f"http://{NAME}{paths[0]}", paths) is None
+    assert checks._same_origin(on_8443, f"https://{NAME}{paths[0]}", paths) is None
+    assert checks._resource(on_443, f"https://{NAME}/mcp")[0] == "yes"
+    assert checks._resource(on_443, f"HTTPS://{NAME}/mcp")[0] == "yes"
+    assert checks._resource(on_443, "https://reports.lab.test/mcp") == ("no", checks.FAIL, "mismatch")
+
+
+@pytest.mark.parametrize("args", [["--scheme", "https"], ["--server-name", "Ledgerline.lab.test"],
+                                  ["--server-name", "ledgerline.lab.test."], ["--server-name", "127.000.0.1"],
+                                  ["--server-name", ""]])
+def test_a_server_name_outside_the_scope_form_or_an_https_run_with_none_is_refused(mods, connects, capsys, args):
+    _, fuzz = mods
+    base = argv(1)
+    if args[0] == "--scheme":
+        base[1] = "https"
+        args = []
+    code, records, err = run(fuzz, capsys, [*base, *args])
+    assert (code, records, err) == (2, [], f"fuzz: refused: {fuzz.SERVER_NAME_WORDS}\n") and connects == []
+
+
+def test_the_fuzz_client_shares_mcp_calls_tables_and_tls_facts_block(mods):
+    client, _ = mods
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "mcp-call" / "mcp_call.py")
+    assert spec is not None and spec.loader is not None
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        other = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(other)
+    finally:
+        sys.dont_write_bytecode = before
+    assert (client.CERT_FAULTS, client.TLS_FAULTS, client.TLS_VERSIONS, client.BUNDLE, client.MAX_LEAVES,
+            client.SERVER_NAME.pattern) == (other.CERT_FAULTS, other.TLS_FAULTS, other.TLS_VERSIONS, other.BUNDLE,
+                                            other.MAX_LEAVES, other.SERVER_NAME.pattern)
+
+    def block_of(path: Path) -> str:
+        text = path.read_text(encoding="utf-8")
+        start = text.index("# --- The TLS facts every https client of Knight's records")
+        return text[start:text.index("# --- end of the TLS facts block", start)]
+
+    assert block_of(FOLDER / "client.py") == block_of(ROOT / "mcp-call" / "mcp_call.py")
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(mods, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    monkeypatch.setattr(mods[0], "BUNDLE", str(case.bundle))
+    assert case.verdicts(mods[0].tls_context) == (None, 47)
+
+
+# mcp-fuzz's summary of several handshakes, its failed words last.
+def test_the_fuzz_clients_summary_of_several_handshakes_is_the_one_every_client_gives(mods):
+    from types import SimpleNamespace
+
+    from tlsstandin import SEVERAL, summary_holds
+
+    held = SimpleNamespace(tls_versions=SEVERAL["versions"], groups=SEVERAL["groups"], leaves=SEVERAL["leaves"],
+                           keys=SEVERAL["keys"], tls_faults={"cert_name", "cert_expired"}, suites=SEVERAL["suites"])
+    facts = mods[0].Client.tls_facts(held)
+    summary_holds(facts)
+    assert facts["tls_faults"] == ["cert_expired", "cert_name"]
+
+
+# The body and fault _framed gives for each framing, held in both clients that carry it.
+FRAMED_CASES = [
+    ((b"zz\r\n", "chunked", None), (b"", "not_http")),
+    ((b"3\r\nabc\r\n", "chunked", None), (b"abc", "short")),
+    ((b"ab", 5, None), (b"ab", "short")),
+    ((b"ab", 5, "timeout"), (b"ab", "timeout")),
+    ((b"abc", 3, None), (b"abc", None)),
+]
+
+
+@pytest.mark.parametrize("given, framed", FRAMED_CASES)
+def test_framed_gives_the_body_and_the_fault_its_framing_says(mods, given, framed):
+    assert mods[0]._framed(*given) == framed
+
+
+# A far end that speaks only a legacy TLS 1.2 suite is reached, and the server record's last key names
+# the kind of suite agreed. Failed before: the client offered Python's own list, so the legacy handshakes failed.
+@pytest.mark.parametrize("leaf, word", __import__("tlsstandin").SUITES)
+def test_a_far_end_on_any_suite_is_reached_and_the_server_record_names_the_suite_word(mods, authority, tls_standin,
+                                                                                     capsys, monkeypatch, leaf, word):
+    client, fuzz = mods
+    monkeypatch.setattr(client, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, **leaf)
+    code, records, _ = run(fuzz, capsys, https_argv(tls_standin(context).port))
+    [server] = [r for r in records if r["record"] == "server"]
+    assert code == 0 and server["tls_faults"] == [] and server["tls_suite"] == word
+
+
+def test_the_context_offers_the_legacy_suites_and_no_weak_one_and_still_checks_the_name(mods, authority, monkeypatch):
+    from tlsstandin import ciphers_hold
+
+    monkeypatch.setattr(mods[0], "BUNDLE", str(authority.bundle))
+    ciphers_hold(mods[0].tls_context())
+
+
+# The client's context refuses renegotiation, so a far end cannot start a second handshake mid-stream.
+def test_the_context_refuses_renegotiation(mods, authority, monkeypatch):
+    monkeypatch.setattr(mods[0], "BUNDLE", str(authority.bundle))
+    assert mods[0].tls_context().options & ssl.OP_NO_RENEGOTIATION

@@ -7,7 +7,15 @@
 # removed, and the build fails if pip or ensurepip is left.
 FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
-RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+# The trust list an https request checks a certificate against: Mozilla's
+# bundle, config/authorization/cacert.pem byte for byte, made read only and
+# checked against the SHA-256 trust.PINNED names before anything else, so the
+# build fails on any other file (scripts/check_repo.py check_tool_trust). It is
+# copied with no mode: BuildKit gives the folder a COPY makes the COPY's mode,
+# and /opt/knight must stay enterable by the image's user.
+COPY cacert.pem /opt/knight/cacert.pem
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

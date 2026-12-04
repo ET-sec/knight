@@ -62,6 +62,20 @@ filler wrote would be gone before the responder started. The certificate is a le
 else, and it is never a call's authority: run.py hands it to the proxy as
 its upstream trust, and each lane's trust file holds only the call's own
 authority (container.trust_file).
+
+The profile `https` holds tlsbad.lab.test and the
+profile `https-pair` the one-shot service that fills its volume.
+`up(https=True)` makes a lab authority whose name constraint permits
+lab.test alone (make_https_pairs), signs a leaf for ledgerline, reports,
+the assistant and tlsbad's cases, drops the authority's key, pipes every
+pair to the filler, keeps the authority's certificate alone on the host,
+and starts tlsbad and recreates the https services of the profiles it
+starts, which serve their pair on HTTPS_PORT beside their http port.
+Each of those services mounts its own slot of the volume by subpath,
+which the daemon refuses while the folder is missing, so every start of
+an ai or mcp profile, https or not, first runs the filler, on no
+network, with its https-slots command, which makes each slot's empty
+folder and writes no pair.
 """
 
 from __future__ import annotations
@@ -86,6 +100,7 @@ from typing import Any
 import yaml
 
 from knight import anchor, daemons, parse, paths
+from knight import trust as pinned_trust
 from knight.gate import repo_root
 
 PROJECT = "knight-lab"
@@ -127,6 +142,45 @@ TLS_WAIT_SECONDS = 60
 # A lab pair lives as long as the lab; a week covers any run, and the next start makes a new one.
 TLS_DAYS = 7
 TLS_CERT_MAX = 8192
+# The lab's https: an authority made at `knight lab up --https` and kept only by its certificate, whose
+# leaves the https listeners serve on HTTPS_PORT (ledgerline, reports and the assistant, each beside its http port) and
+# tlsbad serves on TLSBAD_PORTS, one fail-closed case each. Out of PROFILES, as ai and mcp are: no CI step starts them.
+HTTPS = "https"
+HTTPS_PAIR = "https-pair"
+TLSBAD_SERVICE = "tlsbad"
+TLSBAD_HOST = "tlsbad.lab.test"
+# The domain the authority's name constraint permits, and nothing outside it.
+LAB_DOMAIN = "lab.test"
+HTTPS_PORT = 8443
+# tlsbad's five cases: a leaf for another lab name, an expired leaf, a leaf no lab authority signed, a good leaf whose
+# answer is a redirect to the http port, which no client follows, and (the rule: record, never refuse)
+# a good Rivest Shamir Adleman (RSA) leaf behind TLS 1.2 with static RSA key exchange alone, which a client reaches and records legacy.
+TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted": 8446, "tlsbad-redirect": 8447, "tlsbad-legacy": 8448}
+# Each pair the filler writes, by its folder in the volume, and the name its leaf is for.
+HTTPS_SLOTS = {"ledgerline": "ledgerline.lab.test", "reports": "reports.lab.test", "assistant": "assistant.lab.test",
+               "tlsbad-name": "other.lab.test", "tlsbad-expired": TLSBAD_HOST, "tlsbad-untrusted": TLSBAD_HOST,
+               "tlsbad-redirect": TLSBAD_HOST, "tlsbad-legacy": TLSBAD_HOST}
+# The services that serve a pair beside their http port, by the profile that starts them; up(https=True) recreates
+# those of the profiles it starts, so each reads its pair (it reads it only when it starts).
+HTTPS_SERVICES = {MCP: ("ledgerline", "reports-server"), AI: ("assistant",)}
+# Each https service's own slots of the pairs: compose mounts each one read only, alone, at
+# its folder under HTTPS_MOUNT, so no service reads another slot's key; the filler alone mounts the whole volume.
+HTTPS_SLOTS_OF = {"ledgerline": ("ledgerline",), "reports-server": ("reports",), "assistant": ("assistant",),
+                  TLSBAD_SERVICE: ("tlsbad-name", "tlsbad-expired", "tlsbad-untrusted", "tlsbad-redirect", "tlsbad-legacy")}
+# The daemon refuses a subpath mount whose folder the volume does not hold, so up() runs the filler with this command
+# before a start of any profile of HTTPS_SERVICES, an https start or not: it makes every slot's empty folder and writes
+# no pair (before, an ai or mcp start with no https pair written never came up).
+HTTPS_SLOTS_COMMAND = "https-slots"
+HTTPS_VOLUME = "https-pairs"
+HTTPS_VOLUME_NAME = "knight-lab-https"
+HTTPS_MOUNT = "/run/https"
+# The authority's certificate in tls_folder(), the one copy on the host; its key is never kept.
+AUTHORITY_CERT = "authority.pem"
+# What the filler reads: seven pairs of a P-256 leaf and its key, as JSON, are well under this.
+HTTPS_PAIRS_MAX = 65536
+# The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
+# by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
+BUNDLE_BUILDS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit")
 # The Joust's sensor: its compose service, and the alert file its config writes (lab/falco/falco.yaml).
 FALCO = "falco"
 ALERT_FILE = "/var/lib/knight/alerts.json"
@@ -197,12 +251,14 @@ def _refuse_rootless() -> None:
 
 
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
-       oast: bool = False, joust: bool = False, tls: bool = False) -> str | None:
+       oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False) -> str | None:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
     server ledgerline, with `agents`, the six static agent platform responders, with `oast`, Knight's callback
     listener and the blind fixture that calls back to it, with `tls`, the egress proxy's TLS responder under a fresh
-    lab pair, and with `joust`, Falco, after the lanes daemon says it runs rootful.
+    lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp or ai service started, under
+    leaves of a lab authority made at this start (_start_https), and with `joust`, Falco, after the lanes daemon says
+    it runs rootful.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
     comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
@@ -216,9 +272,13 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if joust:
         _refuse_rootless()
     asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast))
+    if any(on for name, on in asked if name in HTTPS_SERVICES):
+        _make_https_slots()
     why = _up_lab(tuple(name for name, on in asked if on))
     if tls:
         _start_tls(ipv6=why is None)
+    if https:
+        _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai)) if on), ipv6=why is None)
     if joust:
         _attach_falco(ipv6=why is None)
     return why
@@ -256,12 +316,124 @@ def make_pair() -> tuple[bytes, bytes]:
     return cert.public_bytes(serialization.Encoding.PEM), pem
 
 
+def _excluded_ip() -> list[Any]:
+    """The name constraint's excluded subtrees: every IPv4 and IPv6 address. A constraint binds only the name types it
+    lists, so without these a leaf's IP address names would be free."""
+    from cryptography import x509
+
+    return [x509.IPAddress(ipaddress.ip_network("0.0.0.0/0")), x509.IPAddress(ipaddress.ip_network("::/0"))]
+
+
+def _name_constrained_authority(now: dt.datetime) -> tuple[Any, Any]:
+    """A fresh P-256 authority for the lab alone: its name constraint permits LAB_DOMAIN and nothing else and excludes
+    every IP address (_excluded_ip), it signs leaves only (path length 0), and it lasts TLS_DAYS. Returns (certificate,
+    key) as cryptography objects."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Knight lab authority")])
+    usage = x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
+                          key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False)
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=TLS_DAYS))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(usage, critical=True)
+        .add_extension(x509.NameConstraints(permitted_subtrees=[x509.DNSName(LAB_DOMAIN)], excluded_subtrees=_excluded_ip()),
+                       critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    return cert, key
+
+
+def _leaf(name: str, issuer: Any, issuer_key: Any, start: dt.datetime, end: dt.datetime, rsa_key: bool = False) -> bytes:
+    """A P-256 server leaf for `name` alone, valid from `start` to `end`, signed by `issuer_key` (its own key when
+    `issuer` is None): its certificate then its key, as PEM. With `rsa_key` the leaf's key is RSA 2048 and it may
+    encipher keys too, as static RSA key exchange needs (tlsbad's legacy case)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(65537, 2048) if rsa_key else ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    signer = issuer_key if issuer is not None else key
+    usage = x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=rsa_key, data_encipherment=False,
+                          key_agreement=False, key_cert_sign=False, crl_sign=False, encipher_only=False, decipher_only=False)
+    cert = (
+        x509.CertificateBuilder().subject_name(subject).issuer_name(issuer.subject if issuer is not None else subject)
+        .public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(start).not_valid_after(end)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(usage, critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
+        .sign(signer, hashes.SHA256())
+    )
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    return cert.public_bytes(serialization.Encoding.PEM) + pem
+
+
+def make_https_pairs(now: dt.datetime | None = None) -> tuple[bytes, dict[str, bytes]]:
+    """A fresh lab authority and a pair for each of HTTPS_SLOTS: (the authority's certificate as PEM, each slot's leaf
+    certificate and key as PEM). The authority signs every leaf but tlsbad-untrusted's, which signs itself, and
+    tlsbad-expired's leaf ended a day ago; its key is dropped once they are signed, so it signs nothing after this
+    returns. Nothing is written anywhere here. `now` is the time the pairs start from (the clock when None)."""
+    from cryptography.hazmat.primitives import serialization
+
+    now = dt.datetime.now(dt.UTC) if now is None else now
+    authority, key = _name_constrained_authority(now)
+    start, end = now - dt.timedelta(minutes=5), now + dt.timedelta(days=TLS_DAYS)
+    pairs = {}
+    for slot, name in HTTPS_SLOTS.items():
+        if slot == "tlsbad-untrusted":
+            pairs[slot] = _leaf(name, None, None, start, end)
+        elif slot == "tlsbad-legacy":
+            pairs[slot] = _leaf(name, authority, key, start, end, rsa_key=True)
+        elif slot == "tlsbad-expired":
+            pairs[slot] = _leaf(name, authority, key, now - dt.timedelta(days=2), now - dt.timedelta(days=1))
+        else:
+            pairs[slot] = _leaf(name, authority, key, start, end)
+    del key
+    return authority.public_bytes(serialization.Encoding.PEM), pairs
+
+
 def tls_folder() -> Path:
     """The owner-only folder under the Knight home that holds the lab certificate while the tls profile is up."""
     try:
         return paths.home() / "lab-tls"
     except anchor.AnchorError as exc:
         raise LabError(f"cannot find the Knight home for the lab certificate: {exc}") from exc
+
+
+def _remove_volume(volume: str, holds: str) -> str:
+    """Remove the lab's `volume`, which holds `holds`, after a start that failed: "" once it is gone, else the words a
+    LabError adds."""
+    try:
+        daemon = daemons.lanes()
+        argv = daemon.argv("volume", "rm", "--force", volume)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=INFO_SECONDS, check=False, env=daemon.env())
+    except daemons.DaemonError as exc:
+        said = str(exc)
+    except subprocess.TimeoutExpired:
+        said = f"docker volume rm did not finish in {INFO_SECONDS} seconds"
+    else:
+        if proc.returncode == 0:
+            return ""
+        said = proc.stderr.strip() or proc.stdout.strip()
+    return f"; the volume {volume} that holds {holds} was not removed ({said}), so run knight lab down"
+
+
+def _https_services(profiles: tuple[str, ...]) -> tuple[str, ...]:
+    """tlsbad and the https services of `profiles` (HTTPS_SERVICES), the services an https start recreates or drops."""
+    return (TLSBAD_SERVICE, *(service for name in profiles for service in HTTPS_SERVICES[name]))
 
 
 def _start_tls(ipv6: bool) -> None:
@@ -312,19 +484,62 @@ def _drop_tls(ipv6: bool) -> str:
         _compose("rm", "--stop", "--force", TLS_SERVICE, profiles=(TLS,), ipv6=ipv6)
     except LabError:
         pass
-    try:
-        daemon = daemons.lanes()
-        argv = daemon.argv("volume", "rm", "--force", TLS_VOLUME_NAME)
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=INFO_SECONDS, check=False, env=daemon.env())
-    except daemons.DaemonError as exc:
-        said = str(exc)
-    except subprocess.TimeoutExpired:
-        said = f"docker volume rm did not finish in {INFO_SECONDS} seconds"
-    else:
-        if proc.returncode == 0:
-            return ""
+    return _remove_volume(TLS_VOLUME_NAME, "the lab key")
+
+
+def _make_https_slots() -> None:
+    """Make each https slot's empty folder in the volume (HTTPS_SLOTS_COMMAND), so the services that mount a slot by
+    subpath can start. The filler is on no network, so this run makes none and needs no IPv6 answer."""
+    command = ("run", "--rm", "--no-deps", "-T", HTTPS_PAIR, HTTPS_SLOTS_COMMAND)
+    proc = _compose(*command, profiles=(HTTPS_PAIR,), given="")
+    if proc.returncode != 0:
         said = proc.stderr.strip() or proc.stdout.strip()
-    return f"; the volume {TLS_VOLUME_NAME} that holds the lab key was not removed ({said}), so run knight lab down"
+        raise LabError(f"the https volume's slot folders were not made: {said}")
+
+
+def _start_https(profiles: tuple[str, ...], ipv6: bool) -> None:
+    """Fill the https volume with a fresh authority's pairs through the filler's standard input, keep the authority's
+    certificate alone on the host, and start tlsbad and recreate the https services of `profiles`, so each serves its
+    pair on HTTPS_PORT. A failure once the pairs may be in the volume drops them (_drop_https)."""
+    folder = tls_folder()
+    authority, pairs = make_https_pairs()
+    try:
+        given = json.dumps({slot: pair.decode("ascii") for slot, pair in pairs.items()})
+        del pairs
+        proc = _compose("run", "--rm", "--no-deps", "-T", HTTPS_PAIR, profiles=(HTTPS_PAIR,), ipv6=ipv6, given=given)
+        del given
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the lab's https pairs were not written: {said}")
+        try:
+            paths.private_dir(folder)
+            if folder.is_symlink() or not folder.is_dir():
+                raise LabError(f"{folder} is not a folder")
+            os.chmod(folder, 0o700)
+            paths.replace_private(folder / AUTHORITY_CERT, authority)
+        except OSError as exc:
+            raise LabError(f"cannot keep the lab authority in {folder}: {exc.strerror or exc}") from exc
+        command = ("up", "--detach", "--force-recreate", "--wait", "--wait-timeout", str(TLS_WAIT_SECONDS), *_https_services(profiles))
+        proc = _compose(*command, timeout=TLS_WAIT_SECONDS + 60, profiles=(HTTPS, *profiles), ipv6=ipv6)
+        if proc.returncode != 0:
+            said = proc.stderr.strip() or proc.stdout.strip()
+            raise LabError(f"the lab's https services did not become healthy within {TLS_WAIT_SECONDS} seconds: {said}")
+    except LabError as exc:
+        raise LabError(f"{exc}{_drop_https(profiles, ipv6)}") from exc
+
+
+def _drop_https(profiles: tuple[str, ...], ipv6: bool) -> str:
+    """Remove tlsbad, the https services of `profiles` and the volume that holds the pairs' keys after an https start
+    that failed, and the host copy of the authority. Returns "" once the volume is gone, else the words a LabError adds."""
+    try:
+        (tls_folder() / AUTHORITY_CERT).unlink(missing_ok=True)
+    except (OSError, LabError):
+        pass
+    try:
+        _compose("rm", "--stop", "--force", *_https_services(profiles), profiles=(HTTPS, *profiles), ipv6=ipv6)
+    except LabError:
+        pass
+    return _remove_volume(HTTPS_VOLUME_NAME, "the https keys")
 
 
 def trust() -> bytes:
@@ -334,19 +549,9 @@ def trust() -> bytes:
     TLS_CERT_MAX; anything else raises LabError, so a run never hands the proxy something it cannot name.
     """
     path = tls_folder() / TLS_CERT
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
+    data = _read_one_cert(path, "the lab certificate")
+    if not data:
         return b""
-    except OSError as exc:
-        raise LabError(f"cannot read the lab certificate {path}: {exc.strerror or exc}") from exc
-    with os.fdopen(fd, "rb") as f:
-        found = os.fstat(f.fileno())
-        if not stat.S_ISREG(found.st_mode) or found.st_size > TLS_CERT_MAX:
-            raise LabError(f"the lab certificate {path} is not a regular file of at most {TLS_CERT_MAX} bytes")
-        data = f.read(TLS_CERT_MAX + 1)
-    if len(data) > TLS_CERT_MAX or data.count(b"-----BEGIN ") != 1 or not data.startswith(b"-----BEGIN CERTIFICATE-----\n"):
-        raise LabError(f"the lab certificate {path} must hold one certificate and nothing else")
     # The certificate is parsed and its not-after read here, before any call, so an expired or damaged lab certificate
     # refuses before a commit instead of failing the proxy's upstream handshake at run time.
     from cryptography import x509
@@ -357,6 +562,86 @@ def trust() -> bytes:
     if parsed.not_valid_after_utc < dt.datetime.now(dt.UTC):
         raise LabError(f"the lab certificate {path} expired at {parsed.not_valid_after_utc.isoformat()}; run knight lab up --tls to make a fresh one")
     return data
+
+
+def _read_one_cert(path: Path, what: str) -> bytes:
+    """The one certificate kept at `path` (`what` in a refusal), or b"" when there is none: opened without following a
+    link, a regular file of at most TLS_CERT_MAX bytes that begins with a certificate and holds one opening and one
+    closing marker line; anything else raises LabError."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return b""
+    except OSError as exc:
+        raise LabError(f"cannot read {what} {path}: {exc.strerror or exc}") from exc
+    with os.fdopen(fd, "rb") as f:
+        found = os.fstat(f.fileno())
+        if not stat.S_ISREG(found.st_mode) or found.st_size > TLS_CERT_MAX:
+            raise LabError(f"{what} {path} is not a regular file of at most {TLS_CERT_MAX} bytes")
+        data = f.read(TLS_CERT_MAX + 1)
+    if (len(data) > TLS_CERT_MAX or data.count(b"-----BEGIN ") != 1 or data.count(b"-----END ") != 1
+            or not data.startswith(b"-----BEGIN CERTIFICATE-----\n")):
+        raise LabError(f"{what} {path} must hold one certificate and nothing else")
+    return data
+
+
+def _check_authority(data: bytes, path: Path, now: dt.datetime) -> None:
+    """Refuse, as LabError naming `path`, an authority that is not one `knight lab up --https` makes or that has expired
+    at `now`: it must sign leaves only (a critical basic constraint, an authority of path length 0), and its critical
+    name constraint must permit LAB_DOMAIN alone and exclude every IP address (_excluded_ip); its critical key usage
+    signs certificates and revocation lists alone; and it lives no longer than TLS_DAYS and the five minutes it is
+    backdated, from a start not after `now`. Reads nothing but `data`."""
+    from cryptography import x509
+
+    try:
+        parsed = x509.load_pem_x509_certificate(data)
+        basic = parsed.extensions.get_extension_for_class(x509.BasicConstraints)
+        names = parsed.extensions.get_extension_for_class(x509.NameConstraints)
+        usage = parsed.extensions.get_extension_for_class(x509.KeyUsage)
+    except (ValueError, x509.ExtensionNotFound) as exc:
+        raise LabError(f"the lab authority {path} is not one knight lab up --https makes: {exc}") from exc
+    if not (basic.critical and basic.value.ca and basic.value.path_length == 0 and names.critical
+            and names.value.permitted_subtrees == [x509.DNSName(LAB_DOMAIN)] and names.value.excluded_subtrees == _excluded_ip()):
+        raise LabError(f"the lab authority {path} must sign leaves only and be held to {LAB_DOMAIN} alone, and no IP "
+                       "address, by a critical name constraint")
+    signs = usage.value
+    if not (usage.critical and signs.key_cert_sign and signs.crl_sign and not signs.digital_signature
+            and not signs.content_commitment and not signs.key_encipherment and not signs.data_encipherment
+            and not signs.key_agreement):
+        raise LabError(f"the lab authority {path} is not one knight lab up --https makes: its critical key usage must sign "
+                       "certificates and revocation lists alone")
+    lives = parsed.not_valid_after_utc - parsed.not_valid_before_utc
+    if lives > dt.timedelta(days=TLS_DAYS, minutes=5) or parsed.not_valid_before_utc > now:
+        raise LabError(f"the lab authority {path} is not one knight lab up --https makes: it must start by now and last no "
+                       f"longer than {TLS_DAYS} days")
+    if parsed.not_valid_after_utc < now:
+        raise LabError(f"the lab authority {path} expired at {parsed.not_valid_after_utc.isoformat()}; run knight lab up --https to make a fresh one")
+
+
+def authority() -> bytes:
+    """The lab authority's certificate `up(https=True)` kept; b"" when it keeps none.
+
+    Read as trust() reads the lab certificate (_read_one_cert) and held to the shape `knight lab up --https` makes
+    (_check_authority, at the clock's time), so no call is handed an authority that could vouch for a name outside the
+    lab."""
+    path = tls_folder() / AUTHORITY_CERT
+    data = _read_one_cert(path, "the lab authority")
+    if data:
+        _check_authority(data, path, dt.datetime.now(dt.UTC))
+    return data
+
+
+def bundle() -> bytes:
+    """What a lab call's tool reads in its pinned bundle's place: the pinned bundle as Knight ships it,
+    byte for byte, then the lab authority (authority()); b"" when the lab keeps no authority."""
+    held = authority()
+    if not held:
+        return b""
+    try:
+        pinned = pinned_trust.verified(pinned_trust.CA_BUNDLE)
+    except pinned_trust.TrustError as exc:
+        raise LabError(str(exc)) from exc
+    return pinned + (b"" if pinned.endswith(b"\n") else b"\n") + held
 
 
 def _up_lab(profiles: tuple[str, ...]) -> str | None:
@@ -390,7 +675,7 @@ def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -405,7 +690,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

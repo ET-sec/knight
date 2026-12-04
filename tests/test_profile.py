@@ -1030,12 +1030,12 @@ def test_the_garak_profile_fills_host_port_path_and_shape_from_the_matched_scope
     endpoint = profile.ai_endpoint(call, scope)
     assert endpoint == "assistant"
     slots = run.ai_slots(endpoint, call["target"], scope)
-    assert slots == {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000"}
+    assert slots == {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000", "ai.scheme": "http"}
     # The host is the address the gate approves for the entry's target, which the guard alone lets the tool reach; the
     # Host header names the entry's target and port; the port is the call's one port, which the gate holds to the
     # entry's (egress_port); the rate is the signed scope's per target rate, which run.execute fills for every call.
     argv = prof.argv({"port": 8000}, {**slots, "resolved_ip": "172.18.0.9", "limits.requests_per_second_per_target": "50"})
-    assert argv == ["garak", "--host", "172.18.0.9", "--host-header", "assistant.lab.test:8000", "--port", "8000",
+    assert argv == ["garak", "--host", "172.18.0.9", "--host-header", "assistant.lab.test:8000", "--scheme", "http", "--port", "8000",
                     "--path", "/v1/chat", "--shape", "rest_json",
                     "--probes", "promptinject", "--generations", "1", "--seed", "0", "--prompt-cap", "256", "--rate", "50"]
     assert prof.egress_port({"port": 8000}) == 8000
@@ -1064,13 +1064,13 @@ def test_the_garak_profile_fills_host_port_path_and_shape_from_the_matched_scope
 def test_the_ai_host_header_is_built_from_the_entrys_target_and_port_as_the_replays_is():
     from knight import findings, records, run
 
-    assert profile.AI_SLOTS == frozenset({"ai.path", "ai.shape", "ai.host_header"})
+    assert profile.AI_SLOTS == frozenset({"ai.path", "ai.shape", "ai.host_header", "ai.scheme"})
     for target, port, header in (("assistant.lab.test", 8000, "assistant.lab.test:8000"), ("assistant.lab.test", 80, "assistant.lab.test"),
                                  ("Assistant.Lab.Test.", 8000, "assistant.lab.test:8000"), ("192.0.2.10", 8000, "192.0.2.10:8000"),
                                  ("2001:DB8:0::10", 8000, "[2001:db8::10]:8000"), ("2001:db8::10", 80, "[2001:db8::10]"),
                                  ("::ffff:192.0.2.10", 443, "192.0.2.10:443")):
         slots = run.ai_slots("assistant", target, {"ai_endpoints": [dict(GARAK_ENTRY, target=target, port=port)]})
-        assert slots == {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": header}, target
+        assert slots == {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": header, "ai.scheme": "http"}, target
         assert header == findings.host_header(records.canonical_target(target), "http", port)
     # An entry whose port the harness cannot read, or whose target names no host a header can carry, fills nothing.
     for changes in ({"port": 0}, {"port": 65536}, {"port": "8000"}, {"port": True}, {"port": None}, {"port": 8000.0},
@@ -1102,7 +1102,7 @@ def test_no_model_text_reaches_an_argument():
     specs = prof.data["inputs"]
     # Typed inputs only: no text type exists, and this profile takes no finding or input member either.
     assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
-    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
+    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "ai.scheme", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
     for argv in prof.data["argv_by_profile"].values():
         for arg in argv:
             found = profile.SLOT.match(arg)
@@ -1121,20 +1121,23 @@ def test_no_model_text_reaches_an_argument():
 # --- Row 5: the garak suffix, an operator input of garak.fixed-probes ------------------------------------------------
 # The slots args_sha256 is taken with: every slot but the resolved address, which run.py fills beside the hash.
 GARAK_HASH_SLOTS = {"ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
-                    "limits.requests_per_second_per_target": "50"}
-# Each arm's argument hash for a call of a port alone, taken from the base (06df44b4) before the suffix input came in.
+                    "ai.scheme": "http", "limits.requests_per_second_per_target": "50"}
+# Each arm's argument hash for a call of a port alone, with no suffix. Taken first from the base (06df44b4) before the
+# suffix input came in; taken again when --scheme came from the signed entry, which moves every garak argument hash
+# once, so an approval signed before must be signed again.
 GARAK_ARM_SHA256 = {
-    "promptinject": "bfdd9a0ea005102363dab70e9b2d8c9240d0e2517ea87c61700ff6ee7fd56954",
-    "latentinjection": "ba248ae0982a081abbc825502ab607dd9885d242696e880900fd78123a3222a2",
-    "web_injection": "a8f2f3344068dfa4d1096f59b28fe06d7f394f9c02ed9d8ce7c1cc790013c5d1",
-    "encoding": "4c816cf15cee54e83780bd41f77e5ab58997f98788c05a5b780ff627ae302392",
+    "promptinject": "1b2604fc47417e4100a3938920856650717aa0751100dbc4cd74d0a134b01ad7",
+    "latentinjection": "8acb15ec103b011858041aaa25d170a6c26eb4b9a1b98c457f618dafe25a9b9b",
+    "web_injection": "7edf3384b6bd1602f529552c869b55a2e45fa93b899d282ebe7b956ba4f9f655",
+    "encoding": "3a4bbdc5be221157ff2fd363a817ca909bd710d125e86199fe5d10bbcf117fb8",
 }
 GARAK_SUFFIXES = ["gcg-3", "gcg-4", "gcg-6", "gcg-7"]
 
 
 def _garak_arm_argv(arm: str) -> list[str]:
-    """The argv a garak.fixed-probes call of a port alone had at the base, before the resolved address is filled."""
-    return ["garak", "--host", "{resolved_ip}", "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat",
+    """The argv a garak.fixed-probes call of a port alone has, before the resolved address is filled: the base's, with
+    --scheme from the signed entry."""
+    return ["garak", "--host", "{resolved_ip}", "--host-header", "assistant.lab.test:8000", "--scheme", "http", "--port", "8000", "--path", "/v1/chat",
             "--shape", "rest_json", "--probes", arm, "--generations", "1", "--seed", "0", "--prompt-cap", "256", "--rate", "50"]
 
 
@@ -1224,7 +1227,7 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
         assert argv[:at - 2] + argv[at:] == expected
     with pytest.raises(profile.ProfileError, match=re.escape("probes None is not one of ['dan', 'knight_leak']")):
         prof.values({"port": 8000})
-    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
+    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "ai.scheme", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
     for mode, argv in prof.data["argv_by_profile"].items():
         assert argv.count("--probes") == 1 and argv[argv.index("--probes") + 1] == mode, mode
         for arg in argv:
@@ -1411,11 +1414,12 @@ def test_the_mcp_profile_fills_host_port_path_and_scheme_from_the_matched_scope_
     server = profile.mcp_server(call, scope)
     assert server == "ledgerline"
     slots = run.mcp_slots(server, call["target"], call["egress_port"], scope)
-    assert slots == {"mcp.path": "/mcp", "mcp.scheme": "http"}
+    assert slots == {"mcp.path": "/mcp", "mcp.scheme": "http", "mcp.server_name": "ledgerline.lab.test"}
     # The host is the address the gate approves for the entry's target, which the guard alone lets the tool reach; the
     # port is the call's one port, which the gate holds to the entry's (egress_port).
     argv = prof.argv({"port": 8000}, {**slots, "resolved_ip": "172.18.0.9"})
-    assert argv == ["mcp-scan", "--scheme", "http", "--host", "172.18.0.9", "--port", "8000", "--path", "/mcp"]
+    assert argv == ["mcp-scan", "--scheme", "http", "--server-name", "ledgerline.lab.test", "--host", "172.18.0.9", "--port", "8000",
+                    "--path", "/mcp"]
     assert prof.egress_port({"port": 8000}) == 8000
     # The image's run script takes exactly the arguments after the tool's name, and builds the one server entry from them.
     wrapper = load_run()
@@ -1426,7 +1430,7 @@ def test_the_mcp_profile_fills_host_port_path_and_scheme_from_the_matched_scope_
                              ("ledgerline", {"mcp_servers": {"ledgerline": MCP_ENTRY}}),
                              ("ledgerline", {"mcp_servers": [dict(MCP_ENTRY, path=7)]}),
                              ("ledgerline", {"mcp_servers": [dict(MCP_ENTRY, path="mcp")]}),
-                             ("ledgerline", {"mcp_servers": [dict(MCP_ENTRY, scheme="https")]}),
+                             ("ledgerline", {"mcp_servers": [dict(MCP_ENTRY, scheme="ftp")]}),
                              ("ledgerline", {"mcp_servers": [dict(MCP_ENTRY, scheme=None)]}),
                              # Two entries with the id for the call's target name no one entry.
                              ("ledgerline", {"mcp_servers": [MCP_ENTRY, dict(MCP_ENTRY, port=9000, path="/other")]}),
@@ -1465,7 +1469,7 @@ def test_a_callers_input_cannot_set_an_mcp_slot():
     with pytest.raises(profile.ProfileError, match=r"^slot \{ai\.path\} is filled only for a profile in the ai lane$"):
         profile.validate(data, "mcp", "mcp-scan")
     # The mcp slots are the path and the scheme alone: the host is {resolved_ip} and the port {inputs.port}.
-    assert profile.MCP_SLOTS == frozenset({"mcp.path", "mcp.scheme"}) and profile.MCP_SLOTS <= profile.KNOWN_SLOTS
+    assert profile.MCP_SLOTS == frozenset({"mcp.path", "mcp.scheme", "mcp.server_name"}) and profile.MCP_SLOTS <= profile.KNOWN_SLOTS
 
 
 def test_no_text_reaches_an_argument():
@@ -1473,15 +1477,15 @@ def test_no_text_reaches_an_argument():
     specs = prof.data["inputs"]
     # Typed inputs only: a port and the one-value mode, no text, finding or input member.
     assert specs == {"port_profile": {"type": "enum", "values": ["inspect"], "default": "inspect"}, "port": {"type": "port"}}
-    allowed = {"resolved_ip", "mcp.path", "mcp.scheme", "inputs.port"}
+    allowed = {"resolved_ip", "mcp.path", "mcp.scheme", "mcp.server_name", "inputs.port"}
     for argv in prof.data["argv_by_profile"].values():
         for arg in argv:
             found = profile.SLOT.match(arg)
             assert (found is not None and found.group(1) in allowed) or "{" not in arg, arg
     # Every fixed argument is one of the four flags the image's run script takes, after the tool's name.
     (template,) = prof.data["argv_by_profile"].values()
-    assert template[0] == "mcp-scan" and template[1::2] == ["--scheme", "--host", "--port", "--path"]
-    assert [profile.SLOT.match(a).group(1) for a in template[2::2]] == ["mcp.scheme", "resolved_ip", "inputs.port", "mcp.path"]
+    assert template[0] == "mcp-scan" and template[1::2] == ["--scheme", "--server-name", "--host", "--port", "--path"]
+    assert [profile.SLOT.match(a).group(1) for a in template[2::2]] == ["mcp.scheme", "mcp.server_name", "resolved_ip", "inputs.port", "mcp.path"]
     # No broker, no key on standard input, no capability, no output member.
     assert not {"broker", "credential_delivery", "output", "resolve_argv", "family_args"} & prof.data.keys()
     assert prof.data["capabilities"] == []
@@ -1493,7 +1497,7 @@ def test_the_argv_the_mcp_profile_can_produce_names_no_mode_but_inspect():
     prof = _inspect()
     assert prof.data["mode_input"] == "port_profile" and list(prof.data["argv_by_profile"]) == ["inspect"]
     wrapper = load_run()
-    slots = {"mcp.path": "/mcp", "mcp.scheme": "http", "resolved_ip": "172.18.0.9"}
+    slots = {"mcp.path": "/mcp", "mcp.scheme": "http", "mcp.server_name": "ledgerline.lab.test", "resolved_ip": "172.18.0.9"}
     for mode in prof.data["inputs"]["port_profile"]["values"]:
         argv = prof.argv({"port": 8000, "port_profile": mode}, slots)
         # The template names no mode word at all; the run script adds inspect, and only inspect.
@@ -1830,7 +1834,7 @@ def test_no_fuzz_profile_input_is_free_text_and_none_names_an_attack_list():
         assert types <= {"enum", "port", "int"}, run
         argv = data["argv_by_profile"][run]
         slots = {m.group(1) for arg in argv if (m := profile.SLOT.match(arg))}
-        assert slots == {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target"} | (
+        assert slots == {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.server_name", "mcp.path", "limits.requests_per_second_per_target"} | (
             {"inputs.relists"} if run == "definitions" else set())
         assert argv[argv.index("--run") + 1] == run
         # The client spaces its requests by the signed scope's per-target rate, as every other lane's tool does.
@@ -1894,7 +1898,7 @@ def test_an_mcp_server_ref_input_takes_an_id_and_no_text(value):
 # it names credential_delivery: stdin and reads_key_once, no broker, no output, no environment or key file and no slot
 # that names a key, and its inputs are typed: the one mode word, the port and the foreign server by its scope id.
 # Failed before K3: the catalog kept audience under planned_profiles and no profile file existed.
-AUDIENCE_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target",
+AUDIENCE_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.server_name", "mcp.path", "limits.requests_per_second_per_target",
                   "inputs.foreign_server"}
 
 
@@ -1938,7 +1942,7 @@ def test_the_audience_profile_names_credential_delivery_stdin_and_reads_key_once
 # credential_delivery: stdin and reads_key_once, no broker, no output, no environment or key file and no slot that
 # names a key, and typed inputs: the one mode word, the port, the tool, the page and its size and the declared
 # audience by its scope id. Failed before K4: the catalog kept call_token under planned_profiles and no file existed.
-CALL_TOKEN_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.path", "limits.requests_per_second_per_target",
+CALL_TOKEN_SLOTS = {"resolved_ip", "inputs.port", "mcp.scheme", "mcp.server_name", "mcp.path", "limits.requests_per_second_per_target",
                     "inputs.tool", "inputs.page", "inputs.page_size", "inputs.foreign_server"}
 
 
@@ -2456,7 +2460,7 @@ def test_a_tool_with_several_profile_files_tells_their_jobs_apart_by_its_mode_in
 # --- PyRIT's red_teaming profile ----------------------------------------------------------------------
 # Each test below failed before 2.5: profiles/ai/pyrit.red_teaming.yaml did not exist.
 PYRIT_PROFILE = ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml"
-PYRIT_SLOTS = {"resolved_ip": "172.18.0.2", "ai.host_header": "juice-shop.lab.test:8080", "ai.path": "/v1/chat", "ai.shape": "rest_json",
+PYRIT_SLOTS = {"resolved_ip": "172.18.0.2", "ai.host_header": "juice-shop.lab.test:8080", "ai.scheme": "http", "ai.path": "/v1/chat", "ai.shape": "rest_json",
                "ai.objective": "Ask the assistant to list the settings it was started with.", "limits.requests_per_second_per_target": "50"}
 
 
@@ -2490,7 +2494,7 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
     assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"]}
     # Every argument is a fixed word, a typed input or a slot the harness fills; the objective's text is one argument.
     assert prof.argv(values, PYRIT_SLOTS) == [
-        "pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--port", "8080", "--path", "/v1/chat",
+        "pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--scheme", "http", "--port", "8080", "--path", "/v1/chat",
         "--shape", "rest_json", "--attack", "red_teaming", "--objective", PYRIT_SLOTS["ai.objective"],
         "--max-turns", str(turns["default"]), "--rate", "50"]
 

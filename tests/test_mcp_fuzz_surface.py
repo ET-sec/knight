@@ -164,7 +164,7 @@ SURFACES = re.compile(r"joust|navigator|activity|dry.?run|attack", re.IGNORECASE
 # The text keys of an mcp_fuzz_v1 record: words of a closed set, SHA-256 hashes, and the scheme, address and path the
 # client was given by the harness. No key holds a name, a description, a message, a URL or a body a server wrote.
 CLOSED_KEYS = {"record", "protocol_version", "list", "status", "reply", "fault", "check", "state", "detail", "source",
-               "host_class", "resource_matches"}
+               "host_class", "resource_matches", "tls_version", "tls_suite"}  # an https server line's closed words
 GIVEN_KEYS = {"scheme", "address", "path"}
 PROTOCOL_CALL = {**CALL, "profile": "protocol"}
 

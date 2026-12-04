@@ -1,0 +1,1 @@
+{"tool":"canary-plant","op":"plant","marker_sha256":"cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14","status":"failed","document":"058c66f9e518d7a4cda71c1aeeb29fee","http_status":null,"tls_version":null,"tls_group":null,"peer_cert_sha256":null,"peer_key_type":null,"peer_key_size":null,"tls_fault":"cert_expired","tls_suite":null}

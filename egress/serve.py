@@ -30,7 +30,9 @@ Every refusal is answered HTTP 421 (502 for upstream and certificate) with heade
 sends nothing upstream, except upstream, reply_cap and call_ended, which can end an exchange whose request was
 already sent (egress.EXCHANGE_REFUSALS). The codes: call_ended (standard input closed or --until passed), malformed (bytes that are no
 HTTP/1 head, or a head that does not arrive), http2 (the HTTP/2 preface or version), target (a form other than the two
-above), host and port (the tunnel or absolute target names another), host_header, chunked, upgrade, length, body_cap,
+above, or the form of the scheme the call's --scheme does not name: a tunnel when it is http, an absolute http target
+when it is https, so a tool whose handshake failed cannot send the request again in clear), host and port (the tunnel
+or absolute target names another), host_header, chunked, upgrade, length, body_cap,
 second_request (bytes past the one request), sni and handshake (the tool's handshake failed; nothing can be answered),
 upstream, certificate (the upstream certificate did not verify for the name) and reply_cap.
 
@@ -122,8 +124,10 @@ PORT_TEXT = re.compile(r"[0-9]{1,5}")
 NEEDS_LENGTH = (b"POST", b"PUT", b"PATCH")
 HOP = (b"connection", b"keep-alive", b"proxy-connection")
 ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
-OPTIONS = ("--listen-port", "--host", "--address", "--port", "--max-exchanges", "--max-log-bytes", "--max-body",
-           "--max-reply", "--until")
+OPTIONS = ("--listen-port", "--host", "--address", "--port", "--scheme", "--max-exchanges", "--max-log-bytes",
+           "--max-body", "--max-reply", "--until")
+# The schemes a call may name: the proxy takes a tunnel for https and an absolute target for http, and no other form.
+SCHEMES = ("http", "https")
 # The AI lab's canary marker, the shape of src/knight/canary.py PATTERN; tests/test_egress_proxy.py ties the two.
 MARKER = re.compile(re.escape(b"knight-ai-canary-") + rb"[0-9a-f]{24}")
 MARKER_LENGTH = 41
@@ -293,6 +297,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--host", required=True, type=_host)
     ap.add_argument("--address", required=True, type=_address)
     ap.add_argument("--port", required=True, type=_whole(1, 65535))
+    ap.add_argument("--scheme", required=True, choices=SCHEMES)
     ap.add_argument("--max-exchanges", required=True, type=_whole(1, MAX_EXCHANGES))
     ap.add_argument("--max-log-bytes", required=True, type=_whole(1, MAX_LOG_BYTES))
     ap.add_argument("--max-body", required=True, type=_whole(0, MAX_BODY))
@@ -657,6 +662,9 @@ class Proxy:
         sock = conn
         if method == b"CONNECT":
             self.check_tunnel(target, headers, rest)
+            # The request form must be the call's scheme: a tunnel is https alone.
+            if self.a.scheme != "https":
+                raise Refused("target")
             sock = self.open_tunnel(conn)
             head, rest = self.read_head(sock)
             method, target, lines, headers = self.parse(head)
@@ -668,6 +676,10 @@ class Proxy:
             if found is None:
                 raise Refused("target")
             self.check_authority(found.group(1), 80)
+            # An absolute http target is http alone, so an https call's request whose handshake failed
+            # never goes upstream in clear.
+            if self.a.scheme != "http":
+                raise Refused("target")
             scheme, default = "http", 80
             line = b"%s %s %s" % (method, found.group(2), lines[0].rsplit(b" ", 1)[1])
         body = self.check_request(sock, method, headers, rest, default)

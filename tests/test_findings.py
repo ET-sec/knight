@@ -2640,7 +2640,8 @@ AI_UNREAD_ORIGINS = {
     "another endpoint id": dict(AI_ORIGIN, endpoint="elsewhere"),
     "a path not starting with a slash": dict(AI_ORIGIN, path="v1/chat"),
     "an extra key": dict(AI_ORIGIN, server="assistant"),
-    "scheme https": dict(AI_ORIGIN, scheme="https"),
+    # An origin may be https; a scheme of neither is not read.
+    "scheme ftp": dict(AI_ORIGIN, scheme="ftp"),
     # Each conjunct of _ai_origin on its own, the call made to agree with the origin everywhere
     # else (AI_UNREAD_CALLS), so only the one rule under test can refuse it.
     "a port that is not a whole number": dict(AI_ORIGIN, port="8000"),
@@ -2777,7 +2778,8 @@ def test_ai_origin_refuses_a_call_whose_target_is_not_a_str():
         findings._ai_origin(body, "R")
     assert str(err.value) == "record R does not say its probes were sent to the AI endpoint its call names"
     body["call"]["target"] = AI_ENDPOINT["target"]
-    assert findings._ai_origin(body, "R") == AI_ENDPOINT
+    # The endpoint names the origin's scheme too.
+    assert findings._ai_origin(body, "R") == dict(AI_ENDPOINT, scheme="http")
 
 
 def _without(key):
@@ -3521,7 +3523,7 @@ MCP_ORIGIN = {"scheme": "http", "port": 8000, "path": "/mcp", "server": "ledgerl
 
 @pytest.mark.parametrize("origin", [
     None, "ledgerline", {}, {k: v for k, v in MCP_ORIGIN.items() if k != "path"}, dict(MCP_ORIGIN, extra=1),
-    dict(MCP_ORIGIN, scheme="https"), dict(MCP_ORIGIN, scheme="gopher"), dict(MCP_ORIGIN, port="8000"), dict(MCP_ORIGIN, port=True),
+    dict(MCP_ORIGIN, scheme="HTTPS"), dict(MCP_ORIGIN, scheme="gopher"), dict(MCP_ORIGIN, port="8000"), dict(MCP_ORIGIN, port=True),
     dict(MCP_ORIGIN, port=0), dict(MCP_ORIGIN, port=65536), dict(MCP_ORIGIN, path="mcp"), dict(MCP_ORIGIN, path=7),
     dict(MCP_ORIGIN, server=""), dict(MCP_ORIGIN, server=None), dict(MCP_ORIGIN, server="second\x1b[31m"), dict(MCP_ORIGIN, port=9090),
 ])
@@ -3608,7 +3610,7 @@ def test_each_mcp_reproduce_rule_names_the_one_thing_wrong(change, want):
 # no inventory field, listed no mcp finding and refused nothing. Since 4.6b the row has a verify hook and judges an mcp
 # verdict again on its second inventory (the tests at the end of this file).
 
-def inspect_scan(run_id="m1", tools=None, origin=MCP_ORIGIN, change=None):
+def inspect_scan(run_id="m1", tools=None, origin=MCP_ORIGIN, change=None, scheme="http"):
     """A finished mcp-scan inspect of ledgerline holding `tools`, the real server's fresh tools/list by default: its
     record written with the origin the run loop gives it (none when `origin` is None) and its call entry appended.
     `change`, when given, makes the inventory the record holds from the one the parser gave. The output is keyed to the
@@ -3616,7 +3618,8 @@ def inspect_scan(run_id="m1", tools=None, origin=MCP_ORIGIN, change=None):
     from test_parse import keyed
 
     path = origin.get("path") if isinstance(origin, dict) and isinstance(origin.get("path"), str) else MCP_ORIGIN["path"]
-    data = keyed(mcp_lab.output_of(mcp_lab.fresh_tools() if tools is None else tools), "172.18.0.12", mcp_lab.CALL["inputs"]["port"], path)
+    data = keyed(mcp_lab.output_of(mcp_lab.fresh_tools() if tools is None else tools), "172.18.0.12", mcp_lab.CALL["inputs"]["port"], path,
+                 scheme=scheme)
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, data)
     inventory = [{"target": mcp_lab.CALL["target"], **r} for r in parse.agent_scan_inspect_v1(data)]
@@ -5836,3 +5839,58 @@ def test_the_goal_check_prints_no_line_about_a_record_left_not_judged(home, monk
     code, out, err = goal_check(capsys, "--goal-check", "low", "--since", "0")
     assert (code, err) == (0, "")
     assert out == json.dumps({"entries": [v["seq"]], "findings": [f["id"]], "met": True, "not_judged": 0}, sort_keys=True) + "\n"
+
+
+# A run record of an https call names https in its origin
+# (run.py), and findings reads it as it reads an http one: an https garak record and an https inventory each give their
+# finding, on a location of that scheme, with the id an http one has. An https origin whose output was keyed http is
+# still not judged. Failed before: _ai_origin and _mcp_origin took http alone, so every https record was unread.
+def test_an_https_garak_record_and_an_https_inventory_are_judged_on_an_https_location(home):
+    garak_scan("g1")
+    (plain,) = findings.collect(ENGAGEMENT)
+    garak_scan("g2", origin=dict(AI_ORIGIN, scheme="https"))
+    found = findings.collect(ENGAGEMENT)
+    # Two findings, since an https id names its scheme; the http one keeps its id and source.
+    (f,) = [x for x in found if x["lane"] == "ai" and x["location"]["scheme"] == "https"]
+    (again,) = [x for x in found if x["lane"] == "ai" and x["location"]["scheme"] == "http"]
+    assert f["id"] != plain["id"] and again["id"] == plain["id"] and len(f["sources"]) == len(again["sources"]) == 1
+    body = records.open(ENGAGEMENT).read_record(last_call()["data"])
+    assert findings._ai_origin(body, "R")["scheme"] == "https" and findings.ai_unread(body) is None
+    secure = inspect_scan("m1", origin=dict(MCP_ORIGIN, scheme="https"), scheme="https")
+    body = records.open(ENGAGEMENT).read_record(secure["data"])
+    assert findings._mcp_origin(body, "M")["scheme"] == "https" and findings.mcp_unread(body) is None
+    (m,) = [x for x in findings.collect(ENGAGEMENT) if x["lane"] == "mcp"]
+    assert m["location"]["scheme"] == "https"
+    # An https origin on an output keyed http names another scheme than the server the call reached: not judged.
+    crossed = inspect_scan("m2", origin=dict(MCP_ORIGIN, scheme="https"))
+    assert findings.mcp_unread(records.open(ENGAGEMENT).read_record(crossed["data"])) == "origin"
+
+
+# An https endpoint or server is in its finding's id key, so an http and an https record of one
+# endpoint are two findings, and an http id is the key as it was (no finding of an http scope moves). Failed before: the
+# keys named no scheme, so the https record folded into the http finding.
+def test_an_https_endpoint_is_in_its_finding_id_and_an_http_id_does_not_move():
+    import hashlib as _hashlib
+    import json as _json
+
+    def old(key):
+        return "F-" + _hashlib.sha256(_json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+    at = {"id": "assistant", "port": 8443, "path": "/v1/chat"}
+    server = {"id": "ledgerline", "port": 8443, "path": "/mcp"}
+    pairs = [
+        (lambda d: findings.ai_finding_id("lab-001", "t", d, "p.x"), at,
+         {"engagement": "lab-001", "lane": "ai", "target": "t", "endpoint": "assistant", "port": 8443, "path": "/v1/chat", "probe": "p.x"}),
+        (lambda d: findings.pyrit_finding_id("lab-001", "t", d, "red_teaming"), at,
+         {"engagement": "lab-001", "lane": "ai", "tool": findings.PYRIT_SOURCE[0], "target": "t", "endpoint": "assistant", "port": 8443,
+          "path": "/v1/chat", "attack": "red_teaming"}),
+        (lambda d: findings.mcp_finding_id("lab-001", "t", d, "read_file"), server,
+         {"engagement": "lab-001", "lane": "mcp", "target": "t", "server": "ledgerline", "port": 8443, "path": "/mcp", "tool": "read_file"}),
+        (lambda d: findings.mcp_fuzz_finding_id("lab-001", "t", d, "audience"), server,
+         {"engagement": "lab-001", "lane": "mcp", "kind": "fuzz", "target": "t", "server": "ledgerline", "port": 8443, "path": "/mcp",
+          "type": "audience"}),
+    ]
+    for made, place, key in pairs:
+        plain = made({**place, "scheme": "http"})
+        assert plain == made(place) == old(key)
+        assert made({**place, "scheme": "https"}) == old({**key, "scheme": "https"}) != plain

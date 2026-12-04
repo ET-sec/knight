@@ -2,7 +2,8 @@
 # the catalog's mcp-scan, a scanner of Model Context Protocol (MCP) servers.
 # The base is pinned by digest and every Python requirement by version and hash (requirements.txt, compiled from
 # requirements.in), so pip refuses any file the lock does not name, and every requirement installs from a wheel.
-# The run script takes four typed arguments and runs the tool's inspect mode on one network server; it can name no
+# The run script takes four typed arguments, and a fifth, --server-name, over https, and runs the tool's inspect mode
+# on one network server; it can name no
 # other mode, no config file and none of the flags that reach Snyk's service. Nothing is fetched at run time.
 # The MCP library's stdio client, which would start a server entry as a child process, is replaced with the committed
 # stub stdio_stub.py, whose client raises. The tool's own MCP client, agent_scan/mcp_client.py, is replaced with the
@@ -15,9 +16,18 @@
 # nothing imports. Each replaced file's old bytecode is removed, and the compile that follows writes the new file's.
 # pip, ensurepip and every shell are removed after install, and the build fails if pip or ensurepip is left.
 FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
-ENV HOME=/tmp USER=nobody LOGNAME=nobody PYTHONDONTWRITEBYTECODE=1
+ENV HOME=/tmp USER=nobody LOGNAME=nobody PYTHONDONTWRITEBYTECODE=1 OPENSSL_CONF=/opt/knight/openssl.cnf
 COPY requirements.txt /opt/knight/requirements.txt
-RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt
+# The trust list an https server's certificate is checked against, Mozilla's bundle (config/authorization/cacert.pem
+# byte for byte), and the key exchange group order, the hybrid X25519MLKEM768 first, which Python 3.12's ssl cannot
+# set: each made read only and checked against its SHA-256 before anything is installed
+# (scripts/check_repo.py check_tool_trust), and the bundle once more where the cleanup RUN starts, as the other https
+# images check it in theirs. Each is copied with no mode, so /opt/knight stays enterable.
+COPY cacert.pem /opt/knight/cacert.pem
+COPY openssl.cnf /opt/knight/openssl.cnf
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && chmod 0444 /opt/knight/openssl.cnf && echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84  /opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - \
+    && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt
 COPY mcp_client.py stdio_stub.py /opt/knight/patch/
 RUN pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && test -f "$pure/agent_scan/mcp_client.py" \
@@ -25,7 +35,8 @@ RUN pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
     && cp /opt/knight/patch/mcp_client.py "$pure/agent_scan/mcp_client.py" \
     && cp /opt/knight/patch/stdio_stub.py "$pure/mcp/client/stdio/__init__.py" \
     && rm -f "$pure"/agent_scan/__pycache__/mcp_client.*.pyc "$pure"/mcp/client/stdio/__pycache__/__init__.*.pyc
-RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

@@ -51,7 +51,7 @@ inputs:
   # How many times the first session lists the tools (checks.RELISTS).
   relists: {type: int, min: 3, max: 5, default: 3}
 argv_by_profile:
-  definitions: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, definitions, --relists, "{inputs.relists}"]
+  definitions: [mcp-fuzz, --scheme, "{mcp.scheme}", --server-name, "{mcp.server_name}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, definitions, --relists, "{inputs.relists}"]
 forbidden_flags: []
 capabilities: []
 parser: mcp_fuzz_v1

@@ -4012,7 +4012,7 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
-                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast)) if on]
+                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -4020,7 +4020,8 @@ def _lab_up(args: argparse.Namespace) -> int:
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
-    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast)
+    ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast,
+                       https=args.https)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -4035,6 +4036,10 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.tls:
         print(f"tls service up: {lab.TLS_HOST}:{lab.TLS_PORT}, the egress proxy's lab responder, under a lab certificate made "
               "at this start that no lane trusts")
+    if args.https:
+        print(f"https up: port {lab.HTTPS_PORT} beside each mcp or ai service started, and {lab.TLSBAD_HOST} on "
+              f"{', '.join(str(p) for p in lab.TLSBAD_PORTS.values())}, under leaves of a lab authority made at this start, "
+              "whose key is gone and which no production image trusts")
     if args.agents:
         print("agent platform responders up: n8n, flowise, langflow, ollama, mcp-inspector and mcp-endpoint, each .lab.test:8080, static stand-ins that answer GET only")
     if args.oast:
@@ -4654,6 +4659,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
     lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
     lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
+    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
     lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")

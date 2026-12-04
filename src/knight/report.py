@@ -1019,6 +1019,23 @@ def _relay_models(chain: _Chain) -> dict[tuple[str, str, str], list[int]]:
     return held
 
 
+# The record fields an https client's tls facts are on (run.TLS_RECORD_FIELDS), read for the suite class alone: each a
+# field the report canary has a record of (tests/test_report_canary.py), so canary-plant's own field, which no
+# section reads, is not one (LIMITATIONS: canary-plant's legacy link is in its run record alone).
+TLS_FACT_FIELDS = ("fuzz", "tool_calls", "pyrit_turns", "probes")
+
+
+def _legacy_link(body: dict[str, Any]) -> bool:
+    """Whether a sealed run record's tls facts name a legacy suite (parse.TLS_SUITE_WORDS): a handshake of the call
+    agreed TLS 1.2 with a key exchange that keeps no forward secrecy, or SHA-1 message authentication. The owner's rule
+    records such a link and never refuses it, so the report names it."""
+    for field in TLS_FACT_FIELDS:
+        held = body.get(field)
+        if isinstance(held, list) and any(isinstance(r, dict) and r.get("tls_suite") == "legacy" for r in held):
+            return True
+    return False
+
+
 def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], renderer: str) -> Section:
     lines: list[Line] = []
     groups: dict[tuple[str, str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
@@ -1030,6 +1047,11 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
     for (lane, tool, prof), group in sorted(groups.items(), key=_by_name):
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Lane ", _v(lane, "name"), ", tool ", _v(tool, "name"), ", profile ",
                            _v(prof, "name"), f": {_plural(len(group), 'finished call', 'finished calls')}."))
+        weak = [c for c in group if _legacy_link(c[2])]
+        if weak:
+            lines.append(_fact(chain.claim("call", _done(weak), _call_hashes(weak)), "Lane ", _v(lane, "name"), ", tool ", _v(tool, "name"),
+                               ", profile ", _v(prof, "name"), f": {_plural(len(weak), 'finished call', 'finished calls')} reached the far end over a "
+                               "legacy TLS suite (a key exchange with no forward secrecy, or SHA-1 message authentication), recorded and not refused."))
     images: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     for c in calls:
         image = c[2].get("image")
@@ -2597,7 +2619,8 @@ INVENTORY_CAPS = {
     "nesting": f"the nesting cap of {parse.INSPECT_NEST_CAP} levels",
     "servers": f"the server count cap of {parse.INSPECT_SERVERS} servers",
     "tools": f"the tool list cap of {parse.INSPECT_TOOLS} tools",
-    "signed_server": "the check that each entry's key is a streamable-http: entry and its server is of type http at the url that key names",
+    "signed_server": ("the check that each entry's key is a streamable-http: or streamable-https: entry and its server is of type http "
+                      "at the url that key names"),
     "structure": "the check of the output's structure",
     "unrouted": "the check that Knight routes every field the parser returns",
     "origin": "the check that the output and its run record name only the origin the gate approved",
@@ -2610,9 +2633,9 @@ _INVENTORY_REFUSALS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(re.escape(f"{parse.INSPECT} holds more than {parse.INSPECT_SERVERS} servers")), "servers"),
     (re.compile(rf"{_INSPECT_AT} server [0-9]+: signature tools holds more than {parse.INSPECT_TOOLS} tools"), "tools"),
     (re.compile(rf"{_INSPECT_AT} server [0-9]+: signature tools is not a list"), "structure"),
-    (re.compile(rf"{_INSPECT_AT}: its key is not a {re.escape(parse.INSPECT_ENTRY)} entry"), "signed_server"),
+    (re.compile(rf"{_INSPECT_AT}: its key is not a {re.escape(parse.INSPECT_ENTRY)} or {re.escape(parse.INSPECT_ENTRY_HTTPS)} entry"), "signed_server"),
     (re.compile(rf"{_INSPECT_AT} server [0-9]+: server type is not http"), "signed_server"),
-    (re.compile(rf"{_INSPECT_AT} server [0-9]+: server url is not the one its {re.escape(parse.INSPECT_ENTRY)} entry names"), "signed_server"),
+    (re.compile(rf"{_INSPECT_AT} server [0-9]+: server url is not the one its (?:{re.escape(parse.INSPECT_ENTRY)}|{re.escape(parse.INSPECT_ENTRY_HTTPS)}) entry names"), "signed_server"),
     (re.compile(rf"{_INSPECT_AT}: servers does not hold exactly one server"), "server_count"),
     (re.compile(re.escape(parse.INSPECT_REPEATED_KEY)), "structure"),
 )

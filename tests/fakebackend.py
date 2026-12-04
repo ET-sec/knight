@@ -153,6 +153,8 @@ class Run:
     # The out-of-memory (OOM) holder (OOM-FC): the container that keeps the call's parent cgroup alive, started before the tool and removed after
     # it, as container.Docker._run does; counted/count_why are the parent's reading the fake carries into MemoryRecord.
     holder_box: Box | None = None
+    # The bundle a lab call's tool reads in its pinned bundle's place, as box.run was handed it.
+    bundle: bytes | None = None
     # The image the fake's holder actually ran: the readied one its spec carries. A holder-path spec
     # that names none is refused, as container._holder_start does.
     holder_image_run: str | None = None
@@ -662,9 +664,11 @@ class FakeBackend:
         credential: kbroker.Credential | None = None,
         egress: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
+        bundle: bytes | None = None,
     ) -> container.Outcome:
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe,
+                             bundle)
         finally:
             # As Docker.run: the launch's key, the proxy leaf's and the tool's own are zeroed on every path, a refused or
             # stopped call's included.
@@ -695,14 +699,17 @@ class FakeBackend:
         credential: kbroker.Credential | None = None,
         proxy: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
+        bundle: bytes | None = None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec or a key it refuses, or a gvisor spec its daemon cannot run, never
         # reaches the fake daemon either.
+        container.check_bundle(isolation, bundle)
         container.check_isolation(isolation, broker=launch, egress=proxy)
         container.check_delivery(prof, isolation, credential, launch, proxy)
         container.check_pipe(prof, isolation, pipe, credential, launch, proxy)
         container.check_runtime(isolation, self.identity)
-        run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs))
+        run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs),
+                  bundle=bundle)
         if run.resolving and isolation.network != lab.NETWORK:
             # A name off the lab is looked up by the harness over DNS over HTTPS (decision 0023); a list scan anywhere
             # but the lab, whatever its mode, is a path the run loop must never take.

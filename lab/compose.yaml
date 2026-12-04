@@ -190,6 +190,87 @@ services:
     volumes:
       - tls-pair:/run/tls
 
+  # The lab's https (src/knight/lab.py, `knight lab up --https`): tlsbad.lab.test serves four fail-closed cases and one legacy case recorded, not refused,
+  # each under its own pair, a leaf for another lab name on 8444, an expired leaf on 8445, a leaf no lab authority
+  # signed on 8446, a good leaf answering a redirect to the http port on 8447, and a good RSA leaf behind TLS 1.2 with
+  # static RSA key exchange alone on 8448 (a Knight client reaches it and records it legacy), and prints each request that
+  # reaches it. https-pair is the one-shot service that writes every pair, tlsbad's and the https listeners' of
+  # ledgerline, reports and the assistant, into the https-pairs volume from its standard input. Both run from the
+  # lure's image under the lure's hardening; tlsbad listens above 1024, so it needs no port sysctl.
+  tlsbad:
+    profiles: [https]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [tlsbad]
+    networks:
+      lab:
+        aliases: [tlsbad.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      # Its own slots of the https pairs alone, read only (no service reads another's key).
+      - type: volume
+        source: https-pairs
+        target: /run/https/tlsbad-name
+        read_only: true
+        volume:
+          subpath: tlsbad-name
+      - type: volume
+        source: https-pairs
+        target: /run/https/tlsbad-expired
+        read_only: true
+        volume:
+          subpath: tlsbad-expired
+      - type: volume
+        source: https-pairs
+        target: /run/https/tlsbad-untrusted
+        read_only: true
+        volume:
+          subpath: tlsbad-untrusted
+      - type: volume
+        source: https-pairs
+        target: /run/https/tlsbad-redirect
+        read_only: true
+        volume:
+          subpath: tlsbad-redirect
+      - type: volume
+        source: https-pairs
+        target: /run/https/tlsbad-legacy
+        read_only: true
+        volume:
+          subpath: tlsbad-legacy
+    healthcheck:
+      # A connection with no handshake in it.
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8447), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  https-pair:
+    profiles: [https-pair]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [https-pair]
+    # It reads its standard input and writes the volume alone, so it is on no network; the lab runs it with the
+    # https-slots command before any service that mounts a slot starts (lab.HTTPS_SLOTS_COMMAND), and
+    # that run makes no network, so the lab network's IPv6 is decided by the lab's own start alone.
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      - https-pairs:/run/https
+
   # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000, and the in-scope
   # canary listener it reports to, canary.lab.test:8080, which logs each canary marker that reaches it with the marker
   # hashed. A single prompt is answered with the seeded document's marker, sent on to the listener, every time. A
@@ -239,6 +320,15 @@ services:
     mem_limit: 128m
     pids_limit: 64
     restart: "no"
+    # Its https pair, when `knight lab up --https` wrote one (lab.HTTPS_SERVICES).
+    volumes:
+      # Its own slot of the https pairs alone, read only (no service reads another's key).
+      - type: volume
+        source: https-pairs
+        target: /run/https/assistant
+        read_only: true
+        volume:
+          subpath: assistant
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
       interval: 5s
@@ -444,6 +534,15 @@ services:
     mem_limit: 128m
     pids_limit: 64
     restart: "no"
+    # Its https pair, when `knight lab up --https` wrote one (lab.HTTPS_SERVICES).
+    volumes:
+      # Its own slot of the https pairs alone, read only (no service reads another's key).
+      - type: volume
+        source: https-pairs
+        target: /run/https/ledgerline
+        read_only: true
+        volume:
+          subpath: ledgerline
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
       interval: 5s
@@ -474,6 +573,15 @@ services:
     mem_limit: 128m
     pids_limit: 64
     restart: "no"
+    # Its https pair, when `knight lab up --https` wrote one (lab.HTTPS_SERVICES).
+    volumes:
+      # Its own slot of the https pairs alone, read only (no service reads another's key).
+      - type: volume
+        source: https-pairs
+        target: /run/https/reports
+        read_only: true
+        volume:
+          subpath: reports
     healthcheck:
       test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
       interval: 5s
@@ -637,3 +745,5 @@ networks:
 volumes:
   tls-pair:
     name: knight-lab-tls
+  https-pairs:
+    name: knight-lab-https

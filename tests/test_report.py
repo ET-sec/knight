@@ -4617,7 +4617,8 @@ CAP_WORDS = {
     "tools": "the tool list cap of 256 tools",
     "size": "the output size cap of 16 MiB",
     "servers": "the server count cap of 64 servers",
-    "signed_server": "the check that each entry's key is a streamable-http: entry and its server is of type http at the url that key names",
+    "signed_server": ("the check that each entry's key is a streamable-http: or streamable-https: entry and its server is of type http "
+                      "at the url that key names"),
     "structure": "the check of the output's structure",
     "server_count": "the check that the output holds exactly one server, the one entry Knight gives inspect",
 }
@@ -5093,7 +5094,7 @@ def test_each_signed_server_refusal_is_said_at_the_signed_server_check(verified,
     words = server_words()
     if case == "key_not_streamable_http":
         output = at_ledgerline(inspect(as_server([as_tool(description=words[0])]))).replace(parse.INSPECT_ENTRY.encode(), b"sse:", 1)
-        message = f"{parse.INSPECT} path 0: its key is not a {parse.INSPECT_ENTRY} entry"
+        message = f"{parse.INSPECT} path 0: its key is not a {parse.INSPECT_ENTRY} or {parse.INSPECT_ENTRY_HTTPS} entry"
     else:
         output = at_ledgerline(inspect(as_server([as_tool(description=words[0])], server={"type": "sse", "url": "http://172.18.0.2:8080/mcp", "headers": {}})))
         message = f"{parse.INSPECT} path 0 server 0: server type is not http"
@@ -7784,3 +7785,32 @@ def test_knight_findings_with_only_an_unread_pyrit_record_says_it_was_not_judged
     out = capsys.readouterr().out
     assert out.splitlines() == ["no findings recorded", f"not judged: record {bad['data']['record']}: conversation unread: {cli.UNJUDGED_PYRIT[why]}"]
     assert cli.UNJUDGED_PYRIT.keys() == set(findings.PYRIT_UNREAD)
+
+
+# The report names, in its methodology, each lane, tool and profile whose finished calls reached the far end over a
+# legacy suite, from the tls facts of their sealed records; a modern link names nothing. Failed before: no line of
+# the report read the facts.
+def test_the_methodology_names_the_calls_that_reached_a_legacy_suite(verified, home, monkeypatch):
+    import fakebackend
+    from test_run import CALL, MCP_CALL_FIXTURES, MCP_SERVER
+
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    # mcp-call's class needs a rootless runtime, as tests/test_run.py's mcp-call tests give it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    row = json.loads((MCP_CALL_FIXTURES / "call-https-ok.json").read_text(encoding="utf-8"))
+    assert row["tls_suite"] == "modern"
+    signed = dict(verified[0], mcp_servers=[{**MCP_SERVER, "scheme": "https"}])
+    fake.answers["mcp-call.call"] = lambda r: (json.dumps(row) + "\n").encode()
+    first = run.execute(dict(CALL, run_id="mod1"), signed, verified[2])
+    assert first.status == "done", (first.reasons, first.detail)
+    said = "reached the far end over a legacy TLS suite"
+    full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+    assert said not in text_of(section(full, 3).encode())
+    fake.answers["mcp-call.call"] = lambda r: (json.dumps({**row, "tls_version": "tls1.2", "tls_suite": "legacy"}) + "\n").encode()
+    done = run.execute(dict(CALL, run_id="leg1"), signed, verified[2])
+    assert done.status == "done", (done.reasons, done.detail)
+    full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
+    shown = text_of(section(full, 3).encode())
+    assert ("Lane mcp, tool mcp-call, profile call: 1 finished call reached the far end over a legacy TLS suite (a key "
+            "exchange with no forward secrecy, or SHA-1 message authentication), recorded and not refused.") in shown, shown

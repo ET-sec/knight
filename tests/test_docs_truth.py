@@ -596,6 +596,15 @@ def _safety_rate(data: dict, entry: dict) -> str:
         # canary/canary_plant.py takes no rate: a plant or a remove sends one request on one connection, and its watchdog
         # ends that request at the deadline however slowly the target answers.
         tool = (ROOT / "canary" / "canary_plant.py").read_text()
+        # The TLS facts block every https client shares walks the leaf certificate's bytes with a loop
+        # and opens nothing: it is read apart, held to name no connection, send or socket, and the rest is read as before.
+        start, end = "# --- The TLS facts every https client of Knight's records", "# --- end of the TLS facts block"
+        assert tool.count(start) == 1 and tool.count(end) == 1, "canary/canary_plant.py no longer holds the TLS facts block once"
+        before, _, rest = tool.partition(start)
+        block, _, after = rest.partition(end)
+        for word in ("socket.", "wrap_socket", "connect", "send(", "HTTPConnection", "request(", "putrequest(", "urlopen", "Thread"):
+            assert word not in block, f"the TLS facts block names {word}; say in docs/SAFETY.md what it sends"
+        tool = before + after
         deadline = re.search(r"\nDEADLINE_SECONDS = ([0-9]+)", tool)
         assert deadline, "canary/canary_plant.py no longer sets DEADLINE_SECONDS where this test reads it"
         for word, count in (("HTTPConnection(", 1), ("putrequest(", 1), ("endheaders(", 1), ("getresponse(", 1), ("send(", 2)):
@@ -610,7 +619,9 @@ def _safety_rate(data: dict, entry: dict) -> str:
         # Snyk Agent Scan's inspect mode sets no rate: its Model Context Protocol (MCP) client sends each request after
         # the reply to the last, so the server sets the pace. agent-scan/run gives the tool its one server entry.
         run = (ROOT / "agent-scan" / "run").read_text()
-        assert 'server = f"streamable-http:{host}:{target.port}{target.path}"' in run, \
+        # Over http or https, the one entry for the one address.
+        assert 'kind = "streamable-https" if target.scheme == "https" else "streamable-http"' in run
+        assert 'server = f"{kind}:{host}:{target.port}{target.path}"' in run, \
             "agent-scan/run no longer builds its one server entry where this test reads it"
         # The patched client awaits each request in turn and starts nothing beside it.
         client = (ROOT / "agent-scan" / "mcp_client.py").read_text()

@@ -3,13 +3,23 @@
 # profile types, only after its own tools/list check passes, declares no
 # client capability, and prints counts, hashes and closed words.
 # Standard library only, so nothing is installed. Base pinned by digest, the
-# same one the replay tool, the crawler, the OSINT fetcher and the MCP fuzz
-# client use, so one pin serves them all. Knight builds this locally and tags
-# it by the hash of this folder. pip, ensurepip and every shell are removed,
-# and the build fails if pip or ensurepip is left.
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+# Python 3.15 one the replay tool, the crawler and the canary tool use, so one
+# pin serves them: its ssl sets the key exchange groups (set_groups) and says
+# which one a handshake agreed (SSLSocket.group), which 3.12's cannot.
+# Knight builds this locally and tags it by the hash of this folder. pip,
+# ensurepip and every shell are removed, and the build fails if pip or
+# ensurepip is left.
+FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
-RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
+# The trust list an https request checks a certificate against: Mozilla's
+# bundle, config/authorization/cacert.pem byte for byte, made read only and
+# checked against the SHA-256 trust.PINNED names before anything else, so the
+# build fails on any other file (scripts/check_repo.py check_tool_trust). It is
+# copied with no mode: BuildKit gives the folder a COPY makes the COPY's mode,
+# and /opt/knight must stay enterable by the image's user.
+COPY cacert.pem /opt/knight/cacert.pem
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

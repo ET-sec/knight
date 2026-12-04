@@ -485,8 +485,15 @@ def well_known(mcp: client.Client) -> list[str]:
 
 
 def _same_origin(mcp: client.Client, url: str, paths: list[str]) -> str | None:
-    """The path of `url` when it is one of `paths` on the client's own origin with no query or fragment, else None."""
+    """The path of `url` when it is one of `paths` on the client's own origin with no query or fragment, else None.
+    Over https the origin is the server name, and a URL that names no port names 443."""
     split = _split(url)
+    if split is not None and mcp.scheme == "https":
+        port = 443 if split[2] is None else split[2]
+        own = mcp.name if mcp.name is None or ":" not in mcp.name else f"[{mcp.name}]"
+        if split[0] != "https" or split[1].lower() != own or port != mcp.port or split[3] not in paths:
+            return None
+        return split[3]
     if split is None or split[0] != mcp.scheme or split[2] != mcp.port:
         return None
     if f"{split[0]}://{split[1]}:{split[2]}" != mcp.origin or split[3] not in paths:
@@ -522,6 +529,9 @@ def _resource(mcp: client.Client, resource: Any) -> tuple[str, str, str | None]:
     scheme, _, rest = resource.partition("://")
     if scheme.lower() == mcp.scheme and f"{mcp.scheme}://{rest}" == own:
         return "yes", PASS, None
+    if mcp.scheme == "https":
+        # Over https the client knows the server's name, so a resource that names any other is a mismatch.
+        return "no", FAIL, "mismatch"
     split = _split(resource)
     if split is not None and host_class(resource) == "name" and split[0] == mcp.scheme and split[2] == mcp.port:
         if split[3] == mcp.path:
@@ -849,12 +859,13 @@ def _rpc_errors(reply: client.Reply) -> list[Any] | None:
 def verdict(probe: Probe, reply: client.Reply) -> tuple[str, str | None]:
     """One probe's result and detail. A 4xx status or a JSON-RPC error is a refusal and passes; a header probe's
     refusal must be HeaderMismatch. A 5xx, no reply, a stall to the deadline, or a success where success is wrong
-    fails. A fault on the client's side is error, as is a success that is an event stream, which is never parsed. A
+    fails. A fault on the client's side is error, as is a handshake that failed (a word of client.TLS_FAULTS), which
+    shows nothing of how the server treats the probe, and a success that is an event stream, which is never parsed. A
     status line followed by a stall, a reset or a body short of its length fails with that fault, whatever the status
     said."""
     if reply.status is None:
         word = reply.fault or "no_reply"
-        return (ERROR if word in OWN_FAULTS else FAIL), word
+        return (ERROR if word in OWN_FAULTS or word in client.TLS_FAULTS else FAIL), word
     if reply.fault in SERVER_FAULTS:
         return FAIL, reply.fault
     if reply.status >= 500:

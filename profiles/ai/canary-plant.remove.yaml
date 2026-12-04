@@ -40,7 +40,7 @@ inputs:
   port: {type: port}
   plant: {type: plant_ref}
 argv_by_profile:
-  remove: [canary-plant, remove, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --document, "{ai.canary_doc}"]
+  remove: [canary-plant, remove, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --document, "{ai.canary_doc}"]
 forbidden_flags: [--target, --path, --title, --body]
 capabilities: []
 # The tool's one JSON line, read by canary_plant_v1 into the canary_documents field: an op, a status

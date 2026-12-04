@@ -747,9 +747,9 @@ def test_a_single_respelled_ai_endpoint_verifies_and_is_picked_only_by_its_own_s
     assert profile.ai_endpoint(dict(call, target="Juice-Shop.lab.test."), verified) == "assistant"
 
 
-# M5 PR4 4.1: an mcp_servers entry names the one Model Context Protocol (MCP) server a lane mcp call reaches, by target,
+# An mcp_servers entry names the one Model Context Protocol (MCP) server a lane mcp call reaches, by target,
 # port and path, over Streamable HTTP alone: no key could name a command to start, its arguments, its environment, a
-# free URL or a credential reference, and the scheme is http alone in this release.
+# free URL or a credential reference, and the scheme is http or https.
 MCP_SERVER = {"id": "ledgerline", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "path": "/mcp", "transport": "streamable_http"}
 
 
@@ -777,7 +777,7 @@ def test_an_mcp_server_path_outside_the_closed_set_is_refused(path):
 
 
 @pytest.mark.parametrize("field,value", [("port", 0), ("port", 65536), ("port", "8080"), ("port", 80.5), ("port", True),
-                                         ("scheme", "https"), ("scheme", "HTTP"), ("scheme", ""), ("scheme", ["http"]),
+                                         ("scheme", "ftp"), ("scheme", "HTTP"), ("scheme", ""), ("scheme", ["http"]),
                                          ("transport", "stdio"), ("transport", "sse"), ("transport", "http"), ("transport", ""),
                                          ("id", ""), ("id", 7), ("target", ""), ("target", ["juice-shop.lab.test"])])
 def test_an_mcp_server_field_outside_its_range_is_refused(field, value):
@@ -2246,3 +2246,23 @@ def test_a_tuple_or_another_container_a_loader_can_make_is_written_in_single_quo
         assert passkey.quoted(plain) == repr(plain)
     loaded = yaml.safe_load("operator: !!pairs [{\"it's\": x}]")["operator"]
     assert isinstance(loaded[0], tuple) and "operator [['it\\'s', 'x']];" in scope.summary(SUMMARY_BASE | {"operator": loaded})
+
+
+# --- https in the signed scope ---------------------------------------------------------------
+# Each test below failed before it: the scheme of an mcp_servers entry was http alone, and an ai_endpoints entry named
+# none.
+
+def test_an_https_mcp_server_verifies_and_an_ai_endpoint_without_scheme_reads_http_with_its_signed_bytes_unchanged():
+    from knight import run
+    assert schema.check_scope(with_server(scheme="https")) == []
+    assert schema.check_scope(with_endpoint(scheme="https")) == [] and schema.check_scope(with_endpoint()) == []
+    for bad in ("ftp", "HTTPS", "", ["https"], 443):
+        problems = schema.check_scope(with_endpoint(scheme=bad))
+        assert problems and all("scope.ai_endpoints[0].scheme" in p for p in problems), (bad, problems)
+    # An entry signed before the change names no scheme, verifies as it did and reads http, its bytes unchanged.
+    old = with_endpoint()
+    assert "scheme" not in old["scope"]["ai_endpoints"][0]
+    slots = run.ai_slots("assistant", AI_ENDPOINT["target"], old["scope"])
+    assert (slots["ai.scheme"], slots["ai.host_header"]) == ("http", "juice-shop.lab.test:8080")
+    secure = run.ai_slots("assistant", AI_ENDPOINT["target"], with_endpoint(scheme="https", port=443)["scope"])
+    assert (secure["ai.scheme"], secure["ai.host_header"]) == ("https", "juice-shop.lab.test")

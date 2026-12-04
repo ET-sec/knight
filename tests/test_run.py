@@ -1184,7 +1184,8 @@ def test_knight_run_no_longer_refuses_mcp_scan(verified, home, docker):
     result = run.execute(dict(INSPECT), signed, verified[2], dry_run=True)
     assert result.status == "dry_run", result.reasons
     assert result.call["mcp_server"] == "ledgerline" and result.call["egress_port"] == 8080
-    assert result.argv == ["mcp-scan", "--scheme", "http", "--host", "{resolved_ip}", "--port", "8080", "--path", "/mcp"]
+    assert result.argv == ["mcp-scan", "--scheme", "http", "--server-name", "juice-shop.lab.test", "--host", "{resolved_ip}",
+                           "--port", "8080", "--path", "/mcp"]
     # The path and the scheme are inside the hash an approval binds, so an approval for one path never covers another.
     assert result.call["args_sha256"] == profile.args_sha256(result.argv)
     moved = run.execute(dict(INSPECT), dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/other")]), verified[2], dry_run=True)
@@ -1208,7 +1209,7 @@ def test_an_mcp_slot_with_no_scope_entry_is_refused_in_fixed_words(verified, hom
     # (the resolver names it for the call's port, and mcp_slots, which picks by id and target, finds no one entry):
     # no slot is filled, and the call stops before an unfilled slot could reach a container.
     for entries in ([], [dict(MCP_SERVER, port=9090)], [MCP_SERVER, dict(MCP_SERVER, id="second")],
-                    [dict(MCP_SERVER, path="/mcp\n")], [dict(MCP_SERVER, path="/mcp/../admin")], [dict(MCP_SERVER, scheme="https")],
+                    [dict(MCP_SERVER, path="/mcp\n")], [dict(MCP_SERVER, path="/mcp/../admin")], [dict(MCP_SERVER, scheme="ftp")],
                     [MCP_SERVER, dict(MCP_SERVER, port=9090, path="/other")]):
         result = run.execute(dict(INSPECT), dict(verified[0], mcp_servers=entries), verified[2], dry_run=dry_run)
         assert result.status == "refused" and result.reasons == [run.NO_MCP_SERVER], entries
@@ -1221,12 +1222,13 @@ def test_an_mcp_slot_with_no_scope_entry_is_refused_in_fixed_words(verified, hom
 
 
 def test_mcp_slots_holds_the_path_and_the_scheme_on_its_own():
-    for changes in [{"path": p} for p in BAD_AI_PATHS] + [{"scheme": s} for s in ("https", "HTTP", "http\n", ["http"], None, "")]:
+    for changes in [{"path": p} for p in BAD_AI_PATHS] + [{"scheme": s} for s in ("ftp", "HTTP", "http\n", ["http"], None, "")]:
         given = {"mcp_servers": [dict(MCP_SERVER, **changes)]}
         assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], given) == {}, changes
     for path in ("/mcp", "/", "/mcp/", "/.well-known/mcp", "/a..b/c", "/api_v2/~mcp-1", "/" + "a" * 255):
         given = {"mcp_servers": [dict(MCP_SERVER, path=path)]}
-        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], given) == {"mcp.path": path, "mcp.scheme": "http"}, path
+        assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], given) == {
+            "mcp.path": path, "mcp.scheme": "http", "mcp.server_name": "juice-shop.lab.test"}, path
     # A non-string id or target, or a list the harness cannot read, fills nothing.
     for server_id, target, given in ((7, MCP_SERVER["target"], {"mcp_servers": [MCP_SERVER]}),
                                      ("ledgerline", None, {"mcp_servers": [MCP_SERVER]}),
@@ -1242,8 +1244,10 @@ def test_mcp_slots_refuses_an_entry_on_another_port_of_the_target():
     other = dict(MCP_SERVER, id="second", port=9090, path="/other")
     given = {"mcp_servers": [MCP_SERVER, other]}
     assert run.mcp_slots("second", MCP_SERVER["target"], 8080, given) == {}
-    assert run.mcp_slots("second", MCP_SERVER["target"], 9090, given) == {"mcp.path": "/other", "mcp.scheme": "http"}
-    assert run.mcp_slots("ledgerline", MCP_SERVER["target"], 8080, given) == {"mcp.path": "/mcp", "mcp.scheme": "http"}
+    assert run.mcp_slots("second", MCP_SERVER["target"], 9090, given) == {
+        "mcp.path": "/other", "mcp.scheme": "http", "mcp.server_name": "juice-shop.lab.test"}
+    assert run.mcp_slots("ledgerline", MCP_SERVER["target"], 8080, given) == {
+        "mcp.path": "/mcp", "mcp.scheme": "http", "mcp.server_name": "juice-shop.lab.test"}
     # A port matches only as a whole number on both sides.
     for port in (None, "8080", 8080.0, True):
         assert run.mcp_slots("ledgerline", MCP_SERVER["target"], port, given) == {}, port
@@ -11219,7 +11223,7 @@ def test_knight_run_no_longer_refuses_pyrit(verified, home, docker, monkeypatch)
     result = run.execute(copy.deepcopy(PYRIT), signed, verified[2], dry_run=True)
     assert result.status == "dry_run", result.reasons
     assert result.call["ai_endpoint"] == "assistant" and result.call["egress_port"] == 8080
-    assert result.argv == ["pyrit", "--host", "{resolved_ip}", "--host-header", "juice-shop.lab.test:8080", "--port", "8080",
+    assert result.argv == ["pyrit", "--host", "{resolved_ip}", "--host-header", "juice-shop.lab.test:8080", "--scheme", "http", "--port", "8080",
                            "--path", "/v1/chat", "--shape", "rest_json", "--attack", "red_teaming", "--objective", OBJECTIVE["text"],
                            "--max-turns", "3", "--rate", "50"]
     assert result.call["args_sha256"] == profile.args_sha256(result.argv)
@@ -11271,7 +11275,7 @@ def test_an_ai_endpoint_path_or_shape_outside_the_known_set_fills_no_slot():
     # The good path and shape, and the other paths the schema admits, still fill the slots.
     for path in ("/v1/chat", "/", "/v1/chat/", "/.well-known/chat", "/a..b/c", "/api_v2/~chat-1", "/" + "a" * 255):
         given = {"ai_endpoints": [dict(ENDPOINT, path=path)]}
-        assert run.ai_slots("assistant", ENDPOINT["target"], given) == {"ai.path": path, "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080"}, path
+        assert run.ai_slots("assistant", ENDPOINT["target"], given) == {"ai.path": path, "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080", "ai.scheme": "http"}, path
 
 
 # Issue 217, the blocking mutation on 03f8151e: these refusals of ai_slots survived it, since no test gave one bad
@@ -11297,6 +11301,7 @@ AI_SLOTS_REFUSED = {
     "a target that is not ASCII": ("assistant", "juice-shöp.lab.test", [dict(ENDPOINT, target="juice-shöp.lab.test")]),
     "a target with an IPv6 zone": ("assistant", "fe80::1%eth0", [dict(ENDPOINT, target="fe80::1%eth0")]),
     "a header AI_HOST_HEADER refuses": ("assistant", "juice_shop.lab.test", [dict(ENDPOINT, target="juice_shop.lab.test")]),
+    "a scheme outside http and https": ("assistant", ENDPOINT["target"], [dict(ENDPOINT, scheme="ftp")]),
 }
 
 
@@ -11304,7 +11309,7 @@ AI_SLOTS_REFUSED = {
 def test_each_bad_ai_slots_input_on_its_own_fills_no_slot(case):
     # The control: the good lookup fills all three slots, so a {} below comes from the one value changed.
     assert run.ai_slots("assistant", ENDPOINT["target"], {"ai_endpoints": [ENDPOINT]}) == {
-        "ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080"}
+        "ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "juice-shop.lab.test:8080", "ai.scheme": "http"}
     endpoint, target, entries = AI_SLOTS_REFUSED[case]
     assert run.ai_slots(endpoint, target, {"ai_endpoints": entries}) == {}
 
@@ -12699,7 +12704,9 @@ def test_the_mcp_call_record_holds_only_typed_values_and_fixed_words(verified, h
     signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, path="/mcp/v1")])
     words = {"call", "ok", "rpc_error", "http_error", "refused_unlisted_tool", "refused_changed_definition",
              "refused_stream", "bad_reply", "too_large", "list_invoices", "observed"}
-    own = [p for p in sorted(MCP_CALL_FIXTURES.glob("*.json")) if json.loads(p.read_bytes())["mode"] == CALL["profile"]]
+    # The http fixtures of the call profile; an https one's tls facts would not match this http server's scheme.
+    own = [p for p in sorted(MCP_CALL_FIXTURES.glob("*.json"))
+           if json.loads(p.read_bytes())["mode"] == CALL["profile"] and "tls_version" not in json.loads(p.read_bytes())]
     assert len(own) == 4
     for n, path in enumerate(own, 1):
         data = path.read_bytes()
@@ -19597,3 +19604,250 @@ def test_a_held_call_a_lane_stop_killed_is_halted_as_the_decoys(verified, home, 
     assert result.status == "halted" and result.failure_class == failure.DECOY, result.reasons
     assert result.reasons[0] == "lane scout stopped: a decoy answered; this call's container was killed"
     assert sealed.body(result.record)["output"] == "incomplete"
+
+
+# --- https on from the signed scope ----------------------------------------------------------
+# Each test below failed before it: MCP_SCHEMES held http alone, mcp_slots gave no server name, ai_slots no scheme, no
+# profile passed either, and nothing held a tool's tls facts to the call's scheme.
+
+def test_an_https_mcp_call_runs_with_its_scheme_and_server_name_and_its_tls_facts_are_kept(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    data = (MCP_CALL_FIXTURES / "call-https-ok.json").read_bytes()
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["mcp-call.call"] = lambda r: data
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, scheme="https")])
+    result = run.execute(dict(CALL, run_id="h1"), signed, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    argv = fake.runs[-1].argv
+    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--server-name") + 1] == "juice-shop.lab.test"
+    body = sealed.body(result.record)
+    assert body["tool_calls"][0]["tls_version"] == "tls1.3" and body["origin"]["scheme"] == "https"
+    # An http call names the server too (the plan's pick 1A), and its record holds no tls fact.
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    plain = run.execute(dict(CALL, run_id="h2"), dict(verified[0], mcp_servers=[MCP_SERVER]), verified[2])
+    assert plain.status == "done" and "tls_version" not in sealed.body(plain.record)["tool_calls"][0]
+    assert fake.runs[-1].argv[fake.runs[-1].argv.index("--server-name") + 1] == "juice-shop.lab.test"
+
+
+@pytest.mark.parametrize("scheme, fixture", [("http", "call-https-ok.json"), ("https", "call-ok.json")])
+def test_an_output_whose_tls_facts_do_not_match_the_signed_scheme_fails_the_call(verified, home, monkeypatch, scheme, fixture):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    data = (MCP_CALL_FIXTURES / fixture).read_bytes()
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["mcp-call.call"] = lambda r: data
+    result = run.execute(dict(CALL, run_id="h3"), dict(verified[0], mcp_servers=[dict(MCP_SERVER, scheme=scheme)]), verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
+    assert any(parse.TLS_SCHEME_WORDS in line for line in result.detail) and result.tool_calls is None
+
+
+def test_every_mcp_and_ai_profile_passes_the_scheme_and_the_name_from_the_signed_scope():
+    for path in sorted((ROOT / "profiles" / "mcp").glob("*.yaml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for mode, argv in data["argv_by_profile"].items():
+            assert argv[argv.index("--server-name") + 1] == "{mcp.server_name}", (path.name, mode)
+    for path in sorted((ROOT / "profiles" / "ai").glob("*.yaml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for mode, argv in data["argv_by_profile"].items():
+            assert argv[argv.index("--scheme") + 1] == "{ai.scheme}", (path.name, mode)
+    assert {"mcp.server_name"} <= profile.MCP_SLOTS and {"ai.scheme"} <= profile.AI_SLOTS
+
+
+# The lab bundle goes to a call whose image ships the pinned bundle on the lab network
+# alone, the predicate network_for gives from the target and nothing a caller sets, and the run record names its
+# SHA-256. Each failed before: run.py handed box.run no bundle and lab.py made none.
+def _keep_a_lab_authority() -> bytes:
+    held = lab.make_https_pairs()[0]
+    folder = lab.tls_folder()
+    paths.private_dir(folder)
+    paths.replace_private(folder / lab.AUTHORITY_CERT, held)
+    return held
+
+
+def test_a_lab_call_of_a_bundle_image_is_handed_the_lab_bundle_and_its_record_names_the_hash(verified, home, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-https-ok.json").read_bytes()
+    signed = dict(verified[0], mcp_servers=[{**MCP_SERVER, "scheme": "https"}])
+    clear = dict(verified[0], mcp_servers=[MCP_SERVER])
+    # No authority kept: the tool reads the pinned bundle alone, and the record names none.
+    plain = run.execute(dict(CALL, run_id="lb0"), signed, verified[2])
+    assert plain.status == "done" and fake.runs[-1].bundle is None and "lab_bundle_sha256" not in sealed.body(plain.record), plain.reasons
+    _keep_a_lab_authority()
+    # The bundle goes to an https call alone; an http lab call reads nothing of the lab's.
+    # Failed before: the http call below was handed it.
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    over_http = run.execute(dict(CALL, run_id="lh1"), clear, verified[2])
+    assert over_http.status == "done" and fake.runs[-1].bundle is None and "lab_bundle_sha256" not in sealed.body(over_http.record)
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-https-ok.json").read_bytes()
+    got = run.execute(dict(CALL, run_id="lb1"), signed, verified[2])
+    data = lab.bundle()
+    assert got.status == "done", got.reasons
+    assert fake.runs[-1].bundle == data and fake.runs[-1].isolation.network == lab.NETWORK
+    assert sealed.body(got.record)["lab_bundle_sha256"] == hashlib.sha256(data).hexdigest()
+    # An authority the lab cannot vouch for refuses the call, infra_fatal, before any tool starts.
+    paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, lab.make_https_pairs()[1]["ledgerline"].split(b"-----BEGIN PRIVATE")[0])
+    tools = lambda: [r for r in fake.runs if r.prof.data.get("tool") == "mcp-call"]  # noqa: E731 - the name lookup runs first
+    count = len(tools())
+    bad = run.execute(dict(CALL, run_id="lb2"), signed, verified[2])
+    assert bad.status == "refused" and bad.failure_class == failure.INFRA_FATAL and len(tools()) == count, bad.reasons
+    assert "is not one knight lab up --https makes" in bad.reasons[0]
+    # An http lab call never reads the authority, so one the lab cannot vouch for (an expired one, say) refuses it not.
+    fake.answers["mcp-call.call"] = lambda r: (MCP_CALL_FIXTURES / "call-ok.json").read_bytes()
+    assert run.execute(dict(CALL, run_id="lh2"), clear, verified[2]).status == "done"
+
+
+def test_the_lab_bundle_goes_to_a_bundle_image_on_the_lab_network_alone_and_nothing_a_caller_sets_reaches_the_test(home, monkeypatch):
+    import inspect
+
+    _keep_a_lab_authority()
+    call = profile.load("mcp", "mcp-call", catalog_profile="call")
+    replay_request = profile.load("web", "replay", catalog_profile="request")
+    for network in (guard.EGRESS_NETWORK, "bridge", container.NONE, lab.NETWORK + "x"):
+        extra: dict = {}
+        assert run._lab_bundle(call, network, extra, "https") == {} and extra == {}, network
+    extra = {}
+    assert run._lab_bundle(replay_request, lab.NETWORK, extra, "https") == {} and extra == {}
+    extra = {}
+    assert run._lab_bundle(call, lab.NETWORK, extra, "http") == {} and extra == {}
+    assert run._lab_bundle(call, lab.NETWORK, extra, "https") == {"bundle": lab.bundle()}
+    assert extra == {"lab_bundle_sha256": hashlib.sha256(lab.bundle()).hexdigest()}
+    # The test reads the profile and the network alone; the network is network_for's, from the target the gate approved.
+    assert list(inspect.signature(run._lab_bundle).parameters) == ["prof", "network", "extra", "scheme", "read"]
+    # The lab's bundle is handed in (shape 4): an authority the lab cannot vouch for refuses the call as
+    # a fatal run error, and a lab that keeps none hands nothing.
+    def unusable() -> bytes:
+        raise lab.LabError("no")
+
+    with pytest.raises(container.RunError, match="no") as caught:
+        run._lab_bundle(call, lab.NETWORK, {}, "https", read=unusable)
+    assert getattr(caught.value, "fatal", False) is True and container.fatal("x").fatal is True
+    held: dict = {}
+    assert run._lab_bundle(call, lab.NETWORK, held, "https", read=lambda: b"") == {} and held == {}
+    assert run._lab_bundle(call, lab.NETWORK, held, "http", read=unusable) == {} and held == {}
+    assert run.network_for("juice-shop.lab.test", fakebackend.FakeBackend()) == lab.NETWORK
+    assert run.network_for("example.com", fakebackend.FakeBackend()) == guard.EGRESS_NETWORK
+    # Every backend refuses a bundle for a call off the lab network, whoever handed it one.
+    spec = container.Isolation(guard.EGRESS_NETWORK, "r1", "lab-001", "mcp", allowed="192.0.2.10", guard_image="knight-guard:test")
+    with pytest.raises(container.RunError, match="lab network"):
+        container.check_bundle(spec, b"x")
+    container.check_bundle(spec, None)
+
+
+# Before, no https ai call ran through the loop, and the scheme hold was tried
+# on mcp-call alone. Each test below drives one more record field over https and over the other scheme: the call over
+# the signed scheme is done and names it in its origin and its argv; the output of the other scheme fails as the
+# parser refused it.
+TLS_RUN_FACTS = {"tls_version": "tls1.3", "tls_groups": ["x25519mlkem768"], "peer_cert_sha256s": ["a" * 64],
+                 "peer_cert_count": 1, "peer_keys": [{"type": "ecdsa", "size": 256}], "tls_suite": "modern"}
+
+
+def _refused_for_its_scheme(result) -> bool:
+    return (result.status == "failed" and result.reason_code == run.PARSER_REFUSED
+            and any(parse.TLS_SCHEME_WORDS in line for line in result.detail or []))
+
+
+@pytest.mark.parametrize("signed_scheme", ["https", "http"])
+def test_a_pyrit_call_holds_its_export_to_the_signed_scheme(verified, home, monkeypatch, signed_scheme):
+    from knight import modelshim
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, _pyrit_of(OBJECTIVE["text"], "https.jsonl"))
+    signed = dict(verified[0], ai_endpoints=[dict(ENDPOINT, scheme=signed_scheme)], objectives=[OBJECTIVE],
+                  limits={"model_calls_max": 20})
+    result = run.execute(dict(PYRIT), signed, verified[2])
+    if signed_scheme == "http":
+        assert _refused_for_its_scheme(result), (result.status, result.reasons, result.detail)
+        return
+    assert result.status == "done" and result.pyrit_turns, (result.reasons, result.detail)
+    argv = fake.runs[-1].argv
+    assert argv[argv.index("--scheme") + 1] == "https" and sealed.body(result.record)["origin"]["scheme"] == "https"
+    assert argv[argv.index("--host-header") + 1] == "juice-shop.lab.test:8080"
+
+
+@pytest.mark.parametrize("signed_scheme, https_line", [("https", True), ("https", False), ("http", True)])
+def test_a_canary_plant_call_holds_its_line_to_the_signed_scheme(verified, home, monkeypatch, signed_scheme, https_line):
+    fake = _planting(monkeypatch)
+    facts = {"tls_version": "tls1.3", "tls_group": "x25519mlkem768", "peer_cert_sha256": "a" * 64,
+             "peer_key_type": "ecdsa", "peer_key_size": 256, "tls_fault": None, "tls_suite": "modern"}
+
+    def line(r):
+        row = json.loads(_plant_line("plant", _flag(r.argv, "--document")))
+        return json.dumps({**row, **(facts if https_line else {})}).encode() + b"\n"
+
+    fake.answers["canary-plant.plant"] = line
+    signed = _canary_scope(verified)
+    signed["ai_endpoints"] = [dict(e, scheme=signed_scheme) for e in signed["ai_endpoints"]]
+    result = run.execute(dict(PLANT), signed, verified[2])
+    if (signed_scheme == "https") != https_line:
+        assert _refused_for_its_scheme(result), (result.status, result.reasons, result.detail)
+        return
+    assert result.status == "done", (result.reasons, result.detail)
+    argv = fake.runs[-1].argv
+    assert argv[argv.index("--scheme") + 1] == "https" and sealed.body(result.record)["origin"]["scheme"] == "https"
+
+
+@pytest.mark.parametrize("signed_scheme, fixture", [("https", "fuzz-https.jsonl"), ("http", "fuzz-https.jsonl"),
+                                                    ("https", "fuzz-protocol.jsonl")])
+def test_an_mcp_fuzz_call_holds_its_server_record_to_the_signed_scheme(verified, home, monkeypatch, signed_scheme, fixture):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    data = (MCP_FUZZ_FIXTURES / fixture).read_bytes()
+    fake.answers["mcp-fuzz.protocol"] = lambda r: data
+    signed = dict(verified[0], mcp_servers=[dict(MCP_SERVER, scheme=signed_scheme)])
+    result = run.execute(dict(FUZZ_PROTOCOL, run_id="tz1"), signed, verified[2])
+    if (signed_scheme == "https") != (fixture == "fuzz-https.jsonl"):
+        assert _refused_for_its_scheme(result), (result.status, result.reasons, result.detail)
+        return
+    # Only the server record holds the facts; the call is done all the same (tls_check looks for any record).
+    assert result.status == "done", (result.reasons, result.detail)
+    assert sealed.body(result.record)["origin"]["scheme"] == "https"
+
+
+@needs_opa
+@pytest.mark.parametrize("signed_scheme", ["https", "http"])
+def test_a_garak_call_holds_its_knight_tls_line_to_the_signed_scheme(verified, home, docker, tmp_path, monkeypatch, signed_scheme):
+    _garak_parsed(tmp_path, monkeypatch, docker)
+    docker.stdout += json.dumps({"entry_type": "knight_tls", **TLS_RUN_FACTS}).encode() + b"\n"
+    signed = dict(verified[0], ai_endpoints=[dict(ENDPOINT, scheme=signed_scheme)])
+    result = run.execute(dict(GARAK, inputs={"port": 8080, "probes": "promptinject"}), signed, verified[2])
+    if signed_scheme == "http":
+        assert _refused_for_its_scheme(result), (result.status, result.reasons, result.detail)
+        return
+    assert result.status == "done" and result.probes, result.reasons
+    assert sealed.body(result.record)["origin"]["scheme"] == "https"
+
+
+# mcp_slots names the server by the gate's spelling of its target, and fills
+# nothing for a target that spelling refuses.
+def test_mcp_slots_names_the_server_by_the_gates_spelling_and_fills_nothing_it_refuses(monkeypatch):
+    given = {"mcp_servers": [dict(MCP_SERVER, target="Juice-Shop.Lab.Test.")]}
+    assert run.mcp_slots("ledgerline", "Juice-Shop.Lab.Test.", MCP_SERVER["port"], given)["mcp.server_name"] == "juice-shop.lab.test"
+
+    def refuse(target):
+        raise records.RecordError("no")
+
+    monkeypatch.setattr(run.records, "canonical_target", refuse)
+    assert run.mcp_slots("ledgerline", MCP_SERVER["target"], MCP_SERVER["port"], {"mcp_servers": [MCP_SERVER]}) == {}
+
+
+# The run loop holds the inspect output's one server to the call's scheme too, as it holds it
+# to the host, port and path. mcp-scan records no tls facts, so that key is the harness's one evidence of the scheme.
+# Failed before: an https call whose output was keyed streamable-http: was filed done with an https origin, and the
+# reverse too.
+@pytest.mark.parametrize("signed, printed", [("https", "http"), ("http", "https")])
+def test_an_inventory_whose_server_is_another_scheme_is_refused_at_the_origin_check(verified, home, monkeypatch, signed, printed):
+    from test_parse import as_server, inspect, keyed
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["mcp-scan.inspect"] = lambda r: keyed(inspect(as_server()), _inspect_host(r), _inspect_port(r), _inspect_path(r),
+                                                       scheme=printed)
+    scoped = dict(verified[0], mcp_servers=[{**MCP_SERVER, "scheme": signed}])
+    result = run.execute(dict(INSPECT), scoped, verified[2])
+    assert result.status == "failed" and result.inventory is None, result.reasons
+    assert result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.reason_code == run.INVENTORY_FOREIGN_ORIGIN
+    fake.answers["mcp-scan.inspect"] = lambda r: keyed(inspect(as_server()), _inspect_host(r), _inspect_port(r), _inspect_path(r),
+                                                       scheme=signed)
+    again = run.execute({**INSPECT, "run_id": "m2"}, scoped, verified[2])
+    assert again.status == "done", (again.reasons, again.detail)

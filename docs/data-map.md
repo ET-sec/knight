@@ -534,6 +534,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: removed when the call ends
 - Written by: `src/knight/container.py` `Docker._run`, `src/knight/container.py` `trust_file`
 
+### lab-bundle-temp
+
+- Where: `temp: a knight-lab-bundle- folder`
+- Holds: a lab call's bundle file: the pinned Mozilla bundle byte for byte, then the lab authority's public certificate, 0444, mounted read-only over the tool image's pinned bundle on the lab network alone
+- Cap: the pinned bundle and one certificate, checked before it is written
+- Lifetime: removed when the call ends
+- Written by: `src/knight/container.py` `bundle_mount`, `src/knight/container.py` `bundle_file`
+
 ### falco-alerts-temp
 
 - Where: `temp: a knight-falco- folder, then the path lab.alerts is given, written owner only`
@@ -626,6 +634,14 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Cap: lab.TLS_CERT_MAX for the host copy; lab/lure/server.py PAIR_MAX for the pair
 - Lifetime: removed by knight lab down, and by a knight lab up --tls whose filler or responder fails (lab._drop_tls); replaced at each knight lab up --tls
 - Written by: `src/knight/lab.py` `_start_tls`
+
+### lab-https-pairs
+
+- Where: `key.pem and cert.pem, 0400, in a folder per pair of the Docker volume knight-lab-https (lab.HTTPS_VOLUME_NAME), a folder on the lanes daemon host's disk that the https-pair filler writes from the pipe _start_https gives it; and H/lab-tls/authority.pem, in an owner-only folder`
+- Holds: the private keys and certificates of the lab's https leaves (ledgerline, reports, the assistant and tlsbad's four cases), made at knight lab up --https under a lab authority whose own key is dropped once they are signed; the Knight home holds the authority's certificate alone, never a key
+- Cap: lab.TLS_CERT_MAX for the host copy; lab/lure/server.py HTTPS_PAIRS_MAX for the pairs
+- Lifetime: removed by knight lab down, and by a knight lab up --https whose filler or services fail (lab._drop_https); replaced at each knight lab up --https
+- Written by: `src/knight/lab.py` `_start_https`
 
 ### kek-file
 

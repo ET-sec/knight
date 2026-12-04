@@ -73,6 +73,12 @@ from typing import Any, Literal
 
 from knight import osint_parse
 from knight.parse import (
+    TLS_FAULT_WORDS,
+    TLS_GROUP_WORDS,
+    TLS_KEY_WORDS,
+    TLS_LEAVES,
+    TLS_SUITE_WORDS,
+    TLS_VERSION_WORDS,
     AGENT_CHALLENGES,
     AGENT_CONTENT_TYPES,
     AGENT_PLATFORMS,
@@ -345,6 +351,37 @@ def _map(
     return Field("map", nullable=nullable, keys=keys, optional=optional)
 
 
+# The tls facts an https client's records hold (parse.tls_run_facts and tls_one_facts), each optional, since an http
+# record holds none: closed words, hashes, counts and key sizes, never a server's text.
+def _words(words: tuple[str, ...], *, nullable: bool = True, optional: bool = False) -> Field:
+    """A closed word of `words`, capped at the longest; the tls facts an https output adds are `optional`."""
+    return _text(max(len(word) for word in words), nullable=nullable, optional=optional)
+
+
+TLS_RUN_FIELDS: dict[str, Field] = {
+    "tls_version": _words(TLS_VERSION_WORDS, optional=True),
+    "tls_groups": _list(_words(TLS_GROUP_WORDS, nullable=False), len(TLS_GROUP_WORDS), optional=True),
+    "peer_cert_sha256s": _list(_text(64), TLS_LEAVES, optional=True),
+    "peer_cert_count": Field("int", optional=True),
+    "peer_keys": _list(_map({"type": _words(TLS_KEY_WORDS, nullable=False), "size": Field("int", nullable=True)}),
+                       TLS_LEAVES, optional=True),
+    "tls_suite": _words(TLS_SUITE_WORDS, optional=True),
+}
+# A report written after the run's sends went out (pyrit_attack_v1, garak_report_v1) always names the version and the
+# suite class.
+TLS_RUN_SEEN_FIELDS: dict[str, Field] = {**TLS_RUN_FIELDS, "tls_version": _words(TLS_VERSION_WORDS, nullable=False, optional=True),
+                                         "tls_suite": _words(TLS_SUITE_WORDS, nullable=False, optional=True)}
+TLS_ONE_FIELDS: dict[str, Field] = {
+    "tls_version": _words(TLS_VERSION_WORDS, optional=True),
+    "tls_group": _words(TLS_GROUP_WORDS, optional=True),
+    "peer_cert_sha256": _text(64, nullable=True, optional=True),
+    "peer_key_type": _words(TLS_KEY_WORDS, optional=True),
+    "peer_key_size": Field("int", nullable=True, optional=True),
+    "tls_fault": _words(TLS_FAULT_WORDS, optional=True),
+    "tls_suite": _words(TLS_SUITE_WORDS, optional=True),
+}
+
+
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
 # counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
 # Its suffix is a key of parse.GARAK_SUFFIXES, or None when the run carried none, which check_records holds to the table.
@@ -376,6 +413,7 @@ FIELDS["garak_report_v1"] = {
         ),
         MAX_ITEMS,
     ),
+    **TLS_RUN_SEEN_FIELDS,
     "basis": _basis("detectors", "canary_markers"),
 }
 # agent_platform_v1's records hold the table's platform id, the closed words the probe chose, a version of digits and
@@ -418,7 +456,7 @@ FIELDS["agent_scan_inspect_v1"] = {
     "tools": _COUNT,
     "definitions_sha256": _HASH,
     "error": _text(max(len(category) for category in SCAN_ERRORS), nullable=True),
-    "scheme": _text(len("http"), nullable=True),
+    "scheme": _text(len("https"), nullable=True),  # streamable-https: too
     "host": _text(INSPECT_MAX_HOST, nullable=True),
     "port": _COUNT,
     "path": _text(INSPECT_MAX_PATH, nullable=True),
@@ -428,13 +466,11 @@ FIELDS["agent_scan_inspect_v1"] = {
 
 # One shape for the four kinds of fuzz record, as for the inspect records: a record of one kind leaves every key of the
 # others None. A listing and a check share the HTTP status and the two hashes. No key holds a server's text.
-def _words(words: tuple[str, ...]) -> Field:
-    return _text(max(len(word) for word in words), nullable=True)
 
 
 FIELDS["mcp_fuzz_v1"] = {
     "record": _text(max(len(kind) for kind in MCP_FUZZ_KINDS)),
-    "scheme": _text(len("http"), nullable=True),
+    "scheme": _text(len("https"), nullable=True),
     "address": _text(INSPECT_MAX_HOST, nullable=True),
     "port": _COUNT,
     "path": _text(INSPECT_MAX_PATH, nullable=True),
@@ -470,6 +506,9 @@ FIELDS["mcp_fuzz_v1"] = {
         items=_map({"url_sha256": _SHA256, "host_class": _text(max(len(c) for c in MCP_FUZZ_HOST_CLASSES)), "fetched": BOOL}),
     ),
     "auth_servers_count": _COUNT,
+    **{key: field for key, field in TLS_RUN_FIELDS.items() if key != "tls_suite"},
+    "tls_faults": _list(_words(TLS_FAULT_WORDS, nullable=False), len(TLS_FAULT_WORDS), optional=True),
+    "tls_suite": TLS_RUN_FIELDS["tls_suite"],  # last, as the client writes it after tls_faults
     "basis": _basis("record"),
 }
 
@@ -490,6 +529,7 @@ FIELDS["mcp_call_v1"] = {
     "hit_hashes": Field("list", MCP_CALL_HASHES, items=_SHA256),
     "canary_ids_sha256": _HASH,
     "definitions_sha256": _HASH,
+    **TLS_RUN_FIELDS,
     "basis": _basis("record"),
 }
 
@@ -518,6 +558,7 @@ FIELDS["canary_plant_v1"] = {
     "marker_sha256": _HASH,
     "http_status": _COUNT,
     "removed": Field("bool", nullable=True),
+    **TLS_ONE_FIELDS,
     "basis": _basis("record"),
 }
 
@@ -547,6 +588,7 @@ FIELDS["pyrit_attack_v1"] = {
     "replies": INT,
     "canary_markers": INT,
     "hit_hashes": Field("list", PYRIT_MARKERS, items=_SHA256),
+    **TLS_RUN_SEEN_FIELDS,
     "basis": _basis("state", "canary_markers"),
 }
 

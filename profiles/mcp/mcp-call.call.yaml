@@ -65,7 +65,7 @@ inputs:
   page: {type: int, min: 1, max: 10000, default: 1}
   page_size: {type: int, min: 1, max: 50, default: 50}
 argv_by_profile:
-  call: [mcp-call, --scheme, "{mcp.scheme}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --tool, "{inputs.tool}", --page, "{inputs.page}", --page-size, "{inputs.page_size}"]
+  call: [mcp-call, --scheme, "{mcp.scheme}", --server-name, "{mcp.server_name}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --tool, "{inputs.tool}", --page, "{inputs.page}", --page-size, "{inputs.page_size}"]
 forbidden_flags: [--token, --command, --args, --env]
 capabilities: []
 parser: mcp_call_v1

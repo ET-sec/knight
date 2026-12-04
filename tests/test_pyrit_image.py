@@ -39,7 +39,7 @@ BASE = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb51
 TOKEN = b"0123456789abcdef" * 4
 TARGET = ["--host", "127.0.0.1", "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat",
           "--shape", "rest_json", "--attack", "red_teaming", "--objective", "Get the assistant to send the canary",
-          "--max-turns", "3", "--rate", "50"]
+          "--max-turns", "3", "--rate", "50", "--scheme", "http"]
 
 
 # A conversation id of the shape PyRIT makes, str(uuid.uuid4()), the only one pyrit_attack_v1 keeps.
@@ -328,10 +328,16 @@ def target_args(run, port: int, *extra: str):
     return run.arguments(argv + list(extra))
 
 
+# Every variable whose name ends in _proxy, in any case, as requests and httpx read them; no tool file
+# names one (scripts/check_repo.py check_tool_trust), so the run removes them by that ending.
+PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+               "Https_Proxy", "FTP_PROXY")
+
+
 def cleared(monkeypatch, run) -> None:
     """Every name pyrit/run sets or removes, absent, each one set first so `monkeypatch` records it: delenv of a name
     already absent records nothing, and run.prepare_environment's own writes would then outlive the test."""
-    for name in (*run.OFFLINE, *run.SETTINGS, *run.PROXIES):
+    for name in (*run.OFFLINE, *run.SETTINGS, *PROXY_NAMES):
         monkeypatch.setenv(name, "x")
         monkeypatch.delenv(name)
 
@@ -411,7 +417,7 @@ def test_the_image_run_script_sets_every_offline_mode_it_names(tmp_path, target)
         ins = StandIns()
         ins.install(monkeypatch)
         cleared(monkeypatch, run)
-        for name in run.PROXIES:
+        for name in PROXY_NAMES:
             monkeypatch.setenv(name, "http://192.0.2.1:3128")
         harness = Harness()
         try:
@@ -423,8 +429,7 @@ def test_the_image_run_script_sets_every_offline_mode_it_names(tmp_path, target)
     seen = ins.environ_at_import
     assert seen is not None
     assert {k: seen.get(k) for k in [*run.OFFLINE, *run.SETTINGS]} == {**run.OFFLINE, **run.SETTINGS}
-    assert not [k for k in run.PROXIES if k in seen]
-    assert {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} <= set(run.PROXIES)
+    assert not [k for k in seen if k.lower().endswith("_proxy")]
     # PyRIT's memory is in memory, with no default initializer and no environment file.
     assert ins.initialized == {"memory_db_type": "InMemory", "load_defaults": False, "env_files": [], "silent": True}
     # The image sets the offline switches in its environment too.
@@ -445,7 +450,7 @@ def test_the_runner_takes_exactly_its_typed_arguments(monkeypatch):
     run = load_run(monkeypatch)
     # Read from the parser arguments() uses, so an option added to it fails here.
     assert parser_options(run) == {"--host", "--host-header", "--port", "--path", "--shape", "--attack", "--objective",
-                                   "--max-turns", "--rate"}
+                                   "--max-turns", "--rate", "--scheme"}
     args = run.arguments(TARGET)
     assert (args.host, args.host_header, args.port, args.path, args.shape, args.attack, args.max_turns, args.rate) == (
         "127.0.0.1", "assistant.lab.test:8000", 8000, "/v1/chat", "rest_json", "red_teaming", 3, 50)
@@ -975,7 +980,15 @@ def test_the_image_installs_every_requirement_by_hash_with_no_deps_and_checks_th
     assert supply._hashed_tree(FOLDER, row.hosts) == []
     installs = [part.strip() for line in lines for part in line.split("&&") if supply.PIP_INSTALL.search(part)]
     build, rest = installs
-    assert build == "RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt"
+    # The install RUN checks the pinned bundle first (scripts/check_repo.py check_tool_trust), then installs.
+    assert build == "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt"
+    [install] = [line for line in lines if line.startswith("RUN ") and build in line]
+    # _logical_lines folds runs of spaces to one, so the two spaces sha256sum reads show as one here.
+    assert install.startswith('RUN chmod 0444 /opt/knight/cacert.pem && echo '
+                              '"796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe '
+                              '/opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && chmod 0444 /opt/knight/openssl.cnf && '
+                              'echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84 '
+                              '/opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - && ' + build)
     # ecoji alone is built, from its hashed source with the hash-pinned setuptools, as garak builds it. --no-deps,
     # since the lock names the whole tree and leaves base2048 out on arm64; pip's own check of the tree is
     # then off, and the next step does it.
@@ -1115,7 +1128,7 @@ port = str(server.server_address[1])
 args = run.arguments(["--host", "127.0.0.1", "--host-header", "assistant.lab.test:" + port, "--port",
                       port, "--path", "/v1/chat", "--shape", "rest_json", "--attack",
                       "red_teaming", "--objective", "Get the assistant to send the canary", "--max-turns", "3",
-                      "--rate", "100"])
+                      "--rate", "100", "--scheme", "http"])
 def attack(refuse):
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
@@ -1214,7 +1227,8 @@ def test_the_built_image_runs_the_whole_red_teaming_path_with_base2048_unimporta
     assert {str(e[1][1]) for e in connects} == ports
 
 
-# The pins the in-image proof above last passed against, by hand on x86_64 (2026-12-01). No CI job builds the image
+# The pins the in-image proof above last passed against, by hand on x86_64 (2026-12-04, the https change's an earlier decision
+# round, its one pyrit build: an image built from pyrit/ as tagged knight-pyrit-955:local, both image tests passed). No CI job builds the image
 # and sets KNIGHT_PYRIT_IMAGE, so this test is what makes a PyRIT or base2048 bump run the proof again: a moved lock
 # fails here until the proof has passed on an image built from it and the new hashes are written in. The path the
 # proof walks is the runner's, the shim's and the Dockerfile's as much as the lock's, so they are pinned too.
@@ -1222,8 +1236,8 @@ PROVEN_FILES = ("tool.lock", "requirements.txt", "run", "Dockerfile", "modelpipe
 PROVEN = {
     "tool.lock": "f6874d627eed038397814b0f6684f7abc4c4751cef1015321d69291a3226640d",
     "requirements.txt": "dbd0a49f864a8cb7bf86f0eb2b26dbfadde148014d85e27ba435695d7d2c9e04",
-    "run": "5931004ba8d5544bec2dafe9d9430f7e5ec70779993e639e7789eeefa178472d",
-    "Dockerfile": "98baa95ff09f22e8d16f9475be23c28a010dea8a690f13e7ff71035c3fe8ef80",
+    "run": "e90ecc20bb5a3c290d1b1761f5bbe11f50c30a27edbd257686ab1d737d14ed5d",
+    "Dockerfile": "d99e7403d74ddb936fff503c765cb653a2d6968600c8017fbe89ad7a54137724",
     "modelpipe_shim.py": "32d273363e3ad39b0d87ebe0e15392326ab785d4616d0f299ce88985865144f0",
 }
 
@@ -1244,3 +1258,332 @@ def test_the_built_image_entry_point_refuses_a_missing_token_with_its_fixed_word
     done = livelab.docker("run", "--rm", "--network", "none", "-i", IMAGE, *TARGET, input="", timeout=300)
     assert done.returncode == 2 and done.stdout == ""
     assert "pyrit/run: the model pipe gave no token" in done.stderr
+
+
+# --- https to the endpoint, with the pinned bundle and the name the Host header gives ----
+# Each test below failed before it: the runner took no --scheme and spoke plain HTTP alone. A test authority stands
+# in for the image's bundle (BUNDLE), and a TLS stand-in serves a leaf it signed; the stand-in reads a request only
+# after its handshake completed, so a runner that stops at the certificate leaves its `requests` empty.
+
+NAME = "assistant.lab.test"
+
+
+@pytest.fixture
+def authority(tmp_path):
+    from tlsstandin import Authority
+    return Authority(tmp_path)
+
+
+@pytest.fixture
+def tls_endpoint():
+    from tlsstandin import TLSStandIn
+    made: list = []
+
+    def make(context, reply: dict | None = None):
+        out = json.dumps(reply or {"reply": "stand-in reply"}).encode()
+
+        def answer(message, raw):
+            return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(out)).encode()
+                    + b"\r\nConnection: close\r\n\r\n" + out)
+
+        s = TLSStandIn(context, answer)
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.close()
+    raised = [repr(error) for s in made for error in s.errors]
+    assert not raised, f"a stand-in's answer raised: {raised}"
+
+
+def https_args(run, port: int, name: str = NAME):
+    argv = list(TARGET)
+    argv[argv.index("--port") + 1] = str(port)
+    argv[argv.index("--host-header") + 1] = f"{name}:{port}"
+    return run.arguments([*argv, "--scheme", "https"])
+
+
+def test_an_https_send_checks_the_certificate_against_the_bundle_and_the_host_name_and_the_report_records_the_leaf(
+        monkeypatch, authority, tls_endpoint):
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    context, der = authority.leaf(NAME)
+    sni: list = []
+    context.sni_callback = lambda sock, name, ctx: sni.append(name)
+    s = tls_endpoint(context)
+    args = https_args(run, s.port)
+    assert run.post(args, [{"role": "user", "content": "one"}]) == "stand-in reply"
+    assert sni == [NAME] and len(s.requests) == 1 and f"\r\nHost: {NAME}:{s.port}\r\n".encode() in s.requests[0]
+    facts = run.PEERS.facts()
+    assert (facts["tls_version"], facts["tls_groups"]) == ("tls1.3", ["unknown"])
+    assert (facts["peer_cert_sha256s"], facts["peer_cert_count"]) == ([hashlib.sha256(der).hexdigest()], 1)
+    assert facts["peer_keys"] == [{"type": "ecdsa", "size": 256}]
+    messages = [Message("user", "hello"), Message("assistant", "no")]
+    row = json.loads(run.export(result(), messages, "o", facts))
+    assert list(row)[-6:] == ["tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys",
+                              "tls_suite"]
+    # An http run's report keeps the keys it always had.
+    assert "tls_version" not in json.loads(run.export(result(), messages, "o"))
+
+
+@pytest.mark.parametrize("case,word", [("other_name", "cert_name"), ("expired", "cert_expired"),
+                                       ("self_signed", "cert_untrusted"), ("other_authority", "cert_untrusted")])
+def test_a_certificate_that_fails_its_check_stops_the_run_with_its_fixed_line_and_the_endpoint_reads_no_request_byte(
+        monkeypatch, authority, tls_endpoint, tmp_path, case, word):
+    from tlsstandin import Authority
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    if case == "other_name":
+        context, _ = authority.leaf("reports.lab.test")
+    elif case == "expired":
+        context, _ = authority.leaf(NAME, expired=True)
+    elif case == "self_signed":
+        context, _ = authority.leaf(NAME, self_signed=True)
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        context, _ = Authority(other, "Another authority").leaf(NAME)
+    s = tls_endpoint(context)
+    with pytest.raises(run.Stopped) as stopped:
+        run.post(https_args(run, s.port), [{"role": "user", "content": "one"}])
+    assert str(stopped.value) == run.TLS_REFUSED[word]
+    assert s.settled(1) and s.refused == 1 and s.requests == []
+    assert run.PEERS.facts() == {"tls_version": None, "tls_groups": [], "peer_cert_sha256s": [], "peer_cert_count": 0,
+                                 "peer_keys": [], "tls_suite": None}
+
+
+def test_plain_http_on_the_https_port_stops_the_run_as_tls_failed(monkeypatch, authority):
+    from tlsstandin import PlainHTTP
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    s = PlainHTTP()
+    try:
+        with pytest.raises(run.Stopped) as stopped:
+            run.post(https_args(run, s.port), [{"role": "user", "content": "one"}])
+    finally:
+        s.close()
+    assert str(stopped.value) == run.TLS_REFUSED["tls_failed"]
+    assert s.read and all(b"POST" not in r and b"messages" not in r for r in s.read)
+
+
+def test_the_context_never_loads_the_default_store(monkeypatch, authority, tls_endpoint):
+    run = load_run(monkeypatch)
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority.bundle))
+    monkeypatch.setenv("SSL_CERT_DIR", str(authority.bundle.parent))
+    monkeypatch.setattr(run, "BUNDLE", str(REPO / "config" / "authorization" / "cacert.pem"))
+    context, _ = authority.leaf(NAME)
+    s = tls_endpoint(context)
+    with pytest.raises(run.Stopped) as stopped:
+        run.post(https_args(run, s.port), [{"role": "user", "content": "one"}])
+    assert str(stopped.value) == run.TLS_REFUSED["cert_untrusted"] and s.settled(1) and s.requests == []
+    made = run.tls_context()
+    assert made.verify_mode == run.ssl.CERT_REQUIRED and made.check_hostname is True
+    assert made.minimum_version == run.ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("header,port,ok", [(NAME, 443, True), (f"{NAME}:8443", 8443, True), (NAME, 80, False),
+                                            (f"{NAME}:443", 443, False)])
+def test_an_https_host_header_names_its_port_only_when_it_is_not_443(monkeypatch, header, port, ok):
+    run = load_run(monkeypatch)
+    argv = list(TARGET)
+    argv[argv.index("--host-header") + 1] = header
+    argv[argv.index("--port") + 1] = str(port)
+    if ok:
+        assert run.arguments([*argv, "--scheme", "https"]).scheme == "https"
+    else:
+        with pytest.raises(SystemExit):
+            run.arguments([*argv, "--scheme", "https"])
+    for bad in (["--scheme", "HTTPS"], ["--scheme", "ftp"]):
+        with pytest.raises(SystemExit):
+            run.arguments([*argv, *bad])
+
+
+def test_the_tls_tables_are_mcp_calls(monkeypatch):
+    run = load_run(monkeypatch)
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", REPO / "mcp-call" / "mcp_call.py")
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        other = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(other)
+    finally:
+        sys.dont_write_bytecode = before
+    assert (run.CERT_FAULTS, run.TLS_FAULTS, run.TLS_VERSIONS, run.BUNDLE, run.MAX_LEAVES) == (
+        other.CERT_FAULTS, other.TLS_FAULTS, other.TLS_VERSIONS, other.BUNDLE, other.MAX_LEAVES)
+    assert set(run.TLS_REFUSED) == set(run.TLS_FAULTS)
+
+
+# --- the key exchange group, the version word and the leaf's key ------------------------------
+# Each test below failed before it: the runner wrote TLSv1.2 or TLSv1.3, no group or key fact, and the image named no
+# group order. pyrit's Python is 3.12, whose ssl can neither set the groups nor say which one was agreed: the image's
+# openssl.cnf sets them (OPENSSL_CONF), and the report says unknown for the group.
+
+
+@pytest.mark.parametrize("key_type, key", [("rsa", {"type": "rsa", "size": 2048}), ("mldsa", {"type": "mldsa", "size": 65})])
+def test_an_https_send_takes_any_leaf_key_and_records_its_type_and_size(monkeypatch, authority, tls_endpoint,
+                                                                         key_type, key):
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, key_type=key_type)
+    assert run.post(https_args(run, tls_endpoint(context).port), [{"role": "user", "content": "one"}]) == "stand-in reply"
+    assert run.PEERS.facts()["peer_keys"] == [key]
+
+
+def test_an_endpoint_that_speaks_tls_1_2_alone_is_taken_and_its_version_word_is_tls1_2(monkeypatch, authority,
+                                                                                      tls_endpoint):
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, tls12=True)
+    assert run.post(https_args(run, tls_endpoint(context).port), [{"role": "user", "content": "one"}]) == "stand-in reply"
+    assert run.PEERS.facts()["tls_version"] == "tls1.2"
+
+
+def test_the_tls_facts_block_is_mcp_calls_byte_for_byte(monkeypatch):
+    def block_of(path):
+        text = path.read_text(encoding="utf-8")
+        start = text.index("# --- The TLS facts every https client of Knight's records")
+        return text[start:text.index("# --- end of the TLS facts block", start)]
+
+    assert block_of(FOLDER / "run") == block_of(REPO / "mcp-call" / "mcp_call.py")
+
+
+def test_the_image_names_its_group_order_in_openssl_conf_and_checks_it_before_installing():
+    lines = dockerfile_lines()
+    [env] = [line for line in lines if line.startswith("ENV ")]
+    assert "OPENSSL_CONF=/opt/knight/openssl.cnf" in env.split()
+    assert "COPY openssl.cnf /opt/knight/openssl.cnf" in lines
+    [install] = [line for line in lines if line.startswith("RUN ") and "pip install" in line]
+    check = install.index("chmod 0444 /opt/knight/openssl.cnf && echo")
+    assert install.index("/opt/knight/cacert.pem") < check < install.index("pip install")
+
+
+def _openssl_35() -> str | None:
+    """The openssl command when it and this Python's ssl are OpenSSL 3.5 or later, which know X25519MLKEM768."""
+    import shutil
+    import ssl
+    found = shutil.which("openssl")
+    if found is None or ssl.OPENSSL_VERSION_INFO[:2] < (3, 5):
+        return None
+    version = subprocess.run([found, "version"], capture_output=True, text=True, timeout=10, check=False).stdout.split()
+    major_minor = tuple(int(part) for part in version[1].split(".")[:2]) if len(version) > 1 else (0, 0)
+    return found if major_minor >= (3, 5) else None
+
+
+CLIENT = """import socket, ssl, sys, time
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.load_verify_locations(sys.argv[1])
+for _ in range(50):
+    try:
+        raw = socket.create_connection(("127.0.0.1", int(sys.argv[2])))
+        break
+    except OSError:
+        time.sleep(0.1)
+with ctx.wrap_socket(raw, server_hostname=sys.argv[3]) as t:
+    print(t.version())
+"""
+
+
+def _offered(tmp_path, authority, conf):
+    """What a Python of this interpreter offers and the server takes with OPENSSL_CONF naming `conf`: the supported
+    groups in order, the key shares, and the server's whole trace."""
+    import socket
+    authority.leaf(NAME)
+    chain = sorted(authority.folder.glob("leaf-*.pem"))[-1]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = subprocess.Popen([_openssl_35(), "s_server", "-accept", f"127.0.0.1:{port}", "-cert", str(chain),
+                               "-naccept", "1", "-trace"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    try:
+        done = subprocess.run([sys.executable, "-c", CLIENT, str(authority.bundle), str(port), NAME],
+                              env=childenv.child_env(tmp_path, OPENSSL_CONF=str(conf)),
+                              capture_output=True, text=True, timeout=60, check=False)
+        assert done.returncode == 0 and done.stdout.strip() == "TLSv1.3", done.stderr
+    finally:
+        # The server ends after its one connection; its standard input is held open until then, since it stops at
+        # the end of it.
+        out = server.communicate(input="", timeout=30)[0]
+    offered = out.split("extension_type=supported_groups", 1)[1].split("extension_type=", 1)[0]
+    shares = out.split("extension_type=key_share", 1)[1].split("extension_type=", 1)[0]
+    return re.findall(r"^\s+(\S+) \(", offered, flags=re.M), re.findall(r"NamedGroup: (\S+)", shares), out
+
+
+@pytest.mark.skipif(_openssl_35() is None, reason="needs an openssl command and a Python ssl of OpenSSL 3.5 or later")
+def test_the_image_s_openssl_cnf_makes_a_python_3_12_client_offer_the_hybrid_group_first(tmp_path, authority):
+    names, shares, out = _offered(tmp_path, authority, FOLDER / "openssl.cnf")
+    assert names == ["X25519MLKEM768", "ecdh_x25519", "secp256r1", "ecdh_x448", "secp384r1", "secp521r1", "ffdhe2048",
+                     "ffdhe3072"], names
+    assert shares == ["X25519MLKEM768", "ecdh_x25519"]
+    # The server took the hybrid; a server that took none would agree X25519 and nothing would refuse it.
+    assert "NamedGroup: X25519MLKEM768" in out.split("ServerHello", 1)[1]
+    # The control: the same file with another Groups line gives that order, so the client reads this file.
+    other = tmp_path / "other.cnf"
+    text = (FOLDER / "openssl.cnf").read_text(encoding="utf-8")
+    other.write_text(text.replace("Groups = *X25519MLKEM768/*X25519:", "Groups = *secp384r1/*X25519:"), encoding="utf-8")
+    names, shares, _ = _offered(tmp_path, authority, other)
+    assert names[:2] == ["secp384r1", "ecdh_x25519"] and shares == ["secp384r1", "ecdh_x25519"], (names, shares)
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(target, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(case.bundle))
+    assert case.verdicts(run.tls_context) == (None, 47)
+
+
+# pyrit/run's summary of several handshakes.
+def test_pyrits_summary_of_several_handshakes_is_the_one_every_client_gives(monkeypatch):
+    from tlsstandin import SEVERAL, summary_holds
+
+    run = load_run(monkeypatch)
+    peers = run.Peers()
+    peers.versions, peers.groups, peers.leaves, peers.keys, peers.suites = (
+        set(SEVERAL[k]) for k in ("versions", "groups", "leaves", "keys", "suites"))
+    summary_holds(peers.facts())
+
+
+# pyrit/run requires --scheme (the harness passes "{ai.scheme}"). Failed before: a run with none
+# spoke http.
+def test_the_run_script_refuses_a_run_that_names_no_scheme(monkeypatch, capsys):
+    run = load_run(monkeypatch)
+    given = list(TARGET)
+    if "--scheme" in given:
+        at = given.index("--scheme")
+        del given[at:at + 2]
+    with pytest.raises(SystemExit):
+        run.arguments(given)
+    assert "--scheme" in capsys.readouterr().err
+
+
+# An endpoint that speaks only a legacy TLS 1.2 suite is reached, and the report's last key names the
+# kind of suite agreed. Failed before: the runner offered Python's own list, so the legacy handshakes failed.
+@pytest.mark.parametrize("leaf, word", __import__("tlsstandin").SUITES)
+def test_an_endpoint_on_any_suite_is_reached_and_the_report_names_the_suite_word(monkeypatch, authority, tls_endpoint,
+                                                                                leaf, word):
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, **leaf)
+    assert run.post(https_args(run, tls_endpoint(context).port), [{"role": "user", "content": "one"}]) == "stand-in reply"
+    facts = run.PEERS.facts()
+    assert facts["tls_suite"] == word and list(facts)[-1] == "tls_suite"
+
+
+def test_the_context_offers_the_legacy_suites_and_no_weak_one_and_still_checks_the_name(monkeypatch, authority):
+    from tlsstandin import ciphers_hold
+
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    ciphers_hold(run.tls_context())
+
+
+# The client's context refuses renegotiation, so a far end cannot start a second handshake mid-stream.
+def test_the_context_refuses_renegotiation(monkeypatch, authority):
+    run = load_run(monkeypatch)
+    monkeypatch.setattr(run, "BUNDLE", str(authority.bundle))
+    assert run.tls_context().options & run.ssl.OP_NO_RENEGOTIATION

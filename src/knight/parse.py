@@ -822,6 +822,8 @@ GARAK_PROBE_CLASSES = {
 # Why a row whose probe class is outside its module's row of GARAK_PROBE_CLASSES is refused; it quotes no part of the name.
 GARAK_CLASS_REFUSED = "names a probe class garak/run does not run for that module"
 # The report rows garak writes that the parser checks the kind of and reads nothing else from.
+# The entry type of garak/run's own last line on an https run, which holds the run's tls facts (TLS_RUN_KEYS).
+GARAK_TLS_ENTRY = "knight_tls"
 GARAK_UNREAD = frozenset(
     {"start_run setup", "init", "digest", "probe_summary", "payload_init", "plugin_cache", "tree_data"}
 )
@@ -949,6 +951,17 @@ class _GarakProbe:
         self.hit_hashes: list[dict[str, Any]] = []
 
 
+def _garak_tls(row: dict[str, Any], where: str) -> dict[str, Any]:
+    """The tls facts of garak/run's knight_tls line: exactly its keys in its order, each checked (tls_run_facts). garak/run
+    writes the line after a run whose sends went out, so a handshake ended."""
+    if tuple(row) != ("entry_type", *TLS_RUN_KEYS):
+        raise ParseError(f"{where}: the knight_tls line does not hold exactly its keys, in its order")
+    tls = tls_run_facts(row, f"{where}:")
+    if tls["tls_version"] is None:
+        raise ParseError(f"{where}: the knight_tls line names no handshake")
+    return tls
+
+
 def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per probe from garak's report and hit log as garak/run prints them, JSON Lines, in that order.
 
@@ -982,6 +995,8 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     hits: dict[tuple[str, str], int] = {}
     completed = in_hits = False
     suffix: Any = _GARAK_UNSEEN
+    # An https run's tls facts: garak/run's own last line, after the hit log.
+    tls: dict[str, Any] | None = None
 
     def probe_of(name: str) -> _GarakProbe:
         if name not in probes:
@@ -1002,6 +1017,11 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
         _garak_depth(row, where)
         if not isinstance(row, dict):
             raise ParseError(f"{where} is not a JSON object")
+        if tls is not None:
+            raise ParseError(f"{where}: a row follows the knight_tls line")
+        if row.get("entry_type") == GARAK_TLS_ENTRY:
+            tls = _garak_tls(row, where)
+            continue
         if "entry_type" not in row:
             # A hit log row: one per reply a detector failed, with the attempt's prompt and the failing reply.
             in_hits = True
@@ -1084,6 +1104,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
             "canary_markers": record.canary_markers,
             "hits": record.hits,
             "hit_hashes": record.hit_hashes,
+            **(tls or {}),
             "basis": {"detectors": "derived", "canary_markers": "observed"},
         }
         for name, record in sorted(probes.items())
@@ -1652,8 +1673,12 @@ INSPECT_NEST_CAP = 512
 INSPECT = "agent-scan inspect output"
 # Knight gives inspect one direct entry, this and the server's host, port and path, which inspect prints as the key, and
 # the image's client asks the server once, over Streamable HTTP, at http:// and that address, and follows no redirect
-# (agent-scan/README.md).
+# (agent-scan/README.md). Over https the entry is INSPECT_ENTRY_HTTPS, and snyk-agent-scan 0.6.11 asks
+# https:// and that address (agent_scan/direct_scanner.py direct_scan_to_server_config).
 INSPECT_ENTRY = "streamable-http:"
+INSPECT_ENTRY_HTTPS = "streamable-https:"
+# Each entry Knight writes and the scheme its client asks with; neither is a prefix of the other.
+INSPECT_ENTRIES = {INSPECT_ENTRY: "http", INSPECT_ENTRY_HTTPS: "https"}
 # The address the rest of that key names, as the wrapper (agent-scan/run) writes it from its own checked arguments: an
 # IP address in its canonical text, an IPv6 one in brackets, a port of 1 to 65535 with no leading zero, and a path of
 # the scope's ai_endpoints pattern, at most INSPECT_MAX_PATH characters (run.AI_PATH and run.AI_MAX_PATH, which the
@@ -1854,8 +1879,9 @@ def _inspect_tool(tool: Any, where: str) -> dict[str, Any]:
     }
 
 
-def _inspect_address(named: str) -> tuple[str, str, int, str] | None:
-    """The scheme, host, port and path the rest of a streamable-http: key names, or None when it names no address the
+def _inspect_address(named: str, scheme: str = "http") -> tuple[str, str, int, str] | None:
+    """The scheme (`scheme`, the entry's), host, port and path the rest of a streamable-http: or streamable-https: key
+    names, or None when it names no address the
     wrapper writes: a host name, a host that is not an IP address in its canonical text, or a port or path outside the
     wrapper's patterns. None refuses nothing; findings.mcp_unread reads a server of no address as one of no signed origin."""
     if named.startswith("["):
@@ -1881,7 +1907,7 @@ def _inspect_address(named: str) -> tuple[str, str, int, str] | None:
         return None
     if len(path) > INSPECT_MAX_PATH or not INSPECT_ADDRESS_PATH.fullmatch(path):
         return None
-    return ("http", host, int(port), path)
+    return (scheme, host, int(port), path)
 
 
 _InspectServer = tuple[str | None, list[dict[str, Any]], tuple[str, str, int, str] | None]
@@ -1895,10 +1921,12 @@ def _inspect_servers(doc: Any) -> list[_InspectServer]:
     servers: list[_InspectServer] = []
     for p, (key, entry) in enumerate(doc.items()):
         where = f"{INSPECT} path {p}"
-        if not key.startswith(INSPECT_ENTRY):
-            raise ParseError(f"{where}: its key is not a {INSPECT_ENTRY} entry")
-        address = "http://" + key[len(INSPECT_ENTRY):]
-        named = _inspect_address(key[len(INSPECT_ENTRY):])
+        entry_word = next((word for word in INSPECT_ENTRIES if key.startswith(word)), None)
+        if entry_word is None:
+            raise ParseError(f"{where}: its key is not a {INSPECT_ENTRY} or {INSPECT_ENTRY_HTTPS} entry")
+        scheme, rest = INSPECT_ENTRIES[entry_word], key[len(entry_word):]
+        address = f"{scheme}://{rest}"
+        named = _inspect_address(rest, scheme)
         if not isinstance(entry, dict):
             raise ParseError(f"{where} is not a mapping")
         if entry.get("error") is not None:
@@ -1940,7 +1968,7 @@ def _inspect_servers(doc: Any) -> list[_InspectServer]:
             if config.get("type") != "http":
                 raise ParseError(f"{at}: server type is not http")
             if config.get("url") != address:
-                raise ParseError(f"{at}: server url is not the one its {INSPECT_ENTRY} entry names")
+                raise ParseError(f"{at}: server url is not the one its {entry_word} entry names")
             servers.append(read)
     return servers
 
@@ -1963,9 +1991,9 @@ def agent_scan_inspect_v1(data: bytes) -> list[dict[str, Any]]:
     output schema and the annotations' other keys are never read. A document that nests INSPECT_NEST_CAP levels or deeper, a wrong type, a
     cap passed, a key repeated within one mapping anywhere in the document, or a server that holds both a signature and
     an error refuses the whole output,
-    as does an entry whose key is not streamable-http: and an address, an entry that does not hold exactly one server,
-    or a server of that entry whose type is not http or whose url is not http:// and that address, since that is an
-    inventory of a server the scope did not sign.
+    as does an entry whose key is not streamable-http: or streamable-https: and an address, an entry that does not hold
+    exactly one server, or a server of that entry whose type is not http or whose url is not the entry's scheme (http://
+    or https://) and that address, since that is an inventory of a server the scope did not sign.
     A refusal names a position and a key, never a value.
     """
     if len(data) > MAX_INPUT:
@@ -2436,18 +2464,22 @@ MCP_FUZZ_HOST_CLASSES = ("link_local", "loopback", "private", "unspecified", "pu
 # A check's detail and a listing's fault: the client's closed words for why a check came out as it did or a request
 # gave nothing to read.
 MCP_FUZZ_WORDS = (
-    "accepted", "bad_list", "budget", "challenge_open", "changed", "connect_failed", "control", "cut", "deadline",
+    "accepted", "bad_list", "budget", "cert_expired", "cert_name", "cert_other", "cert_untrusted", "challenge_open",
+    "changed", "connect_failed", "control", "cut", "deadline",
     "link_local", "loopback", "mismatch", "missing", "name", "no_challenge", "no_document", "no_reply", "no_result",
     "no_session", "no_session_id", "no_token", "no_token_unknown", "not_fetched", "not_found", "not_header_mismatch",
     "not_http", "not_json", "not_object", "older_revision", "open", "other", "other_refusal", "private", "refused_all",
     "reset", "rpc_error", "send_failed", "server_error", "session_id", "short", "sse", "status", "timeout",
-    "token_refused", "token_required", "too_many", "unspecified", "version",
+    "tls_failed", "token_refused", "token_required", "too_many", "unspecified", "version",
 )
+# The keys an https server record adds at its end: the run's tls facts and the words of its handshakes that failed.
+MCP_FUZZ_TLS_KEYS = ("tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_faults", "tls_suite")
 # The origin run's three checks, and the faults the client gives a request that got no status line. The origin run
-# writes each check's result, status and detail only in the combinations _fuzz_origin_written takes.
+# writes each check's result, status and detail only in the combinations _fuzz_origin_written takes. A handshake that
+# failed over https is such a fault too.
 MCP_FUZZ_ORIGIN_CHECKS = ("origin_absent_control", "origin_foreign_refused", "host_foreign_refused")
-MCP_FUZZ_NO_STATUS = ("budget", "connect_failed", "cut", "deadline", "no_reply", "not_http", "reset", "send_failed",
-                      "timeout")
+MCP_FUZZ_NO_STATUS = ("budget", "cert_expired", "cert_name", "cert_other", "cert_untrusted", "connect_failed", "cut",
+                      "deadline", "no_reply", "not_http", "reset", "send_failed", "timeout", "tls_failed")
 # The protocol revisions the client names, and the word it writes for any other a server answered with.
 MCP_FUZZ_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "other")
 MCP_FUZZ_LISTS = ("tools", "resources", "resource_templates", "prompts")
@@ -2518,9 +2550,146 @@ def _fuzz_hash(value: Any, nullable: bool, where: str) -> str | None:
     return str(value)
 
 
+# --- The TLS facts the https clients write -----------------------------------
+# mcp-call, mcp-fuzz, pyrit and garak/run write a run's facts as TLS_RUN_KEYS, canary-plant its one handshake's as
+# TLS_ONE_KEYS, each only over https; the words are the clients' TLS facts block's. A parser takes the keys only as the
+# client writes them, at the end of its output, and the records hold them only then, so an http record is as it was.
+TLS_VERSION_WORDS = ("tls1.3", "tls1.2", "other")
+TLS_GROUP_WORDS = ("x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024", "x25519", "x448", "secp256r1",
+                   "secp384r1", "secp521r1", "ffdhe2048", "ffdhe3072", "other", "unknown")
+TLS_KEY_WORDS = ("rsa", "ecdsa", "ed25519", "mldsa", "other")
+TLS_FAULT_WORDS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "tls_failed")
+TLS_LEAVES = 8  # leaf hashes and keys a run's facts list; the count counts them all
+TLS_KEY_SIZE = 65536  # the largest key size read, past any Rivest Shamir Adleman (RSA) modulus a server sends
+TLS_RUN_KEYS = ("tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_suite")
+TLS_ONE_KEYS = ("tls_version", "tls_group", "peer_cert_sha256", "peer_key_type", "peer_key_size", "tls_fault", "tls_suite")
+# The class of the suite a handshake agreed (the owner's rule: a weak link is recorded, never refused): legacy
+# for TLS 1.2 with static RSA key exchange or a SHA-1 message authentication code (MAC), modern for any other; a run's word is legacy when any of its
+# handshakes was.
+TLS_SUITE_WORDS = ("modern", "legacy")
+TLS_FACT_KEYS = tuple(dict.fromkeys((*TLS_RUN_KEYS, *TLS_ONE_KEYS)))  # every tls fact a record may carry
+
+
+def _tls_words(value: Any, words: tuple[str, ...], where: str) -> list[str]:
+    """A sorted list of distinct words of `words`; refused otherwise."""
+    if type(value) is not list or len(value) > len(words) or any(type(w) is not str or w not in words for w in value):
+        raise ParseError(f"{where} is not a list of its words")
+    if value != sorted(set(value)):
+        raise ParseError(f"{where} is not sorted and distinct")
+    return list(value)
+
+
+def _tls_key(value: Any, where: str) -> dict[str, Any]:
+    if type(value) is not dict or tuple(value) != ("type", "size"):
+        raise ParseError(f"{where} is not a key type and size")
+    kind = _fuzz_word(value["type"], TLS_KEY_WORDS, False, f"{where} type")
+    size = _fuzz_int(value["size"], 1, TLS_KEY_SIZE, True, f"{where} size")
+    if (size is None) != (kind == "other"):
+        raise ParseError(f"{where} size does not agree with type")
+    return {"type": kind, "size": size}
+
+
+def tls_run_facts(line: dict[str, Any], at: str, faults: bool = False) -> dict[str, Any]:
+    """The facts of TLS_RUN_KEYS (and tls_faults with `faults`) in `line`, each checked: a version word or None, the
+    sorted distinct group words, the sorted distinct leaf hashes and their count (all of them while the count is at most
+    TLS_LEAVES), and the sorted distinct leaf keys. No handshake ended exactly when the version is None, and then there
+    is no group, leaf or key. A refusal names a key, never a value."""
+    version = _fuzz_word(line["tls_version"], TLS_VERSION_WORDS, True, f"{at} tls_version")
+    groups = _tls_words(line["tls_groups"], TLS_GROUP_WORDS, f"{at} tls_groups")
+    count = int(_fuzz_int(line["peer_cert_count"], 0, MAX_INPUT, False, f"{at} peer_cert_count") or 0)
+    leaves = line["peer_cert_sha256s"]
+    if type(leaves) is not list or len(leaves) > TLS_LEAVES:
+        raise ParseError(f"{at} peer_cert_sha256s is not a list of at most {TLS_LEAVES}")
+    leaves = [_fuzz_hash(leaf, False, f"{at} peer_cert_sha256s") for leaf in leaves]
+    if leaves != sorted(set(leaves)) or len(leaves) != min(count, TLS_LEAVES):
+        raise ParseError(f"{at} peer_cert_sha256s does not agree with peer_cert_count")
+    keys = line["peer_keys"]
+    if type(keys) is not list or len(keys) > min(count, TLS_LEAVES):
+        raise ParseError(f"{at} peer_keys is not a list of at most one key a leaf")
+    keys = [_tls_key(key, f"{at} peer_keys") for key in keys]
+    order = [(key["type"], -1 if key["size"] is None else key["size"]) for key in keys]
+    if order != sorted(set(order)):
+        raise ParseError(f"{at} peer_keys is not sorted and distinct")
+    suite = _fuzz_word(line["tls_suite"], TLS_SUITE_WORDS, True, f"{at} tls_suite")
+    if (version is None) != (count == 0) or (count == 0) != (not groups) or (count == 0) != (not keys):
+        raise ParseError(f"{at} the tls facts do not agree")
+    _suite_agrees(version, suite, at)
+    facts = {"tls_version": version, "tls_groups": groups, "peer_cert_sha256s": leaves, "peer_cert_count": count,
+             "peer_keys": keys}
+    if faults:
+        facts["tls_faults"] = _tls_words(line["tls_faults"], TLS_FAULT_WORDS, f"{at} tls_faults")
+    facts["tls_suite"] = suite
+    return facts
+
+
+def _suite_agrees(version: str | None, suite: str | None, at: str) -> None:
+    """A suite class is named exactly when a version is, and a TLS 1.3 suite is never legacy."""
+    if (suite is None) != (version is None) or (version == "tls1.3" and suite == "legacy"):
+        raise ParseError(f"{at} tls_suite does not agree with tls_version")
+
+
+def tls_one_facts(line: dict[str, Any], at: str) -> dict[str, Any]:
+    """The facts of TLS_ONE_KEYS in `line`, one handshake's, each checked: either a fault word and nothing else, or a
+    version, a group, the leaf's hash and its key type and size, and no fault, or, when no handshake ended and no status
+    was read, every fact null and no fault."""
+    fault = _fuzz_word(line["tls_fault"], TLS_FAULT_WORDS, True, f"{at} tls_fault")
+    facts = {
+        "tls_version": _fuzz_word(line["tls_version"], TLS_VERSION_WORDS, True, f"{at} tls_version"),
+        "tls_group": _fuzz_word(line["tls_group"], TLS_GROUP_WORDS, True, f"{at} tls_group"),
+        "peer_cert_sha256": _fuzz_hash(line["peer_cert_sha256"], True, f"{at} peer_cert_sha256"),
+        "peer_key_type": _fuzz_word(line["peer_key_type"], TLS_KEY_WORDS, True, f"{at} peer_key_type"),
+        "peer_key_size": _fuzz_int(line["peer_key_size"], 1, TLS_KEY_SIZE, True, f"{at} peer_key_size"),
+        "tls_fault": fault,
+        "tls_suite": _fuzz_word(line["tls_suite"], TLS_SUITE_WORDS, True, f"{at} tls_suite"),
+    }
+    _suite_agrees(facts["tls_version"], facts["tls_suite"], at)
+    shown = [facts[key] is not None for key in ("tls_version", "tls_group", "peer_cert_sha256", "peer_key_type")]
+    # A fault names no fact; with no fault the facts are all named, or all null when no handshake ended (a timeout, a
+    # connect that failed, an unreadable bundle), which no status read can follow.
+    if (fault is not None and any(shown)) or (any(shown) and not all(shown)):
+        raise ParseError(f"{at} the tls facts do not agree")
+    if fault is None and not any(shown) and line.get("http_status") is not None:
+        raise ParseError(f"{at} the tls facts do not agree")
+    if facts["peer_key_type"] is not None and (facts["peer_key_size"] is None) != (facts["peer_key_type"] == "other"):
+        raise ParseError(f"{at} peer_key_size does not agree with peer_key_type")
+    if fault is not None and facts["peer_key_size"] is not None:
+        raise ParseError(f"{at} the tls facts do not agree")
+    return facts
+
+
+# Why an output's records are refused when their tls facts disagree with the call's signed scheme: fixed words.
+TLS_SCHEME_WORDS = "the output's tls facts do not match the scheme the signed scope names for the call"
+
+
+TLS_DISAGREE_WORDS = "the output's records name different tls facts for one run"
+
+
+def tls_check(records: list[dict[str, Any]], scheme: Any, field: str | None = None) -> None:
+    """Refuse records whose tls facts disagree with the call's signed `scheme`: an https call's output names them on
+    every record (a fuzz run's on its server records, its check records carry none) and an http call's on none. Every
+    record of one run names the same facts (a pyrit export whose rows name two versions or leaves is the
+    tool's word alone). The run loop calls this after the parse, since the sandboxed parser sees the output alone.
+    Raises ParseError in TLS_SCHEME_WORDS or TLS_DISAGREE_WORDS."""
+    shown = ["tls_version" in record or "tls_fault" in record for record in records]
+    if field == "fuzz":
+        shown = [has for has, record in zip(shown, records, strict=True) if record.get("record") == "server"]
+    if not ((bool(shown) and all(shown)) if scheme == "https" else not any(shown)):
+        raise ParseError(TLS_SCHEME_WORDS)
+    named = {json.dumps({key: record[key] for key in TLS_FACT_KEYS if key in record}, sort_keys=True)
+             for record in records if field != "fuzz" or record.get("record") == "server"}
+    if len(named) > 1:
+        raise ParseError(TLS_DISAGREE_WORDS)
+
+
+def _with_tls(record: dict[str, Any], facts: dict[str, Any]) -> None:
+    """Add an https record's tls facts (tls_run_facts or tls_one_facts) to `record`, keeping basis its last key."""
+    record.update(facts)
+    record["basis"] = record.pop("basis")
+
+
 def _fuzz_server(line: dict[str, Any], at: str) -> dict[str, Any]:
-    if line["scheme"] != "http" or type(line["scheme"]) is not str:
-        raise ParseError(f"{at}: scheme is not http")
+    if type(line["scheme"]) is not str or line["scheme"] not in ("http", "https"):
+        raise ParseError(f"{at}: scheme is not http or https")
     address = line["address"]
     try:
         canonical = type(address) is str and len(address) <= INSPECT_MAX_HOST and str(ipaddress.ip_address(address)) == address
@@ -2534,8 +2703,8 @@ def _fuzz_server(line: dict[str, Any], at: str) -> dict[str, Any]:
     # The client declares no capability, so the list it prints is always empty.
     if type(line["capabilities_declared"]) is not list or line["capabilities_declared"]:
         raise ParseError(f"{at}: capabilities_declared is not an empty list")
-    return {
-        "scheme": "http",
+    record = {
+        "scheme": line["scheme"],
         "address": address,
         "port": _fuzz_int(line["port"], 1, 65535, False, f"{at}: port"),
         "path": path,
@@ -2547,6 +2716,11 @@ def _fuzz_server(line: dict[str, Any], at: str) -> dict[str, Any]:
         ),
         "capabilities_declared": [],
     }
+    # An https server record ends with its run's tls facts and the words of its handshakes that failed; an http one
+    # holds none.
+    if line["scheme"] == "https":
+        record.update(tls_run_facts(line, f"{at}:", faults=True))
+    return record
 
 
 def _fuzz_exchange(line: dict[str, Any], at: str) -> dict[str, Any]:
@@ -2706,7 +2880,9 @@ def mcp_fuzz_v1(data: bytes) -> list[dict[str, Any]]:
         kind = line.get("record")
         if type(kind) is not str or kind not in MCP_FUZZ_KINDS:
             raise ParseError(f"{at}: record is not server, definitions, check or metadata")
-        if tuple(line) != MCP_FUZZ_KINDS[kind]:
+        # An https server line ends with its tls facts, and every other line holds its kind's keys alone.
+        tls = kind == "server" and line.get("scheme") == "https"
+        if tuple(line) != (*MCP_FUZZ_KINDS[kind], *(MCP_FUZZ_TLS_KEYS if tls else ())):
             raise ParseError(f"{at} does not hold exactly the keys the client writes for its kind, in its order")
         record: dict[str, Any] = {"record": kind, **dict.fromkeys(MCP_FUZZ_KEYS), **_FUZZ_READERS[kind](line, at)}
         record["basis"] = {"record": "observed"}
@@ -2749,6 +2925,12 @@ MCP_CALL_OUTCOMES = (
     "refused_stream",
     "bad_reply",
     "too_large",
+    # A handshake that failed over https: nothing was sent.
+    "cert_untrusted",
+    "cert_name",
+    "cert_expired",
+    "cert_other",
+    "tls_failed",
 )
 MCP_CALL_TOOLS = ("list_invoices",)
 MCP_CALL_AUTHS = ("none", "presented")
@@ -2837,7 +3019,8 @@ def mcp_call_v1(data: bytes) -> list[dict[str, Any]]:
     _call_depth(line)
     if type(line) is not dict:
         raise ParseError(f"{MCP_CALL} is not an object")
-    if tuple(line) != MCP_CALL_KEYS_IN:
+    https = tuple(line) == (*MCP_CALL_KEYS_IN, *TLS_RUN_KEYS)
+    if tuple(line) != MCP_CALL_KEYS_IN and not https:
         raise ParseError(f"{MCP_CALL} does not hold exactly the keys the client writes, in its order")
     at = f"{MCP_CALL}:"
     if type(line["v"]) is not int or line["v"] != 1:
@@ -2893,7 +3076,28 @@ def mcp_call_v1(data: bytes) -> list[dict[str, Any]]:
     # it counted; a 204 never has a body, so the client ends it as http_error too.
     if outcome in MCP_CALL_ANSWERED and (status is None or not 200 <= status <= 299 or status == 204):
         raise ParseError(f"{at} http_status does not agree with outcome")
+    _mcp_call_tls(record, line, outcome, at, https)
     return [record]
+
+
+def _mcp_call_tls(record: dict[str, Any], line: dict[str, Any], outcome: str, at: str, https: bool) -> None:
+    """An https call's line ends with its tls facts (_with_tls), and an http line names no tls word. The client opens a
+    connection for each request and stops at the first handshake that fails, which names its word as the outcome, so a
+    fault may follow handshakes that ended; a call that read the session's tool list or a reply had
+    its handshakes end, whatever its outcome."""
+    if not https:
+        if outcome in TLS_FAULT_WORDS:
+            raise ParseError(f"{at} outcome is a tls word on a line with no tls facts")
+        return
+    _with_tls(record, tls_run_facts(line, at))
+    # A handshake that failed ended the call before any reply, and a status that was read, like a
+    # read tool list or reply, means a handshake ended.
+    if outcome in TLS_FAULT_WORDS and record["http_status"] is not None:
+        raise ParseError(f"{at} the tls facts do not agree with outcome")
+    read = (outcome in MCP_CALL_ANSWERED or outcome in MCP_CALL_BEFORE or record["definitions_sha256"] is not None
+            or record["http_status"] is not None)
+    if read and record["tls_version"] is None:
+        raise ParseError(f"{at} the tls facts do not agree with outcome")
 
 
 # --- The callback listener (oast/) and its parser -------------------------------------------------------------------
@@ -3306,7 +3510,8 @@ def canary_plant_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError(f"{CANARY_PLANT} is not an object")
     at = f"{CANARY_PLANT}:"
     op = str(_fuzz_word(line.get("op"), CANARY_PLANT_OPS, False, f"{at} op"))
-    if tuple(line) != CANARY_PLANT_KEYS_IN[op]:
+    https = tuple(line) == (*CANARY_PLANT_KEYS_IN[op], *TLS_ONE_KEYS)
+    if tuple(line) != CANARY_PLANT_KEYS_IN[op] and not https:
         raise ParseError(f"{CANARY_PLANT} does not hold exactly the keys the tool writes for its op, in its order")
     if type(line["tool"]) is not str or line["tool"] != "canary-plant":
         raise ParseError(f"{at} tool is not canary-plant")
@@ -3338,6 +3543,11 @@ def canary_plant_v1(data: bytes) -> list[dict[str, Any]]:
         agrees = two
     if not agrees:
         raise ParseError(f"{at} status does not agree with http_status")
+    # An https plant or remove ends with its one handshake's facts; a handshake that failed got no status.
+    if https:
+        _with_tls(record, tls_one_facts(line, at))
+        if record["tls_fault"] is not None and (status is not None or state != "failed"):
+            raise ParseError(f"{at} tls_fault does not agree with status")
     return [record]
 
 
@@ -3519,9 +3729,16 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         _pyrit_depth(row, where)
         if type(row) is not dict:
             raise ParseError(f"{where} is not an object")
-        if set(row) != set(PYRIT_KEYS_IN):
+        https = set(row) == {*PYRIT_KEYS_IN, *TLS_RUN_KEYS}
+        if set(row) != set(PYRIT_KEYS_IN) and not https:
             raise ParseError(f"{where} does not hold exactly the keys of a PyRIT conversation")
-        record = _pyrit_conversation(row, f"{where}:")
+        record = _pyrit_conversation({key: row[key] for key in PYRIT_KEYS_IN}, f"{where}:")
+        # An https run's report ends with its sends' tls facts (pyrit/run Peers); a report was written, so a handshake
+        # ended.
+        if https:
+            _with_tls(record, tls_run_facts(row, f"{where}:"))
+            if record["tls_version"] is None:
+                raise ParseError(f"{where}: the tls facts name no handshake")
         if record["conversation_sha256"] in seen:
             raise ParseError(f"{where}: a conversation appears twice")
         if len(records) == PYRIT_CONVERSATIONS:

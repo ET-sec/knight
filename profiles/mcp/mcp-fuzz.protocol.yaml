@@ -47,7 +47,7 @@ inputs:
   run: {type: enum, values: [protocol], default: protocol}
   port: {type: port}
 argv_by_profile:
-  protocol: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, protocol]
+  protocol: [mcp-fuzz, --scheme, "{mcp.scheme}", --server-name, "{mcp.server_name}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, protocol]
 forbidden_flags: []
 capabilities: []
 parser: mcp_fuzz_v1

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import socket
+import ssl
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from ipaddress import ip_address, ip_network
@@ -41,6 +42,43 @@ logger = logging.getLogger(__name__)
 _BLOCKED_MCP_NETWORKS = tuple(
     ip_network(network) for network in ("169.254.0.0/16", "fe80::/10", "fd00:ec2::254/128", "100.100.100.200/32")
 )
+
+
+# Knight: an https server's certificate is checked against the image's pinned bundle alone, never the
+# machine's store or certifi, and against the scope entry's target, which the run script hands over in
+# KNIGHT_SERVER_NAME and this client sends as Server Name Indication and in the Host header, while the connection goes
+# to the address in the URL. TLS 1.2 at least; the image's openssl.cnf offers the hybrid X25519MLKEM768 first.
+KNIGHT_BUNDLE = "/opt/knight/cacert.pem"
+KNIGHT_SERVER_NAME_ENV = "KNIGHT_SERVER_NAME"
+KNIGHT_NO_NAME = "the run gave no server name, so no https connection is made"
+KNIGHT_NOT_HTTPS = "the run is https, so no request is made in clear"
+
+
+def _knight_tls_context() -> ssl.SSLContext:
+    """The one TLS context of a remote server: KNIGHT_BUNDLE alone, TLS 1.2 at least, the certificate and its name both
+    checked. Raises RuntimeError when either check is off, which no code here does."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=KNIGHT_BUNDLE)
+    if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
+        raise RuntimeError("the TLS context must check the certificate and its name")
+    return context
+
+
+async def _knight_server_name(request: httpx.Request) -> None:
+    """Over https, check the certificate against the server name and send it as the Host header; a request with no name
+    is refused before it connects. The run sets the name on an https run alone, so a request in clear while it is set
+    is refused before it connects too, whatever the scanner made of its entry."""
+    name = os.environ.get(KNIGHT_SERVER_NAME_ENV)
+    if request.url.scheme != "https":
+        if name:
+            raise httpx.ConnectError(KNIGHT_NOT_HTTPS, request=request)
+        return
+    if not name:
+        raise httpx.ConnectError(KNIGHT_NO_NAME, request=request)
+    request.extensions["sni_hostname"] = name
+    named = f"[{name}]" if ":" in name else name
+    request.headers["Host"] = named if request.url.port in (None, 443) else f"{named}:{request.url.port}"
 
 
 class UnsafeMCPDestination(httpx.ConnectError):
@@ -138,7 +176,8 @@ def _create_mcp_http_client_without_redirects(
         auth=auth,
         follow_redirects=False,
         max_redirects=0,
-        event_hooks={"request": [_guard_mcp_destination]},
+        verify=_knight_tls_context(),
+        event_hooks={"request": [_guard_mcp_destination, _knight_server_name]},
         headers=headers,
         timeout=timeout,
     )

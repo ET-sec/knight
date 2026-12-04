@@ -534,7 +534,7 @@ def controls_call(where: egress_live.Lab, address: str, marker: str, foreign: st
     deadline = datetime.now(UTC) + timedelta(minutes=10)
     until = deadline + timedelta(seconds=120)
     spec = egress.Spec(host=lab.TLS_HOST, address=address, port=PORT, max_exchanges=4, max_log_bytes=1 << 20,
-                       max_body=0, max_reply=1 << 16, until=int(until.timestamp()))
+                       max_body=0, max_reply=1 << 16, until=int(until.timestamp()), scheme="https")
     launch = egress.Launch(spec, egress.issue(where.engagement, call, lab.TLS_HOST, until), lab.trust(), where.egress_image)
     program = CONTROLS
     for slot, value in {"@ADDRESS@": repr(address), "@PORT@": str(PORT), "@SECONDS@": str(egress_live.DIAL_SECONDS),

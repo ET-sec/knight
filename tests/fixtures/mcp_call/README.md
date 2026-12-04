@@ -29,3 +29,7 @@ token.
   changed definitions.
 - `call-token-rpc-error.json`: a `call_token` call whose `tools/call` the
   server answered with a JSON-RPC error.
+
+Added for https: `call-https-ok.json` is `call-ok.json` over https, ending with the run's tls facts (two leaves,
+one key of a type the client names `other`); `call-https-cert-name.json` is a call refused at the certificate, outcome
+`cert_name`, whose tls facts name no handshake.

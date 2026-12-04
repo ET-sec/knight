@@ -1395,6 +1395,680 @@ def check_authority_tls(errors: list[str]) -> None:
                               "build the context with trust.context (07 NET-03)")
 
 
+# The image folders whose client may speak https to a target: each ships config/authorization's cacert.pem, byte for
+# byte the bundle trust.PINNED names, copies it to TOOL_BUNDLE with TOOL_BUNDLE_COPY, makes it read only and checks it
+# at build (_tool_bundle_check) and builds its TLS context from that file alone. The copy names no mode: BuildKit gives
+# the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
+# image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
+# (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
+TOOL_TRUST_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit")
+TOOL_BUNDLE = "/opt/knight/cacert.pem"
+TOOL_BUNDLE_COPY = f"COPY cacert.pem {TOOL_BUNDLE}"
+# What turns a certificate check off, by name: a verify mode that checks nothing or not always (the ssl module's two
+# and pyOpenSSL's VERIFY_NONE), and a browser switch that ignores certificate errors. An assignment to check_hostname or
+# verify_mode, and verify=False, are refused too.
+TOOL_TLS_OFF = ("CERT_NONE", "CERT_OPTIONAL", "VERIFY_NONE")
+TOOL_BROWSER_OFF = ("--ignore-certificate-errors", "ignoreHTTPSErrors")
+# Names a tool folder never refers to, called or not: the unverified context and the module default it
+# replaces, the standard library's own context maker, which takes a verify mode, certifi's store, a folder of
+# certificates in place of the pinned bundle, and __setattr__, which writes an attribute setattr's rules would not see.
+TOOL_TRUST_NAMES = ("_create_unverified_context", "_create_default_https_context", "_create_stdlib_context", "certifi",
+                    "capath", "__setattr__", "__new__", "__set__", "fset")
+# Keywords a tool folder never passes: a folder of certificates, a verify mode, certificates given inline beside the
+# bundle, and urllib3's switch for the name check.
+TOOL_TRUST_KEYWORDS = ("capath", "cert_reqs", "cadata", "assert_hostname")
+# Calls that run code or import a module named at run time, so the check could not read what they reach. A
+# string literal is read: code as Python under every rule here, a module name as an import. Any other argument, and
+# any use of these names but a call, is refused.
+TOOL_DYNAMIC_CALLS = ("exec", "eval", "import_module", "__import__")
+# Names a tool folder never imports under another name, since a call through the alias would pass every rule held to
+# the name.
+TOOL_NO_ALIAS = ("SSLContext", "import_module")
+# Names setattr, getattr and delattr may not take as a literal: each would reach a call or an attribute the rules above
+# hold by its name.
+TOOL_HELD_ATTRIBUTES = (*TOOL_TLS_OFF, *TOOL_TRUST_NAMES, *TOOL_DYNAMIC_CALLS, *DEFAULT_TRUST_CALLS, "check_hostname",
+                        "verify_mode", "SSLContext", "load_verify_locations")
+# Settings that point a client at another trust store or send it through a proxy, which no file of a tool folder
+# names in any case, as a whole word, in any file. A client library reads each from the environment, so a
+# file that names one could set it, or read it back, and move the client off the pinned bundle or the direct route.
+TOOL_SETTING_NAMES = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "HTTP_PROXY", "HTTPS_PROXY",
+                      "ALL_PROXY", "NO_PROXY", "FTP_PROXY")
+TOOL_SETTING_WORD = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(TOOL_SETTING_NAMES) + r")(?![A-Za-z0-9_])",
+                               re.IGNORECASE)
+# The image folders whose Python (3.12) cannot set the key exchange groups: each ships
+# openssl.cnf, TOOL_GROUP_CONF_SHA256 byte for byte, whose Groups line is the TLS facts block's GROUP_ORDER, names it in
+# OPENSSL_CONF, and checks it at build as it checks the bundle, so its client offers the hybrid X25519MLKEM768 first.
+TOOL_GROUP_CONF_FOLDERS = ("agent-scan", "garak", "pyrit")
+TOOL_GROUP_CONF = "/opt/knight/openssl.cnf"
+TOOL_GROUP_CONF_SHA256 = "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84"
+TOOL_GROUP_CONF_COPY = f"COPY openssl.cnf {TOOL_GROUP_CONF}"
+TOOL_GROUP_CONF_CHECK = (f'chmod 0444 {TOOL_GROUP_CONF} && echo "{TOOL_GROUP_CONF_SHA256}  {TOOL_GROUP_CONF}" '
+                         "| /usr/bin/sha256sum -c -")
+# The client whose TLS facts block holds GROUP_ORDER, the order every other client and openssl.cnf offer.
+GROUP_ORDER_SOURCE = "mcp-call/mcp_call.py"
+
+
+def _tool_bundle_check(pin: str) -> str:
+    """The Dockerfile words that make the copied bundle read only and check it at build: the build fails when its
+    SHA-256 is not `pin`."""
+    return f'chmod 0444 {TOOL_BUNDLE} && echo "{pin}  {TOOL_BUNDLE}" | /usr/bin/sha256sum -c -'
+
+
+DockerLine = tuple[int, str, tuple[tuple[int, int], ...]]
+
+
+def _dockerfile_lines(text: str) -> list[DockerLine]:
+    """A Dockerfile's instructions as BuildKit reads them: each as the number of its first line, its text,
+    and where each of its lines starts in that text (_docker_line_at). Continuations are joined by the escape character
+    a parser directive names, else the backslash; a comment line and an empty line are dropped, inside a continuation
+    too; the body of a heredoc a RUN, COPY or ADD opens is kept after its instruction, each line after a newline, and is
+    never read as an instruction."""
+    lines = text.splitlines()
+    escape = "\\"
+    for line in lines:
+        directive = re.fullmatch(r"#\s*([A-Za-z]+)\s*=\s*(\S*)\s*", line)
+        if directive is None:
+            break
+        if directive[1].lower() == "escape" and directive[2] in ("\\", "`"):
+            escape = directive[2]
+    found: list[DockerLine] = []
+    n = 0
+    while n < len(lines):
+        if not lines[n].strip() or lines[n].lstrip().startswith("#"):
+            n += 1
+            continue
+        first, size = n + 1, 0
+        pieces: list[tuple[int, int, str]] = []
+        while n < len(lines):
+            line = lines[n]
+            n += 1
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            end = re.search(re.escape(escape) + r"[ \t]*$", line)
+            piece = line[:end.start()] if end else line
+            pieces.append((size, n, piece))
+            size += len(piece)
+            if end is None:
+                break
+        head = "".join(piece for _, _, piece in pieces).split()
+        if head and head[0].upper() in ("RUN", "COPY", "ADD"):
+            for dash, _, word in re.findall(r"<<(-?)([\"']?)([A-Za-z_][A-Za-z0-9_]*)\2", " ".join(head)):
+                while n < len(lines):
+                    body = lines[n]
+                    n += 1
+                    pieces.append((size, n, "\n" + body))
+                    size += len(body) + 1
+                    if (body.lstrip("\t") if dash else body) == word:
+                        break
+        found.append((first, "".join(piece for _, _, piece in pieces), tuple((at, line) for at, line, _ in pieces)))
+    return found
+
+
+def _docker_line_at(instruction: DockerLine, offset: int) -> int:
+    """The Dockerfile line that holds the character at `offset` of an instruction's text."""
+    return [line for at, line in instruction[2] if at <= offset][-1]
+
+
+def _docker_words(instruction: DockerLine) -> tuple[str, list[str], list[str]]:
+    """An instruction's name in capitals, its -- flags, and its arguments, from its text before any heredoc body: a JSON
+    array read as one, any other form split on white space."""
+    head = instruction[1].split("\n", 1)[0].strip()
+    words = head.split()
+    flags: list[str] = []
+    rest = head[len(words[0]):].lstrip() if words else ""
+    while rest.startswith("--"):
+        flag, rest = (rest.split(None, 1) + [""])[:2]
+        flags.append(flag)
+    if rest.startswith("["):
+        try:
+            array = json.loads(rest)
+        except ValueError:
+            array = None
+        if isinstance(array, list) and all(isinstance(word, str) for word in array):
+            return words[0].upper(), flags, array
+    return (words[0].upper() if words else ""), flags, rest.split()
+
+
+def _first_copy_mode(instructions: list[DockerLine]) -> tuple[int, str] | None:
+    """The line and --chmod mode of a Dockerfile's first COPY into /opt/knight; None when it sets none or there is no
+    such COPY. A mode that is not octal digits reads as 0000, so it is refused."""
+    for instruction in instructions:
+        name, flags, args = _docker_words(instruction)
+        if name == "COPY" and args and args[-1].startswith("/opt/knight"):
+            modes = [flag.split("=", 1)[1] for flag in flags if flag.startswith("--chmod=")]
+            if not modes:
+                return None
+            return instruction[0], modes[0] if re.fullmatch(r"[0-7]{3,4}", modes[0]) else "0000"
+    return None
+
+
+def _under_opt_knight(path: str | None) -> bool:
+    """Whether an image path is /opt/knight or under it; None, a path the check cannot resolve, counts as under."""
+    return path is None or path == "/opt/knight" or path.startswith("/opt/knight/")
+
+
+def _dockerfile_writes(folder: str, instructions: list[DockerLine]) -> list[str]:
+    """The errors of a Dockerfile's writes that could put a file beside or over the bundle: a COPY, ADD or
+    RUN with a relative destination while WORKDIR is /opt/knight or under it, and a COPY or ADD into /opt/knight of a
+    folder or a pattern. A WORKDIR with a variable, or relative to one, cannot be resolved and counts as under
+    /opt/knight; FROM starts at / or at the WORKDIR its named stage left. A source from the build context is a file when
+    it is a tracked file of the folder; one from another stage or a URL is a file when its last part has an extension.
+    ADD is refused anywhere, since it fetches and unpacks, and a COPY into /opt/knight of a source named
+    cacert.pem or openssl.cnf is refused unless it is one of the two named copy lines, so no other file takes the
+    bundle's or the group order's place."""
+    tracked_here = {path.relative_to(ROOT / folder).as_posix() for path in _tool_tree(folder)}
+    errors: list[str] = []
+    workdir: str | None = "/"
+    stages: dict[str, str | None] = {}
+    stage = ""
+    for instruction in instructions:
+        name, flags, args = _docker_words(instruction)
+        where = f"{folder}/Dockerfile:{instruction[0]}"
+        if name == "FROM" and args:
+            workdir = stages.get(args[0].lower(), "/")
+            stage = args[2].lower() if len(args) > 2 and args[1].upper() == "AS" else ""
+        elif name == "WORKDIR" and args:
+            path = " ".join(args)
+            workdir = (None if "$" in path or (workdir is None and not path.startswith("/"))
+                       else posixpath.normpath(posixpath.join(workdir or "/", path)))
+        elif name in ("COPY", "ADD", "RUN") and _under_opt_knight(workdir) and (
+                name == "RUN" or (args and not args[-1].startswith("/"))):
+            shown = workdir if workdir is not None else "with a path the check cannot resolve"
+            errors.append(f"{where}: {name} under WORKDIR {shown} can write beside the bundle by a relative path; set "
+                          "WORKDIR outside /opt/knight first")
+        if name == "ADD":
+            errors.append(f"{where}: ADD can fetch a file or unpack an archive into the image; a tool folder copies "
+                          "each file by name with COPY")
+        if name in ("COPY", "ADD") and len(args) > 1:
+            dest = args[-1]
+            resolved = (None if "$" in dest or (workdir is None and not dest.startswith("/"))
+                        else posixpath.normpath(posixpath.join(workdir or "/", dest)))
+            if _under_opt_knight(resolved):
+                elsewhere = any(flag.startswith("--from=") for flag in flags)
+                for source in args[:-1]:
+                    if source.startswith("<<"):
+                        continue
+                    if (source.rstrip("/").rsplit("/", 1)[-1] in ("cacert.pem", "openssl.cnf")
+                            and instruction[1].strip() not in (TOOL_BUNDLE_COPY, TOOL_GROUP_CONF_COPY)):
+                        errors.append(f"{where}: copies {source} into {dest}, a file named as the bundle or the group "
+                                      "order; only the two named copy lines may copy one")
+                    if elsewhere or "://" in source:
+                        last = source.rstrip("/").rsplit("/", 1)[-1]
+                        whole = source.endswith("/") or "." not in last.strip(".")
+                    else:
+                        whole = posixpath.normpath(source).lstrip("/") not in tracked_here
+                    if whole or any(mark in source for mark in "*?["):
+                        errors.append(f"{where}: copies {source}, a folder or a pattern, into {dest}, so another file "
+                                      "could land over the bundle; copy each file by name")
+        if stage:
+            stages[stage] = workdir
+    return errors
+
+
+def _tool_tree(folder: str) -> list[Path]:
+    """Every tracked file of an image folder, in its subfolders too, sorted."""
+    return [ROOT / name for name in tracked.files(ROOT) if name.startswith(f"{folder}/")]
+
+
+def _python_sources(folder: str) -> list[Path]:
+    """The tracked Python files of an image folder and its subfolders: each *.py, and each file whose first line runs
+    Python."""
+    found = []
+    for path in _tool_tree(folder):
+        first = path.read_bytes()[:128].split(b"\n", 1)[0]
+        if path.suffix == ".py" or (path.suffix == "" and first.startswith(b"#!") and b"python" in first):
+            found.append(path)
+    return found
+
+
+def _bindings(scope: ast.AST, name: str) -> list[ast.AST]:
+    """What binds `name` in `scope`, a module or a function, its nested functions and classes left out: the value of an
+    assignment to the name alone, a def of it as itself, a from-import of it as an ImportFrom of that one name, and
+    anything else that binds it (a parameter, a loop, unpacking, with or except target, a plain import, a global or
+    nonlocal statement) as an ast.Pass, which no rule takes."""
+    found: list[ast.AST] = []
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        a = scope.args
+        if any(arg.arg == name for arg in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if arg is not None):
+            found.append(ast.copy_location(ast.Pass(), scope))
+    body = getattr(scope, "body", [])
+    stack: list[ast.AST] = list(body) if isinstance(body, list) else [body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                found.append(node)
+            stack.extend(node.decorator_list)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name) and target.id == name and node.value is not None:
+                    found.append(node.value)
+                elif any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(target)) and node.value is not None:
+                    found.append(ast.copy_location(ast.Pass(), node))
+            if node.value is not None:
+                stack.append(node.value)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if (alias.asname or alias.name.split(".")[0]) == name:
+                    found.append(ast.copy_location(ast.ImportFrom(module=node.module, names=[alias], level=node.level)
+                                                   if isinstance(node, ast.ImportFrom) else ast.Pass(), node))
+            continue
+        bound = ((isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
+                 or (isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load))
+                 or (isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == name)
+                 or (isinstance(node, ast.MatchMapping) and node.rest == name))
+        if bound:
+            found.append(ast.copy_location(ast.Pass(), node))
+        stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _bindings_at(use: ast.Name, parents: dict[ast.AST, ast.AST]) -> list[ast.AST]:
+    """What binds the name `use` reads, as _bindings gives it, in the nearest function around it that binds the name, or
+    else at module level; empty when nothing does. A global or nonlocal statement of the name anywhere in the file
+    makes it an ast.Pass, since a function could then write it."""
+    scopes: list[ast.AST] = []
+    node: ast.AST = use
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scopes.append(node)
+    scopes.append(node)
+    if any(isinstance(n, (ast.Global, ast.Nonlocal)) and use.id in n.names for n in ast.walk(node)):
+        return [ast.copy_location(ast.Pass(), use)]
+    for scope in scopes:
+        found = _bindings(scope, use.id)
+        if found:
+            return found
+    return []
+
+
+def _client_protocol(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether an SSLContext call takes PROTOCOL_TLS_CLIENT and nothing else: as ssl.PROTOCOL_TLS_CLIENT, or as the bare
+    name where only `from ssl import PROTOCOL_TLS_CLIENT` binds it. Any other protocol makes a context that
+    checks no certificate unless told to."""
+    given = [*call.args, *(w.value for w in call.keywords)]
+    if len(given) != 1 or any(w.arg != "protocol" for w in call.keywords):
+        return False
+    value = given[0]
+    if isinstance(value, ast.Attribute):
+        return value.attr == "PROTOCOL_TLS_CLIENT" and isinstance(value.value, ast.Name) and value.value.id == "ssl"
+    if not (isinstance(value, ast.Name) and value.id == "PROTOCOL_TLS_CLIENT"):
+        return False
+    bound = _bindings_at(value, parents)
+    return bool(bound) and all(isinstance(b, ast.ImportFrom) and b.module == "ssl" and b.level == 0
+                               and b.names[0].name == "PROTOCOL_TLS_CLIENT" for b in bound)
+
+
+def _bundle_path(value: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether `value` is TOOL_BUNDLE: the literal, or a name every binding of which, where it is read, is that
+    literal."""
+    if isinstance(value, ast.Constant):
+        return value.value == TOOL_BUNDLE
+    bound = _bindings_at(value, parents) if isinstance(value, ast.Name) else []
+    return bool(bound) and all(isinstance(b, ast.Constant) and b.value == TOOL_BUNDLE for b in bound)
+
+
+def _loads_bundle(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether a load_verify_locations call loads TOOL_BUNDLE and nothing else."""
+    given = [*call.args, *(w.value for w in call.keywords)]
+    return (len(given) == 1 and all(w.arg == "cafile" for w in call.keywords)
+            and _bundle_path(given[0], parents))
+
+
+def _called(call: ast.Call) -> str | None:
+    """The name a call calls, by its last word."""
+    func = call.func
+    return func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+
+
+def _pinned_factory(call: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether `call` calls, by its bare name, a function of the same file, and nothing else binds that name, whose body
+    makes every SSLContext with PROTOCOL_TLS_CLIENT and loads TOOL_BUNDLE alone, at least once each: the clients' one
+    pinned context (agent-scan/mcp_client.py _knight_tls_context, the others' tls_context)."""
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+        return False
+    bound = _bindings_at(call.func, parents)
+    if not bound or not all(isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) for b in bound):
+        return False
+    for function in bound:
+        calls = [n for n in ast.walk(function) if isinstance(n, ast.Call)]
+        makes = [c for c in calls if _called(c) == "SSLContext"]
+        loads = [c for c in calls if _called(c) == "load_verify_locations"]
+        if not (makes and loads and all(_client_protocol(c, parents) for c in makes)
+                and all(_loads_bundle(c, parents) for c in loads)):
+            return False
+    return True
+
+
+def _pinned_value(value: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Whether a verify or ssl value that is not a literal checks against TOOL_BUNDLE alone: a call of the file's pinned
+    context function, or a name every binding of which, where it is read, is such a call or the bundle's literal."""
+    if isinstance(value, ast.Call):
+        return _pinned_factory(value, parents)
+    bound = _bindings_at(value, parents) if isinstance(value, ast.Name) else []
+    return bool(bound) and all((isinstance(b, ast.Constant) and b.value == TOOL_BUNDLE) or _pinned_factory(b, parents)
+                               for b in bound)
+
+
+def _bundle_constants(tree: ast.AST) -> list[tuple[int, str]]:
+    """Each module-level binding of `BUNDLE` or `KNIGHT_BUNDLE` that is not TOOL_BUNDLE's literal, and each global statement
+    of either, which would let a function bind it."""
+    found = []
+    for name in ("BUNDLE", "KNIGHT_BUNDLE"):
+        bound = _bindings(tree, name) if isinstance(tree, ast.Module) else []
+        found += [(getattr(b, "lineno", 1), f"{name} set to another path") for b in bound
+                  if not (isinstance(b, ast.Constant) and b.value == TOOL_BUNDLE)]
+        found += [(n.lineno, f"{name} set to another path") for n in ast.walk(tree)
+                  if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names]
+    return found
+
+
+def _dynamic_off(call: ast.Call, called: str) -> list[tuple[int, str]]:
+    """What a call of TOOL_DYNAMIC_CALLS reaches: code given as a literal is read under every rule of _tls_off, a module
+    named as a literal is held to TOOL_TRUST_NAMES as an import is, and any other argument is a finding."""
+    arg = call.args[0] if call.args else None
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return [(call.lineno, f"{called} of a built argument")]
+    if called in ("exec", "eval"):
+        try:
+            inner = ast.parse(arg.value)
+        except (SyntaxError, ValueError):
+            return [(call.lineno, f"{called} of code that cannot be read as Python")]
+        return [(call.lineno, f"{what} in {called}'s code") for _, what in _tls_off(inner)]
+    head = arg.value.split(".")[0]
+    return [(call.lineno, f"import of {head}")] if head in TOOL_TRUST_NAMES or arg.value in TOOL_TLS_OFF else []
+
+
+def _call_off(node: ast.Call, parents: dict[ast.AST, ast.AST]) -> list[tuple[int, str]]:
+    """Each finding of _tls_off in one call."""
+    found = []
+    called = _called(node)
+    if called in DEFAULT_TRUST_CALLS:
+        found.append((node.lineno, called))
+    for word in node.keywords:
+        # A ** mapping written in place that sets a held keyword is read as that keyword would be: refused.
+        if word.arg is None and isinstance(word.value, ast.Dict):
+            found += [(node.lineno, f"{key.value} in a ** mapping") for key in word.value.keys
+                      if isinstance(key, ast.Constant) and key.value in ("verify", "ssl", "verify_ssl", *TOOL_TRUST_KEYWORDS)]
+        if word.arg in ("verify", "ssl", "verify_ssl") and _verify_off(word.value):
+            found.append((node.lineno, f"{word.arg}={word.value.value!r}" if isinstance(word.value, ast.Constant) else word.arg))
+        # A value that is not a literal is resolved: the bundle, or the file's pinned context.
+        elif (word.arg in ("verify", "ssl", "verify_ssl") and not isinstance(word.value, ast.Constant)
+              and not _pinned_value(word.value, parents)):
+            found.append((node.lineno, f"{word.arg}={ast.unparse(word.value)}"))
+        if word.arg in TOOL_TRUST_KEYWORDS:
+            found.append((node.lineno, word.arg))
+    if called == "SSLContext" and not _client_protocol(node, parents):
+        found.append((node.lineno, "SSLContext without PROTOCOL_TLS_CLIENT"))
+    if called in TOOL_DYNAMIC_CALLS:
+        found.extend(_dynamic_off(node, called))
+    # A store loaded from any file but the pinned bundle, given by a literal, or by a name or any other
+    # value that does not resolve to the bundle's literal. A second or third argument is a folder of
+    # certificates or certificates given inline.
+    if called == "load_verify_locations":
+        given = [*node.args[:1], *(w.value for w in node.keywords if w.arg == "cafile")]
+        if any(isinstance(v, ast.Constant) and v.value != TOOL_BUNDLE for v in given):
+            found.append((node.lineno, "load_verify_locations of another file"))
+        found += [(node.lineno, f"load_verify_locations of {ast.unparse(v)}") for v in given
+                  if not isinstance(v, ast.Constant) and not _bundle_path(v, parents)]
+        if len(node.args) > 1:
+            found.append((node.lineno, "load_verify_locations of a second store"))
+    # An attribute written by a name that is not a literal, or read by a name built in place (a prefix with its tail
+    # added), could be any of them. A read by a plain variable is left alone: the agent-scan client's paging reads each
+    # list by its field name from a fixed tuple.
+    if called in ("setattr", "getattr", "delattr") and len(node.args) >= 2:
+        name_arg = node.args[1]
+        literal = isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)
+        if not literal and (called != "getattr" or not isinstance(name_arg, ast.Name)):
+            found.append((node.lineno, f"{called} by a built name"))
+        # A literal name is held to the rules its attribute form is held to.
+        elif literal and (name_arg.value in TOOL_HELD_ATTRIBUTES
+                          or (name_arg.value == "verify" and len(node.args) > 2 and _verify_off(node.args[2]))):
+            found.append((node.lineno, f"{called} of {name_arg.value}"))
+    return found
+
+
+def _import_off(node: ast.Import | ast.ImportFrom) -> list[tuple[int, str]]:
+    """Each finding of _tls_off in one import. An import names its module and its names as words, not as Name nodes, so
+    an alias would hide them: each is held to TOOL_TRUST_NAMES and TOOL_TLS_OFF by the name it imports, and
+    a name of TOOL_NO_ALIAS may not take another."""
+    found = []
+    named = [alias.name for alias in node.names] + ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+    for name in named:
+        head = name.split(".")[0]
+        if head in TOOL_TRUST_NAMES or name in TOOL_TRUST_NAMES or name in TOOL_TLS_OFF:
+            found.append((node.lineno, f"import of {head if head in TOOL_TRUST_NAMES else name}"))
+    for alias in node.names:
+        if alias.name in TOOL_NO_ALIAS and alias.asname not in (None, alias.name):
+            found.append((node.lineno, f"{alias.name} imported as {alias.asname}"))
+    return found
+
+
+def _tls_off(tree: ast.AST) -> list[tuple[int, str]]:
+    """Each place in `tree` that reads the machine's store or turns a certificate check off, with what it names."""
+    found = _bundle_constants(tree)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    # A type annotation names a class without making or reaching one, so SSLContext may be named there.
+    annotations = {inner for node in ast.walk(tree)
+                   for held in ([*(a.annotation for a in (*node.args.args, *node.args.kwonlyargs, *node.args.posonlyargs)), node.returns]
+                                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                else [node.annotation] if isinstance(node, ast.AnnAssign) else [])
+                   if held is not None for inner in ast.walk(held)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            found.extend(_call_off(node, parents))
+        elif isinstance(node, (ast.Attribute, ast.Name)):
+            name = node.attr if isinstance(node, ast.Attribute) else node.id
+            if name in TOOL_TLS_OFF or name in TOOL_TRUST_NAMES:
+                found.append((node.lineno, name))
+            parent = parents.get(node)
+            if name in TOOL_DYNAMIC_CALLS and not (isinstance(parent, ast.Call) and parent.func is node):
+                found.append((node.lineno, f"{name} named outside a call"))
+            # SSLContext only as a direct call (whose protocol the positive rule reads) or an annotation: bound to a
+            # name, reached through an attribute or passed, a context could be made past that rule.
+            if (name == "SSLContext" and node not in annotations
+                    and not (isinstance(parent, ast.Call) and parent.func is node)):
+                found.append((node.lineno, "SSLContext named outside a call"))
+        if isinstance(node, ast.ClassDef) and any((b.attr if isinstance(b, ast.Attribute) else getattr(b, "id", None)) == "SSLContext"
+                                                  for b in node.bases):
+            found.append((node.lineno, "a subclass of SSLContext"))
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            found.extend(_import_off(node))
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Attribute) and target.attr in ("check_hostname", "verify_mode"):
+                    found.append((node.lineno, f"{target.attr} assigned"))
+                if isinstance(target, ast.Attribute) and target.attr == "verify" and (
+                        _verify_off(node.value) or (node.value is not None and not isinstance(node.value, ast.Constant)
+                                                    and not _pinned_value(node.value, parents))):
+                    # A value that is not a literal is held as the keyword's is: the bundle or the pinned context.
+                    found.append((node.lineno, "verify assigned"))
+    return found
+
+
+def _verify_off(value: ast.AST | None) -> bool:
+    """Whether a `verify` (or aiohttp `ssl`) value is a literal that turns the check off or trusts another store: any
+    literal but True or the pinned bundle's path (requests reads every false value, the empty string too, as no check,
+    and any other path as another store)."""
+    return isinstance(value, ast.Constant) and value.value is not True and value.value != TOOL_BUNDLE
+
+
+def _group_order() -> str | None:
+    """GROUP_ORDER from GROUP_ORDER_SOURCE's TLS facts block, read from its source; None when it is not one literal."""
+    path = ROOT / GROUP_ORDER_SOURCE
+    if path not in under(path.parent, "*"):
+        return None
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=GROUP_ORDER_SOURCE)
+    except (SyntaxError, ValueError):
+        return None
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "GROUP_ORDER" and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)):
+            return node.value.value
+    return None
+
+
+def _check_group_conf(errors: list[str]) -> None:
+    """Each folder of TOOL_GROUP_CONF_FOLDERS ships openssl.cnf at TOOL_GROUP_CONF_SHA256, whose one Groups line is
+    GROUP_ORDER, and its Dockerfile copies it, names it in OPENSSL_CONF and checks it at build."""
+    order = _group_order()
+    if order is None:
+        errors.append(f"{GROUP_ORDER_SOURCE}:1: GROUP_ORDER must be one literal string; openssl.cnf is held to it")
+    for folder in TOOL_GROUP_CONF_FOLDERS:
+        conf = ROOT / folder / "openssl.cnf"
+        files = under(ROOT / folder, "*")
+        if conf not in files:
+            errors.append(f"{folder}/openssl.cnf:1: missing or not tracked; an image whose Python cannot set the groups "
+                          "ships the group order in it")
+        else:
+            data = conf.read_bytes()
+            if hashlib.sha256(data).hexdigest() != TOOL_GROUP_CONF_SHA256:
+                errors.append(f"{folder}/openssl.cnf:1: SHA-256 differs from TOOL_GROUP_CONF_SHA256")
+            groups = [(n, line.split("=", 1)[1].strip())
+                      for n, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1)
+                      if "=" in line and line.split("=", 1)[0].strip() == "Groups"]
+            if order is not None and [value for _, value in groups] != [order]:
+                errors.append(f"{folder}/openssl.cnf:{groups[0][0] if groups else 1}: its one Groups line must be "
+                              f"{GROUP_ORDER_SOURCE}'s GROUP_ORDER")
+        dockerfile = ROOT / folder / "Dockerfile"
+        instructions = _dockerfile_lines(dockerfile.read_text(encoding="utf-8") if dockerfile in files else "")
+        if not any(text.strip() == TOOL_GROUP_CONF_COPY for _, text, _ in instructions):
+            errors.append(f"{folder}/Dockerfile:1: needs the line {TOOL_GROUP_CONF_COPY!r}")
+        if not any(_docker_words(each)[0] == "RUN" and TOOL_GROUP_CONF_CHECK in each[1] for each in instructions):
+            errors.append(f"{folder}/Dockerfile:1: needs the build check {TOOL_GROUP_CONF_CHECK!r}")
+        if not any(_docker_words(each)[0] == "ENV" and f"OPENSSL_CONF={TOOL_GROUP_CONF}" in _docker_words(each)[2]
+                   for each in instructions):
+            errors.append(f"{folder}/Dockerfile:1: needs OPENSSL_CONF={TOOL_GROUP_CONF} in its ENV")
+
+
+def check_tool_trust(errors: list[str]) -> None:
+    """Every image folder of TOOL_TRUST_FOLDERS ships the pinned bundle, checks it at build and never turns a
+    certificate check off, and every profile that takes a credential builds from one of them.
+
+    The bundle copy is held to trust.PINNED, so a refresh of the pin moves every copy in one commit; a pin table that
+    cannot be read, or names no cacert.pem, is an error, and every rule the pin does not hold up still runs. The
+    Dockerfile, read as BuildKit reads it (_dockerfile_lines: continuations joined, comment lines dropped, a heredoc's
+    body never an instruction), copies the bundle read only to TOOL_BUNDLE and checks its SHA-256 there in a RUN, and
+    names the bundle nowhere after that check; it runs no relative write while WORKDIR is in /opt/knight, and copies no
+    folder or pattern into /opt/knight (_dockerfile_writes). No Python file of the folder calls one of
+    DEFAULT_TRUST_CALLS, names or imports, under any alias, one of TOOL_TLS_OFF or TOOL_TRUST_NAMES, passes one of
+    TOOL_TRUST_KEYWORDS, makes an SSLContext with any protocol but PROTOCOL_TLS_CLIENT, loads a store from anything but
+    TOOL_BUNDLE (its literal, or a name bound to that literal alone), passes a verify or ssl value that is not a literal
+    and not the bundle or the file's own pinned context (_pinned_value), binds `BUNDLE` or `KNIGHT_BUNDLE` at module
+    level to anything but TOOL_BUNDLE, assigns check_hostname or verify_mode, passes or assigns a verify literal that
+    turns the check off, writes an attribute by a name that is not a literal, reads one by a name built in place (a read
+    through a plain variable is allowed), names one of TOOL_HELD_ATTRIBUTES to setattr, getattr or delattr, imports
+    SSLContext or import_module under another name, or calls one of TOOL_DYNAMIC_CALLS but with a literal it reads; a
+    Python file that cannot be parsed is an error of its own. No file of the folder, in its subfolders too, names a
+    browser switch that ignores certificate errors or, in any case, one of TOOL_SETTING_NAMES. Each error names a file
+    and a line: the line it found, or 1 when the error is about the whole file. It reads the folder's source alone: a
+    client built with its library's defaults is not seen here, and each client's own tests hold its context to the
+    pinned bundle. Also not seen: verify passed by position, as to
+    Session.request; a setting's name built in place, as os.environ["REQUESTS_CA" + "_BUNDLE"]; a wrap_socket whose
+    server_hostname is another name than the one the scope signed; and a library's default store, as requests.get(url)
+    reading certifi. It refuses a subclass of SSLContext, SSLContext named but in a direct call or a type
+    annotation, __new__, __set__ and fset, a verify attribute set to a value that is not the bundle or the pinned
+    context, and a ** mapping written in place that sets verify, ssl or a held keyword.
+    """
+    scratch: list[str] = []
+    try:
+        table = _pinned_table(scratch)
+    except (SyntaxError, ValueError) as error:
+        table = None
+        errors.append(f"{TRUST_MODULE}:{_unreadable_line(ROOT / TRUST_MODULE, error)}: cannot be read as Python, and "
+                      "each tool folder's bundle is held to its PINNED")
+    for problem in scratch:
+        errors.append(f"{TRUST_MODULE}:1: {problem.split(': ', 1)[1]}, and each tool folder's bundle is held to it")
+    pin = table.get("cacert.pem") if table is not None else None
+    if table is not None and pin is None:
+        errors.append(f"{TRUST_MODULE}:1: PINNED names no cacert.pem, so no tool folder's bundle can be held to a pin")
+    for folder in TOOL_TRUST_FOLDERS:
+        _check_tool_folder(folder, pin, errors)
+    _check_group_conf(errors)
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        text = f.read_text(encoding="utf-8")
+        data = yaml.safe_load(text) or {}
+        if isinstance(data, dict) and "credential_delivery" in data and data.get("build") not in TOOL_TRUST_FOLDERS:
+            line = next((n for n, each in enumerate(text.splitlines(), 1) if re.match(r"build\s*:", each)), 1)
+            errors.append(f"{rel(f)}:{line}: takes a credential and builds from {data.get('build')!r}, which is not one "
+                          "of TOOL_TRUST_FOLDERS; its client must check the target's certificate against the pinned "
+                          "bundle")
+
+
+def _unreadable_line(path: Path, error: Exception) -> int:
+    """The line a file that cannot be read as Python fails at: a syntax error's, an undecodable byte's, else 1."""
+    if isinstance(error, SyntaxError):
+        return error.lineno or 1
+    if isinstance(error, UnicodeDecodeError):
+        return path.read_bytes()[:error.start].count(b"\n") + 1
+    return 1
+
+
+def _check_tool_folder(folder: str, pin: str | None, errors: list[str]) -> None:
+    """check_tool_trust's rules for one image folder; the rules that hold a file to the bundle's pin are left out when
+    trust.PINNED gives none."""
+    files = under(ROOT / folder, "*")
+    bundle = ROOT / folder / "cacert.pem"
+    if bundle not in files:
+        errors.append(f"{folder}/cacert.pem:1: missing or not tracked; an image folder whose client speaks https ships "
+                      "the pinned bundle")
+    elif pin is not None and hashlib.sha256(bundle.read_bytes()).hexdigest() != pin:
+        errors.append(f"{folder}/cacert.pem:1: SHA-256 differs from trust.PINNED's cacert.pem; copy "
+                      "config/authorization/cacert.pem")
+    dockerfile = ROOT / folder / "Dockerfile"
+    instructions = _dockerfile_lines(dockerfile.read_text(encoding="utf-8") if dockerfile in files else "")
+    if not any(text.strip() == TOOL_BUNDLE_COPY for _, text, _ in instructions):
+        errors.append(f"{folder}/Dockerfile:1: needs the line {TOOL_BUNDLE_COPY!r}")
+    if pin is not None:
+        check = _tool_bundle_check(pin)
+        checked = [n for n, each in enumerate(instructions) if _docker_words(each)[0] == "RUN" and check in each[1]]
+        if not checked:
+            errors.append(f"{folder}/Dockerfile:1: needs the build check {check!r}")
+        else:
+            last = instructions[checked[-1]]
+            after = [(last, last[1].rindex(check) + len(check)), *((each, 0) for each in instructions[checked[-1] + 1:])]
+            named = next(((each, each[1].index(TOOL_BUNDLE, start)) for each, start in after
+                          if TOOL_BUNDLE in each[1][start:]), None)
+            if named is not None:
+                errors.append(f"{folder}/Dockerfile:{_docker_line_at(*named)}: a line after the bundle's build check "
+                              f"names {TOOL_BUNDLE}, so the image could hold another bundle than the one checked")
+            # Only COPY may write after the check, so no command can change the bundle it read.
+            errors.extend(f"{folder}/Dockerfile:{each[0]}: a RUN after the bundle's build check can change the bundle the "
+                          "check read; only COPY may write after it"
+                          for each in instructions[checked[-1] + 1:] if _docker_words(each)[0] == "RUN")
+    mode = _first_copy_mode(instructions)
+    if mode is not None and int(mode[1], 8) & 0o111 != 0o111:
+        errors.append(f"{folder}/Dockerfile:{mode[0]}: the first COPY into /opt/knight sets mode {mode[1]}, which "
+                      "BuildKit gives the folder it makes too, so the image's user cannot enter it; copy it with no "
+                      "mode, or one with every execute bit")
+    errors.extend(_dockerfile_writes(folder, instructions))
+    for path in _python_sources(folder):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel(path))
+        except (SyntaxError, ValueError) as error:
+            errors.append(f"{rel(path)}:{_unreadable_line(path, error)}: cannot be read as Python")
+            continue
+        for line, what in _tls_off(tree):
+            errors.append(f"{rel(path)}:{line}: {what} turns a certificate check off or reads the machine's store; "
+                          f"build the context from {TOOL_BUNDLE} alone")
+    for path in _tool_tree(folder):
+        for n, text in enumerate(path.read_bytes().decode("utf-8", "replace").splitlines(), 1):
+            for word in TOOL_BROWSER_OFF:
+                if word in text:
+                    errors.append(f"{rel(path)}:{n}: names {word}, which ignores certificate errors")
+            for found in TOOL_SETTING_WORD.finditer(text):
+                errors.append(f"{rel(path)}:{n}: names {found[0]}, which can point a client at another trust store "
+                              "or through a proxy; no file of a tool folder names it")
+
+
 SUPPLY_DATA = "config/supply"
 
 
@@ -6034,6 +6708,9 @@ LAB_SERVICE_KEYS = frozenset({"image", "build", "pull_policy", "command", "profi
                               "read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "healthcheck",
                               "volumes"})
 LAB_SERVICE_FIXED: dict[str, object] = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
+# The one network_mode a lab service may hold, with no networks key beside it: it joins no network at all, the default
+# one compose makes included (the https filler reads its input and writes a volume alone).
+LAB_OFFLINE = "none"
 # The lab's one network, exactly as lab/compose.yaml declares it: internal, so no lab service has a route off the lab,
 # and named knight-lab, the network lane containers join. Every lab service names it and no other, so none joins the
 # host's network, a second network, or the default network compose makes for a service that names none.
@@ -6422,10 +7099,12 @@ def _check_lab_build(errors: list[str], at: str, build: object) -> None:
 
 def _check_lab_service(errors: list[str], name: str, service: dict[str, object], ctext: str, declared: set[str]) -> None:
     """A lab service that is no sensor's holds only LAB_SERVICE_KEYS, the fixed values of LAB_SERVICE_FIXED, no host
-    mount, and networks the top level declares, at least one; its build names a folder under lab/."""
+    mount, and networks the top level declares, at least one, or else network_mode LAB_OFFLINE and no networks key;
+    its build names a folder under lab/."""
     where = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name)}: service {name}"
+    offline = service.get("network_mode") == LAB_OFFLINE and "networks" not in service
     for key in map(str, service):
-        if key in LAB_SERVICE_KEYS:
+        if key in LAB_SERVICE_KEYS or (key == "network_mode" and offline):
             continue
         at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, key)}: service {name}"
         if key == "cap_add":
@@ -6447,7 +7126,9 @@ def _check_lab_service(errors: list[str], name: str, service: dict[str, object],
             errors.append(f"{where} mounts {source} from the host; only a sensor declared in {SENSORS_FILE} may hold a host mount")
     networks = service.get("networks")
     at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'networks')}: service {name}"
-    if not networks or not isinstance(networks, (list, dict)):
+    if offline:
+        pass
+    elif not networks or not isinstance(networks, (list, dict)):
         errors.append(f"{at} holds networks {networks!r}; compose joins a service that names none to a default network "
                       f"that is not internal, so a lab service names lab: {LAB_NETWORK_RULE}")
     else:
@@ -6860,6 +7541,7 @@ def run(args: argparse.Namespace) -> int:
     check_extra_builds(errors)
     check_seccomp(errors)
     check_authority_tls(errors)
+    check_tool_trust(errors)
     check_models(errors)
     check_metrics(errors)
     check_benchmark_suites(warnings)

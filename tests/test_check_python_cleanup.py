@@ -222,14 +222,27 @@ def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_re
 
 # What runs before the cleanup in each image's one cleanup RUN: nothing, or the crawler's or garak's install joined
 # by &&. A RUN after this one would have to carry the guard itself.
+# The check of the pinned bundle (scripts/check_repo.py check_tool_trust): it opens the cleanup RUN of each
+# image whose client may speak https, before anything is installed.
+BUNDLE_CHECK = ('chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe '
+                ' /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && ')
+# And the check of the group order a Python 3.12 image's openssl.cnf holds.
+GROUP_CONF_CHECK = ('chmod 0444 /opt/knight/openssl.cnf && echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84 '
+                    ' /opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - && ')
 BEFORE = {
+    # agent-scan installs in an earlier RUN and lays its patch in the next, so its cleanup names the bundle's check
+    # again, as the five whose cleanup shares the install's RUN do.
+    "agent-scan": BUNDLE_CHECK,
+    "canary": BUNDLE_CHECK,
+    "mcp-call": BUNDLE_CHECK,
+    "mcpfuzz": BUNDLE_CHECK,
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
-    "garak": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
+    "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
     # PyRIT installs the whole lock with --no-deps, since base2048 is left out on arm64, then pyrit/pipcheck.py compares
     # pip check's lines with the ones its architecture expects and is removed before pip is.
-    "pyrit": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
+    "pyrit": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation "
              "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
 }

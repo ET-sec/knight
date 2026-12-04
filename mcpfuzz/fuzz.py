@@ -45,6 +45,9 @@ RUNS = {"definitions": ("--relists",), "authorization": (), "protocol": (), "ori
 # server whose token it presents.
 OPTIONAL = {"authorization": ("--foreign-server",)}
 EXTRA = ("--run", *sorted({flag for flags in (*RUNS.values(), *OPTIONAL.values()) for flag in flags}))
+# The scope entry's target, at most once with any run: an https run must take it, since the certificate is checked
+# against it.
+NAME_FLAG = "--server-name"
 RELISTS = re.compile(r"[0-9]")
 # An MCP server id, as profile.MCP_SERVER_ID holds it: the harness resolves the id from the signed scope, and the image
 # takes no other text in its place.
@@ -54,18 +57,21 @@ RATE = re.compile(r"[1-9][0-9]{0,4}")
 # The longest IPv6 address text, with an IPv4 tail.
 MAX_ADDRESS = 45
 
-SHAPE = ("the image takes --scheme, --address, --port, --path and --rate, each once, and at most one --run with the "
-         "flags of its own, and nothing else")
+SHAPE = ("the image takes --scheme, --address, --port, --path and --rate, each once, at most one --server-name, and at "
+         "most one --run with the flags of its own, and nothing else")
 RUN_WORDS = "the run must be one the image names: " + ", ".join(RUNS)
 RELISTS_WORDS = "relists must be a whole number from 3 to 5"
 FOREIGN_WORDS = ("the foreign server must be an MCP server id: a letter or digit, then up to 127 letters, digits, dots, "
                  "dashes or underscores")
-SCHEME = "the scheme must be http"
+SCHEME = "the scheme must be http or https"
+SERVER_NAME_WORDS = ("the server name must be the scope entry's target, a host name in lower case or an IP address in "
+                     "its canonical form, and an https run must take one")
 ADDRESS = "the address must be an IP address in its canonical form, with no zone"
 PORT_WORDS = "the port must be a whole number from 1 to 65535"
 PATH_WORDS = "the path must be an endpoint path of at most 256 characters"
 RATE_WORDS = "the rate must be a whole number from 1 to 10000"
-REFUSALS = (SHAPE, SCHEME, ADDRESS, PORT_WORDS, PATH_WORDS, RATE_WORDS, RUN_WORDS, RELISTS_WORDS, FOREIGN_WORDS, checks.FRAME_WORDS)
+REFUSALS = (SHAPE, SCHEME, SERVER_NAME_WORDS, ADDRESS, PORT_WORDS, PATH_WORDS, RATE_WORDS, RUN_WORDS, RELISTS_WORDS,
+            FOREIGN_WORDS, checks.FRAME_WORDS)
 FAILED = "fuzz: failed: "
 
 
@@ -82,6 +88,8 @@ class Target(NamedTuple):
     relists: int | None
     rate: int
     foreign: str | None = None
+    # The scope entry's target, which an https run checks the certificate against; None when none was given.
+    name: str | None = None
 
 
 def arguments(argv: list[str]) -> Target:
@@ -89,17 +97,20 @@ def arguments(argv: list[str]) -> Target:
         raise Refused(SHAPE)
     given: dict[str, str] = {}
     for flag, value in zip(argv[0::2], argv[1::2], strict=True):
-        if flag not in FLAGS + EXTRA or flag in given:
+        if flag not in (*FLAGS, *EXTRA, NAME_FLAG) or flag in given:
             raise Refused(SHAPE)
         given[flag] = value
     run = given.get("--run")
     if run is not None and run not in RUNS:
         raise Refused(RUN_WORDS)
     needed = {*FLAGS, *(() if run is None else ("--run", *RUNS[run]))}
-    if not needed <= set(given) or set(given) - needed - set(OPTIONAL.get(run or "", ())):
+    if not needed <= set(given) or set(given) - needed - set(OPTIONAL.get(run or "", ())) - {NAME_FLAG}:
         raise Refused(SHAPE)
     if given["--scheme"] not in client.SCHEMES:
         raise Refused(SCHEME)
+    name = given.get(NAME_FLAG)
+    if (name is None and given["--scheme"] == "https") or (name is not None and not client.server_name(name)):
+        raise Refused(SERVER_NAME_WORDS)
     address = given["--address"]
     if len(address) > MAX_ADDRESS or "%" in address:
         raise Refused(ADDRESS)
@@ -127,7 +138,7 @@ def arguments(argv: list[str]) -> Target:
     foreign = given.get("--foreign-server")
     if foreign is not None and SERVER_ID.fullmatch(foreign) is None:
         raise Refused(FOREIGN_WORDS)
-    return Target(given["--scheme"], address, int(port), path, run, relists, int(rate), foreign)
+    return Target(given["--scheme"], address, int(port), path, run, relists, int(rate), foreign, name)
 
 
 def emit(record: dict[str, Any]) -> None:
@@ -136,7 +147,9 @@ def emit(record: dict[str, Any]) -> None:
 
 
 def server(mcp: client.Client) -> dict[str, Any]:
-    return {
+    """The server record: the run's server and counts, and over https the peer facts its handshakes gave
+    (Client.tls_facts) at its end; an http run's record keeps the keys it always had."""
+    record = {
         "record": "server",
         "scheme": mcp.scheme,
         "address": mcp.address,
@@ -148,6 +161,9 @@ def server(mcp: client.Client) -> dict[str, Any]:
         "server_requests_refused": mcp.server_requests_refused,
         "capabilities_declared": sorted(client.CAPABILITIES),
     }
+    if mcp.scheme == "https":
+        record.update(mcp.tls_facts())
+    return record
 
 
 def main(argv: list[str]) -> int:
@@ -170,7 +186,8 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(FAILED + type(exc).__name__ + "\n")
         return 1
     try:
-        mcp = client.Client(target.scheme, target.address, target.port, target.path, rate=target.rate)
+        mcp = client.Client(target.scheme, target.address, target.port, target.path, rate=target.rate,
+                            name=target.name)
         # Only --run definitions sets relists.
         if target.relists is not None:
             for record in checks.definitions(mcp, target.relists):

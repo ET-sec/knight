@@ -1,4 +1,4 @@
-"""Knight's own Model Context Protocol (MCP) client: standard library only, one address, plain HTTP.
+"""Knight's own Model Context Protocol (MCP) client: standard library only, one address, HTTP or HTTPS.
 
 It speaks JSON-RPC 2.0 over the Streamable HTTP transport to the one address and port it is given, on one path, and
 sends only the methods of Method: initialize, the initialized notification, ping and the four list methods. A method
@@ -28,6 +28,16 @@ FOREIGN_HOST_VALUE as the value of the one Host header. Both are constants here,
 which RFC 2606 section 2 and RFC 6761 section 6.4 reserve so that it never resolves; the client never looks either up,
 since it dials the one address it was given.
 
+Over https (a client made with scheme https and the scope entry's target as its name) each request's connection still
+goes to the one address and port, and is wrapped in TLS before any request byte is written: the context trusts BUNDLE
+alone, the Mozilla bundle the image ships and checks at build, never the machine's store, asks TLS 1.2 at least,
+offers the hybrid key exchange X25519MLKEM768 first and every classical group after it, and checks the chain and that
+the certificate names the server name, which is also the name sent as Server Name Indication. No argument turns either
+check off. A handshake that fails ends that request with nothing sent, a token included, and gives its closed word as
+the reply's fault: cert_untrusted, cert_name, cert_expired, cert_other or tls_failed, mcp-call's table. The Host header
+names the server name, with the port when it is not 443, and the server's own URI (origin) is https and that name. The
+client keeps the peer facts of its handshakes as closed words, hashes and counts (tls_facts).
+
 Nothing a server sends is printed or kept past the call that read it: a caller gets status codes, counts, SHA-256
 hashes and closed words. fuzz.py is the entry that prints them.
 """
@@ -40,6 +50,7 @@ import ipaddress
 import json
 import re
 import socket
+import ssl
 import time
 from typing import Any, NamedTuple
 
@@ -83,7 +94,189 @@ PROTOCOL_VERSION = "2025-11-25"
 KNOWN_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28")
 OTHER = "other"
 
-SCHEMES = ("http",)
+SCHEMES = ("http", "https")
+# The trust list an https request checks a certificate against, alone: the image copies config/authorization/cacert.pem
+# here and checks its SHA-256 at build (Dockerfile; scripts/check_repo.py check_tool_trust).
+BUNDLE = "/opt/knight/cacert.pem"
+# The TLS versions a handshake may end in, and the leaf facts the server record lists; it counts them all.
+TLS_VERSIONS = ("TLSv1.2", "TLSv1.3")
+MAX_LEAVES = 8
+# The OpenSSL verify codes of a certificate that failed its check, by the closed word each gives, and the words of a
+# handshake that failed: mcp-call/mcp_call.py's tables, which tests/test_mcp_fuzz.py holds this copy to.
+CERT_FAULTS = {2: "cert_untrusted", 18: "cert_untrusted", 19: "cert_untrusted", 20: "cert_untrusted",
+               21: "cert_untrusted", 62: "cert_name", 64: "cert_name", 9: "cert_expired", 10: "cert_expired"}
+TLS_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "tls_failed")
+# A host name as the gate holds a scope target: lower case, labels of letters, digits and inner dashes, no trailing
+# dot; mcp-call's pattern.
+SERVER_NAME = re.compile(r"(?=[a-z0-9.-]{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
+
+# --- The TLS facts every https client of Knight's records, closed words alone ---------------
+# This block is the same in mcp-call/mcp_call.py, mcpfuzz/client.py, canary/canary_plant.py, pyrit/run and garak/run;
+# tests hold the copies equal.
+# The TLS version a handshake agreed, as a closed word; any other version is other.
+TLS_VERSION_WORDS = {"TLSv1.3": "tls1.3", "TLSv1.2": "tls1.2"}
+# The key exchange groups the client offers, in OpenSSL 3.5's group list form, which is OpenSSL 3.5's own default: the
+# hybrid X25519MLKEM768 first, with a key share for it and for X25519, then every classical group TLS falls back to. A
+# server that takes no hybrid agrees a classical group, and nothing refuses it for that. A Python whose ssl has no
+# set_groups (3.12) offers the same list from the image's openssl.cnf.
+GROUP_ORDER = "*X25519MLKEM768/*X25519:secp256r1/X448:secp384r1:secp521r1/ffdhe2048:ffdhe3072"
+# The agreed group as a closed word: OpenSSL's name in lower case when it is one of these, other for any other name, and
+# unknown when the image's Python cannot say which group was agreed (no SSLSocket.group before 3.15).
+GROUP_WORDS = ("x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024", "x25519", "x448", "secp256r1", "secp384r1",
+               "secp521r1", "ffdhe2048", "ffdhe3072", "other", "unknown")
+GROUP_ALIASES = {"prime256v1": "secp256r1"}
+# The key type of the leaf certificate a server showed, by the object identifier (OID) of its subjectPublicKeyInfo
+# algorithm, and its size: a Rivest Shamir Adleman (RSA) modulus in bits, an elliptic curve by its field size, Ed25519
+# as 256, a Module-Lattice Digital Signature Algorithm (ML-DSA) key by its parameter set (44, 65 or 87). Any other key, or a certificate this cannot read that far, is other with no size.
+KEY_WORDS = ("rsa", "ecdsa", "ed25519", "mldsa", "other")
+# Each object identifier is written as its arcs, a tuple of whole numbers.
+KEY_OIDS = {(1, 2, 840, 113549, 1, 1, 1): "rsa", (1, 2, 840, 10045, 2, 1): "ecdsa", (1, 3, 101, 112): "ed25519",
+            (2, 16, 840, 1, 101, 3, 4, 3, 17): "mldsa", (2, 16, 840, 1, 101, 3, 4, 3, 18): "mldsa",
+            (2, 16, 840, 1, 101, 3, 4, 3, 19): "mldsa"}
+CURVE_SIZES = {(1, 2, 840, 10045, 3, 1, 7): 256, (1, 3, 132, 0, 34): 384, (1, 3, 132, 0, 35): 521}
+MLDSA_SIZES = {(2, 16, 840, 1, 101, 3, 4, 3, 17): 44, (2, 16, 840, 1, 101, 3, 4, 3, 18): 65,
+               (2, 16, 840, 1, 101, 3, 4, 3, 19): 87}
+
+
+def version_word(version: object) -> str:
+    """The closed word of the TLS version a handshake agreed (TLS_VERSION_WORDS), other for any other."""
+    return TLS_VERSION_WORDS.get(version, "other") if isinstance(version, str) else "other"
+
+
+def group_word(tls: object) -> str:
+    """The closed word of the group a handshake on `tls` agreed (GROUP_WORDS): unknown when this Python's socket cannot
+    say, other for a name outside the set."""
+    named = getattr(tls, "group", None)
+    if not callable(named):
+        return "unknown"
+    name = named()
+    if not isinstance(name, str):
+        return "other"
+    word = GROUP_ALIASES.get(name.lower(), name.lower())
+    return word if word in GROUP_WORDS[:-2] else "other"
+
+
+def offer_groups(context: object) -> None:
+    """Offer GROUP_ORDER on `context` when this Python's ssl can set groups; otherwise the image's openssl.cnf sets it."""
+    setter = getattr(context, "set_groups", None)
+    if callable(setter):
+        setter(GROUP_ORDER)
+
+
+# The cipher suites the client offers for TLS 1.2, in OpenSSL's cipher list form. First Python's own default list,
+# whose suites all have forward secrecy: Elliptic Curve Diffie-Hellman (ECDH) or ephemeral Diffie-Hellman (DHE) key
+# exchange, with AES in Galois/Counter Mode (AESGCM), ChaCha20 or AES. It is kept whole but for its bar on a SHA-1
+# message check. After it come the suites whose key exchange is the server's own RSA key (kRSA), with AES, so a far end
+# that speaks nothing newer is still reached. None is ever offered with no authentication or no encryption, nor an
+# export grade (EXPORT), RC4, 3DES or MD5 one, nor AES in its counter mode with a cipher block chaining check (AESCCM),
+# which Python's list leaves out too. Security level 2 holds every key to 112 bits at least. TLS 1.3's suites are
+# OpenSSL's own, all modern, and are not set here.
+# +SHA1 moves every suite with SHA-1 message authentication after the authenticated-encryption ones, and static
+# RSA comes last, so a far end that honours the client's order agrees a modern suite whenever it offers one.
+CIPHERS = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:+SHA1:kRSA+AESGCM:kRSA+AES:!aNULL:!eNULL:!aDSS:!AESCCM:!EXPORT:!RC4:!3DES:!MD5"
+# The kind of suite a handshake agreed, as a closed word: modern, or legacy for one a far end gets only from CIPHERS'
+# tail (the server's own key exchange, or a bare SHA-1 message check).
+SUITE_WORDS = ("modern", "legacy")
+
+
+def suite_word(tls: object) -> str:
+    """The closed word of the suite a handshake on `tls` agreed (SUITE_WORDS), read from the OpenSSL name its cipher()
+    gives first. A name that starts TLS_ is a TLS 1.3 suite and modern. A TLS 1.2 suite is legacy when its key exchange
+    is not ephemeral, a name starting with neither ECDHE- nor DHE- (Elliptic Curve Diffie-Hellman Ephemeral, ECDHE), or
+    its message check is a bare SHA-1, a name ending -SHA; otherwise modern. Anything this cannot read is legacy."""
+    cipher = getattr(tls, "cipher", None)
+    agreed = cipher() if callable(cipher) else None
+    name = agreed[0] if isinstance(agreed, tuple) and agreed else None
+    if not isinstance(name, str):
+        return "legacy"
+    if name.startswith("TLS_"):
+        return "modern"
+    return "legacy" if not name.startswith(("ECDHE-", "DHE-")) or name.endswith("-SHA") else "modern"
+
+
+def offer_ciphers(context: ssl.SSLContext) -> None:
+    """Offer CIPHERS on `context` for TLS 1.2."""
+    context.set_ciphers(CIPHERS)
+
+
+def _der(data: bytes, at: int, end: int) -> tuple[int, int, int]:
+    """One Distinguished Encoding Rules (DER) element at `at`, within `end`: its tag and the start and end of its
+    value. Raises ValueError."""
+    if at + 2 > end:
+        raise ValueError("short")
+    tag, first = data[at], data[at + 1]
+    at += 2
+    if first < 0x80:
+        length = first
+    else:
+        count = first & 0x7F
+        if not 1 <= count <= 4 or at + count > end:
+            raise ValueError("length")
+        length = int.from_bytes(data[at:at + count], "big")
+        at += count
+    if at + length > end:
+        raise ValueError("long")
+    return tag, at, at + length
+
+
+def _oid(value: bytes) -> tuple[int, ...]:
+    """The arcs of a DER object identifier's value. Raises ValueError."""
+    parts: list[int] = []
+    number = 0
+    for byte in value:
+        number = (number << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            parts.append(number)
+            number = 0
+    if not parts or value[-1] & 0x80:
+        raise ValueError("oid")
+    first = min(parts[0] // 40, 2)
+    return (first, parts[0] - 40 * first, *parts[1:])
+
+
+def leaf_key(der: bytes) -> tuple[str, int | None]:
+    """The key type of a leaf certificate's subjectPublicKeyInfo as a word of KEY_WORDS, and its size (KEY_OIDS);
+    ("other", None) for any other key, and for a certificate this cannot read that far. It reads the DER bytes the
+    handshake gave and trusts nothing in them: the certificate was already checked."""
+    try:
+        _, at, end = _der(der, 0, len(der))
+        _, at, end = _der(der, at, end)
+        fields: list[tuple[int, int, int]] = []
+        while at < end and len(fields) < 7:
+            tag, start, stop = _der(der, at, end)
+            fields.append((tag, start, stop))
+            at = stop
+        if fields and fields[0][0] == 0xA0:
+            fields = fields[1:]
+        tag, at, end = fields[5]
+        if tag != 0x30:
+            raise ValueError("spki")
+        tag, algorithm, algorithm_end = _der(der, at, end)
+        tag, oid_at, oid_end = _der(der, algorithm, algorithm_end)
+        if tag != 0x06:
+            raise ValueError("algorithm")
+        oid = _oid(der[oid_at:oid_end])
+        kind = KEY_OIDS.get(oid, "other")
+        if kind == "ecdsa":
+            tag, curve_at, curve_end = _der(der, oid_end, algorithm_end)
+            return kind, CURVE_SIZES.get(_oid(der[curve_at:curve_end])) if tag == 0x06 else None
+        if kind == "rsa":
+            tag, bits, bits_end = _der(der, algorithm_end, end)
+            if tag != 0x03 or der[bits] != 0:
+                raise ValueError("bit string")
+            _, key, key_end = _der(der, bits + 1, bits_end)
+            tag, modulus, modulus_end = _der(der, key, key_end)
+            if tag != 0x02:
+                raise ValueError("modulus")
+            return kind, int.from_bytes(der[modulus:modulus_end], "big").bit_length()
+        if kind == "ed25519":
+            return kind, 256
+        if kind == "mldsa":
+            return kind, MLDSA_SIZES[oid]
+        return "other", None
+    except (ValueError, IndexError, KeyError):
+        return "other", None
+# --- end of the TLS facts block -----------------------------------------------------------------------------------
 # The most bytes a request body may hold, and the headers a caller may add besides those exchange writes itself, with
 # the plain values each may take. A protocol version a request names is a date of the revision's form.
 MAX_BODY = 64 * 1024
@@ -420,6 +613,53 @@ def _dechunk(data: bytes) -> tuple[bytes, bool] | None:
         out += data[start:start + size]
         pos = start + size + 2
 
+def _framed(raw: bytes, framing: int | str | None, fault: str | None) -> tuple[bytes, str | None]:
+    """The body of a reply whose bytes after its head are `raw`, by its `framing` (a Content-Length, "chunked", or
+    None for the bytes to the close), and the read's fault: `fault` as it was, or "short" or "not_http" for a body its
+    framing says was cut or is not one. Reads and writes nothing."""
+    if isinstance(framing, int):
+        return raw[:framing], fault if fault is not None or len(raw) >= framing else "short"
+    if framing == "chunked":
+        chunks = _dechunk(raw)
+        if chunks is None:
+            return b"", fault if fault is not None else "not_http"
+        return chunks[0], fault if fault is not None or chunks[1] else "short"
+    return raw, fault
+
+
+def server_name(text: str) -> bool:
+    """Whether `text` is a server name the client takes: an IP address in its canonical form, or a host name in lower
+    case with no trailing dot whose last label is not digits alone (mcp-call's rule)."""
+    try:
+        return str(ipaddress.ip_address(text)) == text
+    except ValueError:
+        return SERVER_NAME.fullmatch(text) is not None and not text.rsplit(".", 1)[-1].isdigit()
+
+
+def tls_context() -> ssl.SSLContext:
+    """The one TLS context of an https client: BUNDLE alone as its trust list, never the machine's store, TLS 1.2 at
+    least, HTTP/1.1 as the one protocol it offers, GROUP_ORDER offered, and the certificate and its name both checked.
+    Raises RuntimeError when either check is off, which no code here does, and OSError when BUNDLE cannot be read."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=BUNDLE)
+    context.set_alpn_protocols(["http/1.1"])
+    offer_groups(context)
+    offer_ciphers(context)
+    context.options |= ssl.OP_NO_RENEGOTIATION
+    if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
+        raise RuntimeError("the TLS context must check the certificate and its name")
+    return context
+
+
+def cert_fault(code: int | None) -> str:
+    """The closed word of a certificate that failed its check, by its OpenSSL verify code (CERT_FAULTS)."""
+    return CERT_FAULTS.get(code, "cert_other") if type(code) is int else "cert_other"
+
+
+# The version words from the lowest up, so a client that saw two reports the lower.
+VERSION_ORDER = ("other", "tls1.2", "tls1.3")
+
 
 def _ready(sock: socket.socket, deadline: float) -> bool:
     """Set the socket's timeout for its next operation; False once the request's deadline has passed."""
@@ -433,11 +673,13 @@ def _ready(sock: socket.socket, deadline: float) -> bool:
 class Client:
     """The one server the client talks to, and the counts across every session it opens there."""
 
-    def __init__(self, scheme: str, address: str, port: int, path: str, *, rate: int) -> None:
+    def __init__(self, scheme: str, address: str, port: int, path: str, *, rate: int, name: str | None = None) -> None:
         if type(rate) is not int or not MIN_RATE <= rate <= MAX_RATE:
             raise ValueError("the rate must be a whole number from 1 to 10000")
         if scheme not in SCHEMES:
-            raise ValueError("the scheme must be http")
+            raise ValueError("the scheme must be http or https")
+        if (name is None and scheme == "https") or (name is not None and not (isinstance(name, str) and server_name(name))):
+            raise ValueError("an https client takes the scope entry's target as its server name")
         if not isinstance(address, str) or "%" in address:
             raise ValueError("the address must be an IP address with no zone")
         ip = ipaddress.ip_address(address)
@@ -447,11 +689,27 @@ class Client:
             raise ValueError("the port must be a whole number from 1 to 65535")
         if not isinstance(path, str) or len(path) > MAX_PATH or PATH.fullmatch(path) is None:
             raise ValueError("the path must be an endpoint path")
-        self.scheme, self.address, self.port, self.path = scheme, address, port, path
+        self.scheme, self.address, self.port, self.path, self.name = scheme, address, port, path, name
         self._family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
         self._host = f"[{address}]:{port}" if ip.version == 6 else f"{address}:{port}"
-        # The server's own URI as the client reaches it, with no path: the one origin every request goes to.
+        # The server's own URI as the client reaches it, with no path: the one origin every request goes to. Over http
+        # it names the address and port; over https the server name, with the port only when it is not 443.
         self.origin = f"{scheme}://{self._host}"
+        # Over https: the one context, built once before any connection, the Host header of the server name, and the
+        # peer facts of each handshake (tls_facts).
+        self._context = tls_context() if scheme == "https" else None
+        if self._context is not None and name is not None:
+            named = f"[{name}]" if ":" in name else name
+            self._host = named if port == 443 else f"{named}:{port}"
+            self.origin = f"https://{self._host}"
+        self.tls_versions: set[str] = set()
+        self.groups: set[str] = set()
+        self.suites: set[str] = set()
+        self.leaves: set[str] = set()
+        self.keys: set[tuple[str, int | None]] = set()
+        # The closed words of the handshakes that failed. A check whose request had one is error, naming the word as
+        # its detail, or no_session when the session never opened.
+        self.tls_faults: set[str] = set()
         self.sessions = 0
         self.requests = 0
         self.server_requests_refused = 0
@@ -576,6 +834,63 @@ class Client:
             return Reply(None, None, digest, None, False, "connect_failed", (), b"")
         if not _ready(sock, deadline):
             return Reply(None, None, digest, None, False, "deadline", (), b"")
+        if self._context is None:
+            return self._io(sock, request, digest, limit, secrets, deadline)
+        # The handshake ends before any request byte is written, so a certificate that fails its check gets nothing.
+        try:
+            tls = self._context.wrap_socket(sock, server_hostname=self.name, do_handshake_on_connect=False)
+        except OSError:
+            return self._refused(digest, "tls_failed")
+        try:
+            try:
+                tls.do_handshake()
+            except ssl.SSLCertVerificationError as exc:
+                return self._refused(digest, cert_fault(exc.verify_code))
+            except TimeoutError:
+                return Reply(None, None, digest, None, False, "timeout", (), b"")
+            except OSError:
+                return self._refused(digest, "tls_failed")
+            version, leaf = tls.version(), tls.getpeercert(binary_form=True)
+            if version not in TLS_VERSIONS or not leaf:
+                return self._refused(digest, "tls_failed")
+            self.tls_versions.add(version_word(version))
+            self.groups.add(group_word(tls))
+            self.suites.add(suite_word(tls))
+            self.leaves.add(hashlib.sha256(leaf).hexdigest())
+            self.keys.add(leaf_key(leaf))
+            if not _ready(tls, deadline):
+                return Reply(None, None, digest, None, False, "deadline", (), b"")
+            return self._io(tls, request, digest, limit, secrets, deadline)
+        finally:
+            tls.close()
+
+    def _refused(self, digest: str, word: str) -> Reply:
+        """The reply of a request whose handshake failed with `word`, which tls_faults keeps."""
+        self.tls_faults.add(word)
+        return Reply(None, None, digest, None, False, word, (), b"")
+
+    def tls_facts(self) -> dict[str, Any]:
+        """The peer facts of an https client, closed words, hashes and counts, none of them secret: the lowest TLS
+        version a handshake agreed (None when none ended), the sorted words of the groups agreed, the sorted SHA-256
+        hashes of the distinct leaf certificates, at most MAX_LEAVES, how many there were, and the distinct key types
+        and sizes of those leaves, sorted, at most MAX_LEAVES; mcp-call's keys and order. Then the sorted words of the
+        handshakes that failed, since a check record whose session never opened names only no_session. Last, the suite
+        word: legacy when any handshake agreed a legacy suite, else modern, and None when none ended."""
+        leaves = sorted(self.leaves)
+        keys = sorted(self.keys, key=lambda key: (key[0], -1 if key[1] is None else key[1]))
+        return {
+            "tls_version": min(self.tls_versions, key=VERSION_ORDER.index) if self.tls_versions else None,
+            "tls_groups": sorted(self.groups),
+            "peer_cert_sha256s": leaves[:MAX_LEAVES],
+            "peer_cert_count": len(leaves),
+            "peer_keys": [{"type": kind, "size": size} for kind, size in keys[:MAX_LEAVES]],
+            "tls_faults": sorted(self.tls_faults),
+            "tls_suite": ("legacy" if "legacy" in self.suites else "modern") if self.tls_versions else None,
+        }
+
+    def _io(self, sock: socket.socket, request: bytearray, digest: str, limit: int, secrets: tuple[bytearray, ...],
+            deadline: float) -> Reply:
+        """Write the request on a connected socket, plain or TLS, and read the reply within the bounds."""
         unsent: str | None = None
         try:
             sock.sendall(request)
@@ -638,20 +953,7 @@ class Client:
             if unsent is not None or fault is None:
                 fault = unsent or ("no_reply" if not received else "not_http")
             return Reply(None, None, digest, response, cut, fault, (), b"")
-        raw = bytes(received[start:])
-        if isinstance(framing, int):
-            body_bytes = raw[:framing]
-            if fault is None and len(raw) < framing:
-                fault = "short"
-        elif framing == "chunked":
-            chunks = _dechunk(raw)
-            body_bytes = b"" if chunks is None else chunks[0]
-            if fault is None and chunks is None:
-                fault = "not_http"
-            elif fault is None and chunks is not None and not chunks[1]:
-                fault = "short"
-        else:
-            body_bytes = raw
+        body_bytes, fault = _framed(bytes(received[start:]), framing, fault)
         form = _form(headers.get("content-type"), body_bytes)
         return Reply(status, form, digest, response, cut, fault, tuple(headers.get("mcp-session-id", ())), body_bytes,
                      tuple(headers.get("www-authenticate", ())))

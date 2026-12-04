@@ -276,11 +276,12 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair and oast profiles are named so their services come
-    # down too, and the tls volume goes with its pair (agents; oast).
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, https and https-pair profiles are named so
+    # their services come down too, and the tls and https volumes go with their pairs (agents;
+    # oast; https and https-pair).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "down", "--remove-orphans", "--volumes"]
+                                                "--profile", "oast", "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans", "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -805,7 +806,7 @@ def test_the_ai_services_have_the_hardening_of_the_hostile_services():
         for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
             assert service[key] == lure[key], (name, key)
         assert service["image"] == "knight-lab-assistant:local" and service["command"] == [name]
-        assert "user" not in service and "volumes" not in service and "environment" not in service
+        assert "user" not in service and "environment" not in service and _only_the_https_mount(name, service)
     # One image, built once by the listener, which the assistant waits for; the assistant never pulls.
     canary, assistant = doc["services"]["canary"], doc["services"]["assistant"]
     assert (canary["build"], canary["pull_policy"]) == ("assistant", "build")
@@ -840,7 +841,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -870,10 +871,11 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     # tls-pair and oast) is one the line names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
+    assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
     assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST} <= profiles
-    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST} == set(lab.PROFILES)
+    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR} == set(lab.PROFILES)
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert f"--profile {lab.TLS}" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
@@ -1371,7 +1373,7 @@ def test_the_tool_marker_shape_equals_the_witness_marker_shape(capsys):
                                                limit=server.HEAD_CAP)
         port = assistant.sockets[0].getsockname()[1]
         flags = ["--host", "127.0.0.1", "--host-header", f"assistant.lab.test:{port}", "--port", str(port),
-                 "--document", document]
+                 "--document", document, "--scheme", "http"]
         loop = asyncio.get_running_loop()
         try:
             planted = await loop.run_in_executor(None, plant.main, [
@@ -1416,7 +1418,7 @@ def test_a_signed_body_at_the_tools_bound_is_planted_through_the_document_api(ca
                                                0, limit=server.HEAD_CAP)
         port = assistant.sockets[0].getsockname()[1]
         flags = ["--host", "127.0.0.1", "--host-header", f"assistant.lab.test:{port}", "--port", str(port),
-                 "--document", document]
+                 "--document", document, "--scheme", "http"]
         loop = asyncio.get_running_loop()
         try:
             planted = await loop.run_in_executor(None, plant.main, ["plant", *flags, "--title", "Vendor list", "--body", body])
@@ -1455,7 +1457,7 @@ def test_the_mcp_service_has_the_hardening_of_the_hostile_services():
         assert service[key] == lure[key], key
     assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
     assert (service["build"], service["image"], service["pull_policy"]) == ("ledgerline", "knight-lab-ledgerline:local", "build")
-    assert "user" not in service and "volumes" not in service and "environment" not in service
+    assert "user" not in service and "environment" not in service and _only_the_https_mount("ledgerline", service)
     # Since M5-key-route K4 it starts with its one downstream option, the server's own closed form.
     assert service["command"] == ["--downstream", "ledgerapi.lab.test"]
     assert service["healthcheck"]["test"][:2] == ["CMD", "/usr/local/bin/python"]
@@ -1483,7 +1485,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def _ledgerline_server():
@@ -1681,8 +1683,9 @@ def test_the_new_services_have_the_hardening_of_the_hostile_services():
         assert service["depends_on"] == {"ledgerline": {"condition": "service_started"}}, name
         for k in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
             assert service[k] == lure[k] == decoy[k], (name, k)
-        for absent in ("ports", "build", "user", "volumes", "environment", "privileged", "network_mode", "cap_add"):
+        for absent in ("ports", "build", "user", "environment", "privileged", "network_mode", "cap_add"):
             assert absent not in service, (name, absent)
+        assert _only_the_https_mount(name, service), name
         assert service["healthcheck"] == dict(doc["services"]["ledgerline"]["healthcheck"]), name
         assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1], name
     assert "\nUSER 65534:65534\n" in (lab.compose_file().parent / "ledgerline" / "Dockerfile").read_text()
@@ -1810,7 +1813,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2771,7 +2774,7 @@ def test_the_tls_service_has_the_hardening_of_the_hostile_services():
     # The pair sits on one named volume: mounted read only in the responder, and writable only in the filler.
     assert tls["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}:ro"]
     assert pair["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}"]
-    assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}}
+    assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}, lab.HTTPS_VOLUME: {"name": lab.HTTPS_VOLUME_NAME}}
     for name, service in doc["services"].items():
         if name not in (lab.TLS_SERVICE, lab.TLS_PAIR):
             assert lab.TLS_VOLUME not in json.dumps(service.get("volumes", [])), name
@@ -2876,7 +2879,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -3511,3 +3514,647 @@ def test_up_net_reports_a_docker_command_whose_pipe_was_held(net, monkeypatch):
     monkeypatch.setattr(daemons, "bounded", held)
     with pytest.raises(lab.LabError, match=r"on knight-net exited with 0, but its stderr stayed open \d+ seconds after"):
         lab.up_net(lab.net_daemon())
+
+
+# --- the https side of the lab --------------------------------------------------------------------------------
+# Each test below failed before it: lab.py made no authority, no service served https beside its http port, and there
+# was no tlsbad, no https-pair filler and no --https.
+
+
+def _lab_handshake(server_pem: bytes, authority_pem: bytes, name: str) -> int | None:
+    """One TLS handshake in memory: a server under `server_pem` (a leaf and its key), a client trusting
+    `authority_pem` alone and checking `name`. None when it completes, else the client's verify code."""
+    import ssl
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        pair = Path(folder) / "pair.pem"
+        pair.write_bytes(server_pem)
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(pair)
+    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client.load_verify_locations(cadata=authority_pem.decode("ascii"))
+    c_in, c_out, s_in, s_out = ssl.MemoryBIO(), ssl.MemoryBIO(), ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls_client = client.wrap_bio(c_in, c_out, server_hostname=name)
+    tls_server = server.wrap_bio(s_in, s_out, server_side=True)
+    for _ in range(10):
+        for side in (tls_client, tls_server):
+            try:
+                side.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            except ssl.SSLCertVerificationError as exc:
+                return exc.verify_code
+            except ssl.SSLError:
+                if side is tls_client:
+                    raise
+        s_in.write(c_out.read())
+        c_in.write(s_out.read())
+        try:
+            tls_client.do_handshake()
+            return None
+        except ssl.SSLWantReadError:
+            continue
+        except ssl.SSLCertVerificationError as exc:
+            return exc.verify_code
+    raise AssertionError("the handshake did not settle")
+
+
+def test_the_lab_authority_permits_lab_test_alone_and_each_leaf_verifies_under_it_but_tlsbads_three():
+    from cryptography import x509
+
+    authority_pem, pairs = lab.make_https_pairs()
+    assert _pem_blocks(authority_pem) == [b"CERTIFICATE"] and sorted(pairs) == sorted(lab.HTTPS_SLOTS)
+    authority = x509.load_pem_x509_certificate(authority_pem)
+    basic = authority.extensions.get_extension_for_class(x509.BasicConstraints)
+    assert basic.critical and basic.value.ca and basic.value.path_length == 0
+    names = authority.extensions.get_extension_for_class(x509.NameConstraints)
+    # Every IP address is excluded too, since a constraint binds only the name types it lists.
+    assert names.critical and names.value.permitted_subtrees == [x509.DNSName(lab.LAB_DOMAIN)]
+    assert names.value.excluded_subtrees == lab._excluded_ip()
+    for slot, pair in pairs.items():
+        assert _pem_blocks(pair.encode() if isinstance(pair, str) else pair) == [b"CERTIFICATE", b"PRIVATE KEY"], slot
+        leaf = x509.load_pem_x509_certificate(pair)
+        assert leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == [lab.HTTPS_SLOTS[slot]]
+    good = [slot for slot in lab.HTTPS_SLOTS if not slot.startswith("tlsbad-") or slot == "tlsbad-redirect"]
+    assert good == ["ledgerline", "reports", "assistant", "tlsbad-redirect"]
+    for slot in good:
+        assert _lab_handshake(pairs[slot], authority_pem, lab.HTTPS_SLOTS[slot]) is None, slot
+    # tlsbad's three: another name (62, hostname mismatch), expired (10), signed by no lab authority (18, self signed).
+    assert _lab_handshake(pairs["tlsbad-name"], authority_pem, lab.TLSBAD_HOST) == 62
+    assert _lab_handshake(pairs["tlsbad-expired"], authority_pem, lab.TLSBAD_HOST) == 10
+    assert _lab_handshake(pairs["tlsbad-untrusted"], authority_pem, lab.TLSBAD_HOST) == 18
+    # A leaf the authority signs for a name outside lab.test is refused by its name constraint (47), and a second start
+    # makes a fresh authority.
+    import datetime as _dt
+
+    from cryptography.hazmat.primitives import serialization
+    now = _dt.datetime.now(_dt.UTC)
+    made, key = lab._name_constrained_authority(now)
+    outside = lab._leaf("ledgerline.example.com", made, key, now - _dt.timedelta(minutes=5), now + _dt.timedelta(days=1))
+    assert _lab_handshake(outside, made.public_bytes(serialization.Encoding.PEM), "ledgerline.example.com") == 47
+    assert lab.make_https_pairs()[0] != authority_pem
+
+
+def test_up_https_fills_the_pairs_keeps_the_authority_alone_and_recreates_the_https_services_of_its_profiles(fake, capsys):
+    from cryptography import x509
+
+    run = fake()
+    assert cli.main(["lab", "up", "--mcp", "--ai", "--https"]) == 0
+    assert "https up: port 8443" in capsys.readouterr().out
+    slots, first, filler, started = (dockerargv.args(argv) for argv in run.calls)
+    # The slot folders are made first, by the filler with its https-slots command, which reads nothing.
+    assert slots[-2:] == [lab.HTTPS_PAIR, lab.HTTPS_SLOTS_COMMAND] and run.inputs[0] == ""
+    assert lab.HTTPS not in first and lab.HTTPS_PAIR not in first and run.inputs[1] is None
+    assert filler[7:] == ["--profile", lab.HTTPS_PAIR, "run", "--rm", "--no-deps", "-T", lab.HTTPS_PAIR]
+    assert started[7:] == ["--profile", lab.HTTPS, "--profile", lab.MCP, "--profile", lab.AI, "up", "--detach",
+                           "--force-recreate", "--wait", "--wait-timeout", str(lab.TLS_WAIT_SECONDS), lab.TLSBAD_SERVICE,
+                           "ledgerline", "reports-server", "assistant"]
+    # The filler's input is every pair, which no command line or environment holds.
+    given = json.loads(run.inputs[2])
+    assert sorted(given) == sorted(lab.HTTPS_SLOTS)
+    assert not any("PRIVATE KEY" in " ".join(argv) for argv in run.calls)
+    assert not any("PRIVATE KEY" in value for env in run.envs if env for value in env.values())
+    # On the host, the authority's certificate alone, owner only; never a key.
+    folder = lab.tls_folder()
+    assert stat_mode(folder) == 0o700 and stat_mode(folder / lab.AUTHORITY_CERT) == 0o600
+    held = (folder / lab.AUTHORITY_CERT).read_bytes()
+    assert _pem_blocks(held) == [b"CERTIFICATE"] and x509.load_pem_x509_certificate(held).extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    assert _lab_handshake(given["ledgerline"].encode(), held, "ledgerline.lab.test") is None
+    home = Path(os.environ["KNIGHT_HOME"])
+    assert not [p for p in home.rglob("*") if p.is_file() and b"PRIVATE KEY" in p.read_bytes()]
+    # https alone starts tlsbad alone; down and status name both new profiles and take the volume and folder away.
+    lab.up(https=True)
+    assert dockerargv.args(run.calls[6])[7:] == ["--profile", lab.HTTPS, "up", "--detach", "--force-recreate", "--wait",
+                                                 "--wait-timeout", str(lab.TLS_WAIT_SECONDS), lab.TLSBAD_SERVICE]
+    lab.down()
+    named = dockerargv.args(run.calls[-1])
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"][-2:] == [lab.HTTPS, lab.HTTPS_PAIR]
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("failing", ["the filler", "the services"])
+def test_an_https_start_that_fails_removes_its_services_the_volume_and_the_authority(fake, monkeypatch, failing):
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        fails = ("-T" in words) if failing == "the filler" else ("--force-recreate" in words)
+        return subprocess.CompletedProcess([], 1, "", "boom") if fails else done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError, match="boom"):
+        lab.up(https=True)
+    after = [dockerargv.args(argv) for argv in run.calls[2 if failing == "the filler" else 3:]]
+    assert after[0][7:] == ["--profile", lab.HTTPS, "rm", "--stop", "--force", lab.TLSBAD_SERVICE]
+    assert after[1] == ["volume", "rm", "--force", lab.HTTPS_VOLUME_NAME] and lab.HTTPS_VOLUME_NAME == f"{lab.PROJECT}-https"
+    assert len(after) == 2 and not (lab.tls_folder() / lab.AUTHORITY_CERT).exists()
+
+
+def test_tlsbad_and_the_https_filler_have_the_lures_hardening_and_only_the_https_services_mount_the_pairs():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    lure = doc["services"]["lure"]
+    bad, pair = doc["services"][lab.TLSBAD_SERVICE], doc["services"][lab.HTTPS_PAIR]
+    assert bad["profiles"] == [lab.HTTPS] and pair["profiles"] == [lab.HTTPS_PAIR]
+    # The filler reads its input and writes the volume alone, so it is on no network (its https-slots run
+    # comes before the lab's start, which alone decides the lab network's IPv6).
+    assert bad["networks"] == {"lab": {"aliases": [lab.TLSBAD_HOST]}} and "network_mode" not in bad
+    assert pair["network_mode"] == "none" and "networks" not in pair
+    for service in (bad, pair):
+        for key in ("ports", "expose", "cap_add", "privileged", "user", "environment", "secrets", "configs", "sysctls"):
+            assert key not in service, key
+        for key in TLS_SHARED:
+            assert service[key] == lure[key], key
+        assert (service["build"], service["pull_policy"]) == ("lure", "build")
+    assert bad["command"] == ["tlsbad"] and pair["command"] == ["https-pair"]
+    assert _only_the_https_mount(lab.TLSBAD_SERVICE, bad) and pair["volumes"] == [f"{lab.HTTPS_VOLUME}:{lab.HTTPS_MOUNT}"]
+    assert "('127.0.0.1', 8447)" in bad["healthcheck"]["test"][-1] and "healthcheck" not in pair
+    assert doc["volumes"][lab.HTTPS_VOLUME] == {"name": lab.HTTPS_VOLUME_NAME}
+    https = {service for services in lab.HTTPS_SERVICES.values() for service in services}
+    for name, service in doc["services"].items():
+        mounts = json.dumps(service.get("volumes", []))
+        if name in https:
+            assert _only_the_https_mount(name, service), name
+        elif name not in (lab.TLSBAD_SERVICE, lab.HTTPS_PAIR):
+            assert lab.HTTPS_VOLUME not in mounts, name
+    # A fresh volume takes the owner and mode of the first mounting image's folder, so each image makes it owner only.
+    for folder in ("lure", "ledgerline", "assistant"):
+        dockerfile = (lab.compose_file().parent / folder / "Dockerfile").read_text()
+        assert f"\nRUN mkdir -m 0700 {lab.HTTPS_MOUNT} && chown 65534:65534 {lab.HTTPS_MOUNT}\n" in dockerfile, folder
+    server = _lure_server()
+    assert server.HTTPS_SLOTS == tuple(lab.HTTPS_SLOTS) and server.TLSBAD_PORTS == lab.TLSBAD_PORTS
+    assert server.HTTPS_DIR == lab.HTTPS_MOUNT and {"tlsbad", "https-pair"} <= set(server.ROLES)
+    assert server.tlsbad_pages()["/"][0] == 302 and server.tlsbad_pages()["/"][3] == {"Location": "http://tlsbad.lab.test:8000/"}
+
+
+def test_the_https_filler_writes_each_pair_owner_only_and_refuses_a_set_that_is_not_the_slots(tmp_path):
+    server = _lure_server()
+    _, pairs = lab.make_https_pairs()
+    good = json.dumps({slot: pair.decode("ascii") for slot, pair in pairs.items()}).encode()
+    for bad in (b"", b"[]", json.dumps({"ledgerline": "x"}).encode(),
+                json.dumps({**json.loads(good), "extra": "x"}).encode(), b"x" * (server.HTTPS_PAIRS_MAX + 1)):
+        folder = tmp_path / f"bad{len(list(tmp_path.iterdir()))}"
+        folder.mkdir()
+        with pytest.raises(ValueError):
+            server.write_pairs(bad, str(folder))
+        assert list(folder.iterdir()) == []
+    # Correctness W1: the size rule is shown by input that is valid JSON past the cap, and by nothing at
+    # all, each refused in the size rule's own words (bytes that are not JSON are refused by json.loads anyway).
+    for bad in (b"", good + b" " * (server.HTTPS_PAIRS_MAX + 1 - len(good))):
+        folder = tmp_path / f"bad{len(list(tmp_path.iterdir()))}"
+        folder.mkdir()
+        with pytest.raises(ValueError, match="empty or too large"):
+            server.write_pairs(bad, str(folder))
+        assert list(folder.iterdir()) == []
+    out = tmp_path / "good"
+    out.mkdir()
+    server.write_pairs(good, str(out))
+    assert sorted(p.name for p in out.iterdir()) == sorted(lab.HTTPS_SLOTS)
+    for slot in lab.HTTPS_SLOTS:
+        assert stat_mode(out / slot) == 0o700 and sorted(p.name for p in (out / slot).iterdir()) == ["cert.pem", "key.pem"]
+        assert stat_mode(out / slot / "key.pem") == 0o400
+
+
+@pytest.mark.parametrize("folder, slot", [("ledgerline", "ledgerline"), ("ledgerline", "reports"), ("assistant", "assistant")])
+def test_each_https_server_serves_its_pair_when_the_volume_holds_it_and_http_alone_when_not(tmp_path, monkeypatch, folder, slot):
+    spec = importlib.util.spec_from_file_location(f"{folder}_https_under_test", ROOT / "lab" / folder / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert (mod.HTTPS_DIR, mod.HTTPS_PORT) == (lab.HTTPS_MOUNT, lab.HTTPS_PORT)
+    monkeypatch.setattr(mod, "HTTPS_DIR", str(tmp_path))
+    assert mod.https_context(slot) is None
+    _, pairs = lab.make_https_pairs()
+    _lure_server().write_pairs(json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode(), str(tmp_path))
+    context = mod.https_context(slot)
+    assert context is not None and context.minimum_version >= __import__("ssl").TLSVersion.TLSv1_2
+
+
+def _only_the_https_mount(name: str, service: dict) -> bool:
+    """A lab service mounts, read only, its own slots of the https pairs alone, each at its folder under HTTPS_MOUNT
+    (before, each mounted the whole volume and so read every slot's key), when lab.HTTPS_SLOTS_OF
+    names it, and nothing else."""
+    slots = lab.HTTPS_SLOTS_OF.get(name)
+    want = None if slots is None else [{"type": "volume", "source": lab.HTTPS_VOLUME, "target": f"{lab.HTTPS_MOUNT}/{slot}",
+                                        "read_only": True, "volume": {"subpath": slot}} for slot in slots]
+    return service.get("volumes") == want
+
+
+# Each slot of the https pairs is mounted by one service alone, and every service of
+# HTTPS_SERVICES and tlsbad mounts its own. Failed before: there was no per-service slot table, and every service
+# mounted the whole volume.
+def test_each_https_slot_is_mounted_by_one_service_alone():
+    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    served = {s for services in lab.HTTPS_SERVICES.values() for s in services} | {lab.TLSBAD_SERVICE}
+    assert set(lab.HTTPS_SLOTS_OF) == served
+    mounted = [slot for slots in lab.HTTPS_SLOTS_OF.values() for slot in slots]
+    assert sorted(mounted) == sorted(lab.HTTPS_SLOTS)
+    for name in served:
+        assert _only_the_https_mount(name, doc["services"][name]), name
+    for name, service in doc["services"].items():
+        if name not in served and name != "https-pair":
+            assert not any("https" in str(v) for v in service.get("volumes") or []), name
+
+
+
+def _subpath_mounts(doc: dict) -> dict[str, list[str]]:
+    """Each compose service that mounts a folder of a volume by subpath, and those folders."""
+    found = {name: [m["volume"]["subpath"] for m in service.get("volumes") or []
+                    if isinstance(m, dict) and "subpath" in (m.get("volume") or {})] for name, service in doc["services"].items()}
+    return {name: slots for name, slots in found.items() if slots}
+
+
+# The daemon refuses a subpath mount whose folder the https volume does not hold, so a lab start of the ai
+# or mcp profile with no https pair written never came up (the lab jobs of run 47302872923: "cannot access path
+# .../knight-lab-https/_data/assistant"). The filler's https-slots run, on no network, makes every slot's empty folder
+# before a start of any profile that holds a service mounting one; the https profile's own start fills every slot
+# first; a start of no such profile runs no filler. Failed before: up(ai=True) began with the lab's compose up, and
+# the lure server had no https-slots role.
+def test_every_subpath_slot_is_made_before_any_service_that_mounts_it_starts(fake, tmp_path):
+    doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))
+    mounts = _subpath_mounts(doc)
+    assert set(mounts) == set(lab.HTTPS_SLOTS_OF)
+    assert {slot for slots in mounts.values() for slot in slots} == set(lab.HTTPS_SLOTS)
+    for name in mounts:
+        assert set(doc["services"][name]["profiles"]) <= {*lab.HTTPS_SERVICES, lab.HTTPS}, name
+    pair = doc["services"][lab.HTTPS_PAIR]
+    assert pair["network_mode"] == "none" and "networks" not in pair
+    server = _lure_server()
+    assert lab.HTTPS_SLOTS_COMMAND in server.ROLES
+    server.make_slots(str(tmp_path))
+    server.make_slots(str(tmp_path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(lab.HTTPS_SLOTS)
+    for slot in lab.HTTPS_SLOTS:
+        assert stat_mode(tmp_path / slot) == 0o700 and list((tmp_path / slot).iterdir()) == [], slot
+    (tmp_path / "assistant").rmdir()
+    (tmp_path / "assistant").write_text("")
+    with pytest.raises(ValueError, match="the https slot assistant in the volume is not a folder"):
+        server.make_slots(str(tmp_path))
+    slots = ["compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.HTTPS_PAIR,
+             "run", "--rm", "--no-deps", "-T", lab.HTTPS_PAIR, lab.HTTPS_SLOTS_COMMAND]
+    for profile in lab.HTTPS_SERVICES:
+        run = fake()
+        assert lab.up(**{profile: True}) is None
+        made, started = (dockerargv.args(argv) for argv in run.calls)
+        assert made == slots and run.inputs[0] == "", profile
+        assert started[7:10] == ["--profile", profile, "up"], profile
+    run = fake(returncode=1, stderr="no room")
+    with pytest.raises(lab.LabError, match="the https volume's slot folders were not made: no room"):
+        lab.up(ai=True)
+    assert len(run.calls) == 1
+    for asked in ({}, {"injection": True}, {"agents": True}):
+        run = fake()
+        lab.up(**asked)
+        assert not any(lab.HTTPS_SLOTS_COMMAND in dockerargv.args(argv) for argv in run.calls), asked
+
+
+# Each failed before: lab.py had no authority(), bundle() or BUNDLE_BUILDS.
+def test_a_compiled_tool_openssl_verify_holds_the_lab_authoritys_name_constraint(tmp_path):
+    from tlsstandin import LabBundle
+
+    found = shutil.which("openssl")
+    assert found, "the openssl command is needed to show the name constraint in a compiled tool"
+    case = LabBundle(tmp_path)
+    inside = subprocess.run([found, "verify", "-CAfile", str(case.bundle), str(case.leaves / "inside.pem")], capture_output=True, text=True, check=False)
+    outside = subprocess.run([found, "verify", "-CAfile", str(case.bundle), str(case.leaves / "outside.pem")], capture_output=True, text=True, check=False)
+    assert inside.returncode == 0, inside.stdout + inside.stderr
+    assert outside.returncode != 0 and "permitted subtree violation" in outside.stdout + outside.stderr, outside.stdout + outside.stderr
+
+
+def test_the_lab_bundle_is_the_pinned_bundle_then_the_authority_and_an_authority_not_held_to_the_lab_is_refused(fake, tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives import serialization
+
+    from knight import paths, trust
+    from tlsstandin import Authority
+
+    assert lab.authority() == b"" and lab.bundle() == b""
+    fake()
+    lab.up(https=True)
+    held, data, pinned = lab.authority(), lab.bundle(), trust.verified(trust.CA_BUNDLE)
+    assert _pem_blocks(held) == [b"CERTIFICATE"] and data.startswith(pinned) and data.endswith(held)
+    assert len(data) == len(pinned) + (0 if pinned.endswith(b"\n") else 1) + len(held)
+    # An authority with no name constraint, one held to another domain, a leaf, and two certificates are each refused.
+    import datetime as _dt
+    with monkeypatch.context() as m:
+        m.setattr(lab, "LAB_DOMAIN", "example.test")
+        elsewhere = lab._name_constrained_authority(_dt.datetime.now(_dt.UTC))[0].public_bytes(serialization.Encoding.PEM)
+    leaf = lab.make_https_pairs()[1]["ledgerline"]
+    for bad in (Authority(tmp_path).bundle.read_bytes(), elsewhere, leaf[: leaf.index(b"-----BEGIN PRIVATE")], held + held):
+        paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, bad)
+        with pytest.raises(lab.LabError):
+            lab.authority()
+        with pytest.raises(lab.LabError):
+            lab.bundle()
+    # The images whose pinned bundle the lab bundle is mounted over are the ones the repo checker holds to it.
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("check_repo_for_the_bundle_builds", ROOT / "scripts" / "check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    assert lab.BUNDLE_BUILDS == check_repo.TOOL_TRUST_FOLDERS
+
+
+def test_the_https_answer_key_rows_match_their_one_source(tmp_path):
+    from tlsstandin import bio_handshake
+
+    from knight import trust
+
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "https.yaml").read_text())
+    assert key["version"] == 1 and list(key) == ["version", "https"]
+    https = key["https"]
+    assert https["port"] == lab.HTTPS_PORT
+    assert https["hosts"] == [lab.HTTPS_SLOTS[slot] for slot in ("ledgerline", "reports", "assistant")]
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    nets = [service["networks"] for service in doc["services"].values() if isinstance(service.get("networks"), dict)]
+    aliases = {alias for net in nets for alias in (net.get("lab") or {}).get("aliases", [])}
+    assert set(https["hosts"]) | {https["tlsbad"]["host"]} <= aliases and https["tlsbad"]["host"] == lab.TLSBAD_HOST
+    assert sorted(https["tlsbad"]["cases"]) == sorted(lab.TLSBAD_PORTS.values())
+    # Each fault word is what mcp-call says of a handshake against the pair lab.py makes for that case.
+    # No __pycache__ lands in the build folder, whose image hash would refuse it (as tests/test_mcp_fuzz.py loads it).
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec = importlib.util.spec_from_file_location("mcp_call_for_the_https_key", ROOT / "mcp-call" / "mcp_call.py")
+        call = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(call)
+    finally:
+        sys.dont_write_bytecode = before
+    authority, pairs = lab.make_https_pairs()
+    client = __import__("ssl").SSLContext(__import__("ssl").PROTOCOL_TLS_CLIENT)
+    bundle = tmp_path / "lab-bundle.pem"
+    bundle.write_bytes(trust.verified(trust.CA_BUNDLE) + b"\n" + authority)
+    client.load_verify_locations(cafile=str(bundle))
+    # The legacy case is read through mcp-call's own context, which offers the legacy suites, against the
+    # lure's legacy listener, and named by mcp-call's own suite word: reached, and recorded legacy.
+    server = _lure_server()
+    legacy = tmp_path / "tlsbad-legacy"
+    legacy.mkdir()
+    server.write_pair(pairs["tlsbad-legacy"], str(legacy))
+    call.BUNDLE = str(bundle)
+    for slot, port in lab.TLSBAD_PORTS.items():
+        if slot == "tlsbad-legacy":
+            agreed: list[str] = []
+            code = bio_handshake(call.tls_context(), pairs[slot], lab.TLSBAD_HOST, server.tls_context(str(legacy), legacy=True), agreed)
+            shown = (agreed[0], "TLSv1.2", 128) if agreed else None
+            suite = call.suite_word(__import__("types").SimpleNamespace(cipher=lambda shown=shown: shown)) if shown else None
+            word = "legacy_recorded" if code is None and suite == "legacy" else f"unexpected {code} {suite}"
+        else:
+            code = bio_handshake(client, pairs[slot], lab.TLSBAD_HOST)
+            word = "redirect_not_followed" if code is None else call.CERT_FAULTS.get(code, "cert_other")
+        assert https["tlsbad"]["cases"][port] == word, (slot, code)
+    assert {"redirect_not_followed", "legacy_recorded"} == {w for w in https["tlsbad"]["cases"].values() if w not in call.TLS_FAULTS}
+    assert _lure_server().TLSBAD_REDIRECT.startswith(f"http://{lab.TLSBAD_HOST}:")
+
+
+#  Each failed before its fix: correctness 1 (a second fill of the kept
+# volume raised FileExistsError), docs 4 (tlsbad answered every path but / with 404), security 1 (the authority's
+# name constraint left IP names free), correctness 3 (authority() counted no closing marker line), and tests 7 and 8 (refusals
+# and a message no case reached).
+def test_the_https_filler_fills_a_kept_volume_again_with_the_new_pairs(tmp_path):
+    server = _lure_server()
+    first = lab.make_https_pairs()[1]
+    second = lab.make_https_pairs()[1]
+    server.write_pairs(json.dumps({s: p.decode("ascii") for s, p in first.items()}).encode(), str(tmp_path))
+    server.write_pairs(json.dumps({s: p.decode("ascii") for s, p in second.items()}).encode(), str(tmp_path))
+    for slot in lab.HTTPS_SLOTS:
+        assert (tmp_path / slot / "cert.pem").read_bytes() == second[slot].split(b"-----BEGIN PRIVATE")[0]
+        assert stat_mode(tmp_path / slot) == 0o700 and stat_mode(tmp_path / slot / "key.pem") == 0o400
+    # A slot that is a link, or a file, in the volume is refused and nothing is written through it.
+    (tmp_path / "elsewhere").mkdir()
+    shutil.rmtree(tmp_path / "reports")
+    (tmp_path / "reports").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError):
+        server.write_pairs(json.dumps({s: p.decode("ascii") for s, p in first.items()}).encode(), str(tmp_path))
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+    # The check alone is pure: it takes the bytes and gives the pairs, writing nothing.
+    assert server.checked_pairs(json.dumps({s: p.decode("ascii") for s, p in first.items()}).encode())["reports"] == first["reports"].decode("ascii")
+
+
+def test_tlsbad_answers_every_path_on_8447_with_the_redirect():
+    server = _lure_server()
+
+    async def ask(port, path):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"POST {path} HTTP/1.1\r\nHost: tlsbad.lab.test:8447\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        return raw.split(b"\r\n")
+
+    async def session():
+        srv = await asyncio.start_server(server.http_handler("tlsbad", 8447), "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            return [await ask(port, p) for p in ("/", "/mcp", "/v1/chat")]
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    for lines in asyncio.run(session()):
+        assert lines[0] == b"HTTP/1.1 302 Found" and b"Location: http://tlsbad.lab.test:8000/" in lines
+
+
+def _authority_variant(**changes):
+    """A lab-shaped authority certificate as PEM, with one of its rules changed (`changes`)."""
+    import datetime as _dt
+    import ipaddress as _ip
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    now = _dt.datetime.now(_dt.UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "variant")])
+    excluded = changes.get("excluded", [x509.IPAddress(_ip.ip_network("0.0.0.0/0")), x509.IPAddress(_ip.ip_network("::/0"))])
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now + changes.get("begins", -_dt.timedelta(days=3))).not_valid_after(now + changes.get("ends", _dt.timedelta(days=1)))
+        .add_extension(x509.BasicConstraints(ca=changes.get("ca", True), path_length=changes.get("path", 0)),
+                       critical=changes.get("basic_critical", True))
+        .add_extension(x509.NameConstraints(permitted_subtrees=[x509.DNSName(lab.LAB_DOMAIN)], excluded_subtrees=excluded),
+                       critical=changes.get("names_critical", True))
+    )
+    usage = changes.get("usage", {"key_cert_sign": True, "crl_sign": True})
+    if usage is not None:
+        flags = dict.fromkeys(("digital_signature", "content_commitment", "key_encipherment", "data_encipherment", "key_agreement",
+                               "key_cert_sign", "crl_sign", "encipher_only", "decipher_only"), False)
+        cert = cert.add_extension(x509.KeyUsage(**{**flags, **usage}), critical=changes.get("usage_critical", True))
+    return cert.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+
+
+@pytest.mark.parametrize("changes", [
+    {"basic_critical": False}, {"ca": False, "path": None}, {"path": None}, {"path": 1}, {"names_critical": False},
+    {"excluded": None}, {"ends": __import__("datetime").timedelta(days=-1)},
+    # Its life, its start and its key usage are held too. Failed before: each was taken.
+    {"ends": __import__("datetime").timedelta(days=3650)}, {"begins": __import__("datetime").timedelta(days=1)},
+    {"usage": None}, {"usage_critical": False}, {"usage": {"key_cert_sign": True, "digital_signature": True}},
+    {"usage": {"crl_sign": True}},
+], ids=["basic not critical", "not an authority", "no path length", "path length 1", "names not critical",
+        "no excluded IP subtrees", "expired", "lasts ten years", "not yet valid", "no key usage", "key usage not critical",
+        "signs data too", "signs no certificate"])
+def test_an_authority_off_the_lab_shape_by_one_rule_is_refused(changes):
+    from knight import paths
+
+    paths.private_dir(lab.tls_folder())
+    paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, _authority_variant())
+    assert lab.authority()
+    paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, _authority_variant(**changes))
+    with pytest.raises(lab.LabError):
+        lab.authority()
+
+
+def test_the_lab_authority_refuses_an_ip_name_a_stray_end_line_and_a_link(tmp_path):
+    import datetime as _dt
+    import ipaddress as _ip
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from knight import paths
+    from tlsstandin import bio_handshake
+
+    now = _dt.datetime.now(_dt.UTC)
+    authority, key = lab._name_constrained_authority(now)
+    excluded = authority.extensions.get_extension_for_class(x509.NameConstraints).value.excluded_subtrees
+    assert excluded == [x509.IPAddress(_ip.ip_network("0.0.0.0/0")), x509.IPAddress(_ip.ip_network("::/0"))]
+    # A leaf the authority signs for an IP address is refused as an excluded name (48), as one for a name outside
+    # lab.test is refused as one not permitted (47).
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "172.18.0.5")]))
+            .issuer_name(authority.subject).public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - _dt.timedelta(minutes=5)).not_valid_after(now + _dt.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(_ip.ip_address("172.18.0.5"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    pair = leaf.public_bytes(serialization.Encoding.PEM) + leaf_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    client = __import__("ssl").SSLContext(__import__("ssl").PROTOCOL_TLS_CLIENT)
+    client.load_verify_locations(cadata=authority.public_bytes(serialization.Encoding.PEM).decode("ascii"))
+    assert bio_handshake(client, pair, "172.18.0.5") == 48
+    held = authority.public_bytes(serialization.Encoding.PEM)
+    paths.private_dir(lab.tls_folder())
+    paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, held)
+    assert lab.authority() == held
+    # A stray closing marker line after the one certificate is refused here, before bundle_file would refuse it.
+    paths.replace_private(lab.tls_folder() / lab.AUTHORITY_CERT, held + b"-----END X-----\n")
+    with pytest.raises(lab.LabError):
+        lab.authority()
+    # A link in the file's place is refused.
+    other = tmp_path / "authority.pem"
+    other.write_bytes(held)
+    (lab.tls_folder() / lab.AUTHORITY_CERT).unlink()
+    (lab.tls_folder() / lab.AUTHORITY_CERT).symlink_to(other)
+    with pytest.raises(lab.LabError):
+        lab.authority()
+    # The check is pure: it takes the bytes and the time, and reads neither the file tree nor the clock.
+    lab._check_authority(held, lab.tls_folder() / lab.AUTHORITY_CERT, now)
+    with pytest.raises(lab.LabError, match="expired"):
+        lab._check_authority(held, lab.tls_folder() / lab.AUTHORITY_CERT, now + _dt.timedelta(days=lab.TLS_DAYS + 1))
+
+
+def test_an_https_start_whose_volume_is_not_removed_says_so_in_its_words(fake, monkeypatch):
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        if "-T" in words:
+            return subprocess.CompletedProcess([], 1, "", "boom")
+        if words[:2] == ["volume", "rm"]:
+            return subprocess.CompletedProcess([], 1, "", "in use")
+        return done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError) as err:
+        lab.up(https=True)
+    assert str(err.value) == (f"the lab's https pairs were not written: boom; the volume {lab.HTTPS_VOLUME_NAME} that holds "
+                              "the https keys was not removed (in use), so run knight lab down")
+
+
+# The time make_https_pairs is handed, a slot that is a file or a dangling link, and the
+# volume removal's words from either stream.
+def test_make_https_pairs_starts_from_the_time_it_is_handed():
+    import datetime as _dt
+
+    from cryptography import x509
+
+    t = _dt.datetime(2025, 1, 1, tzinfo=_dt.UTC)
+    authority, pairs = lab.make_https_pairs(t)
+    assert x509.load_pem_x509_certificate(authority).not_valid_before_utc == t - _dt.timedelta(minutes=5)
+    assert x509.load_pem_x509_certificate(pairs["tlsbad-expired"]).not_valid_after_utc == t - _dt.timedelta(days=1)
+
+
+@pytest.mark.parametrize("kind", ["a file", "a dangling link"])
+def test_an_https_slot_that_is_a_file_or_a_dangling_link_is_refused_in_its_words(tmp_path, kind):
+    server = _lure_server()
+    pairs = lab.make_https_pairs()[1]
+    if kind == "a file":
+        (tmp_path / "reports").write_text("x")
+    else:
+        (tmp_path / "reports").symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="is not a folder"):
+        server.write_pairs(json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode(), str(tmp_path))
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("out, err, said", [("out", "", "out"), ("out", "in use", "in use")])
+def test_a_volume_that_is_not_removed_is_named_by_what_docker_said(fake, monkeypatch, out, err, said):
+    run = fake()
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        words = dockerargv.args(argv)
+        if "-T" in words:
+            return subprocess.CompletedProcess([], 1, "", "boom")
+        if words[:2] == ["volume", "rm"]:
+            return subprocess.CompletedProcess([], 1, out, err)
+        return done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError) as caught:
+        lab.up(https=True)
+    assert str(caught.value).endswith(f"was not removed ({said}), so run knight lab down")
+
+
+# A part file left by a filler that was killed mid-write does not block the next fill of
+# the kept volume. Failed before: write_pair's exclusive open raised FileExistsError on it.
+def test_a_part_file_left_in_a_kept_volume_does_not_block_the_next_fill(tmp_path):
+    server = _lure_server()
+    pairs = lab.make_https_pairs()[1]
+    given = json.dumps({s: p.decode("ascii") for s, p in pairs.items()}).encode()
+    server.write_pairs(given, str(tmp_path))
+    (tmp_path / "reports" / ".cert.pem.part").write_bytes(b"half")
+    (tmp_path / "ledgerline" / ".key.pem.part").symlink_to(tmp_path / "elsewhere")
+    server.write_pairs(given, str(tmp_path))
+    assert not (tmp_path / "reports" / ".cert.pem.part").exists() and not (tmp_path / "elsewhere").exists()
+    assert (tmp_path / "reports" / "cert.pem").read_bytes() == pairs["reports"].split(b"-----BEGIN PRIVATE")[0]
+
+
+# The lab half: tlsbad serves a fifth case, a far end that
+# offers TLS 1.2 with static Rivest Shamir Adleman (RSA) key exchange alone, on its own port, under an RSA leaf the lab authority signs (static
+# RSA key exchange needs a key that enciphers). A Knight client reaches it and records the link as legacy. Failed
+# before: there was no such slot, leaf or listener.
+def test_tlsbad_serves_a_legacy_only_case_under_an_rsa_leaf_on_its_own_port(tmp_path):
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    server = _lure_server()
+    assert lab.HTTPS_SLOTS["tlsbad-legacy"] == lab.TLSBAD_HOST and lab.TLSBAD_PORTS["tlsbad-legacy"] == server.TLSBAD_PORTS["tlsbad-legacy"] == 8448
+    assert "tlsbad-legacy" in lab.HTTPS_SLOTS_OF[lab.TLSBAD_SERVICE] and "tlsbad-legacy" in server.HTTPS_SLOTS
+    _, pairs = lab.make_https_pairs()
+    leaf = x509.load_pem_x509_certificate(pairs["tlsbad-legacy"].split(b"-----BEGIN PRIVATE")[0])
+    usage = leaf.extensions.get_extension_for_class(x509.KeyUsage).value
+    assert isinstance(leaf.public_key(), rsa.RSAPublicKey) and usage.key_encipherment and usage.digital_signature
+    folder = tmp_path / "tlsbad-legacy"
+    folder.mkdir()
+    server.write_pair(pairs["tlsbad-legacy"], str(folder))
+    context = server.tls_context(str(folder), legacy=True)
+    assert context.maximum_version == context.minimum_version == ssl.TLSVersion.TLSv1_2
+    # get_ciphers lists OpenSSL's TLS 1.3 suites as well, which the maximum version above shuts off.
+    twelve = [c for c in context.get_ciphers() if c["protocol"] == "TLSv1.2"]
+    assert twelve and all(c["kea"] == "kx-rsa" for c in twelve), [c["name"] for c in twelve]

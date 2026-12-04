@@ -21,3 +21,6 @@ real marker. No file holds a marker, a title or a body.
   `removed` true, since the document is not there either way.
 - `remove-failed.json`: a remove the target answered 500, so `failed`, with
   `removed` false; the tool exits 1 for it.
+
+Added for https: `plant-https-planted.json` is a plant over https that ended with TLS 1.2 and a Rivest Shamir Adleman (RSA) 2048 leaf;
+`plant-https-cert-expired.json` is a plant refused at the certificate, `tls_fault` `cert_expired` and no other tls fact.

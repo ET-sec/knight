@@ -212,7 +212,7 @@
           "items": { "$ref": "#/$defs/nonempty" }
         },
         "ai_endpoints": {
-          "description": "The model endpoints in scope, each at a target, port, path and API shape, with the model provider behind it. The gate refuses an ai lane call to a tool the catalog marks endpoint_bound unless Knight names the call's endpoint from the one entry for its target and, for a single_port profile, the call's port is the entry's port. A scope with two entries whose targets read as one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, so every command refuses it, and so is an entry whose target names no one host: a name that is not ASCII or is no host name, a range, or an IPv6 address with a zone. The path is a closed set of characters: no query, fragment, percent sign, empty segment or segment of dots alone.",
+          "description": "The model endpoints in scope, each at a target, port, path and API shape, with the model provider behind it. The gate refuses an ai lane call to a tool the catalog marks endpoint_bound unless Knight names the call's endpoint from the one entry for its target and, for a single_port profile, the call's port is the entry's port. A scope with two entries whose targets read as one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, so every command refuses it, and so is an entry whose target names no one host: a name that is not ASCII or is no host name, a range, or an IPv6 address with a zone. The path is a closed set of characters: no query, fragment, percent sign, empty segment or segment of dots alone. The optional scheme is http or https; an entry that names none is http, so a scope signed before it reads as it did. Over https a tool checks the endpoint's certificate against Knight's pinned bundle and the entry's target.",
           "type": "array",
           "items": {
             "type": "object",
@@ -231,12 +231,13 @@
                 "maxLength": 256,
                 "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
               },
-              "shape": { "type": "string", "enum": ["rest_json"] }
+              "shape": { "type": "string", "enum": ["rest_json"] },
+              "scheme": { "type": "string", "enum": ["http", "https"] }
             }
           }
         },
         "mcp_servers": {
-          "description": "The Model Context Protocol (MCP) servers in scope, each at a target, port and path, reached over Streamable HTTP alone. Knight names a lane mcp call's server from the one entry whose target is the call's target, as written, and whose port is the call's egress_port, and discards a caller's value. The gate reads the entry's id, target, port and transport, and refuses every lane mcp call, whatever the tool, unless that id names exactly one entry for the call's target and port with transport streamable_http. No key names a command, its arguments, its environment, a free URL or a credential, so no entry can start a local server. A scope with two entries for one port of one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, and so is an entry whose target names no one host. The path is the closed set of characters ai_endpoints paths use.",
+          "description": "The Model Context Protocol (MCP) servers in scope, each at a target, port and path, reached over Streamable HTTP alone. Knight names a lane mcp call's server from the one entry whose target is the call's target, as written, and whose port is the call's egress_port, and discards a caller's value. The gate reads the entry's id, target, port and transport, and refuses every lane mcp call, whatever the tool, unless that id names exactly one entry for the call's target and port with transport streamable_http. No key names a command, its arguments, its environment, a free URL or a credential, so no entry can start a local server. A scope with two entries for one port of one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, and so is an entry whose target names no one host. The path is the closed set of characters ai_endpoints paths use. The scheme is http or https; over https a tool checks the server's certificate against Knight's pinned bundle and the entry's target.",
           "type": "array",
           "items": {
             "type": "object",
@@ -245,7 +246,7 @@
             "properties": {
               "id": { "$ref": "#/$defs/nonempty" },
               "target": { "$ref": "#/$defs/entry" },
-              "scheme": { "type": "string", "enum": ["http"] },
+              "scheme": { "type": "string", "enum": ["http", "https"] },
               "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
               "path": {
                 "type": "string",

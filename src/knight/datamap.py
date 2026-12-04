@@ -746,6 +746,18 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='lab-bundle-temp',
+        cls='D',
+        where='temp: a knight-lab-bundle- folder',
+        holds="a lab call's bundle file: the pinned Mozilla bundle byte for byte, then the lab authority's public certificate, 0444, mounted read-only over the tool image's pinned bundle on the lab network alone",
+        cap='the pinned bundle and one certificate, checked before it is written',
+        lifetime='removed when the call ends',
+        sites=(
+            ('src/knight/container.py', 'bundle_mount'),
+            ('src/knight/container.py', 'bundle_file'),
+        ),
+    ),
+    Row(
         id='falco-alerts-temp',
         cls='D',
         where='temp: a knight-falco- folder, then the path lab.alerts is given, written owner only',
@@ -852,6 +864,17 @@ ROWS: tuple[Row, ...] = (
         lifetime='removed by knight lab down, and by a knight lab up --tls whose filler or responder fails (lab._drop_tls); replaced at each knight lab up --tls',
         sites=(
             ('src/knight/lab.py', '_start_tls'),
+        ),
+    ),
+    Row(
+        id='lab-https-pairs',
+        cls='E',
+        where="key.pem and cert.pem, 0400, in a folder per pair of the Docker volume knight-lab-https (lab.HTTPS_VOLUME_NAME), a folder on the lanes daemon host's disk that the https-pair filler writes from the pipe _start_https gives it; and H/lab-tls/authority.pem, in an owner-only folder",
+        holds="the private keys and certificates of the lab's https leaves (ledgerline, reports, the assistant and tlsbad's four cases), made at knight lab up --https under a lab authority whose own key is dropped once they are signed; the Knight home holds the authority's certificate alone, never a key",
+        cap='lab.TLS_CERT_MAX for the host copy; lab/lure/server.py HTTPS_PAIRS_MAX for the pairs',
+        lifetime='removed by knight lab down, and by a knight lab up --https whose filler or services fail (lab._drop_https); replaced at each knight lab up --https',
+        sites=(
+            ('src/knight/lab.py', '_start_https'),
         ),
     ),
     Row(

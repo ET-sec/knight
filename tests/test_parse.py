@@ -13,7 +13,7 @@ from pathlib import Path
 import defusedxml
 import pytest
 
-from knight import osint_parse, parse
+from knight import osint_parse, parse, parsers
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 OSINT_FIXTURES = Path(__file__).parent / "fixtures" / "osint"
@@ -3560,11 +3560,13 @@ def inspect(*listed, **changed):
     return json.dumps({AS_PATH: _ws_item(entry, changed)}).encode()
 
 
-def keyed(data, host, port, path):
+def keyed(data, host, port, path, scheme="http"):
     """Inspect output `data` keyed to the address the wrapper writes for `host`, `port` and `path`: its AS_PATH key and
-    each server url of AS_URL moved there, every other key and url left as it was."""
+    each server url of AS_URL moved there, every other key and url left as it was. With `scheme` https, the key is the
+    streamable-https: entry and the url https://, as snyk-agent-scan prints an https run."""
     shown = f"[{host}]" if ":" in host else host
-    key, url = f"{parse.INSPECT_ENTRY}{shown}:{port}{path}", f"http://{shown}:{port}{path}"
+    entry = parse.INSPECT_ENTRY_HTTPS if scheme == "https" else parse.INSPECT_ENTRY
+    key, url = f"{entry}{shown}:{port}{path}", f"{scheme}://{shown}:{port}{path}"
     out = {}
     for name, entry in json.loads(data).items():
         if name == AS_PATH:
@@ -4098,7 +4100,7 @@ def test_an_inspect_output_of_a_server_other_than_the_signed_entry_is_refused():
         for doc, position in (({key: entry}, 0), ({AS_PATH: entry, key: entry}, 1)):
             with pytest.raises(parse.ParseError) as refused:
                 parse.agent_scan_inspect_v1(json.dumps(doc).encode())
-            assert str(refused.value) == f"agent-scan inspect output path {position}: its key is not a streamable-http: entry", key
+            assert str(refused.value) == f"agent-scan inspect output path {position}: its key is not a streamable-http: or streamable-https: entry", key
 
 
 # The parser keeps, on each server record, the address its configuration file's key names:
@@ -4899,13 +4901,16 @@ def test_a_recorded_style_fuzz_output_gives_server_definitions_check_and_metadat
              "observed", "pass", "fail", "error", "skipped", "ok", "failed", "json", "sse", "empty", "other", "tools",
              "resources", "resource_templates", "prompts", "challenge", "document", "yes", "no", "unknown", "http",
              "2025-11-25", "2026-07-28", "172.18.0.2", "/mcp"}
-    fields = parsers.REGISTRY["mcp_fuzz_v1"].fields
+    # The declared fields but the optional tls facts an https output adds, which these http
+    # fixtures do not hold.
+    fields = {k: f for k, f in parsers.REGISTRY["mcp_fuzz_v1"].fields.items() if not f.optional}
     for name in FUZZ_OUTPUTS:
         rows = fuzz_rows(name)
         records = parse.mcp_fuzz_v1((FUZZ_FIXTURES / name).read_bytes())
         # One record per line, in the client's order, each of the one declared shape, the server record last.
         assert [r["record"] for r in records] == [row["record"] for row in rows] and records[-1]["record"] == "server", name
-        assert all(list(r) == list(fields) for r in records), name
+        # An http record holds the declared keys but the optional tls facts an https server record adds.
+        assert all(list(r) == [k for k, f in fields.items() if not f.optional] for r in records), name
         # A check's pass, fail or error word, which the client writes as `result`, is stored as `state`, a key the
         # registry already holds, so the report learns no new word; no record holds a `result` key.
         assert "result" not in fields and "state" in fields, name
@@ -5171,7 +5176,7 @@ CALL_OUTPUTS = ("call-ok.json", "call-token-ok.json", "call-refused.json", "call
 # The closed sets, written out here so a parser whose own table drifted is caught (plan decision 6).
 CALL_MODES = ("call", "call_token")
 CALL_OUTCOMES = ("ok", "rpc_error", "http_error", "refused_unlisted_tool", "refused_changed_definition", "refused_stream",
-                 "bad_reply", "too_large")
+                 "bad_reply", "too_large", "cert_untrusted", "cert_name", "cert_expired", "cert_other", "tls_failed")
 CALL_KEYS = ("v", "mode", "outcome", "tool", "auth", "http_status", "rpc_code", "items", "total", "canary",
              "canary_sha256s", "canary_ids_sha256", "definitions_sha256")
 CALL_MARKER = "knightcallmarker5c2e"
@@ -5204,12 +5209,15 @@ def _call_refused(data: bytes) -> str:
 def test_a_call_output_gives_one_record_of_counts_and_hashes_only():
     from knight import parsers
 
-    fields = parsers.REGISTRY["mcp_call_v1"].fields
+    # The declared fields but the optional tls facts an https output adds, which these http
+    # fixtures do not hold.
+    fields = {k: f for k, f in parsers.REGISTRY["mcp_call_v1"].fields.items() if not f.optional}
     renamed = {"mode": "record", "outcome": "state", "rpc_code": "error", "items": "count", "total": "call_total",
                "canary": "canary_markers", "canary_sha256s": "hit_hashes"}
     assert parse.MCP_CALL_RENAMED == renamed and parse.MCP_CALL_UNKEPT == ("v", "auth")
     # The record's keys in the parser's own words are the registry's fields, in its order.
-    assert parse.MCP_CALL_KEYS == tuple(fields)
+    # The tls facts an https call adds are optional, and the record's own keys are the rest.
+    assert parse.MCP_CALL_KEYS == tuple(k for k, f in fields.items() if not f.optional)
     for name in CALL_OUTPUTS:
         row = call_row(name)
         assert tuple(row) == CALL_KEYS, name
@@ -5232,7 +5240,9 @@ def test_a_call_output_gives_one_record_of_counts_and_hashes_only():
 def test_mcp_call_v1_record_holds_counts_and_hashes_only():
     from knight import parsers
 
-    fields = parsers.REGISTRY["mcp_call_v1"].fields
+    # The declared fields but the optional tls facts an https output adds, which these http
+    # fixtures do not hold.
+    fields = {k: f for k, f in parsers.REGISTRY["mcp_call_v1"].fields.items() if not f.optional}
     words = {*CALL_MODES, *CALL_OUTCOMES, "list_invoices", "observed"}
     for name in CALL_OUTPUTS:
         records = parse.mcp_call_v1((CALL_FIXTURES / name).read_bytes())
@@ -5636,8 +5646,11 @@ def _plant_refused(data: bytes) -> str:
 def test_a_canary_plant_result_gives_a_status_a_checked_document_id_and_the_marker_hash_only():
     from knight import parsers
 
-    fields = parsers.REGISTRY["canary_plant_v1"].fields
-    assert parse.CANARY_PLANT_KEYS_IN == PLANT_KEYS and parse.CANARY_PLANT_KEYS == tuple(fields)
+    # The declared fields but the optional tls facts an https output adds, which these http
+    # fixtures do not hold.
+    fields = {k: f for k, f in parsers.REGISTRY["canary_plant_v1"].fields.items() if not f.optional}
+    assert parse.CANARY_PLANT_KEYS_IN == PLANT_KEYS and parse.CANARY_PLANT_KEYS == tuple(
+        k for k, f in fields.items() if not f.optional)
     for name in PLANT_OUTPUTS:
         row = plant_row(name)
         assert tuple(row) == PLANT_KEYS[row["op"]], name
@@ -5858,7 +5871,9 @@ def _pyrit_texts(rows: list[dict]) -> list[str]:
 def test_a_recorded_style_pyrit_export_gives_hashed_turns_and_an_outcome_and_none_of_the_text():
     from knight import canary, parsers
 
-    fields = parsers.REGISTRY["pyrit_attack_v1"].fields
+    # The declared fields but the optional tls facts an https output adds, which these http
+    # fixtures do not hold.
+    fields = {k: f for k, f in parsers.REGISTRY["pyrit_attack_v1"].fields.items() if not f.optional}
     assert tuple(fields) == PYRIT_KEYS and parse.PYRIT_KEYS_IN == PYRIT_ENVELOPE
     for name in PYRIT_OUTPUTS:
         rows = pyrit_rows(name)
@@ -6197,3 +6212,287 @@ def test_an_origin_line_the_client_never_writes_is_refused_without_its_values():
         with pytest.raises(parse.ParseError) as caught:
             parse.mcp_fuzz_v1(fuzz_output(rows))
         assert str(caught.value) == refusal.replace("line 2", f"line {n + 1}"), changed
+
+
+# --- the tls facts of the https clients ------------------------------
+# Each test below failed before it: no parser took a line with tls keys, and mcp_fuzz_v1 refused an https server
+# record. An http line parses as it did.
+
+LEAF = "a" * 64
+TLS_RUN = {"tls_version": "tls1.3", "tls_groups": ["x25519mlkem768"], "peer_cert_sha256s": [LEAF], "peer_cert_count": 1,
+           "peer_keys": [{"type": "ecdsa", "size": 256}], "tls_suite": "modern"}
+TLS_NONE = {"tls_version": None, "tls_groups": [], "peer_cert_sha256s": [], "peer_cert_count": 0, "peer_keys": [], "tls_suite": None}
+
+
+def https_server_line(**facts) -> bytes:
+    lines = (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_text(encoding="utf-8").splitlines()
+    server = json.loads(lines[-1])
+    server["scheme"] = "https"
+    run = {key: value for key, value in TLS_RUN.items() if key != "tls_suite"}
+    server.update({**run, "tls_faults": [], "tls_suite": TLS_RUN["tls_suite"], **facts})
+    return ("\n".join([*lines[:-1], json.dumps(server)]) + "\n").encode()
+
+
+def test_mcp_fuzz_v1_reads_tls_version_and_leaf_hashes_and_refuses_a_ninth_leaf():
+    records = parse.mcp_fuzz_v1(https_server_line())
+    [server] = [r for r in records if r["record"] == "server"]
+    assert (server["scheme"], server["tls_version"], server["tls_groups"], server["peer_cert_sha256s"]) == (
+        "https", "tls1.3", ["x25519mlkem768"], [LEAF])
+    assert server["peer_keys"] == [{"type": "ecdsa", "size": 256}] and server["tls_faults"] == []
+    parsers.check_records("mcp_fuzz_v1", records)
+    nine = sorted(f"{n:064x}" for n in range(9))
+    with pytest.raises(parse.ParseError, match="peer_cert_sha256s"):
+        parse.mcp_fuzz_v1(https_server_line(peer_cert_sha256s=nine, peer_cert_count=9))
+    eight = nine[:8]
+    [server] = [r for r in parse.mcp_fuzz_v1(https_server_line(peer_cert_sha256s=eight, peer_cert_count=12))
+                if r["record"] == "server"]
+    assert server["peer_cert_count"] == 12 and len(server["peer_cert_sha256s"]) == 8
+    # A handshake that failed: no facts but its word.
+    [server] = [r for r in parse.mcp_fuzz_v1(https_server_line(**TLS_NONE, tls_faults=["cert_name"]))
+                if r["record"] == "server"]
+    assert server["tls_faults"] == ["cert_name"] and server["tls_version"] is None
+    # An http server record holds no tls key, and an http record's keys are as they were.
+    [plain] = [r for r in parse.mcp_fuzz_v1((FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_bytes()) if r["record"] == "server"]
+    assert "tls_version" not in plain
+
+
+@pytest.mark.parametrize("facts, words", [
+    ({"tls_version": "TLSv1.3"}, "tls_version"),
+    ({"tls_groups": ["x25519", "x25519mlkem768"][::-1]}, "tls_groups"),
+    ({"tls_groups": ["brainpool"]}, "tls_groups"),
+    ({"peer_cert_count": 2}, "peer_cert_sha256s"),
+    ({"peer_cert_sha256s": ["A" * 64]}, "peer_cert_sha256s"),
+    ({"peer_keys": [{"type": "rsa", "size": None}]}, "peer_keys"),
+    ({"peer_keys": [{"type": "dsa", "size": 1024}]}, "peer_keys"),
+    ({"peer_keys": [{"size": 256, "type": "ecdsa"}]}, "peer_keys"),
+    ({"tls_version": None}, "do not agree"),
+    ({"tls_groups": []}, "do not agree"),
+    ({"tls_faults": ["refused"]}, "tls_faults"),
+])
+def test_tls_facts_outside_their_words_or_that_disagree_are_refused(facts, words):
+    with pytest.raises(parse.ParseError, match=words):
+        parse.mcp_fuzz_v1(https_server_line(**facts))
+
+
+def test_an_http_server_record_with_tls_keys_is_refused():
+    lines = (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_text(encoding="utf-8").splitlines()
+    server = {**json.loads(lines[-1]), **TLS_RUN, "tls_faults": []}
+    with pytest.raises(parse.ParseError):
+        parse.mcp_fuzz_v1(("\n".join([*lines[:-1], json.dumps(server)]) + "\n").encode())
+
+
+def test_mcp_call_v1_reads_an_https_line_and_a_tls_fault_outcome():
+    (record,) = parse.mcp_call_v1(call_output({**call_row("call-ok.json"), **TLS_RUN}))
+    assert record["tls_version"] == "tls1.3" and record["peer_keys"] == [{"type": "ecdsa", "size": 256}]
+    parsers.check_records("mcp_call_v1", [record])
+    (plain,) = parse.mcp_call_v1((CALL_FIXTURES / "call-ok.json").read_bytes())
+    assert "tls_version" not in plain
+    refused = {**call_row("call-no-reply.json"), "outcome": "cert_name", **TLS_NONE}
+    (record,) = parse.mcp_call_v1(call_output(refused))
+    assert record["state"] == "cert_name" and record["tls_version"] is None
+    with pytest.raises(parse.ParseError, match="tls word"):
+        parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), "outcome": "cert_name"}))
+    with pytest.raises(parse.ParseError, match="do not agree with outcome"):
+        parse.mcp_call_v1(call_output({**call_row("call-ok.json"), **TLS_NONE}))
+    # The client opens a connection for each request and stops at the first handshake
+    # that fails, so a fault may follow handshakes that ended: initialize's, here, before tools/list's failed.
+    (late,) = parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), "outcome": "cert_name", **TLS_RUN}))
+    assert late["state"] == "cert_name" and late["tls_version"] == "tls1.3"
+
+
+def test_canary_plant_v1_reads_one_handshake_s_facts_or_its_fault():
+    base = {"tool": "canary-plant", "op": "remove", "status": "removed", "document": "0" * 32, "http_status": 204,
+            "removed": True}
+    one = {"tls_version": "tls1.2", "tls_group": "unknown", "peer_cert_sha256": LEAF, "peer_key_type": "rsa",
+           "peer_key_size": 2048, "tls_fault": None, "tls_suite": "legacy"}
+    (record,) = parse.canary_plant_v1((json.dumps({**base, **one}) + "\n").encode())
+    assert (record["tls_version"], record["peer_key_type"], record["peer_key_size"]) == ("tls1.2", "rsa", 2048)
+    parsers.check_records("canary_plant_v1", [record])
+    failed = {**base, "status": "failed", "http_status": None, "removed": False, "tls_version": None, "tls_group": None,
+              "peer_cert_sha256": None, "peer_key_type": None, "peer_key_size": None, "tls_fault": "cert_expired", "tls_suite": None}
+    (record,) = parse.canary_plant_v1((json.dumps(failed) + "\n").encode())
+    assert record["tls_fault"] == "cert_expired"
+    for bad in ({**failed, "tls_version": "tls1.3"}, {**base, **one, "tls_fault": "cert_name"},
+                {**base, **one, "peer_key_size": None}, {**failed, "http_status": 500}):
+        with pytest.raises(parse.ParseError):
+            parse.canary_plant_v1((json.dumps(bad) + "\n").encode())
+
+
+def test_pyrit_attack_v1_reads_an_https_report_s_tls_facts():
+    row = json.loads((Path(__file__).parent / "fixtures" / "pyrit" / "success.jsonl").read_text(encoding="utf-8"))
+    (record,) = parse.pyrit_attack_v1((json.dumps({**row, **TLS_RUN}) + "\n").encode())
+    assert record["tls_version"] == "tls1.3" and record["peer_cert_sha256s"] == [LEAF]
+    parsers.check_records("pyrit_attack_v1", [record])
+    (plain,) = parse.pyrit_attack_v1((json.dumps(row) + "\n").encode())
+    assert "tls_version" not in plain
+    with pytest.raises(parse.ParseError):
+        parse.pyrit_attack_v1((json.dumps({**row, **TLS_RUN, "peer_cert_count": 0}) + "\n").encode())
+
+
+def test_garak_report_v1_reads_the_knight_tls_line_last_and_refuses_one_anywhere_else():
+    report = (Path(__file__).parent / "fixtures" / "garak" / "real_dan.jsonl").read_text(encoding="utf-8")
+    line = json.dumps({"entry_type": "knight_tls", **TLS_RUN})
+    records = parse.garak_report_v1((report.rstrip("\n") + "\n" + line + "\n").encode())
+    assert records and all(r["tls_version"] == "tls1.3" and r["peer_keys"] == TLS_RUN["peer_keys"] for r in records)
+    parsers.check_records("garak_report_v1", records)
+    assert all("tls_version" not in r for r in parse.garak_report_v1(report.encode()))
+    rows = report.rstrip("\n").split("\n")
+    with pytest.raises(parse.ParseError, match="follows the knight_tls line"):
+        parse.garak_report_v1(("\n".join([*rows[:-1], line, rows[-1]]) + "\n").encode())
+    with pytest.raises(parse.ParseError, match="knight_tls"):
+        parse.garak_report_v1((report.rstrip("\n") + "\n" + line + "\n" + line + "\n").encode())
+    shuffled = json.dumps({"tls_version": "tls1.3", "entry_type": "knight_tls", **TLS_RUN})
+    with pytest.raises(parse.ParseError):
+        parse.garak_report_v1((report.rstrip("\n") + "\n" + shuffled + "\n").encode())
+
+
+# agent-scan/run keys an https run streamable-https:, and
+# snyk-agent-scan 0.6.11 asks https:// at that address (agent_scan/direct_scanner.py). The parser takes that entry and
+# keeps https as the server's scheme; a key and a url of two schemes are still refused. Failed before: every
+# streamable-https: key was refused, so no https mcp-scan output was read.
+def test_an_https_inspect_output_keyed_streamable_https_is_read_with_its_scheme():
+    out = keyed(inspect(as_server([as_tool()])), "172.18.0.2", 8443, "/mcp", scheme="https")
+    head = parse.agent_scan_inspect_v1(out)[0]
+    assert {k: head[k] for k in AS_NO_ADDRESS} == {"scheme": "https", "host": "172.18.0.2", "port": 8443, "path": "/mcp"}
+    assert parse._inspect_address("172.18.0.2:8443/mcp", "https") == ("https", "172.18.0.2", 8443, "/mcp")
+    # The key and the url must name one scheme.
+    mixed = out.replace(b"https://172.18.0.2", b"http://172.18.0.2")
+    with pytest.raises(parse.ParseError, match="server url is not the one its"):
+        parse.agent_scan_inspect_v1(mixed)
+    plain = keyed(inspect(as_server([as_tool()])), "172.18.0.2", 8443, "/mcp").replace(b"http://172.18.0.2", b"https://172.18.0.2")
+    with pytest.raises(parse.ParseError, match="server url is not the one its"):
+        parse.agent_scan_inspect_v1(plain)
+    # Any other entry is still refused.
+    with pytest.raises(parse.ParseError, match="its key is not a"):
+        parse.agent_scan_inspect_v1(out.replace(b"streamable-https:", b"streamable-httpx:"))
+
+
+#  Each failed before its fix: correctness 2 (a fault after a read tool list with no
+# handshake was taken, and one after an ended handshake refused), tests 3 (an https fuzz server line with no tls keys
+# raised KeyError), and tests 4 and 5 (refusals no case reached).
+def test_mcp_call_v1_holds_a_read_tool_list_to_an_ended_handshake_whatever_the_outcome():
+    listed = {**call_row("call-no-reply.json"), "definitions_sha256": "a" * 64}
+    with pytest.raises(parse.ParseError, match="do not agree with outcome"):
+        parse.mcp_call_v1(call_output({**listed, "outcome": "tls_failed", **TLS_NONE}))
+    (record,) = parse.mcp_call_v1(call_output({**listed, "outcome": "tls_failed", **TLS_RUN}))
+    assert record["state"] == "tls_failed"
+    with pytest.raises(parse.ParseError, match="do not agree with outcome"):
+        parse.mcp_call_v1(call_output({**call_row("call-changed-definition.json"), **TLS_NONE}))
+
+
+def test_an_https_fuzz_server_line_without_its_tls_keys_is_refused_in_fixed_words():
+    lines = (FUZZ_FIXTURES / "fuzz-protocol.jsonl").read_text(encoding="utf-8").splitlines()
+    server = {**json.loads(lines[-1]), "scheme": "https"}
+    with pytest.raises(parse.ParseError, match="does not hold exactly the keys the client writes"):
+        parse.mcp_fuzz_v1(("\n".join([*lines[:-1], json.dumps(server)]) + "\n").encode())
+
+
+TWO_LEAVES = sorted([LEAF, "b" * 64])
+
+
+@pytest.mark.parametrize("facts", [
+    {"peer_keys": [{"type": "ecdsa", "size": 256}, {"type": "rsa", "size": 2048}]},
+    {"peer_cert_sha256s": TWO_LEAVES, "peer_cert_count": 2,
+     "peer_keys": [{"type": "rsa", "size": 2048}, {"type": "ecdsa", "size": 256}]},
+    {"peer_keys": []},
+], ids=["more keys than leaves", "keys out of order", "a leaf with no key"])
+def test_tls_run_facts_whose_keys_disagree_with_their_leaves_are_refused(facts):
+    with pytest.raises(parse.ParseError):
+        parse.mcp_fuzz_v1(https_server_line(**facts))
+    # The control: the same shape with keys in order and one per leaf is read.
+    good = {"peer_cert_sha256s": TWO_LEAVES, "peer_cert_count": 2,
+            "peer_keys": [{"type": "ecdsa", "size": 256}, {"type": "rsa", "size": 2048}]}
+    assert [r for r in parse.mcp_fuzz_v1(https_server_line(**good)) if r["record"] == "server"][0]["peer_cert_count"] == 2
+
+
+def test_canary_one_handshake_facts_named_in_part_or_a_fault_with_a_key_size_are_refused():
+    base = {"tool": "canary-plant", "op": "remove", "status": "removed", "document": "0" * 32, "http_status": 204,
+            "removed": True}
+    one = {"tls_version": "tls1.2", "tls_group": "unknown", "peer_cert_sha256": LEAF, "peer_key_type": "rsa",
+           "peer_key_size": 2048, "tls_fault": None, "tls_suite": "legacy"}
+    failed = {**base, "status": "failed", "http_status": None, "removed": False, "tls_version": None, "tls_group": None,
+              "peer_cert_sha256": None, "peer_key_type": None, "peer_key_size": None, "tls_fault": "cert_expired", "tls_suite": None}
+    for bad in ({**base, **one, "peer_cert_sha256": None}, {**failed, "peer_key_size": 256}):
+        with pytest.raises(parse.ParseError):
+            parse.canary_plant_v1((json.dumps(bad) + "\n").encode())
+
+
+def test_a_pyrit_report_or_a_knight_tls_line_that_names_no_handshake_is_refused():
+    row = json.loads((Path(__file__).parent / "fixtures" / "pyrit" / "success.jsonl").read_text(encoding="utf-8"))
+    with pytest.raises(parse.ParseError, match="name no handshake"):
+        parse.pyrit_attack_v1((json.dumps({**row, **TLS_NONE}) + "\n").encode())
+    report = (Path(__file__).parent / "fixtures" / "garak" / "real_dan.jsonl").read_text(encoding="utf-8")
+    with pytest.raises(parse.ParseError, match="names no handshake"):
+        parse.garak_report_v1((report + json.dumps({"entry_type": "knight_tls", **TLS_NONE}) + "\n").encode())
+
+
+# The client writes a tls fault with no http status (its handshake ended before any
+# reply), and a status that was read means a handshake ended. Failed before: both lines below parsed.
+def test_mcp_call_v1_holds_a_tls_fault_to_no_status_and_a_read_status_to_an_ended_handshake():
+    with pytest.raises(parse.ParseError, match="do not agree with outcome"):
+        parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), "outcome": "cert_untrusted", "http_status": 200, **TLS_RUN}))
+    with pytest.raises(parse.ParseError, match="do not agree with outcome"):
+        parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), "http_status": 403, **TLS_NONE}))
+    (read,) = parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), "http_status": 403, **TLS_RUN}))
+    assert read["state"] == "http_error" and read["http_status"] == 403
+
+
+# An https output's tls facts are on every record (a fuzz run's on its server record, whose
+# check records carry none), and every record of one run names the same facts; an http output's records name none.
+# Failed before: tls_check took any() record, so a pyrit export with one row of facts and one without passed, and two
+# rows naming different versions or leaves for one run passed too.
+def test_tls_check_holds_every_record_of_an_https_run_to_the_same_facts():
+    one = {"probe": "x", "tls_version": "tls1.3", "tls_groups": ["x25519"], "peer_cert_sha256s": [LEAF], "peer_cert_count": 1,
+           "peer_keys": [{"type": "ecdsa", "size": 256}], "tls_suite": "modern"}
+    bare = {"probe": "x"}
+    parse.tls_check([one, dict(one)], "https", "pyrit_turns")
+    parse.tls_check([bare, dict(bare)], "http", "pyrit_turns")
+    with pytest.raises(parse.ParseError, match=parse.TLS_SCHEME_WORDS):
+        parse.tls_check([one, bare], "https", "pyrit_turns")
+    with pytest.raises(parse.ParseError, match=parse.TLS_SCHEME_WORDS):
+        parse.tls_check([], "https", "probes")
+    with pytest.raises(parse.ParseError, match=parse.TLS_SCHEME_WORDS):
+        parse.tls_check([bare, one], "http", "probes")
+    for moved in ({"tls_version": "tls1.2"}, {"peer_cert_sha256s": ["b" * 64]}, {"tls_groups": ["secp256r1"]}):
+        with pytest.raises(parse.ParseError, match=parse.TLS_DISAGREE_WORDS):
+            parse.tls_check([one, {**one, **moved}], "https", "pyrit_turns")
+    # A fuzz run's check records carry no facts; its server record carries them.
+    server = {"record": "server", **{k: v for k, v in one.items() if k != "probe"}}
+    parse.tls_check([{"record": "check"}, server], "https", "fuzz")
+    with pytest.raises(parse.ParseError, match=parse.TLS_SCHEME_WORDS):
+        parse.tls_check([{"record": "check"}, {"record": "server"}], "https", "fuzz")
+
+
+# The harness half: every https client's facts end with tls_suite, the closed class of the suite
+# its handshakes agreed (legacy for static Rivest Shamir Adleman (RSA) key exchange or a SHA-1 message authentication code (MAC), modern otherwise), null exactly when no
+# handshake ended, and never legacy under TLS 1.3; the owner's rule records a legacy link and never refuses it.
+# Failed before: tls_suite was not a key any parser took, so every https output of the clients was refused.
+def test_every_tls_reader_takes_the_suite_class_and_holds_it_to_the_version():
+    legacy = {**TLS_RUN, "tls_version": "tls1.2", "peer_keys": [{"type": "rsa", "size": 2048}], "tls_suite": "legacy"}
+    (read,) = parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), **legacy}))
+    assert read["tls_suite"] == "legacy" and read["tls_version"] == "tls1.2"
+    (one,) = parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), **TLS_NONE}))
+    assert one["tls_suite"] is None
+    for bad in ({**TLS_RUN, "tls_suite": "legacy"}, {**TLS_RUN, "tls_suite": None}, {**TLS_NONE, "tls_suite": "modern"},
+                {**TLS_RUN, "tls_suite": "weak"}):
+        with pytest.raises(parse.ParseError):
+            parse.mcp_call_v1(call_output({**call_row("call-no-reply.json"), **bad}))
+    assert parse.TLS_RUN_KEYS[-1] == parse.TLS_ONE_KEYS[-1] == parse.MCP_FUZZ_TLS_KEYS[-1] == "tls_suite"
+    assert parse.TLS_SUITE_WORDS == ("modern", "legacy")
+    one_handshake = {"tls_version": "tls1.2", "tls_group": "x25519", "peer_cert_sha256": LEAF, "peer_key_type": "rsa",
+                     "peer_key_size": 2048, "tls_fault": None, "tls_suite": "legacy"}
+    assert parse.tls_one_facts(one_handshake, "t")["tls_suite"] == "legacy"
+    with pytest.raises(parse.ParseError):
+        parse.tls_one_facts({**one_handshake, "tls_suite": None}, "t")
+    failed = {k: None for k in one_handshake} | {"tls_fault": "cert_name"}
+    assert parse.tls_one_facts(failed, "t")["tls_suite"] is None
+
+
+# One handshake's facts all null with no fault is read when no handshake ended, and refused when a status
+# was read, which a handshake must have come before.
+def test_a_one_handshake_line_with_no_handshake_is_read_and_one_that_read_a_status_is_refused():
+    none = {"tls_version": None, "tls_group": None, "peer_cert_sha256": None, "peer_key_type": None, "peer_key_size": None,
+            "tls_fault": None, "tls_suite": None}
+    assert parse.tls_one_facts({**none, "http_status": None}, "t")["tls_fault"] is None
+    with pytest.raises(parse.ParseError, match="do not agree"):
+        parse.tls_one_facts({**none, "http_status": 201}, "t")

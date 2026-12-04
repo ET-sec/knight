@@ -29,3 +29,5 @@ invented lab markers the garak fixtures use.
   float score. The first says `failure` though its replies quote two distinct
   markers; the second says `success` though its reply quotes none. The parser
   keeps the outcome word and the hashes, and decides nothing from the outcome.
+
+Added for https: `https.jsonl` is `success.jsonl` from an https run, ending with its sends' tls facts.

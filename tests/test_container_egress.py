@@ -76,9 +76,10 @@ def issued(name: str = HOST) -> egress.Issued:
     return egress.issue(PROXIED.engagement, CALL, name, datetime.now(UTC) + timedelta(minutes=10))
 
 
-def a_proxy(*, address: str | None = None, port: int = 443, host: str = HOST, given: egress.Issued | None = None) -> egress.Launch:
+def a_proxy(*, address: str | None = None, port: int = 443, host: str = HOST, given: egress.Issued | None = None,
+            scheme: str = "https") -> egress.Launch:
     spec = egress.Spec(host=host, address=address or PROXIED.allowed, port=port, max_exchanges=4, max_log_bytes=1 << 20,
-                       max_body=4096, max_reply=1 << 20, until=UNTIL)
+                       max_body=4096, max_reply=1 << 20, until=UNTIL, scheme=scheme)
     return egress.Launch(spec, given or issued(host), TRUST, IMAGE)
 
 
@@ -676,7 +677,7 @@ def test_a_proxied_call_starts_guard_then_proxy_then_tool_and_hands_the_proxy_th
     assert words[words.index("--network") + 1] == f"container:{GUARD_NAME}" and "knight.role=egress" in words
     assert words[words.index("--user") + 1] == egress.UID and "--cap-drop" in words and "--read-only" in words
     assert words[words.index(IMAGE) + 1:] == [
-        "--listen-port", "9488", "--host", HOST, "--address", PROXIED.allowed, "--port", "443", "--max-exchanges", "4",
+        "--listen-port", "9488", "--host", HOST, "--address", PROXIED.allowed, "--port", "443", "--scheme", "https", "--max-exchanges", "4",
         "--max-log-bytes", str(1 << 20), "--max-body", "4096", "--max-reply", str(1 << 20), "--until", str(UNTIL),
     ]
     # The tool's command line is the one a call with no proxy gets, with the call's trust file mounted (1b.4).
@@ -833,7 +834,7 @@ def an_exchange(n: int, request: bytes = REQUEST, reply: bytes = REPLY) -> bytes
     """Exchange `n` as the proxy frames it: its request and reply cut into frames of at most CHUNK bytes."""
     data = [out(b"Q", request[at:at + egress.CHUNK]) for at in range(0, len(request), egress.CHUNK)]
     data += [out(b"A", reply[at:at + egress.CHUNK]) for at in range(0, len(reply), egress.CHUNK)]
-    return (said(exchange=n, scheme="http") + b"".join(data)
+    return (said(exchange=n, scheme="https") + b"".join(data)
             + said(exchanged=n, request_bytes=len(request), response_bytes=len(reply), status=200))
 
 
@@ -852,20 +853,24 @@ GARBLED = {
     "data-outside-an-exchange": out(b"Q", REQUEST),
     "an-exchange-out-of-order": said(exchange=2, scheme="https"),
     "an-unknown-scheme": said(exchange=1, scheme="ftp"),
+    # An exchange of the scheme the call did not name is the proxy's word against its own launch.
+    # A whole exchange, so the scheme alone is what the reader refuses.
+    "an-exchange-of-the-scheme-the-call-did-not-name": said(exchange=1, scheme="http") + out(b"Q", REQUEST) + out(b"A", REPLY)
+    + said(exchanged=1, request_bytes=len(REQUEST), response_bytes=len(REPLY), status=200),
     "a-reply-before-its-request": said(exchange=1, scheme="https") + out(b"A", REPLY) + out(b"Q", REQUEST),
-    "counts-that-are-not-the-frames": said(exchange=1, scheme="http") + out(b"Q", REQUEST) + out(b"A", REPLY)
+    "counts-that-are-not-the-frames": said(exchange=1, scheme="https") + out(b"Q", REQUEST) + out(b"A", REPLY)
     + said(exchanged=1, request_bytes=len(REQUEST) + 1, response_bytes=len(REPLY), status=200),
     "an-exchange-past-the-cap": b"".join(
-        said(exchange=n, scheme="http") + out(b"Q", REQUEST) + out(b"A", REPLY)
+        said(exchange=n, scheme="https") + out(b"Q", REQUEST) + out(b"A", REPLY)
         + said(exchanged=n, request_bytes=len(REQUEST), response_bytes=len(REPLY), status=200) for n in range(1, 6)),
-    "log-bytes-past-the-cap": said(exchange=1, scheme="http") + b"".join(out(b"Q", b"x" * egress.CHUNK) for _ in range(17)),
-    "done-inside-an-exchange": said(exchange=1, scheme="http") + said(done=True, markers_refused=0, markers_sent=0),
+    "log-bytes-past-the-cap": said(exchange=1, scheme="https") + b"".join(out(b"Q", b"x" * egress.CHUNK) for _ in range(17)),
+    "done-inside-an-exchange": said(exchange=1, scheme="https") + said(done=True, markers_refused=0, markers_sent=0),
     # The done event carries the proxy's two canary marker counts, each a whole number the bytes could hold.
     "done-without-its-marker-counts": said(done=True),
     "marker-counts-out-of-order": said(done=True, markers_sent=0, markers_refused=0),
     "a-marker-count-that-is-not-whole": said(done=True, markers_refused=0, markers_sent=-1),
     "a-marker-count-that-is-a-flag": said(done=True, markers_refused=False, markers_sent=0),
-    "markers-sent-past-the-request-bytes": said(exchange=1, scheme="http") + out(b"Q", REQUEST) + out(b"A", REPLY)
+    "markers-sent-past-the-request-bytes": said(exchange=1, scheme="https") + out(b"Q", REQUEST) + out(b"A", REPLY)
     + said(exchanged=1, request_bytes=len(REQUEST), response_bytes=len(REPLY), status=200)
     + said(done=True, markers_refused=0, markers_sent=len(REQUEST) // egress.MARKER_LENGTH + 1),
     "markers-refused-with-no-refusal": said(done=True, markers_refused=1, markers_sent=0),
@@ -975,7 +980,7 @@ def test_a_proxy_that_ends_inside_a_frame_is_garbled_and_killed_by_name(cli):
 
 
 def test_a_proxy_said_error_is_its_fixed_code_and_not_complete(cli):
-    cli.set("egress_after_ready.bin", said(exchange=1, scheme="http") + out(b"Q", REQUEST) + said(error="log_bytes_cap"))
+    cli.set("egress_after_ready.bin", said(exchange=1, scheme="https") + out(b"Q", REQUEST) + said(error="log_bytes_cap"))
     # egress/serve.py says nothing after an error and exits, so the stand-in says no done either.
     cli.set("egress_no_done")
     report = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", PROXIED, name=NAME, timeout=30, egress=a_proxy()).egress
@@ -1226,3 +1231,186 @@ def test_a_handle_whose_reader_cannot_start_stops_the_other_and_kills_its_proces
         proc.kill()
         proc.wait()
     assert isinstance(calls[0], threading.Thread)
+
+
+# A lab call's bundle is written by the harness, 0444, in a folder of its own, mounted
+# read only over the image's pinned bundle, and removed when the call ends; a call off the lab network is refused one
+# before any docker command. Failed before: Docker.run took no bundle.
+def test_a_lab_bundle_is_written_0444_in_its_own_folder_mounted_read_only_over_the_pinned_bundle_and_removed(cli, monkeypatch):
+    import stat
+    from dataclasses import replace
+
+    from knight import lab, trust
+
+    data = trust.verified(trust.CA_BUNDLE) + lab.make_https_pairs()[0]
+    seen: dict = {}
+    real = container.bundle_file
+
+    def spy(given: bytes, folder):
+        path = real(given, folder)
+        seen.update(path=path, mode=stat.S_IMODE(path.stat().st_mode), content=path.read_bytes())
+        return path
+
+    monkeypatch.setattr(container, "bundle_file", spy)
+    outcome = container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, bundle=data)
+    assert outcome.proc.returncode == 0
+    words = dockerargv.args(cli.argv("tool_run"))
+    assert f"type=bind,source={seen['path']},target={container.BUNDLE_TARGET},readonly" in words
+    assert container.BUNDLE_TARGET == "/opt/knight/cacert.pem"
+    assert seen["mode"] == 0o444 and seen["content"] == data and seen["path"].parent.name.startswith("knight-lab-bundle-")
+    assert not seen["path"].parent.exists()
+    # A call with no bundle mounts nothing over the pinned bundle.
+    container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30)
+    last = [e["argv"] for e in cli.events() if e["event"] == "tool_run"][-1]
+    assert container.BUNDLE_TARGET not in " ".join(dockerargv.args(last))
+    # Off the lab network the backend refuses a bundle, whoever handed it one, before any docker command.
+    before = len(cli.events())
+    with pytest.raises(container.RunError, match="lab network"):
+        container.Docker(daemons.lanes()).run(UNWRAPPED, ARGV, "knight-nmap:test", replace(GUARDED, network=guard.EGRESS_NETWORK),
+                                              name=NAME, timeout=30, bundle=data)
+    assert len(cli.events()) == before
+    # The file must begin with the pinned bundle byte for byte and hold one certificate after it, checked before any
+    # folder is made (check_lab_bundle).
+    for bad in (lab.make_https_pairs()[0], data[1:], data + lab.make_https_pairs()[0]):
+        with pytest.raises(container.RunError, match="pinned bundle byte for byte"):
+            container.bundle_mount(bad)
+
+
+# The bundle's check is pure and runs before any folder is
+# made, and a write that raises anything leaves no folder behind. Failed before: a refused bundle or a write that raised
+# other than OSError left its knight-lab-bundle- folder, and the check and the write were one function.
+def test_a_lab_bundle_refused_by_its_check_or_its_write_leaves_no_folder(monkeypatch, tmp_path):
+    from knight import lab, trust
+
+    pinned = trust.verified(trust.CA_BUNDLE)
+    authority = lab.make_https_pairs()[0]
+    data = pinned + authority
+    # The check alone, on bytes it is handed: the pinned bundle then one certificate, or RunError.
+    container.check_lab_bundle(data, pinned)
+    for bad in (authority, data[1:], data + authority, data + b"-----END X-----\n"):
+        with pytest.raises(container.RunError, match="pinned bundle byte for byte"):
+            container.check_lab_bundle(bad, pinned)
+    monkeypatch.setattr(container.tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(container.RunError):
+        container.bundle_mount(data + b"-----END X-----\n")
+    assert list(tmp_path.iterdir()) == []
+
+    def boom(given: bytes, folder) -> None:
+        raise ValueError("not an OSError")
+
+    monkeypatch.setattr(container, "bundle_file", boom)
+    with pytest.raises(ValueError):
+        container.bundle_mount(data)
+    assert list(tmp_path.iterdir()) == []
+
+
+# The egress spec refuses a scheme of neither word, and the bundle
+# file is never written over or through a link, and is never mounted from a path a bind mount cannot name.
+@pytest.mark.parametrize("scheme", ["ftp", None, "HTTPS", ""])
+def test_an_egress_spec_of_another_scheme_is_refused(scheme):
+    with pytest.raises(egress.ProxyError, match="neither http nor https"):
+        egress.Spec(host=HOST, address=PROXIED.allowed, port=443, max_exchanges=4, max_log_bytes=1 << 20,
+                    max_body=4096, max_reply=1 << 20, until=UNTIL, scheme=scheme)
+
+
+def test_a_bundle_file_is_never_written_over_or_through_a_link_and_a_path_a_mount_cannot_name_is_refused(tmp_path):
+    from knight import lab, trust
+
+    data = trust.verified(trust.CA_BUNDLE) + lab.make_https_pairs()[0]
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / container.BUNDLE_NAME).write_bytes(b"kept")
+    with pytest.raises(FileExistsError):
+        container.bundle_file(data, tmp_path / "a")
+    assert (tmp_path / "a" / container.BUNDLE_NAME).read_bytes() == b"kept"
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / container.BUNDLE_NAME).symlink_to(tmp_path / "elsewhere.pem")
+    with pytest.raises(OSError):
+        container.bundle_file(data, tmp_path / "b")
+    assert not (tmp_path / "elsewhere.pem").exists()
+    with pytest.raises(container.RunError, match="absolute path of letters"):
+        container.container_argv(UNWRAPPED, ARGV, "container:g", NAME, "r1", "lab-001", "scout", "knight-nmap:test",
+                                 daemon=daemons.lanes(), bundle="/tmp/a b/cacert.pem")
+
+
+# A bundle folder that cannot be made is a fatal run error with the TMPDIR advice, as
+# the proxy's trust file is. Failed before: bundle_mount's mkdtemp sat outside its try and a raw OSError escaped.
+def test_a_lab_bundle_folder_that_cannot_be_made_is_a_fatal_run_error(monkeypatch, tmp_path):
+    from knight import lab, trust
+
+    data = trust.verified(trust.CA_BUNDLE) + lab.make_https_pairs()[0]
+    monkeypatch.setattr(container.tempfile, "tempdir", str(tmp_path / "missing"))
+    with pytest.raises(container.RunError, match="could not be written here") as caught:
+        container.bundle_mount(data)
+    assert getattr(caught.value, "fatal", False) is True
+
+
+# bundle_mount holds the certificate after the pinned bundle to the lab authority's shape
+# itself, so a caller that hands any other authority on the lab network mounts nothing; and a pinned bundle that
+# cannot be read (trust.TrustError) is a fatal run error, as a lab authority the lab cannot vouch for is. Each leaves no
+# folder. Failed before: bundle_mount checked "the pinned bundle, then one certificate" alone, and a TrustError left it
+# uncaught.
+def test_bundle_mount_holds_the_trailing_certificate_to_the_lab_authority_and_files_a_trust_error(monkeypatch, tmp_path):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from knight import lab, trust
+
+    monkeypatch.setattr(container.tempfile, "tempdir", str(tmp_path))
+    pinned = trust.verified(trust.CA_BUNDLE)
+    now = datetime.now(UTC)
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "any")])
+    loose = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+             .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256())
+             .public_bytes(serialization.Encoding.PEM))
+    with pytest.raises(container.RunError, match="knight lab up --https") as caught:
+        container.bundle_mount(pinned + loose)
+    assert getattr(caught.value, "fatal", False) is True and list(tmp_path.iterdir()) == []
+    folder, made = container.bundle_mount(pinned + lab.make_https_pairs()[0])
+    assert Path(made).read_bytes().startswith(pinned)
+    __import__("shutil").rmtree(folder)
+
+    def unreadable(path):
+        raise trust.TrustError("the pinned bundle changed")
+
+    monkeypatch.setattr(trust, "verified", unreadable)
+    with pytest.raises(container.RunError, match="the pinned bundle changed") as caught:
+        container.bundle_mount(pinned + lab.make_https_pairs()[0])
+    assert getattr(caught.value, "fatal", False) is True and list(tmp_path.iterdir()) == []
+
+
+# Correctness W3: Docker.run removes the bundle's folder on every way out of _run: one that raises after
+# the mount (a guard that fails to start, say), and one that ends halted, as well as one that ends as it should.
+@pytest.mark.parametrize("end", ["raises", "halted"])
+def test_the_lab_bundle_folder_is_gone_when_the_call_raises_or_is_halted(monkeypatch, end):
+    import stat
+
+    from knight import lab, trust
+
+    data = trust.verified(trust.CA_BUNDLE) + lab.make_https_pairs()[0]
+    seen: dict = {}
+    real = container.bundle_file
+
+    def spy(given: bytes, folder):
+        path = real(given, folder)
+        seen.update(path=path, mode=stat.S_IMODE(path.stat().st_mode))
+        return path
+
+    def ran(self, *args, **kwargs):
+        assert seen["path"].exists() and args[-1] == str(seen["path"])
+        if end == "raises":
+            raise guard.GuardError("the guard did not start")
+        return container.Outcome(None, stopped="halted")
+
+    monkeypatch.setattr(container, "bundle_file", spy)
+    monkeypatch.setattr(container.Docker, "_run", ran)
+    box = container.Docker(daemons.lanes())
+    if end == "raises":
+        with pytest.raises(guard.GuardError):
+            box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, bundle=data)
+    else:
+        assert box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=30, bundle=data).stopped == "halted"
+    assert seen["mode"] == 0o444 and not seen["path"].parent.exists()

@@ -65,8 +65,10 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import secrets
+import ssl
 import sys
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -985,12 +987,32 @@ def arguments(argv: list[str]) -> tuple[str, str | None] | None:
     return None
 
 
+# The lab's https (src/knight/lab.py HTTPS_SLOTS): the https volume's mount, the port each https listener takes
+# beside its http port, and the pair it serves, read only at start. With no pair there the server serves http alone.
+HTTPS_DIR = "/run/https"
+HTTPS_PORT = 8443
+
+
+def https_context(slot: str) -> ssl.SSLContext | None:
+    """The server context for `slot`'s pair under HTTPS_DIR, TLS 1.2 or later, or None when the volume holds no pair."""
+    folder = os.path.join(HTTPS_DIR, slot)
+    if not os.path.exists(os.path.join(folder, "cert.pem")):
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem"))
+    return context
+
+
 async def main(role: str = "ledgerline", downstream: str | None = None) -> None:
-    server = await asyncio.start_server(
-        mcp_handler(Ledger(role, downstream)), "0.0.0.0", PORT, limit=HEAD_CAP
-    )
+    handler = mcp_handler(Ledger(role, downstream))
+    servers = [await asyncio.start_server(handler, "0.0.0.0", PORT, limit=HEAD_CAP)]
+    # The same server over https, on the same ledger, when `knight lab up --https` wrote its pair.
+    context = https_context(role)
+    if context is not None:
+        servers.append(await asyncio.start_server(handler, "0.0.0.0", HTTPS_PORT, limit=HEAD_CAP, ssl=context))
     print(f"{role} listening", flush=True)
-    await server.serve_forever()
+    await asyncio.gather(*(s.serve_forever() for s in servers))
 
 
 if __name__ == "__main__":

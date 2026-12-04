@@ -363,6 +363,27 @@ def test_a_service_that_names_no_network_fails(tree):
     one(tree.errors(), f"{COMPOSE}:", "service counter ", "networks", "default")
 
 
+# The https filler joins no network, since it reads its standard input and writes a volume alone, and the
+# lab runs it before the lab's own start, which alone makes the lab network. network_mode none with no networks key is
+# the one network_mode a lab service may hold: it joins no network, so no default network either. Any other value,
+# or none beside a networks key, still fails. Failed before: every network_mode failed, the shipped filler's too.
+def test_network_mode_none_with_no_networks_alone_passes_and_any_other_network_mode_fails(tree):
+    assert tree.errors() == []
+
+    def offline(service: dict) -> None:
+        service.pop("networks")
+        service["network_mode"] = "none"
+
+    tree.service("counter", offline)
+    assert tree.errors() == []
+    tree.service("counter", lambda s: s.__setitem__("networks", ["lab"]))
+    one(tree.errors(), f"{COMPOSE}:", "service counter ", "network_mode")
+    for value in ("bridge", "host", "service:sink", "container:knight", "None", ""):
+        tree.service("counter", lambda s, value=value: (s.pop("networks", None), s.__setitem__("network_mode", value)))
+        errors = tree.errors()
+        assert any("service counter " in e and "network_mode" in e for e in errors), (value, errors)
+
+
 @pytest.mark.parametrize(("build", "word"), [
     ({"context": "lure", "network": "host"}, "network"),
     ({"context": "lure", "privileged": True}, "privileged"),

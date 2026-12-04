@@ -336,7 +336,7 @@ class UnstoppedError(RunError):
         self.ran = ran
 
 
-def _fatal(message: str) -> RunError:
+def fatal(message: str) -> RunError:
     """A RunError marked `fatal`, for a host or harness misconfiguration no retry mends."""
     error = RunError(message)
     error.fatal = True
@@ -903,6 +903,7 @@ class Backend(Protocol):
         credential: brokers.Credential | None = None,
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
+        bundle: bytes | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -1171,6 +1172,10 @@ def _seccomp_copy(prof: profile.Profile, bound: str | None) -> Path:
 TRUST_TARGET = "/knight/egress/trust.pem"
 TRUST_NAME = "trust.pem"
 TRUST_SOURCE = re.compile(r"/[A-Za-z0-9._/-]+")
+# Where an image of lab.BUNDLE_BUILDS keeps the pinned bundle, which a lab call's bundle file is mounted over,
+# and the name bundle_file writes.
+BUNDLE_TARGET = "/opt/knight/cacert.pem"
+BUNDLE_NAME = "cacert.pem"
 PEM_CERTIFICATE = b"-----BEGIN CERTIFICATE-----\n"
 
 
@@ -1189,10 +1194,77 @@ def trust_file(issued: proxies.Issued, folder: Path) -> Path:
     return path
 
 
+def check_lab_bundle(data: bytes, pinned: bytes) -> None:
+    """Refuse, as RunError, a lab call's bundle (lab.bundle) that is not `pinned`, the pinned bundle, byte for byte and
+    then one certificate. Reads nothing but its arguments."""
+    rest = data[len(pinned):] if data.startswith(pinned) else b""
+    rest = rest[1:] if rest.startswith(b"\n") and not pinned.endswith(b"\n") else rest
+    if not rest.startswith(PEM_CERTIFICATE) or rest.count(b"-----BEGIN ") != 1 or rest.count(b"-----END ") != 1:
+        raise RunError("a lab call's bundle is the pinned bundle byte for byte and then the lab authority's one certificate")
+
+
+def bundle_file(data: bytes, folder: Path) -> Path:
+    """Write a checked lab bundle (check_lab_bundle) to a new file in `folder` that anyone may read and nobody may
+    write, and return its path. A name already there, a link among them, is never written over or followed."""
+    path = folder / BUNDLE_NAME
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+    with os.fdopen(fd, "wb") as out:
+        os.fchmod(out.fileno(), 0o444)
+        out.write(data)
+    return path
+
+
+def check_bundle(isolation: "Isolation", bundle: bytes | None) -> None:
+    """A lab bundle reaches a tool on the lab network alone, whatever handed it to the backend."""
+    if bundle is not None and isolation.network != lab.NETWORK:
+        raise RunError(f"a lab bundle is mounted only for a call on the lab network {lab.NETWORK!r}, not on {isolation.network!r}")
+
+
+def bundle_mount(bundle: bytes) -> tuple[str, str]:
+    """A lab call's bundle file (bundle_file) in a folder of its own, made for this call before its commit: (the folder,
+    the file's path), the path one a bind mount can name, or a RunError. The bundle is checked against the pinned
+    bundle (check_lab_bundle), and the certificate after it to the shape `knight lab up --https` makes (lab's
+    authority check, at the clock's time, so a caller that hands another authority on the lab network mounts
+    nothing), before any folder is made; a pinned bundle that cannot be read is a fatal RunError too. A write that
+    fails in any way removes its folder; the caller removes the folder once the call ends."""
+    from knight import trust
+
+    try:
+        pinned = trust.verified(trust.CA_BUNDLE)
+        check_lab_bundle(bundle, pinned)
+        lab._check_authority(bundle[len(pinned):], Path("handed to this call"), datetime.now(UTC))
+    except (trust.TrustError, lab.LabError) as exc:
+        raise fatal(str(exc)) from exc
+    try:
+        folder = tempfile.mkdtemp(prefix="knight-lab-bundle-")
+    except OSError as exc:
+        raise fatal(f"a lab call's bundle file could not be written here ({type(exc).__name__}); set TMPDIR to a folder you can write") from exc
+    try:
+        written = str(bundle_file(bundle, Path(folder)))
+        if TRUST_SOURCE.fullmatch(written) is None:
+            raise fatal("a lab call's bundle is mounted from an absolute path of letters, digits, dots, dashes, underscores "
+                        "and slashes; set TMPDIR to such a path")
+    except OSError as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise fatal(f"a lab call's bundle file could not be written here ({type(exc).__name__}); set TMPDIR to a folder you can write") from exc
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder, written
+
+
+# The proxy variables the docker client adds to every container it runs from the operator's ~/.docker/config.json
+# "proxies", unless the command names the variable itself. A tool container names each one empty, so
+# no proxy reaches a tool's environment whatever that file holds.
+PROXY_CLEARED = tuple(word for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
+                      for case in (name, name.lower()) for word in ("--env", f"{case}="))
+
+
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
     call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None, runtime: str | None = None, wrapped: bool = False,
     stdin: bool = False, cgroup_parent: str | None = None, seccomp: Path | None = None, trust: str | None = None,
+    bundle: str | None = None,
 ) -> list[str]:
     if runtime is not None and network != NONE:
         # A second stop under class_refusal, whatever spec reached here: the one runtime Knight names is gVisor's, and
@@ -1237,6 +1309,8 @@ def container_argv(
         # A profile's seccomp file, named after the runtime words so every other word stays where it was; a profile
         # that names none runs under Docker's default and names nothing.
         *words,
+        # Every proxy variable empty, after every other word, so none moves (PROXY_CLEARED).
+        *PROXY_CLEARED,
     )
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
@@ -1245,6 +1319,11 @@ def container_argv(
         if not TRUST_SOURCE.fullmatch(trust):
             raise RunError("a proxied call's trust file is mounted from an absolute path of letters, digits, dots, dashes, underscores and slashes")
         cmd += ["--mount", f"type=bind,source={trust},target={TRUST_TARGET},readonly"]
+    if bundle is not None:
+        # A lab call's bundle file (bundle_file), read-only over the image's pinned bundle; every other call mounts nothing.
+        if not TRUST_SOURCE.fullmatch(bundle):
+            raise RunError("a lab call's bundle is mounted from an absolute path of letters, digits, dots, dashes, underscores and slashes")
+        cmd += ["--mount", f"type=bind,source={bundle},target={BUNDLE_TARGET},readonly"]
     if wrapped:
         # The wrapper is the entrypoint, with stdin open for its control stream; the tool's path, its arguments and the
         # deadline travel in the control header, so nothing follows the image. --init=false overrides a daemon whose
@@ -1451,7 +1530,7 @@ def ended(
         if failed is not None:
             cause = failed.__cause__ if isinstance(failed, RunError) and failed.__cause__ is not None else left
             unstopped = UnstoppedError(f"{failed}; {left}")
-            # A `_fatal` run error (a host or harness misconfiguration no retry mends) stays infra_fatal
+            # A `fatal` run error (a host or harness misconfiguration no retry mends) stays infra_fatal
             # even when a guard or holder left standing turns the close into an UnstoppedError: run._execute files
             # infra_fatal on exc.fatal alone, and a fresh UnstoppedError would otherwise drop the mark.
             unstopped.fatal = getattr(failed, "fatal", False)
@@ -1927,10 +2006,20 @@ class Docker:
         credential: brokers.Credential | None = None,
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
+        bundle: bytes | None = None,
     ) -> Outcome:
+        # A lab call's bundle: refused off the lab network, then written, 0444, in a folder of its own before
+        # any docker command, and removed once the call's containers are gone. Both in this try, so a refused call's key
+        # is zeroed below too; the folder holds public certificates alone, so a removal that fails leaves nothing secret.
+        bundled: tuple[str, str] | None = None
         try:
-            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe)
+            check_bundle(isolation, bundle)
+            bundled = None if bundle is None else bundle_mount(bundle)
+            return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe,
+                             None if bundled is None else bundled[1])
         finally:
+            if bundled is not None:
+                shutil.rmtree(bundled[0], ignore_errors=True)
             # broker.start zeroes the key once the broker has it; a call refused or stopped before that zeroes it here.
             if isinstance(broker, brokers.Launch) and isinstance(broker.credential, brokers.Credential):
                 broker.credential.zero()
@@ -1961,6 +2050,7 @@ class Docker:
         credential: brokers.Credential | None = None,
         proxy: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
+        bundle: str | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch, egress=proxy)
@@ -2095,9 +2185,9 @@ class Docker:
                     trusted = tempfile.mkdtemp(prefix="knight-egress-trust-")
                     made = str(trust_file(proxy.issued, Path(trusted)))
                 except OSError as exc:
-                    raise _fatal(f"a proxied call's trust file could not be written here ({type(exc).__name__}); set TMPDIR to a folder you can write") from exc
+                    raise fatal(f"a proxied call's trust file could not be written here ({type(exc).__name__}); set TMPDIR to a folder you can write") from exc
                 if TRUST_SOURCE.fullmatch(made) is None:
-                    raise _fatal("a proxied call's trust file is mounted from an absolute path of letters, digits, dots, dashes, "
+                    raise fatal("a proxied call's trust file is mounted from an absolute path of letters, digits, dots, dashes, "
                                  "underscores and slashes; set TMPDIR to such a path")
                 trust = made
             if not why and commit is not None:
@@ -2156,7 +2246,7 @@ class Docker:
                     prof, argv, f"container:{guard_name}" if guarded else NONE, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
                     call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
                     runtime="runsc" if not guarded and isolation.isolation == "gvisor" else None, wrapped=wrap, stdin=credential is not None or pipe is not None,
-                    cgroup_parent=parent, seccomp=seccomp, trust=trust,
+                    cgroup_parent=parent, seccomp=seccomp, trust=trust, bundle=bundle,
                 )
                 # Built from the timeout as cut above, so the wrapper's deadline is past the kill this call waits for.
                 keep = isolation.max_output or MAX_OUTPUT

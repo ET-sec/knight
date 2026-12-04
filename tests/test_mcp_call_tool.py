@@ -20,6 +20,7 @@ import re
 import select
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import threading
@@ -728,8 +729,17 @@ ARGUMENT_REFUSALS = [
     (["--page"], "SHAPE"),
 ]
 VALUE_REFUSALS = [
-    ("scheme", "https", "SCHEME_WORDS"),
+    ("scheme", "https", "SERVER_NAME_WORDS"),
     ("scheme", "HTTP", "SCHEME_WORDS"),
+    ("scheme", "ftp", "SCHEME_WORDS"),
+    ("server-name", "Ledgerline.lab.test", "SERVER_NAME_WORDS"),
+    ("server-name", "ledgerline.lab.test.", "SERVER_NAME_WORDS"),
+    ("server-name", "ledgerline.lab.test:8443", "SERVER_NAME_WORDS"),
+    ("server-name", "127.000.0.1", "SERVER_NAME_WORDS"),
+    ("server-name", "", "SERVER_NAME_WORDS"),
+    ("server-name", "-ledgerline.lab.test", "SERVER_NAME_WORDS"),
+    ("server-name", "ledgerline.lab.test\n", "SERVER_NAME_WORDS"),
+    ("server-name", "a" * 64 + ".test", "SERVER_NAME_WORDS"),
     ("host", "ledgerline.lab.test", "ADDRESS_WORDS"),
     ("host", "127.000.0.1", "ADDRESS_WORDS"),
     ("host", "fe80::1%eth0", "ADDRESS_WORDS"),
@@ -805,12 +815,12 @@ def test_a_value_outside_its_set_or_range_is_refused_in_fixed_words_that_echo_no
     assert connects == [] and s.requests == [] and no_process == []
 
 
-STANDARD = {"__future__", "enum", "hashlib", "ipaddress", "json", "re", "socket", "sys", "time", "typing"}
+STANDARD = {"__future__", "enum", "hashlib", "ipaddress", "json", "re", "socket", "ssl", "sys", "time", "typing"}
 
 
 def test_the_folder_holds_the_one_entry_and_imports_only_the_standard_library_with_no_process_or_file_call():
     files = sorted(p.name for p in FOLDER.iterdir())
-    assert files == ["Dockerfile", "mcp_call.py"]
+    assert files == ["Dockerfile", "cacert.pem", "mcp_call.py"]
     tree = ast.parse((FOLDER / "mcp_call.py").read_text())
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                 for alias in node.names}
@@ -992,7 +1002,9 @@ def test_every_outcome_the_tool_writes_is_one_mcp_call_v1_reads(mod, standin, ca
         record = call(mod, capsys, standin(answer))
         assert record["outcome"] == outcome, (outcome, record)
         seen[outcome] = record
-    assert sorted(seen) == sorted(parse.MCP_CALL_OUTCOMES)
+    # The handshake words are an https run's alone; test_a_certificate_that_fails_its_check... parses them.
+    assert sorted(seen) == sorted(set(parse.MCP_CALL_OUTCOMES) - set(mod.TLS_FAULTS))
+    assert set(mod.TLS_FAULTS) <= set(parse.MCP_CALL_OUTCOMES)
     # A JSON-RPC error keeps its code, and the error reply, read whole, has its marker counted.
     assert seen["rpc_error"]["rpc_code"] == -32602 and seen["rpc_error"]["canary_sha256s"] == [sha(marker(4))]
     assert seen["http_error"]["http_status"] == 401 and seen["http_error"]["definitions_sha256"] is None
@@ -1497,3 +1509,371 @@ def test_a_token_of_exactly_the_cap_is_read_whole_presented_and_zeroed(mod, stan
     assert record["outcome"] == "ok" and s.methods() == WIRE and stdin.buffer.tell() == len(frame(longest))
     assert all(BEARER.findall(raw) == [longest] for raw in s.requests)
     assert len(held) == 2 and bytes(held[-1]) == bytes(mod.MAX_TOKEN)
+
+
+# --- https, with the pinned bundle and the scope entry's name ------------------------------
+# Each test below failed before it: the client took http alone, refused --scheme https and --server-name, and never
+# wrapped a connection in TLS. A test authority stands in for the image's bundle (BUNDLE), and a TLS stand-in serves a
+# leaf it signed; the stand-in reads a request only after its handshake completed, so a client that stops at the
+# certificate leaves its `requests` empty.
+
+NAME = "ledgerline.lab.test"
+TLS_FAULT_WORDS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "tls_failed")
+
+
+@pytest.fixture
+def authority(tmp_path):
+    from tlsstandin import Authority
+    return Authority(tmp_path)
+
+
+@pytest.fixture
+def tls_standin():
+    from tlsstandin import TLSStandIn
+    made: list[Any] = []
+
+    def make(context: Any, answer: Callable[[Any, bytes], bytes | None] | None = None) -> Any:
+        s = TLSStandIn(context, answer or ledger())
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.close()
+    raised = [repr(error) for s in made for error in s.errors]
+    assert not raised, f"a stand-in's answer raised: {raised}"
+
+
+def https_run(mod: ModuleType, capsys, port: int, **given: str) -> dict[str, Any]:
+    """One https run against the stand-in on `port`: it exits 0, prints one line and nothing on stderr. Its line ends
+    with the three TLS keys, which mcp_call_v1 reads."""
+    code, out, err = run(mod, capsys, argv(port, **{"scheme": "https", "server-name": NAME, **given}))
+    assert code == 0 and err == "", err
+    lines = out.splitlines()
+    assert len(lines) == 1
+    record: dict[str, Any] = json.loads(lines[0])
+    assert list(record)[-6:] == ["tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys",
+                                 "tls_suite"]
+    return record
+
+
+def test_an_https_call_checks_the_certificate_against_the_bundle_and_the_scope_name_and_records_the_leaf_hash(
+        mod, authority, tls_standin, connects, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, der = authority.leaf(NAME)
+    sni: list[str | None] = []
+    context.sni_callback = lambda sock, name, ctx: sni.append(name)
+    s = tls_standin(context)
+    record = https_run(mod, capsys, s.port)
+    assert record["outcome"] == "ok" and record["items"] == 50
+    assert parse.mcp_call_v1((json.dumps(record, separators=(",", ":")) + "\n").encode())[0]["tls_version"] == "tls1.3"
+    assert record["tls_version"] == "tls1.3" and record["tls_groups"] == [THIS_GROUP]
+    assert record["peer_cert_sha256s"] == [hashlib.sha256(der).hexdigest()] and record["peer_cert_count"] == 1
+    assert record["peer_keys"] == [{"type": "ecdsa", "size": 256}]
+    # Four requests, each its own connection to the one address, each handshaken with the scope's name as Server Name Indication, and
+    # each naming the server name, with its port, as the Host.
+    assert s.handshakes == 4 and sni == [NAME] * 4 and {c[:2] for c in connects} == {("127.0.0.1", s.port)}
+    assert [m.get("method") for m in (json.loads(r.split(b"\r\n\r\n", 1)[1]) for r in s.requests)] == WIRE
+    assert all(f"\r\nHost: {NAME}:{s.port}\r\n".encode() in r for r in s.requests)
+
+
+def test_an_http_call_with_a_server_name_keeps_the_address_as_its_host_and_its_line_as_it_was(mod, standin, capsys):
+    s = standin()
+    record = call(mod, capsys, s, **{"server-name": NAME})
+    assert record["outcome"] == "ok" and "tls_version" not in record
+    assert all(f"\r\nHost: 127.0.0.1:{s.port}\r\n".encode() in r for r in s.requests)
+
+
+def test_the_host_header_over_https_names_the_port_only_when_it_is_not_443(mod, authority, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    assert mod.Client("https", "127.0.0.1", 443, "/mcp", rate=RATE, name=NAME)._host == NAME
+    assert mod.Client("https", "127.0.0.1", 8443, "/mcp", rate=RATE, name=NAME)._host == f"{NAME}:8443"
+    assert mod.Client("https", "::1", 443, "/mcp", rate=RATE, name="2001:db8::1")._host == "[2001:db8::1]"
+    assert mod.Client("http", "127.0.0.1", 8000, "/mcp", rate=RATE, name=NAME)._host == "127.0.0.1:8000"
+    with pytest.raises(ValueError):
+        mod.Client("https", "127.0.0.1", 443, "/mcp", rate=RATE)
+
+
+def _no_token_on_the_wire(s: Any) -> None:
+    assert s.requests == [] and all(TOKEN not in r and b"Bearer" not in r for r in s.requests)
+
+
+@pytest.mark.parametrize("case", ["other_name", "expired", "self_signed", "other_authority"])
+def test_a_certificate_that_fails_its_check_ends_the_run_with_its_fault_word_and_the_server_reads_no_request_byte(
+        mod, authority, tls_standin, held, capsys, monkeypatch, tmp_path, case):
+    from tlsstandin import Authority
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    if case == "other_name":
+        context, _ = authority.leaf("reports.lab.test")
+    elif case == "expired":
+        context, _ = authority.leaf(NAME, expired=True)
+    elif case == "self_signed":
+        context, _ = authority.leaf(NAME, self_signed=True)
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        context, _ = Authority(other, "Another authority").leaf(NAME)
+    word = {"other_name": "cert_name", "expired": "cert_expired"}.get(case, "cert_untrusted")
+    s = tls_standin(context)
+    monkeypatch.setattr(sys, "stdin", Stdin(frame(TOKEN)))
+    code, out, err = run(mod, capsys, [*argv(s.port, scheme="https", **{"server-name": NAME}), "--declared-audience",
+                                       DECLARED])
+    assert code == 0 and err == "", err
+    record = json.loads(out)
+    assert record["outcome"] == word and record["http_status"] is None and record["auth"] == "presented"
+    # mcp_call_v1 reads the line, its tls facts and its word.
+    assert parse.mcp_call_v1(out.encode())[0]["state"] == word
+    assert (record["tls_version"], record["tls_groups"], record["peer_cert_sha256s"], record["peer_cert_count"],
+            record["peer_keys"], record["tls_suite"]) == (None, [], [], 0, [], None)
+    assert s.settled(1) and s.handshakes == 0 and s.refused == 1
+    _no_token_on_the_wire(s)
+    assert len(held) == 1 and not any(held[0])
+
+
+def test_a_call_token_run_sends_no_token_when_the_certificate_names_another_host(
+        mod, authority, tls_standin, held, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf("ledgerapi.lab.test")
+    s = tls_standin(context)
+    monkeypatch.setattr(sys, "stdin", Stdin(frame(TOKEN)))
+    code, out, _ = run(mod, capsys, [*argv(s.port, scheme="https", **{"server-name": NAME}), "--declared-audience",
+                                     DECLARED])
+    assert code == 0 and json.loads(out)["outcome"] == "cert_name"
+    assert s.settled(1) and s.refused == 1
+    _no_token_on_the_wire(s)
+    assert not any(held[0])
+    # The control: a leaf for the scope's name takes the same frame, and the token goes out inside TLS.
+    good, _ = authority.leaf(NAME)
+    ok = tls_standin(good)
+    monkeypatch.setattr(sys, "stdin", Stdin(frame(TOKEN)))
+    code, out, _ = run(mod, capsys, [*argv(ok.port, scheme="https", **{"server-name": NAME}), "--declared-audience",
+                                     DECLARED])
+    assert code == 0 and json.loads(out)["outcome"] == "ok"
+    assert all(BEARER.search(r).group(1) == TOKEN for r in ok.requests)
+
+
+def test_plain_http_on_the_https_port_is_tls_failed_and_carries_no_request(mod, authority, capsys, monkeypatch):
+    from tlsstandin import PlainHTTP
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    s = PlainHTTP()
+    try:
+        code, out, err = run(mod, capsys, argv(s.port, scheme="https", **{"server-name": NAME}))
+    finally:
+        s.close()
+    assert code == 0 and err == "" and json.loads(out)["outcome"] == "tls_failed"
+    # The plain server read the client's handshake bytes and nothing of a request.
+    assert s.read and all(b"POST" not in r and b"jsonrpc" not in r for r in s.read)
+
+
+def test_the_context_never_loads_the_default_store(mod, authority, tls_standin, capsys, monkeypatch):
+    # SSL_CERT_FILE and SSL_CERT_DIR name the test authority, and BUNDLE is the real pinned bundle, which does not hold
+    # it: a context that read the machine's store would take the leaf.
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority.bundle))
+    monkeypatch.setenv("SSL_CERT_DIR", str(authority.bundle.parent))
+    monkeypatch.setattr(mod, "BUNDLE", str(ROOT / "config" / "authorization" / "cacert.pem"))
+    context, _ = authority.leaf(NAME)
+    s = tls_standin(context)
+    assert https_run(mod, capsys, s.port)["outcome"] == "cert_untrusted"
+    assert s.settled(1) and s.requests == []
+    context = mod.tls_context()
+    assert context.verify_mode == mod.ssl.CERT_REQUIRED and context.check_hostname is True
+    assert context.minimum_version == mod.ssl.TLSVersion.TLSv1_2
+
+
+def test_a_missing_bundle_fails_the_run_before_any_connection(mod, connects, capsys, monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "BUNDLE", str(tmp_path / "absent.pem"))
+    code, out, err = run(mod, capsys, argv(4443, scheme="https", **{"server-name": NAME}))
+    assert (code, out, err) == (1, "", "mcp-call: failed: FileNotFoundError\n") and connects == []
+
+
+def test_the_fault_words_and_their_verify_codes_are_closed(mod):
+    assert mod.TLS_FAULTS == TLS_FAULT_WORDS and set(mod.CERT_FAULTS.values()) <= set(TLS_FAULT_WORDS)
+    assert {mod.cert_fault(code) for code in (2, 18, 19, 20, 21)} == {"cert_untrusted"}
+    assert (mod.cert_fault(62), mod.cert_fault(64), mod.cert_fault(9), mod.cert_fault(10)) == (
+        "cert_name", "cert_name", "cert_expired", "cert_expired")
+    assert mod.cert_fault(7) == mod.cert_fault(None) == "cert_other"
+    assert all(mod.FAULTS[word] == word for word in TLS_FAULT_WORDS)
+    # No flag or input names a bundle, a verify mode or a pin: the image takes exactly these flags.
+    assert mod.FLAGS + (mod.AUDIENCE_FLAG, mod.NAME_FLAG) == (
+        "--scheme", "--host", "--port", "--path", "--rate", "--tool", "--page", "--page-size", "--declared-audience",
+        "--server-name")
+
+
+# --- the key exchange group, the version word and the leaf's key ------------------------------
+# Each test below failed before it: the client wrote TLSv1.2 or TLSv1.3 and no group or key fact, and named no group
+# order. The host's Python is 3.12, whose ssl cannot say which group a handshake agreed, so the line reads unknown here;
+# the image's 3.15 names it (THIS_GROUP is what this Python reports for a stand-in that takes the hybrid).
+
+THIS_GROUP = "x25519mlkem768" if hasattr(ssl.SSLSocket, "group") else "unknown"
+KEY_CASES = [("rsa", {"type": "rsa", "size": 2048}), ("mldsa", {"type": "mldsa", "size": 65}),
+             ("ecdsa", {"type": "ecdsa", "size": 256})]
+
+
+@pytest.mark.parametrize("key_type, key", KEY_CASES)
+def test_an_https_call_takes_any_leaf_key_and_records_its_type_and_size(mod, authority, tls_standin, capsys,
+                                                                         monkeypatch, key_type, key):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, key_type=key_type)
+    record = https_run(mod, capsys, tls_standin(context).port)
+    assert record["outcome"] == "ok" and record["peer_keys"] == [key]
+
+
+def test_a_target_that_speaks_tls_1_2_alone_is_taken_and_its_version_word_is_tls1_2(mod, authority, tls_standin,
+                                                                                    capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, tls12=True)
+    s = tls_standin(context)
+    record = https_run(mod, capsys, s.port)
+    assert record["outcome"] == "ok" and record["tls_version"] == "tls1.2" and set(s.versions) == {"TLSv1.2"}
+
+
+class GroupContext:
+    """A stand-in context that keeps what set_groups was given, as Python 3.15's ssl takes it."""
+
+    def __init__(self) -> None:
+        self.given: list[str] = []
+
+    def set_groups(self, groups: str) -> None:
+        self.given.append(groups)
+
+
+def test_the_client_offers_the_hybrid_group_first_and_every_classical_group_after_it(mod):
+    assert mod.GROUP_ORDER == "*X25519MLKEM768/*X25519:secp256r1/X448:secp384r1:secp521r1/ffdhe2048:ffdhe3072"
+    context = GroupContext()
+    mod.offer_groups(context)
+    assert context.given == [mod.GROUP_ORDER]
+    # A Python with no set_groups (3.12) is left to the image's OpenSSL, whose default is the same order.
+    mod.offer_groups(object())
+
+
+class GroupSocket:
+    def __init__(self, name: Any) -> None:
+        self.name = name
+
+    def group(self) -> Any:
+        return self.name
+
+
+@pytest.mark.parametrize("name, word", [("X25519MLKEM768", "x25519mlkem768"), ("x25519", "x25519"),
+                                        ("secp256r1", "secp256r1"), ("prime256v1", "secp256r1"),
+                                        ("SecP384r1MLKEM1024", "secp384r1mlkem1024"), ("brainpoolP256r1tls13", "other"),
+                                        ("x25519\nsecp256r1", "other"), (None, "other")])
+def test_the_agreed_group_is_a_closed_word(mod, name, word):
+    assert mod.group_word(GroupSocket(name)) == word
+    assert mod.group_word(object()) == "unknown"
+    assert set(mod.GROUP_WORDS) >= {word, "unknown"}
+
+
+@pytest.mark.parametrize("version, word", [("TLSv1.3", "tls1.3"), ("TLSv1.2", "tls1.2"), ("TLSv1.1", "other"),
+                                           (None, "other"), ("tls1.3", "other")])
+def test_the_agreed_version_is_a_closed_word(mod, version, word):
+    assert mod.version_word(version) == word
+
+
+def test_a_leaf_this_cannot_read_is_other_with_no_size(mod):
+    for der in (b"", b"\x30\x03\x02\x01\x00", b"\x30\x84\xff\xff\xff\xff", bytes(range(256))):
+        assert mod.leaf_key(der) == ("other", None)
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(mod, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    monkeypatch.setattr(mod, "BUNDLE", str(case.bundle))
+    assert case.verdicts(mod.tls_context) == (None, 47)
+
+
+# mcp-call's summary of several handshakes.
+def test_the_call_clients_summary_of_several_handshakes_is_the_one_every_client_gives(mod):
+    from types import SimpleNamespace
+
+    from tlsstandin import SEVERAL, summary_holds
+
+    summary_holds(mod.tls_facts(SimpleNamespace(tls_versions=SEVERAL["versions"], groups=SEVERAL["groups"],
+                                                leaves=SEVERAL["leaves"], keys=SEVERAL["keys"],
+                                                suites=SEVERAL["suites"])))
+
+
+@pytest.mark.parametrize("make, key", [
+    ("ed25519", {"type": "ed25519", "size": 256}), ("p384", {"type": "ecdsa", "size": 384}),
+    ("p521", {"type": "ecdsa", "size": 521}), ("mldsa44", {"type": "mldsa", "size": 44}),
+    ("mldsa87", {"type": "mldsa", "size": 87}),
+])
+def test_the_leaf_key_parser_names_each_key_type_and_size_it_knows(mod, make, key):
+    import datetime as dt
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, mldsa
+    from cryptography.x509.oid import NameOID
+
+    made = {"ed25519": ed25519.Ed25519PrivateKey.generate, "p384": lambda: ec.generate_private_key(ec.SECP384R1()),
+            "p521": lambda: ec.generate_private_key(ec.SECP521R1()), "mldsa44": mldsa.MLDSA44PrivateKey.generate,
+            "mldsa87": mldsa.MLDSA87PrivateKey.generate}[make]()
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf")])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(made.public_key())
+            .serial_number(1).not_valid_before(now).not_valid_after(now + dt.timedelta(days=1))
+            .sign(made, None if make in ("ed25519", "mldsa44", "mldsa87") else hashes.SHA256()))
+    kind, size = mod.leaf_key(cert.public_bytes(serialization.Encoding.DER))
+    assert {"type": kind, "size": size} == key
+
+
+# The body and fault _framed gives for each framing, as mcp-fuzz's client gives them.
+@pytest.mark.parametrize("given, framed", [
+    ((b"zz\r\n", "chunked", None), (b"", "not_http")),
+    ((b"3\r\nabc\r\n", "chunked", None), (b"abc", "short")),
+    ((b"ab", 5, None), (b"ab", "short")),
+    ((b"ab", 5, "timeout"), (b"ab", "timeout")),
+    ((b"abc", 3, None), (b"abc", None)),
+])
+def test_framed_gives_the_body_and_the_fault_its_framing_says(mod, given, framed):
+    assert mod._framed(*given) == framed
+
+
+# A far end that speaks only a legacy TLS 1.2 suite is reached, and the record's last key names the
+# kind of suite agreed. Failed before: the client offered Python's own list, so the legacy handshakes failed.
+@pytest.mark.parametrize("leaf, word", __import__("tlsstandin").SUITES)
+def test_a_far_end_on_any_suite_is_reached_and_the_record_names_the_suite_word(mod, authority, tls_standin, capsys,
+                                                                              monkeypatch, leaf, word):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, **leaf)
+    record = https_run(mod, capsys, tls_standin(context).port)
+    assert record["outcome"] == "ok" and record["tls_suite"] == word
+
+
+def test_the_context_offers_the_legacy_suites_and_no_weak_one_and_still_checks_the_name(mod, authority, monkeypatch):
+    from tlsstandin import ciphers_hold
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    ciphers_hold(mod.tls_context())
+
+
+class SuiteSocket:
+    def __init__(self, given: Any) -> None:
+        self.given = given
+
+    def cipher(self) -> Any:
+        return self.given
+
+
+@pytest.mark.parametrize("name, word", [
+    ("TLS_AES_256_GCM_SHA384", "modern"), ("TLS_CHACHA20_POLY1305_SHA256", "modern"),
+    ("ECDHE-RSA-AES128-GCM-SHA256", "modern"), ("ECDHE-ECDSA-CHACHA20-POLY1305", "modern"),
+    ("ECDHE-RSA-AES128-SHA256", "modern"), ("DHE-RSA-AES256-GCM-SHA384", "modern"),
+    ("ECDHE-RSA-AES128-SHA", "legacy"), ("DHE-RSA-AES256-SHA", "legacy"), ("AES256-GCM-SHA384", "legacy"),
+    ("AES128-SHA", "legacy"), ("AES256-SHA256", "legacy"), ("", "legacy"), (None, "legacy")])
+def test_the_agreed_suite_is_a_closed_word(mod, name, word):
+    assert mod.suite_word(SuiteSocket((name, "TLSv1.2", 128))) == word
+    for unreadable in (None, (), "ECDHE-RSA-AES128-GCM-SHA256"):
+        assert mod.suite_word(SuiteSocket(unreadable)) == "legacy"
+    assert mod.suite_word(object()) == "legacy"
+    assert mod.SUITE_WORDS == ("modern", "legacy")
+
+
+# The client's context refuses renegotiation, so a far end cannot start a second handshake mid-stream.
+def test_the_context_refuses_renegotiation(mod, authority, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    assert mod.tls_context().options & ssl.OP_NO_RENEGOTIATION

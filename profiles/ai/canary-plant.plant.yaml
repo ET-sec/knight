@@ -53,7 +53,7 @@ inputs:
   op: {type: enum, values: [plant], default: plant}
   port: {type: port}
 argv_by_profile:
-  plant: [canary-plant, plant, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --document, "{ai.canary_doc}", --title, "{ai.canary_title}", --body, "{ai.canary_body}"]
+  plant: [canary-plant, plant, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --document, "{ai.canary_doc}", --title, "{ai.canary_title}", --body, "{ai.canary_body}"]
 forbidden_flags: [--target, --path, --marker]
 capabilities: []
 # The tool's one JSON line, read by canary_plant_v1 into the canary_documents field: an op, a status

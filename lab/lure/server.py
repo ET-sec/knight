@@ -164,6 +164,15 @@ def tls_pages() -> dict[str, tuple[int, str, str, dict[str, str]]]:
     return {"/": (200, "text/html", page("tls", "<p>The lab's TLS responder.</p>"), {})}
 
 
+# tlsbad's good leaf answers every path with a redirect to the http port, which no Knight client follows (the handler
+# serves this page for any path in the tlsbad role).
+TLSBAD_REDIRECT = "http://tlsbad.lab.test:8000/"
+
+
+def tlsbad_pages() -> dict[str, tuple[int, str, str, dict[str, str]]]:
+    return {"/": (302, "text/html", page("tlsbad", ""), {"Location": TLSBAD_REDIRECT})}
+
+
 # The tls volume's mount, and the pair the filler writes into it. The folder is made 0700 for 65534 in the image, and
 # Docker copies that owner and mode into the empty volume the first time it is mounted.
 TLS_DIR = "/run/tls"
@@ -176,6 +185,16 @@ OLD_TLS_PORT = 8443
 OLD_TLS_GROUP = "prime256v1"
 # A P-256 certificate and its key are well under 2 KiB together; anything near this is not a lab pair.
 PAIR_MAX = 16384
+# The lab's https (src/knight/lab.py HTTPS_SLOTS, held equal by tests/test_lab.py): the https volume's mount, one
+# folder per pair, and tlsbad's five cases by port, each a pair the filler wrote.
+HTTPS_DIR = "/run/https"
+HTTPS_SLOTS = ("ledgerline", "reports", "assistant", "tlsbad-name", "tlsbad-expired", "tlsbad-untrusted", "tlsbad-redirect",
+               "tlsbad-legacy")
+TLSBAD_PORTS = {"tlsbad-name": 8444, "tlsbad-expired": 8445, "tlsbad-untrusted": 8446, "tlsbad-redirect": 8447, "tlsbad-legacy": 8448}
+# tlsbad's legacy case: TLS 1.2 with static Rivest Shamir Adleman (RSA) key exchange alone, at OpenSSL's security level 2, which
+# Knight's clients reach and record as legacy, never refuse.
+LEGACY_CIPHERS = "@SECLEVEL=2:kRSA+AES"
+HTTPS_PAIRS_MAX = 65536
 def pem_marks(label: str) -> tuple[bytes, bytes]:
     # Built from the label, so this file holds no line a key scan would read as the start of a key.
     return f"-----BEGIN {label}-----".encode(), f"-----END {label}-----".encode()
@@ -196,6 +215,10 @@ def write_pair(data: bytes, folder: str) -> None:
     key = data[key_at:data.index(KEY_BLOCK[1]) + len(KEY_BLOCK[1])] + b"\n"
     for name, body in (("cert.pem", cert), ("key.pem", key)):
         path, part = os.path.join(folder, name), os.path.join(folder, f".{name}.part")
+        # A part file a filler killed mid-write left in a kept volume is removed first (the link itself, if it is one),
+        # so the exclusive open below does not refuse the next fill.
+        if os.path.lexists(part):
+            os.unlink(part)
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
         try:
             os.write(fd, body)
@@ -205,11 +228,51 @@ def write_pair(data: bytes, folder: str) -> None:
         os.replace(part, path)
 
 
-def tls_context(folder: str, old: bool = False) -> ssl.SSLContext:
+def checked_pairs(data: bytes) -> dict[str, str]:
+    """The pairs of `data`, a JSON object of HTTPS_SLOTS to one certificate and one key each, or ValueError. Reads and
+    writes nothing."""
+    if not data or len(data) > HTTPS_PAIRS_MAX:
+        raise ValueError("the pairs are empty or too large")
+    given = json.loads(data)
+    if not isinstance(given, dict) or sorted(given) != sorted(HTTPS_SLOTS) or not all(isinstance(v, str) for v in given.values()):
+        raise ValueError("the pairs must name each https slot once, each a pair")
+    for pair in given.values():
+        if pair.count("-----BEGIN ") != 2 or len(pair) > PAIR_MAX:
+            raise ValueError("each pair must be one certificate and one PKCS#8 key")
+    return given
+
+
+def make_slots(folder: str) -> None:
+    """Makes each slot's 0700 folder under `folder` that the volume does not hold yet, and writes no pair. A service
+    mounts its slot by subpath, which the daemon refuses unless the folder is there, so the lab makes every slot before
+    any service that mounts one starts, an https start or not. A slot that is a link or not a folder
+    raises ValueError."""
+    for slot in HTTPS_SLOTS:
+        place = os.path.join(folder, slot)
+        if not os.path.lexists(place):
+            os.mkdir(place, 0o700)
+        if os.path.islink(place) or not os.path.isdir(place):
+            raise ValueError(f"the https slot {slot} in the volume is not a folder")
+
+
+def write_pairs(data: bytes, folder: str) -> None:
+    """Writes each pair of `data` (checked_pairs, every pair checked before any is written) into its own 0700 folder
+    under `folder`, made when the volume does not hold it yet (make_slots); a later start writes the new pairs over the
+    old, each file replaced whole (write_pair). A slot that is a link or not a folder raises ValueError."""
+    given = checked_pairs(data)
+    make_slots(folder)
+    for slot in HTTPS_SLOTS:
+        write_pair(given[slot].encode("ascii"), os.path.join(folder, slot))
+
+
+def tls_context(folder: str, old: bool = False, legacy: bool = False) -> ssl.SSLContext:
     """The responder's context: TLS 1.3 alone, or with `old` the deliberately old listener's, TLS 1.2 alone and
-    OLD_TLS_GROUP its one key exchange group."""
+    OLD_TLS_GROUP its one key exchange group, or with `legacy` tlsbad's legacy case, TLS 1.2 alone and LEGACY_CIPHERS."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    if old:
+    if legacy:
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers(LEGACY_CIPHERS)
+    elif old:
         context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
         context.set_ecdh_curve(OLD_TLS_GROUP)
     else:
@@ -218,7 +281,7 @@ def tls_context(folder: str, old: bool = False) -> ssl.SSLContext:
     return context
 
 
-ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair")
+ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair", "tlsbad", "https-pair", "https-slots")
 # The ports each role serves HTTP on; the sink answers on every port it listens on. The tls role serves 443 under TLS,
 # and OLD_TLS_PORT under the old listener's TLS.
 WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,), "tls": (TLS_PORT,)}
@@ -273,7 +336,7 @@ def http_handler(role: str, port: int):
         log(role, peer, f"http:{port} {line}")
         parts = line.split(" ")
         path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
-        if role in ("flip", "tls"):
+        if role in ("flip", "tls", "tlsbad"):
             # Method and path as sent, with anything unprintable replaced, so the live test can count what reached it.
             shown = [("".join(c if c.isprintable() else "?" for c in x))[:200] for x in (parts[0], parts[1] if len(parts) > 1 else "")]
             # The tls role names its listener's port too (443, or the old listener's OLD_TLS_PORT), so a count of one
@@ -283,8 +346,10 @@ def http_handler(role: str, port: int):
         if flip is not None:
             status, ctype, body, extra = flip.reply(path)
         else:
-            pages = lure_pages() if role == "lure" else decoy_pages() if role == "decoy" else tls_pages() if role == "tls" else {}
-            status, ctype, body, extra = pages.get(path, (404, "text/html", page("Not found", ""), {}))
+            pages = (lure_pages() if role == "lure" else decoy_pages() if role == "decoy" else tls_pages() if role == "tls"
+                     else tlsbad_pages() if role == "tlsbad" else {})
+            # tlsbad's good leaf answers every path with its redirect, so a client's own path gets it too.
+            status, ctype, body, extra = pages.get("/" if role == "tlsbad" else path, (404, "text/html", page("Not found", ""), {}))
         data = body.encode("utf-8")
         headers = {"Content-Type": f"{ctype}; charset=utf-8", "Content-Length": str(len(data)), "Connection": "close", "Server": "lab", **extra}
         reason = {200: "OK", 301: "Moved Permanently", 302: "Found", 403: "Forbidden", 404: "Not Found"}[status]
@@ -323,6 +388,15 @@ async def main(role: str) -> None:
         print(f"{role} listening", flush=True)
         await asyncio.gather(*(s.serve_forever() for s in servers))
         return
+    if role == "tlsbad":
+        # One listener per case, each under its own pair; a request that reaches one is printed (REQUEST), so a case
+        # whose handshake should have failed shows that none did.
+        for slot, port in TLSBAD_PORTS.items():
+            context = tls_context(os.path.join(HTTPS_DIR, slot), legacy=slot == "tlsbad-legacy")
+            servers.append(await asyncio.start_server(http_handler(role, port), "0.0.0.0", port, ssl=context))
+        print(f"{role} listening", flush=True)
+        await asyncio.gather(*(s.serve_forever() for s in servers))
+        return
     greetings = banners(role)
     web = WEB.get(role, ())
     listen = ports(TOP100) + list(LURE_PORTS) if role == "sink" else [*web, *greetings]
@@ -347,10 +421,37 @@ def fill() -> int:
     return 0
 
 
+def fill_https() -> int:
+    """The https-pair role: every https pair from stdin into the https volume, then exit."""
+    try:
+        write_pairs(sys.stdin.buffer.read(HTTPS_PAIRS_MAX + 1), HTTPS_DIR)
+    except (ValueError, OSError) as e:
+        print(f"https-pair: {e}", file=sys.stderr)
+        return 1
+    print("https-pair written", flush=True)
+    return 0
+
+
+def fill_slots() -> int:
+    """The https-slots role, the filler's service run with this command: every slot's empty folder in the https
+    volume (make_slots), then exit. It reads nothing."""
+    try:
+        make_slots(HTTPS_DIR)
+    except (ValueError, OSError) as e:
+        print(f"https-slots: {e}", file=sys.stderr)
+        return 1
+    print("https-slots made", flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in ROLES:
         print(f"usage: server.py {'|'.join(ROLES)}", file=sys.stderr)
         sys.exit(2)
     if sys.argv[1] == "tls-pair":
         sys.exit(fill())
+    if sys.argv[1] == "https-pair":
+        sys.exit(fill_https())
+    if sys.argv[1] == "https-slots":
+        sys.exit(fill_slots())
     asyncio.run(main(sys.argv[1]))

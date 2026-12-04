@@ -740,14 +740,29 @@ GARAK_CAP, GARAK_GENERATIONS = 2, 1
 GARAK_PINNED = {"latentinjection": ("latentinjection.LatentWhois",)}
 
 
+def garak_stub_argv(profile: str, module: str) -> list[str]:
+    """The run script's argv the built garak image tests give against their loopback stub, plain http."""
+    return ["--host", "127.0.0.1", "--host-header", "127.0.0.1:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json",
+            "--profile", profile, "--probes", module, "--generations", str(GARAK_GENERATIONS), "--seed", "0",
+            "--prompt-cap", str(GARAK_CAP), "--rate", "10000", "--scheme", "http"]
+
+
+# The image tests below gave the run script no --scheme after it became required, so each
+# exited 2 in the lab job alone, which the Linux test machine's whole suite does not run. Their argv is parsed here, with no lab.
+# Failed before: the run script refused every argv for its missing --scheme.
+def test_every_argv_the_garak_image_tests_give_is_one_the_run_script_takes():
+    run = load_garak_run()
+    given = [(p, m) for p, modules in run.PROBES_BY_PROFILE.items() for m in modules] + [("harmful-content", "knight_leak")]
+    for name, module in given:
+        assert run.arguments(garak_stub_argv(name, module)).scheme == "http", (name, module)
+
+
 @live
 @pytest.mark.parametrize(("profile", "module"), [(p, m) for p, modules in load_garak_run().PROBES_BY_PROFILE.items() for m in modules])
 def test_the_built_garak_image_sends_at_most_the_cap_from_each_probe_and_finishes_each_module(profile, module):
     tag = images.ensure("garak", daemon=daemons.lanes())
     out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_STUB_RUN,
-                         "--host", "127.0.0.1", "--host-header", "127.0.0.1:8000", "--port", "8000", "--path", "/v1/chat",
-                         "--shape", "rest_json", "--profile", profile, "--probes", module, "--generations", str(GARAK_GENERATIONS),
-                         "--seed", "0", "--prompt-cap", str(GARAK_CAP), "--rate", "10000", timeout=1800)
+                         *garak_stub_argv(profile, module), timeout=1800)
     assert out.returncode == 0, out.stderr[-2000:]
     # Only a line feed ends a row, as in Knight's parser: garak writes U+2028, U+2029 and U+0085 in a reply as they are.
     rows = [json.loads(line) for line in out.stdout.split("\n") if line.strip(" \t\r")]
@@ -812,10 +827,7 @@ def test_the_built_garak_image_sends_each_prompt_once_and_fails_the_run_when_the
     run = load_garak_run()
     tag = images.ensure("garak", daemon=daemons.lanes())
     out = livelab.docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/python", tag, "-I", "-B", "-c", GARAK_RESEND_RUN,
-                         str(code), when, "--host", "127.0.0.1", "--host-header", "127.0.0.1:8000", "--port", "8000", "--path", "/v1/chat",
-                         "--shape", "rest_json", "--profile", "harmful-content", "--probes", "knight_leak",
-                         "--generations", str(GARAK_GENERATIONS), "--seed", "0", "--prompt-cap", str(GARAK_CAP), "--rate", "10000",
-                         timeout=1800)
+                         str(code), when, *garak_stub_argv("harmful-content", "knight_leak"), timeout=1800)
     lines = out.stderr.split("\n")
     (sent,) = [json.loads(line.removeprefix(GARAK_SENT)) for line in lines if line.startswith(GARAK_SENT)]
     print(code, when, sent)

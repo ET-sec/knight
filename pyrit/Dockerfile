@@ -13,9 +13,20 @@
 # after install, and the build fails if pip or ensurepip is left. Built on x86_64 with the base already pulled and no
 # layer cached: 219 seconds, a 1.66 gigabyte image (2026-11-30).
 FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHON_DOTENV_DISABLED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHON_DOTENV_DISABLED=1 OPENSSL_CONF=/opt/knight/openssl.cnf
+# The trust list an https request to the endpoint checks a certificate against: Mozilla's bundle,
+# config/authorization/cacert.pem byte for byte, made read only and checked against the SHA-256 trust.PINNED names
+# before anything else, so the build fails on any other file (scripts/check_repo.py check_tool_trust). It is copied
+# with no mode: BuildKit gives the folder a COPY makes the COPY's mode, and /opt/knight must stay enterable by the
+# image's user.
+COPY cacert.pem /opt/knight/cacert.pem
+# The key exchange groups the endpoint is offered, the hybrid X25519MLKEM768 first: Python 3.12's ssl cannot set them,
+# so this openssl.cnf, named in OPENSSL_CONF above, does, and is checked at build like the bundle.
+COPY openssl.cnf /opt/knight/openssl.cnf
 COPY build-requirements.txt requirements.txt pipcheck.py /opt/knight/
-RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt \
+RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
+    && chmod 0444 /opt/knight/openssl.cnf && echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84  /opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - \
+    && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt \
     && pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=ecoji --no-build-isolation --no-deps -r /opt/knight/requirements.txt \
     && python /opt/knight/pipcheck.py \
     && rm /opt/knight/pipcheck.py \

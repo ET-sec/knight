@@ -85,12 +85,12 @@ REPLAY_HELD_FLAGS = (STATE_FLAG, "--sends", "--ordinal", "--controls", "--contro
 # The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
 # harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
 # (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
-AI_SLOTS = frozenset({"ai.path", "ai.shape", "ai.host_header"})
+AI_SLOTS = frozenset({"ai.path", "ai.shape", "ai.host_header", "ai.scheme"})
 KNOWN_SLOTS |= AI_SLOTS
 # The mcp lane's slots (run.mcp_slots): the path and the scheme of the mcp_servers entry of the signed scope that the
 # harness matched to the call's target and port, a Model Context Protocol (MCP) server. Only the harness fills them,
 # never the call, and only for an mcp lane profile.
-MCP_SLOTS = frozenset({"mcp.path", "mcp.scheme"})
+MCP_SLOTS = frozenset({"mcp.path", "mcp.scheme", "mcp.server_name"})
 KNOWN_SLOTS |= MCP_SLOTS
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,

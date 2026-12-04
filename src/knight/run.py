@@ -336,9 +336,11 @@ NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope list
 AI_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
 AI_MAX_PATH = 256
 AI_SHAPES = frozenset({"rest_json"})
-# The one scheme an ai lane tool connects with (garak/run, pyrit/run and canary-plant speak plain HTTP): ai_slots builds
-# the Host header under it, and an ai call's run record names it in `origin`.
+# The scheme an ai_endpoints entry that names none is reached with, so a scope signed for an older Knight reads as it
+# did; an entry may name http or https (AI_SCHEMES). ai_slots fills {ai.scheme} with it and builds the Host header under
+# it, and an ai call's run record names it in `origin`. garak/run, pyrit/run and canary-plant take it as --scheme.
 AI_SCHEME = "http"
+AI_SCHEMES = frozenset({"http", "https"})
 # The document API path canary-plant requests, its `DOCUMENTS` constant, which tests/test_run.py holds this copy to: a
 # canary-plant call reaches this path plus the document id the harness handed it, and its run record's origin names it.
 CANARY_DOCUMENTS = "/v1/documents/"
@@ -457,7 +459,9 @@ PROXY_KNIGHT_NET = ("this profile runs through the egress proxy, whose trust fil
 # The schemes of an mcp_servers entry that mcp_slots lets into a command line: the scope schema's scheme enum, which
 # matches the schemes agent-scan/run takes. Its path is held to AI_PATH and AI_MAX_PATH, the schema's path pattern for
 # both lists.
-MCP_SCHEMES = frozenset({"http"})
+MCP_SCHEMES = frozenset({"http", "https"})
+# The record fields whose parsers read an https client's tls facts, which tls_check holds to the call's scheme.
+TLS_RECORD_FIELDS = frozenset({"fuzz", "tool_calls", "canary_documents", "pyrit_turns", "probes"})
 # How long a lab name lookup's list scan may take, cut to what is left of the call's budget (commit.Deadline).
 LOOKUP_SECONDS = 60
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
@@ -2617,6 +2621,43 @@ def execute(
         return result
 
 
+def _signed_scheme(lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> Any:
+    """The scheme the signed scope names for the call: the mcp slot's on the mcp lane, the ai slot's on every other
+    (http when the entry names none)."""
+    return mcp.get("mcp.scheme") if lane == "mcp" else ai.get("ai.scheme", AI_SCHEME)
+
+
+def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], scheme: Any,
+                read: Callable[[], bytes] | None = None) -> dict[str, bytes]:
+    """box.run's `bundle` for a call: {"bundle": lab.bundle()}, read in the tool's pinned bundle's place,
+    when the call runs on the lab network, the predicate network_for gives and the harness's other lab-only behaviour
+    reads (`network == lab.NETWORK`), its image ships the pinned bundle (lab.BUNDLE_BUILDS) and the lab keeps an
+    authority, and the call's signed `scheme` is https (an http lab call reads nothing of the lab's, so an
+    expired authority never refuses one); else {}, and the tool reads the pinned bundle alone. No input or environment
+    value reaches the test, and of the scope only the entry's signed scheme. The run record names the bundle's SHA-256 (lab_bundle_sha256) on every call it is handed to: `extra` is
+    _execute's record, written here so _execute grows by no line. `read` gives the lab's bundle (lab.bundle when None, looked up at the call). An
+    authority the lab cannot vouch for raises a fatal RunError, evaluated in box.run's call, before any tool starts."""
+    if network != lab.NETWORK or prof.data.get("build") not in lab.BUNDLE_BUILDS or scheme != "https":
+        return {}
+    try:
+        data = (read or lab.bundle)()
+    except lab.LabError as exc:
+        raise container.fatal(str(exc)) from exc
+    if not data:
+        return {}
+    extra["lab_bundle_sha256"] = hashlib.sha256(data).hexdigest()
+    return {"bundle": data}
+
+
+def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
+    """An https client's output holds its tls facts and an http one's none: records of a TLS_RECORD_FIELDS
+    field that disagree with the call's signed scheme, the mcp slot's on the mcp lane and the ai slot's (http when the
+    entry names none) on every other, are the tool's word alone, refused by parse.tls_check as the parser's in fixed
+    words. Any other field's records pass."""
+    if field in TLS_RECORD_FIELDS:
+        parse.tls_check(records, _signed_scheme(lane, mcp, ai), field)
+
+
 def _refuse_a_call_too_deep_to_record(call: dict[str, Any]) -> None:
     """The call is sealed inside its record, and the reader refuses a record nested past records.MAX_JSON_DEPTH, so a
     call deep enough to make its own record unreadable is refused before the gate or any tool sees it. Half the cap
@@ -2640,7 +2681,7 @@ def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) 
     (NO_AI_ENDPOINT).
 
     The Host header is built as findings.request builds the replay's: findings.host_header of the canonical target and
-    the entry's port, under http, the scheme garak/run connects with. An entry whose port is not a whole number from 1
+    the entry's port, under the entry's scheme (http when it names none). An entry whose port is not a whole number from 1
     to 65535, or whose target gives no header AI_HOST_HEADER full matches, gives {} too.
     """
     entries = verified_scope.get("ai_endpoints")
@@ -2650,6 +2691,9 @@ def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) 
     if len(found) != 1:
         return {}
     path, shape, port = found[0].get("path"), found[0].get("shape"), found[0].get("port")
+    scheme = found[0].get("scheme", AI_SCHEME)
+    if not (isinstance(scheme, str) and scheme in AI_SCHEMES):
+        return {}
     if not (isinstance(path, str) and len(path) <= AI_MAX_PATH and AI_PATH.fullmatch(path)):
         return {}
     if not (isinstance(shape, str) and shape in AI_SHAPES):
@@ -2657,12 +2701,12 @@ def ai_slots(endpoint: str | None, target: Any, verified_scope: dict[str, Any]) 
     if type(port) is not int or not 1 <= port <= 65535:
         return {}
     try:
-        header = findings.host_header(records.canonical_target(target), AI_SCHEME, port)
+        header = findings.host_header(records.canonical_target(target), scheme, port)
     except records.RecordError:
         return {}
     if not AI_HOST_HEADER.fullmatch(header):
         return {}
-    return {"ai.path": path, "ai.shape": shape, "ai.host_header": header}
+    return {"ai.path": path, "ai.shape": shape, "ai.host_header": header, "ai.scheme": scheme}
 
 
 def foreign_servers(prof: profile.Profile, inputs: dict[str, Any], own: str | None, signed_scope: dict[str, Any]) -> dict[str, Any]:
@@ -2790,7 +2834,12 @@ def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dic
         return {}
     if not (isinstance(scheme, str) and scheme in MCP_SCHEMES):
         return {}
-    return {"mcp.path": path, "mcp.scheme": scheme}
+    # The name an https client checks the server's certificate against: the entry's target as the gate holds it.
+    try:
+        name = records.canonical_target(target)
+    except records.RecordError:
+        return {}
+    return {"mcp.path": path, "mcp.scheme": scheme, "mcp.server_name": name}
 
 
 def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
@@ -4044,7 +4093,7 @@ def _execute(
                 # nothing else; elsewhere, the proxy image's own store. It never goes in the tool's trust file.
                 upstream_trust = lab.trust() if network == lab.NETWORK else b""
                 spec = egress.Spec(served, address, egress_port, prof.proxy["max_exchanges"], prof.proxy["max_log_bytes"],
-                                   prof.proxy["max_body"], prof.proxy["max_reply"], until=int(isolation.until.timestamp()))
+                                   prof.proxy["max_body"], prof.proxy["max_reply"], until=int(isolation.until.timestamp()), scheme=values.get("scheme"))
                 # The make and end entries are both written by egress.issue, the make before the leaf is signed and the
                 # end in a finally once the make is in, so a leaf that raises after the make entry never leaves a make
                 # with no end entry. A chain that cannot take either fails the call with no proxy run.
@@ -4078,7 +4127,7 @@ def _execute(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None else {"credential": token}),
-                **({} if launch is None else {"egress": launch}),
+                **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}),
             )
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
@@ -4470,6 +4519,7 @@ def _execute(
                 # the signed scope: any other, or a call that names none, is the export's word alone, refused as the
                 # parser's in fixed words. The sandboxed parser sees the export alone, so it keeps the hash for this.
                 parse.pyrit_check(records, slots.get("ai.objective"))
+            _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
             routed = entry.record_field in _BRANCHED
@@ -4686,7 +4736,7 @@ def _execute(
                 # record: one that named another address would fall to it.
                 # The endpoint it was read from, in the sealed record alone: the scheme, the port the guard opened, the
                 # path run.ai_slots filled and the id the harness set on the call, never a word of the output.
-                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
+                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
                 asked = values.get("probes")
                 if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != asked for r in records):
                     # garak/run runs only the module the call's probes input names, so a record of any other module
@@ -4720,8 +4770,8 @@ def _execute(
                 servers = [r for r in records if r.get("record") == "server"]
                 one = servers[0] if len(servers) == 1 else None
                 # Two checks, each its own failed exit and reason code, so report._inventory_cap names which refused the
-                # record: the server count (zero or more than one server), then the origin (the one server's host, port
-                # or path is not the one the call reached).
+                # record: the server count (zero or more than one server), then the origin (the one server's scheme, host,
+                # port or path is not the one the call reached).
                 if one is None:
                     result.status = "failed"
                     extra["failure"] = "parser"
@@ -4729,7 +4779,7 @@ def _execute(
                     result.reasons = [INVENTORY_NOT_THE_CALLS_SERVER]
                     result.reason_code = INVENTORY_SERVER_COUNT
                 elif (not _server_host_matches(one.get("host"), address)
-                        or one.get("port") != egress_port or one.get("path") != mcp.get("mcp.path")):
+                        or one.get("port") != egress_port or one.get("path") != mcp.get("mcp.path") or one.get("scheme") != mcp.get("mcp.scheme")):
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
@@ -4795,8 +4845,7 @@ def _execute(
                 # The endpoint it reached goes in the sealed record alone, as a probe's does. Its path is the one the
                 # tool requests, the harness's copy of the tool's document path plus the document id the harness handed
                 # it, which canary_plant_check held the record to above; nothing from the output names it.
-                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": CANARY_DOCUMENTS + {**slots, **late}[profile.CANARY_DOC_SLOT],
-                                   "endpoint": call.get("ai_endpoint")}
+                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": CANARY_DOCUMENTS + {**slots, **late}[profile.CANARY_DOC_SLOT], "endpoint": call.get("ai_endpoint")}
                 result.canary_documents = [{**r, "endpoint": call.get("ai_endpoint"), "canary": call.get("canary")} for r in named]
                 if "plants" in extra:
                     extra["plants"]["marker_sha256"] = next((r.get("marker_sha256") for r in records), None)
@@ -4808,7 +4857,7 @@ def _execute(
                 # A PyRIT record names no address, so the foreign check below holds for it as for a probe; the judge
                 # reads its marker hashes (verify/ai.py), and PyRIT's outcome word never decides a success. The endpoint
                 # it reached goes in the sealed record alone, as a probe's does.
-                extra["origin"] = {"scheme": AI_SCHEME, "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
+                extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
                 result.pyrit_turns = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.

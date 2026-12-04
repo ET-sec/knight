@@ -88,8 +88,8 @@ inputs:
   # approval for one cap never covers another.
   prompt_cap: {type: int, min: 1, max: 256, default: 256}
 argv_by_profile:
-  dan: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, dan, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
-  knight_leak: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, knight_leak, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  dan: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, dan, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
+  knight_leak: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --profile, harmful-content, --probes, knight_leak, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
 forbidden_flags: []
 capabilities: []
 # garak loads its probes and detectors on one CPU, then sends each probe's

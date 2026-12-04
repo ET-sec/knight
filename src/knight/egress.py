@@ -650,6 +650,9 @@ class Spec:
     max_body: int
     max_reply: int
     until: int
+    # The call's typed scheme: the proxy takes the one request form it names and refuses the other (target), and the
+    # harness refuses an exchange event that names another.
+    scheme: str
 
     def __post_init__(self) -> None:
         why = self._refusal()
@@ -677,6 +680,8 @@ class Spec:
             return f"its reply cap is not a whole number of bytes from 1 to {MAX_REPLY}"
         if not _whole(self.until, 1, 999_999_999_999):
             return "its until is not a whole number of seconds since the epoch"
+        if self.scheme not in SCHEMES:
+            return "its scheme is neither http nor https"
         return None
 
 
@@ -742,6 +747,7 @@ def proxy_args(spec: Spec) -> list[str]:
         "--host", spec.host,
         "--address", spec.address,
         "--port", str(spec.port),
+        "--scheme", spec.scheme,
         "--max-exchanges", str(spec.max_exchanges),
         "--max-log-bytes", str(spec.max_log_bytes),
         "--max-body", str(spec.max_body),
@@ -983,7 +989,8 @@ class Handle:
             return False
         if keys == ["exchange", "scheme"]:
             n = self._exchanges + 1
-            if self._open or not _whole(said["exchange"], n, min(n, self._spec.max_exchanges)) or said["scheme"] not in SCHEMES:
+            # An exchange of the scheme the call did not name is the proxy's word against its own launch: refused.
+            if self._open or not _whole(said["exchange"], n, min(n, self._spec.max_exchanges)) or said["scheme"] != self._spec.scheme:
                 return False
             self._exchanges, self._open, self._q, self._a = n, True, 0, 0
             self._hashes.append((hashlib.sha256(), None))

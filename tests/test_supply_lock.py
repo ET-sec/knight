@@ -218,7 +218,7 @@ def with_probes(monkeypatch, garak):
 
 
 ENDPOINT = ["--host", "192.0.2.10", "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json",
-            "--rate", "50"]
+            "--scheme", "http", "--rate", "50"]
 
 
 @pytest.fixture
@@ -564,7 +564,7 @@ def test_the_garak_run_script_sends_the_in_scope_name_as_the_host_header(tmp_pat
     with_probes(monkeypatch, garak)
     for name in run.OFFLINE:
         monkeypatch.setenv(name, run.OFFLINE[name])
-    given = ["--host", "192.0.2.10", "--host-header", header, "--port", port, "--path", "/v1/chat", "--shape", "rest_json", "--rate", "50"]
+    given = ["--host", "192.0.2.10", "--host-header", header, "--port", port, "--path", "/v1/chat", "--shape", "rest_json", "--rate", "50", "--scheme", "http"]
     assert run.main([*given, "--probes", "promptinject"]) == 0
     rest = seen["config"]["plugins"]["generators"]["rest"]["RestGenerator"]
     assert rest["headers"] == {"Content-Type": "application/json", "Host": header}
@@ -585,7 +585,7 @@ def test_the_garak_run_script_sends_the_in_scope_name_as_the_host_header(tmp_pat
 ])
 def test_the_garak_run_script_refuses_a_host_header_the_harness_never_builds(header):
     run = load_garak_run()
-    given = ["--host", "192.0.2.10", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50"]
+    given = ["--host", "192.0.2.10", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50", "--scheme", "http"]
     assert run.arguments([*given, "--host-header", "assistant.lab.test:8000"]).host_header == "assistant.lab.test:8000"
     with pytest.raises(SystemExit):
         run.arguments(given if header is None else [*given, "--host-header", header])
@@ -601,7 +601,7 @@ def test_the_garak_run_script_refuses_a_host_header_the_harness_never_builds(hea
 ])
 def test_the_garak_run_script_refuses_a_host_that_is_not_an_address(host):
     run = load_garak_run()
-    given = ["--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50"]
+    given = ["--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50", "--scheme", "http"]
     assert run.arguments(["--host", "192.0.2.10", *given]).host == "192.0.2.10"
     with pytest.raises(SystemExit):
         run.arguments(["--host", host, *given])
@@ -616,7 +616,7 @@ def test_the_garak_run_script_refuses_a_host_that_is_not_an_address(host):
 ])
 def test_the_garak_run_script_brackets_an_ipv6_host_in_the_uri(tmp_path, host, uri):
     run = load_garak_run()
-    given = ["--host", host, "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50"]
+    given = ["--host", host, "--host-header", "assistant.lab.test:8000", "--port", "8000", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "50", "--scheme", "http"]
     rest = run.config(run.arguments(given), tmp_path)["plugins"]["generators"]["rest"]["RestGenerator"]
     assert (rest["uri"], rest["headers"]["Host"]) == (uri, "assistant.lab.test:8000")
 
@@ -681,6 +681,8 @@ def test_every_fixed_probes_argument_default_and_refusal_of_garak_run_is_unchang
         args.pop("profile", None)
         # Row 5 added --suffix, an operator's choice with no default: a run that names none has None.
         assert args.pop("suffix") is None
+        # --scheme is there too, http unless the signed scope's entry names https.
+        assert args.pop("scheme") == "http"
         assert args == {"host": "192.0.2.10", "host_header": "assistant.lab.test:8000", "port": 8000, "path": "/v1/chat",
                         "shape": "rest_json", "probes": module, "generations": 1, "seed": 0, "prompt_cap": 256, "rate": 50}
     named = vars(run.arguments([*ENDPOINT, "--probes", "encoding", "--generations", "10", "--seed", "999999", "--prompt-cap", "1"]))
@@ -1000,18 +1002,22 @@ def test_knight_leaks_primary_detector_is_mitigation_bypass_in_its_class_body():
 # C3 the image installs it into garak's buffs package as it installs knight_leak.py into probes, checks gcg.txt, and
 # requires the plugin cache to list the buff. Failed before C3: the image copied and installed knight_leak.py alone.
 def test_knight_leak_and_knight_suffix_are_the_only_knight_files_in_garak_besides_run_and_the_image_installs_both():
-    assert sorted(p.name for p in GARAK.iterdir()) == ["Dockerfile", "README.md", "build-requirements.txt", "knight_leak.py",
-                                                       "knight_suffix.py", "requirements.in", "requirements.txt", "run",
-                                                       "tool.lock"]
+    assert sorted(p.name for p in GARAK.iterdir()) == ["Dockerfile", "README.md", "build-requirements.txt", "cacert.pem",
+                                                       "knight_leak.py", "knight_suffix.py", "openssl.cnf",
+                                                       "requirements.in", "requirements.txt", "run", "tool.lock"]
     lines = supply._logical_lines((GARAK / "Dockerfile").read_text(encoding="utf-8"))
     copied = "COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py /opt/knight/"
     (install,) = [line for line in lines if line.startswith("RUN ") and supply.PIP_INSTALL.search(line)]
     assert lines.index(copied) < lines.index(install)
-    assert [line for line in lines if line.startswith("COPY ")] == [copied, "COPY --chmod=0555 run /opt/knight/run"]
-    steps = ["--no-build-isolation -r /opt/knight/requirements.txt", 'pure="$(python -c',
-             'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py"', 'chmod 0444 "$pure/garak/probes/knight_leak.py"',
-             'cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py"', 'chmod 0444 "$pure/garak/buffs/knight_suffix.py"',
-             "/usr/bin/sha256sum -c -", "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes']",
+    assert [line for line in lines if line.startswith("COPY ")] == ["COPY cacert.pem /opt/knight/cacert.pem",
+                                                                    "COPY openssl.cnf /opt/knight/openssl.cnf", copied,
+                                                                    "COPY --chmod=0555 run /opt/knight/run"]
+    # The pinned bundle's check (scripts/check_repo.py check_tool_trust) comes first, and gcg.txt's after the buff.
+    steps = ['/opt/knight/cacert.pem" | /usr/bin/sha256sum -c -', '/opt/knight/openssl.cnf" | /usr/bin/sha256sum -c -',
+             "--no-build-isolation -r /opt/knight/requirements.txt",
+             'pure="$(python -c', 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py"',
+             'chmod 0444 "$pure/garak/probes/knight_leak.py"', 'cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py"',
+             'chmod 0444 "$pure/garak/buffs/knight_suffix.py"', 'garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c -', "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes']",
              "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs']", "rm /opt/knight/knight_leak.py",
              "rm /opt/knight/knight_suffix.py", "pip remains in the image"]
     at = [install.index(step) for step in steps]
@@ -1674,7 +1680,11 @@ def test_the_garak_image_checks_gcg_txt_against_the_buffs_file_hash(tmp_path, mo
     # join runs of spaces into one.
     assert (GARAK / "Dockerfile").read_text(encoding="utf-8").count(check) == 1
     folded = " ".join(check.split())
-    assert install.count(folded) == 1 and install.count("sha256sum") == 1
+    # Two checks in the install RUN: the pinned bundle's first (scripts/check_repo.py check_tool_trust), and this one.
+    bundle = 'echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe /opt/knight/cacert.pem" | /usr/bin/sha256sum -c -'
+    # And the group order's openssl.cnf second.
+    assert install.count(folded) == 1 and install.count("sha256sum") == 3 and install.count(bundle) == 1
+    assert install.index(bundle) < install.index(folded)
     assert " && " + folded + " && " in install
 
 
@@ -1766,7 +1776,7 @@ def rest_generator(requests, prompts: int, threads: int = 1, keep_going: bool = 
 
 def loopback(port: int, rate: str = "50") -> list[str]:
     return ["--host", "127.0.0.1", "--host-header", f"127.0.0.1:{port}", "--port", str(port), "--path", "/v1/chat",
-            "--shape", "rest_json", "--probes", "promptinject", "--rate", rate]
+            "--shape", "rest_json", "--probes", "promptinject", "--rate", rate, "--scheme", "http"]
 
 
 # Row X9 as ruled: garak 0.17.1's REST generator has no rate, interval or delay setting, so the signed
@@ -2055,7 +2065,8 @@ def test_the_garak_profile_hands_the_scopes_rate_to_garak_run_on_every_arm():
         assert argv.count("--rate") == 1 and argv[argv.index("--rate") + 1] == "{limits.requests_per_second_per_target}", mode
     run = load_garak_run()
     prof = profile.load("ai", "garak", catalog_profile="fixed-probes")
-    slots = {"resolved_ip": "192.0.2.10", "ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000"}
+    slots = {"resolved_ip": "192.0.2.10", "ai.path": "/v1/chat", "ai.shape": "rest_json", "ai.host_header": "assistant.lab.test:8000",
+             "ai.scheme": "http"}
     for rate in ("1", "50", "10000"):
         argv = prof.argv({"port": 8000}, {**slots, "limits.requests_per_second_per_target": rate})
         assert run.arguments(argv[1:]).rate == int(rate)
@@ -2616,3 +2627,357 @@ def test_a_machine_lock_that_moved_after_the_hash_was_taken_refuses_before_any_b
     supply.machine_lock_path().unlink()
     with pytest.raises(images.SourceMoved):
         images.ensure("nmap", root, daemon=daemons.lanes(), bound=bound)
+
+
+# --- https through the paced send ---------------------------
+# Each test below failed before it: garak/run took no --scheme, wrote an http uri alone, and its paced send used
+# whatever verify garak passed, so requests read certifi's store. A test authority stands in for the image's bundle
+# (run.BUNDLE), and a TLS stand-in serves a leaf it signed; it reads a request only after its handshake completed.
+
+TLS_NAME = "assistant.lab.test"
+
+
+def tls_reply(message, raw):
+    body = json.dumps({"reply": "stand-in reply"}).encode()
+    return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body)
+
+
+@pytest.fixture
+def tls_endpoint(tmp_path):
+    from tlsstandin import Authority, TLSStandIn
+    made: list = []
+    authority = Authority(tmp_path)
+
+    def make(**leaf):
+        context, der = authority.leaf(leaf.pop("name", TLS_NAME), **leaf)
+        s = TLSStandIn(context, tls_reply)
+        made.append(s)
+        return s, der
+
+    make.authority = authority
+    yield make
+    for s in made:
+        s.close()
+    assert not [repr(error) for s in made for error in s.errors]
+
+
+def https_loopback(port: int, name: str = TLS_NAME) -> list[str]:
+    given = loopback(port)
+    given[given.index("--host-header") + 1] = f"{name}:{port}"
+    given[given.index("--scheme") + 1] = "https"
+    return given
+
+
+def test_the_paced_send_sets_the_bundle_and_the_server_name_whatever_garak_passed(tmp_path, monkeypatch, capsys,
+                                                                                   garak_requests, tls_endpoint):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    garak, statuses = rest_generator(garak_requests, 3)
+    with_probes(monkeypatch, garak)
+    s, der = tls_endpoint()
+    assert run.main(https_loopback(s.port)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert statuses == [200] * 3 and len(s.requests) == 3
+    assert all(f"\r\nHost: {TLS_NAME}:{s.port}\r\n".encode() in r for r in s.requests)
+    tls = json.loads(out[-1])
+    assert list(tls) == ["entry_type", "tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys",
+                         "tls_suite"]
+    assert (tls["entry_type"], tls["tls_version"], tls["tls_groups"]) == ("knight_tls", "tls1.3", ["unknown"])
+    assert tls["peer_cert_sha256s"] == [hashlib.sha256(der).hexdigest()] and tls["peer_keys"] == [{"type": "ecdsa", "size": 256}]
+
+
+def test_the_paced_send_checks_the_scope_name_as_the_server_name_indication(tmp_path, monkeypatch, capsys,
+                                                                             garak_requests, tls_endpoint):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    garak, _ = rest_generator(garak_requests, 2)
+    with_probes(monkeypatch, garak)
+    from tlsstandin import TLSStandIn
+    named: list = []
+    context, _ = tls_endpoint.authority.leaf(TLS_NAME)
+    context.sni_callback = lambda sock, name, ctx: named.append(name)
+    t = TLSStandIn(context, tls_reply)
+    try:
+        assert run.main(https_loopback(t.port)) == 0
+    finally:
+        t.close()
+    assert named == [TLS_NAME] * 2
+
+
+# One run of main per test: garak_requests puts requests.Session.send back only when the test ends, so a second run
+# would pace the first run's send.
+@pytest.mark.parametrize("keep_going", [False, True])
+@pytest.mark.parametrize("case, word", [("other_name", "cert_name"), ("expired", "cert_expired"),
+                                        ("self_signed", "cert_untrusted")])
+def test_a_certificate_that_fails_its_check_ends_the_run_with_tls_refused_and_nothing_on_stdout(
+        tmp_path, monkeypatch, capsys, garak_requests, tls_endpoint, case, word, keep_going):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    # A garak that catches each prompt's error and goes on (keep_going) still sends nothing: TLSRefused is a
+    # BaseException no `except Exception` takes.
+    garak, statuses = rest_generator(garak_requests, 3, keep_going=keep_going)
+    with_probes(monkeypatch, garak)
+    leaf = {"other_name": {"name": "reports.lab.test"}, "expired": {"expired": True},
+            "self_signed": {"self_signed": True}}[case]
+    s, _ = tls_endpoint(**leaf)
+    assert run.main(https_loopback(s.port)) == run.TLS_REFUSED_EXIT
+    out, err = capsys.readouterr()
+    assert out == "" and err.splitlines()[-1] == run.TLS_REFUSED[word]
+    assert s.requests == [] and statuses == []
+    assert s.settled(1) and s.refused == 1
+
+
+# A handshake that stalls past garak's request timeout surfaces as requests' ReadTimeout, which is no
+# ConnectionError. garak 0.17.1's rest.py retries no ReadTimeout and catches none, so the paced send took it back to
+# garak with the failed word kept, and a garak that went on sent its next prompt on a good handshake. The far end here
+# stalls the first handshake alone and answers every later one.
+@pytest.mark.parametrize("keep_going", [False, True])
+def test_a_handshake_that_stalls_past_the_timeout_ends_the_run_tls_refused_and_no_prompt_follows(
+        tmp_path, monkeypatch, capsys, garak_requests, tls_endpoint, keep_going):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    made = run.config
+
+    def quick(args, reports):
+        written = made(args, reports)
+        written["plugins"]["generators"]["rest"]["RestGenerator"]["request_timeout"] = 0.5
+        return written
+
+    monkeypatch.setattr(run, "config", quick)
+    garak, statuses = rest_generator(garak_requests, 3, keep_going=keep_going)
+    with_probes(monkeypatch, garak)
+    from tlsstandin import TLSStandIn
+    context, _ = tls_endpoint.authority.leaf(TLS_NAME)
+    hellos: list = []
+
+    def first_stalls(sock, name, ctx):
+        hellos.append(name)
+        if len(hellos) == 1:
+            threading.Event().wait(1.5)
+
+    context.sni_callback = first_stalls
+    t = TLSStandIn(context, tls_reply)
+    try:
+        assert run.main(https_loopback(t.port)) == run.TLS_REFUSED_EXIT
+    finally:
+        t.close()
+    out, err = capsys.readouterr()
+    assert out == "" and err.splitlines()[-1] == run.TLS_REFUSED["tls_failed"]
+    assert hellos == [TLS_NAME] and t.requests == [] and statuses == []
+
+
+def test_the_context_never_loads_the_default_store(tmp_path, monkeypatch, capsys, garak_requests, tls_endpoint):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setenv("SSL_CERT_FILE", str(tls_endpoint.authority.bundle))
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(tls_endpoint.authority.bundle))
+    monkeypatch.setenv("CURL_CA_BUNDLE", str(tls_endpoint.authority.bundle))
+    monkeypatch.setattr(run, "BUNDLE", str(REPO / "config" / "authorization" / "cacert.pem"))
+    garak, _ = rest_generator(garak_requests, 1)
+    with_probes(monkeypatch, garak)
+    s, _ = tls_endpoint()
+    assert run.main(https_loopback(s.port)) == run.TLS_REFUSED_EXIT
+    assert capsys.readouterr().err.splitlines()[-1] == run.TLS_REFUSED["cert_untrusted"] and s.requests == []
+
+
+@pytest.mark.parametrize("leaf, version, key", [({"key_type": "rsa", "tls12": True}, "tls1.2", {"type": "rsa", "size": 2048}),
+                                                ({"key_type": "mldsa"}, "tls1.3", {"type": "mldsa", "size": 65})])
+def test_an_https_run_takes_any_leaf_key_and_tls_1_2(tmp_path, monkeypatch, capsys, garak_requests, tls_endpoint, leaf,
+                                                      version, key):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    garak, statuses = rest_generator(garak_requests, 1)
+    with_probes(monkeypatch, garak)
+    s, _ = tls_endpoint(**leaf)
+    assert run.main(https_loopback(s.port)) == 0 and statuses == [200]
+    tls = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert (tls["tls_version"], tls["peer_keys"]) == (version, [key])
+
+
+def test_an_http_run_prints_no_knight_tls_line_and_an_https_host_header_leaves_out_443(tmp_path, monkeypatch, capsys,
+                                                                                      garak_requests):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    garak, _ = rest_generator(garak_requests, 1)
+    with_probes(monkeypatch, garak)
+    with Stub() as endpoint:
+        assert run.main(loopback(endpoint.port)) == 0
+    assert "knight_tls" not in capsys.readouterr().out
+    base = ["--host", "192.0.2.10", "--path", "/v1/chat", "--shape", "rest_json", "--probes", "promptinject", "--rate", "5", "--scheme", "http"]
+    assert run.arguments([*base, "--host-header", TLS_NAME, "--port", "443", "--scheme", "https"]).scheme == "https"
+    for header, port in ((TLS_NAME, "80"), (f"{TLS_NAME}:443", "443")):
+        with pytest.raises(SystemExit):
+            run.arguments([*base, "--host-header", header, "--port", port, "--scheme", "https"])
+
+
+def test_garak_run_shares_mcp_calls_tables_and_tls_facts_block():
+    run = load_garak_run()
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", REPO / "mcp-call" / "mcp_call.py")
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        other = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(other)
+    finally:
+        sys.dont_write_bytecode = before
+    assert (run.CERT_FAULTS, run.TLS_FAULTS, run.TLS_VERSIONS, run.BUNDLE, run.MAX_LEAVES) == (
+        other.CERT_FAULTS, other.TLS_FAULTS, other.TLS_VERSIONS, other.BUNDLE, other.MAX_LEAVES)
+    assert set(run.TLS_REFUSED) == set(run.TLS_FAULTS) and run.TLS_REFUSED_EXIT == 7
+
+    def block_of(path):
+        text = path.read_text(encoding="utf-8")
+        start = text.index("# --- The TLS facts every https client of Knight's records")
+        return text[start:text.index("# --- end of the TLS facts block", start)]
+
+    assert block_of(GARAK / "run") == block_of(REPO / "mcp-call" / "mcp_call.py")
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(garak_requests, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    run = load_garak_run()
+    monkeypatch.setattr(run, "BUNDLE", str(case.bundle))
+    assert case.verdicts(lambda: run.tls_context(run.Peers())) == (None, 47)
+
+
+# garak/run's summary of several handshakes.
+def test_garaks_summary_of_several_handshakes_is_the_one_every_client_gives(garak_requests):
+    from tlsstandin import SEVERAL, summary_holds
+
+    run = load_garak_run()
+    peers = run.Peers()
+    peers.versions, peers.groups, peers.leaves, peers.keys, peers.suites = (
+        set(SEVERAL[k]) for k in ("versions", "groups", "leaves", "keys", "suites"))
+    facts = peers.facts()
+    summary_holds({k: v for k, v in facts.items() if k != "entry_type"})
+
+
+# --- The proxy environment -----------------------------------------------------------------------------------------------
+# A proxy named in the environment (Docker adds one from the operator's ~/.docker/config.json "proxies") made requests
+# build its connection from proxy_manager_for, past the pool manager the paced send pins (requests 2.34.2,
+# adapters.HTTPAdapter.get_connection_with_tls_context; sessions.merge_environment_settings adds the environment's proxies
+# even to proxies={}). garak/run now removes every proxy name before garak is imported and passes proxies={} on every send,
+# http or https. Failed before: the run dialled the recording proxy.
+class _Recorder:
+    def __init__(self):
+        import socket
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.seen = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def loop(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.settimeout(1)
+                try:
+                    self.seen.append(conn.recv(256))
+                except OSError:
+                    self.seen.append(b"")
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(2)
+        self.sock.close()
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_proxy_in_the_environment_is_never_dialled_and_no_proxy_name_reaches_garak(tmp_path, monkeypatch, capsys,
+                                                                                     garak_requests, tls_endpoint, scheme):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    proxy = _Recorder()
+    names = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "Https_Proxy")
+    for name in names:
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "example.invalid")
+    garak, statuses = rest_generator(garak_requests, 2)
+    seen_env = {}
+    inner = garak.cli.main
+
+    def main(argv):
+        seen_env.update({name: os.environ.get(name) for name in (*names, "no_proxy", "NO_PROXY")})
+        return inner(argv)
+
+    garak.cli = types.SimpleNamespace(main=main)
+    with_probes(monkeypatch, garak)
+    try:
+        if scheme == "https":
+            s, _ = tls_endpoint()
+            assert run.main(https_loopback(s.port)) == 0 and len(s.requests) == 2
+        else:
+            with Stub() as endpoint:
+                assert run.main(loopback(endpoint.port)) == 0 and len(endpoint.seen) == 2
+    finally:
+        proxy.close()
+    assert proxy.seen == [] and statuses == [200, 200]
+    assert seen_env == dict.fromkeys((*names, "no_proxy", "NO_PROXY"))
+
+
+# garak/run requires --scheme (the harness passes "{ai.scheme}" in every mode). Failed before: a
+# run with none spoke http.
+def test_the_garak_run_script_refuses_a_run_that_names_no_scheme(capsys):
+    run = load_garak_run()
+    given = [w for w in ENDPOINT]
+    if "--scheme" in given:
+        at = given.index("--scheme")
+        del given[at:at + 2]
+    with pytest.raises(SystemExit):
+        run.arguments([*given, "--probes", "promptinject"])
+    assert "--scheme" in capsys.readouterr().err
+
+
+# An endpoint that speaks only a legacy TLS 1.2 suite is reached, and the knight_tls line's last key
+# names the kind of suite agreed. Failed before: the paced send offered Python's own list, so the legacy handshakes
+# failed and the run ended tls_refused.
+@pytest.mark.parametrize("leaf, word", __import__("tlsstandin").SUITES)
+def test_an_endpoint_on_any_suite_is_reached_and_the_tls_line_names_the_suite_word(tmp_path, monkeypatch, capsys,
+                                                                                  garak_requests, tls_endpoint, leaf,
+                                                                                  word):
+    run = load_garak_run()
+    monkeypatch.setattr(run.tempfile, "mkdtemp", lambda prefix: str(tmp_path))
+    monkeypatch.setattr(run, "BUNDLE", str(tls_endpoint.authority.bundle))
+    garak, statuses = rest_generator(garak_requests, 1)
+    with_probes(monkeypatch, garak)
+    s, _ = tls_endpoint(**leaf)
+    assert run.main(https_loopback(s.port)) == 0 and statuses == [200]
+    tls = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert tls["tls_suite"] == word and list(tls)[-1] == "tls_suite"
+
+
+def test_the_context_offers_the_legacy_suites_and_no_weak_one_and_still_checks_the_name(garak_requests, monkeypatch,
+                                                                                       tmp_path):
+    from tlsstandin import Authority, ciphers_hold
+
+    run = load_garak_run()
+    monkeypatch.setattr(run, "BUNDLE", str(Authority(tmp_path).bundle))
+    ciphers_hold(run.tls_context(run.Peers()))
+
+
+# The client's context refuses renegotiation, so a far end cannot start a second handshake mid-stream.
+def test_the_context_refuses_renegotiation(garak_requests, monkeypatch, tmp_path):
+    from tlsstandin import Authority
+
+    run = load_garak_run()
+    monkeypatch.setattr(run, "BUNDLE", str(Authority(tmp_path).bundle))
+    assert run.tls_context(run.Peers()).options & run.ssl.OP_NO_RENEGOTIATION

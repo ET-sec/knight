@@ -67,3 +67,8 @@ server is the lab's 172.18.0.2 on port 8000 at `/mcp`.
   server record counts their requests too, the query check's among them. Its check words and record shape
   are the ones parse.mcp_fuzz_v1 reads, and tests/test_findings.py builds the
   audience candidate from it.
+
+Added for https: `fuzz-https.jsonl` is `fuzz-protocol.jsonl` run over https, its server record ending with the
+run's tls facts (two leaves, one key of a type the client names `other`) and no failed handshake;
+`fuzz-https-cert-name.jsonl` is `fuzz-no-session.jsonl` refused at the certificate, its server record naming no
+handshake and the fault word `cert_name`.

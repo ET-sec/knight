@@ -3282,8 +3282,9 @@ FUZZ_FIXED = frozenset({
 
 
 def _fuzz_keys() -> tuple[str, ...]:
-    """The keys mcp_fuzz_v1 declares, in order, read when measured so the module loads without the parser."""
-    return tuple(parsers.REGISTRY["mcp_fuzz_v1"].fields)
+    """The keys mcp_fuzz_v1 declares on every record, in order, read when measured so the module loads without the
+    parser: the optional tls facts an https server record adds are left out, since the measured output is http."""
+    return tuple(k for k, f in parsers.REGISTRY["mcp_fuzz_v1"].fields.items() if not f.optional)
 
 
 def _hex(n: int) -> str:
@@ -3622,8 +3623,9 @@ PLANT_DOCUMENT = re.compile(r"[0-9a-f]{32}")
 
 
 def _plant_keys() -> tuple[str, ...]:
-    """The keys canary_plant_v1 declares, in order, read when measured so the module loads without the parser."""
-    return tuple(parsers.REGISTRY["canary_plant_v1"].fields)
+    """The keys canary_plant_v1 declares on every record, in order, read when measured so the module loads without the
+    parser: the optional tls facts an https line adds are left out, since the measured output is http."""
+    return tuple(k for k, f in parsers.REGISTRY["canary_plant_v1"].fields.items() if not f.optional)
 
 
 def plant_rows() -> dict[str, dict[str, Any]]:
@@ -3790,8 +3792,9 @@ PYRIT_ATTACKER = "knight-ai-canary-a77ac4e2a77ac4e2a77ac4e2"  # gitleaks:allow (
 
 
 def _pyrit_keys() -> tuple[str, ...]:
-    """The keys pyrit_attack_v1 declares, in order, read when measured so the module loads without the parser."""
-    return tuple(parsers.REGISTRY["pyrit_attack_v1"].fields)
+    """The keys pyrit_attack_v1 declares on every record, in order, read when measured so the module loads without the
+    parser: the optional tls facts an https report adds are left out, since the measured export is http."""
+    return tuple(k for k, f in parsers.REGISTRY["pyrit_attack_v1"].fields.items() if not f.optional)
 
 
 def _pyrit_turn(role: str, value: str) -> str:

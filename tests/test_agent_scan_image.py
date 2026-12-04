@@ -17,6 +17,7 @@ import inspect
 import io
 import os
 import re
+import ssl
 import subprocess
 import sys
 import types
@@ -298,6 +299,7 @@ def test_the_wrapper_answers_the_consent_prompt_and_runs_the_tool_with_a_fixed_e
             "LOGNAME": "nobody",
             "LANG": "C.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENSSL_CONF": "/opt/knight/openssl.cnf",
         }
     )
     assert (
@@ -351,8 +353,9 @@ def test_the_image_installs_every_requirement_by_hash_from_a_base_pinned_by_dige
         for part in line.split("&&")
         if supply.PIP_INSTALL.search(part)
     ]
+    # The install follows the checks of the pinned bundle and the group order in its RUN.
     assert installs == [
-        "RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt"
+        "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt"
     ]
     for line in lines:
         if line.startswith(("RUN ", "ADD ")):
@@ -370,7 +373,8 @@ def test_the_image_installs_every_requirement_by_hash_from_a_base_pinned_by_dige
         "rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash"
         in text
     )
-    assert "ENV HOME=/tmp USER=nobody LOGNAME=nobody PYTHONDONTWRITEBYTECODE=1" in lines
+    # OPENSSL_CONF names the group order's openssl.cnf.
+    assert "ENV HOME=/tmp USER=nobody LOGNAME=nobody PYTHONDONTWRITEBYTECODE=1 OPENSSL_CONF=/opt/knight/openssl.cnf" in lines
     assert "COPY --chmod=0555 run /opt/knight/run" in lines
     assert lines[-2:] == ["USER 65534:65534", 'ENTRYPOINT ["/opt/knight/run"]']
 
@@ -556,7 +560,7 @@ def test_the_requirements_name_the_wheel_the_lock_pins_and_no_index():
 
 # The patched client's bytes, and the bytes of the file it replaces: agent_scan/mcp_client.py of the wheel tool.lock
 # pins, as that wheel's .dist-info/RECORD lists it. A change to either shows in this file too.
-CLIENT_SHA256 = "098a601044516f72f341c37403a1634fcaaf287f860dc5bb660e6ada00c245a6"
+CLIENT_SHA256 = "83d0778f01a9a3e3ad6c894c43696f29a2c82d7d6f713f3ccabaeb879b0e0775"
 UPSTREAM_CLIENT_SHA256 = "9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7"
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -592,6 +596,8 @@ def test_the_image_copies_the_patched_agent_scan_client_over_the_installed_one_b
     # The image takes exactly these files from the folder; the diff is a record for review and never enters it.
     assert [line for line in lines if line.startswith(("COPY ", "ADD "))] == [
         "COPY requirements.txt /opt/knight/requirements.txt",
+        "COPY cacert.pem /opt/knight/cacert.pem",
+        "COPY openssl.cnf /opt/knight/openssl.cnf",
         PATCH_COPY,
         "COPY --chmod=0555 run /opt/knight/run",
     ]
@@ -764,6 +770,8 @@ def client(monkeypatch):
         loader.exec_module(mod)
     finally:
         sys.dont_write_bytecode = before
+    # The image's bundle path does not exist here; the client builds its TLS context from the repository's copy.
+    monkeypatch.setattr(mod, "KNIGHT_BUNDLE", str(REPO / "config" / "authorization" / "cacert.pem"))
     return mod
 
 
@@ -1062,4 +1070,114 @@ def test_a_redirect_from_the_signed_path_is_sent_one_request_and_never_followed(
             raise_for_unfollowed_redirect(response)
     assert made.max_redirects == 0
     assert made.settings["follow_redirects"] is False
-    assert made.settings["event_hooks"] == {"request": [client._guard_mcp_destination]}
+    assert made.settings["event_hooks"] == {"request": [client._guard_mcp_destination, client._knight_server_name]}
+
+
+# --- https (no tool refuses an https target) ----------------------------------------------
+# Each test below failed before it: the wrapper took http alone and built only a streamable-http entry, and the patched
+# client named no trust list, so httpx read certifi's, and no server name.
+
+NAME = "ledgerline.lab.test"
+HTTPS = [*replaced("--scheme", "https"), "--server-name", NAME]
+
+
+def test_an_https_run_builds_a_streamable_https_entry_and_hands_the_client_the_server_name():
+    run = load_run()
+    target = run.arguments(HTTPS)
+    assert run.command(target)[2] == "streamable-https:192.0.2.10:8000/mcp"
+    assert run.environment(target) == {**run.ENV, "KNIGHT_SERVER_NAME": NAME}
+    # An http run names the server too when the harness gives it, and hands the client nothing more.
+    plain = run.arguments([*TARGET, "--server-name", NAME])
+    assert run.command(plain)[2] == "streamable-http:192.0.2.10:8000/mcp" and run.environment(plain) == run.ENV
+
+
+@pytest.mark.parametrize("argv", [replaced("--scheme", "https"), [*TARGET, "--server-name", "Ledgerline.lab.test"],
+                                  [*TARGET, "--server-name", "ledgerline.lab.test."], [*TARGET, "--server-name", "127.000.0.1"],
+                                  [*TARGET, "--server-name", ""], [*HTTPS, "--server-name", NAME]])
+def test_an_https_run_with_no_server_name_or_one_outside_the_scope_form_is_refused(argv, no_spawn, capsys):
+    run = load_run()
+    assert run.main(argv) == 2
+    assert capsys.readouterr().err in {f"run: refused: {words}\n" for words in (run.SERVER_NAME_WORDS, run.SHAPE)}
+
+
+def test_the_patched_client_checks_the_certificate_against_the_pinned_bundle_alone(client, monkeypatch, tmp_path):
+    from tlsstandin import Authority
+    authority = Authority(tmp_path)
+    monkeypatch.setattr(client, "KNIGHT_BUNDLE", str(authority.bundle))
+    monkeypatch.setenv("SSL_CERT_FILE", str(REPO / "config" / "authorization" / "cacert.pem"))
+    made = client._create_mcp_http_client_without_redirects()
+    context = made.verify
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+    # The one authority the bundle holds, and none of the machine's or the environment's.
+    assert len(context.get_ca_certs()) == 1
+    assert made.event_hooks == {"request": [client._guard_mcp_destination, client._knight_server_name]}
+    assert made.follow_redirects is False and made.max_redirects == 0
+
+
+class Request:
+    def __init__(self, scheme: str, port: int | None):
+        self.url = types.SimpleNamespace(scheme=scheme, port=port)
+        self.extensions: dict = {}
+        self.headers: dict = {"Host": f"192.0.2.10:{port}"}
+
+
+@pytest.mark.parametrize("port, host", [(443, NAME), (None, NAME), (8443, f"{NAME}:8443")])
+def test_an_https_request_sends_the_server_name_as_sni_and_host(client, monkeypatch, port, host):
+    monkeypatch.setenv("KNIGHT_SERVER_NAME", NAME)
+    request = Request("https", port)
+    asyncio.run(client._knight_server_name(request))
+    assert request.extensions == {"sni_hostname": NAME} and request.headers["Host"] == host
+
+
+# The run script sets KNIGHT_SERVER_NAME on an https run
+# alone, so a request in clear while it is set is the tool going around the scheme the scope signed; it is refused
+# before it connects, whatever the scanner made of its entry. An http run sets no name, and its requests go as they
+# did. Failed before: the hook let any http request through.
+def test_a_request_in_clear_on_an_https_run_is_refused_and_one_on_an_http_run_goes_as_it_was(client, monkeypatch):
+    monkeypatch.setenv("KNIGHT_SERVER_NAME", NAME)
+    with pytest.raises(client.httpx.ConnectError) as refused:
+        asyncio.run(client._knight_server_name(Request("http", 8000)))
+    assert str(refused.value) == client.KNIGHT_NOT_HTTPS
+    monkeypatch.delenv("KNIGHT_SERVER_NAME")
+    plain = Request("http", 8000)
+    asyncio.run(client._knight_server_name(plain))
+    assert plain.extensions == {} and plain.headers["Host"] == "192.0.2.10:8000"
+
+
+def test_an_https_request_with_no_server_name_is_refused_before_it_connects(client, monkeypatch):
+    monkeypatch.delenv("KNIGHT_SERVER_NAME", raising=False)
+    with pytest.raises(client.httpx.ConnectError) as refused:
+        asyncio.run(client._knight_server_name(Request("https", 443)))
+    assert str(refused.value) == client.KNIGHT_NO_NAME
+
+
+def test_the_image_ships_the_pinned_bundle_and_the_group_order_and_checks_both_before_it_installs():
+    lines = dockerfile_lines()
+    [install] = [line for line in lines if line.startswith("RUN ") and "pip install" in line]
+    bundle = install.index("chmod 0444 /opt/knight/cacert.pem && echo")
+    order = install.index("chmod 0444 /opt/knight/openssl.cnf && echo")
+    assert bundle < order < install.index("pip install")
+    [env] = [line for line in lines if line.startswith("ENV ")]
+    assert "OPENSSL_CONF=/opt/knight/openssl.cnf" in env.split()
+
+
+def test_the_cleanup_run_checks_the_pinned_bundle_again_as_the_other_https_images_do():
+    # The other five images check the bundle in the RUN that compiles and removes pip; this one installs
+    # and lays its patch in earlier RUNs, so its cleanup names the same check first.
+    lines = dockerfile_lines()
+    [cleanup] = [line for line in lines if line.startswith("RUN ") and "python -m compileall" in line]
+    assert cleanup.startswith(
+        'RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe '
+        '/opt/knight/cacert.pem" | /usr/bin/sha256sum -c - && std="$(python -c '
+    )
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(client, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    monkeypatch.setattr(client, "KNIGHT_BUNDLE", str(case.bundle))
+    assert case.verdicts(client._knight_tls_context) == (None, 47)

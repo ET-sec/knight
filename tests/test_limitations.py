@@ -4310,7 +4310,7 @@ def test_limitations_says_a_server_can_make_knight_refuse_its_inventory_and_the_
     assert (parse.MAX_INPUT, parse.INSPECT_NEST_CAP, parse.INSPECT_SERVERS, parse.INSPECT_TOOLS) == (16 * 1024 * 1024, 512, 64, 256)
     for phrase in (
         "An output past 16 MiB, nested 512 levels or more, holding more than 64 servers or a server with more than 256 tools",
-        "or an entry whose key is not a `streamable-http:` entry or whose server is not of type http at the url that key names",
+        "or an entry whose key is not a `streamable-http:` or `streamable-https:` entry or whose server is not of type http at the url that key names under that entry's scheme",
         "is not the scheme, port and path the run record's origin names on the call's resolved address (`findings.mcp_unread`, the origin check)",
         "no tool of that server is judged",
         "The report then says the server was not judged",
@@ -4327,8 +4327,9 @@ def test_limitations_says_a_server_can_make_knight_refuse_its_inventory_and_the_
         assert phrase in effect, phrase
     assert "which no line of section 7 names" not in effect and "naming a server other than the signed entry" not in effect
     # The words section 7 prints for the parser's check say what that check reads, and no more.
-    assert report.INVENTORY_CAPS["signed_server"] == ("the check that each entry's key is a streamable-http: entry and its server is of "
-                                                      "type http at the url that key names")
+    # The entry may be streamable-https: too.
+    assert report.INVENTORY_CAPS["signed_server"] == ("the check that each entry's key is a streamable-http: or streamable-https: entry "
+                                                      "and its server is of type http at the url that key names")
     assert set(report.INVENTORY_CAPS) >= {"size", "nesting", "servers", "tools", "signed_server", "structure"}
 
 
@@ -6299,9 +6300,10 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
                    # `presented` means a token frame was taken, not that a request went out.
                    "The output's `auth` word `presented` means the run took a token frame, not that any request went "
                    "out: a run whose first connect fails prints `presented` all the same",
-                   # The bearer token travels over plain HTTP.
-                   "The token travels as a bearer header over plain HTTP (the client speaks `http` only), so on the leg "
-                   "to the approved address it is readable to anything on that path"):
+                   # The bearer token travels over plain HTTP;, over an
+                   # http entry alone, and inside TLS over an https one.
+                   "over `http` the token travels as a bearer header readable to anything on the path to the approved "
+                   "address, and over `https` (the https change) it travels inside TLS"):
         assert phrase in effect, phrase
     _cited(effect, MCP_CALL_PROFILE_TESTS,
            ("test_the_call_token_profile_names_stdin_delivery_reads_key_once_no_capability_and_the_declared_audience_slot",))
@@ -7281,3 +7283,75 @@ def test_limitations_says_a_model_that_under_reports_its_tokens_spends_less_of_t
                    "the cap on request frames per call", "the operator's own choice"):
         assert phrase in effect, f"the under-report row does not say {phrase!r}"
     assert closed.startswith("Accepted")
+
+
+# LIMITATIONS says what https leaves open, each row citing tests that exist, the mcp token
+# row no longer says the client speaks http alone, and the tool docs and SAFETY.md say how https is reached. Failed
+# before: none of these rows existed and the token row said the token always travels over plain HTTP.
+HTTPS_ROWS = {
+    "canary-plant's legacy link is not named in the report": [
+        ("tests/test_canary_plant.py", "test_a_far_end_on_any_suite_is_reached_and_the_record_names_the_suite_word"),
+        ("tests/test_report_canary.py", "test_every_lane_source_and_parser_has_a_canary_record"),
+    ],
+    "Knight's https clients check no revocation": [
+        ("tests/test_mcp_call_tool.py", "test_the_context_never_loads_the_default_store"),
+        ("tests/test_mcp_fuzz.py", "test_the_context_never_loads_the_default_store"),
+    ],
+    "mcp-scan's https handshake facts are not recorded": [
+        ("tests/test_agent_scan_image.py", "test_the_patched_client_checks_the_certificate_against_the_pinned_bundle_alone"),
+    ],
+    "On the lab network a tool trusts the lab authority beside the pinned bundle": [
+        ("tests/test_run.py", "test_the_lab_bundle_goes_to_a_bundle_image_on_the_lab_network_alone_and_nothing_a_caller_sets_reaches_the_test"),
+        ("tests/test_lab.py", "test_a_compiled_tool_openssl_verify_holds_the_lab_authoritys_name_constraint"),
+        ("tests/test_lab.py", "test_the_lab_authority_refuses_an_ip_name_a_stray_end_line_and_a_link"),
+    ],
+    "The sign-in tool is not built, and its browser rule waits for it": [
+        ("tests/test_check_repo_authorization.py", "test_a_browser_switch_that_ignores_certificate_errors_is_refused_in_a_tool_folder"),
+    ],
+}
+
+
+def _citations(row: str) -> set[tuple[str, str]]:
+    """Each (path, test name) a LIMITATIONS row cites: a test file in backticks and the test names after it, up to the
+    next file (correctness W4: a name alone, or under another file, cites nothing)."""
+    found = set()
+    for path, names in re.findall(r"`(tests/[a-z0-9_/]+\.py)`((?:[ ,]*`test_[a-z0-9_]+`)+)", row):
+        found |= {(path, name) for name in re.findall(r"`(test_[a-z0-9_]+)`", names)}
+    return found
+
+
+def test_limitations_says_what_https_leaves_open() -> None:
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
+    for gap, cited in HTTPS_ROWS.items():
+        assert gap in rows, gap
+        for path, name in cited:
+            assert (path, name) in _citations(rows[gap]), (gap, path, name)
+            assert f"\ndef {name}(" in (ROOT / path).read_text(encoding="utf-8"), (path, name)
+    assert _citations("`tests/test_a.py` `test_x`, `test_y`; `tests/test_b.py` `test_z`") == {
+        ("tests/test_a.py", "test_x"), ("tests/test_a.py", "test_y"), ("tests/test_b.py", "test_z")}
+    token = rows["The MCP call client's token audience is the operator's word, and the replay client is not built"]
+    assert "the client speaks `http` only" not in token and "inside TLS" in token
+    for doc in ("docs/tools/mcp.md", "docs/tools/ai.md"):
+        assert "\n## https\n" in (ROOT / doc).read_text(encoding="utf-8"), doc
+    safety = (ROOT / "docs" / "SAFETY.md").read_text(encoding="utf-8")
+    assert "over plain HTTP," not in safety and safety.count("when that entry names https") == 6
+    # No doc left saying the clients speak http alone, the
+    # agent-scan README names the https argument, its environment and the seventh change, and the rows say what the
+    # browser rule reads and that the lab authority excludes every IP address.
+    mcp = (ROOT / "docs" / "tools" / "mcp.md").read_text(encoding="utf-8")
+    assert "The client speaks `http` only" not in mcp and "a check whose session never opened names `no_session`" in mcp
+    readme = (ROOT / "agent-scan" / "README.md").read_text(encoding="utf-8")
+    assert "`http` only" not in readme and "seven\nchanges" in readme and "7. **https with the pinned bundle" in readme
+    assert "`--server-name`" in readme and "`OPENSSL_CONF`" in readme and "Make the same seven changes" in readme
+    assert "subfolders included" in rows["The sign-in tool is not built, and its browser rule waits for it"]
+    assert "excludes every IP address" in rows["On the lab network a tool trusts the lab authority beside the pinned bundle"]
+    assert "agent-scan prints none" in rows["Knight's https clients check no revocation"]
+    # The tool pages say the facts are on every record and agree across one run's records.
+    assert "every record of one run names the same facts" in (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    assert "or whose records name different facts" in mcp
+    # The lab authority row says an http lab call mounts nothing.
+    assert "an http lab call mounts nothing either" in rows["On the lab network a tool trusts the lab authority beside the pinned bundle"]
+    # Both tool pages name the suite class and that a legacy link is recorded, never refused.
+    for doc in ("docs/tools/mcp.md", "docs/tools/ai.md"):
+        assert "its link recorded `legacy`, never refused" in (ROOT / doc).read_text(encoding="utf-8"), doc

@@ -49,7 +49,7 @@ def test_the_call_profile_loads_with_exploit_class_and_single_port_and_no_profil
         profile.load("mcp", "mcp-call", catalog_profile="call_token_rotate")
     # The argv takes the address, path, scheme and rate from the harness alone, and the page and size as typed inputs.
     [argv] = data["argv_by_profile"].values()
-    assert argv == ["mcp-call", "--scheme", "{mcp.scheme}", "--host", "{resolved_ip}", "--port", "{inputs.port}",
+    assert argv == ["mcp-call", "--scheme", "{mcp.scheme}", "--server-name", "{mcp.server_name}", "--host", "{resolved_ip}", "--port", "{inputs.port}",
                     "--path", "{mcp.path}", "--rate", "{limits.requests_per_second_per_target}", "--tool",
                     "{inputs.tool}", "--page", "{inputs.page}", "--page-size", "{inputs.page_size}"]
 

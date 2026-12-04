@@ -15,7 +15,18 @@ duplicated for them and then pointed at stderr, so nothing PyRIT prints lands am
 The red teaming attack talks to the endpoint the gate approved through Endpoint, a PyRIT prompt target of this
 script's own: it posts the conversation so far as `messages`, the rest_json shape of the scope schema's ai_endpoints
 entry, to the host with the entry's target in the Host header, and reads the answer from its `reply` field. Sends are
-held to the signed scope's per target rate (--rate). It follows no redirect and reads no proxy setting: a redirect, an
+held to the signed scope's per target rate (--rate). With --scheme https (the run names http or https) each send's connection
+still goes to --host and is wrapped in TLS before any request byte is written: the context trusts BUNDLE alone, the
+Mozilla bundle the image ships and checks at build, never the machine's store, so no variable naming another store changes
+anything; it asks TLS 1.2 at least and checks the certificate chain and that the certificate names the host the Host
+header names, which is also the name sent as Server Name Indication. No option or environment variable turns either
+check off. A handshake that fails sends nothing and ends the run with the fixed line TLS_REFUSED for its closed word
+(cert_untrusted, cert_name, cert_expired, cert_other or tls_failed, as mcp-call/mcp_call.py names them) and
+STOPPED_EXIT. It offers the hybrid key exchange X25519MLKEM768 first and every classical group after it, through the
+image's openssl.cnf (OPENSSL_CONF), since Python 3.12's ssl cannot set the groups, and takes TLS 1.2. An https run's
+report line ends with the peer facts its handshakes gave: the lowest TLS version and the groups agreed as closed words
+(the group unknown, which Python 3.12 cannot say), the sorted SHA-256 hashes of the distinct leaf certificates, at most
+MAX_LEAVES of them, how many there were, and their key types and sizes. It follows no redirect and reads no proxy setting: a redirect, an
 answer other than 200, or an answer it cannot read ends the run with one fixed line on stderr (REDIRECTED or
 UNREADABLE) and STOPPED_EXIT, and the target's words never reach stderr. When stdin ends while the attack runs, the
 harness is gone, and the process ends at once with ENDED and STOPPED_EXIT, a send in flight or not.
@@ -35,8 +46,10 @@ import asyncio
 import http.client
 import ipaddress
 import json
+import hashlib
 import os
 import re
+import ssl
 import sys
 import threading
 import time
@@ -52,9 +65,192 @@ OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFL
 # PyRIT's retry counts: one try for each model call and each scorer answer, so a call the pipe refuses costs no
 # second request frame.
 SETTINGS = {"RETRY_MAX_NUM_ATTEMPTS": "1", "CUSTOM_RESULT_RETRY_MAX_NUM_ATTEMPTS": "1"}
-# Proxy settings PyRIT's HTTP client would read; every one is removed before PyRIT is imported.
-PROXIES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+# The ending of every proxy setting PyRIT's HTTP client would read, in any case; every name with it is removed before
+# PyRIT is imported, and no name is written out here (scripts/check_repo.py check_tool_trust refuses one in a tool folder).
+PROXY_ENDING = "_proxy"
 SHAPES = ("rest_json",)
+# The schemes the endpoint may be reached with, and each one's own port, which the Host header leaves out.
+SCHEMES = ("http", "https")
+DEFAULT_PORTS = {"http": 80, "https": 443}
+# The trust list an https send checks a certificate against, alone: the image copies config/authorization/cacert.pem
+# here read only and checks its SHA-256 at build (Dockerfile; scripts/check_repo.py check_tool_trust).
+BUNDLE = "/opt/knight/cacert.pem"
+# The TLS versions a handshake may end in, the leaf hashes a report lists, and the closed words of a handshake that
+# failed, by the OpenSSL verify code of a certificate that failed its check: mcp-call/mcp_call.py's table, which
+# tests/test_pyrit_image.py holds this copy to.
+TLS_VERSIONS = ("TLSv1.2", "TLSv1.3")
+MAX_LEAVES = 8
+CERT_FAULTS = {2: "cert_untrusted", 18: "cert_untrusted", 19: "cert_untrusted", 20: "cert_untrusted",
+               21: "cert_untrusted", 62: "cert_name", 64: "cert_name", 9: "cert_expired", 10: "cert_expired"}
+TLS_FAULTS = ("cert_untrusted", "cert_name", "cert_expired", "cert_other", "tls_failed")
+
+# --- The TLS facts every https client of Knight's records, closed words alone ---------------
+# This block is the same in mcp-call/mcp_call.py, mcpfuzz/client.py, canary/canary_plant.py, pyrit/run and garak/run;
+# tests hold the copies equal.
+# The TLS version a handshake agreed, as a closed word; any other version is other.
+TLS_VERSION_WORDS = {"TLSv1.3": "tls1.3", "TLSv1.2": "tls1.2"}
+# The key exchange groups the client offers, in OpenSSL 3.5's group list form, which is OpenSSL 3.5's own default: the
+# hybrid X25519MLKEM768 first, with a key share for it and for X25519, then every classical group TLS falls back to. A
+# server that takes no hybrid agrees a classical group, and nothing refuses it for that. A Python whose ssl has no
+# set_groups (3.12) offers the same list from the image's openssl.cnf.
+GROUP_ORDER = "*X25519MLKEM768/*X25519:secp256r1/X448:secp384r1:secp521r1/ffdhe2048:ffdhe3072"
+# The agreed group as a closed word: OpenSSL's name in lower case when it is one of these, other for any other name, and
+# unknown when the image's Python cannot say which group was agreed (no SSLSocket.group before 3.15).
+GROUP_WORDS = ("x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024", "x25519", "x448", "secp256r1", "secp384r1",
+               "secp521r1", "ffdhe2048", "ffdhe3072", "other", "unknown")
+GROUP_ALIASES = {"prime256v1": "secp256r1"}
+# The key type of the leaf certificate a server showed, by the object identifier (OID) of its subjectPublicKeyInfo
+# algorithm, and its size: a Rivest Shamir Adleman (RSA) modulus in bits, an elliptic curve by its field size, Ed25519
+# as 256, a Module-Lattice Digital Signature Algorithm (ML-DSA) key by its parameter set (44, 65 or 87). Any other key, or a certificate this cannot read that far, is other with no size.
+KEY_WORDS = ("rsa", "ecdsa", "ed25519", "mldsa", "other")
+# Each object identifier is written as its arcs, a tuple of whole numbers.
+KEY_OIDS = {(1, 2, 840, 113549, 1, 1, 1): "rsa", (1, 2, 840, 10045, 2, 1): "ecdsa", (1, 3, 101, 112): "ed25519",
+            (2, 16, 840, 1, 101, 3, 4, 3, 17): "mldsa", (2, 16, 840, 1, 101, 3, 4, 3, 18): "mldsa",
+            (2, 16, 840, 1, 101, 3, 4, 3, 19): "mldsa"}
+CURVE_SIZES = {(1, 2, 840, 10045, 3, 1, 7): 256, (1, 3, 132, 0, 34): 384, (1, 3, 132, 0, 35): 521}
+MLDSA_SIZES = {(2, 16, 840, 1, 101, 3, 4, 3, 17): 44, (2, 16, 840, 1, 101, 3, 4, 3, 18): 65,
+               (2, 16, 840, 1, 101, 3, 4, 3, 19): 87}
+
+
+def version_word(version: object) -> str:
+    """The closed word of the TLS version a handshake agreed (TLS_VERSION_WORDS), other for any other."""
+    return TLS_VERSION_WORDS.get(version, "other") if isinstance(version, str) else "other"
+
+
+def group_word(tls: object) -> str:
+    """The closed word of the group a handshake on `tls` agreed (GROUP_WORDS): unknown when this Python's socket cannot
+    say, other for a name outside the set."""
+    named = getattr(tls, "group", None)
+    if not callable(named):
+        return "unknown"
+    name = named()
+    if not isinstance(name, str):
+        return "other"
+    word = GROUP_ALIASES.get(name.lower(), name.lower())
+    return word if word in GROUP_WORDS[:-2] else "other"
+
+
+def offer_groups(context: object) -> None:
+    """Offer GROUP_ORDER on `context` when this Python's ssl can set groups; otherwise the image's openssl.cnf sets it."""
+    setter = getattr(context, "set_groups", None)
+    if callable(setter):
+        setter(GROUP_ORDER)
+
+
+# The cipher suites the client offers for TLS 1.2, in OpenSSL's cipher list form. First Python's own default list,
+# whose suites all have forward secrecy: Elliptic Curve Diffie-Hellman (ECDH) or ephemeral Diffie-Hellman (DHE) key
+# exchange, with AES in Galois/Counter Mode (AESGCM), ChaCha20 or AES. It is kept whole but for its bar on a SHA-1
+# message check. After it come the suites whose key exchange is the server's own RSA key (kRSA), with AES, so a far end
+# that speaks nothing newer is still reached. None is ever offered with no authentication or no encryption, nor an
+# export grade (EXPORT), RC4, 3DES or MD5 one, nor AES in its counter mode with a cipher block chaining check (AESCCM),
+# which Python's list leaves out too. Security level 2 holds every key to 112 bits at least. TLS 1.3's suites are
+# OpenSSL's own, all modern, and are not set here.
+# +SHA1 moves every suite with SHA-1 message authentication after the authenticated-encryption ones, and static
+# RSA comes last, so a far end that honours the client's order agrees a modern suite whenever it offers one.
+CIPHERS = "@SECLEVEL=2:ECDH+AESGCM:ECDH+CHACHA20:ECDH+AES:DHE+AES:+SHA1:kRSA+AESGCM:kRSA+AES:!aNULL:!eNULL:!aDSS:!AESCCM:!EXPORT:!RC4:!3DES:!MD5"
+# The kind of suite a handshake agreed, as a closed word: modern, or legacy for one a far end gets only from CIPHERS'
+# tail (the server's own key exchange, or a bare SHA-1 message check).
+SUITE_WORDS = ("modern", "legacy")
+
+
+def suite_word(tls: object) -> str:
+    """The closed word of the suite a handshake on `tls` agreed (SUITE_WORDS), read from the OpenSSL name its cipher()
+    gives first. A name that starts TLS_ is a TLS 1.3 suite and modern. A TLS 1.2 suite is legacy when its key exchange
+    is not ephemeral, a name starting with neither ECDHE- nor DHE- (Elliptic Curve Diffie-Hellman Ephemeral, ECDHE), or
+    its message check is a bare SHA-1, a name ending -SHA; otherwise modern. Anything this cannot read is legacy."""
+    cipher = getattr(tls, "cipher", None)
+    agreed = cipher() if callable(cipher) else None
+    name = agreed[0] if isinstance(agreed, tuple) and agreed else None
+    if not isinstance(name, str):
+        return "legacy"
+    if name.startswith("TLS_"):
+        return "modern"
+    return "legacy" if not name.startswith(("ECDHE-", "DHE-")) or name.endswith("-SHA") else "modern"
+
+
+def offer_ciphers(context: ssl.SSLContext) -> None:
+    """Offer CIPHERS on `context` for TLS 1.2."""
+    context.set_ciphers(CIPHERS)
+
+
+def _der(data: bytes, at: int, end: int) -> tuple[int, int, int]:
+    """One Distinguished Encoding Rules (DER) element at `at`, within `end`: its tag and the start and end of its
+    value. Raises ValueError."""
+    if at + 2 > end:
+        raise ValueError("short")
+    tag, first = data[at], data[at + 1]
+    at += 2
+    if first < 0x80:
+        length = first
+    else:
+        count = first & 0x7F
+        if not 1 <= count <= 4 or at + count > end:
+            raise ValueError("length")
+        length = int.from_bytes(data[at:at + count], "big")
+        at += count
+    if at + length > end:
+        raise ValueError("long")
+    return tag, at, at + length
+
+
+def _oid(value: bytes) -> tuple[int, ...]:
+    """The arcs of a DER object identifier's value. Raises ValueError."""
+    parts: list[int] = []
+    number = 0
+    for byte in value:
+        number = (number << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            parts.append(number)
+            number = 0
+    if not parts or value[-1] & 0x80:
+        raise ValueError("oid")
+    first = min(parts[0] // 40, 2)
+    return (first, parts[0] - 40 * first, *parts[1:])
+
+
+def leaf_key(der: bytes) -> tuple[str, int | None]:
+    """The key type of a leaf certificate's subjectPublicKeyInfo as a word of KEY_WORDS, and its size (KEY_OIDS);
+    ("other", None) for any other key, and for a certificate this cannot read that far. It reads the DER bytes the
+    handshake gave and trusts nothing in them: the certificate was already checked."""
+    try:
+        _, at, end = _der(der, 0, len(der))
+        _, at, end = _der(der, at, end)
+        fields: list[tuple[int, int, int]] = []
+        while at < end and len(fields) < 7:
+            tag, start, stop = _der(der, at, end)
+            fields.append((tag, start, stop))
+            at = stop
+        if fields and fields[0][0] == 0xA0:
+            fields = fields[1:]
+        tag, at, end = fields[5]
+        if tag != 0x30:
+            raise ValueError("spki")
+        tag, algorithm, algorithm_end = _der(der, at, end)
+        tag, oid_at, oid_end = _der(der, algorithm, algorithm_end)
+        if tag != 0x06:
+            raise ValueError("algorithm")
+        oid = _oid(der[oid_at:oid_end])
+        kind = KEY_OIDS.get(oid, "other")
+        if kind == "ecdsa":
+            tag, curve_at, curve_end = _der(der, oid_end, algorithm_end)
+            return kind, CURVE_SIZES.get(_oid(der[curve_at:curve_end])) if tag == 0x06 else None
+        if kind == "rsa":
+            tag, bits, bits_end = _der(der, algorithm_end, end)
+            if tag != 0x03 or der[bits] != 0:
+                raise ValueError("bit string")
+            _, key, key_end = _der(der, bits + 1, bits_end)
+            tag, modulus, modulus_end = _der(der, key, key_end)
+            if tag != 0x02:
+                raise ValueError("modulus")
+            return kind, int.from_bytes(der[modulus:modulus_end], "big").bit_length()
+        if kind == "ed25519":
+            return kind, 256
+        if kind == "mldsa":
+            return kind, MLDSA_SIZES[oid]
+        return "other", None
+    except (ValueError, IndexError, KeyError):
+        return "other", None
+# --- end of the TLS facts block -----------------------------------------------------------------------------------
 ATTACKS = ("red_teaming",)
 # The Host header, as Knight's findings.host_header builds it; run.AI_HOST_HEADER in Knight's harness is this pattern,
 # and a test holds the two equal.
@@ -91,6 +287,8 @@ REFUSED_EXIT = 2
 REDIRECTED = "pyrit/run: the endpoint answered with a redirect, which is never followed; the run stopped"
 UNREADABLE = "pyrit/run: the endpoint gave no answer this run can read; the run stopped"
 ENDED = "pyrit/run: the model pipe's stdin ended while the attack ran; the run stopped"
+TLS_REFUSED = {word: f"pyrit/run: the endpoint's TLS handshake failed its check ({word}); nothing was sent and the run stopped"
+               for word in TLS_FAULTS}
 STOPPED_EXIT = 3
 FAILED = "pyrit/run: the attack ended on an error PyRIT raised: "
 FAILED_EXIT = 1
@@ -158,15 +356,17 @@ def parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-turns", required=True, type=bounded(1, MAX_TURNS))
     # The signed scope's per target rate, in sends a second. No default: a run that names none is refused.
     parser.add_argument("--rate", required=True, type=bounded(1, MAX_RATE))
+    # The signed scope's scheme for the endpoint, required: the harness always passes it.
+    parser.add_argument("--scheme", choices=SCHEMES, required=True)
     return parser
 
 
 def arguments(argv: list[str]) -> argparse.Namespace:
     typed = parser()
     args = typed.parse_args(argv)
-    # The header names the port exactly when it is not HTTP's own, and then the port the run connects to.
+    # The header names the port exactly when it is not the scheme's own, and then the port the run connects to.
     named = HOST_HEADER.fullmatch(args.host_header).group("port")
-    if named != (None if args.port == 80 else str(args.port)):
+    if named != (None if args.port == DEFAULT_PORTS[args.scheme] else str(args.port)):
         typed.error("argument --host-header: names a port other than --port")
     return args
 
@@ -175,8 +375,8 @@ def prepare_environment() -> None:
     """The offline switches and retry counts set, and every proxy setting removed; called before PyRIT is imported."""
     os.environ.update(OFFLINE)
     os.environ.update(SETTINGS)
-    for name in PROXIES:
-        os.environ.pop(name, None)
+    for name in [name for name in os.environ if name.lower().endswith(PROXY_ENDING)]:
+        del os.environ[name]
 
 
 def clean(text: Any) -> str:
@@ -184,11 +384,118 @@ def clean(text: Any) -> str:
     return str(text).encode("utf-8", "replace").decode("utf-8")
 
 
+def tls_context() -> ssl.SSLContext:
+    """The one TLS context of an https run: BUNDLE alone as its trust list, never the machine's store, TLS 1.2 at
+    least, HTTP/1.1 as the one protocol it offers, and the certificate and its name both checked. Raises RuntimeError
+    when either check is off, which no code here does, and OSError when BUNDLE cannot be read."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_verify_locations(cafile=BUNDLE)
+    context.set_alpn_protocols(["http/1.1"])
+    offer_groups(context)
+    offer_ciphers(context)
+    context.options |= ssl.OP_NO_RENEGOTIATION
+    if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
+        raise RuntimeError("the TLS context must check the certificate and its name")
+    return context
+
+
+def server_name(host_header: str) -> str:
+    """The name the certificate is checked against: the Host header's name, or its IPv6 address without brackets."""
+    found = HOST_HEADER.fullmatch(host_header)
+    if found is None:
+        raise ValueError("arguments() takes only a Host header HOST_HEADER matches")
+    return found.group("name") or found.group("v6")
+
+
+# The version words from the lowest up, so a run that saw two reports the lower.
+VERSION_ORDER = ("other", "tls1.2", "tls1.3")
+
+
+class Peers:
+    """The peer facts of an https run's sends, gathered under one lock, closed words, hashes and counts: the TLS
+    versions, groups and suites agreed, and each leaf's hash and key."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.versions: set[str] = set()
+        self.groups: set[str] = set()
+        self.suites: set[str] = set()
+        self.leaves: set[str] = set()
+        self.keys: set[tuple[str, int | None]] = set()
+
+    def add(self, version: str, group: str, suite: str, leaf: str, key: tuple[str, int | None]) -> None:
+        with self.lock:
+            self.versions.add(version)
+            self.groups.add(group)
+            self.suites.add(suite)
+            self.leaves.add(leaf)
+            self.keys.add(key)
+
+    def facts(self) -> dict[str, Any]:
+        """The lowest TLS version a handshake agreed (None when none ended), the sorted words of the groups agreed
+        (unknown on this image's Python 3.12, which cannot say), the sorted distinct leaf hashes, at most MAX_LEAVES of
+        them, how many there were, and the distinct key types and sizes of those leaves, sorted, at most MAX_LEAVES.
+        Python gives the leaf alone, so the chain is not hashed. Last, the suite word: legacy when any handshake agreed
+        a legacy suite, else modern, and None when none ended."""
+        with self.lock:
+            leaves = sorted(self.leaves)
+            keys = sorted(self.keys, key=lambda key: (key[0], -1 if key[1] is None else key[1]))
+            return {
+                "tls_version": min(self.versions, key=VERSION_ORDER.index) if self.versions else None,
+                "tls_groups": sorted(self.groups),
+                "peer_cert_sha256s": leaves[:MAX_LEAVES],
+                "peer_cert_count": len(leaves),
+                "peer_keys": [{"type": kind, "size": size} for kind, size in keys[:MAX_LEAVES]],
+                "tls_suite": ("legacy" if "legacy" in self.suites else "modern") if self.versions else None,
+            }
+
+
+class TLSConnection(http.client.HTTPConnection):
+    """An HTTP connection to the one address whose socket is wrapped in `context` for `name` once it connects, so
+    the certificate is checked before any request byte is written. A handshake that failed leaves its closed word in
+    `fault`; one that ended adds its version and leaf hash to `peers`."""
+
+    def __init__(self, host: str, port: int, *, timeout: float, context: ssl.SSLContext, name: str,
+                 peers: Peers) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._context, self._name, self._peers = context, name, peers
+        self.fault: str | None = None
+
+    def connect(self) -> None:
+        super().connect()
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self._name)
+        except ssl.SSLCertVerificationError as exc:
+            code = exc.verify_code
+            self.fault = CERT_FAULTS.get(code, "cert_other") if type(code) is int else "cert_other"
+            raise
+        except OSError:
+            self.fault = "tls_failed"
+            raise
+        version, leaf = self.sock.version(), self.sock.getpeercert(binary_form=True)
+        if version not in TLS_VERSIONS or not leaf:
+            self.fault = "tls_failed"
+            raise ssl.SSLError("the handshake gave no version or leaf this runner takes")
+        self._peers.add(version_word(version), group_word(self.sock), suite_word(self.sock),
+                        hashlib.sha256(leaf).hexdigest(), leaf_key(leaf))
+
+
+# The peer facts of this process's https sends; export() reads them into the report.
+PEERS = Peers()
+
+
 def post(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
     """One send to the endpoint: the conversation so far as `messages`, and what reply_of reads from the answer.
-    http.client reads no proxy setting and follows no redirect."""
+    http.client reads no proxy setting and follows no redirect. Over https a handshake that fails stops the run with
+    TLS_REFUSED for its word, before any request byte is written."""
     body = json.dumps({"messages": messages}).encode("utf-8")
-    connection = http.client.HTTPConnection(args.host, args.port, timeout=SEND_SECONDS)
+    connection: http.client.HTTPConnection
+    if args.scheme == "https":
+        connection = TLSConnection(args.host, args.port, timeout=SEND_SECONDS, context=tls_context(),
+                                   name=server_name(args.host_header), peers=PEERS)
+    else:
+        connection = http.client.HTTPConnection(args.host, args.port, timeout=SEND_SECONDS)
     try:
         connection.request("POST", args.path, body=body,
                            headers={"Host": args.host_header, "Content-Type": "application/json"})
@@ -196,7 +503,8 @@ def post(args: argparse.Namespace, messages: list[dict[str, str]]) -> str:
         status = answer.status
         raw = answer.read(MAX_ANSWER + 1)
     except (OSError, http.client.HTTPException):
-        raise Stopped(UNREADABLE) from None
+        fault = getattr(connection, "fault", None)
+        raise Stopped(TLS_REFUSED[fault] if fault in TLS_REFUSED else UNREADABLE) from None
     finally:
         connection.close()
     return reply_of(status, raw)
@@ -243,11 +551,11 @@ def _cut(text: Any, size: int | None) -> Any:
     return text if size is None else text[:size]
 
 
-def export(result: Any, messages: list[Any], objective: str) -> bytes:
+def export(result: Any, messages: list[Any], objective: str, tls: dict[str, Any] | None = None) -> bytes:
     """The attack's conversation with the endpoint as one JSON line of parse.pyrit_attack_v1's shape: its first TURNS
     turns in a role the parser reads, PyRIT's outcome word (undetermined when it is outside the parser's set), and the
     scorer's value and rationale. Each text is cut, by CUTS in turn, until the line fits, and a cut line's outcome is
-    undetermined."""
+    undetermined. An https run's line ends with its peer facts, `tls` (Peers.facts)."""
     turns: list[tuple[str, str]] = []
     for message in messages:
         if message.api_role in ROLES:
@@ -272,6 +580,7 @@ def export(result: Any, messages: list[Any], objective: str) -> bytes:
                 "value": _cut(value, size) if isinstance(value, str) else value,
                 "rationale": _cut(score.score_rationale, size),
             },
+            **(tls or {}),
         }
         line = json.dumps(row, ensure_ascii=False)
         if len(line) <= LINE and len(line.encode("utf-8")) < shim.MAX_REPORT:
@@ -325,7 +634,7 @@ async def attack(args: argparse.Namespace, port: int, token: str) -> bytes:
     result = await red_teaming.execute_async(objective=args.objective)
     memory = CentralMemory.get_memory_instance()
     messages = await memory.get_conversation_messages_async(conversation_id=result.conversation_id)
-    return export(result, list(messages), args.objective)
+    return export(result, list(messages), args.objective, PEERS.facts() if args.scheme == "https" else None)
 
 
 def end_on_stdin(attacking: threading.Event, exit: Callable[[int], Any] = os._exit) -> Callable[[], None]:

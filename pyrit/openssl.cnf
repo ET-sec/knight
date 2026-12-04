@@ -1,0 +1,15 @@
+# Knight's OpenSSL settings for an image whose Python (3.12) cannot set the key exchange groups itself
+# (scripts/check_repo.py check_tool_trust holds this file byte for byte; the Dockerfile names it in OPENSSL_CONF and
+# checks its SHA-256 at build). Groups is OpenSSL 3.5's own default order, the TLS facts block's GROUP_ORDER: the
+# hybrid X25519MLKEM768 first, with key shares for it and X25519, then every classical group TLS falls back to.
+openssl_conf = knight_init
+
+[knight_init]
+ssl_conf = knight_ssl
+
+[knight_ssl]
+system_default = knight_tls
+
+[knight_tls]
+Groups = *X25519MLKEM768/*X25519:secp256r1/X448:secp384r1:secp521r1/ffdhe2048:ffdhe3072
+MinProtocol = TLSv1.2

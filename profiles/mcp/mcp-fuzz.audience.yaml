@@ -71,7 +71,7 @@ inputs:
   port: {type: port}
   foreign_server: {type: mcp_server_ref}
 argv_by_profile:
-  authorization: [mcp-fuzz, --scheme, "{mcp.scheme}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, authorization, --foreign-server, "{inputs.foreign_server}"]
+  authorization: [mcp-fuzz, --scheme, "{mcp.scheme}", --server-name, "{mcp.server_name}", --address, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}", --rate, "{limits.requests_per_second_per_target}", --run, authorization, --foreign-server, "{inputs.foreign_server}"]
 forbidden_flags: []
 capabilities: []
 parser: mcp_fuzz_v1

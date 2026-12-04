@@ -270,9 +270,11 @@ def frame(data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + data
 
 
-def argv(*, host=HOST, address=ADDRESS, port=443, max_exchanges=4, max_log_bytes=1 << 20, max_body=4096,
+def argv(*, host=HOST, address=ADDRESS, port=443, scheme=None, max_exchanges=4, max_log_bytes=1 << 20, max_body=4096,
          max_reply=1 << 20, until=UNTIL, extra=()) -> list[str]:
-    return ["--listen-port", "9488", "--host", host, "--address", address, "--port", str(port),
+    # The call's scheme: http for the plain listener's port 80, https for every other, unless a test names it.
+    scheme = scheme or ("http" if port == 80 else "https")
+    return ["--listen-port", "9488", "--host", host, "--address", address, "--port", str(port), "--scheme", scheme,
             "--max-exchanges", str(max_exchanges), "--max-log-bytes", str(max_log_bytes), "--max-body", str(max_body),
             "--max-reply", str(max_reply), "--until", str(until), *extra]
 
@@ -1526,6 +1528,8 @@ def _with(*pair: str) -> list[str]:
     _with("--address", "tls.lab.test"),
     _with("--port", "0"),
     _with("--port", "65536"),
+    _with("--scheme", "ftp"),
+    _with("--scheme", "HTTPS"),
     _with("--max-exchanges", "0"),
     _with("--max-exchanges", "65"),
     _with("--max-log-bytes", str(64 * 1024 * 1024 + 1)),
@@ -2091,3 +2095,35 @@ def test_every_end_of_an_upstream_socket_goes_through_the_one_closing_function(s
     # The close reads at most LINGER_MAX bytes and never more than the reply cap.
     cap = min(serve.LINGER_MAX, 64 if site == "reply_cap" else 1 << 20)
     assert calls == [{"open": True, "tls": site != "certificate", "cap": cap, "closed": True}], calls
+
+
+# --- the call's scheme -------------------------------------------------------------------------------
+# Each test below failed before it: the proxy took both request forms whatever the call's scheme, so a tool whose TLS
+# handshake failed could send the same request in clear to the same address and port, and the proxy forwarded it.
+
+
+def test_a_tool_that_falls_back_to_clear_text_after_a_failed_handshake_is_refused_and_nothing_goes_upstream(start):
+    proxy = start()
+    theirs = egress.issue(ENGAGEMENT, "f" * 32, HOST, _until())
+    theirs.leaf.zero()
+    with pytest.raises(ssl.SSLCertVerificationError):
+        through(proxy, get(), context=client_context(theirs.authority.certificate))
+    proxy.out.wait_for(lambda ev: {"refused": "handshake"} in ev)
+    # The same request in clear, to the approved name and port, in the absolute form an http call takes.
+    answer = plain(proxy, f"GET http://{HOST}:443/ HTTP/1.1\r\nHost: {HOST}:443\r\nConnection: close\r\n\r\n".encode())
+    refused_with(answer, "target")
+    assert proxy.out.events()[1:] == [{"refused": "handshake"}, {"refused": "target"}]
+    assert proxy.dialled == [] and proxy.upstream.seen() == []
+    assert proxy.out.of(b"Q") == b"" and proxy.out.of(b"A") == b""
+
+
+def test_an_http_call_takes_no_tunnel_and_an_https_call_no_absolute_target_while_each_takes_its_own(start):
+    clear = start(argv(port=80), tls=False)
+    refused_with(plain(clear, connect_head(f"{HOST}:80")), "target")
+    assert clear.out.events()[1:] == [{"refused": "target"}] and clear.dialled == []
+    # The control: the same proxy forwards its own form.
+    assert plain(clear, f"GET http://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n".encode()) == OK_REPLY
+    assert clear.out.events()[2] == {"exchange": 1, "scheme": "http"}
+    secure = start(argv(port=80, scheme="https"))
+    refused_with(plain(secure, f"GET http://{HOST}/ HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n".encode()), "target")
+    assert secure.out.events()[1:] == [{"refused": "target"}] and secure.dialled == []

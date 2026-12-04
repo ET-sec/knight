@@ -1041,7 +1041,7 @@ def test_a_fatal_run_error_from_a_proxied_call_is_classed_infra_fatal(verified, 
 
     def fatal_on_the_proxied_run(*a, egress=None, **k):
         if egress is not None:  # only the committed proxied run, not the resolution run that has no proxy
-            raise container._fatal("a proxied call's trust file could not be written here (OSError); set TMPDIR to a folder you can write")
+            raise container.fatal("a proxied call's trust file could not be written here (OSError); set TMPDIR to a folder you can write")
         return real_run(*a, egress=egress, **k)
 
     monkeypatch.setattr(fake, "run", fatal_on_the_proxied_run)
@@ -1318,3 +1318,25 @@ def test_a_proxied_call_stopped_in_box_run_with_no_report_writes_no_proxy_facts(
     assert got.status == "refused", got.reasons
     record = sealed.body(got.record)
     assert "proxy" not in record, record
+
+
+# The proxy is told the call's typed scheme, so it takes that scheme's request form alone and the harness
+# refuses an exchange of the other. Failed before: egress.Spec named no scheme and run.py passed none.
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_proxied_replay_hands_its_proxy_the_calls_scheme(verified, home, tmp_path, monkeypatch, scheme):
+    replay_root(tmp_path, monkeypatch)
+    allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    report = zap_report(("GET", "/ftp")).replace(b"http://", f"{scheme}://".encode())
+    fake.answers["zap.baseline"] = lambda r: report.replace(b'"@ssl": "false"', b'"@ssl": "%s"' % str(scheme == "https").lower().encode())
+    scan = dict(ZAP_SCAN, inputs={**ZAP_SCAN["inputs"], "scheme": scheme})
+    assert run.execute(scan, verified[0], verified[2]).status == "done"
+    (ftp,) = [f for f in findings.collect("lab-001") if f["location"]["path"] == "/ftp"]
+    assert ftp["location"]["scheme"] == scheme
+    sent, digest = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    fake.answers["replay.request"] = lambda r: replies(digest, sends=1)
+    fake.egress_report = exchanged((sent, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+    started: list[str] = []
+    fake.on_egress_start = lambda launch: started.append(launch.spec.scheme)
+    got = replay(verified, None, ftp["id"], run_id="s900", inputs={"finding": ftp["id"], "scheme": scheme, "port": 3000, "sends": 1})
+    assert started == [scheme], got.reasons

@@ -1007,7 +1007,7 @@ def test_k9a_the_egress_proxy_closes_each_upstream_connection_with_no_packet_the
     wire.containers.append(f"{tool}-egress")
     until = datetime.now(UTC) + timedelta(minutes=10)
     spec = egress.Spec(host=address, address=address, port=PORT, max_exchanges=4, max_log_bytes=1 << 20, max_body=0,
-                       max_reply=1 << 16, until=int(until.timestamp()))
+                       max_reply=1 << 16, until=int(until.timestamp()), scheme="http")
     launch = egress.Launch(spec, egress.issue(wire.engagement, secrets.token_hex(16), address, until), b"",
                            images.ensure("egress", daemon=daemons.lanes(), engagement=wire.engagement))
     handle = egress.start(launch, daemon=daemons.lanes(), name=tool, guard_name=g, run_id="gcounts",

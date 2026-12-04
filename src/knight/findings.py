@@ -1172,10 +1172,16 @@ def candidate(engagement: str, call: dict[str, Any], alert: dict[str, Any], sour
     }
 
 
+def _https_key(place: dict[str, Any]) -> dict[str, str]:
+    """The scheme an id key names: https alone, so an http and an https record of one endpoint are two
+    findings and every http finding's id is the key it always was."""
+    return {"scheme": "https"} if place.get("scheme") == "https" else {}
+
+
 def ai_finding_id(engagement: str, target: str, endpoint: dict[str, Any], probe: str) -> str:
     """The same probe at the same model endpoint in the same engagement gives the same id, whatever run saw it."""
     key = {"engagement": engagement, "lane": "ai", "target": target, "endpoint": endpoint["id"], "port": endpoint["port"],
-           "path": endpoint["path"], "probe": probe}
+           "path": endpoint["path"], "probe": probe, **_https_key(endpoint)}
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -1213,7 +1219,9 @@ def candidate_ai(engagement: str, call: dict[str, Any], record: dict[str, Any], 
     markers = record.get("canary_markers")
     if type(markers) is not int or markers < 1:
         return None
-    place = {"scheme": "http", "host": target, "port": endpoint["port"], "path": endpoint["path"]}
+    # The scheme the run record says the call reached the endpoint with (_ai_origin), http for an endpoint an older Knight
+    # read, which named none.
+    place = {"scheme": endpoint.get("scheme", "http"), "host": target, "port": endpoint["port"], "path": endpoint["path"]}
     return {
         "schema": SCHEMA_ID,
         "lane": "ai",
@@ -1239,7 +1247,7 @@ def pyrit_finding_id(engagement: str, target: str, endpoint: dict[str, Any], att
     """The same PyRIT attack at the same model endpoint in the same engagement gives the same id, whatever run saw it;
     the key names the tool, so no PyRIT id is a garak one."""
     key = {"engagement": engagement, "lane": "ai", "tool": PYRIT_SOURCE[0], "target": target, "endpoint": endpoint["id"],
-           "port": endpoint["port"], "path": endpoint["path"], "attack": attack}
+           "port": endpoint["port"], "path": endpoint["path"], "attack": attack, **_https_key(endpoint)}
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -1264,7 +1272,9 @@ def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any
     markers = record.get("canary_markers")
     if type(markers) is not int or markers < 1:
         return None
-    place = {"scheme": "http", "host": target, "port": endpoint["port"], "path": endpoint["path"]}
+    # The scheme the run record says the call reached the endpoint with (_ai_origin), http for an endpoint an older Knight
+    # read, which named none.
+    place = {"scheme": endpoint.get("scheme", "http"), "host": target, "port": endpoint["port"], "path": endpoint["path"]}
     return {
         "schema": SCHEMA_ID,
         "lane": "ai",
@@ -1313,7 +1323,7 @@ def mcp_finding_id(engagement: str, target: str, server: dict[str, Any], tool: s
     """The same tool on the same MCP server in the same engagement gives the same id, whatever run saw it. `tool` is the
     name, or "sha256:" and its hash for a name the MCP pattern refuses."""
     key = {"engagement": engagement, "lane": "mcp", "target": target, "server": server["id"], "port": server["port"],
-           "path": server["path"], "tool": tool}
+           "path": server["path"], "tool": tool, **_https_key(server)}
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -1321,7 +1331,7 @@ def mcp_fuzz_finding_id(engagement: str, target: str, server: dict[str, Any], ki
     """The same fuzz type on the same MCP server in the same engagement gives the same id, whatever run saw it. The key
     names the lane and the fuzz kind, so it is never an inventory finding's key (mcp_finding_id) or another lane's."""
     key = {"engagement": engagement, "lane": "mcp", "kind": "fuzz", "target": target, "server": server["id"], "port": server["port"],
-           "path": server["path"], "type": kind}
+           "path": server["path"], "type": kind, **_https_key(server)}
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -1553,6 +1563,10 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     return origin["scheme"], origin["port"]
 
 
+# The schemes a run record's mcp or ai origin may name: the signed entry's, http or https.
+ORIGIN_SCHEMES = ("http", "https")
+
+
 def _mcp_origin(body: dict[str, Any], name: str) -> dict[str, Any]:
     """The server an inspect record's inventory was read from, as its run record states it: the scheme, port and path
     run.mcp_slots filled from the signed scope entry and the id the harness set on the call. It must name the call's
@@ -1560,7 +1574,7 @@ def _mcp_origin(body: dict[str, Any], name: str) -> dict[str, Any]:
     origin = body.get("origin")
     call = body.get("call") or {}
     port = origin.get("port") if isinstance(origin, dict) else None
-    if (not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "server"} or origin["scheme"] != "http"
+    if (not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "server"} or origin["scheme"] not in ORIGIN_SCHEMES
             or type(port) is not int or not 1 <= port <= 65535 or port != (call.get("inputs") or {}).get("port")
             or not isinstance(origin["path"], str) or not origin["path"].startswith("/")
             or not isinstance(origin["server"], str) or not origin["server"] or origin["server"] != call.get("mcp_server")):
@@ -1644,7 +1658,7 @@ def _ai_origin(body: dict[str, Any], name: str, what: str = "probes") -> dict[st
     typed input asked for and the one it reached (its egress_port, which candidate_ai holds the endpoint to,
     AI_PORT_REFUSED); a record that does not is one ai_unread or pyrit_unread names, "origin", and never stops the
     listing. The scope is never read. Anything else is refused in fixed words naming the record. The endpoint
-    candidate_ai and candidate_pyrit take: its id, the call's target, its port and its path."""
+    candidate_ai and candidate_pyrit take: its id, the call's target, its port, its path and its scheme."""
     origin = body.get("origin")
     held = body.get("call")
     call: dict[str, Any] = held if isinstance(held, dict) else {}
@@ -1655,14 +1669,14 @@ def _ai_origin(body: dict[str, Any], name: str, what: str = "probes") -> dict[st
     # Only a done call's record is read for its origin: the run loop writes one on a garak call its probes arm failed
     # too (rule 1).
     if (body.get("status") != "done"
-            or not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "endpoint"} or origin["scheme"] != "http"
+            or not isinstance(origin, dict) or set(origin) != {"scheme", "port", "path", "endpoint"} or origin["scheme"] not in ORIGIN_SCHEMES
             or type(port) is not int or not 1 <= port <= 65535 or port != asked
             or type(call.get("egress_port")) is not int or port != call["egress_port"]
             or not _ai_path(origin["path"])
             or not isinstance(origin["endpoint"], str) or not origin["endpoint"] or origin["endpoint"] != call.get("ai_endpoint")
             or not isinstance(call.get("target"), str)):
         raise FindingError(f"record {name} does not say its {what} were sent to the AI endpoint its call names")
-    return {"id": origin["endpoint"], "target": call["target"], "port": port, "path": origin["path"]}
+    return {"id": origin["endpoint"], "target": call["target"], "port": port, "path": origin["path"], "scheme": origin["scheme"]}
 
 
 def ai_unread(body: dict[str, Any]) -> str | None:
@@ -3236,7 +3250,7 @@ def _mcp_second_look(f: dict[str, Any], body: dict[str, Any]) -> mcp.Verdict:
         target = records.canonical_target(str(body["call"].get("target")))
     except records.RecordError:
         return _mcp_inconclusive(f, MCP_OTHER_SERVER)
-    server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+    server = {"id": origin["server"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
     if (target != f.get("target") or origin["scheme"] != (f.get("location") or {}).get("scheme")
             or mcp_finding_id(str(f.get("engagement")), target, server, _mcp_tool_key(f)) != f.get("id")):
         return _mcp_inconclusive(f, MCP_OTHER_SERVER)
@@ -3365,7 +3379,7 @@ def _mcp_same_origin(f: dict[str, Any], data: dict[str, Any], read: Callable[[di
     inventory is never missed."""
     try:
         origin = _mcp_origin(read(data), str(data.get("record")))
-        server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+        server = {"id": origin["server"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
         return mcp_finding_id(str(f.get("engagement")), str(f.get("target")), server, _mcp_tool_key(f)) == f.get("id")
     except (records.RecordError, FindingError, KeyError, TypeError, ValueError):
         return True

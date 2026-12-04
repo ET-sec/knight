@@ -236,6 +236,10 @@ OUTPUTS = {
         (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes(),
         (FIXTURES / "garak" / "hostile.jsonl").read_bytes(),
         (FIXTURES / "garak" / "suffix.jsonl").read_bytes(),
+        # An https run's output ends with garak/run's knight_tls line.
+        (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes()
+        + b'{"entry_type":"knight_tls","tls_version":"tls1.2","tls_groups":["unknown"],"peer_cert_sha256s":["'
+        + b"a" * 64 + b'"],"peer_cert_count":1,"peer_keys":[{"type":"rsa","size":2048}],"tls_suite":"legacy"}\n',
     ],
     # The recorded-style captures (tests/fixtures/har/, built by hand): between them every nullable key is None and set.
     "playwright_har_v1": [
@@ -641,7 +645,7 @@ def test_the_inspect_parser_declares_every_key_it_writes_and_every_nullable_key_
     assert {s for r in records for s in r["signals"] or []} == set(parse.SIGNALS)
     assert (fields["tool"].cap, fields["error"].cap, fields["signals"].cap) == (128, 17, 9)
     # The address a server's key names, as tight as the wrapper writes it.
-    assert (fields["scheme"].cap, fields["host"].cap, fields["path"].cap, fields["port"].kind) == (4, 45, 256, "int")
+    assert (fields["scheme"].cap, fields["host"].cap, fields["path"].cap, fields["port"].kind) == (5, 45, 256, "int")  # https
     assert fields["signals"].items == parsers.Field("text", 21)
 
 
@@ -672,10 +676,15 @@ def test_the_fuzz_parser_declares_every_key_it_writes_and_every_nullable_key_is_
 
     fields = parsers.REGISTRY["mcp_fuzz_v1"].fields
     records = [r for data in OUTPUTS["mcp_fuzz_v1"] for r in parsers.parse("mcp_fuzz_v1", data)]
-    assert all(list(r) == list(fields) for r in records)
+    # Every declared key in its order, the optional tls facts only on an https server record.
+    assert all(list(r) == [k for k, f in fields.items() if not f.optional or k in r] for r in records)
     # _seen walks a list of maps only where every record holds a list, so the authorization servers, None outside a
     # metadata record, are walked here.
-    _seen({k: f for k, f in fields.items() if k != "auth_servers"}, records, "mcp_fuzz_v1")
+    _seen({k: f for k, f in fields.items() if k != "auth_servers" and not f.optional}, records, "mcp_fuzz_v1")
+    # The tls facts are on the https server records alone, and walked over every server record.
+    servers = [r for r in records if r["record"] == "server"]
+    assert all(("tls_version" in r) == (r["scheme"] == "https") for r in servers)
+    _seen({k: f for k, f in fields.items() if f.optional}, servers, "mcp_fuzz_v1 server")
     servers = [r["auth_servers"] for r in records]
     assert {v is None for v in servers} == {True, False} and fields["auth_servers"].items.keys is not None
     _seen(fields["auth_servers"].items.keys, [s for v in servers if v is not None for s in v], "mcp_fuzz_v1.auth_servers")
@@ -688,7 +697,7 @@ def test_the_fuzz_parser_declares_every_key_it_writes_and_every_nullable_key_is_
         "metadata": ["source", "url_sha256", "host_class", "fetched", "resource_matches", "auth_servers",
                      "auth_servers_count"],
     }
-    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    nullable = sorted(k for k, f in fields.items() if f.nullable and not f.optional)  # the optional tls facts are walked by _seen
     assert nullable == sorted({k for keys in kinds.values() for k in keys}) and not fields["record"].nullable
     # One shape: a record of one kind leaves every key no kind of its own names None.
     for r in records:
@@ -698,7 +707,8 @@ def test_the_fuzz_parser_declares_every_key_it_writes_and_every_nullable_key_is_
     # The text caps are as tight as what the client writes: a closed word's longest, a hash's 64 characters, the
     # address's 45 and the path's 256; the client declares no capability, so that list holds none.
     assert fields["check"].cap == max(len(w) for w in parse.MCP_FUZZ_CHECKS) == 34
-    assert (fields["host_class"].cap, fields["address"].cap, fields["path"].cap, fields["scheme"].cap) == (11, 45, 256, 4)
+    # The scheme is http or https.
+    assert (fields["host_class"].cap, fields["address"].cap, fields["path"].cap, fields["scheme"].cap) == (11, 45, 256, 5)
     assert all(fields[k].cap == 64 for k in ("definitions_sha256", "request_sha256", "response_sha256", "url_sha256"))
     assert fields["capabilities_declared"].cap == 0 and fields["auth_servers"].cap == parse.MCP_FUZZ_AUTH_SERVERS == 32
 
@@ -728,9 +738,10 @@ def test_the_call_parser_declares_every_key_it_writes_and_every_nullable_key_is_
 
     fields = parsers.REGISTRY["mcp_call_v1"].fields
     records = [r for data in OUTPUTS["mcp_call_v1"] for r in parsers.parse("mcp_call_v1", data)]
-    assert len(records) == len(OUTPUTS["mcp_call_v1"]) and all(list(r) == list(fields) for r in records)
+    assert len(records) == len(OUTPUTS["mcp_call_v1"]) and all(
+        list(r) == [k for k, f in fields.items() if not f.optional or k in r] for r in records)
     _seen(fields, records, "mcp_call_v1")
-    nullable = sorted(k for k, f in fields.items() if f.nullable)
+    nullable = sorted(k for k, f in fields.items() if f.nullable and not f.optional)  # the optional tls facts are walked by _seen
     assert nullable == ["call_total", "canary_ids_sha256", "count", "definitions_sha256", "error", "http_status"]
     # The text caps are as tight as what the client writes: a closed word's longest and a hash's 64 characters; the
     # list of canary hashes holds at most the client's cap.

@@ -209,7 +209,7 @@ def proxied(where: Lab, monkeypatch: pytest.MonkeyPatch, address: str,
     if proxy:
         monkeypatch.setattr(egress, "start", start)
         spec = egress.Spec(host=address, address=address, port=PORT, max_exchanges=4, max_log_bytes=1 << 20,
-                           max_body=0, max_reply=1 << 16, until=int(until.timestamp()))
+                           max_body=0, max_reply=1 << 16, until=int(until.timestamp()), scheme="http")
         launch = egress.Launch(spec, egress.issue(where.engagement, call, address, until), b"", where.egress_image)
     else:
         monkeypatch.setattr(guard, "start", start_guard)

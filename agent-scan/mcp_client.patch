@@ -2,7 +2,7 @@ Knight's change to snyk-agent-scan 0.6.11's agent_scan/mcp_client.py. The Docker
 the file this diff gives, over the installed one; this diff is the record of what changed, and nothing applies it.
 Upstream file: agent_scan/mcp_client.py in snyk_agent_scan-0.6.11-py3-none-any.whl (the wheel tool.lock pins),
 SHA-256 9fe3cee7172737c35a043097b2784f12ed5ff76e25a1d24e5b17fc894cf5f2d7, as the wheel's RECORD lists it.
-Six changes, by the upstream lines each one changes:
+Seven changes, by the upstream lines each one changes:
 (1) tools/list, upstream lines 271 to 277: it is asked whatever the server's capabilities say, and a failed tools/list
 is raised, so inspect reports the server's error, never an empty list of tools. The one exception: a server that
 advertised no tools and answers the first request with method not found lists no tools.
@@ -24,14 +24,22 @@ tokens. The three imports only that path used, upstream lines 15, 19 and 25, go 
 1.30.0, follows a same-origin 307 or 308 by itself up to that number, whatever follow_redirects says, on every POST,
 GET and DELETE of a session; with none allowed it stops at the first redirect, a redirected POST raises, and inspect
 reports the server's error. No request goes past the URL the client was given.
+(7) https, new code after upstream lines 4 and 47 and in the client made after line 86:
+over https the client checks the server's certificate against the image's pinned bundle, /opt/knight/cacert.pem,
+alone, never the machine's store or certifi, at TLS 1.2 at least, and against the scope entry's target, which the run
+script hands over in KNIGHT_SERVER_NAME; it sends that name as Server Name Indication (httpx's sni_hostname request
+extension) and in the Host header, while the connection goes to the address in the URL. A request with no name is
+refused before it connects, and, since the run sets the name on an https run alone, so is a request in clear while it
+is set. The import of ssl comes with it.
 
 --- a/agent_scan/mcp_client.py
 +++ b/agent_scan/mcp_client.py
-@@ -2,27 +2,23 @@
+@@ -2,27 +2,24 @@
  import logging
  import os
  import socket
 -import sys
++import ssl
  from collections.abc import AsyncIterator
  from contextlib import asynccontextmanager
  from ipaddress import ip_address, ip_network
@@ -57,7 +65,51 @@ reports the server's error. No request goes past the URL the client was given.
      MCPConfig,
      OpenCodeConfigFile,
      PluginMCPConfigFile,
-@@ -77,15 +73,71 @@
+@@ -45,6 +42,43 @@
+ _BLOCKED_MCP_NETWORKS = tuple(
+     ip_network(network) for network in ("169.254.0.0/16", "fe80::/10", "fd00:ec2::254/128", "100.100.100.200/32")
+ )
++
++
++# Knight: an https server's certificate is checked against the image's pinned bundle alone, never the
++# machine's store or certifi, and against the scope entry's target, which the run script hands over in
++# KNIGHT_SERVER_NAME and this client sends as Server Name Indication and in the Host header, while the connection goes
++# to the address in the URL. TLS 1.2 at least; the image's openssl.cnf offers the hybrid X25519MLKEM768 first.
++KNIGHT_BUNDLE = "/opt/knight/cacert.pem"
++KNIGHT_SERVER_NAME_ENV = "KNIGHT_SERVER_NAME"
++KNIGHT_NO_NAME = "the run gave no server name, so no https connection is made"
++KNIGHT_NOT_HTTPS = "the run is https, so no request is made in clear"
++
++
++def _knight_tls_context() -> ssl.SSLContext:
++    """The one TLS context of a remote server: KNIGHT_BUNDLE alone, TLS 1.2 at least, the certificate and its name both
++    checked. Raises RuntimeError when either check is off, which no code here does."""
++    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++    context.minimum_version = ssl.TLSVersion.TLSv1_2
++    context.load_verify_locations(cafile=KNIGHT_BUNDLE)
++    if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
++        raise RuntimeError("the TLS context must check the certificate and its name")
++    return context
++
++
++async def _knight_server_name(request: httpx.Request) -> None:
++    """Over https, check the certificate against the server name and send it as the Host header; a request with no name
++    is refused before it connects. The run sets the name on an https run alone, so a request in clear while it is set
++    is refused before it connects too, whatever the scanner made of its entry."""
++    name = os.environ.get(KNIGHT_SERVER_NAME_ENV)
++    if request.url.scheme != "https":
++        if name:
++            raise httpx.ConnectError(KNIGHT_NOT_HTTPS, request=request)
++        return
++    if not name:
++        raise httpx.ConnectError(KNIGHT_NO_NAME, request=request)
++    request.extensions["sni_hostname"] = name
++    named = f"[{name}]" if ":" in name else name
++    request.headers["Host"] = named if request.url.port in (None, 443) else f"{named}:{request.url.port}"
+ 
+ 
+ class UnsafeMCPDestination(httpx.ConnectError):
+@@ -77,16 +111,73 @@
      # The transport resolves again when connecting, leaving a residual DNS-rebinding window.
  
  
@@ -125,11 +177,14 @@ reports the server's error. No request goes past the URL the client was given.
      return httpx.AsyncClient(
          auth=auth,
          follow_redirects=False,
+-        event_hooks={"request": [_guard_mcp_destination]},
 +        max_redirects=0,
-         event_hooks={"request": [_guard_mcp_destination]},
++        verify=_knight_tls_context(),
++        event_hooks={"request": [_guard_mcp_destination, _knight_server_name]},
          headers=headers,
          timeout=timeout,
-@@ -99,30 +151,11 @@
+     )
+@@ -99,30 +190,11 @@
      timeout: int,
      token: TokenAndClientInfo | None = None,
  ):
@@ -164,7 +219,7 @@ reports the server's error. No request goes past the URL the client was given.
          async with streamable_http_client(url=url, http_client=custom_client) as (read, write, _):
              yield read, write
  
-@@ -247,8 +280,10 @@
+@@ -247,8 +319,10 @@
                  if isinstance(server_config, StdioServer) or meta.capabilities.prompts:
                      logger.debug("Fetching prompts")
                      try:
@@ -176,7 +231,7 @@ reports the server's error. No request goes past the URL the client was given.
                      except Exception:
                          logger.exception("Failed to list prompts")
  
-@@ -256,25 +291,32 @@
+@@ -256,25 +330,32 @@
                  if isinstance(server_config, StdioServer) or meta.capabilities.resources:
                      logger.debug("Fetching resources")
                      try:
@@ -218,7 +273,7 @@ reports the server's error. No request goes past the URL the client was given.
                  logger.info("Server check completed successfully")
                  return ServerSignature(
                      metadata=meta,
-@@ -315,79 +357,29 @@
+@@ -315,79 +396,29 @@
          return result, server_config
      else:
          logger.debug(f"Remote server with url: {server_config.url}, type: {server_config.type or 'none'}")
@@ -320,7 +375,7 @@ reports the server's error. No request goes past the URL the client was given.
  
  
  async def scan_mcp_config_file(path: str) -> MCPConfig:
-@@ -404,7 +396,7 @@
+@@ -404,7 +435,7 @@
              VSCodeMCPConfig,  # used by vscode mcp.json
              PluginMCPConfigFile,  # flat {name: serverConfig} in plugin .mcp.json
          ]

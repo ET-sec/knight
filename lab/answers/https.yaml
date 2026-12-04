@@ -1,0 +1,21 @@
+# The answer key for the bundled lab's https (`knight lab up --https`): where each https listener
+# answers and what each of tlsbad's five cases should give a Knight client that checks the certificate against the
+# pinned bundle with the lab authority after it. Version 1. Every value is tied by a test
+# (tests/test_lab.py test_the_https_answer_key_rows_match_their_one_source) to the one place it comes from: the port
+# and the names from src/knight/lab.py and the aliases in lab/compose.yaml, and each case's word from a handshake
+# against the pair lab.py makes for it, read through mcp-call's own table of verify codes. A case that names a fault
+# word is refused before the client sends a byte of its request; the redirect is answered and never followed; the
+# legacy case is reached and its suite recorded legacy, through mcp-call's own suite word.
+version: 1
+https:
+  port: 8443
+  hosts: [ledgerline.lab.test, reports.lab.test, assistant.lab.test]
+  tlsbad:
+    host: tlsbad.lab.test
+    cases:
+      8444: cert_name
+      8445: cert_expired
+      8446: cert_untrusted
+      8447: redirect_not_followed
+      # TLS 1.2 with static RSA key exchange alone: reached, its suite recorded legacy.
+      8448: legacy_recorded

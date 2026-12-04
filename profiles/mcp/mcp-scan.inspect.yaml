@@ -50,7 +50,7 @@ inputs:
   port_profile: {type: enum, values: [inspect], default: inspect}
   port: {type: port}
 argv_by_profile:
-  inspect: [mcp-scan, --scheme, "{mcp.scheme}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}"]
+  inspect: [mcp-scan, --scheme, "{mcp.scheme}", --server-name, "{mcp.server_name}", --host, "{resolved_ip}", --port, "{inputs.port}", --path, "{mcp.path}"]
 # The run script never passes it; the loader refuses a template that names it.
 forbidden_flags: [--dangerously-run-mcp-servers]
 capabilities: []

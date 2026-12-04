@@ -212,6 +212,7 @@ def test_the_lab_down_test_skips_while_another_runs_tools_are_attached():
 AI_STARTERS = {
     "livelab.py::ai_profile",
     "test_lab.py::test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and_status",
+    "test_lab.py::test_every_subpath_slot_is_made_before_any_service_that_mounts_it_starts",
 }
 # Every live test that needs the ai profile's services. Each takes its module's ai_lab fixture.
 AI_LIVE_TESTS = {

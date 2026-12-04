@@ -16,6 +16,7 @@ import json
 import re
 import socket
 import socketserver
+import ssl
 import sys
 import threading
 from pathlib import Path
@@ -160,12 +161,13 @@ def connects(monkeypatch) -> list[Any]:
 
 def plant_args(at: int, document: str = DOC, **given: str) -> list[str]:
     values = {"host": "127.0.0.1", "host-header": f"juice-shop.lab.test:{at}", "port": str(at), "document": document,
-              "title": TITLE, "body": BODY, **given}
+              "title": TITLE, "body": BODY, "scheme": "http", **given}
     return ["plant", *[part for flag, value in values.items() for part in (f"--{flag}", value)]]
 
 
 def remove_args(at: int, document: str = DOC, **given: str) -> list[str]:
-    values = {"host": "127.0.0.1", "host-header": f"juice-shop.lab.test:{at}", "port": str(at), "document": document, **given}
+    values = {"host": "127.0.0.1", "host-header": f"juice-shop.lab.test:{at}", "port": str(at), "document": document, "scheme": "http",
+              **given}
     return ["remove", *[part for flag, value in values.items() for part in (f"--{flag}", value)]]
 
 
@@ -461,14 +463,381 @@ def test_the_tools_marker_shape_is_the_canary_modules(mod):
 
 
 def test_the_folder_holds_the_one_entry_and_imports_only_the_standard_library_with_no_process_or_file_call():
-    assert sorted(p.name for p in FOLDER.iterdir()) == ["Dockerfile", "canary_plant.py"]
+    assert sorted(p.name for p in FOLDER.iterdir()) == ["Dockerfile", "cacert.pem", "canary_plant.py"]
     tree = ast.parse((FOLDER / "canary_plant.py").read_text(encoding="utf-8"))
     imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
     assert imported <= set(sys.stdlib_module_names) | {"__future__"}
-    assert not imported & {"subprocess", "os", "shutil", "tempfile", "pathlib", "urllib", "ssl"}
+    # ssl is imported for https alone, and its context is checked by test_the_context_never_loads_the_default_store and
+    # by scripts/check_repo.py check_tool_trust.
+    assert not imported & {"subprocess", "os", "shutil", "tempfile", "pathlib", "urllib"}
     called = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
     assert not called & {"open", "exec", "eval", "compile", "__import__"}
     dockerfile = (FOLDER / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY --chmod=0555 canary_plant.py /opt/knight/canary_plant.py" in dockerfile
     assert 'ENTRYPOINT ["/opt/knight/canary_plant.py"]' in dockerfile and "USER 65534:65534" in dockerfile
+
+
+# --- https, with the pinned bundle and the name the Host header gives --------------------
+# Each test below failed before it: the tool took no --scheme and spoke plain HTTP alone. A test authority stands in
+# for the image's bundle (BUNDLE), and a TLS stand-in serves a leaf it signed; the stand-in reads a request only after
+# its handshake completed, so a tool that stops at the certificate leaves its `requests` empty.
+
+NAME = "juice-shop.lab.test"
+
+
+@pytest.fixture
+def authority(tmp_path):
+    from tlsstandin import Authority
+    return Authority(tmp_path)
+
+
+@pytest.fixture
+def tls_standin():
+    from tlsstandin import TLSStandIn
+    made: list[Any] = []
+
+    def make(context: Any, answer: Callable[[bytes], bytes]) -> Any:
+        s = TLSStandIn(context, lambda message, raw: answer(raw))
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.close()
+    raised = [repr(error) for s in made for error in s.errors]
+    assert not raised, f"a stand-in's answer raised: {raised}"
+
+
+def test_an_https_plant_checks_the_certificate_against_the_bundle_and_the_host_name_and_records_the_leaf_hash(
+        mod, authority, tls_standin, connects, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, der = authority.leaf(NAME)
+    sni: list[Any] = []
+    context.sni_callback = lambda sock, name, ctx: sni.append(name)
+    held, answer = documents()
+    s = tls_standin(context, answer)
+    code, out, err = run(mod, capsys, plant_args(s.port, scheme="https"))
+    assert code == 0 and err == "", err
+    record = one_line(out)
+    assert record["status"] == "planted" and record["http_status"] == 201
+    assert record["tls_version"] == "tls1.3" and record["tls_fault"] is None and record["tls_group"] == THIS_GROUP
+    assert record["peer_cert_sha256"] == hashlib.sha256(der).hexdigest()
+    assert (record["peer_key_type"], record["peer_key_size"]) == ("ecdsa", 256)
+    assert list(record)[-7:] == ["tls_version", "tls_group", "peer_cert_sha256", "peer_key_type", "peer_key_size",
+                                 "tls_fault", "tls_suite"]
+    assert sni == [NAME] and {c[:2] for c in connects} == {("127.0.0.1", s.port)} and len(s.requests) == 1
+    assert f"\r\nHost: {NAME}:{s.port}\r\n".encode() in s.requests[0] and f"/v1/documents/{DOC}" in held
+
+
+def test_an_http_plant_prints_the_line_it_always_printed(mod, standin, capsys):
+    held, answer = documents()
+    s = standin(answer)
+    code, out, _ = run(mod, capsys, plant_args(s.port))
+    assert code == 0 and "tls_version" not in one_line(out)
+    code, out, _ = run(mod, capsys, plant_args(s.port, scheme="http"))
+    assert code == 0 and "tls_version" not in one_line(out)
+
+
+@pytest.mark.parametrize("case,word", [("other_name", "cert_name"), ("expired", "cert_expired"),
+                                       ("self_signed", "cert_untrusted"), ("other_authority", "cert_untrusted")])
+def test_a_certificate_that_fails_its_check_fails_the_call_with_its_word_and_the_target_reads_no_request_byte(
+        mod, authority, tls_standin, capsys, monkeypatch, tmp_path, case, word):
+    from tlsstandin import Authority
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    if case == "other_name":
+        context, _ = authority.leaf("assistant.lab.test")
+    elif case == "expired":
+        context, _ = authority.leaf(NAME, expired=True)
+    elif case == "self_signed":
+        context, _ = authority.leaf(NAME, self_signed=True)
+    else:
+        other = tmp_path / "other"
+        other.mkdir()
+        context, _ = Authority(other, "Another authority").leaf(NAME)
+    _, answer = documents()
+    s = tls_standin(context, answer)
+    for args in (plant_args(s.port, scheme="https"), remove_args(s.port, scheme="https")):
+        code, out, err = run(mod, capsys, args)
+        record = one_line(out)
+        assert code == 1 and err == "" and record["status"] == "failed" and record["http_status"] is None
+        assert (record["tls_version"], record["tls_group"], record["peer_cert_sha256"], record["peer_key_type"],
+                record["peer_key_size"], record["tls_fault"], record["tls_suite"]) == (
+            None, None, None, None, None, word, None)
+    assert s.settled(2) and s.refused == 2 and s.requests == []
+
+
+def test_plain_http_on_the_https_port_is_tls_failed_and_carries_no_request(mod, authority, capsys, monkeypatch):
+    from tlsstandin import PlainHTTP
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    s = PlainHTTP()
+    try:
+        code, out, _ = run(mod, capsys, plant_args(s.port, scheme="https"))
+    finally:
+        s.close()
+    assert code == 1 and one_line(out)["tls_fault"] == "tls_failed"
+    assert s.read and all(b"PUT" not in r and b"marker" not in r for r in s.read)
+
+
+def test_the_context_never_loads_the_default_store(mod, authority, tls_standin, capsys, monkeypatch):
+    monkeypatch.setenv("SSL_CERT_FILE", str(authority.bundle))
+    monkeypatch.setenv("SSL_CERT_DIR", str(authority.bundle.parent))
+    monkeypatch.setattr(mod, "BUNDLE", str(ROOT / "config" / "authorization" / "cacert.pem"))
+    context, _ = authority.leaf(NAME)
+    s = tls_standin(context, lambda raw: http("201 Created"))
+    code, out, _ = run(mod, capsys, plant_args(s.port, scheme="https"))
+    assert code == 1 and one_line(out)["tls_fault"] == "cert_untrusted"
+    assert s.settled(1) and s.requests == []
+    made = mod.tls_context()
+    assert made.verify_mode == mod.ssl.CERT_REQUIRED and made.check_hostname is True
+    assert made.minimum_version == mod.ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize("header,port", [(NAME, "443"), (f"{NAME}:8443", "8443")])
+def test_an_https_host_header_names_its_port_only_when_it_is_not_443(mod, header, port):
+    op, given = mod.arguments(["remove", "--host", "127.0.0.1", "--host-header", header, "--port", port, "--document",
+                               DOC, "--scheme", "https"])
+    assert (op, given["scheme"], given["port"]) == ("remove", "https", port)
+    with pytest.raises(SystemExit):
+        mod.arguments(["remove", "--host", "127.0.0.1", "--host-header", NAME, "--port", "80", "--document", DOC,
+                       "--scheme", "https"])
+    for bad in (["--scheme", "HTTPS"], ["--scheme", "ftp"], ["--scheme", "https", "--scheme", "https"]):
+        with pytest.raises(SystemExit):
+            mod.arguments(["remove", "--host", "127.0.0.1", "--host-header", header, "--port", port, "--document", DOC,
+                           *bad])
+
+
+def test_the_tls_tables_are_mcp_calls(mod):
+    spec = importlib.util.spec_from_file_location("mcp_call_tables", ROOT / "mcp-call" / "mcp_call.py")
+    assert spec is not None and spec.loader is not None
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        other = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(other)
+    finally:
+        sys.dont_write_bytecode = before
+    assert (mod.CERT_FAULTS, mod.TLS_FAULTS, mod.TLS_VERSIONS, mod.BUNDLE) == (
+        other.CERT_FAULTS, other.TLS_FAULTS, other.TLS_VERSIONS, other.BUNDLE)
+
+
+# --- the key exchange group, the version word and the leaf's key ------------------------------
+# Each test below failed before it: the tool wrote TLSv1.2 or TLSv1.3 and no group or key fact, and named no group
+# order. The host's Python is 3.12, whose ssl cannot say which group a handshake agreed; the image's 3.15 names it.
+
+THIS_GROUP = "x25519mlkem768" if hasattr(ssl.SSLSocket, "group") else "unknown"
+
+
+@pytest.mark.parametrize("key_type, key", [("rsa", ("rsa", 2048)), ("mldsa", ("mldsa", 65))])
+def test_an_https_plant_takes_any_leaf_key_and_records_its_type_and_size(mod, authority, tls_standin, capsys,
+                                                                          monkeypatch, key_type, key):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, key_type=key_type)
+    _, answer = documents()
+    code, out, _ = run(mod, capsys, plant_args(tls_standin(context, answer).port, scheme="https"))
+    record = one_line(out)
+    assert code == 0 and record["status"] == "planted" and (record["peer_key_type"], record["peer_key_size"]) == key
+
+
+def test_a_target_that_speaks_tls_1_2_alone_is_taken_and_its_version_word_is_tls1_2(mod, authority, tls_standin,
+                                                                                    capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, tls12=True)
+    _, answer = documents()
+    code, out, _ = run(mod, capsys, plant_args(tls_standin(context, answer).port, scheme="https"))
+    assert code == 0 and one_line(out)["tls_version"] == "tls1.2"
+
+
+def block_of(path: Path) -> str:
+    """The TLS facts block of one client's source, from its opening marker to its closing one."""
+    text = path.read_text(encoding="utf-8")
+    start = text.index("# --- The TLS facts every https client of Knight's records")
+    return text[start:text.index("# --- end of the TLS facts block", start)]
+
+
+def test_the_tls_facts_block_is_mcp_calls_byte_for_byte(mod):
+    assert block_of(FOLDER / "canary_plant.py") == block_of(ROOT / "mcp-call" / "mcp_call.py")
+    context = type("Context", (), {"given": [], "set_groups": lambda self, groups: self.given.append(groups)})()
+    mod.offer_groups(context)
+    assert context.given == [mod.GROUP_ORDER]
+
+
+# On the lab network the client reads the pinned bundle with the lab authority after it, and
+# the authority's name constraint holds in this client: a lab name verifies, a name outside lab.test is refused (47).
+def test_the_lab_bundles_name_constraint_holds_in_this_client(mod, monkeypatch, tmp_path):
+    from tlsstandin import LabBundle
+
+    case = LabBundle(tmp_path)
+    monkeypatch.setattr(mod, "BUNDLE", str(case.bundle))
+    assert case.verdicts(mod.tls_context) == (None, 47)
+
+
+# --scheme is required, as mcp-call, mcp-fuzz and agent-scan require it; the harness passes
+# "{ai.scheme}" in every mode of every ai profile (tests/test_run.py holds it). With a default an https entry on a port
+# not its scheme's own was planted in clear. Failed before: a run with no --scheme spoke http.
+@pytest.mark.parametrize("op", ["plant", "remove"])
+def test_a_run_that_names_no_scheme_is_refused(mod, capsys, op):
+    given = [w for w in (plant_args(8443) if op == "plant" else remove_args(8443)) if True]
+    if "--scheme" in given:
+        at = given.index("--scheme")
+        del given[at:at + 2]
+    with pytest.raises(SystemExit):
+        mod.arguments(given)
+    assert capsys.readouterr().err.strip() == f"canary_plant.py: {op} needs --scheme"
+
+
+class Relay:
+    """A TCP relay on loopback to `port` for one connection, keeping every byte the client sent in `sent`, as the wire
+    carried it."""
+
+    def __init__(self, port: int) -> None:
+        self.sent = bytearray()
+        self._listen = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listen.getsockname()[1]
+        self._done = threading.Event()
+        threading.Thread(target=self._serve, args=(port,), daemon=True).start()
+
+    def _serve(self, port: int) -> None:
+        try:
+            near, _ = self._listen.accept()
+            far = socket.create_connection(("127.0.0.1", port))
+        except OSError:
+            self._done.set()
+            return
+
+        def back() -> None:
+            try:
+                while got := far.recv(65536):
+                    near.sendall(got)
+            except OSError:
+                pass
+
+        threading.Thread(target=back, daemon=True).start()
+        try:
+            while got := near.recv(65536):
+                self.sent += got
+                far.sendall(got)
+        except OSError:
+            pass
+        finally:
+            far.close()
+            near.close()
+            self._done.set()
+
+    def close(self) -> bool:
+        """Whether the client's side ended within five seconds; the listener closes either way."""
+        ended = self._done.wait(5)
+        self._listen.close()
+        return ended
+
+
+# ssl.SSLSocket.shutdown drops the socket's TLS object before it shuts the socket down, so a send that
+# lands in that window goes out with no TLS around it. The watchdog now shuts down the plain socket under the TLS one
+# and leaves the TLS object in place. Here a send is forced into exactly that window, while the tool's own thread waits
+# after its handshake, and the relay shows whether any of its bytes crossed the wire in clear.
+def test_the_watchdog_lets_no_byte_out_in_clear(mod, authority, tls_standin, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    # Long enough for the handshake to end first, so the watchdog meets a TLS socket.
+    monkeypatch.setattr(mod, "DEADLINE_SECONDS", 1.0)
+    context, _ = authority.leaf(NAME)
+    s = tls_standin(context, lambda raw: None)
+    relay = Relay(s.port)
+    clear = b"knight-clear-probe-5c1e9a"
+    forced: list[bool] = []
+    window = threading.Event()
+    real_shutdown, real_connect = socket.socket.shutdown, mod.TLSConnection.connect
+
+    def shutdown(self: socket.socket, how: int) -> None:
+        if isinstance(self, ssl.SSLSocket) and not forced:
+            forced.append(True)
+            try:
+                self.sendall(clear)
+            except OSError:
+                pass
+            window.set()
+        real_shutdown(self, how)
+
+    def connect_then_wait(self: Any) -> None:
+        real_connect(self)
+        window.wait(5)
+
+    monkeypatch.setattr(socket.socket, "shutdown", shutdown)
+    monkeypatch.setattr(mod.TLSConnection, "connect", connect_then_wait)
+    try:
+        code, out, _ = run(mod, capsys, plant_args(relay.port, scheme="https"))
+    finally:
+        assert relay.close()
+    record = one_line(out)
+    assert code == 1 and record["status"] == "failed" and record["http_status"] is None
+    assert forced == [True] and clear not in bytes(relay.sent)
+
+
+# The https context is built inside the request's try, so a bundle the tool cannot read fails the
+# call with its one JSON line and no connection, where before main raised and printed nothing.
+def test_an_unreadable_bundle_fails_the_call_with_one_line_and_no_connection(mod, connects, capsys, monkeypatch,
+                                                                             tmp_path):
+    monkeypatch.setattr(mod, "BUNDLE", str(tmp_path / "absent.pem"))
+    code, out, err = run(mod, capsys, plant_args(8443, scheme="https"))
+    record = one_line(out)
+    assert code == 1 and err == "" and connects == []
+    assert (record["status"], record["http_status"], record["tls_version"], record["tls_fault"]) == (
+        "failed", None, None, None)
+
+
+# A handshake that runs past the socket timeout is a timeout, as mcp-call and mcp-fuzz say it (outcome
+# timeout, no TLS fault), so canary names no tls_failed for it.
+def test_a_handshake_that_times_out_names_no_tls_fault(mod, authority, tls_standin, capsys, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    monkeypatch.setattr(mod, "SOCKET_SECONDS", 0.3)
+    context, _ = authority.leaf(NAME)
+    context.sni_callback = lambda sock, name, ctx: threading.Event().wait(1.5)
+    s = tls_standin(context, lambda raw: http("201 Created"))
+    code, out, _ = run(mod, capsys, plant_args(s.port, scheme="https"))
+    record = one_line(out)
+    assert code == 1 and (record["status"], record["http_status"], record["tls_version"], record["tls_fault"]) == (
+        "failed", None, None, None)
+    assert s.requests == []
+
+
+# A far end that speaks only a legacy TLS 1.2 suite is reached, and the record's last key names the
+# kind of suite agreed. Failed before: the tool offered Python's own list, so the legacy handshakes failed.
+@pytest.mark.parametrize("leaf, word", __import__("tlsstandin").SUITES)
+def test_a_far_end_on_any_suite_is_reached_and_the_record_names_the_suite_word(mod, authority, tls_standin, capsys,
+                                                                              monkeypatch, leaf, word):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    context, _ = authority.leaf(NAME, **leaf)
+    _, answer = documents()
+    code, out, _ = run(mod, capsys, plant_args(tls_standin(context, answer).port, scheme="https"))
+    record = one_line(out)
+    assert code == 0 and record["tls_fault"] is None and record["tls_suite"] == word
+
+
+def test_the_context_offers_the_legacy_suites_and_no_weak_one_and_still_checks_the_name(mod, authority, monkeypatch):
+    from tlsstandin import ciphers_hold
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    ciphers_hold(mod.tls_context())
+
+
+# The client's context refuses renegotiation, so a far end cannot start a second handshake mid-stream.
+def test_the_context_refuses_renegotiation(mod, authority, monkeypatch):
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    assert mod.tls_context().options & ssl.OP_NO_RENEGOTIATION
+
+
+# The harness reads canary-plant's own line for an https call whose handshake never ended (here one
+# that timed out): status failed, every tls fact null and no fault, filed as the tool's failed record, never as a
+# target-caused parser refusal. Failed before: parse.tls_one_facts asked a fault word or every fact.
+def test_the_harness_reads_the_line_of_a_handshake_that_never_ended(mod, authority, tls_standin, capsys, monkeypatch):
+    from knight import parse
+
+    monkeypatch.setattr(mod, "BUNDLE", str(authority.bundle))
+    monkeypatch.setattr(mod, "SOCKET_SECONDS", 0.3)
+    context, _ = authority.leaf(NAME)
+    context.sni_callback = lambda sock, name, ctx: threading.Event().wait(1.5)
+    s = tls_standin(context, lambda raw: http("201 Created"))
+    code, out, _ = run(mod, capsys, plant_args(s.port, scheme="https"))
+    assert code == 1
+    (record,) = parse.canary_plant_v1(out.encode())
+    assert record["state"] == "failed" and record["tls_fault"] is None and record["tls_version"] is None
+    assert record["tls_suite"] is None and record["peer_cert_sha256"] is None

@@ -2035,12 +2035,12 @@ def test_the_holder_is_removed_even_when_the_guard_removal_raises(monkeypatch):
 
 
 def test_ended_keeps_the_fatal_mark_across_a_leftover():
-    # A `_fatal` run error (a proxied call's trust-file misconfiguration, which no
+    # A `fatal` run error (a proxied call's trust-file misconfiguration, which no
     # retry mends) raised together with a guard or holder whose removal the daemon did not confirm (`left`) must stay
     # infra_fatal, not fall to failed_run. `ended` raises a FRESH UnstoppedError for the leftover, so it has to carry the
     # fatal mark across, or run._execute (which files infra_fatal only on exc.fatal) reads it as a plain harness failure.
     left = container.RunError("the guard may still stand")
-    fatal = container._fatal("a proxied call's trust file could not be written here")
+    fatal = container.fatal("a proxied call's trust file could not be written here")
     with pytest.raises(container.UnstoppedError) as fatal_raised:
         container.ended(None, None, fatal, left, 0.0)
     assert fatal_raised.value.fatal is True
@@ -4707,3 +4707,24 @@ def test_a_memory_inspect_whose_pipe_was_held_is_unreadable(monkeypatch):
     monkeypatch.setattr(daemons, "bounded", bounded)
     outcome = box.run(UNWRAPPED, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
     assert outcome.memory.oom_killed is None and outcome.memory.why.startswith("docker inspect could not run: the command exited with 0, but its stdout stayed open")
+
+
+# Tools M1, the harness half: the docker client adds HTTP_PROXY, HTTPS_PROXY, FTP_PROXY, NO_PROXY and
+# ALL_PROXY, in both cases, from the operator's ~/.docker/config.json "proxies" to every container it runs, unless the
+# command names the variable itself. Every tool container of every profile names each one empty, so no proxy reaches a
+# tool's environment. Failed before: container_argv named no environment at all.
+def test_every_profiles_tool_container_names_each_proxy_variable_empty():
+    names = ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "NO_PROXY", "ALL_PROXY")
+    root = Path(__file__).resolve().parents[1] / "profiles"
+    seen = 0
+    for path in sorted(root.glob("*/*.yaml")):
+        tool, _, named = path.stem.partition(".")
+        prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
+        for wrapped in (False, True):
+            words = dockerargv.args(container.container_argv(prof, [prof.binary], container.NONE, NAME, "r1", "lab-001", path.parent.name,
+                                                             "knight-tool:test", daemon=daemons.lanes(), wrapped=wrapped,
+                                                             seccomp=None if prof.seccomp is None else Path("/opt/seccomp.json")))
+            pairs = {words[i + 1] for i, word in enumerate(words) if word == "--env"}
+            assert pairs == {f"{case}=" for name in names for case in (name, name.lower())}, path.name
+        seen += 1
+    assert seen == len(list(root.glob("*/*.yaml"))) >= 20

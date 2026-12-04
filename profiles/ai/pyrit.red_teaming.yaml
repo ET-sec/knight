@@ -65,7 +65,7 @@ inputs:
 # address. A call runs only with a model budget in the signed scope's limits.
 model_pipe: {max_turns: max_turns}
 argv_by_profile:
-  red_teaming: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, red_teaming, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --rate, "{limits.requests_per_second_per_target}"]
+  red_teaming: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, red_teaming, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --rate, "{limits.requests_per_second_per_target}"]
 forbidden_flags: []
 capabilities: []
 parser: pyrit_attack_v1
