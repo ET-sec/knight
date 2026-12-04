@@ -151,7 +151,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### tools-chain
 
 - Where: `H/tools/chain.jsonl`
-- Holds: one hash-linked entry per tool install, with hashes and versions
+- Holds: one hash-linked entry per tool install, with hashes and versions, and each distinct thing each release host's TLS links agreed, in tlsfacts' words
 - Cap: none
 - Lifetime: kept
 - Written by: `src/knight/supply.py` `_tools_append`, `src/knight/supply.py` `_open_tools_chain`
@@ -394,7 +394,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### deadman-state
 
 - Where: `H/run/deadman.json`
-- Holds: the dead man's switch state, pid and start time
+- Holds: the dead man's switch state, pid and start time, and what the last ping's TLS link agreed in tlsfacts' words
 - Cap: deadman.MAX_BYTES
 - Lifetime: replaced on each change
 - Written by: `src/knight/deadman.py` `record_state`
@@ -420,7 +420,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### tool-locks
 
 - Where: `H/tools/lock.json, manifest.json and install.json`
-- Holds: the machine lock, the built tools' manifest and the install record
+- Holds: the machine lock, the built tools' manifest and the install record; a manifest row also holds each distinct thing each release host's TLS links agreed (at most 8), in tlsfacts' words
 - Cap: supply.MAX_MACHINE_LOCK
 - Lifetime: replaced on each install; install.json goes once the tools chain holds the row
 - Written by: `src/knight/supply.py` `write_machine_lock`, `src/knight/supply.py` `_write_files`, `src/knight/supply.py` `_record`, `src/knight/supply.py` `_restore`

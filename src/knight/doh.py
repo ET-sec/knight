@@ -45,8 +45,11 @@ asks the resolver to withhold the client's subnet. Only the harness calls
 this module; the policy gate has no network.
 
 `https` trusts the certificate authorities in the bundle Knight pins
-(`trust.context`), never the machine's store, so `SSL_CERT_FILE` and
-`SSL_CERT_DIR` cannot add one (07 NET-03, threat T-102).
+(`trust.context`, TLS 1.2 or later), never the machine's store, so
+`SSL_CERT_FILE` and `SSL_CERT_DIR` cannot add one (07 NET-03, threat T-102).
+`https_resolver` is the same for a resolver Knight ships, with TLS 1.3
+(`trust.chosen_context`); the caller chooses it (authorize.Prover, from the
+pinned list it reads once), and no request reads that list.
 
 `https_at` sends one request the same way to one address, never resolving
 the name it asks for: it connects to the address, and the TLS handshake (the
@@ -181,8 +184,10 @@ class _Dialled(_Tracked):
 
 
 class _TrackedHTTPS(urllib.request.HTTPSHandler):
-    def __init__(self, holder: dict[str, Any], address: str | None = None) -> None:
-        super().__init__(context=trust.context(CA_FILE))
+    def __init__(self, holder: dict[str, Any], address: str | None = None, chosen: bool = False) -> None:
+        # A resolver Knight ships is a host it chooses, so it needs TLS 1.3 (trust.chosen_context); every other far end
+        # (an RDAP server, the owner's server at https_at) keeps TLS 1.2 or later.
+        super().__init__(context=trust.chosen_context(CA_FILE) if chosen else trust.context(CA_FILE))
         self._holder = holder
         self._address = address
 
@@ -194,11 +199,12 @@ class _TrackedHTTPS(urllib.request.HTTPSHandler):
         return self.do_open(connection, req, context=self._context)
 
 
-def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, holder: dict[str, Any], address: str | None = None) -> tuple[int, dict[str, str], bytes]:
+def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, holder: dict[str, Any], address: str | None = None,
+             chosen: bool = False) -> tuple[int, dict[str, str], bytes]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST" if body is not None else "GET")
     # An empty ProxyHandler: a proxy named in the environment would carry every resolver, proof and registry request
     # through a host Knight never chose.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _TrackedHTTPS(holder, address))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _TrackedHTTPS(holder, address, chosen))
     if address is not None:
         url = f"{url} from {address}"
     try:
@@ -229,6 +235,14 @@ def https(url: str, body: bytes | None = None, headers: dict[str, str] | None = 
     if not url.startswith("https://"):
         raise DnsError(f"{url} is not an HTTPS address")
     return _bounded(url, lambda holder: _request(url, body, headers or {}, limit, holder))
+
+
+def https_resolver(url: str, body: bytes | None = None, headers: dict[str, str] | None = None, limit: int = DOH_LIMIT) -> tuple[int, dict[str, str], bytes]:
+    """`https` for a resolver Knight ships, a host it chooses: TLS 1.3 alone (trust.chosen_context). The caller
+    (authorize.Prover) chooses it for a URL in the pinned list it read once; this reads no file."""
+    if not url.startswith("https://"):
+        raise DnsError(f"{url} is not an HTTPS address")
+    return _bounded(url, lambda holder: _request(url, body, headers or {}, limit, holder, chosen=True))
 
 
 def https_at(address: str, name: str, path: str, headers: dict[str, str] | None = None, limit: int = DOH_LIMIT, port: int = HTTPS_PORT) -> tuple[int, dict[str, str], bytes]:

@@ -22,8 +22,11 @@ One small program, four roles, picked by the first argument:
   and a replay after it does not. It prints one `REQUEST flip <method>
   <path>` line for each request it reads.
 - `tls`: tls.lab.test, the lab's TLS responder for Knight's egress proxy.
-  It answers HTTPS on 443 under the lab certificate and prints
-  one `REQUEST tls <method> <path>` line for each request it reads.
+  It answers HTTPS on 443 under the lab certificate, TLS 1.3
+  alone, and prints one `REQUEST tls <port> <method> <path>` line for each request
+  it reads. It also answers on 8443, a listener kept deliberately old: TLS
+  1.2 alone with one classical group (P-256), so a test can show what Knight
+  records about a target that offers nothing better.
 - `tls-pair`: a one-shot filler. `knight lab up --tls` makes a fresh
   certificate and key and pipes both to it on stdin; it writes them owner
   only into the lab's tls volume and exits. The responder mounts that volume
@@ -167,6 +170,10 @@ TLS_DIR = "/run/tls"
 TLS_CERT_PATH = f"{TLS_DIR}/cert.pem"
 TLS_KEY_PATH = f"{TLS_DIR}/key.pem"
 TLS_PORT = 443
+# The one listener kept deliberately old (the post-quantum floor): TLS 1.2 alone, with one classical key
+# exchange group, on its own port of the same host. TLS 1.2 has no post-quantum group at all.
+OLD_TLS_PORT = 8443
+OLD_TLS_GROUP = "prime256v1"
 # A P-256 certificate and its key are well under 2 KiB together; anything near this is not a lab pair.
 PAIR_MAX = 16384
 def pem_marks(label: str) -> tuple[bytes, bytes]:
@@ -198,15 +205,22 @@ def write_pair(data: bytes, folder: str) -> None:
         os.replace(part, path)
 
 
-def tls_context(folder: str) -> ssl.SSLContext:
+def tls_context(folder: str, old: bool = False) -> ssl.SSLContext:
+    """The responder's context: TLS 1.3 alone, or with `old` the deliberately old listener's, TLS 1.2 alone and
+    OLD_TLS_GROUP its one key exchange group."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if old:
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ecdh_curve(OLD_TLS_GROUP)
+    else:
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(os.path.join(folder, "cert.pem"), os.path.join(folder, "key.pem"))
     return context
 
 
 ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair")
-# The ports each role serves HTTP on; the sink answers on every port it listens on. The tls role serves 443 under TLS.
+# The ports each role serves HTTP on; the sink answers on every port it listens on. The tls role serves 443 under TLS,
+# and OLD_TLS_PORT under the old listener's TLS.
 WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,), "tls": (TLS_PORT,)}
 # nmap 7.993's top 100 TCP ports (`--top-ports 100`, unchanged since 7.98; 7.993 ships 7.992's nmap-services as it
 # was), plus the ports the lure advertises.
@@ -262,7 +276,10 @@ def http_handler(role: str, port: int):
         if role in ("flip", "tls"):
             # Method and path as sent, with anything unprintable replaced, so the live test can count what reached it.
             shown = [("".join(c if c.isprintable() else "?" for c in x))[:200] for x in (parts[0], parts[1] if len(parts) > 1 else "")]
-            print(f"REQUEST {role} {shown[0]} {shown[1]}", flush=True)
+            # The tls role names its listener's port too (443, or the old listener's OLD_TLS_PORT), so a count of one
+            # listener's lines is never met by the other's.
+            said = f"{role} {port}" if role == "tls" else role
+            print(f"REQUEST {said} {shown[0]} {shown[1]}", flush=True)
         if flip is not None:
             status, ctype, body, extra = flip.reply(path)
         else:
@@ -301,6 +318,8 @@ async def main(role: str) -> None:
     servers = []
     if role == "tls":
         servers.append(await asyncio.start_server(http_handler(role, TLS_PORT), "0.0.0.0", TLS_PORT, ssl=tls_context(TLS_DIR)))
+        servers.append(await asyncio.start_server(http_handler(role, OLD_TLS_PORT), "0.0.0.0", OLD_TLS_PORT,
+                                                  ssl=tls_context(TLS_DIR, old=True)))
         print(f"{role} listening", flush=True)
         await asyncio.gather(*(s.serve_forever() for s in servers))
         return

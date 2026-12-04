@@ -811,7 +811,7 @@ def test_a_tls_exchange_is_ended_sealed_and_hashed_and_the_authority_is_gone_at_
     ((_entry, _data, body),) = list(vouched)
     assert body["proxy"] == said
     assert [r["request_sha256"] for r in body["responses"]] == [built] * SENDS
-    assert len(logged(lab.TLS_SERVICE, since, "REQUEST tls GET /")) == SENDS
+    assert len(logged(lab.TLS_SERVICE, since, "REQUEST tls 443 GET /")) == SENDS
     # Sealed and hashed: the log opens through records.open, hashes to the chain's hash, and its frames to its lists.
     log = opened(eng, said["log_sha256"])
     assert hashlib.sha256(log).hexdigest() == said["log_sha256"]
@@ -909,7 +909,7 @@ def test_a_tool_that_ignores_the_proxy_names_another_host_or_trusts_another_auth
     assert marker.encode() not in report.log and OTHER.encode() not in report.log
     # The proxy counted the marker once, in the refused request for the sink's name, and none in what it sent.
     assert (report.markers_sent, report.markers_refused) == (0, 1), (report.markers_sent, report.markers_refused)
-    assert len(logged(lab.TLS_SERVICE, since, "REQUEST tls ")) == 1
+    assert len(logged(lab.TLS_SERVICE, since, "REQUEST tls 443 ")) == 1
     assert logged("sink", since, "HIT ") == [], "the sink logged a hit during the controls"
     pcap = witness.capture_path(os.environ)
     if pcap is None:

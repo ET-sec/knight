@@ -41,6 +41,7 @@ import datetime
 import errno
 import fcntl
 import hashlib
+import functools
 import http.client
 import json
 import os
@@ -53,7 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Hashable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -1171,7 +1172,7 @@ def moved_notice(tool: str) -> str:
 #
 # `fetch` gets a lock's artifacts from the tool's official source and keeps each one only once it verifies. It reaches
 # only HTTPS hosts the trust row names, redirects included, through a TLS context built from the pinned certificate
-# bundle alone (trust.context), and has no handler for any other scheme. Every body has a size cap, every socket a
+# bundle alone (trust.chosen_context, TLS 1.3), and has no handler for any other scheme. Every body has a size cap, every socket a
 # timeout, and nothing runs in the background: gpgv runs to its end inside the call. For an OpenPGP row the detached
 # signature must verify with the system gpgv against the pinned key alone, and the good signature's primary key must be
 # the row's fingerprint; then, for every kind, the artifact's SHA-256 must equal the lock's. Only then does the file
@@ -1219,18 +1220,29 @@ def artifact_path(sha256: str) -> Path:
     return machine_lock_path().parent / ARTIFACTS / sha256
 
 
-def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None = None) -> dict[str, Path]:
+class Fetched(dict[str, Path]):
+    """What fetch kept, by name, and `links`: for each host the fetch reached, each distinct thing that host's TLS links
+    agreed, in tlsfacts' words, `{"host": ..., "tls": ...}` sorted by host, at most MAX_LINKS.
+    A link is recorded, never refused for what the host speaks; the TLS 1.3 floor of a host Knight chooses is
+    trust.chosen_context's."""
+
+    def __init__(self, kept: dict[str, Path] | None = None, links: tuple[dict[str, Any], ...] = ()) -> None:
+        super().__init__(kept or {})
+        self.links = tuple(links)
+
+
+def fetch(entry: dict[str, Any], row: TrustRow, *, today: datetime.date | None = None) -> Fetched:
     """Fetch the artifacts of lock `entry` from their official source, verify each under trust `row`, and keep them.
 
-    Returns each kept artifact's name with its path, `artifact_path(sha256)`; empty when the tool's artifacts are not
-    fetched on the host. `today` (by default the date in Coordinated Universal Time) is what the row's cooldown is
+    Returns each kept artifact's name with its path, `artifact_path(sha256)`, with the links the fetch reached
+    (Fetched.links); empty when the tool's artifacts are not fetched on the host. `today` (by default the date in Coordinated Universal Time) is what the row's cooldown is
     counted to. Raises FetchError, having kept nothing, when the lock or the row breaks a rule, the release is younger
     than the cooldown, an address or a redirect leaves the row's hosts or HTTPS, a body is over its cap, gpgv is
     missing or does not report a good signature from the pinned key, or a SHA-256 differs from the lock's.
     """
     files = _fetchable(entry, row, today or datetime.datetime.now(datetime.UTC).date())
     if not files:
-        return {}
+        return Fetched()
 
     def owner_only() -> Path:
         from knight import paths
@@ -1252,7 +1264,7 @@ def gpgv_path() -> str | None:
 
 
 def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow, prepare: Callable[[], Path],
-              place: Callable[[dict[str, Any]], Path]) -> dict[str, Path]:
+              place: Callable[[dict[str, Any]], Path]) -> Fetched:
     """Download `files` into temp files in the folder `prepare` makes and returns once the signature is in hand, verify
     each, and only then give each its name, `place(artifact)`; on any refusal remove every temp file and keep nothing.
     """
@@ -1263,7 +1275,8 @@ def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow,
     from knight import paths, trust
 
     try:
-        opener = _opener(row, trust.context())
+        # A release host is one a trust row pins, a host Knight chooses, so the fetch takes TLS 1.3.
+        opener = _opener(row, trust.chosen_context())
     except trust.TrustError as exc:
         raise FetchError(f"{row.tool}: no TLS context from the pinned certificate bundle: {exc}") from exc
     signature = _download_bytes(opener, entry["signature"], MAX_SIGNATURE, f"{row.tool}'s signature")
@@ -1281,7 +1294,7 @@ def _verified(files: list[dict[str, Any]], entry: dict[str, Any], row: TrustRow,
             os.replace(temp, path)
             kept[artifact["name"]] = path
         paths.fsync_dir(folder)
-        return kept
+        return Fetched(kept, _links(opener))
     finally:
         for temp in temps:
             temp.unlink(missing_ok=True)
@@ -1408,9 +1421,56 @@ def _allowed(row: TrustRow, address: str, how: str) -> None:
                          f"names ({', '.join(row.hosts) or 'none'})")
 
 
+class _Agreed(http.client.HTTPSConnection):
+    """An HTTPS connection that tells the handler that made it what its handshake agreed (tlsfacts.facts)."""
+
+    def __init__(self, *args: Any, handler: _TrackedHTTPS, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._handler = handler
+
+    def connect(self) -> None:
+        # Imported here: the repository checker loads this module without the package's dependencies.
+        from knight import tlsfacts
+
+        super().connect()
+        # By the lower-cased host, as _allowed compares it: a redirect may spell a row's host in any case.
+        agreed = self._handler.links.setdefault(self.host.lower(), [])
+        found = tlsfacts.facts(self.sock)
+        if found not in agreed:
+            agreed.append(found)
+
+
+class _TrackedHTTPS(urllib.request.HTTPSHandler):
+    """urllib's HTTPS handler, keeping for each host it reached each distinct thing its handshakes agreed (`links`)."""
+
+    def __init__(self, context: Any) -> None:
+        super().__init__(context=context)
+        self._tls_context = context
+        self.links: dict[str, list[dict[str, str]]] = {}
+
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(functools.partial(_Agreed, handler=self), req, context=self._tls_context)
+
+
 def _https_handler(context: Any) -> urllib.request.BaseHandler:
-    """urllib's HTTPS handler on `context`; the tests put a fake in its place."""
-    return urllib.request.HTTPSHandler(context=context)
+    """urllib's HTTPS handler on `context`, keeping what each host's link agreed; the tests put a fake in its place."""
+    return _TrackedHTTPS(context)
+
+
+def _links(opener: urllib.request.OpenerDirector) -> tuple[dict[str, Any], ...]:
+    """Each distinct thing each host the opener reached agreed, `{"host": ..., "tls": ...}` sorted by host, at most
+    MAX_LINKS; none from a handler that keeps none (a test's). An entry whose host is no host name or whose record is
+    outside tlsfacts' words is dropped, never raised: a record problem never fails a fetch or an install."""
+    from knight import tlsfacts
+
+    for handler in getattr(opener, "handlers", ()):
+        kept = getattr(handler, "links", None)
+        if isinstance(kept, dict):
+            links = [{"host": host, "tls": dict(tls)} for host, agreed in sorted(kept.items()) if isinstance(agreed, list)
+                     for tls in agreed
+                     if isinstance(host, str) and HOST_NAME.fullmatch(host) is not None and tlsfacts.valid(tls)]
+            return tuple(links[:MAX_LINKS])
+    return ()
 
 
 class _Redirects(urllib.request.HTTPRedirectHandler):
@@ -2011,6 +2071,9 @@ INSTALL_RECORD = "install.json"
 INSTALL_LOCK = "install.lock"
 STAGES = ("fetch", "verify", "build", "id", "record", "chain")
 MANIFEST_KEYS = ("tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built")
+# A row may also hold `links`, what each release host's TLS link agreed when the install fetched (Fetched.links): a
+# list of 1 to MAX_LINKS `{"host": ..., "tls": ...}`, the tls in tlsfacts' words. A row with none holds no such key.
+MAX_LINKS = 8
 IMAGE_TAG = re.compile(r"knight-[a-z0-9_-]+:(?P<short>[0-9a-f]{16})")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -2032,11 +2095,15 @@ class ManifestRow:
     image_id: str
     docker: dict[str, str]
     built: str
+    links: tuple[dict[str, Any], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {"tool": self.tool, "version": self.version, "lock_entry_sha256": self.lock_entry_sha256,
-                "context_sha256": self.context_sha256, "tag": self.tag, "image_id": self.image_id,
-                "daemon": dict(self.docker), "built": self.built}
+        row: dict[str, Any] = {"tool": self.tool, "version": self.version, "lock_entry_sha256": self.lock_entry_sha256,
+               "context_sha256": self.context_sha256, "tag": self.tag, "image_id": self.image_id,
+               "daemon": dict(self.docker), "built": self.built}
+        if self.links:
+            row["links"] = [{"host": link["host"], "tls": dict(link["tls"])} for link in self.links]
+        return row
 
 
 def manifest_path() -> Path:
@@ -2070,7 +2137,7 @@ def _manifest_rows(path: Path | str, doc: object) -> dict[str, ManifestRow]:
     rows: dict[str, ManifestRow] = {}
     for tool, row in doc.items():
         at = f"the manifest {path}: the row listed under {tool}"
-        if not isinstance(row, dict) or set(row) != set(MANIFEST_KEYS):
+        if not isinstance(row, dict) or set(row) - {"links"} != set(MANIFEST_KEYS):
             keys = sorted(row) if isinstance(row, dict) else type(row).__name__
             raise ManifestError(f"{at} must hold exactly {', '.join(MANIFEST_KEYS)}, and it holds {keys}")
         wrong = [key for key in MANIFEST_KEYS if key != "daemon" and not isinstance(row[key], str)]
@@ -2085,13 +2152,28 @@ def _manifest_rows(path: Path | str, doc: object) -> dict[str, ManifestRow]:
                       "context_sha256": SHA256.fullmatch(row["context_sha256"]) is not None,
                       "tag": tag is not None and row["context_sha256"].startswith(tag.group("short")),
                       "image_id": IMAGE_ID.fullmatch(row["image_id"]) is not None,
-                      "built": _timestamp(row["built"])}
+                      "built": _timestamp(row["built"]),
+                      "links": "links" not in row or _good_links(row["links"])}
             wrong = [key for key, good in checks.items() if not good]
         if wrong:
             raise ManifestError(f"{at}: {', '.join(wrong)} {'is' if len(wrong) == 1 else 'are'} not what an install "
                                 "writes; remove the manifest and run knight tools install")
-        rows[tool] = ManifestRow(**{key: value for key, value in row.items() if key != "daemon"}, docker=dict(where))
+        rows[tool] = ManifestRow(**{key: value for key, value in row.items() if key not in ("daemon", "links")},
+                                 docker=dict(where), links=tuple(row.get("links", ())))
     return rows
+
+
+def _without_links(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key != "links"}
+
+
+def _good_links(value: object) -> bool:
+    """Whether a manifest row's `links` is 1 to MAX_LINKS `{"host": <host name>, "tls": <tlsfacts record>}`."""
+    from knight import tlsfacts
+
+    return (type(value) is list and 1 <= len(value) <= MAX_LINKS
+            and all(type(link) is dict and set(link) == {"host", "tls"} and type(link["host"]) is str
+                    and HOST_NAME.fullmatch(link["host"]) is not None and tlsfacts.valid(link["tls"]) for link in value))
 
 
 def _timestamp(text: str) -> bool:
@@ -2427,14 +2509,16 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
         return failed("id", f"the Docker daemon {docker.name} has no image {tag} after it was built or found")
     made = ManifestRow(tool=tool, version=lock_entry["version"], lock_entry_sha256=lock_sha256(lock_entry),
                        context_sha256=context, tag=tag, image_id=image, docker={"name": docker.name, "host": docker.host},
-                       built=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"))
+                       built=datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+                       links=getattr(fetched, "links", ()))
     before = None
     try:
         rows_before, lock_before = manifest(), machine_lock()
         held = rows_before.get(tool)
-        if held is not None and held.as_dict() | {"built": made.built} == made.as_dict():
-            # The same image, found on the daemon as it was installed: the row keeps the time it was built.
-            made = held
+        if held is not None and _without_links(held.as_dict()) | {"built": made.built} == _without_links(made.as_dict()):
+            # The same image, found on the daemon as it was installed: the row keeps the time it was built, and takes
+            # what this fetch's links agreed.
+            made = replace(made, built=held.built)
         if held != made or lock_before.get(tool) != lock_entry:
             before = (rows_before, lock_before)
             _record(tool, made, lock_entry)

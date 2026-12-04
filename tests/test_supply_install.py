@@ -1254,3 +1254,92 @@ def test_no_run_credential_an_earlier_test_made_reaches_this_module():
     # tests/test_credential.py and the run tests leave their credentials in credential._ISSUED
     # for the rest of the worker, and the autouse fixture keeps them out of every test here.
     assert credential.issued_here() == []
+
+
+# --- The manifest row keeps what each release host's link agreed ----------
+
+LINK = {"host": "nmap.org", "tls": {"version": "tls1.3", "group": "unknown", "key": "rsa"}}
+
+
+def test_an_install_keeps_its_fetch_links_in_the_manifest_row_and_its_chain_entry(repo, store, monkeypatch):
+    # Failing before R3: the manifest row had no place for them. A row with none (a tool built from its folder alone,
+    # or a fetch that kept none) holds no links key, so the rows of every install before this read as they were.
+    kept = keep()
+
+    def fetch(entry, row, today=None):
+        got = kept(entry, row, today=today)
+        return supply.Fetched(got, links=(LINK,)) if row.tool == "nmap" else got
+
+    monkeypatch.setattr(supply, "fetch", fetch)
+    found = install(repo)
+    assert found["nmap"]["status"] == "installed", found
+    rows = supply.manifest()
+    assert rows["nmap"].links == (LINK,) and rows["nmap"].as_dict()["links"] == [LINK]
+    assert all("links" not in r.as_dict() for tool, r in rows.items() if tool != "nmap")
+    nmap = [e for e in install_entries() if e["data"]["tool"] == "nmap"][-1]
+    assert nmap["data"]["links"] == [LINK]
+
+
+@pytest.mark.parametrize("links", [[], [{"host": "nmap.org"}], [{"host": "nmap.org", "tls": {"version": "tls1.4", "group": "unknown", "key": "rsa"}}],
+                                   [{"host": "Not A Host", "tls": LINK["tls"]}], [{"host": "nmap.org", "tls": LINK["tls"], "x": 1}],
+                                   [LINK] * 9, "nmap.org", None])
+def test_a_manifest_row_whose_links_are_outside_the_words_is_refused(repo, store, links):
+    found = install(repo)
+    assert found["nmap"]["status"] == "installed", found
+    path = supply.manifest_path()
+    doc = json.loads(path.read_text())
+    doc["nmap"]["links"] = links
+    paths.replace_private(path, json.dumps(doc).encode())
+    with pytest.raises(supply.ManifestError, match="links"):
+        supply.manifest()
+    doc["nmap"]["links"] = [LINK]
+    paths.replace_private(path, json.dumps(doc).encode())
+    assert supply.manifest()["nmap"].links == (LINK,)
+
+
+def test_a_mixed_case_redirect_through_the_real_handler_still_installs(repo, store, monkeypatch, tmp_path):
+    # A redirect to a mixed-case spelling of a row host passed _allowed, which compares the
+    # lower-cased host, and then the link was kept under the mixed-case name, which the manifest refuses, so a verified
+    # fetch failed the install at its record. The real tracked handler and the real fetch run here, through
+    # _install_one; the signature check stands in, since this test is about the record.
+    from test_supply_fetch import ReleaseHosts
+
+    monkeypatch.setattr(supply, "fetch", REAL_FETCH)
+    monkeypatch.setattr(supply, "gpgv_path", lambda: "/bin/true")
+    monkeypatch.setattr(supply, "verify_openpgp", lambda signature, path, row: None)
+    routes = {"/dist/sigs/nmap-7.993.tar.bz2.asc": (200, {}, b"a signature"),
+              "/dist/nmap-7.993.tar.bz2": (302, {"Location": "https://NMAP.Org/dist/real.tar.bz2"}, b""),
+              "/dist/real.tar.bz2": (200, {}, BODY)}
+    hosts = ReleaseHosts(tmp_path / "tls", monkeypatch, ("nmap.org",), routes)
+    try:
+        found = install(repo)
+    finally:
+        hosts.close()
+    assert found["nmap"]["status"] == "installed", found["nmap"]
+    (link,) = supply.manifest()["nmap"].links
+    assert link["host"] == "nmap.org" and link["tls"]["version"] == "tls1.3"
+
+
+def test_a_reinstall_of_the_same_image_keeps_its_build_time_and_takes_the_new_links(repo, store, monkeypatch):
+    # The held row and the new one were compared links and all, so a reinstall whose links
+    # differed (every first reinstall over an older row, which holds none) wrote the time of a build that did
+    # not happen. Compared with the links left out, the held build time stays and the new links are taken.
+    import time
+
+    kept = keep()
+    other = {"host": "nmap.org", "tls": {"version": "tls1.3", "group": "hybrid", "key": "rsa", "group_name": "X25519MLKEM768"}}
+    links = [(LINK,)]
+
+    def fetch(entry, row, today=None):
+        got = kept(entry, row, today=today)
+        return supply.Fetched(got, links=links[0]) if row.tool == "nmap" else got
+
+    monkeypatch.setattr(supply, "fetch", fetch)
+    assert install(repo)["nmap"]["status"] == "installed"
+    first = supply.manifest()["nmap"]
+    time.sleep(1.1)
+    links[0] = (other,)
+    assert install(repo)["nmap"]["status"] == "installed"
+    second = supply.manifest()["nmap"]
+    assert second.built == first.built and second.links == (other,)
+    assert second.image_id == first.image_id

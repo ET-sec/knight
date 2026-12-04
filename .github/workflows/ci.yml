@@ -213,6 +213,8 @@ jobs:
           tests/test_paths_volatile.py
           tests/test_plan_caps.py
           tests/test_plan_v2.py
+          tests/test_pqfloor.py
+          tests/test_pqruntime.py
           tests/test_pump.py
           tests/test_queue_rows.py
           tests/test_queuestore.py
@@ -223,6 +225,8 @@ jobs:
           tests/test_seccomp.py
           tests/test_semgrep.py
           tests/test_semgrep_timeout.py
+          tests/test_signer.py
+          tests/test_tlsfacts.py
           tests/test_tool_attach_edges.py
           tests/test_vm_wrappers.py
           tests/test_workflow_guard.py
@@ -354,6 +358,7 @@ jobs:
           tests/property/test_decide_properties.py
           tests/test_advisor.py
           tests/test_agent_probe.py
+          tests/test_allowances.py
           tests/test_anchor.py
           tests/test_assistant.py
           tests/test_callback.py

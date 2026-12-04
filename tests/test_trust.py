@@ -29,6 +29,59 @@ def test_the_context_needs_tls_1_2_a_checked_certificate_and_the_host_name_with_
     _settings(trust.context(cafile=trust.folder() / trust.CA_BUNDLE))
 
 
+def test_the_chosen_context_needs_tls_1_3_and_the_rest_of_the_settings():
+    # Failed before: one context, TLS 1.2 or later, served every
+    # host. The hosts Knight chooses (the resolvers it ships, the release hosts its trust rows pin) get TLS 1.3; the
+    # 1.2 context stays for the far ends Knight does not choose (RDAP, the well-known file, the dead man's switch).
+    for ctx in (trust.chosen_context(), trust.chosen_context(cafile=trust.folder() / trust.CA_BUNDLE)):
+        assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
+        assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname is True
+    assert len(trust.chosen_context().get_ca_certs()) == len(trust.context().get_ca_certs()) > 100
+
+
+def test_the_resolvers_knight_chooses_are_the_pinned_list():
+    # One parser of resolvers.toml, in the file's order; authorize.shipped_resolvers reads it through this.
+    from knight import authorize
+
+    assert trust.resolver_urls() == ("https://cloudflare-dns.com/dns-query", "https://dns.google/dns-query")
+    assert authorize.shipped_resolvers() == list(trust.resolver_urls(authorize.data_dir()))
+
+
+def test_shipped_resolvers_is_read_through_the_one_parser(monkeypatch):
+    # Failed before: authorize parsed resolvers.toml with a parser of its own, which could drift from trust's.
+    from knight import authorize
+
+    monkeypatch.setattr(trust, "resolver_urls", lambda where=None: ("https://one.test/dns-query",))
+    assert authorize.shipped_resolvers() == ["https://one.test/dns-query"]
+
+
+class _NoTls13:
+    """A context of a runtime whose TLS library lacks TLS 1.3: asking for it as the floor raises ValueError. A proxy
+    over a real context, handed to trust.py alone through a copy of its ssl module: patching ssl.SSLContext itself
+    would break the ssl module's own properties, which look that name up."""
+
+    def __init__(self, protocol):
+        object.__setattr__(self, "_real", ssl.SSLContext(protocol))
+
+    def __setattr__(self, name, value):
+        if name == "minimum_version" and value == ssl.TLSVersion.TLSv1_3:
+            raise ValueError("unsupported protocol version")
+        setattr(self._real, name, value)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_a_runtime_without_tls_1_3_is_a_trust_error(monkeypatch):
+    # Failed before: the ValueError left trust as itself, which supply's TrustError handler did not catch.
+    import types
+
+    monkeypatch.setattr(trust, "ssl", types.SimpleNamespace(**{**vars(ssl), "SSLContext": _NoTls13}))
+    with pytest.raises(trust.TrustError, match="TLS 1.3"):
+        trust.chosen_context()
+    assert trust.context().minimum_version == ssl.TLSVersion.TLSv1_2
+
+
 def _bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes) -> Path:
     """A bundle of `data` in a folder of its own, pinned to its own SHA-256 so only its contents can refuse."""
     (tmp_path / trust.CA_BUNDLE).write_bytes(data)

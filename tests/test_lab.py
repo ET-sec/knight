@@ -3026,7 +3026,93 @@ def test_the_filler_writes_the_pair_owner_only_and_the_responder_serves_under_it
     for strict in (False, True):
         raw = asyncio.run(session(strict))
         assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
-    assert capsys.readouterr().out.count("REQUEST tls GET /") == 2
+    assert capsys.readouterr().out.count("REQUEST tls 443 GET /") == 2
+
+
+def _lab_tls_session(server, context, port, cert_pem, *, maximum=None, minimum=None, group=None):
+    """One request to a lab TLS listener under `context`; the TLS version agreed, or the handshake error's class."""
+    import ssl
+
+    async def session():
+        srv = await asyncio.start_server(server.http_handler("tls", port), "127.0.0.1", 0, ssl=context)
+        client = ssl.create_default_context(cadata=cert_pem.decode())
+        if maximum is not None:
+            client.maximum_version = maximum
+        if minimum is not None:
+            client.minimum_version = minimum
+        if group is not None:
+            client.set_ecdh_curve(group)
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", srv.sockets[0].getsockname()[1], ssl=client,
+                                                           server_hostname=lab.TLS_HOST)
+            version = writer.get_extra_info("ssl_object").version()
+            writer.write(b"GET / HTTP/1.1\r\nHost: tls.lab.test\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            raw = await reader.read()
+            writer.close()
+            assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
+            return version
+        except (ssl.SSLError, ConnectionError) as exc:
+            return type(exc).__name__
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    return asyncio.run(session())
+
+
+def test_the_lab_tls_responder_needs_tls_1_3_and_keeps_one_old_listener_named_as_such(tmp_path, capsys):
+    # It failed before the TLS 1.3 floor: the responder took TLS 1.2 and had no old listener.
+    # The responder's own port needs TLS 1.3. One listener on its own port is kept deliberately old, TLS 1.2 alone
+    # with one classical group, so a test can show what Knight records about a target that offers no better.
+    import ssl
+
+    server = _lure_server()
+    cert_pem, key_pem = lab.make_pair()
+    folder = tmp_path / "tls"
+    folder.mkdir(mode=0o700)
+    server.write_pair(cert_pem + key_pem, str(folder))
+    current = server.tls_context(str(folder))
+    assert _lab_tls_session(server, current, server.TLS_PORT, cert_pem, maximum=ssl.TLSVersion.TLSv1_2) != "TLSv1.2"
+    assert _lab_tls_session(server, current, server.TLS_PORT, cert_pem) == "TLSv1.3"
+    assert server.OLD_TLS_PORT != server.TLS_PORT and server.OLD_TLS_GROUP == "prime256v1"
+    old = server.tls_context(str(folder), old=True)
+    assert _lab_tls_session(server, old, server.OLD_TLS_PORT, cert_pem) == "TLSv1.2"
+    assert _lab_tls_session(server, old, server.OLD_TLS_PORT, cert_pem, minimum=ssl.TLSVersion.TLSv1_3) != "TLSv1.3"
+    # One classical group alone: a client that offers only X25519 shares none with it.
+    assert _lab_tls_session(server, old, server.OLD_TLS_PORT, cert_pem, group="X25519") in ("SSLError", "ConnectionResetError")
+    assert _lab_tls_session(server, old, server.OLD_TLS_PORT, cert_pem, group="prime256v1") == "TLSv1.2"
+    # Each `REQUEST` line names the listener that served it, so a count of one listener's lines
+    # is never met by the other's.
+    lines = [x for x in capsys.readouterr().out.splitlines() if x.startswith("REQUEST ")]
+    assert lines == ["REQUEST tls 443 GET /", "REQUEST tls 8443 GET /", "REQUEST tls 8443 GET /"], lines
+    assert (server.TLS_PORT, server.OLD_TLS_PORT) == (443, 8443)
+
+
+def test_the_lab_tls_responder_listens_on_its_port_and_on_the_old_one(monkeypatch, tmp_path):
+    # It failed before the TLS 1.3 floor: the tls role started one listener, on 443, at TLS 1.2 or later.
+    import ssl
+
+    server = _lure_server()
+    cert_pem, key_pem = lab.make_pair()
+    folder = tmp_path / "tls"
+    folder.mkdir(mode=0o700)
+    server.write_pair(cert_pem + key_pem, str(folder))
+    monkeypatch.setattr(server, "TLS_DIR", str(folder))
+    started = []
+
+    class Started:
+        async def serve_forever(self):
+            return None
+
+    async def start_server(handler, host, port, ssl=None):
+        started.append((host, port, ssl.minimum_version, ssl.maximum_version))
+        return Started()
+
+    monkeypatch.setattr(server.asyncio, "start_server", start_server)
+    asyncio.run(server.main("tls"))
+    assert started == [("0.0.0.0", 443, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.MAXIMUM_SUPPORTED),
+                       ("0.0.0.0", 8443, ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_2)]
 
 
 # --- the OAST listener endpoint finder ----------------------------------

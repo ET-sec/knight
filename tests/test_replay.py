@@ -408,6 +408,58 @@ def test_replay_through_the_proxy_verifies_the_bundle_and_refuses_cert_none(star
     assert "CERT_NONE" not in text and "check_hostname = False" not in text and "_create_unverified_context" not in text
 
 
+@pytest.mark.usefixtures("threads_end_with_their_test")
+def test_through_the_proxy_the_tool_refuses_tls_1_2_and_direct_to_a_target_it_keeps_it(tmp_path):
+    # Failing before the fix: the tool's context took TLS 1.2 or later on every path, so the 1.3 floor
+    # of Knight's own link to the proxy rested on the proxy's end alone. Through the proxy the tool needs TLS 1.3; a
+    # direct path to a target keeps 1.2 or later, since the target chooses.
+    import socket
+    import ssl
+    import threading
+    from datetime import UTC, datetime, timedelta
+
+    from knight import egress
+
+    issued = egress.issue(egress_proxy.ENGAGEMENT, "a" * 32, PROXIED, datetime.now(UTC) + timedelta(minutes=5))
+    (tmp_path / "leaf.pem").write_bytes(issued.leaf.certificate)
+    (tmp_path / "leaf.key").write_bytes(bytes(issued.leaf.key))
+    issued.leaf.zero()
+    trust = tmp_path / "trust.pem"
+    trust.write_bytes(issued.authority.certificate)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.maximum_version = ssl.TLSVersion.TLSv1_2
+    server.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
+    listener = socket.create_server(("127.0.0.1", 0))
+    seen = []
+
+    def old_proxy():
+        conn, _ = listener.accept()
+        with conn:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += conn.recv(1)
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            try:
+                with server.wrap_socket(conn, server_side=True) as tls:
+                    seen.append(tls.recv(1))
+            except (ssl.SSLError, OSError) as exc:
+                seen.append(type(exc).__name__)
+
+    thread = threading.Thread(target=old_proxy, daemon=True)
+    thread.start()
+    try:
+        proc = run(proxied_args("https", listener.getsockname()[1], trust))
+    finally:
+        thread.join(30)
+        listener.close()
+    (refused,) = [json.loads(x) for x in proc.stdout.splitlines()]
+    assert refused["status"] is None and refused["request_sha256"] is None, refused
+    assert seen and seen[0] != b"", seen
+    r = replay_module()
+    assert r.tls_context(str(trust), proxied=True).minimum_version == ssl.TLSVersion.TLSv1_3
+    assert r.tls_context(str(trust)).minimum_version == ssl.TLSVersion.TLSv1_2
+
+
 def test_the_replay_profile_opts_in_to_the_proxy_and_hands_the_tool_its_url_and_trust():
     # 1b.6: three sends, no body, a reply up to 4 MiB and a log up to 16 MiB, each inside egress/serve.py's bounds.
     prof = profile.load("web", "replay", catalog_profile="request")

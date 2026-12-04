@@ -1596,3 +1596,215 @@ def test_knightd_reads_no_environment_variable_for_the_receiver():
     assert deadman.FILE == "alerts.toml" and not [s for s in strings if s.endswith(".toml") and s != deadman.FILE]
     imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
     assert "argparse" not in imported and "os" in imported
+
+
+def test_the_dead_mans_switch_sender_keeps_the_tls_1_2_context(monkeypatch):
+    # The address is the operator's choice, any host, so the sender keeps trust.context (TLS 1.2
+    # or later) and never the chosen hosts' TLS 1.3 context.
+    built = []
+    real = trust.context
+
+    def spy(*args, **kwargs):
+        context = real(*args, **kwargs)
+        built.append(context)
+        return context
+
+    monkeypatch.setattr(trust, "context", spy)
+    monkeypatch.setattr(trust, "chosen_context", lambda *a, **k: pytest.fail("the sender took the chosen context"))
+    REAL_SENDER()
+    assert [c.minimum_version for c in built] == [ssl.TLSVersion.TLSv1_2]
+
+
+# --- A ping records what its link agreed, and is never refused for it -------
+
+
+@pytest.fixture
+def old_receiver(tmp_path):
+    """An HTTPS server on 127.0.0.1 that speaks TLS 1.2 and nothing later, and answers every POST 200."""
+    folder = tmp_path / "old"
+    folder.mkdir()
+    cert, key = _certificate(folder)
+    got: list[str] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            got.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, name="test-old-receiver", daemon=True)
+    thread.start()
+    try:
+        yield f"https://localhost:{httpd.server_address[1]}", cert, got
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(10)
+
+
+def test_a_ping_says_what_its_link_agreed_and_a_tls_1_2_receiver_is_never_refused(old_receiver, receiver):
+    # Failing before R3: the sender returned nothing, so no record could say what the receiver's link agreed. The
+    # receiver is the owner's choice, any host: one that speaks TLS 1.2 alone takes the ping as before.
+    from knight import tlsfacts
+
+    base, cert, got = old_receiver
+    agreed = REAL_SENDER(cafile=cert)(base + "/ping", deadman.ALIVE)
+    assert got == ["/ping"]
+    assert agreed["version"] == "tls1.2" and agreed["key"] == "ecdsa" and tlsfacts.valid(agreed)
+    base, cert, _ = receiver
+    assert REAL_SENDER(cafile=cert)(base + "/ping", deadman.ALIVE)["version"] == "tls1.3"
+
+
+def _own_record(state: str = deadman.ON) -> Path:
+    """knightd's record of this process, as knightd writes it at start."""
+    folder = paths.private_dir(paths.private_dir(paths.home()) / "run")
+    deadman.record_state(folder, state, 1234.5)
+    return folder
+
+
+AGREED = {"version": "tls1.2", "group": "classical", "key": "rsa", "group_name": "x25519"}
+
+
+def _switch(send) -> deadman.DeadMan:
+    return deadman.DeadMan(send, receiver=deadman.Receiver(URL), clock=lambda: 0.0)
+
+
+def test_the_switch_adds_the_last_pings_agreement_to_knightds_record(monkeypatch):
+    # Failing before R3. The state and start time stay knightd's; the record gains `tls` in tlsfacts' words, and
+    # read_state takes it. A sender that says nothing (a test's) leaves the record as it was.
+    _own_record()
+    switch = _switch(lambda url, body: dict(AGREED))
+    switch.tick(True, True, 0.0)
+    assert switch.wait(10)
+    assert deadman.read_state() == {"v": 1, "state": deadman.ON, "pid": os.getpid(), "started": 1234.5, "tls": AGREED}
+    _own_record()
+    quiet = _switch(lambda url, body: None)
+    quiet.tick(True, True, 0.0)
+    assert quiet.wait(10)
+    assert deadman.read_state() == {"v": 1, "state": deadman.ON, "pid": os.getpid(), "started": 1234.5}
+
+
+def test_a_failed_ping_and_a_stopped_switch_write_nothing(monkeypatch):
+    _own_record()
+
+    def refused(url, body):
+        raise urllib.error.URLError("no")
+
+    failed = _switch(refused)
+    failed.tick(True, True, 0.0)
+    assert failed.wait(10)
+    assert "tls" not in deadman.read_state()
+    # Stopped, as knightd's close stops it before it writes STOPPING: a ping in flight that ends after the stop
+    # leaves knightd's record alone.
+    gate = threading.Event()
+
+    def slow(url, body):
+        gate.wait(10)
+        return dict(AGREED)
+
+    late = _switch(slow)
+    late.tick(True, True, 0.0)
+    late.stop()
+    deadman.record_state(paths.home() / "run", deadman.STOPPING, 1234.5)
+    gate.set()
+    assert late.wait(10)
+    assert deadman.read_state() == {"v": 1, "state": deadman.STOPPING, "pid": os.getpid(), "started": 1234.5}
+
+
+def test_another_process_record_is_never_rewritten():
+    folder = _own_record()
+    record = json.loads((folder / deadman.STATE_FILE).read_text())
+    paths.replace_volatile(folder / deadman.STATE_FILE, json.dumps({**record, "pid": os.getppid()}).encode())
+    switch = _switch(lambda url, body: dict(AGREED))
+    switch.tick(True, True, 0.0)
+    assert switch.wait(10)
+    assert json.loads((folder / deadman.STATE_FILE).read_text())["pid"] == os.getppid()
+    assert "tls" not in json.loads((folder / deadman.STATE_FILE).read_text())
+
+
+@pytest.mark.parametrize("tls", [{"version": "tls1.4", "group": "hybrid", "key": "rsa"},
+                                 {"version": "tls1.3", "group": "fine", "key": "rsa"},
+                                 {"version": "tls1.3", "group": "hybrid", "key": "rsa", "group_name": "\x1b[2J"},
+                                 "tls1.3", None, [], {"version": "tls1.3"}])
+def test_a_record_whose_tls_is_outside_the_words_is_not_taken(tls):
+    folder = _own_record()
+    record = json.loads((folder / deadman.STATE_FILE).read_text())
+    paths.replace_volatile(folder / deadman.STATE_FILE, json.dumps({**record, "tls": tls}).encode())
+    assert deadman.read_state() is None
+    paths.replace_volatile(folder / deadman.STATE_FILE, json.dumps({**record, "tls": AGREED}).encode())
+    assert deadman.read_state()["tls"] == AGREED
+
+
+# --- The record write never holds the loop, warns once, and changes no ping's outcome ----------------
+
+
+def test_a_record_write_that_fails_warns_once_and_leaves_each_ping_taken(monkeypatch, capsys):
+    # The file never gained tls, so every taken ping tried again and warned again. The switch
+    # keeps the value it last tried and skips it when unchanged. The ping's outcome is settled before and stays taken.
+    _own_record()
+    real = paths.replace_volatile
+
+    def refuse(path, data):
+        if Path(path).name == deadman.STATE_FILE:
+            raise OSError(28, "No space left on device")
+        return real(path, data)
+
+    monkeypatch.setattr(paths, "replace_volatile", refuse)
+    switch = _switch(lambda url, body: dict(AGREED))
+    for at in (0.0, deadman.PING_SECONDS, 2 * deadman.PING_SECONDS):
+        switch.tick(True, True, at)
+        assert switch.wait(10)
+    err = capsys.readouterr().err
+    assert err.count("could not be written") == 1, err
+    assert "could not ping" not in err and switch._outcome == "" and switch._failed_at is None
+
+
+def test_the_loop_never_waits_on_a_record_write_and_stop_waits_for_one_in_progress(monkeypatch):
+    # The read and write of the record ran under the lock knightd's loop (tick) takes, so a hung
+    # home held the loop. tick never waits on it now; stop waits for a write in progress, so knightd's STOPPING write
+    # comes after it.
+    _own_record()
+    entered, release = threading.Event(), threading.Event()
+    real = deadman.record_state
+
+    def slow(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(deadman, "record_state", slow)
+    switch = _switch(lambda url, body: dict(AGREED))
+    switch.tick(True, True, 0.0)
+    assert entered.wait(10)
+    ticked = threading.Thread(target=switch.tick, args=(True, True, 1.0), daemon=True)
+    ticked.start()
+    ticked.join(2)
+    assert not ticked.is_alive(), "the loop waited on the record write"
+    stopped = threading.Thread(target=switch.stop, daemon=True)
+    stopped.start()
+    stopped.join(0.5)
+    assert stopped.is_alive(), "stop returned with a record write in progress"
+    release.set()
+    stopped.join(10)
+    assert not stopped.is_alive() and switch.wait(10)
+    assert deadman.read_state()["tls"] == AGREED
+
+
+def test_the_real_sender_records_nothing_on_a_reply_that_is_not_2xx(receiver):
+    # A reply the receiver did not take (500) raises in the real sender, so nothing is recorded.
+    base, cert, _ = receiver
+    _own_record()
+    switch = deadman.DeadMan(REAL_SENDER(cafile=cert), receiver=deadman.Receiver(base + "/fail"), clock=lambda: 0.0)
+    switch.tick(True, True, 0.0)
+    assert switch.wait(10)
+    assert switch._outcome == "HTTPError" and "tls" not in deadman.read_state()

@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import functools
 import http.client
 import json
 import math
@@ -64,9 +65,9 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
-from knight import paths, trust
+from knight import paths, tlsfacts, trust
 
 # The ping's period and each send's network timeout, in seconds.
 PING_SECONDS: float = 60
@@ -92,7 +93,9 @@ STATE_KEYS = ("v", "state", "pid", "started")
 STATE_MAX = 512
 OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
-Send = Callable[[str, bytes], None]
+# A sender posts a body to an address and returns what its TLS link agreed, in tlsfacts' words (a dict), or None when
+# it cannot say (a test's sender). It raises when the receiver did not take the body.
+Send = Callable[[str, bytes], object]
 
 
 class DeadManError(Exception):
@@ -181,20 +184,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _Agreed(http.client.HTTPSConnection):
+    """An HTTPS connection that keeps what its handshake agreed (tlsfacts.facts) on the handler that made it."""
+
+    def __init__(self, *args: Any, handler: _TrackedHTTPS, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._handler = handler
+
+    def connect(self) -> None:
+        super().connect()
+        self._handler.agreed = tlsfacts.facts(self.sock)
+
+
+class _TrackedHTTPS(urllib.request.HTTPSHandler):
+    """urllib's HTTPS handler, keeping what the last connection's handshake agreed in `agreed`."""
+
+    def __init__(self, context: Any) -> None:
+        super().__init__(context=context)
+        self._tls_context = context
+        self.agreed: dict[str, str] | None = None
+
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(functools.partial(_Agreed, handler=self), req, context=self._tls_context)
+
+
 def https_sender(cafile: Path | None = None) -> Send:
     """A sender that posts a body to an https address over TLS checked against the pinned bundle (trust.context), or
     `cafile` when a test names its own authority. It follows no redirect and uses no proxy, and raises unless the
-    reply is 2xx."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
-                                         urllib.request.HTTPSHandler(context=trust.context(cafile)))
+    reply is 2xx. It returns what the link agreed (tlsfacts' record: the version, the group's class, the receiver's
+    key class); the receiver is the owner's choice, so whatever it speaks is recorded and never refused."""
+    tracked = _TrackedHTTPS(trust.context(cafile))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), tracked)
 
-    def send(url: str, body: bytes) -> None:
+    def send(url: str, body: bytes) -> dict[str, str] | None:
         if not _https(url):
             raise DeadManError("the dead man's switch sends only to an https address")
         request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        tracked.agreed = None
         with opener.open(request, timeout=TIMEOUT_SECONDS) as reply:
             if not 200 <= reply.status < 300:
                 raise DeadManError(f"the receiver answered {reply.status}")
+        return tracked.agreed
 
     return send
 
@@ -224,6 +254,11 @@ class DeadMan:
         self._lock = threading.Lock()
         # The last send's outcome: None before any, "" once sent, else the failure's class name.
         self._outcome: str | None = None
+        # Held while a taken ping's agreement is added to knightd's record (_record_agreed), and by stop, never by
+        # tick, so knightd's loop never waits on the record's file; and the agreement last tried, so an unchanged one
+        # (or one whose write failed) is not written, nor warned about, again on every ping.
+        self._record_lock = threading.Lock()
+        self._tried: object = None
 
     @property
     def on(self) -> bool:
@@ -287,13 +322,36 @@ class DeadMan:
 
     def _send(self, url: str, body: bytes, at: float, run: int, retry: bool) -> None:
         assert self.send is not None
+        agreed: object = None
         try:
-            self.send(url, body)
+            agreed = self.send(url, body)
         except Exception as exc:  # noqa: BLE001 - a failed ping is a warning, never a stop
             outcome = type(exc).__name__
         else:
             outcome = ""
         self._settle(body, at, run, retry, outcome)
+        if not outcome and tlsfacts.valid(agreed):
+            self._record_agreed(agreed)
+
+    def _record_agreed(self, agreed: object) -> None:
+        """Add what a taken ping's link agreed to knightd's record of this process (record_state), keeping its state
+        and start time as knightd wrote them. Nothing is written when the switch is stopped (knightd's close stops it
+        before it writes STOPPING, and stop waits for a write in progress), when the agreement is the one last tried,
+        when there is no record, or when it is another process's. The file is read and written under _record_lock
+        alone; the loop's lock is taken only to read whether the switch is stopped."""
+        with self._record_lock:
+            with self._lock:
+                if self._stopped:
+                    return
+            if agreed == self._tried:
+                return
+            self._tried = agreed
+            record = read_state()
+            if record is None or record["pid"] != os.getpid() or record.get("tls") == agreed:
+                return
+            state, started = record["state"], record["started"]
+            if isinstance(state, str) and (started is None or isinstance(started, (int, float))):
+                record_state(paths.home() / "run", state, started, tls=agreed)
 
     def _settle(self, body: bytes, at: float, run: int, retry: bool, outcome: str) -> None:
         """Record how the send begun at `at` ended, `outcome` the exception class's name or empty when it was taken,
@@ -328,15 +386,23 @@ class DeadMan:
         return not thread.is_alive()
 
     def stop(self) -> None:
-        """Send nothing more, the end ping included. A send in flight goes on; `wait` waits for it."""
-        self._stopped = True
+        """Send nothing more, the end ping included, and add nothing more to knightd's record. A send in flight goes
+        on; `wait` waits for it. A record write in progress ends before this returns (_record_lock), so knightd's
+        STOPPING write, which comes after, is never overwritten."""
+        with self._lock:
+            self._stopped = True
+        with self._record_lock:
+            pass
 
 
-def record_state(folder: Path, state: str, started: float | None) -> None:
+def record_state(folder: Path, state: str, started: float | None, tls: object = None) -> None:
     """Write knightd's switch state to `folder`/STATE_FILE, owner-only and volatile (paths.replace_volatile), with
     this process's pid and its start time `started`, so knight status can tell the running knightd's record from one
-    a knightd before it left. The state never holds the address. A failed write is a warning and never stops knightd."""
-    record = {"v": 1, "state": state, "pid": os.getpid(), "started": started}
+    a knightd before it left, and `tls`, what the last ping's link agreed in tlsfacts' words, when it is given. The
+    state never holds the address. A failed write is a warning and never stops knightd."""
+    record: dict[str, object] = {"v": 1, "state": state, "pid": os.getpid(), "started": started}
+    if tls is not None:
+        record["tls"] = tls
     try:
         paths.replace_volatile(folder / STATE_FILE, json.dumps(record, sort_keys=True).encode("ascii"))
     except OSError as exc:
@@ -361,7 +427,8 @@ def _number(value: object) -> bool:
 def read_state() -> dict[str, object] | None:
     """knightd's record of its switch (`record_state`), or None when it is missing or fails a check: a regular file
     of this user of at most STATE_MAX bytes, opened with no link followed and no wait on a FIFO, holding exactly
-    STATE_KEYS with `v` 1, a printable state that is on or off, a pid and a finite start time or none."""
+    STATE_KEYS with `v` 1, a printable state that is on or off, a pid and a finite start time or none, and, once a ping
+    was taken, `tls`, what its link agreed, in tlsfacts' words (tlsfacts.valid) or the record is not taken."""
     try:
         fd = os.open(paths.home() / "run" / STATE_FILE, OPEN_FLAGS)
     except Exception:  # noqa: BLE001 - a record that cannot be had is not known
@@ -379,7 +446,9 @@ def read_state() -> dict[str, object] | None:
         record = json.loads(raw.decode("utf-8")) if len(raw) <= STATE_MAX else None
     except (ValueError, RecursionError):
         return None
-    if not isinstance(record, dict) or sorted(record) != sorted(STATE_KEYS):
+    if not isinstance(record, dict) or sorted(set(record) - {"tls"}) != sorted(STATE_KEYS):
+        return None
+    if "tls" in record and not tlsfacts.valid(record["tls"]):
         return None
     state, pid, started = record["state"], record["pid"], record["started"]
     if (type(record["v"]) is not int or record["v"] != 1 or type(state) is not str or not state.isprintable()

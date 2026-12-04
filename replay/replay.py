@@ -175,10 +175,12 @@ def open_tunnel(sock: socket.socket, authority: str) -> None:
         raise OSError(f"the proxy refused the tunnel: {line[:100]}" + (f" ({code[0][:40]})" if code else ""))
 
 
-def tls_context(trust: str) -> ssl.SSLContext:
-    """TLS 1.2 or later with the certificate and the name checked against the bundle at `trust` alone."""
+def tls_context(trust: str, proxied: bool = False) -> ssl.SSLContext:
+    """The certificate and the name checked against the bundle at `trust` alone. Through Knight's egress proxy
+    (`proxied`, --proxy given) TLS 1.3, since Knight is both ends of that link; direct to a target TLS 1.2 or later,
+    since the target chooses."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.minimum_version = ssl.TLSVersion.TLSv1_3 if proxied else ssl.TLSVersion.TLSv1_2
     context.load_verify_locations(cafile=trust)
     if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
         raise ssl.SSLError("the client context does not check the certificate")
@@ -421,7 +423,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     a = arguments(argv)
     try:
-        context = tls_context(a.trust) if a.scheme == "https" else None
+        context = tls_context(a.trust, proxied=a.proxy_port is not None) if a.scheme == "https" else None
     except (OSError, ssl.SSLError) as exc:
         print(f"replay.py: cannot load the --trust bundle: {type(exc).__name__}", file=sys.stderr)
         return 2

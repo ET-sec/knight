@@ -976,6 +976,52 @@ def test_https_reads_an_answer_and_follows_no_redirect(server, monkeypatch, real
         doh.https(base + "/big")
 
 
+@pytest.fixture
+def old_server(tmp_path):
+    """A TLS server on this machine that speaks TLS 1.2 and nothing later."""
+    cert, key = _certificate(tmp_path)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _answer(self):
+            length = int(self.headers.get("content-length") or 0)
+            self.rfile.read(length)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"old")
+
+        do_GET = _answer
+        do_POST = _answer
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"https://localhost:{httpd.server_address[1]}", cert, httpd.server_address[1]
+    httpd.shutdown()
+
+
+def test_a_resolver_knight_ships_needs_tls_1_3_and_the_far_ends_it_does_not_choose_keep_1_2(old_server, monkeypatch, real_https):
+    # Failed before: every request took TLS 1.2 or later. A query
+    # to a resolver Knight ships goes through https_resolver, which needs TLS 1.3; every other request (an RDAP
+    # server, the well-known file at https_at) keeps TLS 1.2 or later, since its far end chooses. Which one
+    # is the caller's choice, made once from the pinned list (authorize.Prover), and no request reads that file.
+    base, cert, port = old_server
+    trust(monkeypatch, cert)
+    monkeypatch.setattr(doh.trust, "resolver_urls", lambda *a, **k: pytest.fail("a request read the resolver list"))
+    assert doh.https(base + "/dns-query")[2] == b"old"
+    assert doh.https_at("127.0.0.1", "localhost", "/file", port=port)[2] == b"old"
+    with pytest.raises(doh.DnsError, match="TLS"):
+        doh.https_resolver(base + "/dns-query", b"q", {"content-type": "application/dns-message"})
+    with pytest.raises(doh.DnsError, match="is not an HTTPS address"):
+        doh.https_resolver("http://example.test/")
+
+
 def test_https_refuses_plain_http(real_https):
     with pytest.raises(doh.DnsError, match="is not an HTTPS address"):
         doh.https("http://example.test/")

@@ -560,8 +560,7 @@ def test_tls_below_1_2_is_refused_on_both_sides(serve, start):
     server = serve.server_context(bytearray(issued.leaf.certificate), bytearray(issued.leaf.key))
     issued.leaf.zero()
     upstream = serve.upstream_context(bytearray())
-    for context in (server, upstream):
-        assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+    assert server.minimum_version == ssl.TLSVersion.TLSv1_3 and upstream.minimum_version == ssl.TLSVersion.TLSv1_2
     assert upstream.verify_mode == ssl.CERT_REQUIRED and upstream.check_hostname
     proxy = start()
     old = client_context(proxy.authority)
@@ -571,6 +570,30 @@ def test_tls_below_1_2_is_refused_on_both_sides(serve, start):
         through(proxy, get(), context=old)
     proxy.out.wait_for(lambda ev: {"refused": "handshake"} in ev)
     assert proxy.dialled == []
+
+
+def test_the_tools_side_refuses_tls_1_2_and_serves_tls_1_3(serve, start):
+    # It failed before the TLS 1.3 floor: the tool's side took TLS 1.2. Knight is both ends of
+    # this link (the leaf is the call's own), so its floor is TLS 1.3; the upstream side, to a target, stays 1.2.
+    proxy = start()
+    old = client_context(proxy.authority)
+    old.maximum_version = ssl.TLSVersion.TLSv1_2
+    with pytest.raises((ssl.SSLError, OSError)):
+        through(proxy, get(), context=old)
+    proxy.out.wait_for(lambda ev: {"refused": "handshake"} in ev)
+    assert proxy.dialled == [] and proxy.upstream.seen() == []
+    # The control: a TLS 1.3 client is served.
+    proxy = start()
+    with tunnel(proxy) as tls:
+        assert tls.version() == "TLSv1.3"
+        tls.sendall(get())
+        assert read_all(tls) == OK_REPLY
+    assert len(proxy.upstream.seen()) == 1
+    issued = egress.issue(ENGAGEMENT, CALL, HOST, _until())
+    server = serve.server_context(bytearray(issued.leaf.certificate), bytearray(issued.leaf.key))
+    issued.leaf.zero()
+    assert server.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert serve.upstream_context(bytearray()).minimum_version == ssl.TLSVersion.TLSv1_2
 
 
 # --- forwarding --------------------------------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """The verified fetch: Knight fetches a tool artifact from its official source and keeps it only once it verifies.
 
 `supply.fetch` reaches only the HTTPS hosts the tool's trust row names, redirects included, through a TLS context
-built from the pinned certificate bundle (`trust.context`), caps every body, and refuses an artifact whose lock says
+built from the pinned certificate bundle (`trust.chosen_context`, TLS 1.3), caps every body, and refuses an artifact whose lock says
 it came out less than the row's cooldown ago. For an OpenPGP row the detached signature must verify with the system
 `gpgv` against the pinned key alone, and the good signature's primary key must be the row's fingerprint; then the
 artifact's SHA-256 must equal the lock's. Only then is it kept, owner-only, at `supply.artifact_path(sha256)` in the
@@ -20,6 +20,7 @@ import io
 import os
 import shutil
 import socket
+import types
 import ssl
 import stat
 import subprocess
@@ -42,6 +43,10 @@ BODY = b"a stand-in for nmap's source tarball\n" * 64
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+# The socket functions as they are before any test patches them, for the one test that dials a server on 127.0.0.1.
+_LOOPBACK = (socket.create_connection, socket.getaddrinfo, socket.socket.connect)
 
 
 @pytest.fixture(autouse=True)
@@ -383,15 +388,32 @@ def test_a_failed_fetch_leaves_earlier_artifacts_untouched(keys, https):
     assert (after.st_ino, after.st_mtime_ns, after.st_mode) == (before.st_ino, before.st_mtime_ns, before.st_mode)
 
 
+def test_a_runtime_without_tls_1_3_refuses_the_fetch_as_a_fetch_error(keys, https, monkeypatch):
+    # Failed before: the ValueError of a TLS library without TLS 1.3 left supply as a traceback,
+    # since the fetch catches TrustError alone. trust.py turns it into TrustError, and the fetch into FetchError.
+    import types
+
+    from test_trust import _NoTls13
+
+    monkeypatch.setattr(trust, "ssl", types.SimpleNamespace(**{**vars(ssl), "SSLContext": _NoTls13}))
+    serve(https, BODY, keys.sign("a", BODY))
+    with pytest.raises(supply.FetchError, match="TLS 1.3"):
+        supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys), today=TODAY)
+    assert kept() == {}
+
+
 def test_the_fetch_uses_the_pinned_certificate_bundle(keys, https, monkeypatch):
+    # Failed before: the release fetch took TLS 1.2 or later. Knight
+    # chooses its release hosts (the trust rows pin them), so the fetch takes the TLS 1.3 context.
     calls = []
-    real = trust.context
+    real = trust.chosen_context
 
     def spy(*args, **kwargs):
         calls.append((args, kwargs))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(trust, "context", spy)
+    monkeypatch.setattr(trust, "chosen_context", spy)
+    monkeypatch.setattr(trust, "context", lambda *a, **k: pytest.fail("the release fetch took the 1.2 context"))
     monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: pytest.fail("the default trust store was used"))
     monkeypatch.setattr(ssl, "_create_default_https_context", lambda *a, **k: pytest.fail("the default trust store "
                                                                                           "was used"))
@@ -400,7 +422,7 @@ def test_the_fetch_uses_the_pinned_certificate_bundle(keys, https, monkeypatch):
     assert calls == [((), {})]
     [context] = set(https.contexts)
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
-    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
     pinned = trust.PEM.findall(trust.verified(trust.CA_BUNDLE))
     assert len(context.get_ca_certs()) == len(pinned) > 100
 
@@ -503,3 +525,234 @@ def test_the_pinned_nmap_key_becomes_the_keyring_gpgv_reads():
     assert sha256(supply._keyring(nmap.key)) == "f29e03f7262f506d4bd2be36441f6ea2ed1490bca374caf0cd78083865ea7e7c"
     with pytest.raises(supply.FetchError, match="armored"):
         supply._keyring(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nnot base64!\n-----END PGP PUBLIC KEY BLOCK-----\n")
+
+
+# --- The release fetch records what each host's link agreed --------------
+
+
+def test_the_release_fetch_records_what_each_hosts_link_agreed(tmp_path, monkeypatch):
+    # Failing before R3: the fetch kept nothing of the link. The opener's HTTPS handler keeps, for each host it
+    # reached, what that host's handshake agreed, in tlsfacts' words. A classical group or key is recorded, never
+    # refused; the TLS 1.3 floor of a host Knight chooses stays as it was.
+    import datetime
+    import http.server
+    import threading
+    import types
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from knight import tlsfacts
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(3)
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    (tmp_path / "c.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (tmp_path / "k.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                       serialization.NoEncryption()))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(tmp_path / "c.pem", tmp_path / "k.pem")
+    httpd.socket = server.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    # This test alone dials a server, on 127.0.0.1: the module's guard is lifted for it, through its own monkeypatch.
+    monkeypatch.setattr(socket, "create_connection", _LOOPBACK[0])
+    monkeypatch.setattr(socket, "getaddrinfo", _LOOPBACK[1])
+    monkeypatch.setattr(socket.socket, "connect", _LOOPBACK[2])
+    try:
+        opener = supply._opener(types.SimpleNamespace(tool="nmap", hosts=("localhost",)),
+                                trust.chosen_context(cafile=tmp_path / "c.pem"))
+        assert supply._links(opener) == ()
+        url = f"https://localhost:{httpd.server_address[1]}/release.tar"
+        assert supply._download_bytes(opener, url, 100, "nmap's release") == b"ok"
+        assert supply._download_bytes(opener, url, 100, "nmap's release") == b"ok"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(10)
+    # The handler kept one agreement for the host, though it was asked twice; `localhost` is no host name a manifest
+    # row holds, so _links drops it, and the real-host tests below follow a link to the manifest.
+    raw = next(h.links for h in opener.handlers if hasattr(h, "links"))
+    (agreed,) = raw["localhost"]
+    assert list(raw) == ["localhost"] and agreed["version"] == "tls1.3" and agreed["key"] == "ecdsa"
+    assert tlsfacts.valid(agreed) and supply._links(opener) == ()
+
+
+def test_fetch_hands_back_the_links_its_opener_kept(keys, https):
+    # Failing before R3. What fetch returns is still the kept artifacts by name; its links are what the opener's
+    # handler kept, none from a stand-in handler that keeps none.
+    serve(https, BODY, keys.sign("a", BODY))
+    got = supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys), today=TODAY)
+    assert got == {"nmap-7.993.tar.bz2": supply.artifact_path(sha256(BODY))}
+    assert isinstance(got, supply.Fetched) and got.links == ()
+
+
+# --- The real tracked handler, its redirects and its refusals ---------------------------------------
+
+
+class ReleaseHosts:
+    """A TLS server on 127.0.0.1 that answers as each of `names` on port 443: socket.create_connection to one of those
+    names (in any case) and port 443 reaches it, and any other address fails the test. Its certificate names them all
+    and is issued by an authority of the test's own, which trust.chosen_context trusts (with `trusted`) in place of
+    the pinned bundle. `routes` maps a path to (status, headers, body)."""
+
+    def __init__(self, folder, monkeypatch, names, routes, *, maximum=None, trusted=True):
+        import datetime as dt
+        import http.server
+        import threading
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        def issue(subject, key, issuer=None, issuer_key=None, sans=(), ca=False):
+            now = dt.datetime.now(dt.UTC)
+            name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)])
+            builder = (x509.CertificateBuilder().subject_name(name).issuer_name(issuer or name)
+                       .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                       .not_valid_before(now - dt.timedelta(days=1)).not_valid_after(now + dt.timedelta(days=1))
+                       .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+            if sans:
+                builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(n) for n in sans]), critical=False)
+            return builder.sign(issuer_key or key, hashes.SHA256())
+
+        pem = serialization.Encoding.PEM
+        self.names = {n.lower() for n in names}
+        authority_key, stranger_key, leaf_key = (ec.generate_private_key(ec.SECP256R1()) for _ in range(3))
+        authority = issue("release test authority", authority_key, ca=True)
+        stranger = issue("another authority", stranger_key, ca=True)
+        leaf = issue(sorted(self.names)[0], leaf_key, authority.subject, authority_key, sans=sorted(self.names))
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "ca.pem").write_bytes(authority.public_bytes(pem))
+        (folder / "stranger.pem").write_bytes(stranger.public_bytes(pem))
+        (folder / "leaf.pem").write_bytes(leaf.public_bytes(pem))
+        (folder / "leaf.key").write_bytes(leaf_key.private_bytes(pem, serialization.PrivateFormat.PKCS8,
+                                                                 serialization.NoEncryption()))
+        self.asked: list[tuple[str, str]] = []
+        asked = self.asked
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                asked.append((self.headers.get("Host", ""), self.path))
+                status, headers, body = routes.get(self.path, (404, {}, b""))
+                self.send_response(status)
+                for key, value in {"Content-Length": str(len(body)), **headers}.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        if maximum is not None:
+            server.maximum_version = maximum
+        server.load_cert_chain(folder / "leaf.pem", folder / "leaf.key")
+        self.httpd.socket = server.wrap_socket(self.httpd.socket, server_side=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        port = self.httpd.server_address[1]
+        real_chosen = trust.chosen_context
+        trusted_file = folder / ("ca.pem" if trusted else "stranger.pem")
+        monkeypatch.setattr(trust, "chosen_context", lambda cafile=None: real_chosen(cafile=trusted_file))
+
+        def connect(address, *args, **kwargs):
+            host, at = address
+            if at == 443 and str(host).lower() in self.names:
+                return _LOOPBACK[0](("127.0.0.1", port), *args, **kwargs)
+            raise AssertionError(f"a test reached for {host}:{at}")
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        monkeypatch.setattr(socket, "getaddrinfo", _LOOPBACK[1])
+        monkeypatch.setattr(socket.socket, "connect", _LOOPBACK[2])
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(10)
+
+
+def _route(body: bytes, status: int = 200, **headers):
+    return (status, headers, body)
+
+
+def test_the_fetch_through_the_real_handler_records_each_host_of_each_hop_in_lower_case(keys, tmp_path, monkeypatch):
+    # The real tracked handler with _Redirects. The artifact redirects to another of the row's hosts,
+    # spelled in mixed case; both hosts are recorded, each as the lower-case name the row holds.
+    routes = {"/dist/sigs/nmap-7.993.tar.bz2.asc": _route(keys.sign("a", BODY)),
+              "/dist/nmap-7.993.tar.bz2": _route(b"", 302, Location="https://Objects.Nmap.ORG/real.tar.bz2"),
+              "/real.tar.bz2": _route(BODY)}
+    hosts = ReleaseHosts(tmp_path / "tls", monkeypatch, ("nmap.org", "objects.nmap.org"), routes)
+    try:
+        got = supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys, hosts=("nmap.org", "objects.nmap.org")), today=TODAY)
+    finally:
+        hosts.close()
+    assert got == {"nmap-7.993.tar.bz2": supply.artifact_path(sha256(BODY))}
+    assert [link["host"] for link in got.links] == ["nmap.org", "objects.nmap.org"]
+    for link in got.links:
+        assert link["tls"]["version"] == "tls1.3" and link["tls"]["key"] == "ecdsa"
+    assert [path for _, path in hosts.asked] == ["/dist/sigs/nmap-7.993.tar.bz2.asc", "/dist/nmap-7.993.tar.bz2",
+                                                 "/real.tar.bz2"]
+
+
+@pytest.mark.parametrize("case", ["off-row redirect", "untrusted certificate", "TLS 1.2 host"])
+def test_the_fetch_through_the_real_handler_still_refuses(keys, tmp_path, monkeypatch, case):
+    # Recording changes no refusal. A redirect off the row's hosts, a certificate the trust does not hold,
+    # and a host that speaks TLS 1.2 alone (a host Knight chooses needs TLS 1.3) each refuse, and nothing is kept.
+    routes = {"/dist/sigs/nmap-7.993.tar.bz2.asc": _route(keys.sign("a", BODY)),
+              "/dist/nmap-7.993.tar.bz2": (_route(b"", 302, Location="https://elsewhere.example.org/x")
+                                           if case == "off-row redirect" else _route(BODY))}
+    hosts = ReleaseHosts(tmp_path / "tls", monkeypatch, ("nmap.org",), routes,
+                         maximum=ssl.TLSVersion.TLSv1_2 if case == "TLS 1.2 host" else None,
+                         trusted=case != "untrusted certificate")
+    try:
+        with pytest.raises(supply.FetchError):
+            supply.fetch(entry(BODY, keys.fingerprint["a"]), row(keys), today=TODAY)
+    finally:
+        hosts.close()
+    assert kept() == {}
+    if case == "off-row redirect":
+        assert [path for _, path in hosts.asked] == ["/dist/sigs/nmap-7.993.tar.bz2.asc", "/dist/nmap-7.993.tar.bz2"]
+    else:
+        assert hosts.asked == []
+
+
+class _Kept:
+    def __init__(self, links):
+        self.links = links
+
+
+def test_links_keeps_each_distinct_agreement_per_host_and_drops_what_is_not_in_the_words():
+    # Distinct records per host, not the last one; at most MAX_LINKS in all; an entry whose host is no
+    # host name or whose record is outside the words is dropped, never raised, so a record problem cannot fail an
+    # install.
+    a = {"version": "tls1.3", "group": "unknown", "key": "ecdsa"}
+    b = {"version": "tls1.3", "group": "hybrid", "key": "ecdsa", "group_name": "X25519MLKEM768"}
+    bad = {"version": "tls9", "group": "unknown", "key": "ecdsa"}
+    opener = types.SimpleNamespace(handlers=[_Kept({"nmap.org": [a, b], "objects.nmap.org": [a, bad],
+                                                    "Not A Host": [a]})])
+    assert supply._links(opener) == ({"host": "nmap.org", "tls": a}, {"host": "nmap.org", "tls": b},
+                                     {"host": "objects.nmap.org", "tls": a})
+    many = types.SimpleNamespace(handlers=[_Kept({f"h{n}.nmap.org": [a, b] for n in range(9)})])
+    assert len(supply._links(many)) == supply.MAX_LINKS

@@ -11,7 +11,7 @@ once loaded. The pipe stays open as the call's live channel: end of file on it s
 It serves on 127.0.0.1 port 9488, in the guard's network namespace, which the tool shares, one connection at a time and
 one request per connection. It serves one name (--host) and forwards to one address and port (--address, --port), and
 it resolves no name. A tool reaches it in one of two forms. A tunnel request for the name and the port gets the answer
-"200 Connection established", and the proxy then ends the tool's TLS under the leaf: TLS 1.2 or later, the Server Name
+"200 Connection established", and the proxy then ends the tool's TLS under the leaf: TLS 1.3 alone, the Server Name
 Indication (SNI) the call's name (none for an address), and Application-Layer Protocol Negotiation (ALPN) offering
 http/1.1 alone. The one request inside must be in origin form. A plain HTTP request to the approved port comes in
 absolute form, http://name[:port]/path, and is sent upstream in origin form. Upstream the proxy speaks plain HTTP for
@@ -393,11 +393,14 @@ def _no_password() -> bytes:
 
 
 def server_context(cert: bytearray, key: bytearray) -> ssl.SSLContext:
-    """The tool's side: the leaf, TLS 1.2 or later, http/1.1 alone, no renegotiation. `cert` and `key` are zeroed."""
+    """The tool's side: the leaf, TLS 1.3 alone, http/1.1 alone, no renegotiation. `cert` and `key` are zeroed.
+
+    Knight is both ends of this link (the leaf is the call's own), so its floor is TLS 1.3 (the post-quantum floor);
+    the upstream side talks to a target and stays at TLS 1.2 or later."""
     fds: list[int] = []
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.options |= ssl.OP_NO_RENEGOTIATION
         context.set_alpn_protocols(["http/1.1"])
         fds.append(_through_pipe(cert))

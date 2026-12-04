@@ -3609,6 +3609,8 @@ def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, pa
 
     monkeypatch.setattr(doh, "_request", cut)
     monkeypatch.setattr(doh, "https", offline)
+    # A query to a resolver Knight ships goes through https_resolver (TLS 1.3), read at request time too.
+    monkeypatch.setattr(doh, "https_resolver", offline)
     prover = authorize.Prover(now=lambda: f.NOW, recheck=5)
     if path == "target":
         prover.target_address(NAME)
@@ -4790,3 +4792,36 @@ def test_knight_check_never_dials_a_decoy_resolved_address(tmp_path, monkeypatch
                                 "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}}))
     assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(pub), "--call", str(call)]) == 2
     assert world.web.dialled == [] and asked[0][ADDR]["attested"] is False
+
+
+# --- The resolver list is read once, by the prover, and a shipped resolver gets TLS 1.3 -------
+
+
+def test_a_default_prover_sends_a_shipped_resolver_through_the_chosen_context(monkeypatch, real_https):
+    # A real pinned URL through doh's request path, the resolver list unpatched. No network: the chosen
+    # context is built and then refuses, before any connection.
+    from knight import trust
+
+    built = []
+
+    def chosen(*args, **kwargs):
+        built.append("chosen")
+        raise trust.TrustError("stopped before any connection")
+
+    monkeypatch.setattr(trust, "chosen_context", chosen)
+    monkeypatch.setattr(trust, "context", lambda *a, **k: pytest.fail("a shipped resolver took the 1.2 context"))
+    found = authorize.Prover(now=lambda: f.NOW, recheck=5).target_address(NAME)
+    assert found.address is None and built, found
+
+
+def test_a_changed_resolver_file_refuses_before_any_query_even_with_resolvers_handed_in(monkeypatch):
+    # It failed before its fix: with the resolvers handed in, nothing read resolvers.toml before the queries, and
+    # every request read it again inside the worker. The prover reads it once, beside the bundle's pin, before any
+    # request.
+    from knight import trust
+
+    world = named("203.0.113.7")
+    monkeypatch.setitem(trust.PINNED, "resolvers.toml", "0" * 64)
+    found = lookup(world)
+    assert found.address is None and world.queries() == 0, found
+    assert "resolvers.toml" in found.reason and found.failure_class == "infra_fatal", found

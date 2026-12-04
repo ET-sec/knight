@@ -195,6 +195,7 @@ REAL_NET_PROBLEMS = confine.net_problems
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
 REAL_HTTPS_AT = doh.https_at
+REAL_HTTPS_RESOLVER = doh.https_resolver
 REAL_OPA_PATH = opa.path
 REAL_SANDBOX_BACKEND = sandbox.backend
 REAL_ADMIN_PATH = passkey.admin_path
@@ -350,6 +351,7 @@ def _no_resolver_reached(request, monkeypatch):
     if live_dns_test(request.node):
         return
     monkeypatch.setattr(doh, "https", _unstubbed("doh", "https", what="a DNS over HTTPS resolver", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
+    monkeypatch.setattr(doh, "https_resolver", _unstubbed("doh", "https_resolver", what="a DNS over HTTPS resolver Knight ships", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
 
 
 def _file_custody_by_default(ask=None):
@@ -535,9 +537,11 @@ def real_identity(monkeypatch):
 
 @pytest.fixture
 def real_https(monkeypatch):
-    """The real doh.https and doh.https_at, for a test of the HTTPS client itself against a TLS server on this machine."""
+    """The real doh.https, doh.https_at and doh.https_resolver, for a test of the HTTPS client itself against a TLS
+    server on this machine."""
     monkeypatch.setattr(doh, "https", REAL_HTTPS)
     monkeypatch.setattr(doh, "https_at", REAL_HTTPS_AT)
+    monkeypatch.setattr(doh, "https_resolver", REAL_HTTPS_RESOLVER)
 
 
 @pytest.fixture(autouse=True)

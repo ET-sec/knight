@@ -730,6 +730,14 @@
  },
  {
   "exception": "DnsError",
+  "function": "https_resolver",
+  "module": "src/knight/doh.py",
+  "values": [
+   "url"
+  ]
+ },
+ {
+  "exception": "DnsError",
   "function": "load_anchors",
   "module": "src/knight/doh.py",
   "values": [
@@ -789,23 +797,6 @@
    "resolver",
    "status",
    "shown"
-  ]
- },
- {
-  "exception": "PinnedFileError",
-  "function": "shipped_resolvers",
-  "module": "src/knight/authorize.py",
-  "values": [
-   "path"
-  ]
- },
- {
-  "exception": "PinnedFileError",
-  "function": "shipped_resolvers",
-  "module": "src/knight/authorize.py",
-  "values": [
-   "str(path)",
-   "exc"
   ]
  },
  {

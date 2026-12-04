@@ -9,9 +9,13 @@ checked. It reads as the admission checks read a batch file: no link followed, n
 only, and at most `MAX_BYTES`, so a FIFO or a device in a pinned file's place is refused at once. `scripts/check_repo.py`
 fails when `PINNED` and `sources.toml` disagree.
 
-`context` builds the TLS context for every request the owner's proof sends (`doh.https`): TLS 1.2 or later, a
-certificate checked against the pinned bundle alone, and the host name checked. It never loads the default trust
+`context` builds the TLS context for the owner's proof's requests to far ends Knight does not choose (`doh.https`,
+`doh.https_at`): TLS 1.2 or later, a certificate checked against the pinned bundle alone, and the host name checked. It never loads the default trust
 store, so the `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables change nothing (07 NET-03, threat T-102).
+`chosen_context` is the same with TLS 1.3 alone, for the hosts Knight itself chooses: the resolvers it ships
+(`resolver_urls`, sent through `doh.https_resolver`) and the release hosts its trust rows pin (supply.py). The far ends Knight does not choose (the
+Registration Data Access Protocol (RDAP) servers, the owner's own server for the well-known file, the dead man's switch
+address) keep `context`, so a proof that works today is not refused for its version (post-quantum floor).
 
 The pins stop an edit to the data, not to Knight's code: whoever can change this file can change both. Step 3B moves
 the pins to a root-owned file.
@@ -27,6 +31,7 @@ import os
 import re
 import ssl
 import stat
+import tomllib
 from pathlib import Path
 
 from knight.gate import repo_root
@@ -42,6 +47,7 @@ PINNED: dict[str, str] = {
     "public_suffix_list.dat": "ba7d836c0ea57a8bcf9f1fcb868066a7554bed029b441ecc6204ad8494a32612",
 }
 CA_BUNDLE = "cacert.pem"
+RESOLVERS = "resolvers.toml"
 # The largest pinned file, the Public Suffix List, is about 330 KB; a file over the cap is refused unread past it.
 MAX_BYTES = 4 * 1024 * 1024
 # As admission.OPEN_FLAGS: never through a symlink, never waiting on a FIFO, never taking a terminal.
@@ -100,10 +106,39 @@ def _read(path: Path) -> bytes:
     return b"".join(chunks)
 
 
+def resolver_urls(where: Path | None = None) -> tuple[str, ...]:
+    """The resolver URLs in the pinned resolvers.toml (in `where`, or folder()), in the file's order: the DNS over
+    HTTPS hosts Knight chooses, which get TLS 1.3. The one parser of that file (authorize.shipped_resolvers reads
+    through it); authorize.Prover reads it once, before any request, and no request reads it."""
+    path = (where or folder()) / RESOLVERS
+    try:
+        doc = tomllib.loads(verified(RESOLVERS, where).decode("utf-8"))
+        urls = tuple(entry["url"] for entry in doc["resolver"])
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
+        raise TrustError(f"cannot read {str(path)!r}: {exc!r}") from exc
+    if not all(isinstance(url, str) for url in urls):
+        raise TrustError(f"{path} names a resolver that is not a URL")
+    return urls
+
+
+def chosen_context(cafile: Path | None = None) -> ssl.SSLContext:
+    """`context` with TLS 1.3 alone, for a host Knight chooses: a resolver it ships or a release host a trust row pins."""
+    return _context(cafile, ssl.TLSVersion.TLSv1_3)
+
+
 def context(cafile: Path | None = None) -> ssl.SSLContext:
     """A client TLS context that trusts the pinned bundle alone, or `cafile` when a test names its own authority."""
+    return _context(cafile, ssl.TLSVersion.TLSv1_2)
+
+
+def _context(cafile: Path | None, minimum: ssl.TLSVersion) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.minimum_version = minimum
+    except ValueError as exc:
+        # A runtime whose TLS library lacks the version cannot require it: Knight's own fault, never the far end's.
+        shown = "TLS 1.3" if minimum == ssl.TLSVersion.TLSv1_3 else "TLS 1.2"
+        raise TrustError(f"this Python's TLS library cannot require {shown}: {exc}") from exc
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.check_hostname = True
     if cafile is not None:

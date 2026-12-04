@@ -493,15 +493,11 @@ def recheck_minutes(path: Path | None = None) -> int:
 
 def shipped_resolvers() -> list[str]:
     """The resolver URLs in config/authorization/resolvers.toml, the pinned list Knight ships."""
-    path = data_dir() / "resolvers.toml"
+    # One parser of the file, trust.resolver_urls; a fault in it is a pinned file fault here.
     try:
-        doc = tomllib.loads(pinned("resolvers.toml").decode("utf-8"))
-        urls = [entry["url"] for entry in doc["resolver"]]
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as exc:
-        raise PinnedFileError(f"cannot read {str(path)!r}: {exc!r}") from exc
-    if not all(isinstance(url, str) for url in urls):
-        raise PinnedFileError(f"{path} names a resolver that is not a URL")
-    return urls
+        return list(trust.resolver_urls(data_dir()))
+    except trust.TrustError as exc:
+        raise PinnedFileError(str(exc)) from exc
 
 
 def resolvers(path: Path | None = None) -> list[str]:
@@ -1399,6 +1395,9 @@ class Prover:
         where it would read as one resolver's failure.
         """
         pinned(trust.CA_BUNDLE)
+        # The resolvers Knight ships, read once here beside the bundle's pin, so a changed resolvers.toml refuses as
+        # Knight's own fault before any request; a query to one of them goes through doh.https_resolver (TLS 1.3).
+        chosen = frozenset(shipped_resolvers())
         if self._anchors is not None:
             anchors = self._anchors
         else:
@@ -1406,17 +1405,19 @@ class Prover:
             anchors = doh.load_anchors(data_dir() / "root-anchors.xml", now, data=pinned("root-anchors.xml"))
         out = {}
         for url in self._resolver_list():
-            out[url] = doh.Validator(self._asker(url, lookups, before), anchors, now.timestamp(), follow_aliases=follow_aliases)
+            out[url] = doh.Validator(self._asker(url, lookups, before, url in chosen), anchors, now.timestamp(), follow_aliases=follow_aliases)
         return out
 
-    def _asker(self, url: str, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None) -> Callable[[dns.name.Name, dns.rdatatype.RdataType], Any]:
+    def _asker(self, url: str, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None,
+               shipped: bool = False) -> Callable[[dns.name.Name, dns.rdatatype.RdataType], Any]:
         def asker(name: dns.name.Name, rdtype: dns.rdatatype.RdataType) -> Any:
             if before is not None:
                 # A stop or the budget raises here, before the request leaves, so what was sent is all that is recorded.
                 before()
             entry = {"via": url, "name": name.to_text(), "type": dns.rdatatype.to_text(rdtype)}
             try:
-                msg = doh.ask(self._fetcher(), url, name, rdtype)
+                fetch = self._fetch if self._fetch is not None else doh.https_resolver if shipped else doh.https
+                msg = doh.ask(fetch, url, name, rdtype)
             except doh.DnsError as exc:
                 lookups.append({**entry, "result": f"error: {exc}"})
                 raise
