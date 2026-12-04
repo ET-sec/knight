@@ -837,3 +837,55 @@ def test_ollama_chat_without_a_schema_leaves_format_out_and_keeps_think_off():
     (sent,) = fake.calls
     assert sent["body"] == {"model": "gemma4:e4b", "messages": MESSAGES, "stream": False, "think": False, "options": {"temperature": 0, "num_predict": 512}}
     assert reply.status == "answered" and reply.text == "plain words"
+
+
+# --- A failed exchange carries a closed word, and the parsed status beside a status word -------
+
+OLLAMA = "http://127.0.0.1:11434"
+
+
+@pytest.mark.parametrize("kind", ["timeout", "oversize", "redirect", "connection"])
+def test_a_failed_exchange_carries_its_kind_as_its_reason_and_no_status(kind):
+    chat = providers.ollama_chat(OLLAMA, "gemma4:e4b", MESSAGES, {}, 1024, 60, Recorder(providers.ProviderError(kind, "it failed")))
+    claude = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "k", Recorder(providers.ProviderError(kind, "it failed")))
+    assert (chat.reason, chat.http_status) == (kind, None) and (claude.reason, claude.http_status) == (kind, None)
+
+
+@pytest.mark.parametrize("status", [400, 404, 500, 503, 599, 100])
+def test_a_non_200_answer_is_a_status_reason_with_the_number_the_library_parsed(status):
+    reply = providers.ollama_chat(OLLAMA, "gemma4:e4b", MESSAGES, {}, 1024, 60, Recorder((status, {"error": "model 'x' not found, HTTP 418"})))
+    assert (reply.status, reply.reason, reply.http_status) == ("error", "status", status)
+
+
+@pytest.mark.parametrize("status", [99, 600, 0, -1, True, "503"])
+def test_a_status_outside_100_to_599_or_not_an_int_keeps_the_word_and_no_number(status):
+    # The number is the one the HTTP library parsed, range checked: never a value from a body or a header's text.
+    reply = providers.ollama_chat(OLLAMA, "gemma4:e4b", MESSAGES, {}, 1024, 60, lambda *a: (status, b"{}"))
+    assert (reply.reason, reply.http_status) == ("status", None)
+
+
+def test_every_error_reply_names_its_word_and_an_answered_one_none():
+    malformed = providers.ollama_chat(OLLAMA, "gemma4:e4b", MESSAGES, {}, 1024, 60, Recorder((200, {"message": None})))
+    answered = providers.ollama_chat(OLLAMA, "gemma4:e4b", MESSAGES, {}, 1024, 60, Recorder((200, ollama_reply("{}"))))
+    assert (malformed.reason, malformed.http_status) == ("malformed", None)
+    assert (answered.status, answered.reason, answered.http_status) == ("answered", None, None)
+    assert providers.anthropic_messages("claude-nonesuch", MESSAGES, 1024, 60, "k", Recorder()).reason == "unsupported"
+    claude = providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((200, {"content": None})))
+    assert claude.reason == "malformed"
+    for stop, word in (("max_tokens", "cut_off"), ("pause_turn", "unexpected_stop")):
+        doc = {"content": [{"type": "text", "text": "x"}], "stop_reason": stop, "usage": {"input_tokens": 1, "output_tokens": 1}}
+        assert providers.anthropic_messages("claude-haiku-5-5", MESSAGES, 1024, 60, "k", Recorder((200, doc))).reason == word
+
+
+def test_the_digest_lookup_names_each_way_it_found_no_digest():
+    tags = {"models": [{"name": "gemma4:e4b", "digest": "B" * 64}, {"name": "bare:1"}]}
+    word = providers.ollama_digest_word
+    assert word(OLLAMA, "gemma4:e4b", 30, Recorder((200, tags))) == providers.Digest("b" * 64, None, None, None)
+    assert word(OLLAMA, "qwen3:4b", 30, Recorder((200, tags)))[2:] == ("unlisted", None)
+    assert word(OLLAMA, "bare:1", 30, Recorder((200, tags)))[2:] == ("no_digest", None)
+    assert word(OLLAMA, "gemma4:e4b", 30, Recorder((200, {"models": "x"})))[2:] == ("malformed", None)
+    assert word(OLLAMA, "gemma4:e4b", 30, Recorder((503, b"busy")))[2:] == ("status", 503)
+    for kind in ("timeout", "oversize", "redirect", "connection"):
+        assert word(OLLAMA, "gemma4:e4b", 30, Recorder(providers.ProviderError(kind, "x")))[2:] == (kind, None)
+    # ollama_digest keeps its shape for consult: the digest, or None and why.
+    assert providers.ollama_digest(OLLAMA, "qwen3:4b", 30, Recorder((200, tags))) == (None, "Ollama does not list qwen3:4b; pull it first")

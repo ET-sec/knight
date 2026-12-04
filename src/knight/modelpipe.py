@@ -84,11 +84,81 @@ REFUSED_HALTED = b"the engagement is halted, so no model call is made"
 HEX = b"0123456789abcdef"
 # The one shape of a digest the chain takes from the model runner: its listing is text from outside Knight.
 DIGEST = re.compile(r"[0-9a-f]{64}")
+# Why a call that was not answered failed, as its model_pipe_reply entry says it: the digest
+# lookup's word or the chat's, each a providers word with its step, digest_mismatch for a lookup that found another
+# digest, chat_no_time for a lookup that left the chat no time, and unknown for a word outside this set. Never the
+# provider's text. schemas/model-pipe-reply.schema.json pins the same set, and the status number beside *_status alone.
+_KINDS = ("timeout", "connection", "redirect", "oversize", "status", "malformed")
+REASONS = frozenset({*(f"digest_{k}" for k in (*_KINDS, "unlisted", "no_digest", "mismatch")),
+                     *(f"chat_{k}" for k in (*_KINDS, "no_time")), "unknown"})
 CHUNK = 65536
+# The reply entry written in place of one schemas/model-pipe-reply.schema.json refuses, or when the schema cannot be
+# read: fixed words and nulls, quoting nothing of the call. It names no call, so consult.used counts
+# the call's reservation at its worst case.
+REPLY_SCHEMA = "model-pipe-reply.schema.json"
+FALLBACK: dict[str, Any] = {
+    "call": None, "call_id": None, "status": "error", "model_returned": None, "model_matched": None, "digest": None,
+    "input_tokens": None, "output_tokens": None, "counted": None, "seconds": None, "reply_sha256": None, "reply_bytes": None,
+    "reason": "unknown", "http_status": None,
+}
 
 
 class _Stop(Exception):
     """The stream ends the call; the message is one of ERRORS."""
+
+
+def failed_why(found: Any, reply: Any, left: float) -> tuple[str | None, int | None]:
+    """The reply entry's reason (a REASONS word, or None for a call answered or refused by the provider) and the status
+    number beside a *_status word, from the digest lookup `found` (providers.Digest), the `reply`, and the seconds the
+    lookup `left` for the chat. A word outside REASONS is written unknown, and the number only beside *_status, only
+    an int from 100 to 599 (providers.http_status)."""
+    from knight import providers
+
+    if reply.status in ("answered", "refused"):
+        return None, None
+    if reply.status == "not_called":
+        step, word, number = "digest", found.reason or "mismatch", found.http_status
+    elif left <= 0:
+        step, word, number = "chat", "no_time", None
+    else:
+        step, word, number = "chat", reply.reason, reply.http_status
+    reason = f"{step}_{word}" if f"{step}_{word}" in REASONS else "unknown"
+    return reason, providers.http_status(number) if reason.endswith("_status") else None
+
+
+def checked(done: dict[str, Any]) -> dict[str, Any]:
+    """`done` when schemas/model-pipe-reply.schema.json takes it, else a copy of FALLBACK, so the write fails closed
+    without losing the reply entry."""
+    from knight import schema
+
+    found: list[str] = []
+    try:
+        loaded = json.loads((repo_root() / "schemas" / REPLY_SCHEMA).read_text(encoding="utf-8"))
+        schema.validate(done, loaded, loaded, REPLY, found)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return dict(FALLBACK)
+    return done if not found else dict(FALLBACK)
+
+
+def named(reply: Any, config: dict[str, Any]) -> str | None:
+    """The reply entry's model_returned: the configured model when the reply names exactly it, else None, so no word
+    of the provider's choosing reaches the chain."""
+    return config["model"] if reply.model == config["model"] else None
+
+
+def counts(reply: Any, worst: dict[str, Any], left: float) -> tuple[str, int, int]:
+    """What the reply entry counts for one call: (counted, input_tokens, output_tokens).
+
+    None for a call that asked no model. The provider's counts only when each is at most the reservation's worst case,
+    since they are numbers of the model server's choosing that consult.used sums into the budget; past it or missing,
+    the worst case, counted bound. A count under what the model used cannot be told from the reply,
+    and LIMITATIONS says what it spends."""
+    if reply.status == "not_called" or (reply.status == "error" and left <= 0):
+        return "none", 0, 0
+    tokens_in, tokens_out = reply.input_tokens, reply.output_tokens
+    if tokens_in is not None and tokens_out is not None and tokens_in <= worst["input_tokens"] and tokens_out <= worst["output_tokens"]:
+        return "provider", tokens_in, tokens_out
+    return "bound", worst["input_tokens"], worst["output_tokens"]
 
 
 def _token() -> bytearray:
@@ -396,7 +466,8 @@ class Pipe:
             raise _Stop(CHAIN) from exc
         started = time.monotonic()
         timeout = min(float(held["timeout"]), self._left())
-        seen, _ = providers.ollama_digest(config["base_url"], config["model"], max(1.0, min(timeout, consult.DIGEST_TIMEOUT)))
+        found = providers.ollama_digest_word(config["base_url"], config["model"], max(1.0, min(timeout, consult.DIGEST_TIMEOUT)))
+        seen = found.digest
         left = timeout - (time.monotonic() - started)
         if seen != config["digest"]:
             reply = providers.Reply(status="not_called")
@@ -404,23 +475,19 @@ class Pipe:
             reply = providers.Reply(status="error", error="timeout")
         else:
             reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left)
+        reason, number = failed_why(found, reply, left)
         seconds = round(time.monotonic() - started, 3)
-        if reply.status == "not_called" or (reply.status == "error" and left <= 0):
-            counted, tokens_in, tokens_out = "none", 0, 0
-        elif reply.input_tokens is not None and reply.output_tokens is not None:
-            counted, tokens_in, tokens_out = "provider", reply.input_tokens, reply.output_tokens
-        else:
-            counted, tokens_in, tokens_out = "bound", worst["input_tokens"], worst["output_tokens"]
+        counted, tokens_in, tokens_out = counts(reply, worst, left)
         text = reply.text.encode("utf-8") if reply.status == "answered" and reply.text is not None else None
         done = {
             "call": call["seq"], "call_id": self.call_id,
             "status": {"answered": "answered", "refused": "refused_by_provider", "not_called": "not_called"}.get(reply.status, "error"),
-            "model_returned": reply.model, "digest": seen if seen is not None and DIGEST.fullmatch(seen) else None, "input_tokens": tokens_in, "output_tokens": tokens_out, "counted": counted,
+            "model_returned": named(reply, config), "model_matched": named(reply, config) is not None, "digest": seen if seen is not None and DIGEST.fullmatch(seen) else None, "input_tokens": tokens_in, "output_tokens": tokens_out, "counted": counted,
             "seconds": seconds, "reply_sha256": None if text is None else hashlib.sha256(text).hexdigest(),
-            "reply_bytes": None if text is None else len(text),
+            "reply_bytes": None if text is None else len(text), "reason": reason, "http_status": number,
         }
         try:
-            audit.append(self.engagement, REPLY, done)
+            audit.append(self.engagement, REPLY, checked(done))
         except audit.AuditError:
             # The reservation stays in the chain, so the call counts at its worst case.
             pass

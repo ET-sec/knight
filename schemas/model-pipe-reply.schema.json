@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight model pipe reply",
+  "description": "The data of one model_pipe_reply audit entry, which src/knight/modelpipe.py writes after each model call a tool's model pipe makes. It holds hashes, lengths and counts, never a prompt or a reply, the configured model or null where the reply named a model, and for a call that was not answered one closed reason word (modelpipe.REASONS), never the provider's text. http_status is the status the HTTP library parsed, from 100 to 599, written only beside a word that ends in _status, and null otherwise.",
+  "type": "object",
+  "required": [
+    "call",
+    "call_id",
+    "status",
+    "model_returned",
+    "model_matched",
+    "digest",
+    "input_tokens",
+    "output_tokens",
+    "counted",
+    "seconds",
+    "reply_sha256",
+    "reply_bytes",
+    "reason",
+    "http_status"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "call": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "The seq of this call's model_pipe_call entry; null in the fixed fallback (modelpipe.FALLBACK) alone, which the last rule pins."
+    },
+    "call_id": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "status": {
+      "enum": ["answered", "refused_by_provider", "not_called", "error"]
+    },
+    "model_returned": {
+      "type": ["string", "null"],
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$",
+      "description": "The configured model when the reply named exactly it, else null: never a word of the provider's choosing. The pattern is consult.MODEL_ID, the shape [model_pipe] model takes."
+    },
+    "model_matched": {
+      "type": ["boolean", "null"],
+      "description": "Whether the reply named the configured model; model_returned is that model when true and null when false."
+    },
+    "digest": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "input_tokens": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 65600,
+      "description": "At most the reservation's worst case, every prompt byte a token plus framing: a request frame's body (modelshim.MAX_REQUEST) bounds its bytes, plus consult.FRAMING_TOKENS."
+    },
+    "output_tokens": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "maximum": 4096,
+      "description": "At most the reservation's worst case, [model_pipe] max_tokens, which consult.MAX_MAX_TOKENS caps."
+    },
+    "counted": {
+      "enum": ["none", "provider", "bound", null]
+    },
+    "seconds": {
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "reply_sha256": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "reply_bytes": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "reason": {
+      "enum": [
+        "digest_timeout",
+        "digest_connection",
+        "digest_redirect",
+        "digest_oversize",
+        "digest_status",
+        "digest_malformed",
+        "digest_unlisted",
+        "digest_no_digest",
+        "digest_mismatch",
+        "chat_timeout",
+        "chat_connection",
+        "chat_redirect",
+        "chat_oversize",
+        "chat_status",
+        "chat_malformed",
+        "chat_no_time",
+        "unknown",
+        null
+      ],
+      "description": "Why a call that was not answered failed: the digest lookup's word or the chat's, or unknown for a word outside this set; null for an answered call and for one the provider refused, whose status already says so."
+    },
+    "http_status": {
+      "type": ["integer", "null"]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "reason": {
+            "enum": ["digest_status", "chat_status"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "http_status": {
+            "type": ["integer", "null"],
+            "minimum": 100,
+            "maximum": 599,
+            "description": "Null when the library parsed a status outside 100 to 599, which http.client takes up to 999."
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "properties": {
+            "reason": {
+              "enum": ["digest_status", "chat_status"]
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "http_status": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "model_matched": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "model_returned": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "properties": {
+            "model_matched": {
+              "const": true
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "model_returned": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "call": {
+            "type": "integer"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "call_id": {"type": "string"},
+          "model_matched": {"type": "boolean"},
+          "input_tokens": {"type": "integer"},
+          "output_tokens": {"type": "integer"},
+          "counted": {"enum": ["none", "provider", "bound"]},
+          "seconds": {"type": "number"}
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "call": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "description": "The fixed fallback (modelpipe.FALLBACK), written in place of an entry this schema refuses: every field null but these two words.",
+        "properties": {
+          "call_id": {"const": null},
+          "status": {"const": "error"},
+          "model_returned": {"const": null},
+          "model_matched": {"const": null},
+          "digest": {"const": null},
+          "input_tokens": {"const": null},
+          "output_tokens": {"const": null},
+          "counted": {"const": null},
+          "seconds": {"const": null},
+          "reply_sha256": {"const": null},
+          "reply_bytes": {"const": null},
+          "reason": {"const": "unknown"},
+          "http_status": {"const": null}
+        }
+      }
+    }
+  ]
+}

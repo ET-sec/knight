@@ -6617,7 +6617,8 @@ def test_limitations_says_the_relay_reaches_a_local_model_only() -> None:
     for phrase in ("`src/knight/modelpipe.py`", "`[model_pipe]`", "`config/knight.toml`", "Ollama", "loopback address",
                    "pinned by digest", "under every `model_policy`", "`model_calls_max` or `tokens_max`",
                    "A hosted relay is not built", "beside the egress guard, never in its place",
-                   "`model_pipe_call`", "`model_pipe_reply`", "never a prompt or a reply"):
+                   "`model_pipe_call`", "`model_pipe_reply`", "never a prompt or a reply",
+                   "a closed reason word and the HTTP status number beside a status word, never the provider's text"):
         assert phrase in effect, f"the relay row does not say {phrase!r}"
     assert "LiteLLM" not in " ".join((gap, effect, closed))
 
@@ -7269,3 +7270,14 @@ def test_the_settle_row_names_the_grace_and_the_answer_the_dispatcher_gives() ->
     for phrase in ("class `infra_transient`", "`knight reconcile`", "answered not run", "`knight run`, `knight verify`, `knight ci` or `knightd`"):
         assert phrase in effect, phrase
     assert "its start stays open for a halt or knight reconcile" in dispatch._unsettled(dispatch.credential._now(), {0}, [{}])[1][0].reasons[0]
+
+
+def test_limitations_says_a_model_that_under_reports_its_tokens_spends_less_of_tokens_max() -> None:
+    """The model pipe takes a provider's counts from 0 up to the call's reserved worst case, and a
+    row says what an under-report spends and what still holds."""
+    gap, effect, closed = _row_with(_gap_rows(), "reports fewer tokens than it used")
+    for phrase in ("`src/knight/modelpipe.py`", "at most the call's reserved worst case", "`counted: bound`",
+                   "spend less of the signed scope's `tokens_max` than they used", "`model_calls_max`",
+                   "the cap on request frames per call", "the operator's own choice"):
+        assert phrase in effect, f"the under-report row does not say {phrase!r}"
+    assert closed.startswith("Accepted")

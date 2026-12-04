@@ -127,7 +127,7 @@ STDERR_SHOWN = 4000
 # What a red run prints of each chain entry between the discovery's start and its end, beside its kind:
 # Knight's own words and the model pipe's fields that say which refusal the harness made, never a hash or a text.
 SPAN_FIELDS = ("call", "status", "reasons", "failure_class", "provider", "model", "endpoint", "digest", "model_returned",
-               "counted", "messages", "seconds")
+               "counted", "messages", "seconds", "reason", "http_status")
 
 
 def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, model_calls: int,

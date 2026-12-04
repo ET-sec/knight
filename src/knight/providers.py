@@ -142,6 +142,32 @@ class Reply:
     # provider's own error body naming that status's error type, and not a blocked output (ANTHROPIC_UNBILLED).
     # consult counts such a call at no tokens and no dollars.
     unbilled: bool = False
+    # Why a call that was not answered failed, one word of REASONS, never the provider's text, and the
+    # status the HTTP library parsed, 100 to 599, beside the word `status` alone. None for an answer.
+    reason: str | None = None
+    http_status: int | None = None
+
+
+# The closed words a Reply or a digest lookup names its failure by: a ProviderError's own kind, a non-200 answer, a
+# reply with nothing to read, and Anthropic's own (a model the table does not hold, a cut off or unexpected stop); and
+# for the digest lookup, a model Ollama does not list or lists with no digest.
+REASONS = frozenset({"timeout", "connection", "redirect", "oversize", "status", "malformed", "unsupported", "cut_off",
+                     "unexpected_stop", "unlisted", "no_digest"})
+
+
+def http_status(status: object) -> int | None:
+    """`status` when it is an int from 100 to 599, the range an HTTP status has; else None. A bool is not taken."""
+    return status if type(status) is int and 100 <= status <= 599 else None
+
+
+class Digest(NamedTuple):
+    """What a digest lookup found: the digest, or None with why (provider words, for a person) and its REASONS word, and
+    the parsed status beside the word `status`."""
+
+    digest: str | None
+    why: str | None
+    reason: str | None
+    http_status: int | None
 
 
 def _read(resp: Any, deadline: float, sock: socket.socket | None = None) -> bytes:
@@ -278,7 +304,8 @@ def _failed(status: int, raw: bytes, unbilled: Mapping[int, str] = MappingProxyT
     if clean and isinstance(doc, dict):
         err = doc["error"]
         clean = err["type"] == unbilled.get(status) and OUTPUT_BLOCKED not in err["message"].lower()
-    return Reply(status="error", error=f"HTTP {status}" + (f": {detail}" if detail else ""), unbilled=clean and status in unbilled)
+    return Reply(status="error", error=f"HTTP {status}" + (f": {detail}" if detail else ""), unbilled=clean and status in unbilled,
+                 reason="status", http_status=http_status(status))
 
 
 # --- Ollama -----------------------------------------------------------------------
@@ -299,13 +326,13 @@ def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schem
     try:
         status, raw = (transport or send)("POST", base_url + "/api/chat", {"Content-Type": "application/json"}, json.dumps(body).encode(), timeout)
     except ProviderError as exc:
-        return Reply(status="error", error=f"{exc.kind}: {exc}")
+        return Reply(status="error", error=f"{exc.kind}: {exc}", reason=exc.kind)
     if status != 200:
         return _failed(status, raw)
     doc = _json(raw)
     message = doc.get("message") if isinstance(doc, dict) else None
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-        return Reply(status="error", error="malformed: Ollama's reply holds no message content")
+        return Reply(status="error", error="malformed: Ollama's reply holds no message content", reason="malformed")
     notes = []
     if doc.get("done") is not True:
         notes.append("Ollama did not mark the reply done")
@@ -325,21 +352,30 @@ def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schem
 
 def ollama_digest(base_url: str, model: str, timeout: float, transport: Send | None = None) -> tuple[str | None, str | None]:
     """The digest Ollama lists for this model at /api/tags, or None and why."""
+    found = ollama_digest_word(base_url, model, timeout, transport)
+    return found.digest, found.why
+
+
+def ollama_digest_word(base_url: str, model: str, timeout: float, transport: Send | None = None) -> Digest:
+    """The digest Ollama lists for this model at /api/tags, or None with why, its REASONS word, and the parsed status
+    beside the word `status`."""
     try:
         status, raw = (transport or send)("GET", base_url + "/api/tags", {}, None, timeout)
     except ProviderError as exc:
-        return None, f"{exc.kind}: {exc}"
+        return Digest(None, f"{exc.kind}: {exc}", exc.kind, None)
     if status != 200:
-        return None, _failed(status, raw).error
+        return Digest(None, _failed(status, raw).error, "status", http_status(status))
     doc = _json(raw)
     models = doc.get("models") if isinstance(doc, dict) else None
     if not isinstance(models, list):
-        return None, "malformed: Ollama's model list is not a list"
+        return Digest(None, "malformed: Ollama's model list is not a list", "malformed", None)
     for m in models:
         if isinstance(m, dict) and model in (m.get("name"), m.get("model")):
             digest = m.get("digest")
-            return (digest.lower(), None) if isinstance(digest, str) else (None, "Ollama lists the model with no digest")
-    return None, f"Ollama does not list {model}; pull it first"
+            if isinstance(digest, str):
+                return Digest(digest.lower(), None, None, None)
+            return Digest(None, "Ollama lists the model with no digest", "no_digest", None)
+    return Digest(None, f"Ollama does not list {model}; pull it first", "unlisted", None)
 
 
 # --- Anthropic --------------------------------------------------------------------
@@ -359,11 +395,11 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
     """
     shape = ANTHROPIC_MODELS.get(model)
     if shape is None:
-        return Reply(status="not_called", error=unsupported(model))
+        return Reply(status="not_called", error=unsupported(model), reason="unsupported")
     system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
     turns = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "system"]
     if not turns or turns[-1]["role"] != "user":
-        return Reply(status="not_called", error="malformed request: the last turn is not the user's, so nothing was sent")
+        return Reply(status="not_called", error="malformed request: the last turn is not the user's, so nothing was sent", reason="malformed")
     body: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
@@ -378,12 +414,12 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
     try:
         status, raw = (transport or send)("POST", ANTHROPIC_URL, headers, json.dumps(body).encode(), timeout)
     except ProviderError as exc:
-        return Reply(status="error", error=f"{exc.kind}: {exc}")
+        return Reply(status="error", error=f"{exc.kind}: {exc}", reason=exc.kind)
     if status != 200:
         return _failed(status, raw, ANTHROPIC_UNBILLED)
     doc = _json(raw)
     if not isinstance(doc, dict) or not isinstance(doc.get("content"), list):
-        return Reply(status="error", error="malformed: Anthropic's reply holds no content list")
+        return Reply(status="error", error="malformed: Anthropic's reply holds no content list", reason="malformed")
     usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
     parts = [_count(usage.get(k)) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
     input_tokens = None if parts[0] is None else sum(p or 0 for p in parts)
@@ -398,8 +434,8 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
         category = details.get("category")
         return Reply(status="refused", category=_shown(category) if category is not None else None, **common)
     if doc.get("stop_reason") == "max_tokens":
-        return Reply(status="error", error="cut off: the reply reached max_tokens before it ended, so it was not read; raise max_tokens in [advisor] or choose a model that spends fewer tokens", **common)
+        return Reply(status="error", error="cut off: the reply reached max_tokens before it ended, so it was not read; raise max_tokens in [advisor] or choose a model that spends fewer tokens", reason="cut_off", **common)
     if doc.get("stop_reason") != ANSWERED_STOP:
-        return Reply(status="error", error=f"unexpected stop: Anthropic's reply stopped for a reason the advisor does not read ({common['stop'] or 'none given'}), so it was not read", **common)
+        return Reply(status="error", error=f"unexpected stop: Anthropic's reply stopped for a reason the advisor does not read ({common['stop'] or 'none given'}), so it was not read", reason="unexpected_stop", **common)
     text = "".join(b["text"] for b in doc["content"] if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
     return Reply(status="answered", text=text, **common)
