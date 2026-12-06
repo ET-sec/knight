@@ -593,7 +593,8 @@ def disk_encryption() -> Check:
 
 
 def signing_key(path: Path) -> Check:
-    """The operator's private key: owner-only, and, when an anchor is installed, the key it pins."""
+    """The operator's private key file: owner-only, and both halves of a signer pair, read whole by scope.private_pair
+    whether or not an anchor is installed; when one is, the pair it pins."""
     if not path.exists():
         return Check("signing key", FAIL, f"{path} does not exist")
     if not _private(path):
@@ -602,15 +603,15 @@ def signing_key(path: Path) -> Check:
         found = anchor_file.load()
     except anchor_file.AnchorError as exc:
         return Check("signing key", FAIL, f"{path} is owner-only, and the anchor is refused: {exc}")
-    if found is None:
-        return Check("signing key", OK, f"{path} is owner-only")
     try:
-        key = scope._private_key(path)
+        pair = scope.private_pair(path)
     except (anchor_file.AnchorError, scope.ScopeError) as exc:
         return Check("signing key", FAIL, f"{path}: {exc}")
     except (OSError, ValueError, TypeError, UnsupportedAlgorithm) as exc:
-        return Check("signing key", FAIL, f"cannot read {path} as an ed25519 private key: {exc}")
-    return Check("signing key", OK, f"{path} is owner-only and is the key the anchor pins, {anchor_file.fingerprint(key.public_key())}")
+        return Check("signing key", FAIL, f"cannot read {path} as a signer pair private key: {exc}")
+    if found is None:
+        return Check("signing key", OK, f"{path} is owner-only and is a signer pair, {anchor_file.fingerprint(pair.public())}")
+    return Check("signing key", OK, f"{path} is owner-only and is the signer pair the anchor pins, {anchor_file.fingerprint(pair.public())}")
 
 
 def passkeys() -> Check:

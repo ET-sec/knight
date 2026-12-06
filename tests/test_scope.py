@@ -1,4 +1,4 @@
-import base64
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import gitrepo
+import pairfix
 import pytest
 import yaml
 from opabin import needs_opa
@@ -551,8 +552,7 @@ def test_the_signed_bytes_cover_the_objectives_and_the_canary_block(lab, keys):
     # A scope signed with a duplicate objective id is refused at verify, by the schema check.
     hand = with_blocks([OBJECTIVE, dict(OBJECTIVE, text="Other words.")])
     lab.write_text(yaml.safe_dump(hand))
-    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
-    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    pairfix.sign_scope_file(lab, keys[0])
     with pytest.raises(scope.ScopeError, match="does not match the scope schema: .*objectives\\[1\\]\\.id"):
         scope.verify(lab, keys[1])
 
@@ -576,8 +576,7 @@ def hand_signed(lab, keys, *entries):
     # scope.sign refuses two entries for one host, so this writes the signature as sign writes it, over the same
     # canonical bytes with the same key, to show that verify refuses such a scope on its own.
     with_endpoints(lab, *entries)
-    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
-    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    pairfix.sign_scope_file(lab, keys[0])
 
 
 ONE_HOST = [("juice-shop.lab.test", "Juice-Shop.lab.test"), ("juice-shop.lab.test", "juice-shop.lab.test."),
@@ -816,8 +815,7 @@ def with_servers(lab, *entries):
 def servers_hand_signed(lab, keys, *entries):
     # scope.sign refuses two entries for one host and port, so this writes the signature as sign writes it.
     with_servers(lab, *entries)
-    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
-    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    pairfix.sign_scope_file(lab, keys[0])
 
 
 ONE_SERVER_REASON = ('<scope>: mcp_servers entries "ledgerline" and "other \\"one\\"\\n\\u202e" name one target and port as '
@@ -1111,11 +1109,12 @@ def test_environment_rows_need_a_target_and_an_environment_from_the_two_words(ro
     assert problems and all("scope.environments" in p for p in problems), problems
 
 
-# The summary of a scope without the field, as it was before the field existed.
+# The summary of a scope without the field, as it was before the field existed, with the key file's word (pair, where
+# it was ed25519).
 SUMMARY_BASE = {"engagement": "e", "operator": "o", "targets": ["juice-shop.lab.test", "198.51.100.0/24"], "window": {"start": "s", "end": "x"}}
 SUMMARY_BEFORE = (
     "scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; approvers none; "
-    "approval signers ed25519; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
+    "approval signers pair; require attestation no; autonomy ask, never-auto lifted: none; standing approvals 0; "
     "capture none; techniques not listed; recheck 5 minutes by default; authorization none"
 )
 
@@ -1170,7 +1169,7 @@ def test_signing_with_the_key_file_prints_the_summary(lab, keys, capsys, monkeyp
     def key_alone(path, key, *a, **k):
         # The key file's signature, so the command's check after sign passes, and no passkey is asked.
         out = scope.signature_path(path)
-        out.write_text(base64.b64encode(scope._private_key(key).sign(scope.canonical_bytes(scope.load(path)))).decode() + "\n")
+        out.write_text(pairfix.scope_sig_text(pairfix.pair_signed("scope", scope.canonical_bytes(scope.load(path)), key)))
         return out
 
     monkeypatch.setattr(scope, "sign", key_alone)
@@ -1500,8 +1499,7 @@ def campaign_doc(lab, block=CAMPAIGN, limits=LOOP_LIMITS, **fields):
 
 def signed_by_hand(lab, keys):
     """The signature scope.sign would write, made without its checks, to show that verify refuses on its own."""
-    signature = scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(lab)))
-    scope.signature_path(lab).write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    pairfix.sign_scope_file(lab, keys[0])
 
 
 def refused_everywhere(lab, keys, reason, at_verify=None):
@@ -2124,9 +2122,9 @@ def test_the_summary_quotes_every_value_but_knights_own_words_and_numbers():
     assert SUMMARY_BEFORE.startswith("scope for engagement 'e', operator 'o'; targets 'juice-shop.lab.test', '198.51.100.0/24'; window 's' to 'x'; ")
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
     words = scope.summary(SUMMARY_BASE | {
-        "autonomy": {"level": "standing", "allow_never_auto": ["data_change", "off_plan"]}, "approval_signers": ["webauthn", "ed25519"],
+        "autonomy": {"level": "standing", "allow_never_auto": ["data_change", "off_plan"]}, "approval_signers": ["webauthn", "pair"],
         "authorization": {"mode": "letter", "recheck_minutes": 3}, "address_families": [4, 6], "resolved_families": [4]})
-    for part in ("autonomy standing, never-auto lifted: data_change, off_plan", "approval signers ed25519, webauthn", "recheck 3 minutes",
+    for part in ("autonomy standing, never-auto lifted: data_change, off_plan", "approval signers pair, webauthn", "recheck 3 minutes",
                  "address families 4, 6, resolved families 4", "authorization letter"):
         assert part in words, part
     # A value in the place of one of those words that is not one shows in quotes, and so does a number written as text.
@@ -2266,3 +2264,214 @@ def test_an_https_mcp_server_verifies_and_an_ai_endpoint_without_scheme_reads_ht
     assert (slots["ai.scheme"], slots["ai.host_header"]) == ("http", "juice-shop.lab.test:8080")
     secure = run.ai_slots("assistant", AI_ENDPOINT["target"], with_endpoint(scheme="https", port=443)["scope"])
     assert (secure["ai.scheme"], secure["ai.host_header"]) == ("https", "juice-shop.lab.test")
+
+
+# --- the signer pair's key files -------------------
+
+
+def _old_key(private, public):
+    """An operator key as knight scope keygen wrote it before the pair: one Ed25519 key in each file."""
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    private.write_bytes(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    private.chmod(0o600)
+    public.write_bytes(key.public_key().public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo))
+    return key
+
+
+def _blocks(path):
+    text = path.read_bytes()
+    return [b"-----BEGIN" + part for part in text.split(b"-----BEGIN")[1:]]
+
+
+def test_keygen_writes_the_signer_pair_two_pem_blocks_in_each_file(keys):
+    # Failing before W1: keygen wrote one Ed25519 key, and the loaders returned it. Each file now holds the Ed25519 key
+    # then the module lattice digital signature algorithm (ML-DSA) key, ML-DSA-65, and the loaders read the pair whole.
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+
+    from knight import signer
+
+    private, public = keys
+    # The header is built from its parts, so no private key header stands in the source for a secret scanner.
+    begin = b"-----BEGIN "
+    assert [b.split(b"\n")[0] for b in _blocks(private)] == [begin + b"PRIVATE" + b" KEY-----"] * 2
+    assert [b.split(b"\n")[0] for b in _blocks(public)] == [begin + b"PUBLIC KEY-----"] * 2
+    pair = scope.private_pair(private)
+    assert type(pair) is signer.PrivatePair and pair.public() == scope.public_pair(public)
+    assert isinstance(scope.read_public_pair(public).ed25519, Ed25519PublicKey)
+    assert isinstance(scope.read_public_pair(public).mldsa65, MLDSA65PublicKey)
+
+
+def test_a_key_file_holding_one_key_alone_is_refused_and_never_read_as_ed25519(tmp_path):
+    # Failing before W1 (condition 1): the loaders took a file of one Ed25519 key. Each refuses it now, and names the
+    # upgrade; no loader falls back to the bare Ed25519 key.
+    private, public = tmp_path / "old.key", tmp_path / "old.pub"
+    _old_key(private, public)
+    for load, path in ((scope.private_pair, private), (scope.public_pair, public), (scope.read_public_pair, public)):
+        with pytest.raises(scope.ScopeError, match="holds one key alone, not the signer pair; run knight scope keygen --upgrade"):
+            load(path)
+
+
+@pytest.mark.parametrize("change", ["three blocks", "out of order", "text after", "text before", "public in private", "carriage returns"])
+def test_a_pair_file_of_another_shape_is_refused_by_the_strict_parser(keys, tmp_path, change):
+    # Failing before W1: the one loader read the first PEM block it found. A pair file is two blocks, the Ed25519 key's
+    # then the ML-DSA-65 key's, and nothing else but blank lines.
+    private, public = keys
+    ed, ml = _blocks(private)
+    shaped = {
+        "three blocks": ed + ml + ed,
+        "out of order": ml + ed,
+        "text after": ed + ml + b"comment\n",
+        "text before": b"key:\n" + ed + ml,
+        "public in private": b"".join(_blocks(public)),
+        "carriage returns": (ed + ml).replace(b"\n", b"\r\n"),
+    }[change]
+    private.write_bytes(shaped)
+    with pytest.raises(scope.ScopeError):
+        scope.private_pair(private)
+    # Blank lines between and after the blocks are the one thing the parser lets by.
+    private.write_bytes(ed + b"\n" + ml + b"\n\n")
+    assert scope.private_pair(private).public() == scope.public_pair(public)
+
+
+def test_upgrade_keeps_the_ed25519_key_as_the_pairs_half_and_adds_an_ml_dsa_key(tmp_path):
+    # Failing before W1 (the wiring plan's Q2 A): there was no way to move an operator's key to the pair. The upgrade
+    # keeps the Ed25519 key, so history it signed verifies with the pair's own Ed25519 half.
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+
+    from knight import anchor
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    old = _old_key(private, public)
+    # The upgrade returns the private pair it wrote (keygen --upgrade signs its history true markers with it).
+    pair = scope.upgrade_key(private, public).public()
+    assert pair.ed25519.public_bytes_raw() == old.public_key().public_bytes_raw() and isinstance(pair.mldsa65, MLDSA65PublicKey)
+    assert scope.public_pair(public) == pair == scope.private_pair(private).public()
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert anchor.fingerprint(pair) == "pair-sha256:" + hashlib.sha256(
+        pair.ed25519.public_bytes_raw() + pair.mldsa65.public_bytes_raw()).hexdigest()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["op.key", "op.pub"]
+    with pytest.raises(scope.ScopeError, match="already holds a signer pair"):
+        scope.upgrade_key(private, public)
+    public.write_bytes(b"not a key\n")
+    with pytest.raises(scope.ScopeError, match="is not one Ed25519 private key in PEM"):
+        scope.upgrade_key(public, private)
+
+
+def test_an_upgrade_that_fails_at_the_rename_leaves_the_old_key_and_no_temporary_file(tmp_path, monkeypatch):
+    # Failing before W1: the upgrade writes each file beside itself and renames it in, so a failure leaves the old file
+    # whole and nothing else behind.
+    import os
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    _old_key(private, public)
+    before = private.read_bytes()
+
+    def broken(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", broken)
+    with pytest.raises(OSError, match="disk full"):
+        scope.upgrade_key(private, public)
+    assert private.read_bytes() == before and sorted(p.name for p in tmp_path.iterdir()) == ["op.key", "op.pub"]
+
+
+def test_an_upgrade_cut_between_its_two_files_is_mended_by_running_it_again(tmp_path, monkeypatch):
+    # Failing before the fix: the upgrade replaced the private file first, so a run cut before the public one left
+    # a pair private file beside the old public key, a second run said "already holds a signer pair", and every loader
+    # said the public file holds one key alone. The public file is written first: a run cut after it leaves the old
+    # private key whole, and a second run makes a fresh ML-DSA half and rewrites both.
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    old = _old_key(private, public)
+    before = private.read_bytes()
+    real = scope._replace
+    written: list[Path] = []
+
+    def cut_at_the_second(path, data, **kind):
+        if written:
+            raise OSError("cut between the two files")
+        written.append(path)
+        real(path, data, **kind)
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="cut between the two files"):
+        patch.setattr(scope, "_replace", cut_at_the_second)
+        scope.upgrade_key(private, public)
+    pair = scope.upgrade_key(private, public).public()
+    assert written == [public] and before != private.read_bytes()
+    assert pair.ed25519.public_bytes_raw() == old.public_key().public_bytes_raw()
+    assert scope.public_pair(public) == pair == scope.private_pair(private).public()
+    assert private.stat().st_mode & 0o777 == 0o600 and sorted(p.name for p in tmp_path.iterdir()) == ["op.key", "op.pub"]
+
+
+def test_the_private_key_file_is_owner_only_from_its_first_byte(tmp_path, monkeypatch):
+    # Guards the other side (passed before): the private file exists, mode 0600, before a byte of a
+    # key is written, so a write that fails leaves no readable key.
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    real = Path.write_bytes
+
+    def first_write_fails(self, data):
+        if self == private:
+            assert self.stat().st_mode & 0o777 == 0o600
+            raise OSError("interrupted")
+        return real(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", first_write_fails)
+    with pytest.raises(OSError, match="interrupted"):
+        scope.generate_key(private, public)
+    assert private.stat().st_mode & 0o777 == 0o600 and private.read_bytes() == b""
+
+
+# Car W2 of the wiring train: the scope's `.sig` holds the operator's signer pair's format 2 document, one line of
+# compact JSON, and verify checks both halves against the public pair. Failing before: sign wrote the Ed25519 half's
+# signature in base64 and verify checked that half alone.
+def test_scope_sign_writes_the_pairs_document_on_one_line(lab, keys):
+    import pairfix
+    from knight import signer
+
+    out = scope.sign(lab, keys[0])
+    text = out.read_text(encoding="ascii")
+    document = signer.parse_document(text)
+    assert text == pairfix.scope_sig_text(document) and text.count("\n") == 1
+    assert document["format"] == 2 and set(document) == {"format", signer.ED25519, signer.MLDSA65}
+    signer.verify("scope", scope.canonical_bytes(scope.load(lab)), document, scope.public_pair(keys[1]))
+
+
+@pytest.mark.parametrize("forge", ["the ML-DSA half stripped", "the ML-DSA half of another pair"])
+def test_a_scope_sig_the_pair_did_not_make_whole_is_refused(lab, keys, forge):
+    import pairfix
+
+    scope.sign(lab, keys[0])
+    forged = pairfix.FORGED[forge]("scope", scope.canonical_bytes(scope.load(lab)), keys[0])
+    scope.signature_path(lab).write_text(pairfix.scope_sig_text(forged), encoding="ascii")
+    with pytest.raises(scope.ScopeError, match="does not match its contents"):
+        scope.verify(lab, keys[1])
+
+
+def test_a_scope_sig_written_before_the_pair_is_refused_with_words_to_sign_again(lab, keys):
+    # There is no history path for a live scope: the operator signs it again with the pair.
+    import pairfix
+
+    scope.signature_path(lab).write_text(pairfix.before_pair_scope_sig(lab, keys[0]), encoding="ascii")
+    with pytest.raises(scope.ScopeError, match=r"before the signer pair; sign the scope again with the pair: knight scope sign"):
+        scope.verify(lab, keys[1])
+
+
+@pytest.mark.parametrize("spoil", ["a name twice", "trailing text"])
+def test_a_scope_sig_with_a_name_twice_or_trailing_text_is_refused(lab, keys, spoil):
+    from knight import signer
+
+    out = scope.sign(lab, keys[0])
+    line = out.read_text(encoding="ascii").strip()
+    document = signer.parse_document(line)
+    if spoil == "a name twice":
+        # The same document with its format named twice: a lenient reader keeps the last and verifies it.
+        line = '{"format":2,' + line[1:]
+        assert json.loads(line) == document
+    else:
+        line += ' {"format":2}'
+    out.write_text(line + "\n", encoding="ascii")
+    with pytest.raises(scope.ScopeError, match="no readable signature"):
+        scope.verify(lab, keys[1])

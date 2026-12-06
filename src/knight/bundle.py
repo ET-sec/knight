@@ -30,11 +30,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from knight import allowances, anchor, audit, gate, passkey, paths, report, scope
+from knight import anchor, audit, gate, passkey, paths, report, scope, signer
 
 SCHEMA = "knight.bundle/1"
 MANIFEST = "manifest.json"
@@ -53,9 +52,8 @@ SCOPE_BYTES = "scope/scope.canonical.json"
 SIG_SUFFIX = ".sig.json"
 # The purpose the operator's statement over a manifest names, so it is never read as another kind (decision 0047, item 4).
 STATEMENT_KIND = "knight.bundle.v1"
-# The allowance register's row for the statement's signature, Ed25519 alone (src/knight/allowances.py):
-# `sign` signs only while the register holds it, as signer.verify_classical verifies format 1 only while it holds t1-23.
-SIGN_ALLOWANCE = "t1-22-bundle"
+# The signer kind the statement is signed under (signer.KINDS): its label is what the checker verifies both halves over.
+SIGNER_KIND = "bundle"
 # The caps the checker holds a bundle to (checker/knight_check.py): a bundle over one is refused here, so the
 # exporter never writes a folder the checker cannot read.
 MAX_CHAIN = 64 * 1024 * 1024
@@ -251,23 +249,26 @@ def _passkey_file(path: Path, verified: dict[str, Any], canonical: bytes) -> byt
     return None if checked is None else raw
 
 
-def _operator_key(pub: Path) -> tuple[Ed25519PublicKey, bytes, str]:
-    """The operator's public key, loaded once through scope.py so the root-owned anchor is asked, in the form `knight
-    scope keygen` writes it, and its fingerprint. Every signature the bundle keeps is checked with this one key."""
+def _operator_key(pub: Path) -> tuple[signer.PublicPair, bytes, str]:
+    """The operator's signer pair, loaded once through scope.py so the root-owned anchor is asked, then the public key
+    file the bundle keeps and the pair's fingerprint. The file is the Ed25519 public key's PEM block then the module lattice
+    digital signature algorithm (ML-DSA) public key's, ML-DSA-65, as `knight scope keygen` writes it, and the fingerprint
+    is the one the anchor pins (`pair-sha256:`)."""
     try:
-        key = scope._public_key(pub)
+        pair = scope.public_pair(pub)
     except (OSError, ValueError, scope.ScopeError, anchor.AnchorError) as exc:
         raise BundleError(f"the operator's public key {pub} cannot be used: {exc}") from exc
-    pem = key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-    return key, pem, anchor.fingerprint(key)
+    pem = b"".join(half.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo) for half in (pair.ed25519, pair.mldsa65))
+    return pair, pem, anchor.fingerprint(pair)
 
 
-def _scope(engagement: str, scope_path: Path, pub: Path, key: Ed25519PublicKey) -> tuple[dict[str, Any], bytes, bytes, bytes]:
+def _scope(engagement: str, scope_path: Path, pub: Path, key: signer.PublicPair) -> tuple[dict[str, Any], bytes, bytes, bytes]:
     """The verified scope, the YAML bytes kept, the signature file's bytes and the canonical bytes made from that YAML.
 
     The scope is verified read only, so the export writes nothing, and a scope whose passkey pin or settings are not
     yet recorded is refused with the command that records them. The canonical bytes are made from the YAML the bundle
-    keeps and held to the scope that verified, and the kept signature must verify over them under `key`."""
+    keeps and held to the scope that verified, and the kept signature, the pair's format 2 document, must verify over
+    them under the pair `key`."""
     raw = _read(scope_path, "the scope", MAX_FILE)
     signature_file = _read(scope.signature_path(scope_path), "the scope's signature", MAX_FILE)
     try:
@@ -286,11 +287,12 @@ def _scope(engagement: str, scope_path: Path, pub: Path, key: Ed25519PublicKey) 
     if len(kept) > MAX_FILE:
         raise BundleError(f"the scope's canonical bytes are over {_size(MAX_FILE)}, which the bundle's checker refuses")
     try:
-        signature = base64.b64decode(signature_file.decode("ascii").strip(), validate=True)
-        key.verify(signature, kept)
-    except (UnicodeDecodeError, binascii.Error, ValueError) as exc:
+        document = signer.parse_document(signature_file)
+    except signer.SignerError as exc:
         raise BundleError("the scope's signature file changed while the bundle was made; export again") from exc
-    except InvalidSignature as exc:
+    try:
+        signer.verify("scope", kept, document, key)
+    except signer.SignerError as exc:
         raise BundleError("the scope's signature does not verify over the bytes the bundle keeps; export again") from exc
     return verified, raw, signature_file, kept
 
@@ -336,6 +338,28 @@ def _chain(engagement: str) -> tuple[bytes, list[dict[str, Any]]]:
     if len(data) > MAX_CHAIN:
         raise BundleError(f"the audit chain of {engagement} is over {_size(MAX_CHAIN)}, which the bundle's checker refuses")
     return data, entries
+
+
+def _history_covered(engagement: str, entries: list[dict[str, Any]], key: signer.PublicPair) -> None:
+    """BundleError naming the first entry signed by the Ed25519 half of the operator's pair alone that no signer_pair
+    entry saying history true stands after, and so the bundle's checker fails: such history counts
+    for nothing in Knight, and the entry stays in the chain, so a bundle written with it could never
+    pass. Refused here, before any file is written. A signer_pair entry that does not hold is refused too: no
+    signature in the chain counts then, for the checker as for Knight."""
+    try:
+        place = audit.pair_place(entries, key, engagement)
+    except audit.AuditError as exc:
+        raise BundleError(f"no signature in the audit chain of {engagement} counts, since {exc}, so the bundle's checker would refuse it; "
+                          "no bundle is made") from exc
+    for entry in entries:
+        data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+        signature = data.get("signature")
+        alone = isinstance(signature, str) or isinstance(signature, dict) and type(signature.get("format")) is int and signature.get("format") == 1
+        if entry["seq"] >= place and isinstance(data.get("statement"), str) and alone:
+            raise BundleError(f"the {entry.get('kind')} entry at audit chain entry {entry['seq']} of engagement {engagement} is signed by the "
+                              "Ed25519 half of the operator's pair alone, and no signer_pair entry that says history true stands after it, so "
+                              "Knight counts that signature for nothing and the bundle's checker would refuse it; the entry stays in the chain, "
+                              "so no bundle of this engagement can pass, and none is made")
 
 
 def _report(engagement: str, full: Path, notes: Path, scope_path: Path, pub: Path, entries: list[dict[str, Any]],
@@ -400,7 +424,8 @@ def contents(engagement: str, *, full: Path, notes: Path, scope_path: Path, pub:
     paragraph of README.txt: `knight demo` says there that its bundle is a demo whose key protects nothing.
 
     The chain is read and a closed engagement refused first, so no other refusal hides the close; then the operator's
-    key is loaded once, the scope verified and the report linted."""
+    key is loaded once, the scope verified, the chain's signatures of the Ed25519 half alone held to its signer_pair
+    entry (`_history_covered`) and the report linted."""
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise BundleError(f"engagement id {engagement!r} cannot name a file")
     full, notes, scope_path, pub = Path(full), Path(notes), Path(scope_path), Path(pub)
@@ -410,6 +435,7 @@ def contents(engagement: str, *, full: Path, notes: Path, scope_path: Path, pub:
     chain_raw, entries = _chain(engagement)
     key, pem, fingerprint = _operator_key(pub)
     verified, scope_raw, scope_sig, canonical = _scope(engagement, scope_path, pub, key)
+    _history_covered(engagement, entries, key)
     operator = verified.get("operator")
     if not isinstance(operator, str) or not operator:
         raise BundleError("the scope names no operator to sign the bundle")
@@ -455,12 +481,11 @@ def sign(got: Contents, *, key: Path, pub: Path,
     through scope.py so the root-owned anchor is asked, and when the scope lists passkey approvers a passkey over the
     same statement, held to the scope's approval_signers by passkey.check_document. Unlike a report's, nothing is
     appended to the chain: the passkey settings are not recorded here, and the scope's read only verify in `contents`
-    refused a bundle whose settings were not yet recorded. Nothing is signed, and no key loaded, once the allowance
-    register no longer holds SIGN_ALLOWANCE."""
-    try:
-        allowances.require(SIGN_ALLOWANCE)
-    except allowances.AllowanceClosed as exc:
-        raise BundleError(f"the bundle's Ed25519 signature is closed: the allowance register no longer holds {SIGN_ALLOWANCE}") from exc
+    refused a bundle whose settings were not yet recorded.
+
+    The signature is the pair's format 2 document of kind SIGNER_KIND (signer.sign), checked against the public pair
+    before it is kept, as audit.sign_statement checks a chain entry's, and the public pair must be the one the
+    manifest names by its fingerprint."""
     said = {
         "kind": STATEMENT_KIND,
         "engagement": got.engagement,
@@ -471,19 +496,19 @@ def sign(got: Contents, *, key: Path, pub: Path,
     }
     statement = json.dumps(said, sort_keys=True, separators=(",", ":")).encode()
     try:
-        private = scope._private_key(Path(key))
-        public = scope._public_key(Path(pub))
-    except (OSError, ValueError, TypeError, scope.ScopeError, anchor.AnchorError) as exc:
+        private = scope.private_pair(Path(key))
+        public = scope.public_pair(Path(pub))
+    except (OSError, ValueError, TypeError, scope.ScopeError, anchor.AnchorError, signer.SignerError) as exc:
         raise BundleError(f"the operator's key cannot sign the bundle: {exc}") from exc
     if anchor.fingerprint(public) != got.operator_key:
         raise BundleError(f"the public key {pub} is not the operator key the manifest names, {got.operator_key}")
-    signature = private.sign(statement)
+    document = signer.sign(SIGNER_KIND, statement, private)
     try:
-        public.verify(signature, statement)
-    except InvalidSignature as exc:
+        signer.verify(SIGNER_KIND, statement, document, public)
+    except signer.SignerError as exc:
         raise BundleError("the private key does not match the operator's public key") from exc
     listed = passkey.approvers(got.verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     if listed and passkey_signer is not None:
         try:
             doc["passkey"] = passkey_signer(statement, listed, f"sign the bundle of engagement {got.engagement} at audit chain entry "
@@ -494,16 +519,18 @@ def sign(got: Contents, *, key: Path, pub: Path,
             # The authenticator turns its own errors into PasskeyError; a relay port or a device can still fail otherwise.
             raise BundleError(f"the passkey could not sign the bundle: {exc}") from exc
     try:
-        signer = passkey.check_document(doc, statement, got.verified_scope, what="to sign a bundle")
+        signed_by = passkey.check_document(doc, statement, got.verified_scope, what="to sign a bundle")
     except passkey.PasskeyError as exc:
         raise BundleError(str(exc)) from exc
+    # The pair signs the bundle, so check_document's record is the true one as it stands: kind pair with the
+    # whole document keyed pair, or a passkey's beside it. It replaces the Ed25519 records.
     try:
-        warning = passkey.note_counter(signer)
+        warning = passkey.note_counter(signed_by)
     except OSError as exc:
         raise BundleError(f"the passkey's counter cannot be noted in the Knight home: {exc}") from exc
     if warning:
-        signer["counter_warning"] = warning
-    kept = {"statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+        signed_by["counter_warning"] = warning
+    kept = {"statement": statement.decode(), "signature": document, "signer": signed_by}
     return (json.dumps(kept, indent=2, sort_keys=True) + "\n").encode()
 
 
@@ -693,6 +720,20 @@ def _ssh_verify(line: str, signature: bytes, manifest: bytes) -> str | None:
     return None if proc.returncode == 0 else (proc.stderr.decode("utf-8", "replace").strip() or f"ssh-keygen exited {proc.returncode}")
 
 
+def _operator_ed25519(folder: Path, doc: dict[str, Any]) -> Ed25519PublicKey | None:
+    """The Ed25519 half of the signer pair in the bundle's key file, when that file holds the pair the manifest names,
+    and None otherwise: a client's OpenSSH key can only ever be that half, never the pair. A key file that does not
+    hold the named pair fails the checker that runs before any witness is written."""
+    path = folder / OPERATOR_KEY
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        pair = scope.read_public_pair(path)
+    except (OSError, scope.ScopeError):
+        return None
+    return pair.ed25519 if anchor.fingerprint(pair) == doc.get("operator_key") else None
+
+
 def _held_to_this_chain(folder: Path, doc: dict[str, Any]) -> None:
     """BundleError unless the manifest's head is an entry of this machine's verified chain of its engagement: a
     witness is kept beside a bundle this operator exported, never beside one rebuilt elsewhere and sent back."""
@@ -748,7 +789,8 @@ def witness(folder: Path, sig: Path, client_key: Path) -> Witnessed:
     line = _client_key_line(_read(Path(client_key), "the client's public key", MAX_WITNESS), Path(client_key))
     blob = base64.b64decode(line.split()[1])
     key = serialization.load_ssh_public_key(line.encode("ascii"))
-    if isinstance(key, Ed25519PublicKey) and anchor.fingerprint(key) == doc.get("operator_key"):
+    own = _operator_ed25519(folder, doc)
+    if isinstance(key, Ed25519PublicKey) and own is not None and key == own:
         raise BundleError("the witness key is the operator's own key; the client signs the manifest with a key of their own")
     why = _ssh_verify(line, signature, manifest)
     if why is not None:

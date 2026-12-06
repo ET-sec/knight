@@ -478,12 +478,33 @@ def test_loose_state_fails(home):
 
 
 def test_signing_key_permissions(tmp_path):
+    # Changed: an empty owner-only file was OK with no anchor installed; the row now reads the key
+    # as the pair in either case, so the key here is one knight scope keygen writes.
+    from knight import scope
+
     key = tmp_path / "op.key"
     assert doctor.signing_key(key).status == doctor.FAIL
-    key.touch(mode=0o600)
+    scope.generate_key(key, tmp_path / "op.pub")
     assert doctor.signing_key(key).status == doctor.OK
     key.chmod(0o640)
     assert doctor.signing_key(key).status == doctor.FAIL
+
+
+def test_the_signing_key_is_read_as_the_pair_with_no_anchor_installed_too(tmp_path):
+    # Failing before the fix: with no anchor installed the row checked the file's mode alone, so a key file
+    # holding the old Ed25519 key alone, which nothing signs with any more, was OK. It reads the pair whole in both
+    # branches through scope.private_pair, and names the pair's fingerprint when it holds.
+    from cryptography.hazmat.primitives import serialization as ser
+
+    from knight import anchor, scope
+
+    key = tmp_path / "op.key"
+    scope.generate_key(key, tmp_path / "op.pub")
+    good = doctor.signing_key(key)
+    assert good.status == doctor.OK and anchor.fingerprint_file(tmp_path / "op.pub") in good.detail
+    key.write_bytes(scope.private_pair(key).ed25519.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    alone = doctor.signing_key(key)
+    assert alone.status == doctor.FAIL and "holds one key alone, not the signer pair" in alone.detail
 
 
 def test_cli_exit_code_follows_failures(monkeypatch, capsys):

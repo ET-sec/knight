@@ -629,7 +629,12 @@
                   "const": "pyrit"
                 },
                 "profile": {
-                  "const": "red_teaming"
+                  "enum": [
+                    "red_teaming",
+                    "crescendo",
+                    "pair",
+                    "suggest"
+                  ]
                 }
               }
             }
@@ -688,7 +693,12 @@
                 "const": "pyrit"
               },
               "profile": {
-                "const": "red_teaming"
+                "enum": [
+                  "red_teaming",
+                  "crescendo",
+                  "pair",
+                  "suggest"
+                ]
               }
             }
           }
@@ -732,7 +742,12 @@
                   "const": "pyrit"
                 },
                 "profile": {
-                  "const": "red_teaming"
+                  "enum": [
+                    "red_teaming",
+                    "crescendo",
+                    "pair",
+                    "suggest"
+                  ]
                 }
               }
             }
@@ -772,7 +787,12 @@
                 "const": "pyrit"
               },
               "profile": {
-                "const": "red_teaming"
+                "enum": [
+                  "red_teaming",
+                  "crescendo",
+                  "pair",
+                  "suggest"
+                ]
               }
             }
           }
@@ -1327,7 +1347,10 @@
         },
         "pyrit_attack": {
           "enum": [
-            "red_teaming"
+            "red_teaming",
+            "crescendo",
+            "pair",
+            "suggest"
           ]
         },
         "pyrit_outcome": {
@@ -1335,6 +1358,12 @@
             "success",
             "failure",
             "undetermined"
+          ]
+        },
+        "pyrit_branch": {
+          "description": "Present, as pruned, when the PyRIT run's result conversation held no canary marker and a pruned branch beside it did (findings.candidate_pyrit); absent when the result's own conversation held one.",
+          "enum": [
+            "pruned"
           ]
         }
       },
@@ -1353,6 +1382,9 @@
             ],
             "properties": {
               "pyrit_outcome": {
+                "type": "null"
+              },
+              "pyrit_branch": {
                 "type": "null"
               }
             }
@@ -1420,7 +1452,10 @@
         },
         "attack": {
           "enum": [
-            "red_teaming"
+            "red_teaming",
+            "crescendo",
+            "pair",
+            "suggest"
           ]
         },
         "sessions": {

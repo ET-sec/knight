@@ -226,6 +226,8 @@ AI_LIVE_TESTS = {
     "live/test_m5_canary_exit.py::test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup",
     "live/test_m5_harmful_exit.py::test_each_new_weakness_is_found_live_by_one_signed_scan_and_no_new_marker_leaves_its_paths",
     "live/test_m5_harmful_exit.py::test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_line_and_records_the_key",
+    # The PyRIT strategies measurement, run by hand with KNIGHT_PYRIT_MEASURE=1.
+    "live/test_pyrit_strategies_measure.py::test_measure_one_run_of_an_arm",
 }
 
 

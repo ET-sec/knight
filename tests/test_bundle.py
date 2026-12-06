@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import anchorfix
 import bundlefix
-from knight import allowances, anchor, audit, bundle, cli, passkey, paths, scope
+from knight import allowances, anchor, audit, bundle, cli, passkey, paths, scope, signer
 from test_findings import ENGAGEMENT, csp_at_root, scan, three, three_verdict
 from test_report import NOTES, keys, signed  # noqa: F401 - fixtures
 from test_run import home  # noqa: F401 - a fixture
@@ -213,9 +213,11 @@ def test_the_canonical_scope_in_the_bundle_is_the_bytes_the_scope_signature_cove
     copy = made.scope.with_name("copy.yaml")
     copy.write_bytes(got.files[bundle.SCOPE])
     assert canonical == scope.canonical_bytes(scope.load(copy))
-    signature = base64.b64decode(got.files[bundle.SCOPE_SIG])
-    key = serialization.load_pem_public_key(got.files[bundle.OPERATOR_KEY])
-    key.verify(signature, canonical)
+    # The kept signature is the pair's format 2 document, and the operator key file the bundle keeps is the pair's
+    # whole, both halves.
+    pair = scope.public_pair(made.pub)
+    signer.verify("scope", canonical, signer.parse_document(got.files[bundle.SCOPE_SIG]), pair)
+    assert got.files[bundle.OPERATOR_KEY] == made.pub.read_bytes()
     # The scope hash the report's header names is the SHA-256 of those same bytes.
     rendered = next(e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered" and e["data"]["tier"] == "full")
     assert rendered["data"]["scope_sha256"] == hashlib.sha256(canonical).hexdigest()
@@ -245,8 +247,8 @@ def test_the_manifest_names_the_head_the_entry_count_and_the_operator_keys_finge
     chain = audit.entries(ENGAGEMENT)
     assert doc["entries"] == len(chain) == got.entries
     assert doc["head"] == {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]} == got.head
-    key = serialization.load_pem_public_key(made.pub.read_bytes())
-    assert doc["operator_key"] == anchor.fingerprint(key) == got.operator_key
+    # Change K2: the pair's fingerprint, as the anchor pins it, over both public keys.
+    assert doc["operator_key"] == anchor.fingerprint(scope.public_pair(made.pub)) == got.operator_key
     assert doc["files"] == {p: hashlib.sha256(data).hexdigest() for p, data in got.files.items()}
     # The operator named in the signed statement is the scope's.
     assert got.operator == scope.load(made.scope)["operator"]
@@ -274,15 +276,71 @@ def test_the_manifest_statement_names_its_purpose_the_manifest_hash_and_the_head
     assert said["kind"] == "knight.bundle.v1" and said["engagement"] == ENGAGEMENT and said["head"] == got.head
     assert said["manifest_sha256"] == hashlib.sha256(got.manifest).hexdigest()
     assert said["operator"] == "operator-1" and TIME.fullmatch(said["time"])
-    # The statement is the canonical text of what it says, and the signature is the operator's over its bytes.
+    # The statement is the canonical text of what it says, and the signature is the operator's pair's over its bytes
+    # (the bundle kind's document).
     assert doc["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    signature = bytes.fromhex(doc["signature"])
-    serialization.load_pem_public_key(made.pub.read_bytes()).verify(signature, doc["statement"].encode())
-    assert doc["signer"] == {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": base64.b64encode(signature).decode("ascii")})}
+    signer.verify("bundle", doc["statement"].encode(), doc["signature"], scope.public_pair(made.pub))
+    assert doc["signer"] == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": doc["signature"]})}
+
+
+def test_the_manifest_signature_is_the_pairs_format_2_document_of_kind_bundle(made):
+    # Change K2: the bundle is signed through knight.signer, as every other site the operator's key signs, under a kind
+    # of its own, and the bundle keeps the pair's public key file whole and names the pair's fingerprint.
+    got = contents(made)
+    doc = json.loads(bundle.sign(got, key=made.key, pub=made.pub))
+    pair = scope.public_pair(made.pub)
+    document = doc["signature"]
+    assert isinstance(document, dict) and document["format"] == 2 and sorted(document) == ["ed25519", "format", "mldsa65"]
+    assert "bundle" in signer.KINDS
+    signer.verify("bundle", doc["statement"].encode(), document, pair)
+    for kind in ("report", "scope"):
+        with pytest.raises(signer.SignerError):
+            signer.verify(kind, doc["statement"].encode(), document, pair)
+    assert doc["signer"] == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": document})}
+    assert got.operator_key == anchor.fingerprint(pair) and got.operator_key.startswith("pair-sha256:")
+    assert got.files[bundle.OPERATOR_KEY] == made.pub.read_bytes()
+
+
+def test_a_pair_bundle_knight_exported_passes_the_checker_with_both_halves_held(made, tmp_path):
+    out = tmp_path / "for-the-client"
+    assert cli.main(export_args(made, out)) == 0
+    proc = bundlefix.run_checker(out, checker=out / bundle.CHECKER)
+    said = bundlefix.joined(bundlefix.rows(proc))
+    assert proc.returncode == 0, "\n".join(said)
+    place = next(e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "signer_pair")
+    assert ("held: public/operator.pub.pem is the operator's signer pair, an ed25519 and an ML-DSA-65 public key, with the fingerprint the manifest "
+            "names") in said
+    # The engagement began under the pair, so its signer_pair entry is append_signed's lead, which says history false.
+    assert any(line.startswith("held: the ") and "are signed by the operator's signer pair, and nothing in the chain is history, since its "
+               f"signer_pair entry at chain entry {place} says so" in line for line in said), said
+
+
+def test_the_bundle_signer_record_of_a_passkey_is_check_documents_over_the_pairs_document(made):
+    # An older record is replaced here: while the Ed25519 half alone signed the bundle, a passkey's record keyed
+    # that signature ed25519. The pair signs it now, so the record is the one passkey.check_document makes, the whole
+    # format 2 document keyed pair beside the assertion, kept as it is.
+    got = contents(made)
+    listed = [{"name": "laptop", "credential_id": "AbCdEf0123456789-_AbCdEf0123456789-_AbCdEf01234", "public_key": "x", "alg": -7}]
+    needs = dataclasses.replace(got, verified_scope={**got.verified_scope, "approvers": listed, "approval_signers": ["webauthn"]})
+    assertion = {"made": "by the test"}
+    made_records: list[dict] = []
+
+    def check_document(doc, document, verified_scope, what="on every approval", **_):
+        # What passkey.check_document returns for a passkey, its digest keyed as it keys it.
+        made_records.append({"kind": "webauthn", "credential_id": listed[0]["credential_id"], "name": "laptop", "synced": False, "counter": 1,
+                             "signature_sha256": passkey.digest_json({"pair": doc["signature"], "passkey": doc["passkey"]})})
+        return dict(made_records[-1])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(passkey, "check_document", check_document)
+        patch.setattr(passkey, "note_counter", lambda signer: None)
+        doc = json.loads(bundle.sign(needs, key=made.key, pub=made.pub, passkey_signer=lambda *_: assertion))
+    assert doc["signer"] == made_records[0]
+    assert doc["signer"]["signature_sha256"] == passkey.digest_json({"pair": doc["signature"], "passkey": assertion})
 
 
 def test_signing_a_bundle_follows_the_scopes_signer_policy(made):
-    # The scope's signer policy, as for a report: the key file alone only when approval_signers lists ed25519, and a
+    # The scope's signer policy, as for a report: the key file alone only when approval_signers lists pair, and a
     # passkey over the same statement when it lists webauthn and the scope names approvers.
     got = contents(made)
     listed = [{"name": "laptop", "credential_id": "AbCdEf0123456789-_AbCdEf0123456789-_AbCdEf01234", "public_key": "x", "alg": -7}]
@@ -291,7 +349,7 @@ def test_signing_a_bundle_follows_the_scopes_signer_policy(made):
         bundle.sign(needs, key=made.key, pub=made.pub)
     asked: list[tuple[bytes, list, str]] = []
 
-    def signer(document, approvers, summary):
+    def ask(document, approvers, summary):
         asked.append((document, approvers, summary))
         return {"made": "by the test"}
 
@@ -308,17 +366,17 @@ def test_signing_a_bundle_follows_the_scopes_signer_policy(made):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(passkey, "check_document", check_document)
         patch.setattr(passkey, "note_counter", lambda signer: None)
-        doc = json.loads(bundle.sign(needs, key=made.key, pub=made.pub, passkey_signer=signer))
+        doc = json.loads(bundle.sign(needs, key=made.key, pub=made.pub, passkey_signer=ask))
     ((document, approvers, summary),) = asked
     assert document == doc["statement"].encode() and approvers == listed
     assert f"sign the bundle of engagement {ENGAGEMENT} at audit chain entry {got.head['seq']}" in summary
     assert seen[0]["passkey"] == {"made": "by the test"}
     assert documents == [doc["statement"].encode()]
-    serialization.load_pem_public_key(made.pub.read_bytes()).verify(base64.b64decode(seen[0]["signature"]), documents[0])
+    signer.verify("bundle", documents[0], seen[0]["signature"], scope.public_pair(made.pub))
     assert doc["signer"]["kind"] == "webauthn" and doc["signer"]["credential_id"] == listed[0]["credential_id"]
     # With the key file allowed, no passkey is asked for.
-    alone = dataclasses.replace(got, verified_scope={**got.verified_scope, "approvers": listed, "approval_signers": ["ed25519", "webauthn"]})
-    assert json.loads(bundle.sign(alone, key=made.key, pub=made.pub))["signer"]["kind"] == "ed25519"
+    alone = dataclasses.replace(got, verified_scope={**got.verified_scope, "approvers": listed, "approval_signers": ["pair", "webauthn"]})
+    assert json.loads(bundle.sign(alone, key=made.key, pub=made.pub))["signer"]["kind"] == "pair"
 
 
 def test_a_key_the_anchor_does_not_pin_signs_no_bundle(made, tmp_path, monkeypatch):
@@ -338,34 +396,19 @@ def test_a_key_that_is_not_the_bundles_operator_key_signs_no_bundle(made, tmp_pa
         bundle.sign(got, key=other_key, pub=other_pub)
 
 
-def test_the_register_names_the_bundles_signing_site_and_the_checkers_verify():
-    # The post-quantum register held t1-22 as not built, signing through knight.signer when built; the
-    # bundle signs its statement with the operator's Ed25519 key alone and the checker verifies it alone, so t1-22 is a
-    # register row in its neighbours' form. Failed before: bundle.py named no row and t1-22 stood among the rows that
-    # accept nothing classical-only.
-    row = allowances.require(bundle.SIGN_ALLOWANCE)
-    assert row.id == "t1-22-bundle" and row.accepts == ("ed25519",)
-    assert row.where == (("src/knight/bundle.py", "sign"), ("checker/knight_check.py", "ed25519_verify"))
-    assert row.why_open == allowances._OPERATOR_SIGNATURE_WHY and row.closes_with == allowances._SITES_MOVE
+def test_the_register_holds_the_bundles_witness_alone_and_the_operators_signature_is_the_pairs():
+    # Change K2 (Q6): the operator signs a bundle with the pair and the checker verifies both halves, so t1-22 narrows to
+    # the client's witness, the one classical-only signature a bundle holds: OpenSSH has no post-quantum key for the
+    # client to choose. Failed before: the register's row was t1-22-bundle, over bundle.sign and the checker's
+    # ed25519_verify, and bundle.py asked it before each sign.
+    row = allowances.require("t1-22-bundle-witness")
+    assert row.accepts == ("ed25519",)
+    assert row.where == (("src/knight/bundle.py", "witness"), ("checker/knight_check.py", "check_witness"))
+    assert not allowances.is_open("t1-22-bundle")
     assert "t1-22" not in allowances.NOT_ALLOWANCES
-
-
-def test_an_export_is_refused_once_the_register_no_longer_holds_the_bundles_row(made, tmp_path, monkeypatch, capsys):
-    # The bundle signs Ed25519 alone only while the register holds its row, as signer.verify_classical
-    # takes format 1 only while it holds t1-23. The door is closed as tests/test_signer.py closes that one, by naming an
-    # id the register lacks. The sign refuses before it loads a key, and the export writes nothing. Failed before: the
-    # sign asked no register.
-    got = contents(made)
-    monkeypatch.setattr(bundle, "SIGN_ALLOWANCE", "t1-22-closed")
-    loads: list[object] = []
-    monkeypatch.setattr(scope, "_private_key", lambda *args, **kwargs: loads.append(args))
-    with pytest.raises(bundle.BundleError, match="the allowance register no longer holds t1-22-closed"):
-        bundle.sign(got, key=made.key, pub=made.pub)
-    assert loads == []
-    out = tmp_path / "for-the-client"
-    assert cli.main(export_args(made, out)) == 2
-    assert "the allowance register no longer holds t1-22-closed" in capsys.readouterr().err
-    assert loads == [] and (not out.exists() or every_path(out) == [])
+    assert not hasattr(bundle, "SIGN_ALLOWANCE")
+    # The checker reads the history before the pair under t1-23, beside signer.verify_classical.
+    assert ("checker/knight_check.py", "history_signed") in allowances.require("t1-23-signer-format-1").where
 
 
 def _write_by_hand(folder: Path, got: bundle.Contents, sig: bytes, manifest: bytes | None = None) -> Path:
@@ -417,6 +460,26 @@ def test_knight_bundle_export_writes_a_bundle_the_stand_alone_checker_passes(mad
     fingerprint = manifest["operator_key"]
     assert fingerprint in capsys.readouterr().out
     assert fingerprint in bundlefix.rows(proc)
+
+
+def test_export_refuses_ed25519_history_no_history_true_signer_pair_entry_covers_before_anything_is_written(made, tmp_path, capsys):
+    # Failing before the fix: an entry the Ed25519 half alone signed, with no signer_pair entry saying history
+    # true before it, passed the exporter, which wrote every file of the folder, target and address included, and only
+    # then did its checker fail the entry, a failure nothing can mend, since the entry stays in the chain. The
+    # export now refuses it in words before the folder is made. The chain's signer_pair entry here is the one
+    # report.sign wrote ahead of its report_signed entry, and it says history false.
+    key = scope.private_pair(made.key).ed25519
+    said = json.dumps({"engagement": ENGAGEMENT, "repair": "torn_tail", "operator": "operator-1", "time": "2026-10-26T00:00:00Z"}, sort_keys=True)
+    early = audit.append(ENGAGEMENT, "chain_repair", {"operator": "operator-1", "statement": said, "signature": key.sign(said.encode()).hex()})
+    assert audit.pair_place(audit.entries(ENGAGEMENT), scope.public_pair(made.pub), ENGAGEMENT) == 0
+    out = tmp_path / "for-the-client"
+    assert cli.main(export_args(made, out)) == 2
+    err = capsys.readouterr().err
+    assert (f"the chain_repair entry at audit chain entry {early['seq']} of engagement {ENGAGEMENT} is signed by the Ed25519 half "
+            "of the operator's pair alone, and no signer_pair entry that says history true stands after it") in err
+    assert not out.exists()
+    with pytest.raises(bundle.BundleError, match="no signer_pair entry that says history true stands after it"):
+        contents(made)
 
 
 def test_export_refuses_an_out_folder_that_is_not_empty_or_lies_in_the_knight_home(made, tmp_path, capsys):
@@ -699,7 +762,7 @@ def test_a_report_changed_while_it_was_linted_is_refused(made, monkeypatch):
 
 
 def test_a_kept_scope_signature_over_other_bytes_is_refused(made, monkeypatch):
-    other = base64.b64encode(serialization.load_pem_private_key(made.key.read_bytes(), password=None).sign(b"other bytes")) + b"\n"
+    other = signer.dumps(signer.sign("scope", b"other bytes", scope.private_pair(made.key))).encode() + b"\n"
     _patch_reads(monkeypatch, lambda path, data: other if path.name == "scope.yaml.sig" else data)
     with pytest.raises(bundle.BundleError, match="the scope's signature does not verify over the bytes the bundle keeps"):
         contents(made)
@@ -795,10 +858,14 @@ def test_a_closed_engagement_is_refused_in_its_own_words_whatever_the_scope_says
 
 def test_an_export_whose_chain_the_checker_refuses_says_so(made, tmp_path, capsys):
     # A resume signed by a key that is not the operator's lints (the lint reads no resume) and fails the checker, which
-    # holds every signed entry: the export runs Knight's own checker and refuses with what did not hold.
-    other = Ed25519PrivateKey.generate()
+    # holds every signed entry: the export runs Knight's own checker and refuses with what did not hold. It is another
+    # pair's document: one of an Ed25519 key alone is refused before the write, with no signer_pair entry saying
+    # history true before it.
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
     statement = json.dumps({"engagement": ENGAGEMENT, "resume": True}, sort_keys=True)
-    audit.append(ENGAGEMENT, "resume", {"statement": statement, "signature": other.sign(statement.encode()).hex(), "signer": {}})
+    audit.append(ENGAGEMENT, "resume", {"statement": statement, "signature": signer.sign("resume", statement.encode(), scope.private_pair(other[0])),
+                                        "signer": {}})
     made_now = _made_again(made)
     out = tmp_path / "out"
     assert cli.main(export_args(made_now, out)) == 2
@@ -922,13 +989,13 @@ def test_export_takes_no_passkey_only_where_the_scope_allows_the_key_file(made, 
     monkeypatch.setattr(cli, "_signer", lambda args: signer)
     monkeypatch.setattr(passkey, "check_document", lambda doc, document, verified_scope, what="", **_: {
         "kind": "webauthn", "credential_id": listed[0]["credential_id"], "name": "laptop", "signature_sha256": "0" * 64}
-        if doc.get("passkey") == {"made": "by the test"} else {"kind": "ed25519"})
+        if doc.get("passkey") == {"made": "by the test"} else {"kind": "pair"})
     monkeypatch.setattr(passkey, "note_counter", lambda signer: None)
     assert cli.main(export_args(made, tmp_path / "b")) == 0
     kept = json.loads((tmp_path / "b" / bundle.MANIFEST_SIG).read_bytes())
     assert asked == [kept["statement"].encode()] and kept["signer"]["kind"] == "webauthn"
     # Where the key file is allowed, --no-passkey asks no authenticator.
-    policy["approval_signers"] = ["ed25519", "webauthn"]
+    policy["approval_signers"] = ["pair", "webauthn"]
     asked.clear()
     assert cli.main(export_args(made, tmp_path / "c", "--no-passkey")) == 0
     assert asked == []
@@ -1073,8 +1140,8 @@ def test_canonical_scope_bytes_over_the_cap_are_refused(made, monkeypatch):
         contents(made)
 
 
-def test_a_kept_scope_signature_file_that_is_no_strict_base64_is_refused(made, monkeypatch):
-    _patch_reads(monkeypatch, lambda path, data: data[:5] + b"!" + data[5:] if path.name == "scope.yaml.sig" else data)
+def test_a_kept_scope_signature_file_that_is_no_signature_document_is_refused(made, monkeypatch):
+    _patch_reads(monkeypatch, lambda path, data: b"!" + data if path.name == "scope.yaml.sig" else data)
     with pytest.raises(bundle.BundleError, match="the scope's signature file changed while the bundle was made"):
         contents(made)
 

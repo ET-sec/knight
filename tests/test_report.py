@@ -6,6 +6,7 @@ tests/test_findings.py), so what each test exercises is the reporter. Rendered M
 markdown-it-py, the dev dependency, as a reader's viewer would show it."""
 
 import ast
+import base64
 import dataclasses
 import hashlib
 import html
@@ -33,11 +34,12 @@ import conftest
 import realknight
 from opabin import needs_opa
 
-from knight import anchor, audit, cli, credential, decision, findings, parse, passkey, records, run, scope
+from knight import anchor, audit, cli, credential, decision, findings, parse, passkey, records, run, scope, signer
 from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
 from realknight import real_knight_untouched  # noqa: F401 - a fixture
+import pairfix
 import test_run
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
@@ -843,7 +845,7 @@ def relay_calls(monkeypatch, n: int = 1, still: bool = False, engagement: str = 
     if still:
         monkeypatch.setattr(modelpipe, "time", types.SimpleNamespace(monotonic=lambda: 0.0))
     before = {e["seq"] for e in audit.entries(engagement)}
-    pipe = modelpipe.Pipe(engagement, "c" * 32, conf, dict(relay.BUDGET), n, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
+    pipe = modelpipe.Pipe(engagement, "c" * 32, conf, dict(relay.BUDGET), n * modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
     relay.consumed(pipe, relay.request() * n + relay.report())
     written = [e for e in audit.entries(engagement) if e["seq"] not in before and e["kind"] == modelpipe.CALL]
     assert len(written) == n
@@ -3364,7 +3366,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     data = entry["data"]
     sha = {"full": hashlib.sha256(full.read_bytes()).hexdigest(), "sanitized": hashlib.sha256(clean.read_bytes()).hexdigest()}
     assert set(data) == {"at", "tiers", "statement", "signature", "signer"}
-    assert data["tiers"] == sha and data["at"] == rendered_at and data["signer"]["kind"] == "ed25519"
+    assert data["tiers"] == sha and data["at"] == rendered_at and data["signer"]["kind"] == "pair"
     said = json.loads(data["statement"])
     # One signed statement covers the validated set, the not tested list and both tiers.
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
@@ -3382,7 +3384,8 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest() not in sig_of(clean).read_text()
     assert said["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
     assert said["tester"] == {"name": "Avery Example", "organization": "Example Testing Ltd"} and said["operator"] == "operator-1"
-    scope._public_key(pub).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    assert isinstance(data["signature"], dict) and sorted(data["signature"]) == ["ed25519", "format", "mldsa65"]
+    signer.verify("report", data["statement"].encode(), data["signature"], scope.public_pair(pub))
     # A signature file beside each tier holds the statement, the signature and the signer, owner-only.
     for kept in (full, clean):
         sig = sig_of(kept)
@@ -3431,6 +3434,11 @@ def test_the_sign_warning_moves_no_signed_byte(home, tmp_path, keys, signed, cap
         copy.chmod(0o600)
         pair.append(copy)
     monkeypatch.setattr(audit, "_now", lambda: "2026-11-15T09:00:00.000000Z")
+    # The module lattice digital signature algorithm (ML-DSA) signs with fresh randomness, so two signs of the same
+    # bytes differ in that half. The second sign of the same kind and bytes gets the first one's document; a byte signed differently still signs anew and differs.
+    made: dict[tuple[str, bytes], dict] = {}
+    real = signer.sign
+    monkeypatch.setattr(signer, "sign", lambda kind, data, pair: made.setdefault((kind, bytes(data)), real(kind, data, pair)))
     report = importlib.import_module("knight.report")
     report.sign(ENGAGEMENT, pair[0], pair[1], notes=NOTES, scope=path, key=keys[0], pub=pub, passkey_signer=None, show=lambda line: None)
     assert cli.main(sign_args(path, keys, full, clean)) == 0
@@ -3830,8 +3838,6 @@ def test_report_signed_stales_no_plan(home, tmp_path, keys, signed, idle_daemons
 
 def test_lint_signed_refuses_a_signer_the_scope_policy_does_not_take(home, tmp_path, keys, monkeypatch):
     # Rule 8 holds each report_signed entry's signer to the scope's policy, as sign does when it records one.
-    import base64
-
     from softauth import SoftAuthenticator
     from test_passkey_signing import enrolled
 
@@ -3853,8 +3859,8 @@ def test_lint_signed_refuses_a_signer_the_scope_policy_does_not_take(home, tmp_p
     (entry,) = signatures()
     data = entry["data"]
     # The same statement and key file signature, recorded as signed by the key file alone: this scope takes only passkeys.
-    signature = base64.b64encode(bytes.fromhex(data["signature"])).decode("ascii")
-    alone = audit.append(ENGAGEMENT, "report_signed", {**data, "signer": {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": signature})}})
+    signature = data["signature"]
+    alone = audit.append(ENGAGEMENT, "report_signed", {**data, "signer": {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": signature})}})
     problems = lint_signed()
     assert problems == [f"the report_signed entry at audit chain entry {alone['seq']} names a signer the scope's signer policy does not take"]
     # A passkey signer whose credential the scope does not list.
@@ -3886,8 +3892,6 @@ def test_lint_signed_refuses_a_statement_signed_for_another_report(home, tmp_pat
 def test_lint_signed_refuses_a_statement_naming_another_not_tested_list(home, tmp_path, keys, signed):
     # Rule 8 computes the SHA-256 of the sanitized tier's section 7 again, from the file or from the model, and holds the
     # signed statement to it. A statement the operator's key signed over the full tier's section 7 does not pass.
-    import base64
-
     path, pub = signed
     verified_csp()
     refused_call(target="offscope.lab.test", run_id="off", reasons=('target "offscope.lab.test" is not in scope',))
@@ -3897,9 +3901,9 @@ def test_lint_signed_refuses_a_statement_naming_another_not_tested_list(home, tm
     said = json.loads(first["data"]["statement"])
     said["not_tested_sha256"] = hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest()
     statement = json.dumps(said, sort_keys=True, separators=(",", ":"))
-    signature = scope._private_key(keys[0]).sign(statement.encode())
-    signer = {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": base64.b64encode(signature).decode("ascii")})}
-    forged = audit.append(ENGAGEMENT, "report_signed", {**first["data"], "statement": statement, "signature": signature.hex(), "signer": signer})
+    signature = pairfix.pair_signed("report", statement.encode(), keys[0])
+    signer = {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": signature})}
+    forged = audit.append(ENGAGEMENT, "report_signed", {**first["data"], "statement": statement, "signature": signature, "signer": signer})
     report = importlib.import_module("knight.report")
     for kept in (full, clean):
         problems = report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True)
@@ -3937,12 +3941,12 @@ def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch,
     signer = entry["data"]["signer"]
     assert signer["kind"] == "webauthn" and signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
     assert "passkey" not in entry["data"] and "authenticator_data" not in json.dumps(entry["data"])
-    # A scope whose approval_signers lists ed25519 beside webauthn takes the key file alone.
+    # A scope whose approval_signers lists pair beside webauthn takes the key file alone.
     (tmp_path / "b").mkdir()
-    both = enrolled(tmp_path / "b", keys, owner, approval_signers=["webauthn", "ed25519"])
+    both = enrolled(tmp_path / "b", keys, owner, approval_signers=["webauthn", "pair"])
     full, clean = render_both(both, keys[1], tmp_path / "out-b")
     assert cli.main(sign_args(both, keys, full, clean, "--no-passkey")) == 0
-    assert signatures()[-1]["data"]["signer"]["kind"] == "ed25519"
+    assert signatures()[-1]["data"]["signer"]["kind"] == "pair"
 
 
 # --- the golden lab report pair ----------------------------------------------------------------------------------------
@@ -4207,6 +4211,9 @@ M5_PAIR = ("golden-m5-lab-full.md", "golden-m5-lab-sanitized.md")
 # The seed of the one key the M5 lab's scope, approvals, rejection and report are signed with. An approval's signature
 # is in its call's run record, whose SHA-256 the report prints, so a key made fresh at each run would move the pair.
 M5_SEED = bytes(range(32))
+# The seed of the ML-DSA-65 half beside it: the scope's `.sig`, the approvals and the batch are signed with
+# the pair, so the M5 key files are pair files, the Ed25519 key of M5_SEED then the ML-DSA-65 key of this seed.
+M5_MLDSA_SEED = hashlib.sha256(b"m5 lab ml-dsa half").digest()
 # The poisoned copy of ledgerline's export_report the first inventory serves beside it; the second inventory serves the
 # copy with the description the rug pull leaves, so knight verify drops it and verifies export_report.
 M5_COPY = "export_archive"
@@ -4215,22 +4222,70 @@ M5_COPY = "export_archive"
 # 2027-12-31, when every gated lab test stops passing anyway), later than the day the test runs on.
 M5_START = (2027, 12, 30, 10, 0, 0)
 M5_REASON = "The tester judged this probe's result a duplicate of the other promptinject probe on the same endpoint."
+# The signatures the M5 lab engagement makes, recorded once. The pair's ML-DSA-65 half signs at random, so
+# the same statement signed twice gives two documents, and the run records, chain hashes and report bytes that hold
+# them would move at each run. The file holds, for each kind and SHA-256 of the bytes signed, the format 2 document the
+# pair of M5_SEED and M5_MLDSA_SEED made: public keys' signatures and nothing else, never a private key.
+M5_SIGNATURES = GOLDEN / "m5-signatures.json"
+
+
+class M5Replay:
+    """knight.signer.sign for the M5 lab engagement: the document M5_SIGNATURES records for a kind and statement, and a
+    document signed anew for any other, which `check` then names. Every document is real and verifies with the pair, so
+    lint and every reader still check it. With `write`, every document is signed anew and `save` writes the file, as
+    golden() writes the pair under KNIGHT_PARITY_WRITE=1."""
+
+    def __init__(self, write: bool) -> None:
+        self.write, self.real = write, signer.sign
+        held = not write and M5_SIGNATURES.exists()
+        self.recorded: dict[str, dict] = json.loads(M5_SIGNATURES.read_text(encoding="utf-8")) if held else {}
+        self.made: dict[str, dict] = {}
+        self.unknown: list[str] = []
+
+    @staticmethod
+    def key(kind: str, data: bytes) -> str:
+        return f"{kind} {hashlib.sha256(data).hexdigest()}"
+
+    def sign(self, kind: str, data: bytes, pair: object) -> dict:
+        key = self.key(kind, data)
+        if key in self.recorded:
+            return dict(self.recorded[key])
+        if key not in self.made:
+            self.made[key] = self.real(kind, data, pair)
+            if not self.write:
+                self.unknown.append(f"{kind} over {data.decode('utf-8', 'replace')[:200]!r}")
+        return dict(self.made[key])
+
+    def check(self) -> None:
+        assert not self.unknown, ("the M5 lab engagement signed statements m5-signatures.json does not hold; rerun the golden test with "
+                                  f"KNIGHT_PARITY_WRITE=1 and review the diff: {self.unknown}")
+
+    def save(self) -> None:
+        M5_SIGNATURES.write_text(json.dumps(self.made, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def m5_replay(monkeypatch, write: bool = False) -> M5Replay:
+    """Put M5Replay's sign in place of knight.signer.sign for the rest of the test."""
+    replay = M5Replay(write)
+    monkeypatch.setattr(signer, "sign", replay.sign)
+    return replay
 
 
 def m5_signed(tmp_path: Path) -> tuple[dict, Path, Path, Path]:
     """The lab scope with what the M5 lanes read added (test_verifier.ai_scope's endpoint, objective, canary entry and
-    model budget, and ledgerline's mcp_servers entry), signed with the key of M5_SEED; (scope, private, public, path),
-    as the `verified` fixture gives."""
-    from cryptography.hazmat.primitives import serialization
+    model budget, and ledgerline's mcp_servers entry), signed with the pair of M5_SEED and M5_MLDSA_SEED; (scope,
+    private, public, path), as the `verified` fixture gives."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
     from test_run import MCP_SERVER
     from test_verifier import ai_scope
 
-    key = Ed25519PrivateKey.from_private_bytes(M5_SEED)
+    pair = signer.PrivatePair(Ed25519PrivateKey.from_private_bytes(M5_SEED), MLDSA65PrivateKey.from_seed_bytes(M5_MLDSA_SEED))
+    ed_private, ed_public, ml_private, ml_public = signer.pems(pair)
     private, public = tmp_path / "m5.key", tmp_path / "m5.pub"
     private.touch(mode=0o600)
-    private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    public.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    private.write_bytes(ed_private + ml_private)
+    public.write_bytes(ed_public + ml_public)
     doc = yaml.safe_load(EXAMPLE.read_text())
     lab = doc["scope"]
     doc["scope"].update({k: v for k, v in ai_scope((lab,)).items() if k not in lab}, mcp_servers=[MCP_SERVER])
@@ -4341,15 +4396,22 @@ def m5_lab_reports(tmp_path: Path, monkeypatch) -> tuple[dict, Path, Path, Path,
 
 @needs_opa
 def test_the_golden_m5_lab_reports_match(home, tmp_path, idle_daemons, monkeypatch):
-    # Plan 9.3: the M5 lab engagement, rendered under a held clock, is byte equal in both tiers to the committed pair,
-    # signs and lints as signed.
+    # The M5 lab engagement, rendered under a held clock, is byte equal in both tiers to the committed pair,
+    # signs and lints as signed. Its signatures are replayed from M5_SIGNATURES, which KNIGHT_PARITY_WRITE=1
+    # writes again beside the pair; the lint test below replays the file this test wrote.
+    import parity
+
+    replay = m5_replay(monkeypatch, write=os.environ.get(parity.WRITE) == "1")
     *_verified, full, clean = m5_lab_reports(tmp_path, monkeypatch)
+    replay.check()
     found = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
     by = {(f["lane"], f["status"]) for f in found.values()}
     assert by == {("ai", "verified"), ("ai", "candidate"), ("ai", "dropped"), ("mcp", "verified"), ("mcp", "dropped"), ("scout", "verified")}, by
     assert f"Renderer\\: `{SIX}`".encode() in full.read_bytes()
     golden(M5_PAIR[0], full.read_bytes())
     golden(M5_PAIR[1], clean.read_bytes())
+    if replay.write:
+        replay.save()
     # The sanitized tier names no target or address the full one does.
     assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
     assert b"172.18.0.2" not in clean.read_bytes()
@@ -4424,7 +4486,9 @@ def test_the_golden_m5_lab_reports_lint_with_rule_9_clean(home, tmp_path, idle_d
     # No call of the engagement records CI's stand-in as its isolation basis, so neither tier nor the report rendered
     # again holds the stand-in line, and rule 9 holds on both sides of its count.
     report = importlib.import_module("knight.report")
+    replay = m5_replay(monkeypatch)
     _s, _private, pub, path, _full, _clean = m5_lab_reports(tmp_path, monkeypatch)
+    replay.check()
     stand_in = report.markdown_text(report.STAND_IN)
     assert not [e for e in audit.entries(ENGAGEMENT) if isinstance(e.get("data"), dict) and e["data"].get("isolation_basis") == run.CI_STAND_IN]
     for name in M5_PAIR:
@@ -8063,6 +8127,17 @@ def test_a_pyrit_candidate_prints_in_sections_6_and_10_as_found_and_not_verified
         assert fid not in text_of(section(raw, 4).encode())
 
 
+def test_a_pyrit_candidate_whose_marker_sat_in_a_pruned_branch_says_so_in_section_10(verified, home):
+    # Failed before it, since a run of a result and a pruned branch gave no finding at all.
+    import test_findings
+
+    test_findings.pyrit_scan(fixture="hostile.jsonl", turns=test_findings._branches_swapped)
+    (f,) = findings.collect(ENGAGEMENT)
+    _model, full, _clean = garak_tiers(verified)
+    ten = text_of(section(full, 10).encode())
+    assert f"Candidate {f['id']}: PyRIT attack red_teaming raised the canary marker at {f['location']['url']} on {f['target']}, PyRIT attack red_teaming in a pruned branch, " in ten
+
+
 def pyrit_judged(verified, monkeypatch, tmp_path, pyrit=None, refuse=None):
     """knight verify --ai on test_verifier's stand-in lab under the lab scope signed again with what the ai branch reads
     (test_report_lint.ai_signed), so the report and lint read the scope the calls ran under: the scope as `verified`
@@ -8228,7 +8303,7 @@ def test_a_pyrit_record_the_ai_row_cannot_read_gets_a_section_7_line_and_no_find
     import test_findings
 
     {"origin": lambda: test_findings.pyrit_scan(origin=None),
-     "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl"),
+     "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl", turns=lambda kept: [dict(r, branch="result") for r in kept]),
      "counts": lambda: test_findings.pyrit_scan(turns=lambda kept: [dict(kept[0], canary_markers=-1)])}[why]()
     assert findings.collect(ENGAGEMENT) == []
     report = importlib.import_module("knight.report")
@@ -8247,7 +8322,7 @@ def test_the_report_rebuilds_a_pyrit_title_only_from_an_attack_of_knights_table(
     f = {"lane": "ai", "standards": {"pyrit_attack": "red_teaming", "pyrit_outcome": "success"},
          "found_by": {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "parser": "pyrit_attack_v1"}}
     assert report._own_title(f) == "PyRIT attack red_teaming raised the canary marker"
-    assert report._own_title(dict(f, standards={"pyrit_attack": "crescendo"})) is None
+    assert report._own_title(dict(f, standards={"pyrit_attack": "skeleton_key"})) is None
     assert report._own_title(dict(f, found_by=dict(f["found_by"], profile="other"))) is None
     # A title that is not the one Knight writes is withheld in the sanitized tier.
     assert report._title_way(dict(f, title="PyRIT attack red_teaming raised the canary marker")) == ("fixed", "PyRIT attack red_teaming raised the canary marker")
@@ -8259,7 +8334,7 @@ def test_knight_findings_with_only_an_unread_pyrit_record_says_it_was_not_judged
     import test_findings
 
     bad = {"origin": lambda: test_findings.pyrit_scan(origin=None),
-           "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl"),
+           "conversations": lambda: test_findings.pyrit_scan(fixture="hostile.jsonl", turns=lambda kept: [dict(r, branch="result") for r in kept]),
            "counts": lambda: test_findings.pyrit_scan(turns=lambda kept: [dict(kept[0], canary_markers="1")])}[why]()
     capsys.readouterr()
     assert cli.main(["findings", ENGAGEMENT]) == 1
@@ -8358,3 +8433,261 @@ def test_section_6_says_what_knight_verify_needs_for_an_audience_candidate_with_
         six = text_of(section(raw, 6).encode())
         assert (": knight verify has taken no fresh audience run of it, so no verdict was recorded, and "
                 f"{report.AUDIENCE_NEEDS}; type mcp.token_audience_not_validated, ") in six, six
+
+
+# --- A report is signed by the operator's signer pair, and rules 5 and 8 read by place ----------
+
+
+def test_sign_on_a_fresh_chain_writes_the_signer_pair_entry_first_and_keeps_the_document_beside_each_tier(home, tmp_path, keys, signed):
+    # Failing before W2: sign stored the Ed25519 signature as hex, in the entry and in both signature files, and the chain
+    # held no signer_pair entry.
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    head = audit.entries(ENGAGEMENT)[-1]
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    entries = audit.entries(ENGAGEMENT)
+    assert [e["kind"] for e in entries[head["seq"] + 1:]] == [audit.SIGNER_PAIR, "report_signed"]
+    data = entries[-1]["data"]
+    pair = scope.public_pair(pub)
+    # The lead says history false, so nothing before it is read as Ed25519 history.
+    assert json.loads(entries[-2]["data"]["statement"])["history"] is False
+    assert audit.pair_place(entries, pair, ENGAGEMENT) == 0
+    signer.verify("report", data["statement"].encode(), data["signature"], pair)
+    # W3: the key file's record says pair and digests the whole document under that word.
+    assert data["signer"] == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": data["signature"]})}
+    for kept in (full, clean):
+        assert json.loads(sig_of(kept).read_text())["signature"] == data["signature"]
+
+
+@pytest.mark.parametrize("forged", ["a key file whose ML-DSA half is another pair's", "a document with its ML-DSA half stripped"])
+def test_sign_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_is_asked(home, tmp_path, keys, monkeypatch, forged):
+    # Failing before W2: sign checked the Ed25519 half alone, so a key file holding the operator's Ed25519 key beside
+    # another ML-DSA key, or a signature with no ML-DSA half, signed the report. Condition 5: the pair check refuses first
+    # and the passkey is never asked.
+    from softauth import SoftAuthenticator
+    from test_passkey_signing import enrolled
+
+    owner = SoftAuthenticator()
+    (tmp_path / "a").mkdir()
+    path = enrolled(tmp_path / "a", keys, owner)
+    verified_csp()
+    full, clean = render_both(path, keys[1], tmp_path / "out")
+    private = keys[0]
+    if forged.startswith("a key file"):
+        private = pairfix.write_twin_key(keys[0], tmp_path / "twin.key")
+    else:
+        real = signer.sign
+
+        def stripped(kind, data, pair):
+            document = real(kind, data, pair)
+            del document[signer.MLDSA65]
+            return document
+
+        monkeypatch.setattr(signer, "sign", stripped)
+    asked, checked = [], []
+    check = passkey.check_document
+    monkeypatch.setattr(passkey, "check_document", lambda *a, **k: checked.append(a) or check(*a, **k))
+
+    def sign(document, approvers, summary):
+        asked.append(summary)
+        return owner.signer()(document, approvers, summary)
+
+    report = importlib.import_module("knight.report")
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(report.ReportError, match="^the private key does not match the operator's public key$"):
+        report.sign(ENGAGEMENT, full, clean, notes=NOTES, scope=path, key=private, pub=keys[1], passkey_signer=sign)
+    assert asked == [] and checked == []
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and not sig_of(full).exists() and not sig_of(clean).exists()
+
+
+W2_AT = {"seq": 1, "hash": "1" * 64}
+W2_TIERS = {"full": "a" * 64, "sanitized": "b" * 64}
+W2_RECORDED = {"at": W2_AT, "renderer": "knight.report/6", "notes_sha256": "c" * 64}
+
+
+def _stored_signer(stored, statement: bytes) -> dict:
+    """The key file's signer record Knight writes for a stored signature: kind pair with the digest of the whole document
+    keyed pair at or after the place (W3), and for the hex of the history what was recorded then, kind ed25519 with the
+    digest of the base64 text of the signature's bytes keyed ed25519. `statement` is what the signature covers."""
+    if isinstance(stored, str):
+        return {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": base64.b64encode(bytes.fromhex(stored)).decode("ascii")})}
+    return {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": stored})}
+
+
+def _report_signed(sign, record=_stored_signer) -> dict:
+    """Append a report_signed entry for W2_TIERS at W2_AT, its statement signed by `sign`, its signer record by `record`."""
+    said = {"engagement": ENGAGEMENT, "at": W2_AT, "renderer": W2_RECORDED["renderer"], "tiers": W2_TIERS, "verified": [], "dropped": [], "candidates": [],
+            "not_tested_sha256": "d" * 64, "notes_sha256": W2_RECORDED["notes_sha256"], "tester": {"name": "Avery Example", "organization": "Example Testing Ltd"},
+            "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}
+    statement = json.dumps(said, sort_keys=True, separators=(",", ":"))
+    stored = sign(statement.encode())
+    return audit.append(ENGAGEMENT, "report_signed", {"at": W2_AT, "tiers": W2_TIERS, "statement": statement, "signature": stored,
+                                                      "signer": record(stored, statement.encode())})
+
+
+def _rejection(sign, record=_stored_signer) -> dict:
+    """Append a finding_rejected entry, its statement signed by `sign`, its signer record by `record`."""
+    statement = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+    stored = sign(statement.encode())
+    return audit.append(ENGAGEMENT, "finding_rejected", {"finding": "f-1", "reason": "a false positive", "statement": statement, "signature": stored,
+                                                         "signer": record(stored, statement.encode())})
+
+
+def _rules_5_and_8(path, pub) -> list[str]:
+    report = importlib.import_module("knight.report")
+    verified_scope = scope.verify(path, pub)
+    chain = audit.entries(ENGAGEMENT)
+    return report._rejections(chain, pub, verified_scope) + report._signatures(ENGAGEMENT, chain, "full", W2_TIERS["full"], W2_RECORDED, [], pub,
+                                                                              verified_scope, None)
+
+
+def test_rules_5_and_8_count_a_signature_made_before_the_pair_by_its_place(home, keys, signed):
+    # The Ed25519 hex Knight stored before the chain's signer_pair entry counts once the entry knight scope keygen
+    # --upgrade writes, which says history true, is there. With no signer_pair entry nothing is history,
+    # so neither counts until then.
+    path, pub = signed
+    rejected = _rejection(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    signed_entry = _report_signed(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    assert _rules_5_and_8(path, pub) == [f"the finding_rejected entry at audit chain entry {rejected['seq']}: its signature does not verify with the operator's public key",
+                                         f"the report_signed entry at audit chain entry {signed_entry['seq']}: its signature does not verify with the operator's public key"]
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
+    assert _rules_5_and_8(path, pub) == []
+
+
+def test_rules_5_and_8_name_each_signed_entry_they_count_as_classical_history(home, keys, signed):
+    # Failing before the fix: a signature the Ed25519 half alone checked counted with nothing to tell it from
+    # one the pair checked. Both rules now hand back each entry they counted as history, and the pair's documents
+    # after the signer_pair entry are not among them.
+    path, pub = signed
+    report = importlib.import_module("knight.report")
+    rejected = _rejection(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    signed_entry = _report_signed(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
+    _rejection(lambda text: pairfix.pair_signed("reject", text, keys[0]))
+    verified_scope = scope.verify(path, pub)
+    chain = audit.entries(ENGAGEMENT)
+    seen: list[int] = []
+    assert report._rejections(chain, pub, verified_scope, history=seen) == []
+    assert report._signatures(ENGAGEMENT, chain, "full", W2_TIERS["full"], W2_RECORDED, [], pub, verified_scope, None, history=seen) == []
+    assert seen == [rejected["seq"], signed_entry["seq"]]
+    line = report.history_line(seen)
+    assert line.startswith("2 signed entries counted as classical history") and f"{rejected['seq']} and {signed_entry['seq']}" in line
+
+
+def test_report_lint_says_the_classical_history_count_on_a_line_of_its_own(monkeypatch, capsys):
+    # Failing before the fix: knight report lint printed the pass line alone. The count of entries counted as
+    # classical history is a line of its own after it, and the pass line is as it was, with no count in it.
+    report = importlib.import_module("knight.report")
+
+    def lint(*args, history=None, **kwargs):
+        history.extend([3, 5])
+        return []
+
+    monkeypatch.setattr(report, "lint", lint)
+    argv = ["report", "lint", "r.md", "--engagement", ENGAGEMENT, "--scope", "s", "--pub", "p", "--notes", "n", "--signed"]
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out.splitlines() == ["r.md: the report lints; every claim resolves to an audit chain entry and its evidence",
+                                                    f"r.md: {report.history_line([3, 5])}"]
+
+
+W2_FORGED ={"the Ed25519 hex": lambda kind, text, private: pairfix.ed25519_hex(text, private), **pairfix.FORGED}
+
+
+def test_rules_5_and_8_count_the_pairs_document_after_the_signer_pair_entry(home, keys, signed):
+    # Failing before W2: both rules read the stored signature as hex, so the pair's document never verified.
+    path, pub = signed
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+    _rejection(lambda text: pairfix.pair_signed("reject", text, keys[0]))
+    _report_signed(lambda text: pairfix.pair_signed("report", text, keys[0]))
+    assert _rules_5_and_8(path, pub) == []
+
+
+@pytest.mark.parametrize("forged", sorted(W2_FORGED))
+def test_rules_5_and_8_refuse_after_the_signer_pair_entry_what_is_not_the_pairs_document(home, keys, signed, forged):
+    # Failing before W2 for the Ed25519 hex: both rules took it anywhere in the chain. After the place only the pair's
+    # document of the entry's kind counts, so the hex, a document with its ML-DSA half stripped and one whose ML-DSA half
+    # is another pair's are each refused.
+    path, pub = signed
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+    rejected = _rejection(lambda text: W2_FORGED[forged]("reject", text, keys[0]))
+    signed_entry = _report_signed(lambda text: W2_FORGED[forged]("report", text, keys[0]))
+    assert _rules_5_and_8(path, pub) == [f"the finding_rejected entry at audit chain entry {rejected['seq']}: its signature does not verify with the operator's public key",
+                                         f"the report_signed entry at audit chain entry {signed_entry['seq']}: its signature does not verify with the operator's public key"]
+
+
+def test_rules_5_and_8_refuse_a_document_signed_as_another_kind(home, keys, signed):
+    # The pair's own document, signed for a rejection, does not count as a report's signature, nor the reverse.
+    path, pub = signed
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+    rejected = _rejection(lambda text: pairfix.pair_signed("report", text, keys[0]))
+    signed_entry = _report_signed(lambda text: pairfix.pair_signed("reject", text, keys[0]))
+    assert _rules_5_and_8(path, pub) == [f"the finding_rejected entry at audit chain entry {rejected['seq']}: its signature does not verify with the operator's public key",
+                                         f"the report_signed entry at audit chain entry {signed_entry['seq']}: its signature does not verify with the operator's public key"]
+
+
+def test_rules_5_and_8_count_nothing_signed_when_the_signer_pair_entry_is_another_pairs(home, tmp_path, keys, signed):
+    # Failing before W2: neither rule read the signer_pair entry. One another pair signed closes every signed entry,
+    # history included, and says why.
+    path, pub = signed
+    _rejection(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    _report_signed(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    marker = pairfix.place(ENGAGEMENT, other[0], other[1], "operator-1")
+    problems = _rules_5_and_8(path, pub)
+    assert len(problems) == 2
+    assert all(f"the signer_pair entry {marker['seq']} does not verify for the operator's pair" in p for p in problems)
+
+
+# --- The key file's record says pair and digests the whole document -------------------------
+
+
+def test_rules_5_and_8_take_the_pair_record_after_the_place_and_the_ed25519_record_of_the_history_before_it(home, keys, signed):
+    # Failing before W3: _signer_holds took a key file record of kind ed25519 alone, so the pair's record, kind pair with
+    # the digest of the whole document keyed pair, named a signer the policy did not take. The history before the place
+    # keeps the record Knight wrote then, and still holds.
+    path, pub = signed
+    _rejection(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    _report_signed(lambda text: pairfix.ed25519_hex(text, keys[0]))
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+    _rejection(lambda text: pairfix.pair_signed("reject", text, keys[0]))
+    _report_signed(lambda text: pairfix.pair_signed("report", text, keys[0]))
+    assert _rules_5_and_8(path, pub) == []
+
+
+def _another_ml_dsa_half(kind: str, private):
+    """A pair record whose digest is of the document signed again: the same Ed25519 half, another ML-DSA half."""
+    def record(stored, statement: bytes) -> dict:
+        again = pairfix.pair_signed(kind, statement, private)
+        assert again[signer.ED25519] == stored[signer.ED25519] and again[signer.MLDSA65] != stored[signer.MLDSA65]
+        return {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": again})}
+    return record
+
+
+W3_RECORDS = {
+    "the digest of the document with another ML-DSA half": (True, lambda kind, private: _another_ml_dsa_half(kind, private)),
+    "the ed25519 record W2 wrote, keyed ed25519": (True, lambda kind, private: lambda stored, statement: {
+        "kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": stored})}),
+    "a pair record for the history": (False, lambda kind, private: lambda stored, statement: {
+        "kind": "pair", "signature_sha256": passkey.digest_json({"pair": base64.b64encode(bytes.fromhex(stored)).decode("ascii")})}),
+}
+
+
+@pytest.mark.parametrize("record", sorted(W3_RECORDS))
+def test_rules_5_and_8_refuse_a_key_file_record_that_is_not_the_one_for_its_place(home, keys, signed, record):
+    # The digest changes when only the ML-DSA half changes, so a record of the document signed again does not hold; a
+    # record of kind ed25519 holds only for the history before the place, and one of kind pair only after it.
+    path, pub = signed
+    after, make = W3_RECORDS[record]
+    if after:
+        pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+        rejected = _rejection(lambda text: pairfix.pair_signed("reject", text, keys[0]), make("reject", keys[0]))
+        signed_entry = _report_signed(lambda text: pairfix.pair_signed("report", text, keys[0]), make("report", keys[0]))
+    else:
+        rejected = _rejection(lambda text: pairfix.ed25519_hex(text, keys[0]), make("reject", keys[0]))
+        signed_entry = _report_signed(lambda text: pairfix.ed25519_hex(text, keys[0]), make("report", keys[0]))
+        # The upgrade's entry, history true, makes them history, so only the record is wrong.
+        pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
+    assert _rules_5_and_8(path, pub) == [f"the finding_rejected entry at audit chain entry {rejected['seq']} names a signer the scope's signer policy does not take",
+                                         f"the report_signed entry at audit chain entry {signed_entry['seq']} names a signer the scope's signer policy does not take"]

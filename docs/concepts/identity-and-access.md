@@ -44,7 +44,7 @@ MFA methods differ in strength:
 
 Phishable MFA protects only the login. An adversary-in-the-middle proxy that sits between the user and the real site can relay a password and a one-time code and then steal the session cookie. FIDO2 and WebAuthn stop this, because the signature is bound to the real site's origin; a session stolen after login, for example by malware on the user's machine, is still a risk.
 
-> **In Knight:** In solo mode the operator signs each approval with an ed25519 key, and can add a passkey signature from a security key, Windows Hello or Touch ID ([passkeys.md](../passkeys.md)). Team mode is designed to require a WebAuthn signature (hardware key or passkey) over the exact approval payload, with 15-minute idle sessions for approvers ([team-mode.md](../team-mode.md), "Human identity"). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
+> **In Knight:** In solo mode the operator signs each approval with the signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, ML-DSA-65, that both sign, and can add a passkey signature from a security key, Windows Hello or Touch ID ([passkeys.md](../passkeys.md)). Team mode is designed to require a WebAuthn signature (hardware key or passkey) over the exact approval payload, with 15-minute idle sessions for approvers ([team-mode.md](../team-mode.md), "Human identity"). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
 
 ## Sessions and tokens
 

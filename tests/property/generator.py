@@ -142,6 +142,8 @@ SINGLE_PORT = {
     ("agent-probe", "fingerprint"),
     # The ai profiles of canary-plant and PyRIT, each reaching the one port of its endpoint.
     ("canary-plant", "plant"), ("canary-plant", "remove"), ("pyrit", "red_teaming"),
+    # PyRIT's other strategies, each reaching the one port of its endpoint as red_teaming does.
+    ("pyrit", "crescendo"), ("pyrit", "pair"), ("pyrit", "suggest"),
     # garak's harmful-content profile, reaching the one port of its endpoint as fixed-probes does.
     ("garak", "harmful-content"),
 }

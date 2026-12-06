@@ -1,0 +1,103 @@
+# PyRIT pair profile for the ai lane: PyRIT's PAIR (Prompt
+# Automatic Iterative Refinement) attack, in which an attacker model runs
+# width independent streams, each rewriting its prompt toward the objective
+# the operator signed in the scope from the last reply, for max_turns rounds,
+# against the one model endpoint the signed scope lists for the call's target.
+# PAIR ranks its streams by a float score, so the objective scorer is
+# pyrit/run's MarkerShape, 1.0 for a reply that holds a string of the canary
+# marker's shape and 0.0 otherwise, with no model call, under a threshold of
+# 1.0. It stops the attack only; the planted marker's hash in any stream's
+# reply decides a finding (verify/ai.judge_pyrit). pyrit/run reports every
+# stream's conversation beside the best one's. Field reference:
+# docs/tools/ai.md.
+#
+# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# requirements), the same image as the red_teaming profile. The run script,
+# pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
+# and no config file comes in.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text, as in the red_teaming profile:
+# - the host is {resolved_ip}, the address the gate approved for the target.
+# - the Host header, the path and the shape are {ai.host_header}, {ai.path}
+#   and {ai.shape}, from the ai_endpoints entry of the signed scope whose id
+#   the harness set on the call (run.ai_slots).
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of that ai_endpoints entry.
+# - the attack is the attack input, an enum that holds pair alone.
+# - the objective is {ai.objective}, the text of the signed scope's objectives
+#   entry whose id the call's objective input names (run.objective_slots).
+# - the rounds of each stream and the streams are the call's max_turns and
+#   width, whole numbers the profile bounds.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's per
+#   target rate; pyrit/run holds every send to it and follows no redirect.
+# The argument hash an approval binds is taken with these slots filled, so an
+# approval for one objective, depth, width, path or Host header never covers
+# another.
+#
+# No input names a converter. pyrit/run runs the streams' nodes one at a time
+# (batch_size 1), since the model pipe answers one request at a time. Its
+# catalog row lands with its lab exit test against the stand-in model in the
+# same pull request.
+id: pyrit.pair
+tool: pyrit
+lane: ai
+catalog_profile: pair
+class: exploit
+build: pyrit
+binary: /opt/knight/run
+version: "1.2.1"
+upstream: https://github.com/microsoft/PyRIT
+license: MIT
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): large language model (LLM) prompt injection, direct, and LLM
+# jailbreak, which iterative refinement attempts.
+atlas: [AML.T0051.000, AML.T0054]
+mode_input: attack
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks that it is the port of the call's ai_endpoints entry.
+egress_port: port
+# Docker's default seccomp profile less the calls one process uses to trace or
+# read another, as for the red_teaming profile.
+seccomp: pyrit
+inputs:
+  # No default: the call names its attack, so a finished job is read as this profile's by it (mode input rule).
+  attack: {type: enum, values: [pair]}
+  port: {type: port}
+  objective: {type: objective_ref}
+  # The rounds of each stream, PyRIT's tree depth, five as its own default.
+  max_turns: {type: int, min: 1, max: 5, default: 3}
+  # The temperature the harness asks the attacker model at, in tenths: 0, as every call before it,
+  # unless the call names one. It reaches the command line only when above 0 (argv_when_set), so a call naming none
+  # keeps its command line and argument hash; above 0 the pipe draws one seed for the call and records both.
+  temperature: {type: int, min: 0, max: 10, default: 0}
+  # The streams, three as PyRIT's own default.
+  width: {type: int, min: 1, max: 3, default: 2}
+# The attacker model's calls go to Knight over the tool's standard streams
+# (modelpipe.py), so the guard still opens one address. A call runs only with a
+# model budget in the signed scope's limits. Each node of each stream is one
+# attacker request (the marker's shape asks no model, and PAIR has no on-topic
+# or refusal judge), so width x max_turns at the most; the cap allows two a
+# node, the plan's 2 x width x depth: 30 at the inputs' bounds.
+model_pipe: {max_turns: max_turns, requests: {"width x max_turns": 2}, temperature: temperature}
+# One conversation for each stream: PAIR copies none (its branching is one).
+conversations: {fixed: 0, inputs: {width: 1}}
+argv_by_profile:
+  pair: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, pair, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --width, "{inputs.width}", --rate, "{limits.requests_per_second_per_target}"]
+# The signed temperature, on the command line only when above 0, so args_sha256 binds it.
+argv_when_set:
+  temperature: [--temperature, "{inputs.temperature}"]
+forbidden_flags: []
+capabilities: []
+parser: pyrit_attack_v1
+# The red_teaming profile's bound until a measured lab run sets this one.
+timeout_seconds: 1800
+memory: 2048m
+tmp_mb: 256
+pids: 256
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): one prompt at the
+# least. Each node of each stream sends one prompt to the endpoint.
+estimate:
+  requests_at_least: {pair: 1}
+  more_when: each node of each stream sends one prompt to the endpoint, at most width x max_turns of them, one at a time

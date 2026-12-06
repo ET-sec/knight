@@ -17,7 +17,7 @@ OUT = ROOT / "docs/data-map.md"
 HEADER = """\
 # Data map
 
-Acronyms: open source intelligence (OSINT), application programming interface (API), Hypertext Transfer Protocol
+Acronyms: open source intelligence (OSINT), module lattice digital signature algorithm (ML-DSA), application programming interface (API), Hypertext Transfer Protocol
 Secure (HTTPS), JavaScript Object Notation (JSON), Open Policy Agent (OPA), process id (pid), Static Analysis Results
 Interchange Format (SARIF), Uniform Resource Locator (URL).
 

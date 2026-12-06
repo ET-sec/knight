@@ -61,9 +61,6 @@ def _in(file: str, *symbols: str) -> tuple[tuple[str, str], ...]:
     return tuple((file, symbol) for symbol in symbols)
 
 
-_OPERATOR_SIGNATURE_WHY = "every operator signature is Ed25519 alone until the signer pair reaches this site"
-_SITES_MOVE = "P6: the site signs and verifies through knight.signer, a pair document, both halves"
-
 ROWS: tuple[Allowance, ...] = (
     # Tier 1: Knight's own secrets and proofs.
     _row("t1-01-evidence-suite-2", _in("src/knight/evidence.py", "X25519", "SUITE_NAMES", "_KEMS", "Writer", "seal", "_read_header", "open_"),
@@ -78,30 +75,6 @@ ROWS: tuple[Allowance, ...] = (
          ("x25519-alone",),
          "every sealed write follows the card's suite, so a suite 2 card seals classical only",
          "P2 rewrites the card with suite 1; P3 refuses a suite 2 card for writing"),
-    _row("t1-05-operator-key", _in("src/knight/scope.py", "generate_key", "_private_key", "_public_key", "sign", "verify"),
-         ("ed25519",),
-         _OPERATOR_SIGNATURE_WHY + "; the scope's detached signature is one base64 Ed25519 signature",
-         "P4 (knight.signer) and P6: keygen writes both halves, the loaders return the pair"),
-    _row("t1-06-anchor-pin", _in("src/knight/anchor.py", "fingerprint", "check_key", "fingerprint_file"),
-         ("ed25519",),
-         "the root-owned anchor pins Ed25519 public key fingerprints, and the maintainer installs a new anchor",
-         "P5: the anchor pins a fingerprint over both public keys of the pair"),
-    _row("t1-07-approval", _in("src/knight/approval.py", "sign", "verify"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-08-batch", _in("src/knight/batch.py", "sign", "expand"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-09-audit-statements", _in("src/knight/audit.py", "resume", "acknowledge", "repair", "release_hold", "_acknowledges", "_release_through"),
-         ("ed25519",), _OPERATOR_SIGNATURE_WHY + "; chain entries store it as hexadecimal",
-         _SITES_MOVE + "; the readers that verify stored statements again move with the writers; entries written "
-         "before the pair read as classical history (Q3)"),
-    _row("t1-10-callback", _in("src/knight/callback.py", "record", "_said"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-11-close", _in("src/knight/close.py", "close"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-12-reject", _in("src/knight/findings.py", "reject"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-13-report", _in("src/knight/report.py", "sign", "_rejections", "_signatures", "_signer_holds"),
-         ("ed25519",), _OPERATOR_SIGNATURE_WHY + "; the report reads every signed entry again",
-         _SITES_MOVE + "; P7: _signer_holds hashes the signature document"),
-    _row("t1-14-continue", _in("src/knight/cli.py", "_signed_continue", "_sign_checked") + _in("src/knight/control.py", "Control.check_signed"),
-         ("ed25519",), _OPERATOR_SIGNATURE_WHY + "; the continue statement crosses the control socket, and the scope "
-         "re-sign check verifies the new signature", _SITES_MOVE),
-    _row("t1-15-plan-recorded-scope", _in("src/knight/plan.py", "check"), ("ed25519",), _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
     _row("t1-16-passkey-algorithms", _in("src/knight/passkey.py", "ALGORITHMS", "cose_key", "_check_signature", "verify_registration"),
          ("ecdsa-p256", "rsa", "ed25519", "classical-certificate"),
          "no authenticator makes a post-quantum passkey; ES256, RS256 and EdDSA are what they sign with, and their "
@@ -115,23 +88,30 @@ ROWS: tuple[Allowance, ...] = (
          ("ed25519", "ecdsa-p256", "rsa"),
          "the client signs with ssh-keygen; OpenSSH has no post-quantum key type",
          "P8 records the key class and refuses ssh-rsa if Q4 says so; a post-quantum OpenSSH key type for the rest"),
-    _row("t1-19-ci-readable-keys", _in("src/knight/ci.py", "readable_keys", "_private_key", "RAW_ED25519_BYTES"),
-         ("ed25519",),
-         "it knows a raw 32-byte key only as Ed25519, so a raw ML-DSA seed beside the scope is not found",
-         "P5: a raw 32-byte ML-DSA seed whose public key is pinned is found too"),
-    _row("t1-20-doctor-signing-key", _in("src/knight/doctor.py", "signing_key"), ("ed25519",),
-         "the check reads the signing key as Ed25519 alone",
-         "P5: the check reads both halves of the pair"),
     _row("t1-21-upstream-signatures", _in("src/knight/supply.py", "verify_openpgp", "GOSUMDB"),
          ("upstream-signature", "ed25519"),
          "the upstream chooses the algorithm; Knight cannot add a post-quantum half to another project's signature",
          "never closed by Knight: the hash pins stay the floor, and a signature counts as a second factor only"),
-    _row("t1-22-bundle", _in("src/knight/bundle.py", "sign") + _in("checker/knight_check.py", "ed25519_verify"), ("ed25519",),
-         _OPERATOR_SIGNATURE_WHY, _SITES_MOVE),
-    _row("t1-23-signer-format-1", _in("src/knight/signer.py", "verify_classical"), ("ed25519",),
-         "every site signs format 1 (Ed25519 alone) until P6, so verify_classical takes it for a key not pinned as a "
-         "pair; format 1 binds no kind, since it signs the bare bytes",
-         "P6 moves every site to the pair; then format 1 reads only as history before the pair entry (Q3)"),
+    # The operator signs a bundle with the pair, and the checker verifies both halves; what is left
+    # is the client's witness, which bundle.witness keeps and the checker verifies as ssh-ed25519.
+    _row("t1-22-bundle-witness", _in("src/knight/bundle.py", "witness") + _in("checker/knight_check.py", "check_witness"), ("ed25519",),
+         "the client chooses the witness key, and OpenSSH has no post-quantum signature key",
+         "an OpenSSH post-quantum key type, which the checker then verifies as it does ssh-ed25519"),
+    _row("t1-23-signer-format-1",
+         _in("src/knight/signer.py", "verify_classical") + _in("src/knight/audit.py", "statement_signed")
+         + _in("src/knight/plan.py", "_scope_signature_problem") + _in("src/knight/report.py", "_signed_value")
+         + _in("checker/knight_check.py", "history_signed"), ("ed25519",),
+         "every operator signature Knight makes is the pair's format 2 document, and verify_classical reads format 1 "
+         "(Ed25519 alone) as history only: chain entries before the signer_pair entry of their chain, and only when that "
+         "entry says history true (audit.statement_signed, report._signed_value), and a plan's recorded scope signature "
+         "under knight plan --check (plan._scope_signature_problem); format 1 binds no kind, since it signs the bare bytes. "
+         "scope.upgrade_key loads the lone Ed25519 key once, to keep it as the pair's Ed25519 half, and signs nothing with it; "
+         "audit.hold_under, the upgrade's own check before it marks a chain with no signer_pair entry, reads that whole chain "
+         "as history, as the history true entry it then writes says; the bundle's checker reads the same history with "
+         "history_signed, by the same place",
+         "the owner retires that history: no chain entry before a signer_pair entry and no plan recorded before the "
+         "pair is read again, so format 1 is refused everywhere; the bundle's checker cannot ask this register, "
+         "so closing the row leaves its history_signed path open until the checker's own code drops it"),
     # Tier 2: links where Knight is both ends.
     _row("t2-01-egress-tool-side", _in("egress/serve.py", "server_context") + _in("src/knight/egress.py", "Authority.make", "Authority._sign"),
          ("classical-tls-group", "ecdsa-p256", "classical-certificate"),
@@ -198,10 +178,33 @@ ROWS: tuple[Allowance, ...] = (
 # The inventory rows that accept nothing classical-only, so they are no allowance, with the reason.
 NOT_ALLOWANCES: Mapping[str, str] = types.MappingProxyType({
     "t1-04": "keystore FileCustody, passphrase custody and ARGON2ID are symmetric only",
+    # Closed: each place now takes the signer pair whole.
+    "t1-06": "closed: the anchor pins pair-sha256 over both public keys, and an Ed25519 pin admits no pair (anchor.check_key)",
+    "t1-19": "closed: ci finds a raw 32-byte seed of either half of the operator's pair in --pub (ci._private_key), and "
+             "refuses to start when --pub cannot be read as a pair (ci.pair_refusal); the rotation gap stays: a raw half "
+             "of a second operator's pair is not found by a pair pin, since a pair-sha256 pin names no single half",
+    "t1-20": "closed: doctor reads the signing key as the pair, both halves, through scope.private_pair",
+    # Closed: each site signs and verifies through the pair; the history before the pair
+    # that is still read with the Ed25519 half is t1-23's.
+    "t1-05": "closed: the operator key signs and verifies the scope through the pair, and the two Ed25519 loaders are gone",
+    "t1-07": "closed: approval signs and verifies through the pair",
+    "t1-08": "closed: batch signs and expands through the pair",
+    "t1-09": "closed: resume, acknowledge, repair and release_hold sign and verify through the pair; entries before the "
+             "chain's signer_pair entry are history when that entry says history true, read under t1-23",
+    "t1-10": "closed: the callback record signs and verifies through the pair",
+    "t1-11": "closed: close signs and verifies through the pair",
+    "t1-12": "closed: reject signs and verifies through the pair",
+    "t1-14": "closed: the continue statement and the scope re-sign check sign and verify through the pair",
+    "t1-15": "closed: knight plan --check verifies a plan's recorded scope signature through the pair; one recorded "
+             "before the pair is history, read under t1-23",
+    # Closed: the key file's signer record is the pair's, its digest over the whole
+    # document; a record made before the chain's signer_pair entry, when that entry says history true, still holds as it
+    # was written then.
+    "t1-13": "closed: _signer_holds hashes the pair's whole document",
     "t2-02": "the broker's tool side is plain HTTP inside the call's network namespace; no public key cryptography",
     "t2-03": "the model relay is HTTP on 127.0.0.1 and frames over a pipe; no public key cryptography",
     "t2-04": "the callback listener is plain HTTP, and its far end is a target",
-    "t2-05": "the knightd control socket is a Unix socket checked by peer credentials; its statement is t1-14",
+    "t2-05": "the knightd control socket is a Unix socket checked by peer credentials; its statement is pair-signed (t1-14)",
     "t2-07": "team transport is design only",
 })
 

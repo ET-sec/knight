@@ -86,7 +86,7 @@ def test_a_weight_key_for_another_rule_set_leaves_old_plans_checkable(home, tmp_
     assert plan.load_weights(path, STAND_IN)[SEVENTH] == 4
     assert plan.load_weights(path) == plan.load_weights()
     # The frozen knight-plan/1 plan and a knight-plan/2 web-1 plan made before the set was registered still check.
-    assert plan.check(frozen(), PUB) == []
+    assert plan.check(frozen(), PUB, history=True) == []
     assert plan.check(made, keys[1]) == []
     # A web-1 plan made from the file that holds the stand-in's table records the weights it always did.
     again = plan.make("lab-001", scope_path, keys[1], path)
@@ -101,11 +101,11 @@ def test_check_validates_the_recorded_weights_with_the_set_the_plan_names(monkey
     recorded["weights"] = plan.load_weights(weights_file(tmp_path, SHIPPED + STAND_IN_TABLE), STAND_IN)
     theirs = plan._assemble(doc["engagement"], recorded, STAND_IN)
     assert theirs["rules"] == STAND_IN
-    assert plan.check(theirs, PUB) == []
+    assert plan.check(theirs, PUB, history=True) == []
     # The same seven keys recorded under web-1 are refused by web-1's schema, which holds six.
     ours = plan._assemble(doc["engagement"], recorded, STAND_IN)
     ours["rules"] = "web-1"
-    problems = plan.check(ours, PUB)
+    problems = plan.check(ours, PUB, history=True)
     assert len(problems) == 2 and problems[0] == "the plan's sha256 does not match its contents"
     assert problems[1].startswith("recorded inputs do not check out: PlanError: [planner] must hold exactly")
 
@@ -114,7 +114,7 @@ def test_a_knight_plan_1_plan_naming_a_registered_set_is_recomputed_with_web_1(m
     # knight-plan/1 plans were all made with web-1, so the id such a plan names never picks another set, even one
     # this version holds.
     register_stand_in(monkeypatch)
-    problems = plan.check(dict(frozen(), rules=STAND_IN), PUB)
+    problems = plan.check(dict(frozen(), rules=STAND_IN), PUB, history=True)
     assert problems == ["the plan's sha256 does not match its contents", "rules differs when recomputed", "the plan was made with rule set 'stand-in-1' and this version runs 'web-1'; make a new plan"]
 
 
@@ -124,7 +124,7 @@ def test_a_knight_plan_1_plans_weights_are_held_to_web_1s_schema(monkeypatch):
     doc = copy.deepcopy(frozen())
     doc["rules"] = STAND_IN
     doc["recorded"]["weights"][SEVENTH] = 4
-    problems = plan.check(doc, PUB)
+    problems = plan.check(doc, PUB, history=True)
     assert len(problems) == 2 and problems[0] == "the plan's sha256 does not match its contents"
     assert problems[1].startswith("recorded inputs do not check out: PlanError: [planner] must hold exactly"), problems
 

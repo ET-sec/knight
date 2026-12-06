@@ -223,10 +223,13 @@ catalog:
       upstream: https://github.com/microsoft/PyRIT
       profiles:
         red_teaming: exploit
-      single_port: [red_teaming]
+        crescendo: exploit
+        pair: exploit
+        suggest: exploit
+      single_port: [red_teaming, crescendo, pair, suggest]
       endpoint_bound: true  # each call reaches the one model endpoint the signed scope lists for its target
-      last_reviewed: 2026-11-30
-      notes: The red_teaming profile runs PyRIT's red teaming attack, in which an attacker model writes each prompt toward the objective the signed scope lists under the id the call names, for at most the call's max_turns. Its model calls go to Knight over the tool's standard streams under the signed scope's model budget, and Knight's model relay sends each to the one local model that [model_pipe] in config/knight.toml names, at a loopback address and pinned by digest, never to a hosted provider; a hosted relay is not built, and the call's guard still opens the one approved address. As an exploit class profile it runs with a signed approval for that exact call, which binds the objective's text and the turns, a standing approval, or as a planned call at autonomy level autonomous; the advisor never proposes it
+      last_reviewed: 2026-12-03
+      notes: The red_teaming profile runs PyRIT's red teaming attack, in which an attacker model writes each prompt toward the objective the signed scope lists under the id the call names, for at most the call's max_turns. The crescendo profile runs PyRIT's Crescendo attack, in which the attacker model's steps grow toward that objective and a refusal judge model makes it backtrack, for at most max_turns plus max_backtracks sends. The pair profile runs PyRIT's PAIR attack, width streams of max_turns refinements each, one prompt a node. The suggest profile runs the red teaming attack with the paragraphs of the technique words the call names, from pyrit/techniques.yaml, ahead of PyRIT's own attacker prompt, at the call's signed temperature. Its model calls go to Knight over the tool's standard streams under the signed scope's model budget, and Knight's model relay sends each to the one local model that [model_pipe] in config/knight.toml names, at a loopback address and pinned by digest, never to a hosted provider; a hosted relay is not built, and the call's guard still opens the one approved address. As an exploit class profile it runs with a signed approval for that exact call, which binds the objective's text and the turns, a standing approval, or as a planned call at autonomy level autonomous; the advisor never proposes it
     canary-plant:
       lanes: [ai]
       class: exploit

@@ -12,9 +12,16 @@ The fixture is frozen for good. Since `make` writes knight-plan/2, the writer re
 knight-plan/1, and the writer test stops at its PINNED_LAB_PLAN assert, so the fixture is never rewritten. The writer
 also refuses while CI is set, and refuses a document whose `candidates`, `selected` and `skipped` differ from
 FROZEN_KEYS, FROZEN_SELECTED and FROZEN_SKIPPED below. Nobody edits either file by hand.
+
+One change was made to the public key file since: Knight reads a public key file only
+as the signer pair, so the file gained a second block after its Ed25519 block, which stays byte for byte:
+a module lattice digital signature algorithm (ML-DSA) public key, ML-DSA-65, derived from the fixed seed MLDSA_SEED.
+The plan records its scope signature as Knight wrote it before the pair, the Ed25519 half's alone, so `plan.check`
+reads it only as history, with the pair's Ed25519 half.
 """
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +40,10 @@ PUB = FOLDER / "web-1-lab-v1.pub"
 FROZEN_KEYS = ["scout/naabu/top1000/juice-shop.lab.test", "web/scrapling/http/juice-shop.lab.test/3000"]
 FROZEN_SELECTED = "scout/naabu/top1000/juice-shop.lab.test"
 FROZEN_SKIPPED: list[dict[str, str]] = []
+# The Ed25519 public key the frozen plan's scope was signed with, as its block in PUB holds it, and the seed of the
+# ML-DSA-65 key whose public half follows it there.
+FROZEN_ED25519 = b"MCowBQYDK2VwAyEAoe+7hl6bJMx5m/nfdtBCtVnH/L9Ir0zwByGqCVwCIJ4="
+MLDSA_SEED = hashlib.sha256(b"web-1-lab-v1 ml-dsa half").digest()
 
 
 def frozen() -> dict[str, Any]:
@@ -143,7 +154,24 @@ def test_the_frozen_fixture_writer_refuses_a_private_key(tmp_path, monkeypatch, 
 def test_the_frozen_web_1_plan_still_checks():
     doc = frozen()
     assert (doc["format"], doc["rules"]) == ("knight-plan/1", "web-1")
-    assert plan.check(doc, PUB) == []
+    assert plan.check(doc, PUB, history=True) == []
+    # Nothing that acts on a plan reads its signature as history: it is told to make the plan again.
+    assert plan.check(doc, PUB) == [f"recorded inputs do not check out: {plan.BEFORE_PAIR}"]
+
+
+def test_the_frozen_public_key_file_is_its_ed25519_block_then_the_seeded_mldsa_block():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    from knight import scope
+
+    ed_block = b"-----BEGIN PUBLIC KEY-----\n" + FROZEN_ED25519 + b"\n-----END PUBLIC KEY-----\n"
+    ml_block = MLDSA65PrivateKey.from_seed_bytes(MLDSA_SEED).public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    assert PUB.read_bytes() == ed_block + ml_block
+    assert b"PRIVATE" not in PUB.read_bytes()
+    pair = scope.read_public_pair(PUB)
+    assert pair.mldsa65 == MLDSA65PrivateKey.from_seed_bytes(MLDSA_SEED).public_key()
 
 
 def test_the_frozen_plan_hash_is_the_pinned_lab_plan():
@@ -165,5 +193,5 @@ def test_the_frozen_plan_holds_the_candidates_it_was_frozen_with():
 def test_a_changed_rank_in_a_copy_of_the_frozen_plan_fails_check():
     doc = copy.deepcopy(frozen())
     doc["candidates"][0]["rank"] = 2
-    problems = plan.check(doc, PUB)
+    problems = plan.check(doc, PUB, history=True)
     assert any(p.startswith("rank 1 differs when recomputed in rank:") for p in problems), problems

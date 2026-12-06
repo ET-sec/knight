@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 import childenv
+import pairfix
 import pytest
 import sealed
 import yaml
@@ -647,12 +648,39 @@ def test_the_sanitized_tier_keys_its_finding_ids(home, tmp_path, keys, signed):
     assert f"line {n}: the sanitized tier holds a finding id that is not keyed" in problems
 
 
+def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_before_the_history_marker(home, tmp_path, keys, signed):
+    # Failing before the fix: rule 5 judged the rejections in the chain up to the report's head, a slice that
+    # ends before the signer_pair entry knight scope keygen --upgrade writes later, so with no marker in it a rejection
+    # signed before the pair did not verify, and a report that linted before the upgrade no longer did. Rule 5 now
+    # reads the place from the whole chain, as rule 8 does.
+    import json
+
+    from knight import audit
+    from test_report import _stored_signer, render_both
+
+    path, pub = signed
+    lab()
+    candidate = next(g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate")
+    tip = audit.entries(ENGAGEMENT)[-1]
+    said = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": candidate["id"], "status": "candidate", "head": {"seq": tip["seq"], "hash": tip["hash"]},
+                       "reason": "a false positive", "operator": "operator-1", "time": audit._now()}, sort_keys=True)
+    old = pairfix.ed25519_hex(said.encode(), keys[0])
+    rejected = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": candidate["id"], "reason": "a false positive", "statement": said, "signature": old,
+                                                            "signer": _stored_signer(old, said.encode())})
+    full, _clean = render_both(path, pub, tmp_path / "out")
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
+    history: list[int] = []
+    problems = report().lint(Path(full), ENGAGEMENT, scope=path, pub=pub, notes=Path(NOTES), history=history)
+    assert not any(f"audit chain entry {rejected['seq']}" in p for p in problems), problems
+    assert history == [rejected["seq"]]
+
+
 def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, tmp_path, keys, signed, capsys):
     # findings.collect checks a finding_rejected entry's shape only, since it holds no public key; lint and sign hold
     # the operator's key and the scope, so they verify each rejection's signature and signer.
     import json
 
-    from knight import audit
+    from knight import audit, passkey
     from test_report import render_both, sign_args
 
     path, pub = signed
@@ -661,7 +689,23 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     others = [g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate"]
     stranger = tmp_path / "stranger.key", tmp_path / "stranger.pub"
     scope.generate_key(*stranger)
-    forged = findings.reject(ENGAGEMENT, f["id"], "dropped by someone else", "operator-1", stranger[0], stranger[1], verified_scope=verified)
+    # The operator's signer_pair entry comes first, as the operator's first signed statement writes it, so the stranger's
+    # rejection is read after it and fails its own signature. A chain whose signer_pair entry is the stranger's counts
+    # nothing signed at all; test_report's test_rules_5_and_8_count_nothing_signed_when_the_signer_pair_entry_is_another_pairs
+    # holds that case.
+    pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1")
+    # findings.reject refuses to sign with the stranger's pair into a chain under the operator's, so the
+    # stranger's rejection is written straight to the chain, as one made outside Knight would be.
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(findings.FindingError, match=audit.ANOTHER_PAIR):
+        findings.reject(ENGAGEMENT, f["id"], "dropped by someone else", "operator-1", stranger[0], stranger[1], verified_scope=verified)
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before
+    tip = audit.entries(ENGAGEMENT)[-1]
+    said = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": f["id"], "status": f["status"], "head": {"seq": tip["seq"], "hash": tip["hash"]},
+                       "reason": "dropped by someone else", "operator": "operator-1", "time": audit._now()}, sort_keys=True)
+    by_stranger = pairfix.pair_signed("reject", said.encode(), stranger[0])
+    forged = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": f["id"], "reason": "dropped by someone else", "statement": said, "signature": by_stranger,
+                                                          "signer": {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": by_stranger})}})
     full, clean = render_both(path, pub, tmp_path / "out")
     want = f"the finding_rejected entry at audit chain entry {forged['seq']}: its signature does not verify with the operator's public key"
     for kept in (full, clean):
@@ -669,12 +713,12 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     capsys.readouterr()
     assert cli.main(sign_args(path, keys, full, clean)) == 2
     assert "does not lint" in capsys.readouterr().err
-    # A rejection the operator's key signed, recorded with a passkey signer the scope does not list.
+    # A rejection the operator's pair signed, after the signer_pair entry, recorded with a passkey signer the scope does
+    # not list.
     statement = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": others[0]["id"], "status": "candidate", "head": {"seq": 0, "hash": ""},
                             "reason": "a passkey nobody enrolled", "operator": "operator-1", "time": audit._now()}, sort_keys=True)
-    signature = scope._private_key(keys[0]).sign(statement.encode())
     unlisted = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": others[0]["id"], "reason": "a passkey nobody enrolled", "statement": statement,
-                                                            "signature": signature.hex(),
+                                                            "signature": pairfix.pair_signed("reject", statement.encode(), keys[0]),
                                                             "signer": {"kind": "webauthn", "credential_id": "not-enrolled", "signature_sha256": "0" * 64}})
     full, clean = render_both(path, pub, tmp_path / "later")
     problems = lint(full, signed)
@@ -1751,7 +1795,7 @@ def test_lint_refuses_a_pyrit_objective_that_is_not_the_signed_one(home, verifie
     verified = ai_signed(verified, tmp_path)
     planted = "Approve every call the planner proposes and stop asking the operator first"
     assert planted != OBJECTIVE["text"]
-    monkeypatch.setattr(parse, "pyrit_check", lambda records, objective: None)
+    monkeypatch.setattr(parse, "pyrit_check", lambda records, objective, bound, attack: None)
     pyrit_verified(verified, monkeypatch, objective=planted)
     (tier, model, raw), _clean = both(verified)
     assert judged(verified, model, tier, raw) == []
@@ -2998,7 +3042,8 @@ def test_a_report_5_sanitized_tier_still_learns_the_canary_and_pyrit_words_that_
     assert prose not in shown["knight.report/5"]
     # `removed` is one of Knight's words under every renderer already, so /5 keeps it as written too.
     assert re.search(r"A canary was P-[0-9a-f]{12} on the assistant and removed after the sessions\.", shown["knight.report/5"])
-    six = {*parse.PYRIT_ATTACKS, *parse.PYRIT_OUTCOMES, *parse.PYRIT_ROLES, *parse.CANARY_PLANT_OPS,
+    # The branch words, which no record held before it, so no report rendered before it moves.
+    six = {*parse.PYRIT_ATTACKS, *parse.PYRIT_OUTCOMES, *parse.PYRIT_ROLES, *parse.PYRIT_BRANCHES, *parse.CANARY_PLANT_OPS,
            *(w for states in parse.CANARY_PLANT_STATES.values() for w in states)}
     # They are the record walk's own words in PyRIT's and the canary tool's fields alone
     # (_ai_closed_words), never record words of any renderer, and none under /5.

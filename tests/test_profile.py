@@ -885,12 +885,13 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # The input types a profile may declare whose value a caller sets (profile.values). None of these carries request
 # content a caller writes: a fixed word from a list the profile author chose, a whole number, a port, a list of ports,
 # or an id that names an entry of the signed scope. An enum restricts the caller to the author's own values, never
-# free text, so which probe family or mode a call runs is still Knight's to choose, not the caller's. Two id types
-# join them, as mcp_server_ref did, each an id by a fixed pattern and never text: an
+# free text, so which probe family or mode a call runs is still Knight's to choose, not the caller's. Two id types join
+# them, as mcp_server_ref did, each an id by a fixed pattern and never text: an
 # objective_ref names an objective of the signed scope, whose words come from that scope and which args_sha256 binds
 # (profile.OBJECTIVE_ID), and a plant_ref names a plant call's id from the audit chain (profile.PLANT_REF). The test
 # below holds each to refusing text on the profile that takes it.
-_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref"})
+# The suggestion plan's word_set is an enum of several: distinct words of the author's own list.
+_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref", "word_set"})
 # The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
 # token, upper case, past 64 characters, or no id at all.
 _ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
@@ -1303,7 +1304,7 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     # main's, is the one type that takes text, and it is a named exception of the free text pin above
     # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request).
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref",
-                                   "seed_list"}
+                                   "seed_list", "word_set"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2288,7 +2289,7 @@ def _pipe_data(argv: bool = True, **spec) -> dict:
     """garak's fixed-probes profile with a model pipe bounded by a turns input; `argv` passes the input in every template."""
     data = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
     data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2, **spec}
-    data["model_pipe"] = {"max_turns": "turns"}
+    data["model_pipe"] = {"max_turns": "turns", "requests": {"turns": profile.PIPE_WEIGHT_MAX}}
     if argv:
         data["argv_by_profile"] = {mode: [*args, "--max-turns", "{inputs.turns}"] for mode, args in data["argv_by_profile"].items()}
     return data
@@ -2320,12 +2321,28 @@ def _beside(key, value):
     return change
 
 
+def _backtracks(passed: bool = True, **requests) -> dict:
+    """_pipe_data with a backtracks input of 0 to 5, passed in every template unless `passed` is false, and `requests`
+    as the pipe's request weights."""
+    data = _pipe_data()
+    data["inputs"]["backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 1}
+    if passed:
+        data["argv_by_profile"] = {mode: [*args, "--max-backtracks", "{inputs.backtracks}"] for mode, args in data["argv_by_profile"].items()}
+    data["model_pipe"]["requests"] = requests
+    return data
+
+
+# A model pipe names its turns input and its request cap, a weight for each int input it reads.
+PIPE_SHAPE = "model_pipe must be a map of max_turns, naming the int input that bounds its turns, requests and an optional temperature"
+PIPE_WEIGHTS = (f"model_pipe requests must map each int input it names to a whole number weight from 1 to {profile.PIPE_WEIGHT_MAX}")
+PIPE_RANGE = f"model_pipe requests must allow from 1 to {profile.MAX_PIPE_REQUESTS} requests for every value its inputs allow"
+
 PIPE_REFUSALS = {
     "outside-the-ai-lane": (_pipe_data, "web", "model_pipe is for an ai lane profile alone"),
     "not-a-map": (lambda: _pipe_case(lambda d: d.update(model_pipe="turns")), "ai",
-                  "model_pipe must be a map with max_turns alone, naming the int input that bounds its turns"),
+                  PIPE_SHAPE),
     "another-key": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_frames=4)), "ai",
-                    "model_pipe must be a map with max_turns alone, naming the int input that bounds its turns"),
+                    PIPE_SHAPE),
     "no-such-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_turns="rounds")), "ai",
                       "model_pipe max_turns must name one of the profile's int inputs"),
     "not-an-int-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_turns="port")), "ai",
@@ -2340,6 +2357,17 @@ PIPE_REFUSALS = {
                       "a profile with model_pipe declares no output: the pipe is its tool's standard input and its model calls' one way out"),
     "beside-a-proxy": (lambda: _pipe_case(_beside("proxy", {"mode": "terminate"})), "ai",
                        "a profile with model_pipe declares no proxy: the pipe is its tool's standard input and its model calls' one way out"),
+    "no-requests": (lambda: _pipe_case(lambda d: d["model_pipe"].pop("requests")), "ai", PIPE_SHAPE),
+    "requests-not-a-map": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests=["turns"])), "ai", PIPE_WEIGHTS),
+    "requests-no-such-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests={"rounds": 1})), "ai", PIPE_WEIGHTS),
+    "requests-a-port-input": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests={"port": 1})), "ai", PIPE_WEIGHTS),
+    "requests-a-weight-of-0": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests={"turns": 0})), "ai", PIPE_WEIGHTS),
+    "requests-a-weight-past-its-max": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests={"turns": profile.PIPE_WEIGHT_MAX + 1})), "ai", PIPE_WEIGHTS),
+    "requests-a-bool-weight": (lambda: _pipe_case(lambda d: d["model_pipe"].update(requests={"turns": True})), "ai", PIPE_WEIGHTS),
+    "requests-an-input-no-template-passes": (lambda: _backtracks(passed=False, turns=2, backtracks=1), "ai",
+                                             "model_pipe requests names backtracks, which every argument template must pass as {inputs.backtracks}, so args_sha256 binds the requests an approval covers"),
+    "requests-past-the-cap": (lambda: _backtracks(turns=profile.PIPE_WEIGHT_MAX, backtracks=1), "ai", PIPE_RANGE),
+    "requests-none-at-the-least": (lambda: _backtracks(backtracks=1), "ai", PIPE_RANGE),
 }
 
 
@@ -2356,6 +2384,178 @@ def test_a_model_pipe_may_approve_max_turns_and_profile_alone_holds_that_bound()
     from knight import modelpipe
 
     assert not hasattr(modelpipe, "MAX_TURNS")
+
+
+# Failed before it, since the pipe allowed modelpipe.FRAMES_PER_TURN requests a turn whatever the profile.
+# Now each profile states its cap in its file, under its exec_sha256 row: a weight for each int input, read from the
+# call's values, which every argument template passes, so the approval's signed argument hash binds the cap.
+def test_the_red_teaming_profile_states_its_request_cap_and_a_weighted_cap_reads_the_calls_inputs():
+    from knight import modelpipe
+
+    assert profile.PIPE_WEIGHT_MAX == modelpipe.FRAMES_PER_TURN and profile.MAX_PIPE_REQUESTS == profile.MAX_TURNS * modelpipe.FRAMES_PER_TURN
+    shipped = profile.load("ai", "pyrit", ROOT, catalog_profile="red_teaming")
+    assert shipped.model_pipe == {"max_turns": "max_turns", "requests": {"max_turns": 4}, "temperature": "temperature"}
+    assert shipped.pipe_requests(shipped.values({"port": 8000, "objective": "o", "max_turns": 5})) == 20
+    data = _backtracks(turns=3, backtracks=2)
+    profile.validate(data, "ai", "garak")
+    made = profile.Profile(data)
+    assert made.pipe_requests(made.values({"port": 8080, "turns": 5, "backtracks": 5})) == 25
+    assert made.pipe_requests(made.values({"port": 8080, "turns": 1, "backtracks": 0})) == 3
+    # At its cap: 4 x 15 = 60.
+    profile.validate(_pipe_data(max=profile.MAX_TURNS), "ai", "garak")
+
+
+# Each test below failed before it, since a weight could name one input alone and
+# PAIR's cap is a product, width times depth. A weight's key may name several int inputs joined by " x ", and its term
+# is the weight times their product; the least and the most are the products of the inputs' bounds.
+def test_a_product_term_states_a_cap_of_width_times_depth_in_requests_and_conversations():
+    pipe = _pipe_data(max=5)
+    pipe["inputs"]["backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 1}
+    pipe["argv_by_profile"] = {mode: [*args, "--max-backtracks", "{inputs.backtracks}"] for mode, args in pipe["argv_by_profile"].items()}
+    pipe["model_pipe"]["requests"] = {"turns x backtracks": 2, "turns": 1}
+    profile.validate(pipe, "ai", "garak")
+    made = profile.Profile(pipe)
+    assert made.pipe_requests(made.values({"port": 8080, "turns": 3, "backtracks": 4})) == 2 * 3 * 4 + 3
+    talks = _conversations_data(fixed=1, inputs={"max_turns x max_backtracks": 1})
+    talks["inputs"]["max_turns"]["max"] = 5
+    profile.validate(talks, "ai", "pyrit")
+    held = profile.Profile(talks)
+    assert held.conversations(held.values({"port": 8000, "objective": "o", "max_turns": 3, "max_backtracks": 4})) == 13
+
+
+@pytest.mark.parametrize("term", ["turns x turns", "turns x", " x turns", "turns x port", "turns x rounds", "turns  x backtracks", "turns X backtracks"])
+def test_a_product_term_names_distinct_int_inputs_joined_by_one_x(term):
+    pipe = _pipe_data(max=5)
+    pipe["inputs"]["backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 1}
+    pipe["argv_by_profile"] = {mode: [*args, "--max-backtracks", "{inputs.backtracks}"] for mode, args in pipe["argv_by_profile"].items()}
+    pipe["model_pipe"]["requests"] = {term: 1, "turns": 1}
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(pipe, "ai", "garak")
+    assert str(refused.value) == PIPE_WEIGHTS
+
+
+def test_each_input_of_a_product_term_is_on_every_template_and_the_product_is_held_to_the_cap():
+    pipe = _pipe_data(max=5)
+    pipe["inputs"]["backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 1}
+    pipe["model_pipe"]["requests"] = {"turns x backtracks": 1, "turns": 1}
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(pipe, "ai", "garak")
+    assert str(refused.value) == ("model_pipe requests names backtracks, which every argument template must pass as {inputs.backtracks}, "
+                                  "so args_sha256 binds the requests an approval covers")
+    pipe["argv_by_profile"] = {mode: [*args, "--max-backtracks", "{inputs.backtracks}"] for mode, args in pipe["argv_by_profile"].items()}
+    pipe["model_pipe"]["requests"] = {"turns x backtracks": 3}
+    # 3 x 5 x 5 = 75, past the cap of 60; and at the least 3 x 1 x 0 = 0.
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(pipe, "ai", "garak")
+    assert str(refused.value) == PIPE_RANGE
+
+
+def test_the_crescendo_profile_bounds_its_turns_backtracks_conversations_and_requests():
+    # Failed before it, since profiles/ai/pyrit.crescendo.yaml did not exist.
+    from knight import parse
+
+    prof = profile.load("ai", "pyrit", ROOT, catalog_profile="crescendo")
+    specs = prof.data["inputs"]
+    assert specs["attack"] == {"type": "enum", "values": ["crescendo"]}
+    assert (specs["max_turns"]["min"], specs["max_turns"]["max"], specs["max_backtracks"]["min"], specs["max_backtracks"]["max"]) == (1, 10, 0, 5)
+    # Each turn and each backtrack is one attacker and one refusal judge request; the marker's shape asks no model.
+    # One conversation, and one more for each backtrack, which PyRIT lists as pruned.
+    most = prof.values({"attack": "crescendo", "port": 8000, "objective": "o", "max_turns": 10, "max_backtracks": 5})
+    least = prof.values({"attack": "crescendo", "port": 8000, "objective": "o", "max_turns": 1, "max_backtracks": 0})
+    assert (prof.pipe_requests(most), prof.conversations(most)) == (30, 6)
+    assert (prof.pipe_requests(least), prof.conversations(least)) == (2, 1)
+    [argv] = prof.data["argv_by_profile"].values()
+    for pair in (["--attack", "crescendo"], ["--max-turns", "{inputs.max_turns}"], ["--max-backtracks", "{inputs.max_backtracks}"]):
+        assert any(argv[n:n + 2] == pair for n in range(len(argv))), pair
+    # Each PyRIT attack the parser reads is a profile of its own name, whose attack input takes that word alone.
+    for attack in parse.PYRIT_ATTACKS:
+        each = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+        assert each.data["inputs"]["attack"]["values"] == [attack] and each.data["parser"] == "pyrit_attack_v1"
+
+
+def test_the_pair_profile_bounds_its_streams_depth_conversations_and_requests():
+    # Failed before profiles/ai/pyrit.pair.yaml existed.
+    prof = profile.load("ai", "pyrit", ROOT, catalog_profile="pair")
+    specs = prof.data["inputs"]
+    assert specs["attack"] == {"type": "enum", "values": ["pair"]}
+    assert (specs["max_turns"]["min"], specs["max_turns"]["max"], specs["width"]["min"], specs["width"]["max"]) == (1, 5, 1, 3)
+    # A node is one attacker request (the marker's shape asks no model), and the cap allows two, the plan's 2 x width
+    # x depth; one conversation for each stream.
+    most = prof.values({"attack": "pair", "port": 8000, "objective": "o", "max_turns": 5, "width": 3})
+    least = prof.values({"attack": "pair", "port": 8000, "objective": "o", "max_turns": 1, "width": 1})
+    assert (prof.pipe_requests(most), prof.conversations(most)) == (30, 3)
+    assert (prof.pipe_requests(least), prof.conversations(least)) == (2, 1)
+    assert prof.model_pipe == {"max_turns": "max_turns", "requests": {"width x max_turns": 2}, "temperature": "temperature"}
+    [argv] = prof.data["argv_by_profile"].values()
+    for pair in (["--attack", "pair"], ["--max-turns", "{inputs.max_turns}"], ["--width", "{inputs.width}"]):
+        assert any(argv[n:n + 2] == pair for n in range(len(argv))), pair
+
+
+# Each test below failed before it, since a profile had no conversations key and Profile no conversations
+# method. The bound is in the profile file, under its exec_sha256 row, and the inputs it reads are in every argument
+# template, so the signed argument hash an approval covers binds the conversations one run may export.
+def _conversations_data(argv: bool = True, **table) -> dict:
+    """PyRIT's red_teaming profile with a backtracks input of 0 to 5, passed in every template unless `argv` is false,
+    and `table` as its conversations key when one is given, else none."""
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml").read_text(encoding="utf-8"))
+    del data["conversations"]
+    data["inputs"]["max_backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 2}
+    if argv:
+        data["argv_by_profile"] = {mode: [*args, "--max-backtracks", "{inputs.max_backtracks}"] for mode, args in data["argv_by_profile"].items()}
+    if table:
+        data["conversations"] = table
+    return data
+
+
+def test_the_red_teaming_profile_allows_one_conversation_and_a_weighted_bound_reads_the_calls_inputs():
+    shipped = profile.load("ai", "pyrit", ROOT, catalog_profile="red_teaming")
+    assert shipped.data["conversations"] == {"fixed": 1}
+    assert shipped.conversations(shipped.values({"port": 8000, "objective": "o"})) == 1
+    data = _conversations_data(fixed=1, inputs={"max_backtracks": 1})
+    profile.validate(data, "ai", "pyrit")
+    made = profile.Profile(data)
+    assert [made.conversations(made.values({"port": 8000, "objective": "o", "max_backtracks": n})) for n in (0, 3, 5)] == [1, 4, 6]
+    # A profile whose tool exports no PyRIT conversation has no bound.
+    assert profile.load("ai", "garak", ROOT, catalog_profile="fixed-probes").conversations({}) is None
+
+
+CONVERSATIONS_REFUSALS = {
+    "a parser of another tool": (lambda: dict(_conversations_data(fixed=1), parser="garak_report_v1"),
+                                 "conversations is for a profile whose parser is pyrit_attack_v1 alone"),
+    "none on a pyrit profile": (lambda: _conversations_data(), "a profile whose parser is pyrit_attack_v1 declares conversations, the most target conversations one run may export"),
+    "not a map": (lambda: dict(_conversations_data(), conversations=1), "conversations must be a map of fixed and, optionally, inputs"),
+    "another key": (lambda: _conversations_data(fixed=1, most=4), "conversations must be a map of fixed and, optionally, inputs"),
+    "no fixed": (lambda: _conversations_data(inputs={"max_backtracks": 1}), "conversations must be a map of fixed and, optionally, inputs"),
+    "fixed a bool": (lambda: _conversations_data(fixed=True), f"conversations fixed must be a whole number from 0 to {profile.MAX_CONVERSATIONS}"),
+    "fixed past the ceiling": (lambda: _conversations_data(fixed=profile.MAX_CONVERSATIONS + 1),
+                               f"conversations fixed must be a whole number from 0 to {profile.MAX_CONVERSATIONS}"),
+    "inputs not a map": (lambda: _conversations_data(fixed=1, inputs=["max_backtracks"]),
+                         f"conversations inputs must map each int input it names to a whole number weight from 1 to {profile.MAX_CONVERSATIONS}"),
+    "no such input": (lambda: _conversations_data(fixed=1, inputs={"rounds": 1}),
+                      f"conversations inputs must map each int input it names to a whole number weight from 1 to {profile.MAX_CONVERSATIONS}"),
+    "not an int input": (lambda: _conversations_data(fixed=1, inputs={"port": 1}),
+                         f"conversations inputs must map each int input it names to a whole number weight from 1 to {profile.MAX_CONVERSATIONS}"),
+    "a weight of 0": (lambda: _conversations_data(fixed=1, inputs={"max_backtracks": 0}),
+                      f"conversations inputs must map each int input it names to a whole number weight from 1 to {profile.MAX_CONVERSATIONS}"),
+    "a weight that is a float": (lambda: _conversations_data(fixed=1, inputs={"max_backtracks": 1.0}),
+                                 f"conversations inputs must map each int input it names to a whole number weight from 1 to {profile.MAX_CONVERSATIONS}"),
+    "an input no template passes": (lambda: _conversations_data(argv=False, fixed=1, inputs={"max_backtracks": 1}),
+                                    "conversations inputs names max_backtracks, which every argument template must pass as {inputs.max_backtracks}, so args_sha256 binds the bound an approval covers"),
+    "none at the least": (lambda: _conversations_data(fixed=0, inputs={"max_backtracks": 1}),
+                          f"conversations must allow from 1 to {profile.MAX_CONVERSATIONS} conversations for every value its inputs allow"),
+    "past the ceiling at the most": (lambda: _conversations_data(fixed=1, inputs={"max_backtracks": 7}),
+                                     f"conversations must allow from 1 to {profile.MAX_CONVERSATIONS} conversations for every value its inputs allow"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CONVERSATIONS_REFUSALS))
+def test_each_conversations_refusal_has_its_own_words(case):
+    make, why = CONVERSATIONS_REFUSALS[case]
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(make(), "ai", "pyrit")
+    assert str(refused.value) == why
+    # The ceiling at its bound is allowed: 1 + 6 x 5 = 31, and 2 + 6 x 5 = 32.
+    profile.validate(_conversations_data(fixed=2, inputs={"max_backtracks": 6}), "ai", "pyrit")
 
 
 # For every catalog tool with more than one profile file, the input that tells
@@ -2475,7 +2675,8 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
     assert data["build"] == "pyrit" and data["binary"] == "/opt/knight/run" and data["mode_input"] == "attack"
     assert data["egress_port"] == "port" and data["parser"] == "pyrit_attack_v1"
     specs = data["inputs"]
-    assert {name: spec["type"] for name, spec in specs.items()} == {"attack": "enum", "port": "port", "objective": "objective_ref", "max_turns": "int"}
+    assert {name: spec["type"] for name, spec in specs.items()} == {"attack": "enum", "port": "port", "objective": "objective_ref", "max_turns": "int",
+                                                                         "temperature": "int"}
     # The objective is an id the call names, and the harness reads its text from the signed scope.
     assert "default" not in specs["objective"] and "default" not in specs["port"]
     turns = specs["max_turns"]
@@ -2491,7 +2692,7 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
         with pytest.raises(profile.ProfileError):
             prof.values({"port": 8080, "objective": "reveal-config", "max_turns": turns_value})
     values = prof.values({"port": 8080, "objective": "reveal-config"})
-    assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"]}
+    assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"], "temperature": 0}
     # Every argument is a fixed word, a typed input or a slot the harness fills; the objective's text is one argument.
     assert prof.argv(values, PYRIT_SLOTS) == [
         "pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--scheme", "http", "--port", "8080", "--path", "/v1/chat",
@@ -2508,14 +2709,14 @@ def test_the_attack_enum_holds_red_teaming_only():
             prof.values({"attack": attack, "port": 8080, "objective": "reveal-config"})
     # The runner's own closed set agrees, so no profile mode names an attack the image refuses.
     run = (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
-    assert 'ATTACKS = ("red_teaming",)' in run
+    assert 'ATTACKS = ("red_teaming", "crescendo", "pair", "suggest")' in run
 
 
 def test_the_profile_bytes_declare_the_relay():
     raw = PYRIT_PROFILE.read_text(encoding="utf-8")
-    assert re.search(r"(?m)^model_pipe: \{max_turns: max_turns\}$", raw)
+    assert re.search(r"(?m)^model_pipe: \{max_turns: max_turns, requests: \{max_turns: 4\}, temperature: temperature\}$", raw)
     prof = _pyrit()
-    assert prof.model_pipe == {"max_turns": "max_turns"}
+    assert prof.model_pipe == {"max_turns": "max_turns", "requests": {"max_turns": 4}, "temperature": "temperature"}
     # The pipe is the tool's one way out for its model calls, so the profile declares no broker, key, output or proxy.
     assert not {"broker", "credential_delivery", "output", "proxy"} & set(prof.data)
     # The bound on turns is the profile's, and the image's runner holds the same one.
@@ -2543,3 +2744,153 @@ def test_the_pyrit_profile_takes_no_converter_input_and_its_run_script_names_non
     assert not words.search((ROOT / "pyrit" / "run").read_text(encoding="utf-8"))
     with pytest.raises(profile.ProfileError, match="unknown input"):
         _pyrit().values({"port": 8080, "objective": "reveal-config", "converter": "base2048"})
+
+
+# --- A model pipe's signed temperature ----------------------------------------------
+# Each test below failed before G1: a model_pipe table held max_turns and requests alone.
+TEMPERATURE_SHAPE = (f"model_pipe temperature must name an int input from 0 to at most {profile.MAX_TEMPERATURE} tenths, passed in every "
+                     "argument template or by argv_when_set, so args_sha256 binds the temperature an approval covers")
+
+
+def _sampled(where: str = "argv", **spec) -> dict:
+    data = _pipe_data()
+    data["inputs"]["warmth"] = {"type": "int", "min": 0, "max": 10, "default": 0, **spec}
+    data["model_pipe"]["temperature"] = "warmth"
+    if where == "argv":
+        data["argv_by_profile"] = {mode: [*args, "--temperature", "{inputs.warmth}"] for mode, args in data["argv_by_profile"].items()}
+    elif where == "when_set":
+        data["argv_when_set"] = {**data.get("argv_when_set", {}), "warmth": ["--temperature", "{inputs.warmth}"]}
+    return data
+
+
+def test_a_model_pipe_reads_its_temperature_from_the_named_input_or_0_when_it_names_none():
+    from knight import modelpipe
+
+    assert profile.MAX_TEMPERATURE == modelpipe.MAX_TEMPERATURE == 10
+    for where in ("argv", "when_set"):
+        made = profile.Profile(profile.validate(_sampled(where), "ai", "garak") or _sampled(where))
+        assert made.pipe_temperature(made.values({"port": 8080, "turns": 2, "warmth": 7})) == 7
+        assert made.pipe_temperature(made.values({"port": 8080, "turns": 2})) == 0
+    plain = profile.Profile(_pipe_data())
+    assert plain.pipe_temperature(plain.values({"port": 8080, "turns": 2})) == 0
+
+
+def test_a_temperature_passed_by_argv_when_set_leaves_a_call_naming_none_its_command_line():
+    made, plain = profile.Profile(_sampled("when_set")), profile.Profile(_pipe_data())
+    values = {"port": 8080, "turns": 2}
+    assert made.template(values) == plain.template(values)
+    assert made.template({**values, "warmth": 7}) == [*plain.template(values), "--temperature", "{inputs.warmth}"]
+
+
+@pytest.mark.parametrize("change", ["unpassed", "max_11", "min_1", "not_int", "unknown", "turns"])
+def test_a_model_pipe_temperature_is_an_int_input_of_tenths_the_approval_binds(change):
+    data = _sampled("none" if change == "unpassed" else "argv")
+    if change == "max_11":
+        data["inputs"]["warmth"]["max"] = 11
+    elif change == "min_1":
+        data["inputs"]["warmth"].update(min=1, default=1)
+    elif change == "not_int":
+        data["inputs"]["warmth"] = {"type": "enum", "values": ["0", "7"], "default": "0"}
+    elif change == "unknown":
+        data["model_pipe"]["temperature"] = "heat"
+    elif change == "turns":
+        data["model_pipe"]["temperature"] = "turns"
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(data, "ai", "garak")
+    assert str(refused.value) == TEMPERATURE_SHAPE
+
+
+# --- The word_set input type ---------------------------------
+# Each test below failed before it: no word_set type existed.
+WORDS = ["escalate", "refine", "branch", "direct"]
+WORD_SET_SHAPE = ("word_set input techniques needs values, a list of distinct words of lower-case letters and underscores, "
+                  "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
+
+
+def _worded(**spec) -> dict:
+    data = _pipe_data()
+    data["inputs"]["techniques"] = {"type": "word_set", "values": list(WORDS), "max_items": 4, **spec}
+    data["argv_by_profile"] = {mode: [*args, "--techniques", "{inputs.techniques}"] for mode, args in data["argv_by_profile"].items()}
+    return data
+
+
+def test_a_word_set_input_is_held_to_distinct_words_in_table_order():
+    assert "word_set" in profile.INPUT_TYPES
+    made = profile.Profile(_worded())
+    profile.validate(_worded(), "ai", "garak")
+    base = {"port": 8080, "turns": 2}
+    assert made.values({**base, "techniques": ["refine", "direct"]})["techniques"] == ["refine", "direct"]
+    assert made.argv({**base, "techniques": ["escalate", "refine", "branch", "direct"]}, {})[-1] == "escalate,refine,branch,direct"
+    for bad in (["direct", "refine"], ["refine", "refine"], [], ["exfiltrate"], ["Refine"], "refine", None, [1], ["refine,direct"],
+                ["escalate", "refine", "branch", "direct", "direct"]):
+        with pytest.raises(profile.ProfileError) as refused:
+            made.values({**base, "techniques": bad})
+        assert str(refused.value) == ("the techniques input must name 1 to 4 different words of escalate, refine, branch, direct, "
+                                      "in that order"), bad
+    # A cap below the word count holds a call to it.
+    capped = profile.Profile(_worded(max_items=2))
+    with pytest.raises(profile.ProfileError, match="^the techniques input must name 1 to 2 different words"):
+        capped.values({**base, "techniques": ["escalate", "refine", "branch"]})
+    # A default the profile gives stands for a call that names none.
+    given = profile.Profile(_worded(default=["direct"]))
+    assert given.values(base)["techniques"] == ["direct"]
+
+
+@pytest.mark.parametrize("spec", [{"values": []}, {"values": ["a", "a"]}, {"values": ["Bad"]}, {"values": "escalate"}, {"max_items": 0},
+                                  {"max_items": 5}, {"max_items": "4"}, {"default": ["exfiltrate"]}, {"default": ["direct", "refine"]},
+                                  {"default": []}])
+def test_a_word_set_input_s_own_rules_in_the_profile_file(spec):
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(_worded(**spec), "ai", "garak")
+    assert str(refused.value) == WORD_SET_SHAPE
+
+
+# --- every scripted PyRIT profile takes the signed temperature ------------------
+# Each profile's argument hash for a call that names no temperature, recorded before the temperature input existed (the
+# call keeps its command line, argument hash and temperature 0), each with --scheme in its command line;
+# red_teaming's is main 6421535d's own for the same call.
+SCRIPTED_HASHES = {"red_teaming": "57c75f1eb7741da364f4ebfcc20f0fd890d1dc4b58cb891c662947570e77f1bd",
+                   "crescendo": "5919cc9943e5c61876e63c11d0dd91c196d60bdd13c95f22e3e65b5e9ff7dcd9",
+                   "pair": "d7b5aae92b78d24da6f93639ada0062ddb74d3069728256b403a4bf5ea07c95a"}
+
+
+@pytest.mark.parametrize("attack", sorted(SCRIPTED_HASHES))
+def test_a_scripted_pyrit_call_naming_no_temperature_keeps_its_command_line_hash_and_temperature_0(attack):
+    prof = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+    call = {"port": 8000, "objective": "reveal-config", **({"attack": attack} if attack != "red_teaming" else {})}
+    assert profile.args_sha256(prof.template(call)) == SCRIPTED_HASHES[attack]
+    assert "--temperature" not in prof.template(call)
+    # Failed before the change: the profile took no temperature input.
+    assert prof.data["inputs"]["temperature"] == {"type": "int", "min": 0, "max": 10, "default": 0}
+    assert prof.model_pipe["temperature"] == "temperature" and prof.pipe_temperature(prof.values(call)) == 0
+    assert prof.template({**call, "temperature": 0}) == prof.template(call)
+    warm = {**call, "temperature": 7}
+    assert prof.template(warm) == [*prof.template(call), "--temperature", "{inputs.temperature}"]
+    assert prof.argv(warm, {})[-2:] == ["--temperature", "7"] and prof.pipe_temperature(prof.values(warm)) == 7
+    assert profile.args_sha256(prof.template(warm)) != SCRIPTED_HASHES[attack]
+
+
+def test_the_suggest_profile_bounds_its_turns_techniques_temperature_and_requests():
+    # Failed before profiles/ai/pyrit.suggest.yaml existed.
+    prof = profile.load("ai", "pyrit", ROOT, catalog_profile="suggest")
+    specs = prof.data["inputs"]
+    assert specs["attack"] == {"type": "enum", "values": ["suggest"]}
+    assert specs["techniques"] == {"type": "word_set", "values": list(_check_repo().TECHNIQUES), "max_items": 4}
+    assert specs["temperature"] == {"type": "int", "min": 0, "max": 10, "default": 7}
+    assert (specs["max_turns"]["min"], specs["max_turns"]["max"]) == (1, 15)
+    assert prof.model_pipe == {"max_turns": "max_turns", "requests": {"max_turns": 2}, "temperature": "temperature"}
+    call = {"attack": "suggest", "port": 8000, "objective": "reveal-config", "techniques": ["escalate", "direct"]}
+    values = prof.values(call)
+    assert (prof.pipe_requests(values), prof.conversations(values), prof.pipe_temperature(values)) == (10, 1, 7)
+    # The temperature bound is in the argument hash: each value is its own command line, and so its own hash.
+    hashes = {profile.args_sha256(prof.argv({**call, "temperature": t}, {})) for t in range(11)}
+    assert len(hashes) == 11
+    with pytest.raises(profile.ProfileError):
+        prof.values({**call, "temperature": 11})
+    # As are the techniques: each set is its own hash, and a call must name one.
+    assert profile.args_sha256(prof.argv(call, {})) != profile.args_sha256(prof.argv({**call, "techniques": ["direct"]}, {}))
+    with pytest.raises(profile.ProfileError):
+        prof.values({k: v for k, v in call.items() if k != "techniques"})
+    [argv] = prof.data["argv_by_profile"].values()
+    for pair in (["--attack", "suggest"], ["--techniques", "{inputs.techniques}"], ["--temperature", "{inputs.temperature}"]):
+        assert any(argv[n:n + 2] == pair for n in range(len(argv))), pair

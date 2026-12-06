@@ -2,7 +2,7 @@
 
 Status: built. Every command in this page's runnable blocks, the ones `scripts/quickstart.py` reads, is one Knight has today. The page takes you from a clone of this repository to one finished scan of the bundled lab and a read of what it found, in the order the steps must run. The [install section of the README](../README.md#install) explains each step at more length.
 
-Acronyms: Python Package Index (PyPI), Open Policy Agent (OPA), Secure Hash Algorithm 256 (SHA-256), Tom's Obvious Minimal Language (TOML), open source intelligence (OSINT), JavaScript Object Notation (JSON), continuous integration (CI), Zed Attack Proxy (ZAP).
+Acronyms: Python Package Index (PyPI), module lattice digital signature algorithm (ML-DSA), Open Policy Agent (OPA), Secure Hash Algorithm 256 (SHA-256), Tom's Obvious Minimal Language (TOML), open source intelligence (OSINT), JavaScript Object Notation (JSON), continuous integration (CI), Zed Attack Proxy (ZAP).
 
 ## Before you start
 
@@ -60,7 +60,7 @@ knight scope sign /tmp/lab.yaml --key /tmp/operator.key
 
 The scope is [examples/scope/lab.yaml](../examples/scope/lab.yaml) as it stands: engagement `lab-001`, authorization mode `self_owned`, and one target, `juice-shop.lab.test`. Its time window has an end date; when it lapses, extend it in your copy and sign the copy again. The file also lists `example.com`, a documentation domain, as a subject for open source intelligence (OSINT) lookups, which are asked about and never tested; this page makes no such lookup.
 
-`knight scope keygen` makes your operator key pair and prints the public key's fingerprint. Note it, since the anchor step shows it again. `knight scope sign` signs your copy of the scope with the private key, and Knight refuses the copy from then on if any value in it changes. Keep the private key to yourself; no command on this page prints it.
+`knight scope keygen` makes your operator key, the signer pair (an Ed25519 key and an ML-DSA-65 key in one file), and prints the pair's fingerprint, which starts `pair-sha256:`. Note it, since the anchor step shows it again. `knight scope sign` signs your copy of the scope with the private key, and Knight refuses the copy from then on if any value in it changes. Keep the private key to yourself; no command on this page prints it.
 
 ## 5. Check the machine
 

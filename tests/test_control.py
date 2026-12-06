@@ -14,6 +14,7 @@ test returns.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import pytest
 
 import fakebackend
 import knightd_fixtures as kf
+import pairfix
 from knight import audit, commitsvc, control, intake, knightd, passkey, paths, run, scope
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -627,7 +629,7 @@ def test_a_signed_continue_for_another_engagement_crash_entry_or_epoch_is_refuse
             refused(kf.continue_request(signed, statement), why)
         good = control.continue_statement(ENG, who, named, 2, now)
         refused(kf.continue_request(signed, good, key=other / "op.key"), "another key")
-        refused({**kf.continue_request(signed, good), "signature": "not base64!"}, "a signature that is not base64")
+        refused({**kf.continue_request(signed, good), "signature": "not base64!"}, "a signature that is not a document")
         refused({**kf.continue_request(signed, good), "scope": "lab.yaml"}, "a relative scope path")
         refused({**kf.continue_request(signed, good, key=other / "op.key"), "pub": str(other / "op.pub")},
                 "a public key the scope is not signed with")
@@ -638,13 +640,51 @@ def test_a_signed_continue_for_another_engagement_crash_entry_or_epoch_is_refuse
         assert codes(found) == [] and found["paused"] is False
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
         assert {k: entry[k] for k in ("presence", "signer", "crash_seq")} == {
-            "presence": "signed", "signer": "ed25519", "crash_seq": crash["seq"]}
+            "presence": "signed", "signer": "pair", "crash_seq": crash["seq"]}
         assert "signer_name" not in entry and len(entry["signature_sha256"]) == 64
         # Answered, the crash asks no more: the same statement cannot let a later pause go, and the terminal can.
         assert codes(ask(operator("pause", engagement=ENG))) == []
         wait_for(lambda: daemon.holds.held(ENG) and scheds()[-1]["op"] == "pause")
         assert codes(ask(kf.continue_request(signed, good))) == ["signature_refused"]
         assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == []
+
+
+def test_a_signed_continue_takes_the_pairs_continue_document_alone_and_checks_it_before_the_passkey(monkeypatch, tmp_path):
+    # Failing before W2: knightd read the signature as base64 Ed25519 and
+    # took it, and refused the pair's document. Now a continue carries the format 2 document of the operator's pair,
+    # signed as a continue; the old base64 Ed25519 text, a format 1 document, a document with its module lattice
+    # digital signature algorithm (ML-DSA) half stripped, one whose ML-DSA half is another pair's and one signed as
+    # another kind are each refused, and the signer policy is never reached for them.
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    private = signed[1].with_name("op.key")
+    checked: list[Any] = []
+    check = passkey.check_document
+    monkeypatch.setattr(passkey, "check_document", lambda *a, **k: checked.append(a) or check(*a, **k))
+    with kf.running() as daemon:
+        asked = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(asked) == ["passkey_required"]
+        who = scope.verify(signed[0], signed[1], read_only=True)["operator"]
+        good = control.continue_statement(ENG, who, asked["crash_entry"], asked["epoch"], kf.now_stamp())
+        ed25519 = scope.private_pair(private).ed25519.sign(good)
+        forged = {
+            "the old Ed25519 signature in base64": base64.b64encode(ed25519).decode("ascii"),
+            "a format 1 document": {"format": 1, "ed25519": base64.b64encode(ed25519).decode("ascii")},
+            "a document signed as a callback": pairfix.pair_signed("callback", good, private),
+            **{why: make("continue", good, private) for why, make in pairfix.FORGED.items()},
+        }
+        for why, signature in forged.items():
+            found = ask({**kf.continue_request(signed, good), "signature": signature})
+            assert codes(found) == ["signature_refused"], (why, found)
+            assert "the signature does not check with the operator's signer pair" in found["refused"][0]["reason"], why
+            assert still_held(daemon) and checked == [], why
+        found = ask(kf.continue_request(signed, good))
+        assert codes(found) == [] and found["paused"] is False and len(checked) == 1
+        (entry,) = [d for d in scheds() if d["op"] == "continue"]
+        # The sched entry names the signer and the digest of what it signed, never the document.
+        assert entry["signer"] == "pair" and len(entry["signature_sha256"]) == 64
+        assert "mldsa65" not in json.dumps(entry) and "signature" not in entry
 
 
 def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continue_after_a_crash(monkeypatch, tmp_path):
@@ -696,10 +736,45 @@ def test_a_scope_with_no_approver_continues_after_a_crash_on_the_key_file_signat
         assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == ["passkey_required"]
         assert codes(kf.signed_continue(signed)) == []
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
-        assert (entry["presence"], entry["signer"], entry["crash_seq"]) == ("signed", "ed25519", crash["seq"])
+        assert (entry["presence"], entry["signer"], entry["crash_seq"]) == ("signed", "pair", crash["seq"])
         assert not control.paused(ENG) and not daemon.holds.held(ENG)
         wait_for(lambda: all(r.state == "done" for r in daemon.commit.rows(ENG)), seconds=60)
         assert sorted(r.call_id for r in daemon.commit.rows(ENG)) == sorted(ids)
+
+
+# --- A signature document's hash is never an identity or a replay key ----------
+
+
+def test_a_second_pair_document_over_the_same_continue_statement_is_the_same_replay(monkeypatch, tmp_path):
+    # ML-DSA-65 signs at random, so the pair signs one continue statement as two documents with two digests. The replay
+    # check keys on what the statement names, its crash entry and epoch, never on the digest: once the first is
+    # recorded, the second is refused as a continue whose crash is answered. Failing before W3 only on the record's
+    # words: the sched entry named the key file ed25519 and keyed its digest of the document by that word.
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    private = signed[1].with_name("op.key")
+    with kf.running() as daemon:
+        asked = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(asked) == ["passkey_required"]
+        who = scope.verify(signed[0], signed[1], read_only=True)["operator"]
+        statement = control.continue_statement(ENG, who, asked["crash_entry"], asked["epoch"], kf.now_stamp())
+        first, second = (pairfix.pair_signed("continue", statement, private) for _ in range(2))
+        assert first["ed25519"] == second["ed25519"] and first["mldsa65"] != second["mldsa65"]
+        digests = [passkey.digest_json({"pair": d}) for d in (first, second)]
+        assert digests[0] != digests[1]
+        found = ask({**kf.continue_request(signed, statement), "signature": first})
+        assert codes(found) == [] and found["paused"] is False
+        (entry,) = [d for d in scheds() if d["op"] == "continue"]
+        assert entry["signer"] == "pair" and entry["signature_sha256"] == digests[0]
+        # Paused again, the second document over the same statement is refused: the crash it names is answered.
+        assert codes(ask(operator("pause", engagement=ENG))) == []
+        wait_for(lambda: daemon.holds.held(ENG) and scheds()[-1]["op"] == "pause")
+        found = ask({**kf.continue_request(signed, statement), "signature": second})
+        assert codes(found) == ["signature_refused"]
+        assert "has no crash a signed statement could answer" in found["refused"][0]["reason"]
+        assert [d for d in scheds() if d["op"] == "continue"] == [entry]
+        assert daemon.holds.held(ENG) and control.paused(ENG)
 
 
 # --- A5: a closed marker that is a link to nowhere ------------------------------------------------------------------

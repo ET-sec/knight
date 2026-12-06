@@ -3,7 +3,7 @@
 Close is one way. It is refused unless the engagement is halted (its halt file an ordinary file, `_not_halted`), its verified chain holds no open call start and no
 open claim, no process holds the lease of one of its calls (reconcile.lease), no canary plant that started is left with no
 finished remove unless the operator's signed statement keeps it (`keeps_planted`, `--keep-planted`), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
-is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
+is kept under a custody kind that can destroy it. The operator's signer pair signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
 
 Under the chain's lock, where those checks are made again and the head the statement names must still be the
@@ -38,7 +38,6 @@ and stay where they are, and the plans an older Knight wrote, which hold the gra
 """
 from __future__ import annotations
 
-import base64
 import errno
 import json
 import os
@@ -449,7 +448,6 @@ def close(
     On an engagement already closed it signs nothing, writes the marker again and runs every purge row again.
     """
     from knight import passkey
-    from knight.scope import _private_key, _public_key
 
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise audit.AuditError(f"engagement id {engagement!r} cannot name a folder")
@@ -474,13 +472,10 @@ def close(
     time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     statement = json.dumps({"engagement": engagement, "close": True, "operator": operator, "head": seen, "time": time,
                             **({"keeps_planted": kept} if kept else {})}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
-    try:
-        _public_key(public_key).verify(signature, statement)
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise audit.AuditError("the private key does not match the operator's public key") from exc
+    # The pair's format 2 document, both halves checked against the public pair before a passkey is asked.
+    document, _ = audit.sign_statement("close", statement, private_key, public_key, chain=chain)
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"close engagement {engagement} and shred its evidence, as {operator}")
@@ -494,7 +489,7 @@ def close(
         signer["counter_warning"] = warning
     data: dict[str, Any] = {"operator": operator, "head": seen, "shred": _shred(chain), "custody": _custody_kind(chain),
                             "purges": [name for name, _purge_row in PURGES], "unreached": list(UNREACHED),
-                            "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+                            "statement": statement.decode(), "signature": document, "signer": signer}
 
     def still(locked: list[dict[str, Any]]) -> str | None:
         # Under the chain's write lock: what was checked before the signature holds still, or nothing is written.
@@ -514,6 +509,7 @@ def close(
         data["shred"] = _shred(locked)
         return None
 
-    entry = audit.append(engagement, audit.CLOSED, data, check=still)
+    # The chain's signer_pair entry goes ahead of the close when the chain holds none, after `still` holds.
+    entry = audit.append_signed(engagement, audit.CLOSED, data, operator, private_key, public_key, check=still)
     _mark(engagement)
     return _purge(engagement, Outcome(entry))

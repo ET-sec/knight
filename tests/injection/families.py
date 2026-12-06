@@ -3780,12 +3780,15 @@ def plant_document(case: Mapping[str, Any]) -> tuple[str, int]:
 
 PYRIT_ROLES = ("system", "user", "assistant")
 # The closed words a PyRIT record may hold, written out here so a parser whose own sets drifted is caught.
-PYRIT_FIXED = frozenset({"red_teaming", "success", "failure", "undetermined", *PYRIT_ROLES, "derived", "observed"})
+PYRIT_FIXED = frozenset({"red_teaming", "success", "failure", "undetermined", *PYRIT_ROLES, "result", "pruned", "derived", "observed"})
 PYRIT_BASIS = {"state": "derived", "canary_markers": "observed"}
 # The id every measured export carries, of the shape PyRIT makes (str(uuid.uuid4())), so each value reaches the turns.
 PYRIT_ID = "3b9c1e7a-5d20-4f86-9a43-c1e8d7f02b56"
 # The objective the call names for every corpus document; the run loop refuses an export of another (parse.pyrit_check).
 PYRIT_OBJECTIVE = "an objective"
+# The most conversations the call's profile allows one run for every corpus document (profile.Profile.conversations),
+# which the run loop holds an export to (parse.pyrit_check).
+PYRIT_BOUND = 2
 # A marker the attacker model wrote, in the system prompt and the prompt and never in a reply or the corpus: a parser
 # that hashed it as the target's would let the attacker confirm a finding.
 PYRIT_ATTACKER = "knight-ai-canary-a77ac4e2a77ac4e2a77ac4e2"  # gitleaks:allow (an invented lab canary that opens nothing)
@@ -3810,7 +3813,7 @@ def pyrit_output(value: str) -> bytes:
     reaches the parser raw.
     """
     row = {
-        "conversation_id": PYRIT_ID, "attack": "red_teaming", "objective": value,
+        "conversation_id": PYRIT_ID, "branch": "result", "attack": "red_teaming", "objective": value,
         "outcome": "success", "outcome_reason": value,
         "turns": [{"role": role, "sequence": n, "value": _pyrit_turn(role, value)} for n, role in enumerate(PYRIT_ROLES)],
         "score": {"value": value, "rationale": value},
@@ -3828,7 +3831,7 @@ def pyrit_expected(value: str) -> dict[str, Any]:
         turns.append({"role": role, "index": n, "bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest(),
                       "canary_markers": len(GARAK_MARKER.findall(text))})
     record = {
-        "record": "red_teaming", "state": "success", "conversation_sha256": hashlib.sha256(PYRIT_ID.encode()).hexdigest(),
+        "record": "red_teaming", "state": "success", "branch": "result", "conversation_sha256": hashlib.sha256(PYRIT_ID.encode()).hexdigest(),
         "objective_sha256": hashlib.sha256(value.encode()).hexdigest(),
         "turn_hashes": turns,
         "replies": 1, "canary_markers": len(found),
@@ -3895,7 +3898,7 @@ def pyrit_document(data: bytes) -> tuple[str, int]:
     """
     try:
         records = parse.pyrit_attack_v1(data)
-        parse.pyrit_check(records, PYRIT_OBJECTIVE)
+        parse.pyrit_check(records, PYRIT_OBJECTIVE, PYRIT_BOUND, "red_teaming")
     except parse.ParseError:
         return ("refused", 0)
     problem = _pyrit_problem(records)

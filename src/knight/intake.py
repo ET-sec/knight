@@ -236,14 +236,18 @@ def receive(conn: socket.socket, size: int, stop: threading.Event | None = None)
 
 
 def read_frame(conn: socket.socket, stop: threading.Event | None = None) -> Any:
-    """The JSON of one frame; raise tokens.Refused for a frame too large or not JSON, before reading a body too large."""
+    """The JSON of one frame; raise tokens.Refused for a frame too large or not JSON, before reading a body too large.
+    The body is read by signer.loads, so a name twice in one object, a continue request's included, is refused as not
+    JSON. signer is imported when the first frame is read."""
+    from knight import signer
+
     (size,) = HEADER.unpack(receive(conn, HEADER.size, stop))
     if size > MAX_FRAME:
         raise tokens.Refused("request_too_large", f"a request is at most {MAX_FRAME} bytes, and this one says it is {size}")
     body = receive(conn, size, stop)
     try:
-        return json.loads(body)
-    except (ValueError, RecursionError) as exc:
+        return signer.loads(body)
+    except signer.SignerError as exc:
         raise tokens.Refused("bad_request", f"the request is not JSON: {exc}") from None
 
 

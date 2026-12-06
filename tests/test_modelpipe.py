@@ -90,9 +90,11 @@ def model(monkeypatch):
     return stand_in
 
 
-def pipe(limits=BUDGET, turns=3, cap=container.MAX_OUTPUT, config=CONFIG, deadline=60.0):
-    """A pipe whose hard deadline is `deadline` seconds from now."""
-    return modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(config), dict(limits), turns, cap, datetime.now(UTC) + timedelta(seconds=deadline))
+def pipe(limits=BUDGET, turns=3, cap=container.MAX_OUTPUT, config=CONFIG, deadline=60.0, requests=None):
+    """A pipe whose hard deadline is `deadline` seconds from now, allowing `requests` request frames, or FRAMES_PER_TURN for
+    each of `turns` when it names none, as the red teaming profile states."""
+    allowed = turns * modelpipe.FRAMES_PER_TURN if requests is None else requests
+    return modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(config), dict(limits), allowed, cap, datetime.now(UTC) + timedelta(seconds=deadline))
 
 
 def pieces(stream):
@@ -1152,15 +1154,19 @@ def garak_report():
         return a.read() + b.read()
 
 
-def relay_profile(tmp_path, monkeypatch, config=CONFIG, declare=True, extra=()):
+def relay_profile(tmp_path, monkeypatch, config=CONFIG, declare=True, extra=(), requests=None):
     """garak's fixed-probes profile with its parser named and, when `declare`, a model pipe bounded by a turns input,
-    read from a copy; the pipe's configuration is `config`, and `extra` is passed after every template."""
+    read from a copy; the pipe's configuration is `config`, and `extra` is passed after every template. `requests` is the
+    pipe's request weights, FRAMES_PER_TURN a turn when none is given; a weight for backtracks adds that input, 0 to 5."""
     data = copy.deepcopy(profile.load("ai", "garak", catalog_profile="fixed-probes").data)
     data["parser"] = "garak_report_v1"
     data["argv_by_profile"] = {mode: [*argv, *extra] for mode, argv in data["argv_by_profile"].items()}
     if declare:
         data["inputs"]["turns"] = {"type": "int", "min": 1, "max": 15, "default": 2}
-        data["model_pipe"] = {"max_turns": "turns"}
+        data["model_pipe"] = {"max_turns": "turns", "requests": requests or {"turns": modelpipe.FRAMES_PER_TURN}}
+        if "backtracks" in (requests or {}):
+            data["inputs"]["backtracks"] = {"type": "int", "min": 0, "max": 5, "default": 0}
+            data["argv_by_profile"] = {mode: [*argv, "--max-backtracks", "{inputs.backtracks}"] for mode, argv in data["argv_by_profile"].items()}
         data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
     folder = tmp_path / "profiles" / "ai"
     folder.mkdir(parents=True, exist_ok=True)
@@ -1291,10 +1297,42 @@ def test_frames_per_call_follow_the_approved_max_turns(verified, home, docker, t
     stream = [request() * (modelpipe.FRAMES_PER_TURN * 1 + 1) + report(garak_report())]
     monkeypatch.setattr(run.container, "_capture", two_way(lambda i, o, e: speak(i, o, stream[0]), {}))
     result = run.execute(dict(CALL, inputs={"port": 8080, "turns": 1}), signed(verified), verified[2])
-    assert made[0][4] == 1 and result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.FRAMES_CAP]
+    assert made[0][4] == modelpipe.FRAMES_PER_TURN and result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.FRAMES_CAP]
     stream[0] = request() * (modelpipe.FRAMES_PER_TURN * 2) + report(garak_report())
     result = run.execute(dict(CALL, run_id="g2", inputs={"port": 8080, "turns": 2}), signed(verified), verified[2])
-    assert made[1][4] == 2 and result.status == "done", result.reasons
+    assert made[1][4] == 2 * modelpipe.FRAMES_PER_TURN and result.status == "done", result.reasons
+
+
+# Failed before it. The pipe took the call's turns and allowed FRAMES_PER_TURN requests each, whatever the
+# profile, so an attack whose requests grow with another input (Crescendo's backtracks) could not state its own cap.
+# Now the run loop passes the cap the profile states for the call's inputs (run.pipe_requests), here 3 x 5 + 2 x 5 = 25.
+def test_a_call_is_cut_at_the_request_cap_its_profile_states_for_its_inputs(verified, home, docker, tmp_path, monkeypatch, model):
+    # The words name the profile's cap for the call's inputs, which backtracks or a width set as well as the turns
+    # (they named max_turns alone).
+    assert modelpipe.FRAMES_CAP == "the tool wrote more model requests than its profile's cap for its approved inputs allows"
+    relay_profile(tmp_path, monkeypatch, requests={"turns": 3, "backtracks": 2})
+    made = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        made.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    budget = dict(BUDGET, model_calls_max=30)
+    stream = [request() * 26 + report(garak_report())]
+    monkeypatch.setattr(run.container, "_capture", two_way(lambda i, o, e: speak(i, o, stream[0]), {}))
+    inputs = {"port": 8080, "turns": 5, "backtracks": 5}
+    result = run.execute(dict(CALL, inputs=inputs), signed(verified, budget), verified[2])
+    assert made[0][4] == 25 and result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.FRAMES_CAP]
+    assert len(model.chats) == 25
+    stream[0] = request() * 25 + report(garak_report())
+    result = run.execute(dict(CALL, run_id="g2", inputs=inputs), signed(verified, budget), verified[2])
+    assert made[1][4] == 25 and result.status == "done", result.reasons
+    # The pipe holds a call to the cap it is given, and no longer multiplies it by a turn's frames.
+    p = pipe(requests=7)
+    consumed(p, request() * 8 + report())
+    assert p.error == modelpipe.FRAMES_CAP
 
 
 @needs_opa
@@ -1614,7 +1652,7 @@ def test_the_feed_writes_the_token_and_returns_at_once_when_the_deadline_has_pas
 def test_the_feed_returns_when_no_answer_comes_before_the_deadline():
     deadline = datetime.now(UTC) + timedelta(seconds=60)
     # The clock stands a twentieth of a second before the deadline, so the wait for an answer is that long and ends.
-    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, deadline, clock=lambda: deadline - timedelta(seconds=0.05))
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3 * modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT, deadline, clock=lambda: deadline - timedelta(seconds=0.05))
     token = bytes(p._token)
     out = io.BytesIO()
     assert p.feed(out, threading.Event()) is None
@@ -1631,7 +1669,7 @@ def called(p, home):
 
 def test_a_call_with_no_time_left_after_the_digest_asks_no_model_and_counts_no_tokens(home, model):
     deadline = datetime.now(UTC) + timedelta(seconds=60)
-    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, deadline, clock=lambda: deadline)
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3 * modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT, deadline, clock=lambda: deadline)
     frame, _, reply = called(p, home)
     assert frame == (modelshim.REFUSAL, modelpipe.REFUSED_MODEL) and model.chats == [] and len(model.sent) == 1
     assert (reply["status"], reply["counted"], reply["input_tokens"], reply["output_tokens"]) == ("error", "none", 0, 0)
@@ -1988,3 +2026,81 @@ def test_the_fallback_is_fixed_and_the_schema_takes_it_alone_with_no_call():
     assert _held_to_schema(entry) == []
     for key in ("call_id", "model_matched", "input_tokens", "output_tokens", "counted", "seconds"):
         assert _held_to_schema({**entry, key: None}), f"an entry with a call holds {key}"
+
+
+# --- The signed temperature and one recorded seed a call -------------------
+# Each test below failed before G1: ollama_chat sent temperature 0 and no seed whatever its caller, and Pipe took no
+# temperature.
+
+
+
+
+def options_sent(model):
+    return [json.loads(data)["options"] for _, _, data in model.chats]
+
+
+def test_every_existing_caller_still_sends_temperature_0_and_no_seed(home, model):
+    # The pipe of a call that names no temperature (red teaming, Crescendo, PAIR as they ship) and the advisor's call.
+    consumed(pipe(), request() + request() + report())
+    assert options_sent(model) == [{"temperature": 0, "num_predict": CONFIG["max_tokens"]}] * 2
+    assert all("temperature" not in e["data"] and "seed" not in e["data"] for e in kinds(modelpipe.CALL))
+    model.sent.clear()
+    providers.ollama_chat("http://127.0.0.1:11434", CONFIG["model"], [{"role": "user", "content": "x"}], {"type": "object"}, 64, 5.0)
+    assert options_sent(model) == [{"temperature": 0, "num_predict": 64}]
+
+
+def test_a_pipe_call_with_temperature_7_sends_0_7_and_one_seed_on_every_request(home, model):
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 6, container.MAX_OUTPUT,
+                       datetime.now(UTC) + timedelta(seconds=60), temperature=7)
+    consumed(p, request() + request() + request() + report())
+    sent = options_sent(model)
+    assert len(sent) == 3 and {(o["temperature"], o["num_predict"]) for o in sent} == {(0.7, CONFIG["max_tokens"])}
+    seeds = {o["seed"] for o in sent}
+    assert len(seeds) == 1 and type(next(iter(seeds))) is int and 0 <= next(iter(seeds)) < 2 ** 32
+
+
+def test_two_calls_draw_different_seeds(home, model):
+    drawn = []
+    for n in range(2):
+        p = modelpipe.Pipe(ENGAGEMENT, str(n) * 32, dict(CONFIG), dict(BUDGET), 2, container.MAX_OUTPUT,
+                           datetime.now(UTC) + timedelta(seconds=60), temperature=10)
+        consumed(p, request() + report())
+        drawn.append(options_sent(model)[-1]["seed"])
+    assert drawn[0] != drawn[1]
+
+
+def test_the_seed_is_in_each_model_call_entry(home, model):
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 4, container.MAX_OUTPUT,
+                       datetime.now(UTC) + timedelta(seconds=60), temperature=3)
+    consumed(p, request() + request() + report())
+    entries = kinds(modelpipe.CALL)
+    seeds = [o["seed"] for o in options_sent(model)]
+    assert [(e["data"]["temperature"], e["data"]["seed"]) for e in entries] == [(3, seeds[0])] * 2
+
+
+@pytest.mark.parametrize("extra", [{"temperature": 2}, {"seed": 1}, {"options": {"temperature": 2, "seed": 1}}, {"top_p": 0.1}])
+def test_a_tool_request_carrying_its_own_sampling_fields_changes_nothing_sent(home, model, extra):
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 4, container.MAX_OUTPUT,
+                       datetime.now(UTC) + timedelta(seconds=60), temperature=7)
+    consumed(p, request(**extra) + report())
+    # Refused before any model call, as any field but messages is.
+    assert p.error == modelpipe.REQUEST_REFUSED and model.sent == []
+
+
+@pytest.mark.parametrize("bad", [-1, 11, 7.0, True, "7"])
+def test_a_temperature_outside_0_to_10_tenths_is_refused_by_the_pipe(home, bad):
+    with pytest.raises(ValueError):
+        modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 2, container.MAX_OUTPUT,
+                       datetime.now(UTC) + timedelta(seconds=60), temperature=bad)
+
+
+def test_a_pipe_holds_no_chain_class_until_a_chain_error_ends_its_call(home, model):
+    # Mutation (Pipe.__init__ error_class = None deleted survived): the pipe's chain class is None from the start, so
+    # a clean call and a call the tool's own stream ended both answer None, and only a chain error sets it.
+    p = pipe()
+    assert p.error_class is None
+    consumed(p, request() + report())
+    assert p.error is None and p.error_class is None
+    p = pipe(turns=1)
+    consumed(p, request() * (modelpipe.FRAMES_PER_TURN + 1) + report())
+    assert p.error == modelpipe.FRAMES_CAP and p.error_class is None

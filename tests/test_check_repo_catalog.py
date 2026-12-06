@@ -1107,22 +1107,28 @@ def test_garak_keeps_the_ceiling_and_its_profile_files_match_its_planned_profile
         assert f"catalog: garak profile {name} is planned but profiles/ai/garak.{name}.yaml exists; take it off planned_profiles" in errors
 
 
+# PyRIT's catalog profiles, each a one-port exploit class file of its own: red_teaming, the others were added
+# later.
+PYRIT_PROFILES = ("red_teaming", "crescendo", "pair", "suggest")
+
+
 # M5 PR2 2.5: PyRIT's red_teaming profile has its file, so pyrit's grandfathered key is off. The ceiling keeps its name,
 # as it kept garak's and mcp-scan's: it only shrinks by edit. The file is for the catalog's one profile with the
 # catalog's class, it builds from the wrapper folder, and its egress_port agrees with single_port. Failed before: the
 # entry carried grandfathered: M5, no profiles, single_port or endpoint_bound, and profiles/ai/pyrit.red_teaming.yaml
-# did not exist.
+# did not exist. Each later profile's file is held the same way.
 def test_pyrit_keeps_the_ceiling_and_its_profile_file_matches_its_catalog_profile(check):
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["pyrit"]
     assert "grandfathered" not in entry and "planned_profiles" not in entry and entry["wrapper"] == "pyrit/"
-    assert entry["profiles"] == {"red_teaming": "exploit"} and entry["single_port"] == ["red_teaming"]
+    assert entry["profiles"] == dict.fromkeys(PYRIT_PROFILES, "exploit") and entry["single_port"] == list(PYRIT_PROFILES)
     assert entry["endpoint_bound"] is True and entry["class"] == "exploit" and entry["lanes"] == ["ai"]
     assert "pyrit" in check.mod.GRANDFATHER_CEILING and len(check.mod.GRANDFATHER_CEILING) == CEILING_SIZE
     assert check.mod.GRANDFATHER_CEILING == GRANDFATHERED
+    for name in PYRIT_PROFILES:
+        data = yaml.safe_load((REPO / f"profiles/ai/pyrit.{name}.yaml").read_text())
+        assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("pyrit", "ai", name, entry["profiles"][name])
+        assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port"
     at = "profiles/ai/pyrit.red_teaming.yaml"
-    data = yaml.safe_load((REPO / at).read_text())
-    assert (data["tool"], data["lane"], data["catalog_profile"], data["class"]) == ("pyrit", "ai", "red_teaming", entry["profiles"]["red_teaming"])
-    assert data["build"] == entry["wrapper"].rstrip("/") and data["egress_port"] == "port"
     assert check() == [] and _profiles(check) == []
     # The file's class must be the catalog's.
     assert f"catalog: {at} has class exploit, the catalog says scan" in check(lambda t: t["pyrit"]["profiles"].update(red_teaming="scan"))

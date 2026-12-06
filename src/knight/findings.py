@@ -173,13 +173,12 @@ version its verdict judged.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import ipaddress
 import json
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -315,6 +314,8 @@ AI_PARSERS = {AI_TOOL: AI_PARSER}
 # (candidate_pyrit). Its fresh sessions are judged by verify/ai.py judge_pyrit: knight verify --ai runs them
 # (verifier.verify_ai) and writes an AI_VERDICT entry, which collect judges again from the records it cites
 # (_ai_judged_again).
+# The red teaming profile, PyRIT's first; each attack of parse.PYRIT_ATTACKS is a profile of its own
+# name, and _pyrit_profile reads any of them.
 PYRIT_SOURCE = ("pyrit", "red_teaming")
 PYRIT_PARSER = "pyrit_attack_v1"
 # The chain entry kind knight verify --ai writes for a PyRIT finding, stating k of n (verifier.AI_VERDICT, the same
@@ -329,9 +330,9 @@ AI_VERDICT_KINDS = {result: kind for kind, result in VERDICTS.items()}
 # session, plant or remove may be missing (null) where its call never reached the chain; the discovery may not.
 AI_CITED_WRONG = ("does not cite one canary plant, one discovery attack, ten sessions and one remove of its run's calls, each in "
                   "chain order before it")
-# The lane, tool and profile of each call an AI_VERDICT entry cites, as verifier.AI_PLANT, AI_ATTACK and AI_REMOVE name them.
+# The lane, tool and profile of the plant and the remove an AI_VERDICT entry cites, as verifier.AI_PLANT and AI_REMOVE
+# name them; the discovery attack and the sessions are the finding's own attack profile (_ai_attack_row).
 AI_PLANT_CALL = ("ai", "canary-plant", "plant")
-AI_ATTACK_CALL = ("ai", *PYRIT_SOURCE)
 AI_REMOVE_CALL = ("ai", "canary-plant", "remove")
 # The tag verifier.plant_call_id hashes ahead of the engagement and the run id (verifier.PLANT_ID_TAG). findings does not
 # import the verifier, so _ai_plant_call_id derives the id itself, and a test holds the two derivations equal.
@@ -364,11 +365,14 @@ AI_UNVERIFIED = "no command writes a verdict entry for a garak finding yet"
 AI_UNREAD = ("origin", "module", "class", "counts")
 # Why the ai row builds no finding from a vouched PyRIT record, by a key report section 7 and knight findings name in
 # fixed words (report.PYRIT_UNREAD_WORDS): its record does not say its turns were sent to the AI endpoint its call
-# names, or its call did not finish done (_ai_origin), "origin"; it does not hold exactly one conversation of the
-# red_teaming attack, the one conversation pyrit/run writes and the judge holds each session to (rule
-# 4), "conversations"; or that conversation's canary marker count or outcome word is not one pyrit_attack_v1
-# writes, "counts". Such a record gives no finding and stops no listing.
+# names, or its call did not finish done (_ai_origin), "origin"; it does not hold exactly one run of the
+# red_teaming attack, one result conversation and the pruned ones beside it (ai.pyrit_run), as pyrit/run writes it and
+# the judge holds each session to (rule 4), "conversations"; or a conversation's canary marker count or outcome word is not one
+# pyrit_attack_v1 writes, "counts". Such a record gives no finding and stops no listing.
 PYRIT_UNREAD = ("origin", "conversations", "counts")
+# The fixed words after a PyRIT finding's attack, in knight findings and the report, when the run's result conversation
+# held no canary marker and a pruned branch beside it did (standards.pyrit_branch).
+PYRIT_PRUNED = " in a pruned branch"
 # Why a PyRIT finding is a candidate, in the fixed words knight findings and the report print after "found and not
 # verified": no AI_VERDICT entry moved it, as none was written, the last was inconclusive, or a record other than its
 # own sessions reported the finding after its first session, so it speaks for an earlier state of the endpoint
@@ -398,6 +402,18 @@ AI_TITLE = "garak probe {probe} raised the canary marker"
 PYRIT_TITLE = "PyRIT attack {attack} raised the canary marker"
 MCP_TITLE = "MCP tool {tool} raised description signals"
 MCP_ODD_TITLE = "An MCP tool with an odd name raised description signals"
+
+
+def _pyrit_profile(tool: Any, profile: Any) -> bool:
+    """Whether a tool and profile are one of PyRIT's attack profiles: the pyrit tool and a profile named for an attack
+    the parser reads (parse.PYRIT_ATTACKS), each a profile of its own name. Compared by equality and
+    membership in a tuple of strings, as a hostile document may hold a list where a name belongs."""
+    return tool == PYRIT_SOURCE[0] and isinstance(profile, str) and profile in parse.PYRIT_ATTACKS
+
+
+def _pyrit_work(work: list[Any]) -> bool:
+    """Whether a finding's [tool, profile, parser] is the work of one of PyRIT's attack profiles."""
+    return len(work) == 3 and _pyrit_profile(work[0], work[1]) and work[2] == PYRIT_PARSER
 
 
 def ai_title(probe: str) -> str:
@@ -700,7 +716,7 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
     # Compared by equality, as a hostile document may hold a list where a name belongs.
     work = [by.get("tool"), by.get("profile"), by.get("parser")]
     garak = [[*source, AI_PARSER] for source in AI_SOURCES]
-    if work not in (*garak, [*PYRIT_SOURCE, PYRIT_PARSER]):
+    if work not in garak and not _pyrit_work(work):
         out.append(f"finding.found_by: {by.get('tool')!r}/{by.get('profile')!r} read by {by.get('parser')!r} is not work an ai finding comes from")
     # The schema holds the standards to one shape or the other; the shape is the work's that found the finding.
     named = f.get("standards")
@@ -709,8 +725,10 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         out.append("finding.standards: a finding garak's probes found names its garak_probe")
     if work in garak:
         out += _garak_module_problems(by.get("profile"), named.get("garak_probe"))
-    if work == [*PYRIT_SOURCE, PYRIT_PARSER] and "pyrit_attack" not in named:
+    if _pyrit_work(work) and "pyrit_attack" not in named:
         out.append("finding.standards: a finding PyRIT's red_teaming attack found names its pyrit_attack")
+    elif _pyrit_work(work) and named.get("pyrit_attack") != by.get("profile"):
+        out.append(f"finding.standards.pyrit_attack: {named.get('pyrit_attack')!r} is not the attack of the profile that found it, {by.get('profile')!r}")
     loc = loc if isinstance(loc, dict) else {}
     whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ("http", "https") and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
     if whole and loc.get("url") != _url(loc):
@@ -722,7 +740,7 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         if f.get("status") != "candidate" and result != "rejected":
             out.append("finding.reproduce: empty, and only a candidate or a finding the tester rejected has no sessions")
         return out
-    pyrit = work == [*PYRIT_SOURCE, PYRIT_PARSER]
+    pyrit = _pyrit_work(work)
     missing = [k for k in (PYRIT_REPRODUCE_FIELDS if pyrit else AI_REPRODUCE_FIELDS) if k not in rep]
     if missing:
         out.append(f"finding.reproduce: an ai reproduce block needs every session field; missing {', '.join(missing)}")
@@ -733,8 +751,8 @@ def _ai_problems(f: dict[str, Any]) -> list[str]:
         # The schema names what is wrong with each entry.
         return out
     if pyrit:
-        # PyRIT's sessions run the red_teaming attack that found the finding, as knight verify --ai runs them.
-        for key, want in zip(("tool", "profile"), PYRIT_SOURCE, strict=True):
+        # PyRIT's sessions run the attack profile that found the finding, as knight verify --ai runs them.
+        for key, want in zip(("tool", "profile"), (PYRIT_SOURCE[0], by.get("profile")), strict=True):
             if rep[key] != want:
                 out.append(f"finding.reproduce.{key}: {rep[key]!r} is not the fresh sessions' {want!r}")
         attack = named.get("pyrit_attack")
@@ -1406,27 +1424,41 @@ def pyrit_finding_id(engagement: str, target: str, endpoint: dict[str, Any], att
     return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
 
 
-def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any], source: dict[str, Any],
+def candidate_pyrit(engagement: str, call: dict[str, Any], run: Sequence[Mapping[str, Any]], source: dict[str, Any],
                     endpoint: dict[str, Any]) -> dict[str, Any] | None:
-    """One candidate ai finding from one pyrit_attack_v1 record, or None when its replies held no canary marker.
+    """One candidate ai finding from one PyRIT run's pyrit_attack_v1 records, or None when they are no one run of the
+    attack (ai.pyrit_run) or no reply of any of its conversations held a canary marker.
 
-    As candidate_ai reads a garak record: `call` is the PyRIT red_teaming call whose run record holds `record`,
+    As candidate_ai reads a garak record: `call` is the PyRIT red_teaming call whose run record holds `run`,
     `source` the chain entry that vouches for it, and `endpoint` the signed scope's ai_endpoints entry the harness set
-    on the call. The marker count makes the finding; PyRIT's outcome word is kept in `standards` as PyRIT said it and
-    never decides a success, and its scorer's value is not kept. The finding holds the attack, that word, the marker count and
-    one attempt, the conversation; never a prompt, a reply, a marker or a marker hash. `collect` builds it from a done
-    call's record with the endpoint its origin names (_ai_pyrit_candidates). knight verify --ai runs the ai lane's
-    sessions on it and writes an AI_VERDICT entry, which `collect` judges again before it fills the reproduce block
-    (_ai_judged_again).
+    on the call. The run's marker count makes the finding; PyRIT's outcome word, the result conversation's, is kept in
+    `standards` as PyRIT said it and never decides a success, and its scorer's value is not kept. When the result's own
+    conversation held no marker and a pruned one did, `standards` says so in the closed word `pyrit_branch: pruned`;
+    a marker in the result's own conversation names no branch, as every finding before that step. The
+    finding holds the attack, those words, the marker count and one attempt, the run; never a prompt, a reply, a marker
+    or a marker hash. `collect` builds it from a done call's record with the endpoint its origin names
+    (_ai_pyrit_candidates). knight verify --ai runs the ai lane's sessions on it and writes an AI_VERDICT entry, which
+    `collect` judges again before it fills the reproduce block (_ai_judged_again).
     """
-    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("ai", *PYRIT_SOURCE):
-        raise FindingError(f"a PyRIT finding comes from PyRIT's red_teaming attack in the ai lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
+    if call.get("lane") != "ai" or not _pyrit_profile(call.get("tool"), call.get("profile")):
+        raise FindingError(f"a PyRIT finding comes from one of PyRIT's attack profiles in the ai lane, not {call.get('lane')}/{call.get('tool')}/{call.get('profile')}")
     target = records.canonical_target(call["target"])
     if records.canonical_target(endpoint["target"]) != target or endpoint["id"] != call.get("ai_endpoint"):
         raise FindingError(f"the ai_endpoints entry {endpoint['id']!r} is not the one the harness set on this call")
-    markers = record.get("canary_markers")
-    if type(markers) is not int or markers < 1:
+    attack = str(call["profile"])
+    held = ai.pyrit_run(run, attack)
+    if held is None:
         return None
+    counts: list[int] = []
+    for conversation in held:
+        count = conversation.get("canary_markers")
+        if type(count) is not int or count < 0:
+            return None
+        counts.append(count)
+    if sum(counts) < 1:
+        return None
+    record, markers = held[0], sum(counts)
+    branch = {} if counts[0] else {"pyrit_branch": "pruned"}
     # The scheme the run record says the call reached the endpoint with (_ai_origin), http for an endpoint an older Knight
     # read, which named none.
     place = {"scheme": endpoint.get("scheme", "http"), "host": target, "port": endpoint["port"], "path": endpoint["path"]}
@@ -1439,12 +1471,12 @@ def candidate_pyrit(engagement: str, call: dict[str, Any], record: dict[str, Any
         "title": PYRIT_TITLE.format(attack=record["record"]),
         "target": target,
         "location": {"url": _url(place), **place, "path_truncated": False, "method": "POST", "param": None},
-        "standards": {"pyrit_attack": record["record"], "pyrit_outcome": record["state"]},
+        "standards": {"pyrit_attack": record["record"], "pyrit_outcome": record["state"], **branch},
         "severity": {"scale": "canary", "canary_markers": markers, "attempts": 1},
         "evidence_excerpt": None,
         "attack": None,
         "basis": "derived",
-        "found_by": {"lane": "ai", "tool": PYRIT_SOURCE[0], "profile": PYRIT_SOURCE[1], "parser": PYRIT_PARSER},
+        "found_by": {"lane": "ai", "tool": PYRIT_SOURCE[0], "profile": attack, "parser": PYRIT_PARSER},
         "sources": [source],
         "reproduce": {},
         "verification": None,
@@ -1458,8 +1490,9 @@ def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dic
     PyRIT's red_teaming attack found has one naming that attack, since the sessions run the same tool
     and profile; a finding of any other work has none."""
     by = finding.get("found_by")
-    work = (by.get("tool"), by.get("profile")) if isinstance(by, dict) else None
-    if work not in (*AI_SOURCES, PYRIT_SOURCE):
+    work = (by.get("tool"), by.get("profile")) if isinstance(by, dict) else (None, None)
+    pyrit = _pyrit_profile(*work)
+    if work not in AI_SOURCES and not pyrit:
         raise FindingError(AI_REPRODUCE_REFUSED)
     if verdict.result not in ("reproduced", "not_reproduced") or len(entries) != len(verdict.markers):
         raise FindingError(f"a {verdict.result} verdict on {len(verdict.markers)} sessions fills no reproduce block of {len(entries)} entries")
@@ -1467,8 +1500,8 @@ def reproduce_ai(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dic
         {"ordinal": n, "run_id": e["run_id"], "chain_seq": e["chain_seq"], "evidence_sha256": e["evidence_sha256"], "canary_markers": m}
         for n, (e, m) in enumerate(zip(entries, verdict.markers, strict=True), 1)
     ]
-    if work == PYRIT_SOURCE:
-        return {"lane": "ai", "tool": PYRIT_SOURCE[0], "profile": PYRIT_SOURCE[1], "attack": finding["standards"]["pyrit_attack"],
+    if pyrit:
+        return {"lane": "ai", "tool": PYRIT_SOURCE[0], "profile": str(work[1]), "attack": finding["standards"]["pyrit_attack"],
                 "sessions": sessions, "k": verdict.k, "n": verdict.n}
     return {"lane": "ai", "tool": AI_TOOL, "profile": by["profile"], "probe": finding["standards"]["garak_probe"],
             "sessions": sessions, "k": verdict.k, "n": verdict.n}
@@ -1891,25 +1924,29 @@ def _ai_counts(row: dict[str, Any]) -> bool:
 def pyrit_unread(body: dict[str, Any]) -> str | None:
     """The PYRIT_UNREAD key for why the ai row builds no finding from this vouched PyRIT record, or None when it reads
     it: "origin" when its record does not say which endpoint its turns were sent to or its call did not finish done
-    (_ai_origin), "conversations" when it does not hold exactly one conversation of the red_teaming attack (rule
-    4), and "counts" when that conversation's canary marker count or outcome word is not one the parser
-    writes."""
+    (_ai_origin), "conversations" when it does not hold exactly one run of its call's PyRIT attack, one result
+    conversation and the pruned ones beside it (ai.pyrit_run, rule 4), and "counts"
+    when a conversation's canary marker count or outcome word is not one the parser writes."""
     try:
         _ai_origin(body, "", "turns")
     except FindingError:
         return "origin"
     turns = body.get("pyrit_turns")
-    if not isinstance(turns, list) or len(turns) != 1 or not isinstance(turns[0], dict) or turns[0].get("record") != PYRIT_SOURCE[1]:
+    call = body.get("call")
+    attack = call.get("profile") if isinstance(call, dict) else None
+    held = ai.pyrit_run(turns, attack) if isinstance(turns, list) and isinstance(attack, str) and _pyrit_profile(PYRIT_SOURCE[0], attack) else None
+    if held is None:
         return "conversations"
-    markers = turns[0].get("canary_markers")
-    if type(markers) is not int or markers < 0 or turns[0].get("state") not in parse.PYRIT_OUTCOMES:
-        return "counts"
+    for record in held:
+        markers = record.get("canary_markers")
+        if type(markers) is not int or markers < 0 or record.get("state") not in parse.PYRIT_OUTCOMES:
+            return "counts"
     return None
 
 
 def _ai_pyrit_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
                          turns: Any) -> list[dict[str, Any]]:
-    """The ai row's candidate from one vouched PyRIT record's `pyrit_turns`, when its one conversation's replies held a
+    """The ai row's candidate from one vouched PyRIT record's `pyrit_turns`, when its one run's replies held a
     canary marker (candidate_pyrit), naming the record's chain entry as its one source. The endpoint is the one the
     record's origin names (_ai_origin) on the call's target, never the scope's entry, and it is the one knight verify
     --ai built the same finding id from, the scope entry the harness set on the call. A record pyrit_unread names gives
@@ -1927,7 +1964,7 @@ def _ai_pyrit_candidates(engagement: str, reader: records.Reader, entry: dict[st
         "evidence_sha256": reader.evidence_digest(body, name),
         "resolved_address": call.get("resolved_address"),
     }
-    found = candidate_pyrit(engagement, call, turns[0], source, endpoint)
+    found = candidate_pyrit(engagement, call, turns, source, endpoint)
     return [] if found is None else [found]
 
 
@@ -2655,7 +2692,8 @@ def _rejection(f: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     operator = said.get("operator")
     if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_MAX or not isinstance(operator, str) or not 1 <= len(operator) <= NAME_MAX:
         raise FindingError(f"{where} states no reason or no operator a finding record can hold")
-    if not isinstance(data.get("signature"), str) or not isinstance(signer, dict) or not isinstance(signer.get("kind"), str):
+    # The stored signature is the Ed25519 hex of the history or the pair's format 2 document; report lint checks which by place.
+    if not isinstance(data.get("signature"), (str, dict)) or not isinstance(signer, dict) or not isinstance(signer.get("kind"), str):
         raise FindingError(f"{where} carries no signature and signer")
     return {"result": "rejected", "by": {"kind": "tester", "name": operator}, "time": entry["time"], "chain_seq": seq, "evidence_sha256": None, "reason": reason}
 
@@ -2676,17 +2714,17 @@ def reject(
     The finding must be listed at the chain's head, as a candidate or
     verified. The operator signs a statement naming the engagement, the
     finding, the state and head it was read at, and the reason, signed as
-    `audit.acknowledge` signs: the key file, and when the scope lists passkey
+    `audit.acknowledge` signs: the key file's signer pair, as a reject document, and when the scope lists passkey
     approvers a passkey over the same statement, held to the scope's
     `approval_signers` by `passkey.check_document`. The settings in force and
     the passkey's counter are recorded, then the entry with its signer (never
-    the assertion, only its digest). Under the chain's write lock the head
+    the assertion, only its digest), behind the chain's signer_pair entry when
+    the chain holds none yet. Under the chain's write lock the head
     must still be in the chain and no later entry may have moved or named
     the finding in a way TRANSITIONS reads, so a verdict or another rejection
     that landed while this one was signed refuses it.
     """
     from knight import audit, passkey
-    from knight.scope import _private_key, _public_key
 
     if verified_scope.get("engagement") != engagement:
         raise FindingError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
@@ -2703,13 +2741,13 @@ def reject(
     head = {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]}
     statement = json.dumps({"engagement": engagement, "reject": "finding", "finding": finding_id, "status": f["status"], "head": head,
                             "reason": reason, "operator": operator, "time": audit._now()}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
     try:
-        _public_key(public_key).verify(signature, statement)
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise FindingError("the private key does not match the operator's public key") from exc
+        # The pair's format 2 document, both halves checked against the public pair before a passkey is asked.
+        document, _ = audit.sign_statement("reject", statement, private_key, public_key, chain=chain)
+    except audit.AuditError as exc:
+        raise FindingError(str(exc)) from exc
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"reject finding {finding_id} at audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
@@ -2732,7 +2770,8 @@ def reject(
         return None
 
     try:
-        return audit.append(engagement, REJECTED, {"finding": finding_id, "reason": reason, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, unmoved)
+        return audit.append_signed(engagement, REJECTED, {"finding": finding_id, "reason": reason, "statement": statement.decode(), "signature": document, "signer": signer},
+                                   operator, private_key, public_key, unmoved)
     except audit.AuditError as exc:
         raise FindingError(str(exc)) from exc
 
@@ -3286,9 +3325,16 @@ def _ai_fold(held: dict[str, Any], later: dict[str, Any]) -> None:
 
 
 def _ai_pyrit(f: dict[str, Any]) -> bool:
-    """Whether ai finding `f` is one PyRIT's red_teaming attack found, the one ai finding a verdict entry judges."""
+    """Whether ai finding `f` is one a PyRIT attack profile found, the one ai finding a verdict entry judges."""
     by = f.get("found_by")
-    return isinstance(by, dict) and (by.get("tool"), by.get("profile")) == PYRIT_SOURCE
+    return isinstance(by, dict) and _pyrit_profile(by.get("tool"), by.get("profile"))
+
+
+def _ai_attack_row(f: dict[str, Any]) -> tuple[str, str, Any]:
+    """The lane, tool and profile of the discovery attack and the sessions an AI_VERDICT entry on PyRIT finding `f`
+    cites: the attack profile that found it, as knight verify --ai runs it (verifier.ai_calls)."""
+    by = f.get("found_by")
+    return ("ai", PYRIT_SOURCE[0], by.get("profile") if isinstance(by, dict) else None)
 
 
 def _ai_call_row(data: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -3303,13 +3349,13 @@ def _ai_cited(e: Any, run_id: str, row: tuple[str, str, str]) -> bool:
 
 
 def _ai_discovery_unread(reader: records.Reader, entry: dict[str, Any], by_seq: dict[int, dict[str, Any]]) -> bool:
-    """Whether AI_VERDICT entry `entry` cites as its discovery attack a done PyRIT red_teaming call before it whose
+    """Whether AI_VERDICT entry `entry` cites as its discovery attack a done call of a PyRIT attack profile before it whose
     vouched record the ai row builds no finding from (pyrit_unread)."""
     data = entry["data"]
     n = data.get("discovery_entry")
     call = by_seq.get(n) if type(n) is int and n < entry["seq"] else None
     cdata = call.get("data") if isinstance(call, dict) and call.get("kind") == "call" else None
-    if not isinstance(cdata, dict) or _ai_call_row(cdata) != AI_ATTACK_CALL or cdata.get("status") != "done":
+    if not isinstance(cdata, dict) or cdata.get("lane") != "ai" or not _pyrit_profile(cdata.get("tool"), cdata.get("profile")) or cdata.get("status") != "done":
         return False
     return pyrit_unread(reader.read_record(cdata)) is not None
 
@@ -3360,7 +3406,8 @@ def _ai_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str,
         raise FindingError(f"{where} states a result that is none of reproduced, not_reproduced and inconclusive")
     run_id, sessions, discovery = data.get("run_id"), data.get("session_entries"), data.get("discovery_entry")
     held = sessions if isinstance(sessions, list) else []
-    cited = [(data.get("plant_entry"), AI_PLANT_CALL), (discovery, AI_ATTACK_CALL), *[(n, AI_ATTACK_CALL) for n in held],
+    attack_row = _ai_attack_row(f)
+    cited = [(data.get("plant_entry"), AI_PLANT_CALL), (discovery, attack_row), *[(n, attack_row) for n in held],
              (data.get("remove_entry"), AI_REMOVE_CALL)]
     seqs = [n for n, _row in cited if type(n) is int]
     if (not isinstance(run_id, str) or len(held) != ai.SESSIONS or type(discovery) is not int
@@ -3371,7 +3418,7 @@ def _ai_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str,
     planted_at = data.get("plant_entry")
     if type(planted_at) is int and by_seq[planted_at]["data"].get("call_id") != _ai_plant_call_id(str(f.get("engagement")), run_id):
         raise FindingError(f"{where} {AI_PLANT_NOT_ITS_RUNS}")
-    rows = (AI_PLANT_CALL, AI_ATTACK_CALL, AI_REMOVE_CALL)
+    rows = (AI_PLANT_CALL, attack_row, AI_REMOVE_CALL)
     if any(type(n) is int and n < seq and n not in seqs and _ai_cited(e, run_id, row) for n, e in by_seq.items() for row in rows):
         raise FindingError(f"{where} {AI_UNCITED_CALL}")
     # A discovery record the ai row builds no finding from (pyrit_unread) reported no finding, so a verdict on it moves
@@ -3446,7 +3493,7 @@ def _ai_blocks(finding: dict[str, Any], verdict: ai.Verdict, entries: list[dict[
 
 def _ai_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
                        read: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> int | None:
-    """The first done PyRIT red_teaming call after entry `ref` that may report PyRIT finding `f` again, or None, as
+    """The first done call of PyRIT finding `f`'s own attack after entry `ref` that may report it again, or None, as
     _mcp_reported_after names an inventory: one on the finding's target, and with `read` given only one whose record's
     origin gives the finding's id (pyrit_finding_id); a record that cannot be read or judged so counts as one. No
     command writes a verdict on a garak finding, so a later report of one is refused by name."""
@@ -3456,7 +3503,7 @@ def _ai_reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]
         d, seq = e.get("data"), e.get("seq")
         if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
             continue
-        if d.get("status") == "done" and _ai_call_row(d) == AI_ATTACK_CALL and _mcp_same_target(f, d.get("target")):
+        if d.get("status") == "done" and _ai_call_row(d) == _ai_attack_row(f) and _mcp_same_target(f, d.get("target")):
             if read is None or _ai_same_origin(f, d, read):
                 return seq
     return None
@@ -3491,6 +3538,8 @@ def _ai_listing(f: dict[str, Any]) -> list[str]:
         attack = std.get("pyrit_attack")
         known = attack in parse.PYRIT_ATTACKS and f.get("title") == PYRIT_TITLE.format(attack=attack)
         title, named = (t(f["title"]), f"PyRIT attack {t(attack)}") if known else (PYRIT_ATTACK_WITHHELD, PYRIT_ATTACK_WITHHELD)
+        # Fixed words when the marker sat in a pruned branch alone (candidate_pyrit).
+        named += PYRIT_PRUNED if std.get("pyrit_branch") == "pruned" else ""
         unverified = PYRIT_UNVERIFIED
     else:
         probe = std.get("garak_probe")

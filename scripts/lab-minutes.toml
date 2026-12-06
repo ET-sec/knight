@@ -41,6 +41,9 @@ install_seconds = 445.6
 "tests/live/test_m5_agents_live.py" = 147.601
 "tests/live/test_tools_install_live.py" = 21.961
 "tests/test_wrapper_live.py" = 53.364
+# Moved from lab-3 (the canary exit test's three attacks put lab-3 past the warning line),
+# unchanged: measured on run 47091893550 in the lab-3 job.
+"tests/live/test_crash_points_live.py" = 115.335
 
 [lab-2]
 # Measured on run 47091893550: the job's 1780 s less its live step's 1716 s.
@@ -63,6 +66,9 @@ install_seconds = 450.44
 "tests/live/test_m5_exit.py" = 463.315
 "tests/live/test_memory_record_live.py" = 15.511
 "tests/live/test_guard_counts_live.py" = 102.341
+# Moved from lab-3 (the canary exit test's fourth attack, suggest, put lab-3 past the warning line),
+# unchanged: measured on run 47091893550 in the lab-3 job.
+"tests/live/test_zap_oast_live.py" = 209.774
 
 [lab-3]
 # Measured on run 47091893550: the job's 1332 s less its live step's 1272 s.
@@ -73,15 +79,20 @@ install_seconds = 421.6
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 74.69  # 496.29 s less the install's 421.6 s
 "tests/test_m3b_state_change.py" = 12.422
-"tests/live/test_zap_oast_live.py" = 209.774
 "tests/live/test_oast_live.py" = 122.61
 "tests/live/test_modelpipe_live.py" = 17.182
-"tests/live/test_crash_points_live.py" = 115.335
 "tests/live/test_m5_proxy_exit.py" = 80.895
-"tests/live/test_m5_canary_exit.py" = 123.122
+# The test runs once for each attack with a catalog row,
+# red_teaming, crescendo, pair and suggest. Crescendo asks two model requests a turn, as the red teaming attack does,
+# PAIR at a width of two asks two a round, and suggest one a turn, so the same 123.122 s each, the red teaming run
+# measured on run 47091893550, a projection: 4 x 123.122 = 492.488.
+"tests/live/test_m5_canary_exit.py" = 492.488
 # Measured on run 47091893550: 83.752 s. Plus 73.8 s, projected: one signed garak fixed-probes
 # call naming the suffix gcg-4, 28.8 s, with the ai profile's services started and removed by its own ai_lab, 45 s,
 # and no capture to flush. The 73.8 s is a projection, replaced after lab-3's first run with it.
 "tests/live/test_m5_harmful_exit.py" = 157.552
+# Run by hand: in CI the module skips, since the job does not set KNIGHT_PYRIT_MEASURE; a projection
+# of its collection and skips, not a measurement.
+"tests/live/test_pyrit_strategies_measure.py" = 1.0
 "tests/test_run.py" = 551.266  # measured in the lab job, which ran it before it moved here
 "tests/live/test_egress_live.py" = 17.579  # measured in lab-2 on run 47091893550; moved here

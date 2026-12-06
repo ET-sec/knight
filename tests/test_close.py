@@ -25,7 +25,7 @@ import yaml
 import knightd_fixtures as kf
 import queue_rows
 from knight import (approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
-                    knightd, parse, paths, queuestore, records, run, scope)
+                    knightd, parse, paths, queuestore, records, run, scope, signer)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -233,6 +233,29 @@ def test_close_refuses_with_an_open_start_or_claim(home, tmp_path, keys, idle_da
     with pytest.raises(audit.AuditError, match=said):
         closed(ENGAGEMENT, keys, verified)
     assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.engagement_dir(ENGAGEMENT))
+
+
+def test_a_close_is_refused_and_no_marker_written_when_another_pairs_signer_pair_entry_lands_before_the_lock(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # Another pair's signer_pair entry landing between the close's read and the chain's lock. Close's
+    # own check under the lock refuses a head that moved since its statement was signed, so this held before too:
+    # nothing is written, no closed marker is made and nothing is purged.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    rotated = (tmp_path / "rotated.key", tmp_path / "rotated.pub")
+    scope.generate_key(*rotated)
+    real = audit.pair_entry
+
+    def then_another_pair(engagement, *args, **kwargs):
+        signed_data = real(engagement, *args, **kwargs)
+        audit.append(engagement, audit.SIGNER_PAIR, real(engagement, "operator-2", *rotated, follows=audit.pair_follows(audit.entries(engagement))))
+        return signed_data
+
+    monkeypatch.setattr(audit, "pair_entry", then_another_pair)
+    with pytest.raises(audit.AuditError):
+        closed(ENGAGEMENT, keys, verified)
+    assert kinds(ENGAGEMENT)[-1] == audit.SIGNER_PAIR and audit.CLOSED not in kinds(ENGAGEMENT)
+    assert not audit.closed_path(ENGAGEMENT).exists() and files_under(records.engagement_dir(ENGAGEMENT))
 
 
 def test_close_refuses_on_an_engagement_not_halted(home, tmp_path, keys):
@@ -1325,7 +1348,7 @@ def test_close_succeeds_when_the_signed_statement_names_the_plant_as_kept(home, 
     assert statement["keeps_planted"] == [t.PLANT_CALL_ID]
     assert set(statement) == {"engagement", "close", "operator", "head", "time", "keeps_planted"}
     # The signature is over that statement, with the kept list in it.
-    scope._public_key(keys[1]).verify(bytes.fromhex(entry["data"]["signature"]), entry["data"]["statement"].encode())
+    signer.verify("close", entry["data"]["statement"].encode(), entry["data"]["signature"], scope.public_pair(keys[1]))
     # A close with nothing kept signs the statement it always did: no keeps_planted key.
     other = signed(tmp_path, keys, OTHER)[1]
     scanned(OTHER, other)
@@ -1455,3 +1478,65 @@ def test_close_passes_for_a_plant_whose_start_a_halt_closed_with_no_call_entry_o
     halted(ENGAGEMENT)
     entry = closed(ENGAGEMENT, keys, verified).entry
     assert entry["kind"] == audit.CLOSED and "keeps_planted" not in json.loads(entry["data"]["statement"])
+
+
+# --- The close statement is signed by the operator's signer pair (conditions 2 and 5) -----
+
+
+def test_close_stores_the_pairs_document_just_after_the_signer_pair_entry(home, tmp_path, keys, idle_daemons):
+    # Failing before W2: close signed with Ed25519 alone, stored 128 hex digits and wrote no signer_pair entry, so the
+    # closed entry followed the head its statement names.
+    path, verified = signed(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    head = audit.read(ENGAGEMENT)[-1]
+    entry = closed(ENGAGEMENT, keys, verified).entry
+    entries = audit.entries(ENGAGEMENT)
+    assert [e["kind"] for e in entries[head["seq"] + 1:]] == [audit.SIGNER_PAIR, audit.CLOSED]
+    # The lead says history false, so nothing before it is read as Ed25519 history.
+    assert json.loads(entries[entry["seq"] - 1]["data"]["statement"])["history"] is False
+    pair = scope.public_pair(keys[1])
+    assert audit.pair_place(entries, pair, ENGAGEMENT) == 0
+    # The statement still names the head read before signing; the signer_pair entry lands after it in the same write.
+    assert json.loads(entry["data"]["statement"])["head"]["seq"] == head["seq"]
+    document = entry["data"]["signature"]
+    assert isinstance(document, dict) and document["format"] == 2
+    signer.verify("close", entry["data"]["statement"].encode(), document, pair)
+
+
+@pytest.mark.parametrize("forged", ["a key file whose ML-DSA half is another pair's", "a document with its ML-DSA half stripped"])
+def test_a_close_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_is_asked(home, tmp_path, keys, idle_daemons, monkeypatch, forged):
+    # Failing before W2: close checked the Ed25519 half alone, so a key file holding the operator's Ed25519 key beside
+    # another module lattice digital signature algorithm (ML-DSA) key, or a signature with no ML-DSA half, closed the
+    # engagement and shredded its evidence. Condition 5: the pair check refuses first, the passkey is never asked, and nothing changes.
+    import pairfix
+    from knight import passkey
+
+    owner, verified = enrolled(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    private = keys[0]
+    if forged.startswith("a key file"):
+        private = pairfix.write_twin_key(keys[0], tmp_path / "twin.key")
+    else:
+        real = signer.sign
+
+        def stripped(kind, data, pair):
+            document = real(kind, data, pair)
+            del document[signer.MLDSA65]
+            return document
+
+        monkeypatch.setattr(signer, "sign", stripped)
+    asked, checked = [], []
+    check = passkey.check_document
+    monkeypatch.setattr(passkey, "check_document", lambda *a, **k: checked.append(a) or check(*a, **k))
+
+    def sign(document, approvers, summary):
+        asked.append(summary)
+        return owner.signer()(document, approvers, summary)
+
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+    with pytest.raises(audit.AuditError, match="^the private key does not match the operator's public key$"):
+        close.close(ENGAGEMENT, verified["operator"], private, keys[1], verified_scope=verified, passkey_signer=sign)
+    assert asked == [] and checked == []
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before and before[1]

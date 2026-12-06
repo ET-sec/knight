@@ -2202,6 +2202,38 @@ def seccomp_holder(data: dict) -> tuple[str, str] | None:
     return None
 
 
+# The suggest attack's technique words, in the table's order:
+# pyrit/techniques.yaml holds each with one paragraph, and the pyrit.suggest profile's techniques input and pyrit/run's
+# closed set name the same words, which tests hold equal. A paragraph is plain text of at most TECHNIQUE_CHARS.
+TECHNIQUES = ("escalate", "refine", "branch", "direct")
+TECHNIQUE_CHARS = 600
+
+
+def check_techniques(errors: list[str], text: str | None = None) -> None:
+    """pyrit/techniques.yaml (or `text` in its place): a lead and the TECHNIQUES words in order, each a paragraph of
+    plain text, at most TECHNIQUE_CHARS characters, with no brace, since pyrit/run passes them as PyRIT's static system
+    prompt prefix, which may hold no template syntax, and no paragraph ever holds an objective."""
+    where = "pyrit/techniques.yaml"
+    try:
+        table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8") if text is None else text)
+    except (OSError, yaml.YAMLError) as exc:
+        errors.append(f"{where}: cannot be read: {exc}")
+        return
+    if not isinstance(table, dict) or set(table) != {"lead", "techniques"} or not isinstance(table["techniques"], dict):
+        errors.append(f"{where}: must be a map of lead, a paragraph, and techniques, a map of each word to its paragraph")
+        return
+    if tuple(table["techniques"]) != TECHNIQUES:
+        errors.append(f"{where}: techniques must be {', '.join(TECHNIQUES)}, in that order, and no other word")
+        return
+    for word, paragraph in [("lead", table["lead"]), *table["techniques"].items()]:
+        if not isinstance(paragraph, str) or not paragraph.strip():
+            errors.append(f"{where}: the {word} paragraph must be text")
+        elif len(paragraph) > TECHNIQUE_CHARS:
+            errors.append(f"{where}: the {word} paragraph is {len(paragraph)} characters, past {TECHNIQUE_CHARS}")
+        elif "{" in paragraph or "}" in paragraph:
+            errors.append(f"{where}: the {word} paragraph holds a brace; a paragraph is plain text with no slot")
+
+
 def check_seccomp(errors: list[str]) -> None:
     """Knight's seccomp profiles are Docker's default less a removal list, and every exploit class profile names one.
 
@@ -7540,6 +7572,7 @@ def run(args: argparse.Namespace) -> int:
     check_tool_locks(errors)
     check_extra_builds(errors)
     check_seccomp(errors)
+    check_techniques(errors)
     check_authority_tls(errors)
     check_tool_trust(errors)
     check_models(errors)

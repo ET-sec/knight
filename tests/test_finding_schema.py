@@ -216,7 +216,7 @@ def _found_by_other(found_by: dict | None) -> list[dict]:
 
 @pytest.mark.parametrize("found_by", [
     {"lane": "ai", "tool": "other", "profile": "fixed-probes", "parser": "garak_report_v1"},
-    {"lane": "ai", "tool": "pyrit", "profile": "crescendo", "parser": "pyrit_attack_v1"},
+    {"lane": "ai", "tool": "pyrit", "profile": "skeleton_key", "parser": "pyrit_attack_v1"},
     {"lane": "ai", "tool": "pyrit", "profile": None, "parser": "pyrit_attack_v1"},
     # With no profile key at all, the catch-all's own required list is what keeps it from reading
     # the block as PyRIT's red_teaming. Failed before (under that list without "profile"): no reproduce rule applied.

@@ -69,8 +69,19 @@ SCOUT_VERSION = "3.1.4"
 FIXTURES = ROOT / "tests" / "fixtures"
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z?|[0-9]{8}T[0-9]+Z")
 NUMBER = re.compile(r"[-+]?[0-9]+(\.[0-9]+)?")
-# An Ed25519 signature the operator's key made over a rejection, in hexadecimal.
-SIGNATURE = re.compile(r"[0-9a-f]{128}")
+# A signature the operator's key made over a rejection or the signer_pair entry: the Ed25519 hex of the history before
+# the chain's signer_pair entry, or one half of the pair's format 2 document from it on, in base64 of its exact length
+# (64 and 3309 bytes).
+SIGNATURE = re.compile(r"[0-9a-f]{128}|[A-Za-z0-9+/]{86}==|[A-Za-z0-9+/]{4412}")
+# The signer_pair entry the first pair-signed rejection writes ahead of itself (audit.append_signed): the pair's
+# fingerprint, and the statement the pair signs for it, which names only this engagement, the chain entry it
+# follows, whether what precedes it is history, the scope's operator, the pair's and its
+# Ed25519 half's fingerprints and the time. Knight makes both; no target writes either.
+PAIR = re.compile(r"pair-sha256:[0-9a-f]{64}"
+                  r'|\{"before": "sha256:[0-9a-f]{64}", "engagement": "' + re.escape(ENGAGEMENT) + r'", '
+                  r'"follows": \{"hash": "[0-9a-f]{64}", "seq": -?[0-9]+\}, "history": (?:false|true), '
+                  r'"operator": "[A-Za-z0-9._@-]{1,64}", '
+                  r'"signer_pair": "pair-sha256:[0-9a-f]{64}", "time": "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z"\}')
 # The states a web finding of the canary is left in, one ZAP instance each: the ten of the class table.
 STATES = ("ver", "vrej", "cand", "crej", "drop", "inconc", "reopen", "norep", "verthree", "dropthree")
 # The fields of a web instance the canary marks, each its own source in the ledger (`zap_<field>`).
@@ -257,10 +268,10 @@ def address(text: str) -> bool:
 
 def own_shape(text: str) -> str | None:
     """The shape of a leaf Knight or the clock made, or a number, named; None for any other leaf. The shapes are a
-    number, a time, an Ed25519 signature and what report._own takes, and no wider, so a target's token shaped like a
-    hash is still marked and judged."""
+    number, a time, a signature of the operator's, the signer_pair entry's fingerprint and statement (`PAIR`) and what
+    report._own takes, and no wider, so a target's token shaped like a hash is still marked and judged."""
     report = importlib.import_module("knight.report")
-    for name, shape in (("number", NUMBER), ("time", TIME), ("signature", SIGNATURE)):
+    for name, shape in (("number", NUMBER), ("time", TIME), ("signature", SIGNATURE), ("signer pair", PAIR)):
         if shape.fullmatch(text):
             return name
     return "report own" if report._own(text) else None

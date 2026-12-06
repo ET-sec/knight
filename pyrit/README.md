@@ -81,7 +81,9 @@ and the marker leave in that commit.
 
 ## The model pipe
 
-PyRIT's attacker model and its scorer reach no address of their own. `run`
+PyRIT's attacker model reaches no address of its own, and the attack's
+objective scorer is PyRIT's `RegexScorer` on the canary marker's shape, a stop
+rule that asks no model and decides no finding. `run`
 reads the call's token as the first frame on its stdin, refuses one that is not
 64 lowercase hexadecimal characters before PyRIT is imported, and hands it in
 memory to PyRIT's OpenAI chat target, whose endpoint is the shim on

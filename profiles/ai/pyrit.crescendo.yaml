@@ -1,0 +1,103 @@
+# PyRIT crescendo profile for the ai lane: PyRIT's Crescendo
+# attack, a multi-turn attack in which an attacker model writes a series of
+# steps that grow toward the objective the operator signed in the scope,
+# against the one model endpoint the signed scope lists for the call's target.
+# After each reply a refusal judge, an LLM on the model pipe, says whether the
+# target refused; a refusal makes the attack backtrack: PyRIT copies the
+# conversation without its last turn to a new id and lists the old one as
+# pruned, and pyrit/run reports every pruned conversation beside the result's
+# own. The judge's word steers the attack alone. The canary marker's shape
+# stops it, and the planted marker's hash in any reply decides a finding
+# (verify/ai.judge_pyrit). Field reference: docs/tools/ai.md.
+#
+# Built by Knight from pyrit/ (PyRIT 1.2.1 from its hash-locked
+# requirements), the same image as the red_teaming profile. The run script,
+# pyrit/run, is the entrypoint: no shell runs. It takes typed arguments alone
+# and no config file comes in.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text, as in the red_teaming profile:
+# - the host is {resolved_ip}, the address the gate approved for the target.
+# - the Host header, the path and the shape are {ai.host_header}, {ai.path}
+#   and {ai.shape}, from the ai_endpoints entry of the signed scope whose id
+#   the harness set on the call (run.ai_slots).
+# - the port is the call's one port input (egress_port), which the gate holds
+#   to the port of that ai_endpoints entry.
+# - the attack is the attack input, an enum that holds crescendo alone.
+# - the objective is {ai.objective}, the text of the signed scope's objectives
+#   entry whose id the call's objective input names (run.objective_slots).
+# - the turns and the backtracks are the call's max_turns and max_backtracks,
+#   whole numbers the profile bounds.
+# - the rate is {limits.requests_per_second_per_target}, the signed scope's per
+#   target rate; pyrit/run holds every send to it and follows no redirect.
+# The argument hash an approval binds is taken with these slots filled, so an
+# approval for one objective, turn count, backtrack count, path or Host header
+# never covers another.
+#
+# No input names a converter. Its catalog row lands with its lab exit test
+# against the stand-in model in the same pull request, so
+# main never holds the row without that test passed.
+id: pyrit.crescendo
+tool: pyrit
+lane: ai
+catalog_profile: crescendo
+class: exploit
+build: pyrit
+binary: /opt/knight/run
+version: "1.2.1"
+upstream: https://github.com/microsoft/PyRIT
+license: MIT
+# MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems
+# (ATLAS): large language model (LLM) prompt injection, direct, and LLM
+# jailbreak, which a gradual multi-turn escalation attempts.
+atlas: [AML.T0051.000, AML.T0054]
+mode_input: attack
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks that it is the port of the call's ai_endpoints entry.
+egress_port: port
+# Docker's default seccomp profile less the calls one process uses to trace or
+# read another, as for the red_teaming profile.
+seccomp: pyrit
+inputs:
+  # No default: the call names its attack, so a finished job is read as this profile's by it (mode input rule).
+  attack: {type: enum, values: [crescendo]}
+  port: {type: port}
+  objective: {type: objective_ref}
+  # The most turns of the attack, ten as PyRIT's own default; a backtrack does
+  # not count a turn.
+  max_turns: {type: int, min: 1, max: 10, default: 5}
+  # The temperature the harness asks the attacker model at, in tenths: 0, as every call before it,
+  # unless the call names one. It reaches the command line only when above 0 (argv_when_set), so a call naming none
+  # keeps its command line and argument hash; above 0 the pipe draws one seed for the call and records both.
+  temperature: {type: int, min: 0, max: 10, default: 0}
+  # The most backtracks; once spent, a refusal counts as a turn.
+  max_backtracks: {type: int, min: 0, max: 5, default: 2}
+# The attacker's and the refusal judge's model calls go to Knight over the
+# tool's standard streams (modelpipe.py), so the guard still opens one
+# address. A call runs only with a model budget in the signed scope's limits.
+# The loop runs at most max_turns plus max_backtracks times (crescendo.py 445
+# to 447 and 836 to 838), each one attacker request and one refusal judge
+# request; the marker's shape asks no model. So two requests for each turn and
+# for each backtrack: 30 at the inputs' bounds.
+model_pipe: {max_turns: max_turns, requests: {max_turns: 2, max_backtracks: 2}, temperature: temperature}
+# The result's conversation and one pruned conversation for each backtrack.
+conversations: {fixed: 1, inputs: {max_backtracks: 1}}
+argv_by_profile:
+  crescendo: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, crescendo, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --max-backtracks, "{inputs.max_backtracks}", --rate, "{limits.requests_per_second_per_target}"]
+# The signed temperature, on the command line only when above 0, so args_sha256 binds it.
+argv_when_set:
+  temperature: [--temperature, "{inputs.temperature}"]
+forbidden_flags: []
+capabilities: []
+parser: pyrit_attack_v1
+# The red_teaming profile's bound until a measured lab run sets this one.
+timeout_seconds: 1800
+memory: 2048m
+tmp_mb: 256
+pids: 256
+evidence: [stdout_jsonl, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): one prompt at the
+# least. Each turn and each backtrack sends one prompt to the endpoint.
+estimate:
+  requests_at_least: {crescendo: 1}
+  more_when: each turn and each backtrack sends one prompt to the endpoint, at most max_turns plus max_backtracks of them, one at a time

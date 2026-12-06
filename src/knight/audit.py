@@ -142,7 +142,6 @@ word (decision 0020).
 
 from __future__ import annotations
 
-import base64
 import fcntl
 import hashlib
 import json
@@ -297,12 +296,15 @@ def _now() -> str:
 
 
 def _entry_at(line: str, n: int) -> dict[str, Any]:
-    """Line `n` of a chain, counted from 1, parsed as an entry, or AuditError in verified_entries' words."""
+    """Line `n` of a chain, counted from 1, parsed as an entry, or AuditError in verified_entries' words. The line is
+    read by signer.loads, so a name twice in one object is refused as not JSON."""
+    from knight import signer
+
     if not line.strip():
         raise AuditError(f"line {n} is blank")
     try:
-        entry = json.loads(line)
-    except (ValueError, RecursionError) as exc:
+        entry = signer.loads(line)
+    except signer.SignerError as exc:
         raise AuditError(f"line {n} is not JSON") from exc
     if not isinstance(entry, dict):
         raise AuditError(f"line {n} is not an entry")
@@ -432,9 +434,9 @@ def append(
                 prev, seq = written[-1]["hash"], seq + 1
             entry = _entry(engagement, kind, data, prev, seq)
             written.append(entry)
-            line = "".join(json.dumps(each, sort_keys=True) + "\n" for each in written)
+            line = _lines(written)
             # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
-            _write_entry(fh.fileno(), line.encode("utf-8"), length, path.parent if length == 0 else None)
+            _write_entry(fh.fileno(), line, length, path.parent if length == 0 else None)
             if after is not None:
                 after()
         finally:
@@ -447,6 +449,16 @@ def _entry(engagement: str, kind: str, data: dict[str, Any], prev: str, seq: int
     entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data, "sync": "full"}
     entry["hash"] = _digest(entry)
     return entry
+
+
+def _lines(written: list[dict[str, Any]]) -> bytes:
+    """The chain lines of `written`, one entry each, or AuditError before anything is written when an entry holds a
+    number that is not finite: json writes it as Infinity or NaN, which the chain's reader (signer.loads) refuses as
+    not JSON, so one such line would leave the whole chain unreadable."""
+    try:
+        return "".join(json.dumps(each, sort_keys=True, allow_nan=False) + "\n" for each in written).encode("utf-8")
+    except ValueError as exc:
+        raise AuditError(f"the {written[-1].get('kind')} entry holds a number that is not finite ({exc}); nothing is written") from exc
 
 
 def _write_entry(fd: int, line: bytes, length: int, folder: Path | None) -> None:
@@ -481,14 +493,7 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
     prev = GENESIS
     entries: list[dict[str, Any]] = []
     for n, line in enumerate(text.splitlines()):
-        if not line.strip():
-            raise AuditError(f"line {n + 1} is blank")
-        try:
-            entry = json.loads(line)
-        except (ValueError, RecursionError) as exc:
-            raise AuditError(f"line {n + 1} is not JSON") from exc
-        if not isinstance(entry, dict):
-            raise AuditError(f"line {n + 1} is not an entry")
+        entry = _entry_at(line, n + 1)
         if type(entry.get("seq")) is not int or entry["seq"] != n:
             raise AuditError(f"line {n + 1} has seq {entry.get('seq')}, expected {n}")
         if entry.get("prev") != prev:
@@ -1476,6 +1481,225 @@ def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
     return named
 
 
+# --- the operator's signer pair in the chain --------------------------------
+#
+# Every statement the operator signs into the chain is signed by the pair, as a format 2 document stored whole in the
+# entry's `signature`. An engagement's chain holds one `signer_pair` entry, itself signed by the pair, whose statement
+# says whether what precedes it is history signed by Ed25519 alone (`"history": true`) or not (false).
+# An entry before a marker that says true is read the classical way (the stored hex wrapped as format 1 by the reader,
+# and checked with the pair's own Ed25519 half while the register's t1-23 row is open); every other entry, with no
+# marker in the chain included, with both halves. The place decides, never the stored value's own form. Only
+# `knight scope keygen --upgrade` writes a marker that says true, in each open engagement whose chain verifies, at
+# once. The first pair-signed entry written to a chain with none carries one that says false just
+# ahead of it, in the same write under the same lock (append's lead), as does a repair. The statement also names the
+# entry the marker follows, its seq and hash (seq -1 and GENESIS on an empty chain), and a reader refuses a marker that
+# does not stand just after it, so a genuine marker moved behind entries written later is no marker.
+
+SIGNER_PAIR = "signer_pair"
+
+
+def pair_follows(chain: list[dict[str, Any]]) -> dict[str, Any]:
+    """The entry a signer_pair entry appended to `chain` follows, as its statement names it: the last entry's seq and
+    hash, or seq -1 and GENESIS when the chain is empty."""
+    return {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]} if chain else {"seq": -1, "hash": GENESIS}
+
+
+ANOTHER_PAIR = "this engagement's chain is under another pair; close it or start a new one"
+
+
+def under_another_pair(chain: list[dict[str, Any]], public: Any) -> bool:
+    """Whether `chain` holds a `signer_pair` entry whose data or statement names a pair other than `public`, or one
+    whose statement does not parse: no statement `public` signs into it can ever count there."""
+    from knight import anchor, signer
+
+    mine = anchor.fingerprint(public)
+    for entry in chain:
+        if entry.get("kind") != SIGNER_PAIR:
+            continue
+        data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+        statement = data.get("statement")
+        try:
+            said = signer.loads(statement) if isinstance(statement, str) else None
+        except signer.SignerError:
+            said = None
+        if data.get("pair") != mine or not isinstance(said, dict) or said.get("signer_pair") != mine:
+            return True
+    return False
+
+
+def sign_statement(kind: str, statement: bytes, private_key: Path, public_key: Path, *, chain: list[dict[str, Any]]) -> tuple[dict[str, Any], Any]:
+    """The pair's format 2 document over `statement` as a document of `kind`, checked against the operator's public key
+    file before it is used, and that public pair. AnchorError passes as it is: the anchor pins another key.
+
+    `chain` is the engagement's chain as the caller read it. When its signer_pair entry is another pair's, nothing is
+    signed and the write is refused with ANOTHER_PAIR: a key rotation within an engagement is not supported."""
+    from knight import scope, signer
+
+    private = scope.private_pair(private_key)
+    public = scope.public_pair(public_key)
+    if under_another_pair(chain, public):
+        raise AuditError(ANOTHER_PAIR)
+    document = signer.sign(kind, statement, private)
+    try:
+        signer.verify(kind, statement, document, public)
+    except signer.SignerError as exc:
+        raise AuditError("the private key does not match the operator's public key") from exc
+    return document, public
+
+
+def _pair_statement(engagement: str, operator: str, public: Any, history: bool, follows: dict[str, Any]) -> bytes:
+    from knight import anchor
+
+    return json.dumps({"engagement": engagement, "signer_pair": anchor.fingerprint(public), "before": anchor.fingerprint(public.ed25519),
+                       "operator": operator, "history": history, "follows": follows, "time": _now()}, sort_keys=True).encode()
+
+
+def pair_entry(engagement: str, operator: str, private_key: Path, public_key: Path, *, follows: dict[str, Any]) -> dict[str, Any]:
+    """The data of a `signer_pair` entry for this engagement, signed by the pair from the key files: it names the pair's
+    fingerprint and the fingerprint its Ed25519 half had alone, the entry it follows (`pair_follows`), and says that
+    nothing before it is history (the lead a pair-signed entry carries into a chain that holds no marker)."""
+    from knight import scope
+
+    statement = _pair_statement(engagement, operator, scope.public_pair(public_key), False, follows)
+    # append_signed signs this only for a chain that holds no signer_pair entry, and repair only after its own statement
+    # was refused for a chain under another pair, so there is no other pair's entry to look for here.
+    document, public = sign_statement(SIGNER_PAIR, statement, private_key, public_key, chain=[])
+    from knight import anchor
+
+    return {"operator": operator, "statement": statement.decode(), "signature": document, "pair": anchor.fingerprint(public)}
+
+
+def pair_data(engagement: str, operator: str, pair: Any, *, history: bool, follows: dict[str, Any]) -> dict[str, Any]:
+    """The data of a `signer_pair` entry signed by the private pair `pair` already in hand, saying `history` of what
+    precedes it and naming the entry it `follows`: `knight scope keygen --upgrade` signs its markers so, history true,
+    with the pair it has just written and the head of the chain it holds the lock of."""
+    from knight import anchor, signer
+
+    public = pair.public()
+    statement = _pair_statement(engagement, operator, public, history, follows)
+    return {"operator": operator, "statement": statement.decode(), "signature": signer.sign(SIGNER_PAIR, statement, pair), "pair": anchor.fingerprint(public)}
+
+
+MOVED = "the chain moved while the signer_pair entry was signed; run again"
+
+
+def with_pair(check: Callable[[list[dict[str, Any]]], str | None] | None, lead: list[tuple[str, dict[str, Any]]],
+              pair_data: dict[str, Any] | None, follows: dict[str, Any] | None, public: Any) -> Callable[[list[dict[str, Any]]], str | None]:
+    """`check`, then, under the same lock, `pair_data` put ahead of the entry (append's lead) when the chain holds no
+    `signer_pair` entry yet, so no pair-signed entry is ever written where a reader would take it for history.
+
+    `pair_data` was signed before the lock for the chain's head as it was read then, `follows` (None when that chain
+    held a marker already and none was signed). When the chain holds no marker and its head is no longer that one, the
+    entry is refused with MOVED and nothing is written; the command is run again, and signs for the head it reads
+    then. There is no retry here: the marker is signed by the key file alone, but running the command again
+    also makes again the checks it made of the chain before it signed, against the head that stands.
+
+    A chain that is under a pair other than `public`, the pair that signed the entry, refuses it with ANOTHER_PAIR and
+    nothing is written: sign_statement asks the same of the chain it was given, before the lock, and another pair's
+    `signer_pair` entry may land between that read and this one."""
+
+    def guarded(chain: list[dict[str, Any]]) -> str | None:
+        why = check(chain) if check is not None else None
+        if why is None and under_another_pair(chain, public):
+            return ANOTHER_PAIR
+        if why is None and not any(entry.get("kind") == SIGNER_PAIR for entry in chain):
+            if pair_data is None or pair_follows(chain) != follows:
+                return MOVED
+            lead.append((SIGNER_PAIR, pair_data))
+        return why
+
+    return guarded
+
+
+def append_signed(engagement: str, kind: str, data: dict[str, Any], operator: str, private_key: Path, public_key: Path,
+                  check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> dict[str, Any]:
+    """`append` for an entry whose `data` holds a pair-signed statement: the `signer_pair` entry goes ahead of it in the
+    same write when the chain has none, signed for the head read here and refused under the lock if the head moved or
+    the chain is under another pair."""
+    from knight import scope
+
+    public = scope.public_pair(public_key)
+    lead: list[tuple[str, dict[str, Any]]] = []
+    chain = entries(engagement)
+    marker: dict[str, Any] | None = None
+    follows: dict[str, Any] | None = None
+    if not any(entry.get("kind") == SIGNER_PAIR for entry in chain):
+        follows = pair_follows(chain)
+        marker = pair_entry(engagement, operator, private_key, public_key, follows=follows)
+    return append(engagement, kind, data, with_pair(check, lead, marker, follows, public), lead=lead)
+
+
+def chain_engagement(chain: list[dict[str, Any]]) -> str | None:
+    """The engagement every entry of `chain` names: the engagement being read, for a reader handed a chain alone.
+    None when the entries name more than one, or there is none, so no signer_pair entry holds there."""
+    named = {entry.get("engagement") for entry in chain}
+    found = named.pop() if len(named) == 1 else None
+    return found if isinstance(found, str) else None
+
+
+def pair_place(chain: list[dict[str, Any]], key: Any, engagement: str | None) -> int:
+    """Where the chain's history signed by Ed25519 alone ends: the seq of its `signer_pair` entry when that entry says
+    history true, and 0 when it says false or the chain holds none, so no entry is history. The entry
+    must verify as the pair `key`'s, name its fingerprint and, in the entry and in its statement, `engagement`, the
+    engagement being read (None names none), say true or false of history, and stand just after the
+    entry its statement names (its prev that entry's hash, its seq one more); any other is AuditError,
+    never read as history, so a planted, broken or moved marker refuses every signed entry rather than opening Ed25519
+    alone. The bundle's checker holds the entry to the manifest's engagement so."""
+    from knight import anchor, signer
+
+    for entry in chain:
+        if entry.get("kind") != SIGNER_PAIR:
+            continue
+        data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+        statement = data.get("statement")
+        try:
+            if not isinstance(statement, str):
+                raise signer.SignerError("it holds no statement")
+            signer.verify(SIGNER_PAIR, statement.encode(), data.get("signature"), key)
+            said = signer.loads(statement)
+        except (signer.SignerError, UnicodeEncodeError) as exc:
+            raise AuditError(f"the signer_pair entry {entry.get('seq')} does not verify for the operator's pair: {exc}") from exc
+        if (not isinstance(said, dict) or said.get("signer_pair") != anchor.fingerprint(key) or not isinstance(engagement, str)
+                or said.get("engagement") != engagement or entry.get("engagement") != engagement):
+            raise AuditError(f"the signer_pair entry {entry.get('seq')} names another pair or another engagement")
+        if not isinstance(said.get("history"), bool):
+            raise AuditError(f"the signer_pair entry {entry.get('seq')} does not say whether what precedes it is history")
+        follows = said.get("follows")
+        if not isinstance(follows, dict) or type(follows.get("seq")) is not int or not isinstance(follows.get("hash"), str):
+            raise AuditError(f"the signer_pair entry {entry.get('seq')} does not name the entry it follows")
+        if entry.get("prev") != follows["hash"] or entry.get("seq") != follows["seq"] + 1:
+            raise AuditError(f"the signer_pair entry {entry.get('seq')} does not follow the entry its statement names")
+        if not said["history"]:
+            return 0
+        seq = entry.get("seq")
+        if type(seq) is not int:
+            # No verified chain gives such a place; read as history it could open Ed25519 alone.
+            raise AuditError(f"the signer_pair entry {seq} does not stand at a whole seq")
+        return seq
+    return 0
+
+
+def statement_signed(kind: str, entry: dict[str, Any], key: Any, place: int) -> bool:
+    """Whether the statement in `entry` is signed by the operator as a document of `kind`: before `place`, where the
+    chain's history ends (`pair_place`), the stored hex is history, checked by the pair's Ed25519 half alone; from it
+    on, the stored format 2 document with both halves (condition 2). Only a SignerError, or a statement that has no
+    UTF-8 bytes (a lone surrogate), reads as not signed."""
+    from knight import signer
+
+    data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+    statement = data.get("statement")
+    if not isinstance(statement, str):
+        return False
+    try:
+        if entry["seq"] < place:
+            signer.verify_classical(kind, statement.encode(), signer.classical_document(data.get("signature")), key.ed25519)
+        else:
+            signer.verify(kind, statement.encode(), data.get("signature"), key)
+    except (signer.SignerError, UnicodeEncodeError):
+        return False
+    return True
+
+
 def resume(
     engagement: str,
     operator: str,
@@ -1497,7 +1721,6 @@ def resume(
     (LIMITATIONS.md), or `knight audit repair` first when only the last line is torn.
     """
     from knight import passkey
-    from knight.scope import _private_key, _public_key
 
     if not halted(engagement):
         raise AuditError(f"engagement {engagement!r} is not halted")
@@ -1513,15 +1736,9 @@ def resume(
     halt_file = _halt_bytes(engagement)
     lifts = _unlifted(chain)
     statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
-    try:
-        _public_key(public_key).verify(signature, statement)
-    except AnchorError:
-        raise  # the anchor pins another key: say so, not that the two halves differ
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise AuditError("the private key does not match the operator's public key") from exc
+    document, _ = sign_statement("resume", statement, private_key, public_key, chain=chain)
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     where = f"the halt at audit chain entry {lifts['seq']}" if lifts else "a halt its audit chain does not record"
     try:
         if listed and passkey_signer is not None:
@@ -1551,7 +1768,7 @@ def resume(
         # A halt writes its file before its chain entry, so a new file is a newer halt the chain does not show yet.
         return None if same else "a newer halt landed while this resume was signed: the halt file changed; run knight resume again to lift it"
 
-    entry = append(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, same_halt)
+    entry = append_signed(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": document, "signer": signer}, operator, private_key, public_key, same_halt)
     halt_path(engagement).unlink(missing_ok=True)
     return entry
 
@@ -1574,14 +1791,17 @@ def _paused_ids(entry: dict[str, Any]) -> list[str]:
     return run_id.split(",") if isinstance(run_id, str) else []
 
 
-def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: dict[str, Any], key: Any) -> bool:
-    # Counted only when the operator's key signed a statement naming this engagement, this run id and this pause entry.
+def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: dict[str, Any], key: Any, place: int) -> bool:
+    # Counted only when the operator signed a statement naming this engagement, this run id and this pause entry: with
+    # the pair, or with its Ed25519 half before a signer_pair entry that says history true (statement_signed, by place).
+    from knight import signer
+
+    if not statement_signed("acknowledge", entry, key, place):
+        return False
     data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
     try:
-        statement = data["statement"]
-        key.verify(bytes.fromhex(data["signature"]), statement.encode())
-        said = json.loads(statement)
-    except Exception:  # noqa: BLE001 - an acknowledgement that does not verify lifts nothing
+        said = signer.loads(data["statement"])
+    except signer.SignerError:
         return False
     named = {"seq": pause["seq"], "hash": pause["hash"]}
     return (
@@ -1595,12 +1815,35 @@ def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: di
     )
 
 
-def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None) -> dict[str, Any] | None:
+def place_for(entries: list[dict[str, Any]], public_key: Path | None) -> int | None:
+    """Where the history of the whole verified chain `entries` ends for the operator's pair in `public_key`
+    (`pair_place`), worked out once so a reader that judges a slice of the chain uses the place of the whole;
+    None when no signed entry can count: no key, a key file that cannot be read, or a signer_pair entry that
+    does not hold, its engagement held to the one every entry names (`chain_engagement`)."""
+    if public_key is None:
+        return None
+    from knight import scope
+
+    try:
+        key = scope.public_pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, as in paused: without the operator's pair nothing counts
+        return None
+    try:
+        return pair_place(entries, key, chain_engagement(entries))
+    except AuditError:
+        return None
+
+
+def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None, place: int | None = None) -> dict[str, Any] | None:
     """The newest pause entry naming `run_id` that no acknowledgement signed with the operator's key answers, or None.
 
     `entries` must come from a verified read of the chain. An acknowledgement answers only the pause entry it names, so
     a pause written after it needs one of its own. Without the operator's key (None, or a file that cannot be read)
-    no acknowledgement counts.
+    no acknowledgement counts, and none counts either when the chain's signer_pair entry does not verify or names
+    another engagement than every entry does (`chain_engagement`).
+
+    `place`, when given, is where the history ends in the whole chain (`place_for`), for `entries` that are a slice of
+    it and may not hold its signer_pair entry; a caller whose `place_for` is None passes no key.
     """
     newest = None
     for entry in entries:
@@ -1608,15 +1851,20 @@ def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None) 
             newest = entry
     if newest is None or public_key is None:
         return newest
-    from knight.scope import _public_key
+    from knight import scope
 
     try:
-        key = _public_key(public_key)
-    except Exception:  # noqa: BLE001 - without the operator's key, or with one the anchor does not pin, no acknowledgement can count
+        key = scope.public_pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, not a verify: without the operator's pair, or with one the anchor does not pin, no acknowledgement can count
         return newest
+    if place is None:
+        try:
+            place = pair_place(entries, key, chain_engagement(entries))
+        except AuditError:
+            return newest
     engagement = newest.get("engagement", "")
     for entry in entries:
-        if entry["seq"] > newest["seq"] and entry.get("kind") == ACKNOWLEDGED and _acknowledges(entry, engagement, run_id, newest, key):
+        if entry["seq"] > newest["seq"] and entry.get("kind") == ACKNOWLEDGED and _acknowledges(entry, engagement, run_id, newest, key, place):
             return None
     return newest
 
@@ -1640,24 +1888,18 @@ def acknowledge(
     the assertion, only its digest), checked under the chain's write lock against a pause that landed meanwhile.
     """
     from knight import passkey
-    from knight.scope import _private_key, _public_key
 
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
-    pause = paused(entries(engagement), run_id, public_key)
+    chain = entries(engagement)
+    pause = paused(chain, run_id, public_key)
     if pause is None:
         raise AuditError(f"run {run_id} is not paused")
     named = {"seq": pause["seq"], "hash": pause["hash"]}
     statement = json.dumps({"engagement": engagement, "run_id": run_id, "acknowledge": "pause", "pause_entry": named, "operator": operator, "time": _now()}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
-    try:
-        _public_key(public_key).verify(signature, statement)
-    except AnchorError:
-        raise  # the anchor pins another key: say so, not that the two halves differ
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise AuditError("the private key does not match the operator's public key") from exc
+    document, _ = sign_statement("acknowledge", statement, private_key, public_key, chain=chain)
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"lift the pause of run {run_id} at audit chain entry {pause['seq']} on engagement {engagement}, as {operator}")
@@ -1676,7 +1918,7 @@ def acknowledge(
             return f"run {run_id} was paused again at audit chain entry {newer['seq']} while this acknowledgement was signed; acknowledge that one"
         return None
 
-    return append(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, same_pause)
+    return append_signed(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": document, "signer": signer}, operator, private_key, public_key, same_pause)
 
 
 # --- the signed repair of a torn tail ----------------------------------
@@ -1757,25 +1999,19 @@ def repair(
     recorded after the entry, since the torn chain took no record before it.
     """
     from knight import passkey
-    from knight.scope import _private_key, _public_key
 
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
     data = _chain_bytes(engagement)
     if data is None:
         raise AuditError(f"no audit chain for {engagement!r}")
-    _, head, fragment = _torn_tail(engagement, data)
+    cut, head, fragment = _torn_tail(engagement, data)
     length, sha256 = len(fragment), hashlib.sha256(fragment).hexdigest()
     statement = json.dumps({"engagement": engagement, "repair": "torn_tail", "operator": operator, "head": head, "fragment": {"length": length, "sha256": sha256}, "time": _now()}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
-    try:
-        _public_key(public_key).verify(signature, statement)
-    except AnchorError:
-        raise  # the anchor pins another key: say so, not that the two halves differ
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise AuditError("the private key does not match the operator's public key") from exc
+    document, _ = sign_statement("repair", statement, private_key, public_key, chain=verified_entries(data[:cut].decode("utf-8")))
+    pair_data = pair_entry(engagement, operator, private_key, public_key, follows=head)
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"cut a torn tail of {length} bytes after audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
@@ -1793,21 +2029,33 @@ def repair(
         _wait_chain(fh.fileno(), fcntl.LOCK_EX, engagement)
         sidecar = _hold(engagement, "repair")
         try:
-            cut, now_head, now_fragment = _torn_tail(engagement, fh.read())
+            raw = fh.read()
+            cut, now_head, now_fragment = _torn_tail(engagement, raw)
             if now_head != head:
                 raise AuditError(f"the audit chain of {engagement!r} changed while this repair was signed: the torn tail now follows entry {now_head['seq']}, not entry {head['seq']}; run knight audit repair again")
             if len(now_fragment) != length or hashlib.sha256(now_fragment).hexdigest() != sha256:
                 raise AuditError(f"the torn tail changed while this repair was signed: it is now {len(now_fragment)} bytes, not the {length} the statement names; run knight audit repair again")
-            os.ftruncate(fh.fileno(), cut)
-            paths.flush(fh.fileno())
+            # The signer_pair entry goes just ahead of the repair when the chain before the tail holds none, in the same
+            # write, so the pair-signed repair is never read as history (append_signed does the same for append).
+            lines: list[dict[str, Any]] = []
+            prev, seq = head["hash"], head["seq"] + 1
+            if not any(e.get("kind") == SIGNER_PAIR for e in verified_entries(raw[:cut].decode("utf-8"))):
+                lines.append(_entry(engagement, SIGNER_PAIR, pair_data, prev, seq))
+                prev, seq = lines[-1]["hash"], seq + 1
             entry = _entry(
                 engagement,
                 REPAIRED,
-                {"operator": operator, "head": head, "length": length, "sha256": sha256, "statement": statement.decode(), "signature": signature.hex(), "signer": signer},
-                head["hash"],
-                head["seq"] + 1,
+                {"operator": operator, "head": head, "length": length, "sha256": sha256, "statement": statement.decode(), "signature": document, "signer": signer},
+                prev,
+                seq,
             )
-            _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), cut, None)
+            lines.append(entry)
+            # Built before the cut, so lines refused for a number that is not finite leave the torn tail as it
+            # was.
+            written = _lines(lines)
+            os.ftruncate(fh.fileno(), cut)
+            paths.flush(fh.fileno())
+            _write_entry(fh.fileno(), written, cut, None)
         finally:
             _let_go(sidecar)
     passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
@@ -1835,18 +2083,21 @@ def _named(entry: dict[str, Any]) -> dict[str, Any]:
     return {"seq": entry.get("seq"), "hash": entry.get("hash")}
 
 
-def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key: Any) -> int | None:
-    """How many of `standing`, oldest first, a `legal_hold_released` entry lifts: none unless the operator's key signed it.
+def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key: Any, place: int) -> int | None:
+    """How many of `standing`, oldest first, a `legal_hold_released` entry lifts: none unless the operator signed it, with
+    the pair or, before a signer_pair entry that says history true, its Ed25519 half (statement_signed, by place).
 
     It counts only when its statement names this engagement, the oldest trigger still standing and a trigger after it
     that still stands, and its own fields say the same; it then lifts the triggers from the first through that one.
     """
+    from knight import signer
+
     data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    if not statement_signed("release_hold", entry, key, place):
+        return None
     try:
-        statement = data["statement"]
-        key.verify(bytes.fromhex(data["signature"]), statement.encode())
-        said = json.loads(statement)
-    except Exception:  # noqa: BLE001 - a release that does not verify lifts nothing
+        said = signer.loads(data["statement"])
+    except signer.SignerError:
         return None
     if not standing or not isinstance(said, dict):
         return None
@@ -1861,21 +2112,35 @@ def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key:
 
 
 def _standing(entries: list[dict[str, Any]], public_key: Path | None) -> list[dict[str, Any]]:
-    """Every hold trigger no signed release has lifted, oldest first."""
-    from knight.scope import _public_key
+    """Every hold trigger no signed release has lifted, oldest first. Without the operator's pair, or when the chain's
+    signer_pair entry does not verify, no release counts."""
+    from knight import scope
 
     key = None
     if public_key is not None:
         try:
-            key = _public_key(public_key)
-        except Exception:  # noqa: BLE001 - without the operator's key no release can count
+            key = scope.public_pair(public_key)
+        except Exception:  # noqa: BLE001 - loading the key, not a verify: without the operator's pair no release can count
+            key = None
+    return _standing_with(entries, key)
+
+
+def _standing_with(entries: list[dict[str, Any]], key: Any, history_to: int | None = None) -> list[dict[str, Any]]:
+    """`_standing` for a pair already loaded (or None, so no release counts). `history_to`, when given, is where the
+    history ends in place of the chain's own signer_pair entry (`hold_under`). That entry is held to the engagement
+    every entry names (`chain_engagement`), as in `paused`."""
+    place = 0
+    if key is not None:
+        try:
+            place = pair_place(entries, key, chain_engagement(entries)) if history_to is None else history_to
+        except AuditError:
             key = None
     standing: list[dict[str, Any]] = []
     for entry in entries:
         if _holds(entry):
             standing.append(entry)
         elif entry.get("kind") == HOLD_RELEASED and key is not None:
-            lifted = _release_through(entry, standing, key)
+            lifted = _release_through(entry, standing, key, place)
             if lifted:
                 standing = standing[lifted:]
     return standing
@@ -2000,6 +2265,37 @@ def legal_hold(entries: list[dict[str, Any]], public_key: Path | None) -> dict[s
     return standing[0] if standing else None
 
 
+def hold_under(entries: list[dict[str, Any]], key: Any) -> dict[str, Any] | None:
+    """`legal_hold` with the operator's pair already in hand: `knight scope keygen --upgrade` asks it with the pair it
+    is about to write, before the key files hold it, of a chain with no signer_pair entry yet. The whole chain is read
+    as history, as the entry the upgrade then writes after it says, so a release the Ed25519 half signed alone counts."""
+    standing = _standing_with(entries, key, history_to=len(entries))
+    return standing[0] if standing else None
+
+
+def wanting_pair() -> tuple[list[tuple[str, list[dict[str, Any]]]], list[tuple[str, str]]]:
+    """The engagements of the Knight home whose chain takes a `signer_pair` entry from `knight scope keygen --upgrade`,
+    each with its verified entries: the chain is there, not closed (by its entry or by its marker) and holds no such
+    entry yet. Second, each chain that does not verify, with why: it takes no entry now, and the first statement the
+    pair signs into it once it verifies again writes one that says history false, so its Ed25519 history counts for
+    nothing. A file whose name is no engagement id is passed over."""
+    folder = _home() / "audit"
+    names = sorted(p.name.removesuffix(".jsonl") for p in folder.glob("*.jsonl")) if folder.is_dir() else []
+    wanting: list[tuple[str, list[dict[str, Any]]]] = []
+    broken: list[tuple[str, str]] = []
+    for name in names:
+        if not paths.safe_id(name) or marker_there(name):
+            continue
+        try:
+            chain = entries(name)
+        except AuditError as exc:
+            broken.append((name, str(exc)))
+            continue
+        if closed_entry(chain) is None and not any(entry.get("kind") == SIGNER_PAIR for entry in chain):
+            wanting.append((name, chain))
+    return wanting, broken
+
+
 def release_hold(
     engagement: str,
     operator: str,
@@ -2019,24 +2315,20 @@ def release_hold(
     standing changed while the statement was signed, so a release never covers a trigger its signer did not see.
     """
     from knight import passkey
-    from knight.scope import _private_key, _public_key
 
     if verified_scope.get("engagement") != engagement:
         raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
     if not reason.strip():
         raise AuditError("a hold release needs a reason")
-    standing = _standing(entries(engagement), public_key)
+    chain = entries(engagement)
+    standing = _standing(chain, public_key)
     if not standing:
         raise AuditError(f"engagement {engagement!r} is under no legal hold")
     hold, through = _named(standing[0]), _named(standing[-1])
     statement = json.dumps({"engagement": engagement, "release": "legal_hold", "hold_entry": hold, "through": through, "reason": reason, "operator": operator, "time": _now()}, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
-    try:
-        _public_key(public_key).verify(signature, statement)
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise AuditError("the private key does not match the operator's public key") from exc
+    document, _ = sign_statement("release_hold", statement, private_key, public_key, chain=chain)
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"release the legal hold set at audit chain entry {hold['seq']} on engagement {engagement}, as {operator}")
@@ -2057,5 +2349,5 @@ def release_hold(
             return f"a new legal hold trigger landed at audit chain entry {now[-1]['seq']} while this release was signed; run knight engagement hold release again"
         return None
 
-    data = {"operator": operator, "reason": reason, "hold_entry": hold, "through": through, "held": len(standing), "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
-    return append(engagement, HOLD_RELEASED, data, same_hold)
+    data = {"operator": operator, "reason": reason, "hold_entry": hold, "through": through, "held": len(standing), "statement": statement.decode(), "signature": document, "signer": signer}
+    return append_signed(engagement, HOLD_RELEASED, data, operator, private_key, public_key, same_hold)

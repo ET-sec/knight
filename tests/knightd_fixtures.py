@@ -15,7 +15,6 @@ A test module imports `short_home` and asks for it with `pytest.mark.usefixtures
 
 from __future__ import annotations
 
-import base64
 import json
 import shutil
 import socket
@@ -29,7 +28,7 @@ from typing import Any
 
 import pytest
 
-from knight import control, keystore, knightd, passkey, paths, queuestore, scope
+from knight import control, keystore, knightd, passkey, paths, queuestore, scope, signer
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -208,14 +207,14 @@ def now_stamp() -> str:
 
 def continue_request(signed: tuple[Path, Path], statement: bytes, engagement: str = ENGAGEMENT,
                      key: Path | None = None, passkey_signer: Callable[..., Any] | None = None) -> dict[str, Any]:
-    """A continue with presence `signed`: `statement` signed with the operator's key file (the scope's `op.key`
-    unless `key` names another), with an assertion from `passkey_signer` over the same bytes when one is given, and
-    the scope and public key it checks against."""
+    """A continue with presence `signed`: `statement` signed as a continue by the operator's signer pair (the scope's
+    `op.key` unless `key` names another), the format 2 document whole, with an assertion from `passkey_signer` over
+    the same bytes when one is given, and the scope and public key it checks against."""
     private = key or signed[1].with_name("op.key")
-    signature = scope._private_key(private).sign(statement)
+    document = signer.sign("continue", statement, scope.private_pair(private))
     request: dict[str, Any] = {"verb": "continue", "token": operator_token(), "engagement": engagement,
                                "presence": "signed", "statement": statement.decode("utf-8"),
-                               "signature": base64.b64encode(signature).decode("ascii"), "scope": str(signed[0]),
+                               "signature": document, "scope": str(signed[0]),
                                "pub": str(signed[1])}
     if passkey_signer is not None:
         verified = scope.verify(signed[0], signed[1], read_only=True)

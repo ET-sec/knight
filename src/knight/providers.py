@@ -311,15 +311,18 @@ def _failed(status: int, raw: bytes, unbilled: Mapping[int, str] = MappingProxyT
 # --- Ollama -----------------------------------------------------------------------
 
 
-def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schema: dict[str, Any] | None, max_tokens: int, timeout: float, transport: Send | None = None) -> Reply:
+def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schema: dict[str, Any] | None, max_tokens: int, timeout: float, transport: Send | None = None,
+                temperature: float = 0, seed: int | None = None) -> Reply:
     """One call to Ollama's /api/chat with thinking off, and with `schema` as `format` when one is given: the advisor
-    gives its proposal schema, and a tool's model pipe (modelpipe.py) gives none, so its reply is plain text."""
+    gives its proposal schema, and a tool's model pipe (modelpipe.py) gives none, so its reply is plain text. Every call
+    is at temperature 0 with no seed but a pipe call whose signed profile input names a temperature: that
+    one sends the temperature and the seed the pipe drew for the call."""
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": False,
         "think": False,
-        "options": {"temperature": 0, "num_predict": max_tokens},
+        "options": {"temperature": temperature, "num_predict": max_tokens, **({"seed": seed} if seed is not None else {})},
     }
     if schema is not None:
         body["format"] = schema

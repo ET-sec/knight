@@ -35,19 +35,28 @@ What it checks:
   content, as Knight's own verify checks them; the chain has the count and the head the manifest names; and every entry
   names this engagement. It then prints what the chain records: calls by status, each refused call with its reasons,
   refused submissions by reason code, replays by verdict, halts and resumes.
-- operator key: public/operator.pub.pem is one ed25519 public key in a Privacy Enhanced Mail (PEM) file, and its
-  fingerprint is the one the manifest names.
+- operator key: public/operator.pub.pem is the operator's signer pair in a Privacy Enhanced Mail (PEM) file, two
+  blocks: an ed25519 public key, then a module lattice digital signature algorithm (ML-DSA) public key of ML-DSA-65.
+  Its fingerprint, `pair-sha256:` and the SHA-256 of the two keys' raw bytes, is the one the manifest names.
   The fingerprint is printed for a person to compare with the engagement letter, on a row of its own under its label.
+- signature documents: the operator's key signs with both halves of the pair, in a document of format 2 that holds
+  an ed25519 and an ML-DSA-65 signature over one message: the label of what is signed (bundle, scope, report, or the
+  kind of a chain entry), a zero byte, the SHA-256 the fingerprint names, then the signed bytes. Both must verify.
 - manifest signature: the operator's key signed a statement that names this manifest by the SHA-256 of its bytes, this
   engagement and this chain head, and that says it is a bundle statement.
 - scope: the operator's key signed the bytes of scope/scope.canonical.json, which name this engagement. The YAML file
   beside it is for a person to read; this tool reads no YAML and does not compare the two.
 - report: the operator's key signed a statement that names this report file by its SHA-256 as the full tier; the
   report's header names a head the chain holds with that hash, the SHA-256 of notes.yaml and the SHA-256 of the signed
-  scope bytes; and the statement names that same head and notes file.
+  scope bytes; and the statement names that same head and notes file. A report signed before the pair carries the
+  ed25519 half's signature alone, and passes only when its report_signed entry is history, as below.
 - signed entries: every chain entry that carries a signature is signed by the operator's key over a statement that
   names this engagement and is no signed scope, and an entry of a kind Knight always signs fails when it carries none
-  or when its statement is not one of that kind.
+  or when its statement is not one of that kind. From the chain's signer_pair entry on, which names the pair, every
+  such signature is the pair's document. When that entry says history true, an entry before it is history, signed by
+  the ed25519 half alone, held to that half and counted on a line of its own. When it says history false, or the
+  chain holds no signer_pair entry, nothing is history, and every signature in the chain is the pair's. A
+  signer_pair entry that does not hold counts no signature in the chain, history included.
 - the report's entries: a report_rendered entry names this report file with the head, renderer, notes file and scope
   its header names, and a report_signed entry holds the statement of the report's signature file.
 - evidence index: every row of the report's evidence index names chain entries, at or before the report's head, with
@@ -61,8 +70,11 @@ What it checks:
   is a check that did not hold. With no witness the
   first lines say so, and --require-witness makes a missing witness a failure too.
 
-It carries its own ed25519 signature check, written from RFC 8032 (section 5.1) in plain Python. It only verifies: it
-makes no signature and holds no secret, so it has nothing to keep and its speed tells nobody anything.
+It carries its own ed25519 signature check, written from RFC 8032 (section 5.1) in plain Python, and its own ML-DSA
+check for ML-DSA-65, written from Federal Information Processing Standard (FIPS) 204 as pure ML-DSA with a context
+(algorithms 3 and 8), for the post-quantum half of Knight's signer pair. It
+only verifies: it makes no signature and holds no secret, so it has nothing to keep and its
+speed tells nobody anything.
 """
 import sys
 
@@ -210,7 +222,12 @@ HEADER = (
 )
 # The entry kinds Knight always writes with a signed statement (decision 0047, item 9).
 ALWAYS_SIGNED = ("resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
-                 "report_signed")
+                 "report_signed", "signer_pair")
+# The kind of the entry that marks where the operator's signer pair took over a chain (audit.pair_entry in Knight): its
+# statement names the pair's fingerprint and the one its ed25519 half had alone. Every signed entry from it on is the
+# pair's. When it says history true, every one before it is history, signed by the ed25519 half alone; when it says
+# false, or the chain holds none, nothing is history.
+SIGNER_PAIR = "signer_pair"
 # What tells the statement of each of those kinds from every other text the operator's key signs: one key, with one of
 # the values Knight's own readers of the chain hold it to. A report's statement, the one kind not here, names its tiers
 # and no purpose. The purposes of an authority check are today's and the one from before its fields were sealed.
@@ -223,6 +240,9 @@ STATEMENT_MARKS = {
     "engagement_closed": ("close", (True,)),
     "finding_rejected": ("reject", ("finding",)),
 }
+# A signer_pair entry's statement, the other kind not in STATEMENT_MARKS, names the pair and the key before it, as text,
+# and no purpose.
+PAIR_MARKS = ("before", "signer_pair")
 # The kinds Knight writes a call's outcome under, and the kinds it writes a replay's verdict under: one kind for each
 # verdict, so a replay that did not reproduce is a `finding_dropped` entry.
 CALLS = ("call", "osint_query")
@@ -239,10 +259,32 @@ OPERATOR_KEY = "public/operator.pub.pem"
 # The first 12 bytes of every ed25519 public key in its standard binary form; the key's 32 bytes follow.
 ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 PEM_BEGIN, PEM_END = "-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----"
+# The first 22 bytes of every ML-DSA-65 public key in its standard binary form; the key's 1952 bytes follow.
+MLDSA65_PREFIX = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+PAIR_PREFIX = "pair-sha256:"
+# The kinds Knight's signer signs a document of (knight.signer.KINDS): each is the label `knight/<kind>/2` that opens
+# the signed message, and the context of the ML-DSA-65 half, so a document of one kind never verifies as another's.
+LABEL_KINDS = ("acknowledge", "approval", "batch", "bundle", "callback", "close", "continue", "reject", "release_hold", "repair", "report", "resume",
+               "scope", "signer_pair")
+# The kind of document each chain entry kind Knight signs is signed as. An entry kind not here, signed by the pair, is
+# named as one this tool cannot check.
+ENTRY_SIGNER = {"resume": "resume", "pause_acknowledged": "acknowledge", "chain_repair": "repair", "legal_hold_released": "release_hold",
+                "authority_check": "callback", "engagement_closed": "close", "finding_rejected": "reject", "report_signed": "report",
+                "signer_pair": "signer_pair"}
+# The kind of document each of the bundle's own signature files holds.
+PLACE_SIGNER = {"manifest": "bundle", "scope": "scope", "report": "report"}
+# A signature document of the pair holds these keys, exactly: the format, 2, and each half's signature in base64.
+DOCUMENT_KEYS = ("ed25519", "format", "mldsa65")
+DOCUMENT_FORMAT = 2
+ED25519_SIGNATURE = 64
 
 
 class Refused(Exception):
     """One thing of the bundle is not what the format says. The text is fixed words around cleaned values."""
+
+
+class LongNumber(Refused):
+    """A JSON text holds a whole number of more than MAX_DIGITS digits, which this tool does not read (`_whole_number`)."""
 
 
 # --- what reaches the terminal ------------------------------------------------------------------------------------
@@ -330,16 +372,20 @@ class Output:
         self.errors = errors
         self.failed = 0
 
-    def say(self, text: str) -> None:
+    def say(self, text: str, whole: bool = False) -> None:
         # Each STAYS in the text marks a value from `plain`. The space before it becomes a space the writer does not
         # cut at, kept as STAYS until the rows are made; a STAYS after anything else is dropped.
+        # `whole` writes a line of this tool's own words, with no value from a bundle in it, as one row when it is no
+        # longer than any row may be: a signer pair's fingerprint is 76 characters, longer than WIDTH, and a reader
+        # compares it whole.
         tied = ""
         for n, piece in enumerate(text.split(STAYS)):
             if n and tied.endswith(" "):
                 tied = tied[:-1] + STAYS
             tied += printable(piece)
+        rows = [tied] if whole and STAYS not in tied and len(tied) <= WIDTH + len(CONTINUED) else rows_of(tied)
         stream = sys.stderr if self.errors else sys.stdout
-        stream.write("\n".join(rows_of(tied)).replace(STAYS, " ") + "\n")
+        stream.write("\n".join(rows).replace(STAYS, " ") + "\n")
         stream.flush()  # a line is on the screen, or in the pipe, before the work it speaks of starts
 
     def held(self, text: str) -> None:
@@ -506,22 +552,33 @@ def _no_constant(name: str) -> object:
     raise ValueError(name)
 
 
+def _finite_number(text: str) -> float:
+    """A JSON number with a fraction or an exponent, refused when it is past a float's range, as 1e999 is: it would
+    read as an infinity, which the words NaN and Infinity are refused for. Knight's own reader refuses it too."""
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        raise Refused("holds a number that is not finite")
+    return value
+
+
 def _whole_number(text: str) -> int:
     """A whole number of a JSON text, refused before it is read when it has more than MAX_DIGITS digits. No honest bundle
     holds one, and a Python from before 3.11, or an early patch level of 3.8 to 3.10, takes time that grows with the
     square of the digits to read one. Knight's own verify reads such a number, so this tool is stricter than it here."""
     if len(text) - text.startswith("-") > MAX_DIGITS:
-        raise Refused("holds a number of more than %d digits" % MAX_DIGITS)
+        raise LongNumber("holds a number of more than %d digits" % MAX_DIGITS)
     return int(text)
 
 
 def strict_json(raw: bytes, what: str) -> "dict[str, object]":
-    """`raw` as one JSON object in UTF-8 with no key written twice, no number that is not one and no whole number of
-    more than MAX_DIGITS digits, or Refused."""
+    """`raw` as one JSON object in UTF-8 with no key written twice, no number that is not one or not finite
+    and no whole number of more than MAX_DIGITS digits, or Refused."""
     try:
-        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_key_twice, parse_constant=_no_constant, parse_int=_whole_number)
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_key_twice, parse_constant=_no_constant, parse_int=_whole_number,
+                          parse_float=_finite_number)
     except Refused as exc:
-        raise Refused("%s %s" % (what, exc)) from None
+        # Of its own class still, so a reader can tell the digit cap from a text that is no JSON object (`said_why`).
+        raise type(exc)("%s %s" % (what, exc)) from None
     except (ValueError, RecursionError):
         raise Refused("%s is not JSON in UTF-8" % what) from None
     if not isinstance(doc, dict):
@@ -580,8 +637,8 @@ def read_manifest(root: str) -> Manifest:
         raise Refused("%s does not name the chain's head as a number and a SHA-256" % MANIFEST)
     if head["seq"] != entries - 1:
         raise Refused("%s names a head that is not the last of its entries" % MANIFEST)
-    if not isinstance(key, str) or not key.startswith("sha256:") or HEX64.fullmatch(key[7:]) is None:
-        raise Refused("%s does not name the operator key's fingerprint as sha256: and a SHA-256" % MANIFEST)
+    if not isinstance(key, str) or not key.startswith(PAIR_PREFIX) or HEX64.fullmatch(key[len(PAIR_PREFIX):]) is None:
+        raise Refused("%s does not name the operator's signer pair's fingerprint as %s and a SHA-256" % (MANIFEST, PAIR_PREFIX))
     if not isinstance(report, str) or REPORT.fullmatch(report) is None or parts_of(report) is None:
         raise Refused("%s does not name the report as a Markdown file under report/" % MANIFEST)
     if (not isinstance(files, dict) or not files or len(files) > MAX_FILES
@@ -692,7 +749,8 @@ def read_chain(raw: bytes) -> "list[dict[str, object]]":
 
     This is Knight's own check (`verified_entries` in src/knight/audit.py), step for step and in its order, so the two
     accept the same chains and refuse the same ones at the same place, but for one thing: this tool refuses a line that
-    holds a whole number of more than MAX_DIGITS digits, which Knight's verify reads.
+    holds a whole number of more than MAX_DIGITS digits, which Knight's verify reads. The cap reads a signed
+    statement in a line too (`said_in`), and a statement refused for it is named for it (`said_why`).
     """
     try:
         text = raw.decode("utf-8")
@@ -704,9 +762,12 @@ def read_chain(raw: bytes) -> "list[dict[str, object]]":
         if not line.strip():
             raise Refused("line %d of the chain is blank" % (n + 1))
         try:
-            entry = json.loads(line, parse_int=_whole_number)
-        except Refused:
-            raise Refused("line %d of the chain holds a number of more than %d digits" % (n + 1, MAX_DIGITS)) from None
+            # As strictly as Knight's own reader, signer.loads: no key twice, no NaN or infinity, as a word
+            # or as a number past a float's range.
+            entry = json.loads(line, object_pairs_hook=_no_key_twice, parse_constant=_no_constant, parse_int=_whole_number,
+                              parse_float=_finite_number)
+        except Refused as exc:
+            raise Refused("line %d of the chain %s" % (n + 1, exc)) from None
         except (ValueError, RecursionError):
             raise Refused("line %d of the chain is not JSON" % (n + 1)) from None
         if not isinstance(entry, dict):
@@ -927,84 +988,451 @@ def ed25519_verify(public: bytes, message: bytes, signature: bytes) -> bool:
     return encode_point(point_add(point_mul(s, BASE), point_mul(h, minus_key))) == signature[:32]
 
 
-def read_public_key(pem: bytes) -> "tuple[bytes, str]":
-    """The 32 bytes of the ed25519 public key in a PEM file and its fingerprint: `sha256:` and the SHA-256 of the
-    key's standard binary form, which is how Knight's root-owned anchor pins an operator key. Refused in fixed words
-    for anything else: another kind of key, a private key, two keys, or text around the key."""
-    refused = Refused("%s is not one ed25519 public key in a PEM file" % OPERATOR_KEY)
+# --- ML-DSA-65, verify only (FIPS 204) ----------------------------------------------------------------------------
+
+# The parameters of ML-DSA-65 (FIPS 204, table 1): the modulus, the bits dropped from t, the count of nonzero
+# coefficients of the challenge, the commitment hash's length in bytes, the range of z, the rounding range, the
+# matrix's rows and columns, the bound z is held under (tau times eta, eta being 4), and the most hints a signature
+# carries. A polynomial has 256 coefficients.
+MLDSA_Q = 8380417
+MLDSA_D = 13
+MLDSA_TAU = 49
+MLDSA_CTILDE = 48
+MLDSA_GAMMA1 = 1 << 19
+MLDSA_GAMMA2 = (MLDSA_Q - 1) // 32
+MLDSA_K = 6
+MLDSA_L = 5
+MLDSA_BETA = MLDSA_TAU * 4
+MLDSA_OMEGA = 55
+MLDSA_N = 256
+# The byte lengths of a public key (a 32 byte seed, then six polynomials of 10 bit coefficients) and of a signature
+# (the commitment hash, five polynomials of 20 bit coefficients, then the hint), and the longest context.
+MLDSA_PUBLIC = 32 + MLDSA_K * 320
+MLDSA_SIGNATURE = MLDSA_CTILDE + MLDSA_L * 640 + MLDSA_OMEGA + MLDSA_K
+MLDSA_MAX_CONTEXT = 255
+
+
+def _bit_reversed(n: int) -> int:
+    """The 8 bits of `n` read in the other order."""
+    return int(format(n, "08b")[::-1], 2)
+
+
+# The powers of 1753, a 512th root of unity modulo q, in the order the transform reads them (FIPS 204, algorithm 41),
+# worked out here rather than typed in; and 256 to the power minus one, by which the inverse transform ends.
+MLDSA_ZETAS = tuple(pow(1753, _bit_reversed(n), MLDSA_Q) for n in range(MLDSA_N))
+MLDSA_N_INVERSE = pow(MLDSA_N, MLDSA_Q - 2, MLDSA_Q)
+
+
+def ntt(poly: "list[int]") -> "list[int]":
+    """The number theoretic transform of a polynomial (FIPS 204, algorithm 41), as a new list."""
+    w = list(poly)
+    m, length = 0, 128
+    while length >= 1:
+        for start in range(0, MLDSA_N, 2 * length):
+            m += 1
+            zeta = MLDSA_ZETAS[m]
+            for j in range(start, start + length):
+                t = zeta * w[j + length] % MLDSA_Q
+                w[j + length] = (w[j] - t) % MLDSA_Q
+                w[j] = (w[j] + t) % MLDSA_Q
+        length //= 2
+    return w
+
+
+def ntt_inverse(poly: "list[int]") -> "list[int]":
+    """The inverse of `ntt` (FIPS 204, algorithm 42), as a new list."""
+    w = list(poly)
+    m, length = MLDSA_N, 1
+    while length < MLDSA_N:
+        for start in range(0, MLDSA_N, 2 * length):
+            m -= 1
+            zeta = MLDSA_Q - MLDSA_ZETAS[m]
+            for j in range(start, start + length):
+                t = w[j]
+                w[j] = (t + w[j + length]) % MLDSA_Q
+                w[j + length] = zeta * (t - w[j + length]) % MLDSA_Q
+        length *= 2
+    return [c * MLDSA_N_INVERSE % MLDSA_Q for c in w]
+
+
+class Squeezed:
+    """The output of SHAKE128 or SHAKE256 over one seed (FIPS 202), read from the front a few bytes at a time.
+
+    Before Python 3.13 hashlib gives only a whole output of a length asked for, so when a read reaches the end a longer
+    output is asked for. A longer output opens with the shorter one, so the bytes read are the same either way."""
+
+    def __init__(self, wide: bool, seed: bytes, length: int) -> None:
+        self.wide, self.seed, self.at = wide, seed, 0
+        self.data = self.output(length)
+
+    def output(self, length: int) -> bytes:
+        made = hashlib.shake_256(self.seed) if self.wide else hashlib.shake_128(self.seed)
+        return made.digest(length)
+
+    def read(self, count: int) -> bytes:
+        if self.at + count > len(self.data):
+            self.data = self.output(2 * len(self.data) + count)
+        out = self.data[self.at:self.at + count]
+        self.at += count
+        return out
+
+
+def rejection_poly(seed: bytes) -> "list[int]":
+    """A polynomial in the transform's domain drawn from SHAKE128 of `seed` (FIPS 204, algorithms 30 and 14): three
+    bytes at a time, low byte first with the top bit of the third dropped, kept when below the modulus."""
+    stream = Squeezed(False, seed, 5 * 168)
+    out = []
+    while len(out) < MLDSA_N:
+        b = stream.read(3)
+        value = b[0] | b[1] << 8 | (b[2] & 0x7F) << 16
+        if value < MLDSA_Q:
+            out.append(value)
+    return out
+
+
+def expand_matrix(rho: bytes) -> "list[list[list[int]]]":
+    """The public matrix A, six rows of five polynomials in the transform's domain (FIPS 204, algorithm 32). The entry
+    of row r and column s is drawn from the seed, then s, then r, one byte each."""
+    return [[rejection_poly(rho + bytes((s, r))) for s in range(MLDSA_L)] for r in range(MLDSA_K)]
+
+
+def sample_in_ball(c_tilde: bytes) -> "list[int]":
+    """The challenge: a polynomial with 49 coefficients of one or minus one and the rest zero, drawn from SHAKE256 of
+    the whole commitment hash (FIPS 204, algorithm 29, as published; the 2023 draft took its first 32 bytes)."""
+    stream = Squeezed(True, c_tilde, 2 * 136)
+    signs = int.from_bytes(stream.read(8), "little")
+    c = [0] * MLDSA_N
+    for i in range(MLDSA_N - MLDSA_TAU, MLDSA_N):
+        j = stream.read(1)[0]
+        while j > i:
+            j = stream.read(1)[0]
+        c[i] = c[j]
+        c[j] = MLDSA_Q - 1 if signs >> (i + MLDSA_TAU - MLDSA_N) & 1 else 1
+    return c
+
+
+def unpack(data: bytes, bits: int) -> "list[int]":
+    """The 256 numbers of `bits` bits each, packed low bit first, that `data` holds (FIPS 204, algorithms 18 and 19)."""
+    number, mask = int.from_bytes(data, "little"), (1 << bits) - 1
+    return [number >> bits * n & mask for n in range(MLDSA_N)]
+
+
+def pack4(values: "list[int]") -> bytes:
+    """256 numbers below 16, packed four bits each, low bits first (FIPS 204, algorithm 16)."""
+    return sum(value << 4 * n for n, value in enumerate(values)).to_bytes(MLDSA_N // 2, "little")
+
+
+def unpack_hint(data: bytes) -> "list[list[int]] | None":
+    """The hint's six polynomials of zeros and ones, or None for bytes that are no hint (FIPS 204, algorithm 21). The
+    last six bytes are running counts, each no less than the one before and no more than 55; the indices of one
+    polynomial strictly increase; and every index byte past the last count is zero. So one hint has one spelling."""
+    hint = [[0] * MLDSA_N for _ in range(MLDSA_K)]
+    index = 0
+    for i in range(MLDSA_K):
+        end = data[MLDSA_OMEGA + i]
+        if end < index or end > MLDSA_OMEGA:
+            return None
+        first = index
+        while index < end:
+            if index > first and data[index - 1] >= data[index]:
+                return None
+            hint[i][data[index]] = 1
+            index += 1
+    if any(data[index:MLDSA_OMEGA]):
+        return None
+    return hint
+
+
+def use_hint(hint: int, r: int) -> int:
+    """The high bits of `r`, a number modulo q, moved by one when the hint says so (FIPS 204, algorithms 36 and 40).
+    The high bits run from 0 to 15, so a move wraps around."""
+    alpha = 2 * MLDSA_GAMMA2
+    r0 = r % alpha
+    if r0 > MLDSA_GAMMA2:
+        r0 -= alpha
+    if r - r0 == MLDSA_Q - 1:
+        r1, r0 = 0, r0 - 1
+    else:
+        r1 = (r - r0) // alpha
+    if not hint:
+        return r1
+    return (r1 + 1) % 16 if r0 > 0 else (r1 - 1) % 16
+
+
+# The public key the last verify was for, with what depends on that key alone: its 64 byte hash, the matrix A, and t1
+# times 2 to the 13th in the transform's domain. A bundle has one operator key, so this is worked out once a run.
+_MLDSA_KEY: "dict[bytes, tuple[bytes, list[list[list[int]]], list[list[int]]]]" = {}
+
+
+def mldsa_key_parts(public: bytes) -> "tuple[bytes, list[list[list[int]]], list[list[int]]]":
+    """What a verify under `public`, a key of the right length, needs from the key alone (FIPS 204, algorithm 23 for
+    the key's layout), kept for the next verify under the same key."""
+    held = _MLDSA_KEY.get(public)
+    if held is None:
+        t1 = [unpack(public[32 + 320 * i:32 + 320 * (i + 1)], 10) for i in range(MLDSA_K)]
+        held = (hashlib.shake_256(public).digest(64), expand_matrix(public[:32]), [ntt([c << MLDSA_D for c in poly]) for poly in t1])
+        _MLDSA_KEY.clear()
+        _MLDSA_KEY[public] = held
+    return held
+
+
+def mldsa65_verify(public: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
+    """Whether `signature` is the ML-DSA-65 signature of `message` with `context` under the key `public`: pure
+    ML-DSA as FIPS 204 algorithm 3 verifies it, through algorithm 8.
+
+    It answers True only when the key is 1952 bytes, the signature 3309 bytes and the context at most 255 bytes; the
+    hint has its one spelling; every coefficient of z is less than 2 to the 19th minus 196 from zero; and the
+    commitment hash worked out again from the key, the message, the context, z and the hint is the one the signature
+    holds. Anything but bytes, in any of the four, answers False. Every input is public, so nothing here needs to take
+    the same time for every input.
+    """
+    if not all(isinstance(value, bytes) for value in (public, message, signature, context)):
+        return False
+    if len(public) != MLDSA_PUBLIC or len(signature) != MLDSA_SIGNATURE or len(context) > MLDSA_MAX_CONTEXT:
+        return False
+    c_tilde = signature[:MLDSA_CTILDE]
+    z = [[MLDSA_GAMMA1 - v for v in unpack(signature[MLDSA_CTILDE + 640 * i:MLDSA_CTILDE + 640 * (i + 1)], 20)] for i in range(MLDSA_L)]
+    hint = unpack_hint(signature[MLDSA_CTILDE + 640 * MLDSA_L:])
+    if hint is None:
+        return False
+    if any(abs(v) >= MLDSA_GAMMA1 - MLDSA_BETA for poly in z for v in poly):
+        return False
+    tr, matrix, t1_hat = mldsa_key_parts(public)
+    # M' of algorithm 3: a zero byte for pure ML-DSA, the context's length as one byte, the context, then the message.
+    mu = hashlib.shake_256(tr + bytes((0, len(context))) + context + message).digest(64)
+    c_hat = ntt(sample_in_ball(c_tilde))
+    z_hat = [ntt([v % MLDSA_Q for v in poly]) for poly in z]
+    w1 = b""
+    for r in range(MLDSA_K):
+        row, t_row = matrix[r], t1_hat[r]
+        product = [(sum(row[s][n] * z_hat[s][n] for s in range(MLDSA_L)) - c_hat[n] * t_row[n]) % MLDSA_Q for n in range(MLDSA_N)]
+        w = ntt_inverse(product)
+        w1 += pack4([use_hint(hint[r][n], w[n]) for n in range(MLDSA_N)])
+    return hashlib.shake_256(mu + w1).digest(MLDSA_CTILDE) == c_tilde
+
+
+class Pair:
+    """The operator's signer pair as the key file holds it: the ed25519 key's 32 bytes and the ML-DSA-65 key's 1952,
+    their binding, the SHA-256 of the two one after the other, and the fingerprint `pair-sha256:` and the binding in
+    hexadecimal, which is how Knight's root-owned anchor pins the pair and the manifest names it."""
+
+    def __init__(self, ed25519: bytes, mldsa65: bytes) -> None:
+        self.ed25519 = ed25519
+        self.mldsa65 = mldsa65
+        self.binding = hashlib.sha256(ed25519 + mldsa65).digest()
+        self.fingerprint = PAIR_PREFIX + self.binding.hex()
+
+
+def pem_blocks(pem: bytes) -> "list[bytes] | None":
+    """The binary form of each public key block of a PEM file, in order, or None when the file holds anything else:
+    text outside a block, a block of another kind, a block with no body, or a body that is not base64."""
     try:
         rows = [row.strip() for row in pem.decode("ascii").splitlines() if row.strip()]
-        if len(rows) < 3 or rows[0] != PEM_BEGIN or rows[-1] != PEM_END:
-            raise refused
-        der = base64.b64decode("".join(rows[1:-1]), validate=True)
+        blocks = []
+        at = 0
+        while at < len(rows):
+            if rows[at] != PEM_BEGIN or PEM_END not in rows[at + 1:]:
+                return None
+            end = rows.index(PEM_END, at + 1)
+            if end == at + 1:
+                return None
+            blocks.append(base64.b64decode("".join(rows[at + 1:end]), validate=True))
+            at = end + 1
     except ValueError:
-        raise refused from None
-    if len(der) != len(ED25519_PREFIX) + 32 or der[:len(ED25519_PREFIX)] != ED25519_PREFIX:
+        return None
+    return blocks
+
+
+def read_public_key(pem: bytes) -> Pair:
+    """The operator's signer pair in a PEM file: two public key blocks, an ed25519 key and then an ML-DSA-65 key, as
+    Knight's `scope keygen` writes them. Refused in fixed words for anything else: one key alone, a third block, the
+    blocks the other way round, a key of another kind or length, a private key, or text around or between the blocks."""
+    refused = Refused("%s is not the operator's signer pair in a PEM file: an ed25519 public key, then an ML-DSA-65 public key" % OPERATOR_KEY)
+    blocks = pem_blocks(pem)
+    if blocks is None or len(blocks) != 2:
         raise refused
-    raw = der[len(ED25519_PREFIX):]
-    point = decode_point(raw)
+    ed_der, ml_der = blocks
+    if len(ed_der) != len(ED25519_PREFIX) + 32 or ed_der[:len(ED25519_PREFIX)] != ED25519_PREFIX:
+        raise refused
+    if len(ml_der) != len(MLDSA65_PREFIX) + MLDSA_PUBLIC or ml_der[:len(MLDSA65_PREFIX)] != MLDSA65_PREFIX:
+        raise refused
+    ed = ed_der[len(ED25519_PREFIX):]
+    point = decode_point(ed)
     if point is None or small_order(point):
         raise refused
-    return raw, "sha256:" + hashlib.sha256(der).hexdigest()
+    return Pair(ed, ml_der[len(MLDSA65_PREFIX):])
 
 
-def check_operator_key(manifest: Manifest, files: "dict[str, bytes]", out: Output) -> "bytes | None":
-    """Read the operator's public key, print its fingerprint and hold it to the manifest; return the key when both
+def check_operator_key(manifest: Manifest, files: "dict[str, bytes]", out: Output) -> "Pair | None":
+    """Read the operator's signer pair, print its fingerprint and hold it to the manifest; return the pair when both
     held, and None otherwise, so no signature is ever checked under a key the manifest does not name."""
     if OPERATOR_KEY not in files:
         out.say("not checked: the operator's key, since its file is not the one the manifest names")
         return None
     try:
-        raw, fingerprint = read_public_key(files[OPERATOR_KEY])
+        pair = read_public_key(files[OPERATOR_KEY])
     except Refused as exc:
         out.fail(str(exc))
         return None
     # The fingerprint is a line of its own, so it is one whole row that starts at the first column. A long value from
     # a bundle continues on rows that open with CONTINUED, and none starts a row, so no row shaped like this one is a
-    # bundle's.
+    # bundle's. It is 76 characters, the longest a row may be, so it is written as one row and never cut.
     out.say("operator key fingerprint:")
-    out.say(fingerprint)
+    out.say(pair.fingerprint, whole=True)
     out.say("  compare it with the fingerprint in the engagement letter: nothing in this folder can say whose key it is")
-    if fingerprint != manifest.operator_key:
+    if pair.fingerprint != manifest.operator_key:
         out.fail("%s holds a key with another fingerprint than the manifest names" % OPERATOR_KEY)
         return None
-    out.held("%s is an ed25519 public key with the fingerprint the manifest names" % OPERATOR_KEY)
-    return raw
+    out.held("%s is the operator's signer pair, an ed25519 and an ML-DSA-65 public key, with the fingerprint the manifest names" % OPERATOR_KEY)
+    return pair
 
 
 # --- signed statements --------------------------------------------------------------------------------------------
 
 
-def read_signed(raw: bytes, name: str) -> "tuple[str, bytes]":
-    """The statement and the signature of a signature file, the shape Knight writes beside a report: one JSON object
-    with `statement` as text, `signature` as 128 hexadecimal characters and `signer`. Refused for any other shape."""
+def read_signed(raw: bytes, name: str) -> "tuple[str, object]":
+    """The statement and the signature of a signature file, the shape Knight writes beside a report and a manifest: one
+    JSON object with `statement` as text, `signature` and `signer`. The signature is the pair's document, a JSON
+    object, or for a report signed before the pair 128 hexadecimal characters; `pair_signed` and `history_signed`
+    hold it to its shape. Refused for any other shape."""
     doc = strict_json(raw, name)
     statement, signature = doc.get("statement"), doc.get("signature")
-    if sorted(doc) != ["signature", "signer", "statement"] or not isinstance(statement, str) or not isinstance(signature, str) or HEX128.fullmatch(signature) is None:
+    if (sorted(doc) != ["signature", "signer", "statement"] or not isinstance(statement, str)
+            or not (isinstance(signature, dict) or isinstance(signature, str) and HEX128.fullmatch(signature) is not None)):
         raise Refused("%s does not hold a statement, a signature and a signer" % name)
-    return statement, bytes.fromhex(signature)
+    return statement, signature
 
 
-def signed_by(key: bytes, statement: str, signature: bytes) -> bool:
-    """Whether `key` signed the bytes of `statement`. Text that has no UTF-8 bytes was signed by nobody."""
+def _base64_of(value: object, length: int) -> "bytes | None":
+    """The bytes of `value` when it is their one base64 spelling and they are `length` bytes long, and None otherwise.
+    A second spelling of the same bytes, with a spare bit set, would make a second document that verifies."""
+    if not isinstance(value, str) or BASE64.fullmatch(value) is None:
+        return None
     try:
-        return ed25519_verify(key, statement.encode("utf-8"), signature)
+        data = base64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+    if len(data) != length or base64.b64encode(data).decode("ascii") != value:
+        return None
+    return data
+
+
+def read_document(value: object) -> "tuple[bytes, bytes] | None":
+    """The two signatures of a signature document of the signer pair, as knight.signer writes it: a JSON object of
+    exactly `format`, the whole number 2, and `ed25519` and `mldsa65`, each signature in its one base64 spelling at its
+    length. None for anything else, a format 1 document of the ed25519 key alone among them."""
+    if not isinstance(value, dict) or tuple(sorted(value)) != DOCUMENT_KEYS:
+        return None
+    if type(value["format"]) is not int or value["format"] != DOCUMENT_FORMAT:
+        return None
+    ed, ml = _base64_of(value["ed25519"], ED25519_SIGNATURE), _base64_of(value["mldsa65"], MLDSA_SIGNATURE)
+    if ed is None or ml is None:
+        return None
+    return ed, ml
+
+
+def pair_signed(key: Pair, kind: str, data: bytes, value: object) -> bool:
+    """Whether `value` is the pair's signature document of `kind` over `data`: both halves verify over the label
+    `knight/<kind>/2`, a zero byte, the pair's binding and `data`, and the ML-DSA-65 half under that label as its
+    context, as knight.signer verifies one. The ed25519 half is checked first, as it is the faster."""
+    signatures = read_document(value)
+    if signatures is None or kind not in LABEL_KINDS:
+        return False
+    label = ("knight/%s/2" % kind).encode("ascii")
+    message = label + b"\x00" + key.binding + data
+    return ed25519_verify(key.ed25519, message, signatures[0]) and mldsa65_verify(key.mldsa65, message, signatures[1], label)
+
+
+def pair_signed_text(key: Pair, kind: str, statement: str, value: object) -> bool:
+    """`pair_signed` over the UTF-8 bytes of `statement`. Text that has no UTF-8 bytes was signed by nobody."""
+    try:
+        data = statement.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return pair_signed(key, kind, data, value)
+
+
+def history_signed(key: bytes, statement: str, signature: object) -> bool:
+    """Whether the ed25519 key `key`, the pair's ed25519 half, signed the bytes of `statement` alone, as Knight signed
+    before the pair: `signature` is 128 hexadecimal characters. Only history is held to this, a chain entry before the
+    chain's signer_pair entry when that entry says history true, and a report whose report_signed entry is one. Text
+    that has no UTF-8 bytes was signed by nobody."""
+    if not isinstance(signature, str) or HEX128.fullmatch(signature) is None:
+        return False
+    try:
+        return ed25519_verify(key, statement.encode("utf-8"), bytes.fromhex(signature))
     except UnicodeEncodeError:
         return False
 
 
+class Place:
+    """Where a chain's history ends, as Knight's audit.pair_place finds it: `at`, the number of the first entry that is
+    not history (0 when nothing is), `marker`, the number of the chain's signer_pair entry or None, and `why`, why that
+    entry does not hold, or None. When it does not hold, no signature in the chain counts, history included."""
+
+    def __init__(self, at: int, marker: "int | None", why: "str | None") -> None:
+        self.at, self.marker, self.why = at, marker, why
+
+
+def pair_place(key: Pair, entries: "list[dict[str, object]]", engagement: str) -> Place:
+    """The place of the chain's first signer_pair entry, as Knight's audit.pair_place reads it. The entry must carry the
+    operator pair's signer_pair document over a statement naming this pair and this engagement, saying true or false of
+    whether what precedes it is history, and naming the entry it follows, which must be the one just before it, by
+    number and hash. Saying true, the entries before it are history, the ed25519 half's alone; saying false, or with no
+    signer_pair entry in the chain, nothing is history, so every signature in the chain is the pair's."""
+    for entry in entries:
+        if entry.get("kind") != SIGNER_PAIR:
+            continue
+        seq, fields = seq_of(entry), data_of(entry)
+        statement = fields.get("statement")
+        if not isinstance(statement, str) or not pair_signed_text(key, SIGNER_PAIR, statement, fields.get("signature")):
+            return Place(0, seq, "it is not signed by the operator's signer pair")
+        said = said_in(statement)
+        if said is None and said_why(statement) is not None:
+            return Place(0, seq, "its statement " + LONG_STATEMENT)
+        if said is None or said.get(SIGNER_PAIR) != key.fingerprint or said.get("engagement") != engagement:
+            return Place(0, seq, "it names another signer pair or another engagement")
+        history, follows = said.get("history"), said.get("follows")
+        if type(history) is not bool:
+            return Place(0, seq, "it does not say whether what precedes it is history")
+        if not isinstance(follows, dict) or type(follows.get("seq")) is not int or not isinstance(follows.get("hash"), str):
+            return Place(0, seq, "it does not name the entry it follows")
+        if entry.get("prev") != follows["hash"] or seq != follows["seq"] + 1:
+            return Place(0, seq, "it does not follow the entry its statement names")
+        return Place(seq if history else 0, seq, None)
+    return Place(0, None, None)
+
+
 def said_in(statement: str) -> "dict[str, object] | None":
-    """A statement's text as the JSON object it is, or None when it is no one JSON object."""
+    """A statement's text as the JSON object it is, or None when it is no one JSON object. It is read by `strict_json`,
+    so the digit cap that holds for a chain line holds for a signed statement too: one with a whole number of more
+    than MAX_DIGITS digits is None here, though Knight's own verify reads it (`said_why` names that case)."""
     try:
         return strict_json(statement.encode("utf-8"), "the statement")
     except (Refused, UnicodeEncodeError):
         return None
 
 
-def check_manifest_signature(root: str, manifest: Manifest, key: "bytes | None", out: Output) -> bool:
-    """Hold the operator's statement over the manifest (decision 0047, item 4): signed by the operator's key, a bundle
-    statement by its purpose and its keys, and naming this engagement, this head and these manifest bytes. Return
-    whether all of that held."""
+# Why a signed statement `said_in` gives no object for is not read, when that is the digit cap.
+LONG_STATEMENT = "holds a whole number of more than %d digits, which this tool does not read, though Knight's own verify does" % MAX_DIGITS
+
+
+def said_why(statement: str) -> "str | None":
+    """LONG_STATEMENT when `statement` is no object to `said_in` for a whole number past the digit cap alone, so the
+    reader is told that and not that the statement names something else; None otherwise."""
+    try:
+        strict_json(statement.encode("utf-8"), "the statement")
+    except LongNumber:
+        return LONG_STATEMENT
+    except (Refused, UnicodeEncodeError):
+        return None
+    return None
+
+
+def check_manifest_signature(root: str, manifest: Manifest, key: "Pair | None", out: Output) -> bool:
+    """Hold the operator's statement over the manifest (decision 0047, item 4): signed by the operator's signer pair as
+    a bundle document, a bundle statement by its purpose and its keys, and naming this engagement, this head and these
+    manifest bytes. Return whether all of that held."""
     if key is None:
         out.say("not checked: the manifest's signature, since the operator's key did not hold")
         return False
@@ -1013,7 +1441,7 @@ def check_manifest_signature(root: str, manifest: Manifest, key: "bytes | None",
     except Refused as exc:
         out.fail(str(exc))
         return False
-    if not signed_by(key, statement, signature):
+    if not pair_signed_text(key, PLACE_SIGNER["manifest"], statement, signature):
         out.fail("the manifest's statement is not signed by the operator's key")
         return False
     said = said_in(statement)
@@ -1029,20 +1457,19 @@ def check_manifest_signature(root: str, manifest: Manifest, key: "bytes | None",
     return True
 
 
-def check_scope(manifest: Manifest, files: "dict[str, bytes]", key: "bytes | None", out: Output) -> None:
-    """Hold the scope's signature over the signed bytes, and those bytes to this engagement. The signature file holds the
-    signature alone, in base64, as Knight writes it beside a scope."""
+def check_scope(manifest: Manifest, files: "dict[str, bytes]", key: "Pair | None", out: Output) -> None:
+    """Hold the scope's signature over the signed bytes, and those bytes to this engagement. The signature file holds
+    one signature document of the signer pair, of the kind scope, as one JSON object, as Knight writes it beside a
+    scope."""
     if key is None or SCOPE_SIG not in files or SCOPE_BYTES not in files:
         out.say("not checked: the scope's signature, since %s" % ("the operator's key did not hold" if key is None else "its files are not the ones the manifest names"))
         return
     try:
-        signature = base64.b64decode(files[SCOPE_SIG].decode("ascii").strip(), validate=True)
-    except ValueError:
-        signature = b""
-    if len(signature) != 64:
-        out.fail("%s does not hold one signature in base64" % SCOPE_SIG)
+        signature = strict_json(files[SCOPE_SIG], SCOPE_SIG)
+    except Refused:
+        out.fail("%s does not hold one signature document of the signer pair" % SCOPE_SIG)
         return
-    if not ed25519_verify(key, files[SCOPE_BYTES], signature):
+    if not pair_signed(key, PLACE_SIGNER["scope"], files[SCOPE_BYTES], signature):
         out.fail("the scope's signature over %s is not the operator's key's" % SCOPE_BYTES)
         return
     try:
@@ -1168,11 +1595,43 @@ def report_index(text: str) -> "list[tuple[str, list[tuple[int, str]]]]":
     return rows
 
 
-def check_report(manifest: Manifest, files: "dict[str, bytes]", key: "bytes | None", entries: "list[dict[str, object]] | None",
+def report_from_history(key: Pair, statement: str, signature: str, entries: "list[dict[str, object]] | None", place: "Place | None",
+                        out: Output) -> bool:
+    """Whether a report's signature of the ed25519 half alone holds: the half signed the statement, and a report_signed
+    entry before the place where the chain's history ends (`pair_place`) holds that statement and that signature. A
+    report signed after that place, or in a chain whose signer_pair entry says nothing is history or that holds none,
+    is the pair's, so a signature of one half there is refused."""
+    if entries is None or place is None:
+        if entries is None:
+            out.say("not checked: the report, since its signature is the ed25519 key's alone and the chain, which says whether that is history, did not hold")
+        else:
+            out.say("not checked: the report, since its signature is the ed25519 key's alone and only the chain's signer_pair entry says whether that is "
+                    "history, which this tool reads only once the manifest's signature held")
+        return False
+    if not history_signed(key.ed25519, statement, signature):
+        out.fail("the report's statement is not signed by the operator's key")
+        return False
+    if place.why is not None:
+        out.fail("the report's signature is the ed25519 key's alone, and the chain's signer_pair entry, which says whether that is history, does not "
+                 "hold: %s" % place.why)
+        return False
+    held = [entry for entry in entries if entry.get("kind") == "report_signed" and seq_of(entry) < place.at
+            and data_of(entry).get("statement") == statement and data_of(entry).get("signature") == signature]
+    if not held:
+        out.fail("the report's signature is the ed25519 key's alone, and only a report whose report_signed entry is before a signer_pair entry that "
+                 "says history true may carry one")
+        return False
+    out.say("note: the report's signature is the ed25519 half's alone, as the report_signed entry at chain entry %d holds it from before the "
+            "chain's signer_pair entry: history, held to that half" % seq_of(held[-1]))
+    return True
+
+
+def check_report(manifest: Manifest, files: "dict[str, bytes]", key: "Pair | None", entries: "list[dict[str, object]] | None", place: "Place | None",
                  out: Output) -> "dict[str, tuple[str, ...]] | None":
     """Hold the report to its signed statement, and its header to the chain, the notes file and the signed scope bytes.
     Return the header when the statement held and the header could be read, for the checks that read the report's own
-    chain entries and its index, and None otherwise."""
+    chain entries and its index, and None otherwise. The statement is signed by the pair as a report document, or, for
+    a report signed before the pair, by the ed25519 half alone (`report_from_history`)."""
     name, sig_name = manifest.report, manifest.report + ".sig.json"
     if key is None or name not in files or sig_name not in files:
         out.say("not checked: the report, since %s" % ("the operator's key did not hold" if key is None else "its files are not the ones the manifest names"))
@@ -1182,7 +1641,10 @@ def check_report(manifest: Manifest, files: "dict[str, bytes]", key: "bytes | No
     except Refused as exc:
         out.fail(str(exc))
         return None
-    if not signed_by(key, statement, signature):
+    if isinstance(signature, str):
+        if not report_from_history(key, statement, signature, entries, place, out):
+            return None
+    elif not pair_signed_text(key, PLACE_SIGNER["report"], statement, signature):
         out.fail("the report's statement is not signed by the operator's key")
         return None
     said = said_in(statement)
@@ -1249,6 +1711,8 @@ def of_its_kind(kind: object, said: "dict[str, object]") -> bool:
     of its own to be held to."""
     if kind == "report_signed":
         return isinstance(said.get("tiers"), dict) and "kind" not in said
+    if kind == SIGNER_PAIR:
+        return all(isinstance(said.get(name), str) for name in PAIR_MARKS) and "kind" not in said
     if not isinstance(kind, str) or kind not in STATEMENT_MARKS:
         return True
     name, values = STATEMENT_MARKS[kind]
@@ -1256,40 +1720,84 @@ def of_its_kind(kind: object, said: "dict[str, object]") -> bool:
     return any(type(said.get(name)) is type(value) and said.get(name) == value for value in values)
 
 
-def check_signed_entries(manifest: Manifest, key: bytes, entries: "list[dict[str, object]]", out: Output) -> None:
+def classical(signature: object) -> bool:
+    """Whether a chain entry's signature is one of the ed25519 key alone, in either form Knight reads one: 128
+    hexadecimal characters, or a format 1 document."""
+    if isinstance(signature, str):
+        return HEX128.fullmatch(signature) is not None
+    return isinstance(signature, dict) and type(signature.get("format")) is int and signature.get("format") == 1
+
+
+def _counts(counts: "dict[str, int]") -> str:
+    return _keys(counts) if counts else ""
+
+
+def check_signed_entries(manifest: Manifest, key: Pair, entries: "list[dict[str, object]]", place: Place, out: Output) -> None:
     """Hold every chain entry that carries a signature to the operator's key and to this engagement, and every entry of a
     kind Knight always signs to carrying one, over a statement of that kind. An entry carries a signature when its data
-    holds a statement and a signature, both as text.
+    holds a statement as text and a signature, as text or as a JSON object.
+
+    `place` is where the chain's history ends (`pair_place`). From it on, every signature is the pair's document of the
+    kind Knight signs that entry kind as (ENTRY_SIGNER), and the signer_pair entry names the key file's pair. Before it,
+    which is only before a signer_pair entry that says history true, every signature is history: the ed25519 half's
+    alone, in hexadecimal, held to that half and counted apart. A pair's document before the place, or a signature of
+    one half after it, fails. A signer_pair entry that does not hold fails, and then no signature in the chain counts.
 
     The operator's key signs more than chain entries: a scope, a report's statement, a manifest's. Each is a JSON object
     that names the engagement, so without the last two checks any of them, put in the chain with its real signature,
     would pass as a resume or a close. A scope is told by its authorization, and passes as the statement of no entry.
     """
+    if place.why is not None:
+        out.fail("the signer_pair entry at chain entry %d does not hold, since %s, so no signature in the chain counts" % (place.marker or 0, place.why))
+        return
+    after = "from the chain's signer_pair entry on" if place.at else "in a chain where nothing is history"
     kinds: "dict[str, int]" = {}
+    history: "dict[str, int]" = {}
     problems: "list[str]" = []
-    # Said before the first check: a chain at its cap holds some 166,000 such entries, minutes of plain Python, and a
-    # reader should not take the lines above a still cursor for the whole answer.
+    # Said before the first check: a chain at its cap holds some 166,000 such entries, some twenty minutes of plain
+    # Python for both halves, and a reader should not take the lines above a still cursor for the whole answer.
     ahead = sum(1 for entry in entries if entry.get("kind") in ALWAYS_SIGNED
-                or isinstance(data_of(entry).get("statement"), str) and isinstance(data_of(entry).get("signature"), str))
-    out.say("note: this tool now checks the signatures of %d chain entries, a few thousandths of a second each. Until a line below says they held, it is "
-            "still at work" % ahead)
+                or isinstance(data_of(entry).get("statement"), str) and isinstance(data_of(entry).get("signature"), (str, dict)))
+    out.say("note: this tool now checks the signatures of %d chain entries, about 8 thousandths of a second each for one the signer pair signed, both "
+            "halves, and about 4 for one from before the pair. Until a line below says they held, it is still at work" % ahead)
     for entry in entries:
         kind, fields = entry.get("kind"), data_of(entry)
         statement, signature = fields.get("statement"), fields.get("signature")
-        carries = isinstance(statement, str) and isinstance(signature, str)
+        carries = isinstance(statement, str) and isinstance(signature, (str, dict))
         if kind not in ALWAYS_SIGNED and not carries:
             continue
         where = "the %s entry at chain entry %d" % (plain(kind) if isinstance(kind, str) and WORD.fullmatch(kind) else "signed", seq_of(entry))
-        if not isinstance(statement, str) or not isinstance(signature, str) or HEX128.fullmatch(signature) is None:
+        by_pair = seq_of(entry) >= place.at
+        text = statement if isinstance(statement, str) else None
+        if text is not None and by_pair and classical(signature):
+            problems.append("%s carries a signature of the ed25519 key alone, and every entry %s is signed by the signer pair" % (where, after))
+            continue
+        if text is not None and not by_pair and isinstance(signature, dict):
+            problems.append("%s carries a signature document of the signer pair, and no entry before the chain's signer_pair entry is signed by the "
+                            "pair" % where)
+            continue
+        if text is None or not (isinstance(signature, dict) if by_pair else isinstance(signature, str) and HEX128.fullmatch(signature)):
             if kind in ALWAYS_SIGNED:
                 problems.append("%s carries no signature, and every entry of that kind is signed" % where)
             else:
                 problems.append("%s carries a signature that is not the operator's key's over its statement" % where)
             continue
-        if not signed_by(key, statement, bytes.fromhex(signature)):
+        if by_pair:
+            signer = ENTRY_SIGNER.get(kind) if isinstance(kind, str) else None
+            if signer is None:
+                problems.append("%s carries a signature document of the signer pair, and this tool does not know which kind of document an entry of "
+                                "that kind is signed as" % where)
+                continue
+            verified = pair_signed_text(key, signer, text, signature)
+        else:
+            verified = history_signed(key.ed25519, text, signature)
+        if not verified:
             problems.append("%s carries a signature that is not the operator's key's over its statement" % where)
             continue
-        said = said_in(statement)
+        said = said_in(text)
+        if said is None and said_why(text) is not None:
+            problems.append("%s carries a statement that %s" % (where, LONG_STATEMENT))
+            continue
         if said is None or said.get("engagement") != manifest.engagement:
             problems.append("%s carries a statement that is no JSON object naming this engagement" % where)
             continue
@@ -1299,13 +1807,26 @@ def check_signed_entries(manifest: Manifest, key: bytes, entries: "list[dict[str
         if not of_its_kind(kind, said):
             problems.append("%s carries a statement that is not one an entry of its kind signs" % where)
             continue
-        _tally(kinds, kind, "another kind")
+        if kind == SIGNER_PAIR and said.get(SIGNER_PAIR) != key.fingerprint:
+            problems.append("%s names another signer pair than the key file holds" % where)
+            continue
+        _tally(kinds if by_pair else history, kind, "another kind")
     for line in problems[:MAX_LINES]:
         out.fail(line)
     if len(problems) > MAX_LINES:
         out.fail("and %d more chain entries whose signature did not hold" % (len(problems) - MAX_LINES))
-    if not problems:
-        out.held("the %d chain entries that carry a signature are signed by the operator's key%s" % (sum(kinds.values()), _keys(kinds)))
+    if problems:
+        return
+    if not place.at:
+        why = "its signer_pair entry at chain entry %d says so" % place.marker if place.marker is not None else "it holds no signer_pair entry"
+        out.held("the %d chain entries that carry a signature are signed by the operator's signer pair, and nothing in the chain is history, since %s%s"
+                 % (sum(kinds.values()), why, _counts(kinds)))
+        return
+    out.held("the %d chain entries that carry a signature from the signer_pair entry at chain entry %d on are signed by the operator's signer pair%s"
+             % (sum(kinds.values()), place.at, _counts(kinds)))
+    if history:
+        out.say("note: %d chain entries before the signer_pair entry carry a signature of the ed25519 half alone, from before the pair: history, which "
+                "this tool held to that half and counts apart%s" % (sum(history.values()), _keys(history)))
 
 
 def check_report_entries(manifest: Manifest, files: "dict[str, bytes]", header: "dict[str, tuple[str, ...]]", entries: "list[dict[str, object]]",
@@ -1457,8 +1978,9 @@ def check_witness(root: str, manifest: Manifest, found: "list[str]", operator: "
     verifies it and how to do that by hand, and counts the witness as a check that did not hold, with `require` or
     without it: a run over a signature nobody verified never ends in the sentence that every check held.
 
-    A witness under the operator's own key, `operator` when that key held, is none: it is one more signature by the
-    party whose word the witness is there to bound.
+    A witness under the operator's own key, `operator`, the ed25519 half of the operator's signer pair when the pair
+    held, is none: it is one more signature by the party whose word the witness is there to bound. An OpenSSH key is
+    ed25519 at most, so that half is the one a witness could be made under.
     """
     present = [path for path in WITNESS_FILES if path in found]
     if not present:
@@ -1548,12 +2070,16 @@ def check(root: str, require_witness: bool, out: Output) -> int:
     key = check_operator_key(manifest, files, out)
     signed = check_manifest_signature(root, manifest, key, out)
     entries = check_chain(manifest, files, out)
+    # Where the chain's history ends, as Knight reads it: before a signer_pair entry that says history true, and nowhere
+    # else. Reading it checks the signer_pair entry's signature, which a bundle whose manifest the operator's key did not
+    # sign is not owed, as below.
+    place = pair_place(key, entries, manifest.engagement) if key is not None and entries is not None and signed else None
     check_scope(manifest, files, key, out)
-    header = check_report(manifest, files, key, entries, out)
+    header = check_report(manifest, files, key, entries, place, out)
     # A signature check is milliseconds of plain Python and a chain at its cap holds a couple of hundred thousand, so a
     # bundle whose manifest the operator's key did not sign is not owed them: it has failed already.
-    if key is not None and entries is not None and signed:
-        check_signed_entries(manifest, key, entries, out)
+    if key is not None and entries is not None and place is not None and signed:
+        check_signed_entries(manifest, key, entries, place, out)
     else:
         out.say("not checked: the signatures in the chain, since %s did not hold"
                 % ("the operator's key" if key is None else "the chain" if entries is None else "the manifest's signature"))
@@ -1562,7 +2088,7 @@ def check(root: str, require_witness: bool, out: Output) -> int:
         check_index(manifest, files, header, entries, out)
     else:
         out.say("not checked: the report's own chain entries and its evidence index, since %s did not hold" % ("the chain" if header is not None else "the report"))
-    check_witness(root, manifest, found, key, require_witness, out)
+    check_witness(root, manifest, found, key.ed25519 if key is not None else None, require_witness, out)
     if entries is None:
         out.say("the chain does not hold, so nothing is counted from it")
     else:

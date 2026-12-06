@@ -463,7 +463,7 @@ def test_the_scope_lists_node_leaves_every_web_1_plan_byte_for_byte_as_it_was(ho
     # A knight-plan/1 plan reassembles to its pinned hash, and the lab plan to PINNED_LAB_PLAN_2.
     old = frozen()
     assert plan._assemble(old["engagement"], old["recorded"], "web-1", plan.FORMAT_1)["sha256"] == old["sha256"] == PINNED_LAB_PLAN
-    assert plan.check(old, PUB) == []
+    assert plan.check(old, PUB, history=True) == []
     scan("top100")
     monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
     assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["sha256"] == PINNED_LAB_PLAN_2
@@ -626,7 +626,7 @@ def test_the_default_set_and_a_knight_plan_1_plan_are_unchanged(home, tmp_path, 
     assert doc["rules"] == "web-1" == plan.RULES and set(doc["inputs"]["rule_modules"]) == set(WEB_1)
     assert doc["inputs"]["weights_sha256"] == plan._hash(plan.load_weights())
     assert all("hypothesis" not in c for c in doc["candidates"])
-    assert plan.check(frozen(), PUB) == []
+    assert plan.check(frozen(), PUB, history=True) == []
     assert frozen()["rules"] == "web-1"
 
 

@@ -9,6 +9,8 @@ diff when there is one. In order:
    sealed store and the audit chain.
 1. `preflight` refuses to start, before the scope is read and so before any call, in this order: when no anchor is
    installed or its admin mode is on (`Anchor.admin`, read from the root-owned anchor alone, never the environment);
+   when the public key file cannot be read as a signer pair (`pair_refusal`), since the key check finds a half of
+   the operator's pair only by the pair in it;
    when this user can read a private key Knight signs with or opens evidence with (`readable_keys`); and inside a
    GitHub Actions job, when the event is not one it runs under (ALLOWED_EVENTS) or its payload shows a fork
    (`event_refusal`).
@@ -91,6 +93,7 @@ from typing import Any
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 
 from knight import anchor, audit, authorize, binding, dispatch, failure, findings, gate, keystore, paths, profile, records, report, run as runner, sarif, schema, scope, tools, verifier
 
@@ -170,7 +173,9 @@ PRIVATE_PEM = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 # How much of each file in a folder `readable_keys` reads to find a key; a larger file is searched for a PEM header
 # alone. An operator key file is a few hundred bytes.
 KEY_HEAD_BYTES = 64 * 1024
-# The size of a raw Ed25519 private key, the bytes Ed25519PrivateKey.private_bytes gives in the Raw format.
+# The size of a raw Ed25519 private key, the bytes Ed25519PrivateKey.private_bytes gives in the Raw format, and of a
+# raw module lattice digital signature algorithm (ML-DSA) seed, ML-DSA-65, the bytes MLDSA65PrivateKey.from_seed_bytes
+# takes: one size, so a 32-byte file is tried as both.
 RAW_ED25519_BYTES = 32
 # The only events a GitHub Actions job may name in GITHUB_EVENT_NAME for knight ci to run. Every other name refuses,
 # whatever the payload: pull_request_target, issue_comment, repository_dispatch, check_run and others run in the base
@@ -202,6 +207,9 @@ def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
     It reads the anchor, the key files and the event, before the scope is read, so a refusal makes no call and writes
     nothing to the audit chain."""
     found = _anchor()
+    why = pair_refusal(public_key)
+    if why:
+        raise CiError(why)
     held = readable_keys(scope_path, public_key, found.operator_keys if found is not None else ())
     if held:
         raise CiError(held_words(held))
@@ -209,6 +217,18 @@ def preflight(scope_path: Path, public_key: Path) -> anchor.Anchor | None:
     if why:
         raise CiError(why)
     return found
+
+
+def pair_refusal(public_key: Path) -> str | None:
+    """Why the --pub file cannot be read as a signer pair, or None when it can. `readable_keys` finds
+    the raw seed of a half of the operator's pair only by the pair in this file, so `preflight` and `dry_run` refuse
+    to start without one rather than look for no half at all."""
+    try:
+        scope.read_public_pair(Path(public_key))
+    except (OSError, scope.ScopeError) as exc:
+        return (f"--pub {public_key} cannot be read as a signer pair ({exc}); knight ci finds a private half of the "
+                "operator's pair on the runner only by the pair in that file")
+    return None
 
 
 def held_words(held: list[Path]) -> str:
@@ -236,10 +256,12 @@ def _head(path: Path) -> tuple[bytes, bool] | None:
     return raw[:KEY_HEAD_BYTES], len(raw) <= KEY_HEAD_BYTES
 
 
-def _private_key(path: Path, pinned: frozenset[str]) -> bool:
+def _private_key(path: Path, pinned: frozenset[str], halves: frozenset[bytes] = frozenset()) -> bool:
     """Whether `path` holds a private key this user can read (`readable_keys`): a PEM private key header in its first
     KEY_HEAD_BYTES, or, in a file no larger, a DER private key that loads or asks for a password, an OpenSSH private key
-    that loads with no password, or 32 raw bytes that derive a public key in `pinned`.
+    that loads with no password, or 32 raw bytes that derive, as an Ed25519 key or as an ML-DSA-65 seed, a public key
+    whose raw bytes are in `halves` (each half of the operator's pair), or an Ed25519 key whose `sha256:` pin is in
+    `pinned` (an anchor written before the pair).
 
     A key is loaded here only to tell what the file holds; nothing is signed with it."""
     read = _head(path)
@@ -265,9 +287,12 @@ def _private_key(path: Path, pinned: frozenset[str]) -> bool:
         pass
     else:
         return True
-    if len(raw) == RAW_ED25519_BYTES and pinned:
+    if len(raw) == RAW_ED25519_BYTES and (pinned or halves):
         derived = Ed25519PrivateKey.from_private_bytes(raw).public_key()
-        return anchor.fingerprint(derived) in pinned
+        if derived.public_bytes_raw() in halves or anchor.fingerprint(derived) in pinned:
+            return True
+        # The same 32 bytes as the seed of an ML-DSA-65 key: a raw seed of the pair's other half.
+        return MLDSA65PrivateKey.from_seed_bytes(raw).public_key().public_bytes_raw() in halves
     return False
 
 
@@ -285,16 +310,20 @@ def readable_keys(scope_path: Path, public_key: Path, pinned: tuple[str, ...] = 
     Checked: every file directly in the scope file's folder, the public key's folder and the Knight home that holds a
     private key (`_private_key`), which finds the private half `knight scope keygen` writes beside the public key
     under any name and in any encoding: PEM, encrypted or not, DER, encrypted or not, OpenSSH, or the 32 raw bytes of an Ed25519 key
-    whose public key is one the anchor pins (`pinned`) or the one in `public_key`; the home's file custody key
+    or an ML-DSA-65 seed whose public key is a half of the pair in `public_key`, or an Ed25519 key an anchor written
+    before the pair pins (`pinned`); the home's file custody key
     encryption key (keystore.FileCustody.path), which unwraps every engagement root kept under file custody and so
     opens its evidence; and each `raw.key` of the plaintext layout before sealing (records.plaintext_raw_keys), which
     opens that layout's raw replies. A public key, a wrapped root and a writer card are no refusal: none signs, and
     none opens evidence without another key."""
     fingerprints = set(pinned)
+    halves: set[bytes] = set()
     try:
-        fingerprints.add(anchor.fingerprint_file(Path(public_key)))
-    except anchor.AnchorError:
+        pair = scope.read_public_pair(Path(public_key))
+    except (OSError, scope.ScopeError):
         pass
+    else:
+        halves.update((pair.ed25519.public_bytes_raw(), pair.mldsa65.public_bytes_raw()))
     home = paths.home()
     found: set[Path] = set()
     for folder in {Path(scope_path).parent, Path(public_key).parent, home}:
@@ -302,7 +331,7 @@ def readable_keys(scope_path: Path, public_key: Path, pinned: tuple[str, ...] = 
             entries = sorted(folder.iterdir())
         except OSError:
             continue
-        found.update(p for p in entries if _private_key(p, frozenset(fingerprints)))
+        found.update(p for p in entries if _private_key(p, frozenset(fingerprints), frozenset(halves)))
     kek = keystore.FileCustody.path()
     if _readable(kek):
         found.add(kek)
@@ -863,9 +892,10 @@ def dry_run(scope_path: Path, public_key: Path, calls_path: Path, *, run_id: str
     """knight ci --dry-run: what `run` checks of the scope and the calls file, and the calls the diff leaves in, with
     no key made, no call run and no SARIF file, report model or record written. Raises CiError on any refusal.
 
-    First, as `preflight` refuses, it refuses an anchor that is missing, cannot be trusted or has admin mode on, and a
-    GitHub Actions event `event_refusal` refuses, in the words `run` gives, so a dry run in a job knight ci would not
-    start in exits 1 as knight ci does. `readable_keys` is asked between those two, as `preflight` asks it, and the
+    First, as `preflight` refuses, it refuses an anchor that is missing, cannot be trusted or has admin mode on, a
+    public key file that cannot be read as a signer pair (`pair_refusal`), and a GitHub Actions event `event_refusal`
+    refuses, in the words `run` gives, so a dry run in a job knight ci would not start in exits 1 as knight ci does.
+    `readable_keys` is asked between the last two, as `preflight` asks it, and the
     keys it finds are returned (`Dry.held`) for one notice line, never a refusal, so the dry run also serves on an
     operator's own machine, which holds the key the scope is signed with, while a pipeline that runs it as its
     preflight is told where knight ci would refuse. A key file is read only to tell what it holds; the dry run signs
@@ -879,6 +909,9 @@ def dry_run(scope_path: Path, public_key: Path, calls_path: Path, *, run_id: str
         found = _anchor()
     except anchor.AnchorError as exc:
         raise CiError(NO_ANCHOR) from exc
+    why = pair_refusal(public_key)
+    if why:
+        raise CiError(why)
     held = readable_keys(scope_path, public_key, found.operator_keys if found is not None else ())
     why = event_refusal(os.environ)
     if why:

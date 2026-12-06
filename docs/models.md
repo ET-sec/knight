@@ -39,6 +39,8 @@ Most parsing in Knight is plain code. The parser model covers tool output that h
 
 The reader and parser see hostile text by design. Keep them local where you can: a local model keeps target data on your machine, and the schema limits what an injected instruction can carry out.
 
+A tool's own model, such as PyRIT's attacker, is none of these roles: it reaches the one local model `[model_pipe]` names through the model pipe (`src/knight/modelpipe.py`). Every call Knight makes is at temperature 0 with no seed but a PyRIT call whose signed `temperature` input is above 0: that call is asked at its temperature, in tenths, with one seed Knight draws for the call and records in each of its model call entries ([docs/tools/ai.md](tools/ai.md#pyrit)). The advisor stays at temperature 0.
+
 ## Hosted providers
 
 ### What the usage policies say

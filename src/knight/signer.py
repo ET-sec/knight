@@ -12,11 +12,11 @@ Two functions verify, and neither picks its policy from the key it is handed. `v
 else: the document is format 2 and both halves verify. A document missing either half, or with either half failing,
 is refused, an ML-DSA half alone is refused always, and a format 1 signature, Ed25519 alone, is refused for the pair,
 so the post-quantum half cannot be stripped. `verify_classical` takes a bare Ed25519 key and a format 1 document,
-`{"format": 1, "ed25519": <base64>}` over the bare bytes as Knight signs today, and only while the allowance register
+`{"format": 1, "ed25519": <base64>}` over the bare bytes as Knight signed before the pair, and only while the register
 holds its row (CLASSICAL_ALLOWANCE): removing the row closes that door. A grep for verify_classical lists every place
 that still takes Ed25519 alone.
 
-This module loads no key from a file: every operator key is loaded in scope._private_key or scope._public_key, where
+This module loads no key from a file: every operator key is loaded in scope.private_pair or scope.public_pair, where
 the anchor checks it (tests/test_anchor.py). Callers hand it loaded keys. It writes no file either: `pems` returns
 the four PEM texts for the caller that writes the key files.
 """
@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +58,12 @@ KINDS = frozenset(
         "reject",
         "report",
         "continue",
+        # The chain entry that marks where an engagement's history signed by Ed25519 alone ends and the pair
+        # begins.
+        "signer_pair",
+        # The operator's statement over a bundle's manifest (decision 0047, item 4), which the stand-alone
+        # checker verifies under this label.
+        "bundle",
     }
 )
 # The exact byte lengths of each half's signature, and the exact length of its base64 text, checked before decoding.
@@ -62,6 +71,8 @@ LENGTHS = {ED25519: 64, MLDSA65: 3309}
 TEXT_LENGTHS = {ED25519: 88, MLDSA65: 4412}
 # The allowance register's row for format 1, Ed25519 alone (src/knight/allowances.py).
 CLASSICAL_ALLOWANCE = "t1-23-signer-format-1"
+# An Ed25519 signature as the chain stored it before the pair: 64 bytes, as 128 lowercase hex digits.
+_HEX_SIGNATURE = re.compile(r"[0-9a-f]{128}")
 _FIELDS = {FORMAT_CLASSICAL: frozenset({"format", ED25519}), FORMAT_PAIR: frozenset({"format", ED25519, MLDSA65})}
 
 
@@ -246,6 +257,60 @@ def verify(kind: str, data: bytes, document: object, key: PublicPair) -> None:
         _mldsa65_verify(key.mldsa65, ml_signature, message, context)
     except InvalidSignature as exc:
         raise SignerError(f"the mldsa65 half does not verify as a {kind} signature for this key") from exc
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise SignerError("a JSON object holds one name twice")
+    return dict(pairs)
+
+
+def _no_constant(name: str) -> Any:
+    raise SignerError(f"JSON holds {name}, which is no number")
+
+
+def _finite(text: str) -> float:
+    """A JSON number with a fraction or an exponent, refused when it is past a float's range, as 1e999 is: it would
+    read as an infinity, which the words NaN and Infinity are refused for."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise SignerError("JSON holds a number that is not finite")
+    return value
+
+
+def loads(text: str | bytes) -> Any:
+    """The one strict JSON reader for what carries a signature document (condition 3): a name twice in one object,
+    NaN or an infinity, written as a word or as a number past a float's range, and anything after the value but white
+    space are refused with SignerError, as is text that is not JSON or nests past the interpreter's depth."""
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant, parse_float=_finite)
+    except SignerError:
+        raise
+    except (ValueError, RecursionError) as exc:  # json.JSONDecodeError and UnicodeDecodeError are ValueErrors
+        raise SignerError("the text is not one JSON value") from exc
+
+
+def parse_document(text: str | bytes) -> dict[str, Any]:
+    """A stored signature document read by `loads`: a mapping, or SignerError. What it holds is checked by `verify`."""
+    found = loads(text)
+    if not isinstance(found, dict):
+        raise SignerError("a signature document is a JSON object")
+    return found
+
+
+def dumps(document: dict[str, Any]) -> str:
+    """A signature document as one line of compact JSON with sorted names, the form a `.sig` file holds."""
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
+def classical_document(stored: object) -> dict[str, Any]:
+    """The format 1 document for an Ed25519 signature stored before the pair as 128 lowercase hex digits, as the chain
+    holds it: the reader wraps the stored bytes itself, so the stored value never names its own format (condition 2).
+    Anything else is refused."""
+    if not isinstance(stored, str) or not _HEX_SIGNATURE.fullmatch(stored):
+        raise SignerError("a signature stored before the pair is 128 lowercase hex digits")
+    return {"format": FORMAT_CLASSICAL, ED25519: _encode(bytes.fromhex(stored))}
 
 
 def verify_classical(kind: str, data: bytes, document: object, key: Ed25519PublicKey) -> None:

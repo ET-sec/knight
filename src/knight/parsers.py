@@ -123,6 +123,7 @@ from knight.parse import (
     MCP_FUZZ_WORDS,
     PARSERS,
     PYRIT_ATTACKS,
+    PYRIT_BRANCHES,
     PYRIT_MARKERS,
     PYRIT_OUTCOMES,
     PYRIT_ROLES,
@@ -571,6 +572,8 @@ FIELDS["canary_plant_v1"] = {
 FIELDS["pyrit_attack_v1"] = {
     "record": _text(max(len(word) for word in PYRIT_ATTACKS)),
     "state": _text(max(len(word) for word in PYRIT_OUTCOMES)),
+    # A record an older Knight stored holds none, and was its run's one conversation, the result's.
+    "branch": _text(max(len(word) for word in PYRIT_BRANCHES)),
     "conversation_sha256": _SHA256,
     "objective_sha256": _SHA256,
     "turn_hashes": _list(

@@ -764,8 +764,10 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
 
 
 # plant_ref: canary-plant's remove names its plant by a call id and takes no default.
+# objective_ref and word_set since PyRIT took more than one profile: each PyRIT profile names its objective by id with
+# no default, and the suggest profile's techniques are a word set with no default, so pyrit is a split tool here.
 SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
-          "plant_ref": "0" * 32}
+          "plant_ref": "0" * 32, "objective_ref": "lab-objective"}
 
 
 def _required(p) -> dict:
@@ -774,7 +776,8 @@ def _required(p) -> dict:
     for name, spec in p.data["inputs"].items():
         if "default" in spec:
             continue
-        out[name] = spec["min"] if spec["type"] == "int" else spec["values"][0] if spec["type"] == "enum" else SAMPLE[spec["type"]]
+        out[name] = (spec["min"] if spec["type"] == "int" else spec["values"][0] if spec["type"] == "enum"
+                     else spec["values"][:1] if spec["type"] == "word_set" else SAMPLE[spec["type"]])
     return out
 
 

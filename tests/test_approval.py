@@ -4,10 +4,11 @@ import shutil
 from datetime import timedelta
 from pathlib import Path
 
+import pairfix
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, profile, run, scope
+from knight import approval, audit, binding, cli, passkey, profile, run, scope
 from knight.gate import repo_root
 from test_binding import read_from
 
@@ -49,15 +50,26 @@ def test_an_over_deep_approval_file_is_an_approval_error(tmp_path):
 
 
 def test_a_parser_that_recurses_too_deep_is_an_approval_error(tmp_path, monkeypatch):
-    # The same refusal whichever interpreter runs the suite: a RecursionError from the parser is refused as unreadable.
+    # The same refusal whichever interpreter runs the suite: a RecursionError from the parser is refused as unreadable,
+    # in signer.loads' words.
     path = tmp_path / "approval.json"
     path.write_text("{}", encoding="utf-8")
 
-    def recurse(text):
+    def recurse(text, **kwargs):
         raise RecursionError("maximum recursion depth exceeded")
 
     monkeypatch.setattr(approval.json, "loads", recurse)
-    with pytest.raises(approval.ApprovalError, match=f"cannot read approval {path}: maximum recursion depth exceeded"):
+    with pytest.raises(approval.ApprovalError, match=f"cannot read approval {path}: the text is not one JSON value"):
+        approval.load_json(path, "approval")
+
+
+def test_an_approval_that_holds_one_name_twice_is_an_approval_error(tmp_path):
+    # Failing before the fix: load_json parsed with json.loads, which keeps the last of two values for one name,
+    # so an approval holding "args_sha256" twice was read as the second; another reader may take the first. It is read
+    # as signer.loads reads a signature, a name twice refused.
+    path = tmp_path / "approval.json"
+    path.write_text('{"args_sha256": "a", "args_sha256": "b"}', encoding="utf-8")
+    with pytest.raises(approval.ApprovalError, match=f"cannot read approval {path}: a JSON object holds one name twice"):
         approval.load_json(path, "approval")
 
 
@@ -70,7 +82,7 @@ def test_an_over_deep_object_is_refused_at_the_cap_before_the_parser_reads_it(tm
 
     path = tmp_path / "call.json"
     path.write_text('{"a": ' + "[" * (records.MAX_JSON_DEPTH + 1) + "]" * (records.MAX_JSON_DEPTH + 1) + "}", encoding="utf-8")
-    monkeypatch.setattr(approval.json, "loads", lambda text: {"a": []})
+    monkeypatch.setattr(approval.json, "loads", lambda text, **kwargs: {"a": []})
     with pytest.raises(approval.ApprovalError, match=f"cannot read call {path}: JSON nests deeper than {records.MAX_JSON_DEPTH} levels"):
         approval.load_json(path, "call")
     # A file at the cap is read.
@@ -140,6 +152,34 @@ def test_missing_or_garbled_signature_is_refused(signed, keys, value):
         approval.verify(signed, CALL, "operator-1", keys[1])
 
 
+def test_an_approval_holds_the_pairs_format_2_document(signed, keys):
+    # Car W2: failing before, the approval held the Ed25519 half's signature in base64.
+    from knight import signer
+
+    assert isinstance(signed["signature"], dict) and signed["signature"]["format"] == 2
+    signer.verify("approval", approval.canonical_bytes(signed), signed["signature"], scope.public_pair(keys[1]))
+    # The same bytes signed as another kind do not pass for an approval.
+    as_batch = signer.sign("batch", approval.canonical_bytes(signed), scope.private_pair(keys[0]))
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(dict(signed, signature=as_batch), CALL, "operator-1", keys[1])
+
+
+def test_an_approval_signed_before_the_pair_is_refused(signed, keys):
+    # What approval.sign stored before Knight signed with a pair: the Ed25519 half's signature in base64. It verifies for nothing now.
+    import base64
+
+    signed["signature"] = base64.b64encode(scope.private_pair(keys[0]).ed25519.sign(approval.canonical_bytes(signed))).decode("ascii")
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
+@pytest.mark.parametrize("forge", ["the ML-DSA half stripped", "the ML-DSA half of another pair"])
+def test_an_approval_signature_the_pair_did_not_make_whole_is_refused(signed, keys, forge):
+    signed["signature"] = pairfix.FORGED[forge]("approval", approval.canonical_bytes(signed), keys[0])
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
 def test_expired_approval_is_refused(signed, keys, monkeypatch):
     later = approval._now() + timedelta(minutes=approval.TTL_DEFAULT_MINUTES + 1)
     monkeypatch.setattr(approval, "_now", lambda: later)
@@ -152,9 +192,7 @@ def test_unparseable_expiry_is_refused(keys):
     bad = approval.sign(dict(CALL), "operator-1", keys[0])
     bad["expires"] = "tomorrow"
     bad.pop("signature")
-    bad["signature"] = approval.base64.b64encode(
-        approval._private_key(keys[0]).sign(approval.canonical_bytes(bad))
-    ).decode()
+    bad["signature"] = pairfix.pair_signed("approval", approval.canonical_bytes(bad), keys[0])
     with pytest.raises(approval.ApprovalError, match="not a UTC timestamp"):
         approval.verify(bad, CALL, "operator-1", keys[1])
 
@@ -163,9 +201,7 @@ def test_expiry_past_the_cap_is_refused_even_when_signed(keys):
     long = approval.sign(dict(CALL), "operator-1", keys[0])
     long["expires"] = (approval._now() + timedelta(hours=24)).strftime(approval.STAMP)
     long.pop("signature")
-    long["signature"] = approval.base64.b64encode(
-        approval._private_key(keys[0]).sign(approval.canonical_bytes(long))
-    ).decode()
+    long["signature"] = pairfix.pair_signed("approval", approval.canonical_bytes(long), keys[0])
     with pytest.raises(approval.ApprovalError, match="more than 30 minutes away"):
         approval.verify(long, CALL, "operator-1", keys[1])
 
@@ -174,9 +210,7 @@ def test_unsigned_nonce_missing_is_refused(keys):
     bad = approval.sign(dict(CALL), "operator-1", keys[0])
     bad.pop("nonce")
     bad.pop("signature")
-    bad["signature"] = approval.base64.b64encode(
-        approval._private_key(keys[0]).sign(approval.canonical_bytes(bad))
-    ).decode()
+    bad["signature"] = pairfix.pair_signed("approval", approval.canonical_bytes(bad), keys[0])
     with pytest.raises(approval.ApprovalError, match="no nonce"):
         approval.verify(bad, CALL, "operator-1", keys[1])
 
@@ -414,6 +448,31 @@ def test_cli_gate_check_refuses_an_approval_the_chain_records_as_spent(lab, keys
     # The ledger is new and empty: only the chain names the nonce.
     assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
     assert f"approval nonce {nonce} was already used: spent at audit chain entry {spent['seq']}" in capsys.readouterr().err
+
+
+def test_an_approval_signed_again_over_the_same_body_is_spent_by_its_nonce(lab, keys, files, tmp_path, capsys):
+    # A signature document's hash is never a replay key. The module lattice
+    # digital signature algorithm (ML-DSA) half signs at random, so the pair signs one approval's body as two documents
+    # with two digests. The spend is keyed on the nonce the signed body holds, so spending one spends the other, in the
+    # chain and in the ledger. Failing before W3 only on the record's word: the key file was recorded as ed25519.
+    call, path = files
+    first = json.loads(path.read_text())
+    second = {**first, "signature": pairfix.pair_signed("approval", approval.canonical_bytes(first), keys[0])}
+    assert first["signature"]["ed25519"] == second["signature"]["ed25519"]
+    assert first["signature"]["mldsa65"] != second["signature"]["mldsa65"]
+    verified = scope.verify(lab, keys[1])
+    signers = [passkey.check_document(doc, approval.canonical_bytes(doc), verified) for doc in (first, second)]
+    assert [s["kind"] for s in signers] == ["pair", "pair"] and signers[0]["signature_sha256"] != signers[1]["signature_sha256"]
+    audit.append("lab-001", "call_started", {"run_id": "r1"})
+    spent = audit.append("lab-001", "approval_spent", {"nonce": first["nonce"], "run_id": "r1", "signer": signers[0]})
+    path.write_text(json.dumps(second))
+    assert check(lab, keys, call, "--approval", str(path), "--ledger", str(tmp_path / "a.db")) == 2
+    assert f"approval nonce {first['nonce']} was already used: spent at audit chain entry {spent['seq']}" in capsys.readouterr().err
+    ledger = approval.Ledger(tmp_path / "b.db")
+    ledger.spend(first)
+    with pytest.raises(approval.ApprovalError, match="already used"):
+        ledger.spend(second)
+    ledger.close()
 
 
 def test_cli_gate_check_refuses_a_chain_it_cannot_decode_with_a_reason(lab, keys, files, tmp_path, capsys):

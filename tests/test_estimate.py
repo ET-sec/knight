@@ -892,7 +892,7 @@ def pipe_repo(tmp_path, toml=PIPE_ON):
     root = a_repo(tmp_path)
     data = yaml.safe_load((root / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text())
     data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2}
-    data["model_pipe"] = {"max_turns": "turns"}
+    data["model_pipe"] = {"max_turns": "turns", "requests": {"turns": 4}}
     data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
     (root / "profiles" / "ai" / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
     if toml is not None:

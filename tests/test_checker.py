@@ -60,7 +60,7 @@ ALLOWED_CHAINS = {
     "os.open", "os.read", "os.close", "os.fstat", "os.lstat", "os.scandir", "os.path.join", "os.path.isdir",
     "os.O_RDONLY", "os.O_NOFOLLOW", "os.O_NONBLOCK", "os.O_BINARY", "os.O_DIRECTORY", "os.supports_dir_fd", "os.stat",
     "sys.argv", "sys.exit", "sys.path", "sys.flags.isolated", "sys.flags.safe_path", "sys.stdout", "sys.stderr",
-    "base64.b64decode", "base64.b64encode", "hashlib.sha256", "hashlib.sha512", "json.dumps", "json.loads", "re.compile",
+    "base64.b64decode", "base64.b64encode", "hashlib.sha256", "hashlib.sha512", "hashlib.shake_128", "hashlib.shake_256", "json.dumps", "json.loads", "re.compile",
     "stat.S_ISDIR", "stat.S_ISLNK", "stat.S_ISREG", "stat.FILE_ATTRIBUTE_REPARSE_POINT",
 }
 # A name that opens with two underscores leads from any value to its class, to every class and to what Python was built
@@ -616,7 +616,7 @@ def _with(bundle: bundlefix.Bundle, **changes) -> None:
     ({"head": {"seq": 7}}, "manifest.json does not name the chain's head as a number and a SHA-256"),
     ({"head": {"seq": 7, "hash": "A" * 64}}, "manifest.json does not name the chain's head as a number and a SHA-256"),
     ({"head": {"seq": 3, "hash": "a" * 64}}, "manifest.json names a head that is not the last of its entries"),
-    ({"operator_key": "a" * 64}, "manifest.json does not name the operator key's fingerprint as sha256: and a SHA-256"),
+    ({"operator_key": "a" * 64}, "manifest.json does not name the operator's signer pair's fingerprint as pair-sha256: and a SHA-256"),
     ({"report": "report/x.txt"}, "manifest.json does not name the report as a Markdown file under report/"),
     ({"report": "notes.yaml"}, "manifest.json does not name the report as a Markdown file under report/"),
     ({"files": []}, "manifest.json does not list its files as paths with a SHA-256 each"),
@@ -653,6 +653,23 @@ def test_a_manifest_larger_than_its_cap_cannot_be_read(tmp_path):
     proc = run_checker(bundle.root)
     assert proc.returncode == 2
     assert failures(proc) == [f"not held: manifest.json is larger than the {checker.MAX_MANIFEST} bytes this tool reads of one file"]
+
+
+def test_the_strict_readers_refuse_a_number_past_a_floats_range():
+    # Failing before the fix: parse_constant sees only the words NaN, Infinity and -Infinity, so 1e999 passed
+    # strict_json and read_chain as an infinite float, and a chain line holding it with its hash worked out over the word
+    # Infinity held. A float that is not finite is refused however it is written, as Knight's reader refuses it.
+    checker = bundlefix.load_checker()
+    for raw in (b'{"entries": 1e999}', b'{"entries": -1e999}', b'{"entries": [2.5e308]}'):
+        with pytest.raises(checker.Refused, match="^manifest.json holds a number that is not finite$"):
+            checker.strict_json(raw, "manifest.json")
+    assert checker.strict_json(b'{"a": 1e308, "b": 1e-999}', "manifest.json") == {"a": 1e308, "b": 0.0}
+    whole = bundlefix.chain(bundlefix.STEPS)
+    # Linked and hashed again over the infinite value, so the line holds but for the number.
+    rows = bundlefix.chain_bytes(bundlefix.relink([whole[0], {**whole[1], "data": {**whole[1]["data"], "n": float("inf")}}])).decode().splitlines(keepends=True)
+    assert "Infinity" in rows[1] and len(checker.read_chain(rows[0].encode())) == 1
+    with pytest.raises(checker.Refused, match="^line 2 of the chain holds a number that is not finite$"):
+        checker.read_chain("".join([rows[0], rows[1].replace("Infinity", "1e999")]).encode())
 
 
 def test_the_packaged_folders_hold_the_checker():
@@ -729,12 +746,16 @@ def test_the_checker_and_knights_own_verify_agree_on_every_damaged_chain(tmp_pat
         checker_says: object = len(checker.read_chain(raw))
     except checker.Refused as exc:
         checker_says = str(exc)
+    if name == "a key twice":
+        # Knight reads the chain with signer.loads and refuses a name written twice. The checker
+        # reads each line as strictly, so both refuse that line, each in its own words.
+        assert knight_says == "line 2 is not JSON" and checker_says == "line 2 of the chain writes the key 'seq' twice", (knight_says, checker_says)
+        return
     # Both accept, with the same count, or both refuse, at the same line or entry and for the same reason.
     assert isinstance(knight_says, int) == isinstance(checker_says, int), (knight_says, checker_says)
     if isinstance(knight_says, int):
         assert checker_says == knight_says
-        # A key written twice reads as its last value in Knight and here alike, so that line is the entry it was.
-        assert name in ("whole", "rewritten and linked again", "deleted last", "no last line end", "carriage returns", "empty", "a key twice"), name
+        assert name in ("whole", "rewritten and linked again", "deleted last", "no last line end", "carriage returns", "empty"), name
     else:
         same = {
             r"line (\d+) is blank": r"line \1 of the chain is blank",
@@ -836,7 +857,7 @@ def test_refused_calls_and_refused_submissions_are_counted_apart(tmp_path):
         "What the chain records:",
         "- calls: 4 (done 2, refused 2)",
         "- refused call at entry 3: 'target 192.0.2.9 is not in scope'; 'no approval'",
-        "- refused call at entry 12: 'source crtsh is not listed in the scope'",
+        "- refused call at entry 13: 'source crtsh is not listed in the scope'",
         "- refused submissions: 1, holding 3 calls (queue_full 1)",
         "- replays: 3 (inconclusive 1, not_reproduced 1, reproduced 1)",
         "- halts: 1",
@@ -1132,47 +1153,405 @@ def test_the_signature_check_answers_false_for_any_bytes_and_never_raises():
         assert checker.ed25519_verify(public, message, signature) is False
 
 
+# --- the post-quantum signature check, against the cryptography library ------
+
+# The module lattice digital signature algorithm (ML-DSA) of Federal Information Processing Standard (FIPS) 204, at
+# its 65 level, checked against the cryptography library and against the National Institute of Standards and
+# Technology's (NIST) own values.
+
+# Labels as Knight's signer pair writes them (src/knight/signer.py `label`): the ML-DSA half's context.
+MLDSA_LABELS = [b"knight/%s/2" % kind for kind in (b"scope", b"report", b"resume", b"close")]
+
+
+def _mldsa_key(n: int):
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+
+    return MLDSA65PrivateKey.from_seed_bytes(hashlib.sha256(b"mldsa %d" % n).digest())
+
+
+def _mldsa_library_takes(public: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+
+    try:
+        MLDSA65PublicKey.from_public_bytes(public).verify(signature, message, context=context)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+# NIST's own ML-DSA-65 signature verification values, cut by scripts/acvp_fixture.py from NIST's ACVP file at a pinned
+# commit: the one group Knight's signer pair matches (external interface, pure, no external mu).
+ACVP = Path(__file__).resolve().parent / "fixtures" / "checker" / "acvp-mldsa65-sigver.json"
+ACVP_VALID = "valid signature and message - signature should verify successfully"
+
+
+def _acvp_script():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("acvp_fixture", Path(__file__).resolve().parents[1] / "scripts" / "acvp_fixture.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_checker_and_the_library_give_nists_answer_to_every_ml_dsa_65_sigver_case():
+    fixture = json.loads(ACVP.read_text(encoding="utf-8"))
+    script = _acvp_script()
+    assert (fixture["commit"], fixture["sha256"]) == (script.COMMIT, script.SHA256)
+    assert {key: fixture[key] for key in script.GROUP} == script.GROUP
+    checker = bundlefix.load_checker()
+    reasons: dict[str, int] = {}
+    for case in fixture["tests"]:
+        public, message, context, signature = (bytes.fromhex(case[field]) for field in ("pk", "message", "context", "signature"))
+        assert checker.mldsa65_verify(public, message, signature, context) is case["testPassed"], case["tcId"]
+        assert _mldsa_library_takes(public, message, signature, context) is case["testPassed"], case["tcId"]
+        assert case["testPassed"] is (case["reason"] == ACVP_VALID), case["tcId"]
+        reasons[case["reason"]] = reasons.get(case["reason"], 0) + 1
+    # Every way NIST damages a case is here, three times each, so a fixture cut down to the cases that verify fails.
+    assert reasons == {ACVP_VALID: 3, "modified message": 3, "modified signature - commitment": 3, "modified signature - z": 3,
+                       "modified signature - hint": 3}
+
+
+def test_the_acvp_script_keeps_the_one_group_and_its_fields_and_refuses_another_file(tmp_path, capsys):
+    script = _acvp_script()
+    case = {"tcId": 7, "testPassed": True, "deferred": False, "pk": "AB", "sk": "SECRET", "message": "", "context": "", "hashAlg": "none",
+            "signature": "CD", "reason": ACVP_VALID}
+    other = {**script.GROUP, "tgId": 4, "preHash": "preHash", "tests": [case]}
+    doc = {"algorithm": "ML-DSA", "mode": "sigVer", "revision": "FIPS204", "testGroups": [other, {**script.GROUP, "tgId": 3, "tests": [case]}]}
+    cut = script.cut(doc, "f" * 64)
+    assert cut["tgId"] == 3 and cut["tests"] == [{field: case[field] for field in script.FIELDS}] and "SECRET" not in json.dumps(cut)
+    with pytest.raises(script.CutError):
+        script.cut({**doc, "testGroups": [other]}, "f" * 64)
+    with pytest.raises(script.CutError):
+        script.cut({**doc, "revision": "FIPS204-draft"}, "f" * 64)
+    saved = tmp_path / "internalProjection.json"
+    saved.write_text(json.dumps(doc), encoding="utf-8")
+    assert script.main(["acvp_fixture.py", str(saved)]) == 1
+    assert script.SHA256 in capsys.readouterr().err
+
+
+def test_the_checker_verifies_ml_dsa_65_signatures_the_cryptography_library_makes():
+    checker = bundlefix.load_checker()
+    for n, message in enumerate([b"", b"x", bytes(range(256)) * 13, b"m" * 65536]):
+        key = _mldsa_key(n)
+        public = key.public_key().public_bytes_raw()
+        for context in [b"", b"\xff" * 255, *MLDSA_LABELS]:
+            signature = key.sign(message, context=context)
+            assert checker.mldsa65_verify(public, message, signature, context) is True, (n, context)
+            assert checker.mldsa65_verify(public, message + b"x", signature, context) is False, (n, context)
+
+
+# Where the parts of an ML-DSA-65 signature lie: the 48 byte commitment hash, z (five polynomials of 20 bit numbers),
+# then the hint (55 index bytes and six running counts).
+MLDSA_Z = 48
+MLDSA_HINT = 48 + 5 * 640
+MLDSA_BOUND = (1 << 19) - 196
+
+
+def _hints(signature: bytes) -> list[list[int]]:
+    """The hint's indices, polynomial by polynomial, read here without the checker."""
+    data, out, at = signature[MLDSA_HINT:], [], 0
+    for end in data[55:]:
+        out.append(list(data[at:end]))
+        at = end
+    return out
+
+
+def _with_hints(signature: bytes, hints: list[list[int]], spare: bytes = b"") -> bytes:
+    """`signature` with its hint written again from `hints`, the unused index bytes taken from `spare`, then zeros."""
+    flat = [index for poly in hints for index in poly]
+    counts, total = [], 0
+    for poly in hints:
+        total += len(poly)
+        counts.append(total)
+    unused = (spare + bytes(55))[:55 - len(flat)]
+    return signature[:MLDSA_HINT] + bytes(flat) + unused + bytes(counts)
+
+
+def _signed_with_room(n: int, context: bytes) -> tuple[bytes, bytes, bytes]:
+    """A key, a message and a signature whose hint has room for one more index and holds two in one polynomial."""
+    key = _mldsa_key(n)
+    for m in range(200):
+        message = b"room %d" % m
+        signature = key.sign(message, context=context)
+        if 0 < signature[-1] < 55 and any(len(poly) > 1 for poly in _hints(signature)):
+            return key.public_key().public_bytes_raw(), message, signature
+    raise AssertionError("no signature with room in its hint")
+
+
+def test_the_checker_and_the_library_agree_on_damaged_ml_dsa_65_signatures():
+    checker = bundlefix.load_checker()
+
+    def both(public: bytes, message: bytes, signature: bytes, context: bytes) -> bool:
+        ours, theirs = checker.mldsa65_verify(public, message, signature, context), _mldsa_library_takes(public, message, signature, context)
+        assert ours is theirs, (public.hex()[:16], message, context, ours, theirs)
+        return ours
+
+    for n in range(2):
+        key, context = _mldsa_key(100 + n), MLDSA_LABELS[n]
+        public, message = key.public_key().public_bytes_raw(), b"a damaged message %d" % n
+        signature = key.sign(message, context=context)
+        assert both(public, message, signature, context) is True
+        # One flipped bit: every bit of the hint, a spread of the commitment hash, of z, of the key, of the message and
+        # of the context. A flip in the hint may leave another hint that still decodes; both must then say the same.
+        for bit in range(MLDSA_HINT * 8, 3309 * 8):
+            both(public, message, _flip(signature, bit), context)
+        for bit in range(0, MLDSA_Z * 8, 7 + n):
+            assert both(public, message, _flip(signature, bit), context) is False
+        for bit in range(MLDSA_Z * 8, MLDSA_HINT * 8, 211 + n):
+            assert both(public, message, _flip(signature, bit), context) is False
+        for bit in range(0, 1952 * 8, 499 + n):
+            assert both(_flip(public, bit), message, signature, context) is False
+        for bit in range(0, len(message) * 8, 13):
+            assert both(public, _flip(message, bit), signature, context) is False
+        for bit in range(0, len(context) * 8, 11):
+            assert both(public, message, signature, _flip(context, bit)) is False
+        # The context and the message swapped, no context, another context, another key and another key's signature.
+        assert both(public, context, signature, message) is False
+        assert both(public, message, signature, b"") is False
+        assert both(public, message, signature, MLDSA_LABELS[2]) is False
+        other = _mldsa_key(200 + n)
+        assert both(other.public_key().public_bytes_raw(), message, signature, context) is False
+        assert both(public, message, other.sign(message, context=context), context) is False
+
+
+def test_a_hint_written_a_second_way_never_verifies_though_it_says_the_same():
+    # Each of these decodes to the very hint the signature holds, so its commitment hash still matches: only the rules
+    # of FIPS 204's algorithm 21 keep a signature from having a second spelling that verifies.
+    checker = bundlefix.load_checker()
+    context = MLDSA_LABELS[0]
+    public, message, signature = _signed_with_room(7, context)
+    assert checker.mldsa65_verify(public, message, signature, context) is True
+    hints = _hints(signature)
+    assert _with_hints(signature, hints) == signature
+    full = next(i for i, poly in enumerate(hints) if poly)
+    twice = [poly + poly[-1:] if i == full else poly for i, poly in enumerate(hints)]
+    # The same index twice in one polynomial, a nonzero unused index byte, and the indices of one polynomial out of order.
+    damaged = [_with_hints(signature, twice), _with_hints(signature, hints, spare=b"\x01")]
+    many = next(i for i, poly in enumerate(hints) if len(poly) > 1)
+    damaged.append(_with_hints(signature, [poly[::-1] if i == many else poly for i, poly in enumerate(hints)]))
+    for bent in damaged:
+        assert len(bent) == len(signature) and bent != signature
+        assert checker.mldsa65_verify(public, message, bent, context) is False
+        assert _mldsa_library_takes(public, message, bent, context) is False
+
+
+def test_a_hint_count_lower_than_the_one_before_is_no_hint_though_it_would_say_the_same():
+    # A polynomial with no hint has the count of the one before it. Written lower, its
+    # read takes no index and the next polynomial starts where it would have, so the hint said is the very one signed:
+    # only the rule that a count is no less than the one before refuses this second spelling.
+    checker = bundlefix.load_checker()
+    key = _mldsa_key(12)
+    public = key.public_key().public_bytes_raw()
+    for m in range(500):
+        message = b"empty %d" % m
+        signature = key.sign(message, context=b"")
+        counts = signature[-6:]
+        empty = next((i for i in range(1, 6) if counts[i] == counts[i - 1] > 0), None)
+        if empty is not None:
+            break
+    else:
+        raise AssertionError("no signature with an empty polynomial after a full one")
+    assert checker.mldsa65_verify(public, message, signature, b"") is True
+    bent = signature[:-6 + empty] + b"\x00" + signature[len(signature) - 6 + empty + 1:]
+    assert len(bent) == len(signature) and bent != signature
+    assert checker.unpack_hint(bent[MLDSA_HINT:]) is None
+    assert checker.mldsa65_verify(public, message, bent, b"") is False and not _mldsa_library_takes(public, message, bent, b"")
+
+
+def test_an_ml_dsa_65_verify_of_anything_but_bytes_answers_false_and_never_raises():
+    # The per-key store is a dict, so a key it cannot hash raised before this check.
+    checker = bundlefix.load_checker()
+    key = _mldsa_key(11)
+    public, message = key.public_key().public_bytes_raw(), b"of another type"
+    signature = key.sign(message, context=b"")
+    assert checker.mldsa65_verify(public, message, signature, b"") is True
+    for args in ((bytearray(public), message, signature, b""), (public, bytearray(message), signature, b""), (public, message, bytearray(signature), b""),
+                 (public, message, signature, bytearray()), (memoryview(public), message, signature, b""), (public, message.decode(), signature, b""),
+                 (public, message, signature, ""), (None, message, signature, b"")):
+        assert checker.mldsa65_verify(*args) is False
+
+
+@pytest.mark.parametrize("last", [56, 61, 200, 255])
+def test_a_hint_count_past_55_is_no_hint_and_never_raises(last):
+    checker = bundlefix.load_checker()
+    public, message, signature = _signed_with_room(8, b"")
+    bent = signature[:-1] + bytes((last,))
+    assert checker.unpack_hint(bent[MLDSA_HINT:]) is None
+    assert checker.mldsa65_verify(public, message, bent, b"") is False and not _mldsa_library_takes(public, message, bent, b"")
+    # A hint that uses all 55 index bytes with counts that strictly increase, so read on past the last count, the count
+    # bytes themselves pass as increasing indices: only the cap of 55 stops the read before the end of the bytes.
+    full = bytes(range(50)) + bytes(5) + bytes((50, 51, 52, 53, 54, 55))
+    assert checker.unpack_hint(full) is not None
+    assert checker.unpack_hint(full[:-1] + bytes((last,))) is None
+
+
+@pytest.mark.parametrize(
+    ("hint", "r", "high"),
+    [(0, "gamma2", 0), (0, "gamma2 + 1", 1), (1, "2 * gamma2", 0), (1, "0", 15), (0, "q - 1", 0), (1, "q - 1", 15)],
+)
+def test_use_hint_gives_the_high_bits_at_each_rounding_edge(hint, r, high):
+    # FIPS 204 algorithms 36 and 40 at the rounding edges an honest signer rarely meets: r0
+    # equal to gamma2 stays low, one past it rounds up; with the hint set, r0 equal to 0 moves down, wrapping 0 to 15;
+    # q - 1 is the one number whose high bits are 0 with r0 of minus 1. Each comparison made strict or loose fails here.
+    checker = bundlefix.load_checker()
+    named = {"gamma2": checker.MLDSA_GAMMA2, "q": checker.MLDSA_Q}
+    value = {"gamma2": named["gamma2"], "gamma2 + 1": named["gamma2"] + 1, "2 * gamma2": 2 * named["gamma2"], "0": 0,
+             "q - 1": named["q"] - 1}[r]
+    assert checker.use_hint(hint, value) == high
+
+
+@pytest.mark.parametrize(("poly", "coefficient"), [(0, 0), (2, 131), (4, 255)])
+def test_z_is_held_under_its_bound_before_anything_is_worked_out_from_the_key(monkeypatch, poly, coefficient):
+    # A coefficient of z at the bound is refused before the key is read, and one just under it reaches the key: a bound
+    # checked one place off, or not at all, fails here, though the commitment hash alone would refuse both. The first,
+    # a middle and the last polynomial, at the first, a middle and the last coefficient, so
+    # a bound checked on the first polynomial or the first coefficient alone fails too.
+    checker = bundlefix.load_checker()
+    key = _mldsa_key(9)
+    public, message = key.public_key().public_bytes_raw(), b"z at its bound"
+    signature = key.sign(message, context=b"")
+
+    class Reached(Exception):
+        pass
+
+    def reached(_public):
+        raise Reached
+
+    monkeypatch.setattr(checker, "mldsa_key_parts", reached)
+    for value, refused in ((MLDSA_BOUND, True), (-MLDSA_BOUND, True), (MLDSA_BOUND - 1, False), (1 - MLDSA_BOUND, False), (1 << 19, True)):
+        start, shift = MLDSA_Z + 640 * poly, 20 * coefficient
+        z = int.from_bytes(signature[start:start + 640], "little")
+        # The coefficient, stored as 2**19 minus its value in 20 bits.
+        z = z & ~(((1 << 20) - 1) << shift) | (((1 << 19) - value) << shift)
+        bent = signature[:start] + z.to_bytes(640, "little") + signature[start + 640:]
+        if refused:
+            assert checker.mldsa65_verify(public, message, bent, b"") is False, value
+        else:
+            with pytest.raises(Reached):
+                checker.mldsa65_verify(public, message, bent, b"")
+
+
+def test_an_ml_dsa_65_key_signature_or_context_of_another_length_never_verifies_and_never_raises(monkeypatch):
+    import random
+
+    checker = bundlefix.load_checker()
+    key = _mldsa_key(10)
+    public, message = key.public_key().public_bytes_raw(), b"lengths"
+    signature = key.sign(message, context=b"")
+    assert checker.mldsa65_verify(public, message, signature, b"") is True
+    # A zero byte after the hint would leave the hint, and so the signature, as it was if the length were not checked.
+    assert checker.mldsa65_verify(public, message, signature + b"\x00", b"") is False
+    assert checker.mldsa65_verify(public, message, signature[:-1], b"") is False
+    assert checker.mldsa65_verify(public + b"\x00", message, signature, b"") is False
+    assert checker.mldsa65_verify(public[:-1], message, signature, b"") is False
+    assert checker.mldsa65_verify(b"", message, b"", b"") is False
+    long_context = key.sign(message, context=b"c" * 255)
+    assert checker.mldsa65_verify(public, message, long_context, b"c" * 255) is True
+    assert checker.mldsa65_verify(public, message, long_context, b"c" * 256) is False
+    rng = random.Random(204)
+    for _ in range(50):
+        noise = rng.randbytes(3309)
+        assert checker.mldsa65_verify(public, message, noise, b"") is _mldsa_library_takes(public, message, noise, b"") is False
+    # A key of another length is never handed to the arithmetic: the hash of the whole key
+    # would refuse it at the last step anyway, so the check is held by making the key's parts unreachable.
+
+    def reached(_public):
+        raise AssertionError("a key of another length reached mldsa_key_parts")
+
+    monkeypatch.setattr(checker, "mldsa_key_parts", reached)
+    for other in (public + b"\x00", public[:-1]):
+        assert checker.mldsa65_verify(other, message, signature, b"") is False
+
+
+def test_one_ml_dsa_65_verify_is_timed_and_the_keys_matrix_is_worked_out_once_per_key(capsys):
+    # The cost a client pays per signature, printed for the plan's time estimate. What depends on the key
+    # alone, the matrix above all, is worked out at the first verify under a key and kept for the next. That is held by
+    # counting the matrix's expansions, never by the clock: under a loaded whole suite a cached verify can time slower
+    # than the first.
+    import time
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    checker = bundlefix.load_checker()
+    key, message, context = _mldsa_key(957), b"a statement over a manifest " * 8, MLDSA_LABELS[1]
+    public, signature = key.public_key().public_bytes_raw(), key.sign(message, context=context)
+    other = _mldsa_key(958)
+    other_public, other_signature = other.public_key().public_bytes_raw(), other.sign(message, context=context)
+    expanded = []
+    expand = checker.expand_matrix
+
+    def counted(rho: bytes):
+        expanded.append(rho)
+        return expand(rho)
+
+    checker.expand_matrix = counted
+
+    def timed(check) -> float:
+        started = time.perf_counter()
+        assert check() is True
+        return time.perf_counter() - started
+
+    first = timed(lambda: checker.mldsa65_verify(public, message, signature, context))
+    then = sorted(timed(lambda: checker.mldsa65_verify(public, message, signature, context)) for _ in range(21))[10]
+    assert expanded == [public[:32]]
+    # The cache holds one key: another key is expanded, and the first key again after it.
+    assert checker.mldsa65_verify(other_public, message, other_signature, context) is True
+    assert checker.mldsa65_verify(public, message, signature, context) is True
+    assert expanded == [public[:32], other_public[:32], public[:32]]
+    # The cache is keyed by the whole key: right after a True verify under `public`, a key
+    # with the same rho and another t1 refuses the same signature, so no part worked out for one key serves the other.
+    assert checker.mldsa65_verify(_flip(public, 32 * 8), message, signature, context) is False
+    ed_key = Ed25519PrivateKey.from_private_bytes(bytes(32))
+    ed_public, ed_signature = bundlefix.public_raw(ed_key), ed_key.sign(message)
+    ed = sorted(timed(lambda: checker.ed25519_verify(ed_public, message, ed_signature)) for _ in range(21))[10]
+    with capsys.disabled():
+        print(f"\nchecker verify on Python {sys.version.split()[0]}: ML-DSA-65 first under a key {first * 1000:.1f} ms, then a median of "
+              f"{then * 1000:.1f} ms; ed25519 a median of {ed * 1000:.1f} ms")
+
+
 # --- the operator's public key file -------------------------------------------------------------------------------
 
 
 def test_the_fingerprint_the_checker_prints_is_the_one_the_anchor_pins(tmp_path):
-    from cryptography.hazmat.primitives import serialization
     from knight import anchor, scope
 
-    # A key pair as `knight scope keygen` writes it.
+    # A signer pair as `knight scope keygen` writes it.
     scope.generate_key(tmp_path / "operator.key", tmp_path / "operator.pub.pem")
     pem = (tmp_path / "operator.pub.pem").read_bytes()
-    pinned = anchor.fingerprint(serialization.load_pem_public_key(pem))
+    pinned = anchor.fingerprint(scope.read_public_pair(tmp_path / "operator.pub.pem"))
     checker = bundlefix.load_checker()
-    raw, printed = checker.read_public_key(pem)
-    assert printed == pinned
-    assert raw == serialization.load_pem_public_key(pem).public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    assert checker.read_public_key(pem).fingerprint == pinned
     # The run prints it for a person to compare with the engagement letter, and holds it to the manifest.
     bundle = build(tmp_path / "bundle")
     proc = run_checker(bundle.root)
     assert proc.returncode == 0, proc.stdout
-    mine = bundlefix.fingerprint(bundlefix.OPERATOR)
-    assert anchor.fingerprint(bundlefix.OPERATOR.public_key()) == mine
+    mine = bundlefix.pair_fingerprint()
+    (tmp_path / "fixture.pub.pem").write_bytes(bundlefix.pair_pem())
+    assert anchor.fingerprint(scope.read_public_pair(tmp_path / "fixture.pub.pem")) == mine
     out = lines(proc)
-    # On a row of its own, from its first column, under its label: the place no text from a bundle can be.
+    # On a row of its own, from its first column, under its label: the place no text from a bundle can be. At 76
+    # characters it is the longest a row may be, and it is written whole.
+    assert len(mine) == checker.WIDTH + len(checker.CONTINUED)
     at = out.index("operator key fingerprint:")
     assert out[at + 1:at + 3] == [mine, "  compare it with the fingerprint in the engagement letter: nothing in this folder can say whose key it is"]
     assert bundlefix.rows(proc).count(mine) == 1
-    assert "held: public/operator.pub.pem is an ed25519 public key with the fingerprint the manifest names" in out
+    assert PAIR_HELD in out
 
 
 def test_a_key_file_with_another_fingerprint_than_the_manifest_names_fails(tmp_path):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    other = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"another key").digest())
+    other = bundlefix.Pair(Ed25519PrivateKey.from_private_bytes(hashlib.sha256(b"another key").digest()))
     bundle = build(tmp_path / "bundle")
-    bundle.files["public/operator.pub.pem"] = bundlefix.public_pem(other)
-    bundle.relist()  # the file's SHA-256 is made again; the fingerprint the manifest names is still the first key's
+    bundle.files["public/operator.pub.pem"] = bundlefix.pair_pem(other)
+    bundle.relist()  # the file's SHA-256 is made again; the fingerprint the manifest names is still the first pair's
     bundle.write()
     proc = run_checker(bundle.root)
     assert proc.returncode == 1
     assert failures(proc) == ["not held: public/operator.pub.pem holds a key with another fingerprint than the manifest names"]
-    assert bundlefix.fingerprint(other) in lines(proc)
+    assert bundlefix.pair_fingerprint(other) in lines(proc)
 
 
 def _x25519_that_reads_as_a_point():
@@ -1226,25 +1605,443 @@ def _not_ed25519_keys() -> dict[str, bytes]:
 
 
 @pytest.mark.parametrize("name", sorted(_not_ed25519_keys()))
-def test_a_key_file_that_is_not_an_ed25519_public_key_is_refused_in_fixed_words(tmp_path, name):
+def test_a_key_file_whose_first_block_is_not_an_ed25519_public_key_is_refused_in_fixed_words(tmp_path, name):
+    # Each is put where the pair's ed25519 block goes, with the pair's ML-DSA-65 block after it.
     bundle = build(tmp_path / "bundle")
-    bundle.files["public/operator.pub.pem"] = _not_ed25519_keys()[name]
+    bundle.files["public/operator.pub.pem"] = _not_ed25519_keys()[name] + bundlefix.mldsa_pem(bundlefix.OPERATOR_MLDSA)
     bundle.relist()
     bundle.write()
     proc = run_checker(bundle.root)
     assert proc.returncode == 1
-    assert failures(proc) == ["not held: public/operator.pub.pem is not one ed25519 public key in a PEM file"]
+    assert failures(proc) == [PAIR_REFUSED]
     assert not any(line.startswith("operator key fingerprint") for line in lines(proc))
     assert all(byte == 0x0A or 0x20 <= byte < 0x7F for byte in proc.stdout + proc.stderr)
 
 
 def test_a_key_file_with_other_line_ends_or_a_wrapped_body_is_the_same_key(tmp_path):
     checker = bundlefix.load_checker()
-    good = bundlefix.public_pem(bundlefix.OPERATOR)
-    want = (bundlefix.public_raw(bundlefix.OPERATOR), bundlefix.fingerprint(bundlefix.OPERATOR))
-    begin, body, end = good.split(b"\n")[:3]
-    for pem in (good, good.replace(b"\n", b"\r\n"), good.rstrip(b"\n"), good + b"\n", b"\n".join([begin, body[:30], body[30:], end, b""])):
-        assert checker.read_public_key(pem) == want
+    ed, ml = bundlefix.public_pem(bundlefix.OPERATOR), bundlefix.mldsa_pem(bundlefix.OPERATOR_MLDSA)
+    good = ed + ml
+    want = (bundlefix.public_raw(bundlefix.OPERATOR), bundlefix.OPERATOR_MLDSA.public_key().public_bytes_raw(), bundlefix.pair_fingerprint())
+    begin, body, end = ed.split(b"\n")[:3]
+    for pem in (good, good.replace(b"\n", b"\r\n"), good.rstrip(b"\n"), good + b"\n", b"\n".join([begin, body[:30], body[30:], end, b""]) + ml,
+                ed + b"\n" + ml):
+        got = checker.read_public_key(pem)
+        assert (got.ed25519, got.mldsa65, got.fingerprint) == want
+
+
+# --- the operator's signer pair: its key file, its fingerprint and its signature documents ---------------
+
+PAIR_REFUSED = "not held: public/operator.pub.pem is not the operator's signer pair in a PEM file: an ed25519 public key, then an ML-DSA-65 public key"
+PAIR_HELD = "held: public/operator.pub.pem is the operator's signer pair, an ed25519 and an ML-DSA-65 public key, with the fingerprint the manifest names"
+NOT_THE_MANIFESTS = "not held: the manifest's statement is not signed by the operator's key"
+
+
+def _sharing_the_ed25519_key() -> bundlefix.Pair:
+    """A pair with the operator's Ed25519 half and another ML-DSA-65 half: its binding, and so its fingerprint, differ."""
+    return bundlefix.Pair(bundlefix.OPERATOR, _mldsa_key(7))
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _second_spelling(text: str) -> str:
+    """The same 64 bytes in a second base64 spelling: the character before the padding carries two bits of the bytes
+    and four spare ones, and a lenient reader takes it with a spare bit set."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return text[:85] + alphabet[alphabet.index(text[85]) ^ 1] + text[86:]
+
+
+def test_the_checkers_label_table_is_the_signers_kinds():
+    from knight import signer
+
+    checker = bundlefix.load_checker()
+    assert checker.LABEL_KINDS == tuple(sorted(signer.KINDS))
+    assert "bundle" in signer.KINDS
+    # Each entry kind the checker holds to a signer kind names one of them, and so a label the signer writes.
+    assert set(checker.ENTRY_SIGNER.values()) <= set(signer.KINDS)
+    assert checker.ENTRY_SIGNER == bundlefix.SIGNER_KIND
+    assert {**checker.PLACE_SIGNER} == {"manifest": "bundle", "scope": "scope", "report": "report"}
+
+
+@pytest.mark.parametrize("name", ["the ed25519 block alone", "the ML-DSA-65 block alone", "three blocks", "the blocks the other way round",
+                                  "two ed25519 blocks", "two ML-DSA-65 blocks", "text between the blocks", "an ML-DSA-65 key one byte short",
+                                  "an ML-DSA-65 key one byte long", "an ML-DSA-44 sized key", "a private ML-DSA-65 key"])
+def test_a_key_file_that_is_not_the_pairs_two_blocks_is_refused(tmp_path, name):
+    from cryptography.hazmat.primitives import serialization
+
+    ed = bundlefix.public_pem(bundlefix.OPERATOR)
+    ml = bundlefix.mldsa_pem(bundlefix.OPERATOR_MLDSA)
+    ml_der = base64.b64decode(b"".join(ml.split(b"\n")[1:-2]))
+
+    def block(der: bytes) -> bytes:
+        return b"-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(der) + b"-----END PUBLIC KEY-----\n"
+
+    pem = {
+        "the ed25519 block alone": ed,
+        "the ML-DSA-65 block alone": ml,
+        "three blocks": ed + ml + ed,
+        "the blocks the other way round": ml + ed,
+        "two ed25519 blocks": ed + ed,
+        "two ML-DSA-65 blocks": ml + ml,
+        "text between the blocks": ed + b"and then\n" + ml,
+        "an ML-DSA-65 key one byte short": ed + block(ml_der[:-1]),
+        "an ML-DSA-65 key one byte long": ed + block(ml_der + b"\x00"),
+        "an ML-DSA-44 sized key": ed + block(ml_der[:22] + ml_der[22:22 + 1312]),
+        "a private ML-DSA-65 key": ed + bundlefix.OPERATOR_MLDSA.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                                                serialization.NoEncryption()),
+    }[name]
+    bundle = build(tmp_path / "bundle")
+    bundle.files["public/operator.pub.pem"] = pem
+    bundle.relist()
+    bundle.write()
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 1
+    assert failures(proc) == [PAIR_REFUSED]
+    assert not any(line.startswith("operator key fingerprint") for line in lines(proc))
+
+
+def test_the_checker_reads_the_pair_and_its_fingerprint_as_knights_signer_and_anchor_do(tmp_path):
+    from knight import anchor, scope
+
+    checker = bundlefix.load_checker()
+    scope.generate_key(tmp_path / "operator.key", tmp_path / "operator.pub.pem")
+    pem = (tmp_path / "operator.pub.pem").read_bytes()
+    pair = scope.read_public_pair(tmp_path / "operator.pub.pem")
+    got = checker.read_public_key(pem)
+    assert got.fingerprint == anchor.fingerprint(pair) and got.fingerprint.startswith("pair-sha256:")
+    assert got.ed25519 == pair.ed25519.public_bytes_raw() and got.mldsa65 == pair.mldsa65.public_bytes_raw()
+    # Line ends and a wrapped body change nothing, as for one key.
+    assert checker.read_public_key(pem.replace(b"\n", b"\r\n")).fingerprint == got.fingerprint
+
+
+def test_a_manifest_that_names_the_ed25519_halfs_own_fingerprint_is_refused(tmp_path):
+    bundle = build(tmp_path / "bundle")
+    bundle.manifest["operator_key"] = bundlefix.fingerprint(bundlefix.OPERATOR)
+    bundle.write_manifest()
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 2
+    assert failures(proc) == ["not held: manifest.json does not name the operator's signer pair's fingerprint as pair-sha256: and a SHA-256"]
+    # A pair fingerprint, of a pair that shares the operator's Ed25519 key: read, printed, and not the key file's.
+    bundle.manifest["operator_key"] = bundlefix.pair_fingerprint(_sharing_the_ed25519_key())
+    bundle.write_manifest()
+    proc = run_checker(bundle.root)
+    assert failures(proc) == ["not held: public/operator.pub.pem holds a key with another fingerprint than the manifest names"]
+
+
+def _documents(data: bytes) -> dict[str, object]:
+    """Documents that are not the operator's pair's `bundle` document over `data`, each one way."""
+    good = bundlefix.document("bundle", data)
+    ed_alone = _b64(bundlefix.OPERATOR.sign(data))
+    shared = bundlefix.document("bundle", data, _sharing_the_ed25519_key())
+    return {
+        "the ML-DSA-65 half stripped": {"format": 2, "ed25519": good["ed25519"]},
+        "the ed25519 half stripped": {"format": 2, "mldsa65": good["mldsa65"]},
+        "format 1 with the pair's ed25519 half": {"format": 1, "ed25519": good["ed25519"]},
+        "format 1, ed25519 alone over the statement": {"format": 1, "ed25519": ed_alone},
+        "hexadecimal, ed25519 alone over the statement": bundlefix.OPERATOR.sign(data).hex(),
+        "an ML-DSA-65 half of the same pair over other bytes": {**good, "mldsa65": bundlefix.document("bundle", data + b" ")["mldsa65"]},
+        "an ML-DSA-65 half of the same pair as a report": {**good, "mldsa65": bundlefix.document("report", data)["mldsa65"]},
+        "the ML-DSA-65 half lifted from a pair that shares the ed25519 key": {**good, "mldsa65": shared["mldsa65"]},
+        "the whole document of a pair that shares the ed25519 key": shared,
+        "the scope's document over the statement": bundlefix.document("scope", data),
+        "a field more": {**good, "note": "x"},
+        "the format as true": {**good, "format": True},
+        "the format as text": {**good, "format": "2"},
+        "a second base64 spelling of the ed25519 half": {**good, "ed25519": _second_spelling(good["ed25519"])},
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_documents(b"names only")))
+def test_a_manifest_signature_that_is_not_the_pairs_bundle_document_fails(tmp_path, name):
+    bundle = build(tmp_path / "bundle")
+    doc = json.loads((bundle.root / "manifest.sig.json").read_text())
+    doc["signature"] = _documents(doc["statement"].encode())[name]
+    (bundle.root / "manifest.sig.json").write_text(json.dumps(doc))
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 1
+    assert failures(proc) == [NOT_THE_MANIFESTS], name
+    assert "not checked: the signatures in the chain, since the manifest's signature did not hold" in lines(proc)
+
+
+def test_a_scope_signature_that_is_not_the_pairs_scope_document_fails(tmp_path):
+    bundle = build(tmp_path / "bundle")
+    data = bundle.files["scope/scope.canonical.json"]
+    held = "held: the operator's key signed the scope in scope/scope.canonical.json, which names this engagement"
+    assert held in lines(run_checker(bundle.root))
+    other_kind = bundlefix.canonical(bundlefix.document("report", data)) + "\n"
+    shared = bundlefix.canonical(bundlefix.document("scope", data, _sharing_the_ed25519_key())) + "\n"
+    stripped = bundlefix.canonical({"format": 2, "ed25519": bundlefix.document("scope", data)["ed25519"]}) + "\n"
+    for n, sig in enumerate((other_kind, shared, stripped)):
+        bundle.files["scope/scope.yaml.sig"] = sig.encode()
+        bundle.relist()
+        bundle.write()
+        proc = run_checker(bundle.root)
+        assert failures(proc) == ["not held: the scope's signature over scope/scope.canonical.json is not the operator's key's"], n
+    # Knight's .sig from before the pair, the ed25519 signature alone in base64, and two documents in one file.
+    one = bundlefix.scope_signature(data)
+    for n, raw in enumerate((base64.b64encode(bundlefix.OPERATOR.sign(data)) + b"\n", one + one, b"[" + one.strip() + b"]\n")):
+        bundle.files["scope/scope.yaml.sig"] = raw
+        bundle.relist()
+        bundle.write()
+        proc = run_checker(bundle.root)
+        assert failures(proc) == ["not held: scope/scope.yaml.sig does not hold one signature document of the signer pair"], n
+
+
+AFTER = "carries a signature of the ed25519 key alone, and every entry from the chain's signer_pair entry on is signed by the signer pair"
+BEFORE = "carries a signature document of the signer pair, and no entry before the chain's signer_pair entry is signed by the pair"
+# Car K2: a signer_pair entry that does not hold, as Knight's audit.pair_place refuses one, counts no signature in the chain.
+NOT_THE_PAIR = "it is not signed by the operator's signer pair"
+NAMES_ANOTHER = "it names another signer pair or another engagement"
+MARKER_FAILS = "does not hold, since %s, so no signature in the chain counts"
+
+
+def test_an_entry_after_the_signer_pair_entry_that_ed25519_alone_signed_fails(tmp_path):
+    after = len(bundlefix.STEPS)
+    hexed = bundlefix.signed_step("resume", {"resume": True, "halt_entry": None})
+    proc = run_checker(build(tmp_path / "hex", steps=[*bundlefix.STEPS, hexed]).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the resume entry at chain entry {after} {AFTER}"]
+    # The same signature as a format 1 document, as signer.classical_document reads a stored one.
+    kind, data = hexed
+    one = (kind, {**data, "signature": {"format": 1, "ed25519": _b64(bytes.fromhex(data["signature"]))}})
+    proc = run_checker(build(tmp_path / "format1", steps=[*bundlefix.STEPS, one]).root)
+    assert failures(proc) == [f"not held: the resume entry at chain entry {after} {AFTER}"]
+    # The signer_pair entry itself, signed by its ed25519 half alone.
+    kind, data = bundlefix.pair_marker()
+    marker = (kind, {**data, "signature": bundlefix.sign(data["statement"])})
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], marker, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "marker", steps=steps).root)
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % NOT_THE_PAIR}"]
+
+
+def test_a_pair_document_before_the_signer_pair_entry_fails(tmp_path):
+    early = bundlefix.pair_step("resume", {"resume": True, "halt_entry": None})
+    proc = run_checker(build(tmp_path / "early", steps=[*bundlefix.STEPS[:4], early, *bundlefix.STEPS[4:]]).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the resume entry at chain entry 4 {BEFORE}"]
+
+
+def test_history_before_the_signer_pair_entry_is_held_to_the_ed25519_half_and_counted_on_its_own_line(tmp_path):
+    history = [bundlefix.signed_step("resume", {"resume": True, "halt_entry": None}),
+               bundlefix.signed_step("finding_rejected", {"reject": "finding", "finding": "F-9"}, finding="F-9", reason="no")]
+    proc = run_checker(build(tmp_path / "history", steps=[*bundlefix.STEPS[:4], *history, *bundlefix.STEPS[4:]]).root)
+    assert proc.returncode == 0, proc.stdout
+    out = lines(proc)
+    place = bundlefix.PLACE + 2
+    assert (f"held: the 4 chain entries that carry a signature from the signer_pair entry at chain entry {place} on are signed by the operator's "
+            "signer pair (finding_rejected 1, report_signed 1, resume 1, signer_pair 1)") in out
+    assert ("note: 2 chain entries before the signer_pair entry carry a signature of the ed25519 half alone, from before the pair: history, which this "
+            "tool held to that half and counts apart (finding_rejected 1, resume 1)") in out
+    # A history entry the ed25519 half did not sign fails as it always did.
+    forged = bundlefix.signed_step("resume", {"resume": True, "halt_entry": None}, key=_other())
+    proc = run_checker(build(tmp_path / "forged", steps=[*bundlefix.STEPS[:4], forged, *bundlefix.STEPS[4:]]).root)
+    assert failures(proc) == ["not held: the resume entry at chain entry 4 carries a signature that is not the operator's key's over its statement"]
+
+
+def test_a_chain_with_no_signer_pair_entry_or_one_that_says_history_false_holds_no_history(tmp_path):
+    # As Knight reads a chain: history is only what precedes a signer_pair entry that says
+    # history true. With no such entry, or one that says false, every signature in the chain is the pair's, and one of
+    # the ed25519 half alone fails, however old.
+    pair_signed = [bundlefix.pair_step("resume", {"resume": True, "halt_entry": {"seq": 7}}, operator="operator-1"),
+                   bundlefix.pair_step("finding_rejected", {"reject": "finding", "finding": "F-2"}, finding="F-2", reason="a duplicate of F-1")]
+    bundle = build(tmp_path / "none", steps=[*bundlefix.HISTORY, *pair_signed])
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 0, proc.stdout
+    assert ("held: the 3 chain entries that carry a signature are signed by the operator's signer pair, and nothing in the chain is history, since it "
+            "holds no signer_pair entry (finding_rejected 1, report_signed 1, resume 1)") in lines(proc)
+    hexed = bundlefix.signed_step("resume", {"resume": True, "halt_entry": None})
+    proc = run_checker(build(tmp_path / "none-hex", steps=[*bundlefix.HISTORY[:4], hexed, *bundlefix.HISTORY[4:], *pair_signed]).root)
+    assert failures(proc) == ["not held: the resume entry at chain entry 4 carries a signature of the ed25519 key alone, and every entry in a chain "
+                              "where nothing is history is signed by the signer pair"]
+    # A signer_pair entry that says history false, as append_signed's lead writes one: the same.
+    steps = [*bundlefix.HISTORY[:4], hexed, *bundlefix.HISTORY[4:], bundlefix.pair_marker(history=False), *pair_signed]
+    proc = run_checker(build(tmp_path / "false-hex", steps=steps).root)
+    assert failures(proc) == ["not held: the resume entry at chain entry 4 carries a signature of the ed25519 key alone, and every entry in a chain "
+                              "where nothing is history is signed by the signer pair"]
+    steps = [*bundlefix.HISTORY, bundlefix.pair_marker(history=False), *pair_signed]
+    proc = run_checker(build(tmp_path / "false", steps=steps).root)
+    assert proc.returncode == 0, proc.stdout
+    assert any(line.startswith("held: the 4 chain entries that carry a signature are signed by the operator's signer pair, and nothing in the chain is "
+                               f"history, since its signer_pair entry at chain entry {bundlefix.PLACE} says so") for line in lines(proc)), lines(proc)
+
+
+def test_a_report_signed_before_the_pair_is_history_before_a_history_true_signer_pair_entry(tmp_path):
+    # Car K2: a report signed by the ed25519 half alone, its report_signed entry before the history true signer_pair
+    # entry knight scope keygen --upgrade wrote, is history, held to that half and said on a line of its own.
+    hexed = [bundlefix.signed_step("resume", {"resume": True, "halt_entry": {"seq": 7}}, operator="operator-1")]
+    bundle = build(tmp_path / "history", steps=[*bundlefix.HISTORY, *hexed], report_history=True)
+    assert isinstance(json.loads(bundle.files[bundle.report + ".sig.json"])["signature"], str)
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 0, proc.stdout
+    out = lines(proc)
+    assert any(line.startswith("note: the report's signature is the ed25519 half's alone, as the report_signed entry at chain entry") for line in out)
+    assert any(line.startswith("note: 2 chain entries before the signer_pair entry carry a signature of the ed25519 half alone") for line in out), out
+    # Under a first signer_pair entry that says history false, the chain's first is the one that counts, as Knight
+    # reads it, so the same report is not history.
+    proc = run_checker(build(tmp_path / "false", steps=[*bundlefix.HISTORY, bundlefix.pair_marker(history=False)], report_history=True).root)
+    assert ("not held: the report's signature is the ed25519 key's alone, and only a report whose report_signed entry is before a signer_pair entry "
+            "that says history true may carry one") in failures(proc)
+
+
+def test_a_report_signed_by_ed25519_alone_after_the_signer_pair_entry_fails(tmp_path):
+    bundle = build(tmp_path / "bundle")
+    statement = json.loads(bundle.files[bundle.report + ".sig.json"])["statement"]
+    bundle.files[bundle.report + ".sig.json"] = bundlefix.history_file(statement)
+    bundle.relist()
+    bundle.write()
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 1
+    assert ("not held: the report's signature is the ed25519 key's alone, and only a report whose report_signed entry is before a signer_pair entry "
+            "that says history true may carry one") in failures(proc)
+    # The pair's report document of another kind is no report's.
+    bundle.files[bundle.report + ".sig.json"] = bundlefix.signed_file(statement, kind="bundle")
+    bundle.relist()
+    bundle.write()
+    assert "not held: the report's statement is not signed by the operator's key" in failures(run_checker(bundle.root))
+
+
+def test_an_entry_kind_after_the_signer_pair_entry_with_no_signer_kind_fails_by_name(tmp_path):
+    later = bundlefix.pair_step("some_later_kind", {"later": True}, signer_kind="resume")
+    proc = run_checker(build(tmp_path / "later", steps=[*bundlefix.STEPS, later]).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the some_later_kind entry at chain entry {len(bundlefix.STEPS)} carries a signature document of the signer "
+                              "pair, and this tool does not know which kind of document an entry of that kind is signed as"]
+    # A known kind signed as another kind's document is not the operator's key's over its statement.
+    other = bundlefix.pair_step("resume", {"resume": True, "halt_entry": None}, signer_kind="close")
+    proc = run_checker(build(tmp_path / "other", steps=[*bundlefix.STEPS, other]).root)
+    assert failures(proc) == [f"not held: the resume entry at chain entry {len(bundlefix.STEPS)} carries a signature that is not the operator's key's "
+                              "over its statement"]
+
+
+def test_a_signer_pair_entry_that_names_another_pair_fails(tmp_path):
+    named = bundlefix.pair_marker(names=bundlefix.pair_fingerprint(_sharing_the_ed25519_key()))
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], named, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "named", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % NAMES_ANOTHER}"]
+    # Signed by a pair that shares the ed25519 key: its document is not the operator pair's.
+    shared = bundlefix.pair_marker(key=_sharing_the_ed25519_key())
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], shared, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "shared", steps=steps).root)
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % NOT_THE_PAIR}"]
+
+
+@pytest.mark.parametrize(("said", "why"), [
+    ({"follows": {"seq": 2, "hash": "0" * 64}}, "it does not follow the entry its statement names"),
+    ({"follows": "entry 7"}, "it does not name the entry it follows"),
+    ({"history": "true"}, "it does not say whether what precedes it is history"),
+], ids=["moved", "naming no entry", "saying neither true nor false"])
+def test_a_signer_pair_entry_that_does_not_hold_as_knight_reads_it_counts_nothing(tmp_path, said, why):
+    # The checker reads the place of the chain's history as Knight's audit.pair_place does:
+    # a signer_pair entry the operator's pair signed, but naming another entry than the one it stands after, or
+    # not saying true or false of history, does not hold, and no signature in the chain counts, history included.
+    last = bundlefix.chain(bundlefix.HISTORY)[-1]
+    follows = said.get("follows", {"seq": last["seq"], "hash": last["hash"]})
+    marker = bundlefix.pair_marker(history=said.get("history", True), follows=follows)
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], marker, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "marker", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % why}"]
+
+
+# --- A case for each line the whole-train read's mutants found no test of -------------------------
+
+
+@pytest.mark.parametrize("bent", ["hash", "seq"])
+def test_a_signer_pair_entry_whose_follows_is_right_in_one_half_alone_counts_nothing(tmp_path, bent):
+    # The follows check holds the entry to the seq and to the hash its statement names, each on its own. With the right
+    # seq and the hash of another entry it stands over a prefix rewritten at the same length; with the
+    # right hash and another seq it names an entry of another number.
+    history = bundlefix.chain(bundlefix.HISTORY)
+    follows = {"seq": history[-1]["seq"], "hash": history[-1]["hash"]}
+    follows[bent] = history[-2][bent]
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], bundlefix.pair_marker(follows=follows), *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "marker", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % 'it does not follow the entry its statement names'}"]
+
+
+def test_a_signer_pair_entry_whose_statement_names_another_engagement_counts_nothing(tmp_path):
+    last = bundlefix.chain(bundlefix.HISTORY)[-1]
+    marker = bundlefix.pair_marker(engagement="another-engagement", follows={"seq": last["seq"], "hash": last["hash"]})
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], marker, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "marker", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % NAMES_ANOTHER}"]
+
+
+def test_a_later_signer_pair_entry_that_names_another_pair_fails(tmp_path):
+    # The first signer_pair entry gives the place; a later one, signed by the operator's pair but naming another pair's
+    # fingerprint, is held to the key file's pair in check_signed_entries.
+    later = bundlefix.pair_marker(names=bundlefix.pair_fingerprint(_sharing_the_ed25519_key()), follows={"seq": 0, "hash": "0" * 64})
+    proc = run_checker(build(tmp_path / "later", steps=[*bundlefix.STEPS, later]).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {len(bundlefix.STEPS)} names another signer pair than the key file holds"]
+
+
+@pytest.mark.parametrize("word", ["NaN", "Infinity"])
+def test_a_chain_line_whose_hash_holds_over_nan_or_infinity_is_refused(word):
+    # Hashed again over the value, the line holds but for the word, which read_chain refuses as Knight's reader does.
+    checker = bundlefix.load_checker()
+    whole = bundlefix.chain(bundlefix.STEPS)
+    value = float("nan") if word == "NaN" else float("inf")
+    rows = bundlefix.chain_bytes(bundlefix.relink([whole[0], {**whole[1], "data": {**whole[1]["data"], "n": value}}])).decode().splitlines(keepends=True)
+    assert word in rows[1]
+    with pytest.raises(checker.Refused, match="^line 2 of the chain is not JSON$"):
+        checker.read_chain("".join(rows).encode())
+
+
+def test_a_signature_document_whose_format_is_the_float_two_is_none():
+    checker = bundlefix.load_checker()
+    doc = bundlefix.document("bundle", b"data")
+    assert checker.read_document(doc) is not None
+    assert checker.read_document({**doc, "format": 2.0}) is None and checker.read_document({**doc, "format": True}) is None
+
+
+def test_a_key_file_whose_mldsa65_block_has_another_prefix_at_its_length_is_refused():
+    # The ML-DSA-87 object identifier ends one higher than the ML-DSA-65 one: the same prefix length, another key kind.
+    from cryptography.hazmat.primitives import serialization
+
+    checker = bundlefix.load_checker()
+    ed = bundlefix.public_pem(bundlefix.OPERATOR)
+    der = bundlefix.OPERATOR_MLDSA.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    assert der[:len(checker.MLDSA65_PREFIX)] == checker.MLDSA65_PREFIX and der[16] == 0x12
+    checker.read_public_key(ed + _pem(der))
+    with pytest.raises(checker.Refused, match="is not the operator's signer pair in a PEM file"):
+        checker.read_public_key(ed + _pem(der[:16] + b"\x13" + der[17:]))
+
+
+def _pem(der: bytes) -> bytes:
+    text = base64.b64encode(der).decode("ascii")
+    return ("-----BEGIN PUBLIC KEY-----\n" + "".join(text[i:i + 64] + "\n" for i in range(0, len(text), 64)) + "-----END PUBLIC KEY-----\n").encode("ascii")
+
+
+LONG = "holds a whole number of more than 20 digits, which this tool does not read, though Knight's own verify does"
+
+
+def test_a_signed_statement_with_a_whole_number_past_the_cap_is_named_for_it(tmp_path):
+    # Failing before the fix: said_in refused a statement holding a whole number of more than MAX_DIGITS digits as
+    # no JSON object, so a signer_pair entry the pair signed over one was said to name another signer pair or another
+    # engagement, and a resume to carry no statement naming this engagement. Each is named for the number now.
+    last = bundlefix.chain(bundlefix.HISTORY)[-1]
+    follows = {"seq": last["seq"], "hash": last["hash"]}
+    pair = bundlefix.OPERATOR_PAIR
+    statement = json.dumps({"engagement": bundlefix.ENGAGEMENT, "signer_pair": bundlefix.pair_fingerprint(pair), "before": bundlefix.fingerprint(pair.ed25519),
+                            "operator": "operator-1", "history": True, "follows": follows, "time": "2026-11-29T10:00:29.000000Z", "n": 10 ** 24},
+                           sort_keys=True)
+    marker = ("signer_pair", {"operator": "operator-1", "statement": statement, "pair": bundlefix.pair_fingerprint(pair),
+                              "signature": bundlefix.document("signer_pair", statement.encode(), pair)})
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE], marker, *bundlefix.STEPS[bundlefix.PLACE + 1:]]
+    proc = run_checker(build(tmp_path / "marker", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the signer_pair entry at chain entry {bundlefix.PLACE} {MARKER_FAILS % ('its statement ' + LONG)}"]
+    resume = bundlefix.pair_step("resume", {"resume": True, "halt_entry": {"seq": 7}, "n": -(10 ** 24)}, operator="operator-1")
+    steps = [*bundlefix.STEPS[:bundlefix.PLACE + 1], resume, *bundlefix.STEPS[bundlefix.PLACE + 2:]]
+    proc = run_checker(build(tmp_path / "resume", steps=steps).root)
+    assert proc.returncode == 1
+    assert failures(proc) == [f"not held: the resume entry at chain entry {bundlefix.PLACE + 1} carries a statement that {LONG}"]
 
 
 # --- the manifest's signature, the scope and the report -----------------------------------------------------------
@@ -1375,21 +2172,34 @@ def test_a_notes_file_with_another_hash_than_the_header_names_fails(tmp_path):
 
 
 def test_a_manifest_statement_never_verifies_as_a_report_statement_or_a_scope(tmp_path):
-    # Every statement below is one the operator's key really signed. Each is put where another kind belongs.
+    # Every statement below is one the operator's key really signed. Each is put where another kind belongs. The pair
+    # signs each kind under its own label, so a document moved to another place is refused by its signature; a
+    # document of the right kind over the wrong statement is refused by what the statement says.
     bundle = build(tmp_path / "as-report")
     manifest_sig = (bundle.root / "manifest.sig.json").read_bytes()
     report_sig = bundle.files[bundle.report + ".sig.json"]
-    _rewrite(bundle, bundle.report + ".sig.json", (bundle.root / "manifest.sig.json").read_bytes())
+    _rewrite(bundle, bundle.report + ".sig.json", manifest_sig)
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 1
+    assert "not held: the report's statement is not signed by the operator's key" in failures(proc)
+    _rewrite(bundle, bundle.report + ".sig.json", bundlefix.signed_file(json.loads(manifest_sig)["statement"], kind="report"))
     proc = run_checker(bundle.root)
     assert proc.returncode == 1
     assert "not held: the report's statement is not a report statement: it names a purpose of its own" in failures(proc)
     assert not any("signed a statement that names this report" in line for line in lines(proc))
 
-    # The manifest's statement as the signed scope bytes, with its real signature as the scope's signature.
+    # The manifest's statement as the signed scope bytes, with its real signature as the scope's signature, and then
+    # with the pair's scope document over it.
     bundle = build(tmp_path / "as-scope")
     doc = json.loads((bundle.root / "manifest.sig.json").read_text())
     bundle.files["scope/scope.canonical.json"] = doc["statement"].encode()
-    bundle.files["scope/scope.yaml.sig"] = base64.b64encode(bytes.fromhex(doc["signature"])) + b"\n"
+    bundle.files["scope/scope.yaml.sig"] = (bundlefix.canonical(doc["signature"]) + "\n").encode()
+    bundle.relist()
+    bundle.write()
+    proc = run_checker(bundle.root)
+    assert proc.returncode == 1
+    assert "not held: the scope's signature over scope/scope.canonical.json is not the operator's key's" in failures(proc)
+    bundle.files["scope/scope.yaml.sig"] = bundlefix.scope_signature(doc["statement"].encode())
     bundle.relist()
     bundle.write()
     proc = run_checker(bundle.root)
@@ -1398,14 +2208,18 @@ def test_a_manifest_statement_never_verifies_as_a_report_statement_or_a_scope(tm
             "or it names a statement's purpose") in failures(proc)
     assert not any("signed the scope" in line for line in lines(proc))
 
-    # The report's statement, and a resume's, as the manifest's statement.
+    # The report's statement, and a resume's, as the manifest's statement: with the report's own document, and then
+    # with the pair's bundle document over each.
     bundle = build(tmp_path / "report-as-manifest")
     (bundle.root / "manifest.sig.json").write_bytes(report_sig)
     proc = run_checker(bundle.root)
     assert proc.returncode == 1
+    assert failures(proc) == [NOT_THE_MANIFESTS]
+    (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(json.loads(report_sig)["statement"], kind="bundle"))
+    proc = run_checker(bundle.root)
     assert failures(proc) == ["not held: the manifest's statement is not a bundle statement: its kind is not knight.bundle.v1, or its keys are not the format's"]
     resume = bundlefix.canonical({"engagement": bundle.engagement, "resume": True, "operator": "operator-1", "halt_entry": None, "time": "t"})
-    (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(resume))
+    (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(resume, kind="bundle"))
     proc = run_checker(bundle.root)
     assert failures(proc) == ["not held: the manifest's statement is not a bundle statement: its kind is not knight.bundle.v1, or its keys are not the format's"]
     assert manifest_sig != report_sig
@@ -1460,7 +2274,7 @@ def test_a_manifest_signature_file_that_is_not_one_cannot_pass(tmp_path, raw, sa
 def test_a_signed_statement_that_is_not_one_json_object_is_no_statement(tmp_path):
     for n, text in enumerate(("[1, 2]", "not json", '{"kind": "knight.bundle.v1", "kind": "knight.bundle.v1"}', '"text"')):
         bundle = build(tmp_path / f"m{n}")
-        (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(text))
+        (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(text, kind="bundle"))
         proc = run_checker(bundle.root)
         assert proc.returncode == 1
         assert failures(proc) == ["not held: the manifest's statement is not a bundle statement: its kind is not knight.bundle.v1, or its keys are not the format's"], text
@@ -1472,9 +2286,9 @@ def test_a_signed_statement_that_is_not_one_json_object_is_no_statement(tmp_path
 
 
 @pytest.mark.parametrize("changes, said", [
-    ({"scope/scope.yaml.sig": b"not base64!\n"}, "scope/scope.yaml.sig does not hold one signature in base64"),
-    ({"scope/scope.yaml.sig": base64.b64encode(b"short") + b"\n"}, "scope/scope.yaml.sig does not hold one signature in base64"),
-    ({"scope/scope.yaml.sig": b"\xff\xfe"}, "scope/scope.yaml.sig does not hold one signature in base64"),
+    ({"scope/scope.yaml.sig": b"not base64!\n"}, "scope/scope.yaml.sig does not hold one signature document of the signer pair"),
+    ({"scope/scope.yaml.sig": base64.b64encode(b"short") + b"\n"}, "scope/scope.yaml.sig does not hold one signature document of the signer pair"),
+    ({"scope/scope.yaml.sig": b"\xff\xfe"}, "scope/scope.yaml.sig does not hold one signature document of the signer pair"),
     ({"scope/scope.canonical.json": b'{"engagement":"bundle-test-1"}'}, "the scope's signature over scope/scope.canonical.json is not the operator's key's"),
 ])
 def test_a_scope_signature_that_is_not_one_or_covers_other_bytes_fails(tmp_path, changes, said):
@@ -1639,18 +2453,29 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 # --- every signed entry in the chain, and the report's own entries and index ---------------------------------------
 
 ALWAYS_SIGNED = ["resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
-                 "report_signed"]
+                 "report_signed", "signer_pair"]
 
 
 def _steps_with(step) -> list:
     return [*bundlefix.STEPS[:4], step, *bundlefix.STEPS[4:]]
 
 
+def _signed_step(kind: str, said: dict, **more) -> tuple:
+    """An entry of `kind` signed over `said` for chain entry 4: as history, the ed25519 half alone, for every kind but
+    signer_pair, whose entry is the pair's document wherever it stands (it is the place the pair takes over)."""
+    if kind == "signer_pair":
+        return bundlefix.pair_step(kind, said, **more)
+    return bundlefix.signed_step(kind, said, **more)
+
+
 def test_the_signed_entries_of_a_whole_chain_are_counted_by_kind(tmp_path):
     bundle = build(tmp_path / "bundle")
     proc = run_checker(bundle.root)
     assert proc.returncode == 0, proc.stdout
-    assert "held: the 3 chain entries that carry a signature are signed by the operator's key (finding_rejected 1, report_signed 1, resume 1)" in lines(proc)
+    assert (f"held: the 4 chain entries that carry a signature from the signer_pair entry at chain entry {bundlefix.PLACE} on are signed by the "
+            "operator's signer pair (finding_rejected 1, report_signed 1, resume 1, signer_pair 1)") in lines(proc)
+    # The whole chain is the pair's, so there is no history to count.
+    assert not any("ed25519 half alone" in line for line in lines(proc))
     assert bundlefix.load_checker().ALWAYS_SIGNED == tuple(ALWAYS_SIGNED)
 
 
@@ -1665,8 +2490,11 @@ def test_a_resume_whose_signature_does_not_verify_fails_and_is_named(tmp_path):
     changed = (kind, {**data, "statement": data["statement"].replace("operator-1", "operator-2")})
     proc = run_checker(build(tmp_path / "changed", steps=_steps_with(changed)).root)
     assert failures(proc) == ["not held: the resume entry at chain entry 4 carries a signature that is not the operator's key's over its statement"]
-    # Two such entries are two lines, each with its entry.
-    proc = run_checker(build(tmp_path / "two", steps=[*_steps_with(forged), changed]).root)
+    # Two such entries are two lines, each with its entry: the second after the signer_pair entry, the pair's document
+    # with its statement changed.
+    kind, data = bundlefix.pair_step("resume", {"resume": True, "halt_entry": None})
+    later = (kind, {**data, "statement": data["statement"].replace("operator-1", "operator-2")})
+    proc = run_checker(build(tmp_path / "two", steps=[*_steps_with(forged), later]).root)
     assert failures(proc) == ["not held: the resume entry at chain entry 4 carries a signature that is not the operator's key's over its statement",
                               f"not held: the resume entry at chain entry {len(bundlefix.STEPS) + 1} carries a signature that is not the operator's key's over its statement"]
 
@@ -1675,6 +2503,10 @@ def test_a_resume_whose_signature_does_not_verify_fails_and_is_named(tmp_path):
 def test_a_finding_rejection_with_no_signature_fails(tmp_path, kind):
     # The plan names the finding rejection; the same holds for each kind Knight always signs.
     said = f"not held: the {kind} entry at chain entry 4 carries no signature, and every entry of that kind is signed"
+    if kind == "signer_pair":
+        # The chain's first signer_pair entry, as Knight's audit.pair_place reads it: unsigned, it does not hold, and so
+        # nothing in the chain counts.
+        said = f"not held: the signer_pair entry at chain entry 4 {MARKER_FAILS % NOT_THE_PAIR}"
     for n, data in enumerate(({"finding": "F-9", "reason": "no"}, {"statement": "{}"}, {"signature": "ab" * 64}, {"statement": 7, "signature": "ab" * 64},
                               {"statement": "{}", "signature": "zz"}, {"statement": "{}", "signature": ["ab" * 64]}, "not a mapping")):
         proc = run_checker(build(tmp_path / f"b{n}", steps=_steps_with((kind, data))).root)
@@ -1686,8 +2518,12 @@ def test_a_signature_in_an_entry_of_any_other_kind_is_checked_too(tmp_path):
     good = bundlefix.signed_step("some_later_kind", {"later": True})
     proc = run_checker(build(tmp_path / "good", steps=_steps_with(good)).root)
     assert proc.returncode == 0, proc.stdout
-    assert "held: the 4 chain entries that carry a signature are signed by the operator's key (finding_rejected 1, report_signed 1, resume 1, some_later_kind 1)" in lines(proc)
-    bad = bundlefix.signed_step("some_later_kind", {"later": True}, key=_other())
+    # Before the signer_pair entry it is history, counted on a line of its own and never in the held line.
+    assert (f"held: the 4 chain entries that carry a signature from the signer_pair entry at chain entry {bundlefix.PLACE + 1} on are signed by the "
+            "operator's signer pair (finding_rejected 1, report_signed 1, resume 1, signer_pair 1)") in lines(proc)
+    assert ("note: 1 chain entries before the signer_pair entry carry a signature of the ed25519 half alone, from before the pair: history, which "
+            "this tool held to that half and counts apart (some_later_kind 1)") in lines(proc)
+    bad =bundlefix.signed_step("some_later_kind", {"later": True}, key=_other())
     proc = run_checker(build(tmp_path / "bad", steps=_steps_with(bad)).root)
     assert failures(proc) == ["not held: the some_later_kind entry at chain entry 4 carries a signature that is not the operator's key's over its statement"]
     # A statement and a signature that is not hexadecimal at all: the entry carries one, and it is not the operator's.
@@ -1980,7 +2816,7 @@ def test_a_witness_over_another_manifest_fails(tmp_path):
     raw = (bundle.root / "manifest.json").read_bytes()
     (bundle.root / "manifest.json").write_bytes(raw.replace(b'"schema": "knight.bundle/1"', b'"schema":  "knight.bundle/1"'))
     (bundle.root / "manifest.sig.json").write_bytes(bundlefix.signed_file(bundlefix.canonical(
-        {**bundle.manifest_statement(), "manifest_sha256": sha256((bundle.root / "manifest.json").read_bytes())})))
+        {**bundle.manifest_statement(), "manifest_sha256": sha256((bundle.root / "manifest.json").read_bytes())}), kind="bundle"))
     proc = run_checker(bundle.root)
     assert proc.returncode == 1 and failures(proc) == [NOT_THE_CLIENTS]
 
@@ -2479,11 +3315,11 @@ def test_a_windows_folder_that_is_a_reparse_point_reads_as_a_link():
 WIDTHS = (40, 60, 72, 76, 80, 100, 120, 132)
 # What opens a row the checker wrote on purpose. A row a terminal makes by wrapping must open with none of these
 # unless the same row is there for a bundle that says nothing of the kind.
-OPENERS = ("operator key fingerprint", "witness key fingerprint", "sha256:", "SHA256:", "held:", "not held:", HELD, "0 checks did not hold",
+OPENERS = ("operator key fingerprint", "witness key fingerprint", "pair-sha256:", "sha256:", "SHA256:", "held:", "not held:", HELD, "0 checks did not hold",
            "1 checks did not hold", "compare it with")
 # Every line the checker writes opens with words of its own, so text from a bundle is never first on a line.
 OWN_OPENING = re.compile(r"held: |not held: |not checked: |- |  \S|bundle format: |engagement: |witness: |operator key fingerprint:$|witness key fingerprint:$"
-                         r"|sha256:[0-9a-f]{64}$|SHA256:[A-Za-z0-9+/]{43} \([a-z0-9@.-]+\)$"
+                         r"|pair-sha256:[0-9a-f]{64}$|SHA256:[A-Za-z0-9+/]{43} \([a-z0-9@.-]+\)$"
                          r"|What the chain records:|This tool cannot check:|every check this tool can make held$|[0-9]+ checks did not hold$"
                          r"|the chain does not hold|note: ")
 
@@ -2501,9 +3337,9 @@ def _opened(proc, width: int) -> dict[str, int]:
 def _forged_texts() -> list[str]:
     # What a forger wants a reader to find at the start of a row: the fingerprint in the engagement letter, a client's
     # fingerprint, each closing sentence, and a line that says a check held.
-    letter = bundlefix.fingerprint(_other())
+    letter = bundlefix.pair_fingerprint(_other())
     return [f"operator key fingerprint: {letter}", "witness key fingerprint: SHA256:" + "A" * 43 + " (ssh-ed25519)", HELD, "0 checks did not hold",
-            "held: the key in witness/client.pub signed this manifest", "sha256:" + letter[7:], "  compare it with the fingerprint in the engagement letter"]
+            "held: the key in witness/client.pub signed this manifest", letter, "  compare it with the fingerprint in the engagement letter"]
 
 
 def _refused(reasons: list[str]) -> list:
@@ -2534,7 +3370,7 @@ def test_a_refusal_reason_cannot_open_a_terminal_row_with_a_fingerprint_or_a_clo
     assert said.count("key fingerprint") == 1
     # The reasons are there to be read, each with its escapes: the letter's fingerprint is in a line, after no label.
     # (Its first half: at the widest terminal the padded reason is longer than the checker shows of one value.)
-    assert f"operator key\\x20fingerprint\\x3a sha256\\x3a{bundlefix.fingerprint(_other())[7:39]}" in "\n".join(lines(hostile))
+    assert f"operator key\\x20fingerprint\\x3a pair-sha256\\x3a{bundlefix.pair_fingerprint(_other())[12:44]}" in "\n".join(lines(hostile))
     # A row the checker wrote is never longer than 76 characters, so a terminal that wide or wider wraps nothing, and
     # every row opens with the checker's own words or with the opening of a continued row.
     written = bundlefix.rows(hostile)
@@ -2657,7 +3493,9 @@ def test_each_count_names_a_fixed_number_of_keys_and_gathers_the_rest(tmp_path):
              *[("call", {"status": f"s{n:03d}"}) for n in range(100)],
              *[("sched", {"op": "refuse", "reason": f"r{n:03d}", "count": 1}) for n in range(100)],
              *[("finding_replayed", {"result": f"v{n:03d}"}) for n in range(100)],
-             *[bundlefix.signed_step(f"k{n:02d}", {"later": True}) for n in range(40)]]
+             *[bundlefix.signed_step(f"k{n:02d}", {"later": True}) for n in range(40)],
+             # History, signed by the ed25519 half alone, only before a signer_pair entry that says so.
+             bundlefix.pair_marker()]
     proc = run_checker(build(tmp_path / "bundle", steps=steps).root)
     assert proc.returncode == 0, proc.stdout
     out = lines(proc)
@@ -2670,8 +3508,11 @@ def test_each_count_names_a_fixed_number_of_keys_and_gathers_the_rest(tmp_path):
     assert named("- calls: 100 (") == ["another status 68", *[f"s{n:03d} 1" for n in range(32)]]
     assert named("- refused submissions: 100, holding 100 calls (") == ["another reason 68", *[f"r{n:03d} 1" for n in range(32)]]
     assert named("- replays: 100 (") == ["another verdict 68", *[f"v{n:03d} 1" for n in range(32)]]
-    # Forty signed kinds and the report's own signed entry: 32 named, nine counted together.
-    assert named("held: the 41 chain entries that carry a signature are signed by the operator's key (") == ["another kind 9", *[f"k{n:02d} 1" for n in range(32)]]
+    # Forty signed kinds, signed before the pair: 32 named, eight counted together. They stand before a signer_pair
+    # entry that says history true, so each is history and is counted on the history line; the report is the pair's.
+    history = ("note: 40 chain entries before the signer_pair entry carry a signature of the ed25519 half alone, from before the pair: history, "
+               "which this tool held to that half and counts apart (")
+    assert named(history) == ["another kind 8", *[f"k{n:02d} 1" for n in range(32)]]
     # A key already named is counted under its name however many keys came before it.
     checker = bundlefix.load_checker()
     counts: dict[str, int] = {}
@@ -2747,35 +3588,46 @@ OF_ITS_KIND = {
     "engagement_closed": {"close": True, "head": None},
     "finding_rejected": {"reject": "finding", "finding": "F-9", "status": "candidate", "head": None, "reason": "no"},
     "report_signed": {"at": None, "renderer": "knight.report/5", "tiers": {"full": "ab" * 32, "sanitized": "cd" * 32}},
+    "signer_pair": {"signer_pair": bundlefix.pair_fingerprint(), "before": bundlefix.fingerprint(bundlefix.OPERATOR), "history": True,
+                    "follows": {"seq": 3, "hash": bundlefix.chain(bundlefix.STEPS[:4])[-1]["hash"]}},
 }
 NOT_OF_ITS_KIND = "not held: the %s entry at chain entry 4 carries a statement that is not one an entry of its kind signs"
 A_SCOPE = "not held: the %s entry at chain entry 4 carries a signed scope where a statement belongs"
 
 
 def test_the_kinds_knight_always_signs_each_have_a_statement_of_their_own():
-    from knight import callback
+    from knight import audit, callback
 
     checker = bundlefix.load_checker()
     assert sorted(OF_ITS_KIND) == sorted(ALWAYS_SIGNED) == sorted(checker.ALWAYS_SIGNED)
-    assert sorted([*checker.STATEMENT_MARKS, "report_signed"]) == sorted(ALWAYS_SIGNED)
+    assert sorted([*checker.STATEMENT_MARKS, "report_signed", "signer_pair"]) == sorted(ALWAYS_SIGNED)
     # The purposes an authority check's statement names, the one of today and the one before its fields were sealed.
     assert checker.STATEMENT_MARKS["authority_check"] == ("kind", (callback.OLD_STATEMENT, callback.STATEMENT))
     assert OF_ITS_KIND["authority_check"]["kind"] == callback.STATEMENT
+    # A signer_pair entry's statement names the pair and the key before it, as audit writes it.
+    assert checker.SIGNER_PAIR == audit.SIGNER_PAIR and checker.PAIR_MARKS == ("before", "signer_pair")
 
 
 @pytest.mark.parametrize("kind", ALWAYS_SIGNED)
 def test_a_signed_entry_whose_statement_is_of_another_kind_fails(tmp_path, kind):
-    # Its own statement holds, and is counted under its kind.
-    proc = run_checker(build(tmp_path / "own", steps=_steps_with(bundlefix.signed_step(kind, OF_ITS_KIND[kind]))).root)
+    # Its own statement holds, and is counted under its kind: as history before the chain's signer_pair entry, and a
+    # signer_pair entry, which is the pair's wherever it stands, in the held line.
+    proc = run_checker(build(tmp_path / "own", steps=_steps_with(_signed_step(kind, OF_ITS_KIND[kind]))).root)
     assert proc.returncode == 0, proc.stdout
-    assert any(line.startswith("held: the 4 chain entries that carry a signature") for line in lines(proc))
+    if kind == "signer_pair":
+        assert ("held: the 5 chain entries that carry a signature from the signer_pair entry at chain entry 4 on are signed by the operator's "
+                "signer pair (finding_rejected 1, report_signed 1, resume 1, signer_pair 2)") in lines(proc)
+    else:
+        assert any(line.startswith("note: 1 chain entries before the signer_pair entry") and line.endswith(f"({kind} 1)") for line in lines(proc))
     # Every statement below is one the operator's key really signed, and it names this engagement. Each is the
-    # statement of another kind, or of none, in an entry of this kind.
+    # statement of another kind, or of none, in an entry of this kind. In a signer_pair entry, the chain's first, it
+    # names no pair, so the entry does not hold as Knight's audit.pair_place reads it, and nothing in the chain counts.
     others = [said for other, said in OF_ITS_KIND.items() if other != kind]
+    wanted = [NOT_OF_ITS_KIND % kind] if kind != "signer_pair" else [f"not held: the signer_pair entry at chain entry 4 {MARKER_FAILS % NAMES_ANOTHER}"]
     for n, said in enumerate([*others, {}, {"later": True}]):
-        proc = run_checker(build(tmp_path / f"b{n}", steps=_steps_with(bundlefix.signed_step(kind, said))).root)
+        proc = run_checker(build(tmp_path / f"b{n}", steps=_steps_with(_signed_step(kind, said))).root)
         assert proc.returncode == 1, said
-        assert failures(proc) == [NOT_OF_ITS_KIND % kind], said
+        assert failures(proc) == wanted, said
 
 
 def test_a_statement_that_bends_its_kinds_mark_is_not_of_that_kind(tmp_path):
@@ -2793,26 +3645,49 @@ def test_a_statement_that_bends_its_kinds_mark_is_not_of_that_kind(tmp_path):
 
 def test_the_signed_scope_and_the_bundles_other_statements_pass_as_no_chain_entry(tmp_path):
     whole = build(tmp_path / "whole")
-    scope_raw = whole.files["scope/scope.canonical.json"]
-    scope_signature = base64.b64decode(whole.files["scope/scope.yaml.sig"]).hex()
+    scope_raw = whole.files["scope/scope.canonical.json"].decode()
+    scope_doc = json.loads(whole.files["scope/scope.yaml.sig"])
     manifest = json.loads((whole.root / "manifest.sig.json").read_text())
     report = json.loads(whole.files[whole.report + ".sig.json"])
+    last = len(bundlefix.STEPS)  # an entry put after the steps, and so after the chain's signer_pair entry
 
-    def entry(kind: str, statement: str, signature: str):
-        return kind, {"statement": statement, "signature": signature, "signer": bundlefix.signer_of(signature)}
+    def entry(kind: str, statement: str, signature):
+        signer = bundlefix.pair_signer_of(signature) if isinstance(signature, dict) else bundlefix.signer_of(signature)
+        return kind, {"statement": statement, "signature": signature, "signer": signer}
 
-    # The scope's own bytes under the scope's own signature: text the operator's key signed that is a JSON object and
-    # names this engagement. It is no statement of any entry, of a kind Knight always signs or of any other.
-    for n, kind in enumerate(("resume", "engagement_closed", "report_signed", "some_later_kind")):
-        proc = run_checker(build(tmp_path / f"scope{n}", steps=_steps_with(entry(kind, scope_raw.decode(), scope_signature))).root)
+    def as_its_kind(kind: str, statement: str):
+        """The statement as the pair signs an entry of `kind`: the document of that kind's signer kind."""
+        return entry(kind, statement, bundlefix.document(bundlefix.SIGNER_KIND.get(kind, kind), statement.encode()))
+
+    def another_key(kind: str, at: int) -> str:
+        return f"not held: the {kind} entry at chain entry {at} carries a signature that is not the operator's key's over its statement"
+
+    # The scope's own bytes: text the operator's key signed that is a JSON object and names this engagement. It is no
+    # statement of any entry, of a kind Knight always signs or of any other: as history, signed by the ed25519 half
+    # alone as a scope was before the pair, and after the signer_pair entry, by the pair as that entry's kind.
+    for n, kind in enumerate(("resume", "engagement_closed", "report_signed")):
+        proc = run_checker(build(tmp_path / f"scope{n}", steps=_steps_with(entry(kind, scope_raw, bundlefix.sign(scope_raw)))).root)
         assert proc.returncode == 1, kind
         assert failures(proc) == [A_SCOPE % kind], kind
+        proc = run_checker(build(tmp_path / f"scope-pair{n}", steps=[*bundlefix.STEPS, as_its_kind(kind, scope_raw)]).root)
+        assert failures(proc) == [(A_SCOPE % kind).replace("entry 4 ", f"entry {last} ")], kind
+    proc = run_checker(build(tmp_path / "scope-later", steps=_steps_with(entry("some_later_kind", scope_raw, bundlefix.sign(scope_raw)))).root)
+    assert failures(proc) == [A_SCOPE % "some_later_kind"]
+    # The pair's own scope document is a scope's, under the scope's label: as the signature of an entry it verifies as
+    # no entry kind's.
+    proc = run_checker(build(tmp_path / "scope-doc", steps=[*bundlefix.STEPS, entry("resume", scope_raw, scope_doc)]).root)
+    assert failures(proc) == [another_key("resume", last)]
     # A statement with a mark of its kind and an authorization beside it is a scope all the same.
     both = bundlefix.signed_step("resume", {"resume": True, "authorization": {"mode": "letter"}})
     assert failures(run_checker(build(tmp_path / "both", steps=_steps_with(both)).root)) == [A_SCOPE % "resume"]
-    # The manifest's statement and the report's, each really signed, as a resume or a close.
+    # The manifest's statement and the report's, each really signed, as a resume or a close: with the document the pair
+    # made for it, which is of another kind, and as the pair or the ed25519 half alone would sign that entry's kind.
     for n, (kind, doc) in enumerate((("resume", manifest), ("engagement_closed", manifest), ("resume", report), ("finding_rejected", report))):
-        proc = run_checker(build(tmp_path / f"lifted{n}", steps=_steps_with(entry(kind, doc["statement"], doc["signature"]))).root)
+        proc = run_checker(build(tmp_path / f"lifted{n}", steps=[*bundlefix.STEPS, entry(kind, doc["statement"], doc["signature"])]).root)
+        assert failures(proc) == [another_key(kind, last)], kind
+        proc = run_checker(build(tmp_path / f"lifted-pair{n}", steps=[*bundlefix.STEPS, as_its_kind(kind, doc["statement"])]).root)
+        assert failures(proc) == [(NOT_OF_ITS_KIND % kind).replace("entry 4 ", f"entry {last} ")], kind
+        proc = run_checker(build(tmp_path / f"lifted-history{n}", steps=_steps_with(entry(kind, doc["statement"], bundlefix.sign(doc["statement"])))).root)
         assert failures(proc) == [NOT_OF_ITS_KIND % kind], kind
 
 
@@ -2848,29 +3723,39 @@ def test_no_signature_in_the_chain_is_checked_once_the_manifests_signature_did_n
     # milliseconds of plain Python, and a chain at its cap holds a couple of hundred thousand: a bundle whose manifest
     # nobody signed is not owed that work.
     forged = bundlefix.signed_step("resume", {"resume": True, "halt_entry": None}, key=_other())
-    steps = [*_steps_with(forged), *[bundlefix.signed_step("resume", {"resume": True, "halt_entry": None}) for _ in range(30)]]
+    steps = [*_steps_with(forged), *[bundlefix.pair_step("resume", {"resume": True, "halt_entry": None}) for _ in range(30)]]
     bundle = build(tmp_path / "unsigned", steps=steps, manifest_key=_other())
     proc = run_checker(bundle.root)
     assert proc.returncode == 1
     assert failures(proc) == ["not held: the manifest's statement is not signed by the operator's key"]
     assert "not checked: the signatures in the chain, since the manifest's signature did not hold" in lines(proc)
     assert not any("chain entries that carry a signature" in line for line in lines(proc))
-    # Counted: three signatures are checked (the manifest's, the scope's, the report's), and none of the chain's 34.
+    # Counted: three signatures are checked (the manifest's, the scope's, the report's), and none of the chain's 35.
+    # The manifest's ed25519 half is another key's, so its ML-DSA-65 half is never checked.
     checker = bundlefix.load_checker()
-    real, calls = checker.ed25519_verify, []
+    real, real_mldsa, calls, mldsa_calls = checker.ed25519_verify, checker.mldsa65_verify, [], []
 
     def counting(public, message, signature):
         calls.append(1)
         return real(public, message, signature)
 
+    def counting_mldsa(public, message, signature, context):
+        mldsa_calls.append(1)
+        return real_mldsa(public, message, signature, context)
+
     checker.ed25519_verify = counting
+    checker.mldsa65_verify = counting_mldsa
     assert checker.main([str(bundle.root)]) == 1
-    assert len(calls) == 3, len(calls)
-    # With the manifest signed by the operator's key, every one of them is checked, and the forged one is named.
+    assert (len(calls), len(mldsa_calls)) == (3, 2)
+    # With the manifest signed by the operator's key, every one of them is checked, and the forged one is named: 35
+    # ed25519 halves, and the ML-DSA-65 halves of the 34 the pair signed (the forged entry is history, the ed25519 key's
+    # alone). The signer_pair entry is checked once more, both halves, where the place of the chain's history is read
+    # from it, so 36 and 35.
     calls.clear()
+    mldsa_calls.clear()
     signed = build(tmp_path / "signed", steps=steps)
     assert checker.main([str(signed.root)]) == 1
-    assert len(calls) == 3 + 34, len(calls)
+    assert (len(calls), len(mldsa_calls)) == (3 + 36, 3 + 35)
     capsys.readouterr()
     assert failures(run_checker(signed.root)) == ["not held: the resume entry at chain entry 4 carries a signature that is not the operator's key's over its statement"]
 
@@ -2998,26 +3883,27 @@ def test_a_fingerprint_is_a_row_of_its_own_from_the_first_column_where_no_bundle
     # What was left of the first finding: the writer cut the fingerprint line after its label, so the fingerprint sat on
     # a row that opened with four spaces, the opening of every row a long value from a bundle continues on. A reason
     # that names the letter's fingerprint with a space where the colon is then made a row one character away from it.
-    letter = bundlefix.fingerprint(_other())
+    letter = bundlefix.pair_fingerprint(_other())
     reason = "operator key in the engagement letter is " + letter.replace(":", " ")
     bundle = build(tmp_path / "bundle", steps=_refused([reason]))
     bundlefix.add_witness(bundle)
     proc = run_checker(bundle.root)
     assert proc.returncode == 0, proc.stdout
     written = bundlefix.rows(proc)
-    mine = bundlefix.fingerprint(bundlefix.OPERATOR)
+    mine = bundlefix.pair_fingerprint()
     client = f"{bundlefix.ssh_fingerprint(bundlefix.ssh_key_blob(bundlefix.CLIENT))} (ssh-ed25519)"
     # Each fingerprint is one whole row, right under its label.
     assert written[written.index("operator key fingerprint:") + 1] == mine
     assert written[written.index("witness key fingerprint:") + 1] == client
-    # The forged one is in the output, to be read, and only on a row that opens as a continued row does.
-    forged = [row for row in written if letter[7:] in row]
-    assert forged == [bundlefix.CONTINUED + "sha256 " + letter[7:] + "'"]
+    # The forged one is in the output, to be read, and only on rows that open as a continued row does.
+    forged = [row for row in written if "pair-sha256 " in row or letter[-16:] in row]
+    assert forged and all(row.startswith(bundlefix.CONTINUED) for row in forged), forged
+    assert "".join(row[len(bundlefix.CONTINUED):] for row in forged).endswith("pair-sha256 " + letter[12:] + "'")
     # No row that starts at the first column holds anything but the checker's own opening words, at any width a
     # terminal does not wrap: so a fingerprint at the first column is the checker's.
     for row in written:
         assert row.startswith(bundlefix.CONTINUED) or OWN_OPENING.match(row), row
-    assert [row for row in written if re.match(r"(sha256|SHA256)", row)] == [mine, client]
+    assert [row for row in written if re.match(r"(pair-sha256|sha256|SHA256)", row)] == [mine, client]
 
 
 # --- the last round: a value printed as it is never opens a row ---------------------------------------
@@ -3025,39 +3911,40 @@ def test_a_fingerprint_is_a_row_of_its_own_from_the_first_column_where_no_bundle
 
 def _raw_hostile(tmp_path) -> list:
     """Runs over bundles whose values that are printed as they are (the engagement id, a file's name, the report's name,
-    the keys of each count, a witness's key type) each spell `sha256` and the hex of the fingerprint in the engagement
-    letter, as far as its pattern lets it."""
-    digits = bundlefix.fingerprint(_other())[7:]
-    word = "sha256_" + digits[:57]
+    the keys of each count, a witness's key type) each spell `pair-sha256` and the hex of the fingerprint in the
+    engagement letter, as far as its pattern lets it: a count's key, a plain word, spells `pair_sha256_`."""
+    digits = bundlefix.pair_fingerprint(_other())[12:]
+    word = "pair_sha256_" + digits[:52]
     steps = [("evidence_key", {"custody": "file"}), ("call", {"status": word}), ("call", {"status": "refused", "reasons": ["no"]}),
              ("sched", {"op": "refuse", "reason": word, "count": 1}), ("finding_replayed", {"result": word})]
     # The engagement id, which is in the second line of every run and in the chain's file name.
-    named = build(tmp_path / "engagement", steps=steps, engagement="sha256." + digits)
-    (named.root / ("sha256." + digits)).write_bytes(b"x")
+    named = build(tmp_path / "engagement", steps=steps, engagement="pair-sha256." + digits)
+    (named.root / ("pair-sha256." + digits)).write_bytes(b"x")
     (named.root / named.chain_path).unlink()
     # The report's name, in the lines that say its signature file is missing, and a key type no tool knows.
     report = build(tmp_path / "report", steps=steps)
     was = report.report
-    report.report = "report/sha256." + digits + ".md"
+    report.report = "report/pair-sha256." + digits + ".md"
     for end in ("", ".sig.json"):
         report.files[report.report + end] = report.files.pop(was + end)
         (report.root / (was + end)).unlink()
     report.relist()
     report.write()
     (report.root / (report.report + ".sig.json")).unlink()
-    kind = ("sha256." + digits[:57]).encode()
+    kind = ("pair-sha256." + digits[:52]).encode()
     blob = bundlefix.ssh_string(kind) + bundlefix.ssh_string(b"k" * 32)
     bundlefix.add_witness(report, public=kind + b" " + base64.b64encode(blob) + b"\n", key_blob=blob, sig_type=kind)
     return [run_checker(named.root), run_checker(report.root), run_checker(build(tmp_path / "counts", steps=steps).root)]
 
 
 def test_a_value_printed_as_it_is_never_opens_a_row_and_never_spells_a_fingerprint(tmp_path):
-    digits = bundlefix.fingerprint(_other())[7:]
-    mine = bundlefix.fingerprint(bundlefix.OPERATOR)
+    digits = bundlefix.pair_fingerprint(_other())[12:]
+    mine = bundlefix.pair_fingerprint()
     outputs = _raw_hostile(tmp_path)
     said = "\n".join("\n".join(lines(proc)) for proc in outputs)
     # Each hostile value is printed, so the run did reach the line that names it.
-    for words in ("engagement: sha256.", "held: sha256.", "held: chain/sha256.", "held: report/sha256.", "of type sha256.", "(sha256_", "calls (sha256_"):
+    for words in ("engagement: pair-sha256.", "held: pair-sha256.", "held: chain/pair-sha256.", "held: report/pair-sha256.", "of type pair-sha256.",
+                  "(pair_sha256_", "calls (pair_sha256_"):
         assert words in said, words
     for proc in outputs:
         written = bundlefix.rows(proc)
@@ -3065,18 +3952,18 @@ def test_a_value_printed_as_it_is_never_opens_a_row_and_never_spells_a_fingerpri
         for row in written:
             # A row opens with the checker's own words, or is a continued row whose first word is the checker's too.
             assert row.startswith(bundlefix.CONTINUED) or OWN_OPENING.match(row), row
-            assert row == mine or re.match(r" *((chain|report)/)?[(']?sha256", row) is None, row
+            assert row == mine or re.match(r" *((chain|report)/)?[(']?(pair.)?sha256", row) is None, row
             # No value printed as it is holds more than 48 characters, so none holds a fingerprint's 64.
             assert digits[:48] not in row, row
         for width in WIDTHS:
             shown = _terminal_rows(proc, width)
-            assert [row for row in shown if row.lstrip(" ").startswith(("sha256:", "SHA256:"))] == [mine[:width]], width
+            assert [row for row in shown if row.lstrip(" ").startswith(("pair-sha256:", "sha256:", "SHA256:"))] == [mine[:width]], width
             if width >= 76:
                 assert shown == written
     # A value over the length shown says so in fixed words, on the row of the words before it.
     first = bundlefix.rows(outputs[0])
-    assert first[1] == "engagement: sha256." + digits[:41] + " (cut)"
-    assert f"not held: sha256.{digits[:41]} (cut) is in the bundle and the manifest does not list it" in lines(outputs[0])
+    assert first[1] == "engagement: pair-sha256." + digits[:36] + " (cut)"
+    assert f"not held: pair-sha256.{digits[:36]} (cut) is in the bundle and the manifest does not list it" in lines(outputs[0])
 
 
 def test_the_writer_never_cuts_a_line_before_a_value_marked_to_stay_on_its_row(capsys):
@@ -3103,19 +3990,19 @@ def test_the_writer_never_cuts_a_line_before_a_value_marked_to_stay_on_its_row(c
 
 # --- the last round: a long run says so, and a stopped one ends in words ------------------------------
 
-SIGNATURES_NEXT = ("note: this tool now checks the signatures of %d chain entries, a few thousandths of a second each. Until a line below says they held, it is "
-                   "still at work")
+SIGNATURES_NEXT = ("note: this tool now checks the signatures of %d chain entries, about 8 thousandths of a second each for one the signer pair "
+                   "signed, both halves, and about 4 for one from before the pair. Until a line below says they held, it is still at work")
 
 
 def test_the_checker_says_how_many_signatures_it_is_about_to_check(tmp_path, monkeypatch):
-    # A chain at its cap holds some 166,000 signed entries, about eleven minutes of plain Python. Without this line the
-    # screen held the fingerprints and a run of held lines above a cursor that did not move.
+    # A chain at its cap holds some 166,000 signed entries, about twenty minutes of plain Python for both halves of the
+    # pair. Without this line the screen held the fingerprints and a run of held lines above a cursor that did not move.
     out = lines(run_checker(build(tmp_path / "bundle").root))
-    at = out.index(SIGNATURES_NEXT % 3)
-    assert out[at + 1].startswith("held: the 3 chain entries that carry a signature are signed by the operator's key")
+    at = out.index(SIGNATURES_NEXT % 4)
+    assert out[at + 1].startswith(f"held: the 4 chain entries that carry a signature from the signer_pair entry at chain entry {bundlefix.PLACE} on")
     # An entry of a kind Knight always signs is counted though it carries no signature: it is looked at, and fails.
     bare = build(tmp_path / "bare", steps=_steps_with(("resume", {"operator": "operator-1"})))
-    assert SIGNATURES_NEXT % 4 in lines(run_checker(bare.root))
+    assert SIGNATURES_NEXT % 5 in lines(run_checker(bare.root))
     # The line is on the screen before the work starts: the writer hands every line to the terminal as it is written.
     checker = bundlefix.load_checker()
     calls: list[str] = []
@@ -3136,7 +4023,7 @@ def test_the_checker_says_how_many_signatures_it_is_about_to_check(tmp_path, mon
 
 def test_a_run_the_reader_stops_ends_in_words_and_the_not_held_sentence(tmp_path, capsys):
     checker = bundlefix.load_checker()
-    steps = [*bundlefix.STEPS, *[bundlefix.signed_step("resume", {"resume": True, "halt_entry": None}) for _ in range(20)]]
+    steps = [*bundlefix.STEPS, *[bundlefix.pair_step("resume", {"resume": True, "halt_entry": None}) for _ in range(20)]]
     bundle = build(tmp_path / "bundle", steps=steps)
     real, calls = checker.ed25519_verify, []
 
@@ -3149,10 +4036,10 @@ def test_a_run_the_reader_stops_ends_in_words_and_the_not_held_sentence(tmp_path
     checker.ed25519_verify = stopped_at_the_tenth
     assert checker.main([str(bundle.root)]) == 1
     out = bundlefix.joined(capsys.readouterr().out.split("\n")[:-1])
-    assert SIGNATURES_NEXT % 23 in out
+    assert SIGNATURES_NEXT % 24 in out
     assert [line for line in out if line.startswith("not held: ")] == ["not held: this tool was stopped before it finished, so the rest was not checked"]
     # No line says the chain's signatures held, and the run ends as every run does: the list, then the sentence.
-    assert not any("chain entries that carry a signature are signed" in line for line in out)
+    assert not any("chain entries that carry a signature" in line and line.startswith("held: ") for line in out)
     assert out[-len(CANNOT_CHECK) - 2:-1] == ["This tool cannot check:", *CANNOT_CHECK] and out[-1] == not_held(1)
 
 

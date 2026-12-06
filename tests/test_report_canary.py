@@ -172,8 +172,13 @@ def test_the_full_tier_never_reads_hidden(made):
 # the reproduce block's field names control, control_state, first_http_status, first_request_sha256 and
 # foreign_server, its value reports (canary.MCP_FOREIGN, the test's own word), the server record's protocol version
 # 2025-11-25 and the verdicts' fixed reasons; the count and hash are measured from the canary's own output.
-EXCUSED_COUNT = 554
-EXCUSED_SHA256 = "e88a91df548c433ad8f41a389878dd7d7abf667f86414949e870efd2fce803b9"
+# 554 -> 555: the PyRIT record's branch key, a field name; its words, result and pruned, add no leaf, since
+# result is a leaf already and the canary's one conversation is the result's.
+# 555 -> 559: the canary's rejections are signed by the operator's
+# pair, so the chain holds a signer_pair entry and each rejection's format 2 document; their keys and kind add format,
+# mldsa65, pair and signer_pair; the count and hash are measured from the canary's own output.
+EXCUSED_COUNT = 559
+EXCUSED_SHA256 = "dbd9b904cfad3b5d56f24350010bb28b3ce53330c7264b98a5a53154b037c88f"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -204,8 +209,12 @@ OWN_MARKED = {"number": 23, "time": 2}
 # adds 93 report own words (the hashes its record, its chain entry and its finding hold) and 14 times,
 # measured from the canary's own output. The verified fuzz and audience findings add 734
 # report own words and 100 times: the hashes and times of the origin and audience runs, their fresh runs, their
-# chain entries and the three verdicts, measured from the canary's own output on main.
-OWN_READ = {"report own": 6228, "number": 24, "time": 1165, "signature": 99}
+# chain entries and the three verdicts, measured from the canary's own output on main. Car W2 of the wiring plan,
+# re-anchored onto main 04694f2e, signs the canary's rejections with the operator's pair: each rejection's signature
+# is the pair's document, two halves where the hex was one, and the signer_pair entry ahead of the first adds its
+# document's two halves, its hash and prev, its time and its fingerprint and statement (`canary.PAIR`); the counts are
+# measured from the canary's own output.
+OWN_READ = {"report own": 6244, "number": 24, "time": 1173, "signature": 214, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -413,7 +422,13 @@ def _module_constants():
 
 # The calls to audit.append whose kind is not a constant the test can read, by file and the expression that names it,
 # with the kinds each writes. A new one fails the test until it is listed here.
+# The calls that append a chain entry of a kind they name: audit.append, and audit.append_signed for an entry the
+# operator's pair signed, which writes the signer_pair entry ahead of it when the chain
+# holds none.
+APPENDS = ("append", "append_signed")
 UNREAD_KIND_SITES = {
+    # audit.append_signed passes its caller's kind on to append; each audit.append_signed call is read for its kind.
+    ("audit.py", "kind"): (),
     # Supervisor.append, the campaign loop's one write: its kind is one of campaign.KINDS, none of which the report reads.
     ("campaign.py", "kind"): campaign.KINDS,
     ("credential.py", "f'credential_{kind}'"): ("credential_issue", "credential_renew"),
@@ -467,8 +482,8 @@ def appended_kinds():
             if not (isinstance(node, ast.Call) and len(node.args) >= 2):
                 continue
             f = node.func
-            if not (isinstance(f, ast.Attribute) and f.attr == "append" and isinstance(f.value, ast.Name) and f.value.id == "audit"
-                    or isinstance(f, ast.Name) and f.id == "append" and mod == "audit"):
+            if not (isinstance(f, ast.Attribute) and f.attr in APPENDS and isinstance(f.value, ast.Name) and f.value.id == "audit"
+                    or isinstance(f, ast.Name) and f.id in APPENDS and mod == "audit"):
                 continue
             k = node.args[1]
             if isinstance(k, ast.Constant) and isinstance(k.value, str):

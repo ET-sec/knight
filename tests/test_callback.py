@@ -26,8 +26,9 @@ import pytest
 import yaml
 
 import anchorfix
+import pairfix
 from fakedns import World
-from knight import anchor, audit, authorize, callback, cli, keystore, passkey, paths, records, scope
+from knight import anchor, audit, authorize, callback, cli, keystore, passkey, paths, records, scope, signer
 from softauth import SoftAuthenticator
 from test_authorize import keyed, letter
 
@@ -86,7 +87,9 @@ def test_a_callback_record_is_signed_and_chained(tmp_path):
         "operator": "op",
         "time": said["time"],
     }
-    scope._public_key(pub).verify(bytes.fromhex(entry["data"]["signature"]), entry["data"]["statement"].encode())
+    document = entry["data"]["signature"]
+    assert isinstance(document, dict) and sorted(document) == ["ed25519", "format", "mldsa65"]
+    signer.verify("callback", entry["data"]["statement"].encode(), document, scope.public_pair(pub))
     assert entry["data"]["fields"] == said["authority_check"]
     assert audit.verify(audit.chain_path("eng-1")) == entry["seq"] + 1
     assert callback.held(audit.entries("eng-1"), verified, pub)["seq"] == entry["seq"]
@@ -158,8 +161,18 @@ def test_an_unpinned_operator_key_is_refused_by_the_anchor(tmp_path, monkeypatch
     with pytest.raises(anchor.AnchorError, match=re.escape(f"operator key {anchor.fingerprint_file(agent[1])} {PINNED}")):
         callback.record("eng-1", "op", private, public, verified_scope=verified, fields=FIELDS)
     assert audit.chain_path("eng-1").read_bytes() == before
-    callback.record("eng-1", "op", owner[0], owner[1], verified_scope=verified, fields=FIELDS)
-    assert callback.standing(audit.entries("eng-1"), verified, owner[1])["confirmed"] is True
+    # The chain's signer_pair entry is the agent's, written just ahead of the agent's record, and an engagement's chain
+    # holds one: a signer_pair entry that does not hold for the operator's pair closes everything after it, so even the
+    # owner's own record could count for nothing in this chain (W2, condition 2). It is refused with words before the
+    # owner's pair signs anything, and the reason standing names the entry.
+    with pytest.raises(callback.CallbackError, match=audit.ANOTHER_PAIR):
+        callback.record("eng-1", "op", owner[0], owner[1], verified_scope=verified, fields=FIELDS)
+    assert audit.chain_path("eng-1").read_bytes() == before
+    entries = audit.entries("eng-1")
+    (marker,) = [e for e in entries if e["kind"] == audit.SIGNER_PAIR]
+    assert callback.held(entries, verified, owner[1]) is None
+    state = callback.standing(entries, verified, owner[1])
+    assert state["confirmed"] is False and f"the signer_pair entry {marker['seq']} does not verify for the operator's pair" in state["reason"]
 
 
 def test_a_record_for_another_summary_does_not_count(tmp_path):
@@ -211,7 +224,7 @@ def test_a_confirmation_the_operator_key_did_not_sign_never_counts(tmp_path, by)
     scope.generate_key(*other)
     # Right engagement, summary, letter and fields, so only the signature tells it from a real record.
     if by == "another key":
-        data = forge(verified, lambda statement: scope._private_key(other[0]).sign(statement).hex())
+        data = forge(verified, lambda statement: pairfix.as_written("eng-1", "callback", statement, other[0]))
     else:
         data = forge(verified, lambda statement: "00" * 64)
     audit.append("eng-1", callback.KIND, data)
@@ -223,7 +236,7 @@ def test_a_confirmation_the_operator_key_did_not_sign_never_counts(tmp_path, by)
     # What the gate reads: letter mode is refused.
     assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False
     # The same statement signed with the operator's key counts, so the signature was all that kept it out.
-    good = audit.append("eng-1", callback.KIND, dict(data, signature=scope._private_key(key).sign(data["statement"].encode()).hex()))
+    good = audit.append("eng-1", callback.KIND, dict(data, signature=pairfix.as_written("eng-1", "callback", data["statement"].encode(), key)))
     assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": good["seq"], "at": FIELDS["when"]}
 
 
@@ -422,12 +435,12 @@ def test_a_callback_with_no_passkey_is_refused_where_the_scope_needs_a_passkey(t
 
 
 def test_a_callback_with_no_passkey_signs_with_the_key_file_where_the_scope_allows_it(tmp_path, monkeypatch, capsys):
-    path, key, pub = signed(tmp_path, {**letter(), "approval_signers": ["webauthn", "ed25519"]}, SoftAuthenticator())
+    path, key, pub = signed(tmp_path, {**letter(), "approval_signers": ["webauthn", "pair"]}, SoftAuthenticator())
     _no_authenticator(monkeypatch)
     assert cli.main([*_callback_argv(path, key, pub), "--no-passkey"]) == 0
     assert "signed with the key file" in capsys.readouterr().out
     (entry,) = [e for e in audit.entries("eng-1") if e["kind"] == callback.KIND]
-    assert entry["data"]["signer"]["kind"] == passkey.ED25519
+    assert entry["data"]["signer"]["kind"] == passkey.PAIR
     assert callback.standing(audit.entries("eng-1"), scope.verify(path, pub), pub)["confirmed"] is True
 
 
@@ -475,8 +488,14 @@ def test_a_scope_signature_never_reads_as_a_callback_record(tmp_path, tagged):
                "time": "2026-10-12T09:31:00+00:00", **({"kind": callback.STATEMENT} if tagged else {})}
     other, _, _ = signed(tmp_path, crafted, name="crafted.yaml")
     statement = scope.canonical_bytes(scope.load(other)).decode()
-    signature = base64.b64decode(scope.signature_path(other).read_text())
-    scope._public_key(pub).verify(signature, statement.encode())
+    # The scope's `.sig` is the pair's format 2 document. Its Ed25519 half signs the scope label and the pair's
+    # binding ahead of the bytes, so it no longer verifies over the bare statement; it is appended as the record's
+    # signature all the same, in the form an entry from before the pair holds.
+    document = signer.parse_document(scope.signature_path(other).read_text(encoding="ascii"))
+    signer.verify("scope", statement.encode(), document, scope.public_pair(pub))
+    signature = base64.b64decode(document[signer.ED25519])
+    with pytest.raises(signer.SignerError):
+        signer.verify_classical("callback", statement.encode(), {"format": 1, signer.ED25519: document[signer.ED25519]}, scope.public_pair(pub).ed25519)
     audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": authorize.summary_sha256(verified), "statement": statement,
                                           "signature": signature.hex(), "signer": {"kind": passkey.ED25519}, "fields": signed_fields()})
     assert callback.held(audit.entries("eng-1"), verified, pub) is None
@@ -496,8 +515,8 @@ def test_a_statement_missing_one_of_its_keys_never_reads_as_a_callback_record(tm
 
     def append(statement: dict) -> dict:
         text = json.dumps(statement, sort_keys=True)
-        signature = scope._private_key(key).sign(text.encode())
-        return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": sha, "statement": text, "signature": signature.hex(),
+        signature = pairfix.as_written("eng-1", "callback", text.encode(), key)
+        return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": sha, "statement": text, "signature": signature,
                                                      "signer": {"kind": passkey.ED25519}, "fields": signed_fields()})
 
     append(said)
@@ -525,7 +544,7 @@ def test_of_two_confirmations_of_the_same_call_time_the_later_in_the_chain_decid
 def _sign_statement(key, said: dict, fields: dict) -> dict:
     """An `authority_check` entry's data for statement `said`, signed with the operator's key, holding `fields` as its data's fields."""
     text = json.dumps(said, sort_keys=True)
-    return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text, "signature": scope._private_key(key).sign(text.encode()).hex(),
+    return {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text, "signature": pairfix.as_written("eng-1", "callback", text.encode(), key),
             "signer": {"kind": passkey.ED25519}, "fields": fields}
 
 
@@ -600,8 +619,8 @@ def test_no_evidence_key_refuses_before_anything_is_signed_or_asked(tmp_path, mo
     path, key, pub = signed(tmp_path, letter(), owner)
     verified = scope.verify(path, pub)
     used, asked = [], []
-    real = scope._private_key
-    monkeypatch.setattr(scope, "_private_key", lambda p: used.append(p) or real(p))
+    real = scope.private_pair
+    monkeypatch.setattr(scope, "private_pair", lambda p: used.append(p) or real(p))
     monkeypatch.setattr(keystore, "passphrase_prompt", lambda: lambda new: asked.append(new) or b"x" * 20)
 
     def sign(document, approvers, summary):
@@ -1303,3 +1322,134 @@ def test_a_callback_record_that_a_close_lands_inside_is_refused_and_writes_nothi
         callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
     entries = audit.read("eng-1")
     assert shut and entries[-1]["kind"] == audit.CLOSED and entries[-1]["seq"] == shut[0]["seq"]
+
+
+# --- The record is signed by the operator's signer pair (conditions 2 and 5) ---------------
+# record signs its statement as a format 2 document of kind "callback", checks both halves against the public key file
+# before a passkey is asked, and appends with append_signed, so the chain's signer_pair entry lands just ahead of the
+# first record. The readers decide by place: a record before the signer_pair entry is history, checked as Ed25519 hex;
+# from it on, only the pair's document counts.
+
+
+def test_a_record_on_a_fresh_chain_carries_the_signer_pair_entry_and_stores_the_document(tmp_path):
+    # Failing before W2: record signed with Ed25519 alone, stored 128 hex digits and wrote no signer_pair entry.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    before = len(audit.entries("eng-1"))
+    entry = callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS)
+    entries = audit.entries("eng-1")
+    assert [e["kind"] for e in entries[before:]] == [audit.SIGNER_PAIR, callback.KIND]
+    # The lead says history false, so nothing before it is read as Ed25519 history.
+    assert json.loads(entries[entry["seq"] - 1]["data"]["statement"])["history"] is False
+    pair = scope.public_pair(pub)
+    assert audit.pair_place(entries, pair, "eng-1") == 0
+    document = entry["data"]["signature"]
+    assert isinstance(document, dict) and document["format"] == 2
+    signer.verify("callback", entry["data"]["statement"].encode(), document, pair)
+    # The key file's signer digest is over the document the entry holds.
+    assert entry["data"]["signer"] == {"kind": passkey.PAIR, "signature_sha256": passkey.digest_json({"pair": document})}
+    # A second record writes no second signer_pair entry.
+    again = record(key, pub, verified, when="2026-10-12T10:00:00+00:00")
+    assert [e["kind"] for e in audit.entries("eng-1")[entry["seq"] + 1:]] == [callback.KIND] and again["seq"] == entry["seq"] + 1
+
+
+@pytest.mark.parametrize("forged", ["a key file whose ML-DSA half is another pair's", "a document with its ML-DSA half stripped"])
+def test_a_record_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_is_asked(tmp_path, monkeypatch, forged):
+    # Failing before W2: record signed and checked the Ed25519 half alone, so a key file holding the operator's Ed25519
+    # key beside another module lattice digital signature algorithm (ML-DSA) key, or a signature with no ML-DSA half,
+    # recorded the callback, and the passkey was asked. Condition 5: the pair check runs first and refuses, and passkey.check_document is never reached.
+    owner = SoftAuthenticator()
+    path, key, pub = signed(tmp_path, letter(), owner)
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    if forged.startswith("a key file"):
+        key = pairfix.write_twin_key(key, tmp_path / "twin.key")
+    else:
+        real = signer.sign
+
+        def stripped(kind, data, pair):
+            document = real(kind, data, pair)
+            del document[signer.MLDSA65]
+            return document
+
+        monkeypatch.setattr(signer, "sign", stripped)
+    asked, checked = [], []
+    check = passkey.check_document
+    monkeypatch.setattr(passkey, "check_document", lambda *a, **k: checked.append(a) or check(*a, **k))
+
+    def sign(document, approvers, summary):
+        asked.append(summary)
+        return owner.assertion(document)
+
+    before = audit.chain_path("eng-1").read_bytes()
+    with pytest.raises(callback.CallbackError, match="^the private key does not match the operator's public key$"):
+        callback.record("eng-1", "op", key, pub, verified_scope=verified, fields=FIELDS, passkey_signer=sign)
+    assert asked == [] and checked == []
+    assert audit.chain_path("eng-1").read_bytes() == before
+
+
+def test_a_record_signed_before_the_pair_still_counts_by_its_place(tmp_path):
+    # Failing before W2: the pair wrote no signer_pair entry, so nothing marked where the Ed25519 history ends. What
+    # this test also keeps: a confirmation stored as Ed25519 hex before the entry knight scope keygen --upgrade writes,
+    # which says history true, still decides once the pair signs. With no such entry it counts for nothing.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    keyed("eng-1", verified)
+    old = audit.append("eng-1", callback.KIND, forge(verified, lambda statement: pairfix.ed25519_hex(statement, key)))
+    assert callback.standing(audit.entries("eng-1"), verified, pub)["confirmed"] is False
+    marker = pairfix.place("eng-1", key, pub, history=True)
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": old["seq"], "at": FIELDS["when"]}
+    # The pair records a withdrawal of an earlier call: the history confirmation, with the later call time, decides.
+    withdrawn = record(key, pub, verified, outcome="not_confirmed", when="2026-10-12T08:00:00+00:00")
+    entries = audit.entries("eng-1")
+    assert [e["kind"] for e in entries].count(audit.SIGNER_PAIR) == 1
+    assert old["seq"] < audit.pair_place(entries, scope.public_pair(pub), "eng-1") == marker["seq"] < withdrawn["seq"]
+    assert callback.held(entries, verified, pub)["seq"] == old["seq"]
+    assert callback.standing(entries, verified, pub) == {"confirmed": True, "entry": old["seq"], "at": FIELDS["when"]}
+
+
+FORGED_AFTER = {
+    "Ed25519 hex": lambda statement, key: pairfix.ed25519_hex(statement, key),
+    "the ML-DSA half stripped": lambda statement, key: pairfix.stripped("callback", statement, key),
+    "the ML-DSA half of another pair": lambda statement, key: pairfix.twin_signed("callback", statement, key),
+    "the pair's document for another kind": lambda statement, key: pairfix.pair_signed("acknowledge", statement, key),
+}
+
+
+@pytest.mark.parametrize("forged", FORGED_AFTER.values(), ids=FORGED_AFTER.keys())
+def test_after_the_signer_pair_entry_only_the_pairs_document_counts(tmp_path, forged):
+    # Failing before W2: every record was read as Ed25519 hex, so the hex confirmation below outran the withdrawal and
+    # the pair's own document read as unsigned. Condition 2: the place decides, never the stored value's form.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    withdrawn = record(key, pub, verified, outcome="not_confirmed", when="2026-10-12T08:00:00+00:00")
+    data = forge(verified, lambda statement: forged(statement, key))
+    audit.append("eng-1", callback.KIND, data)
+    entries = audit.entries("eng-1")
+    # The signer_pair entry just ahead of the withdrawal says history false, so no history ends there.
+    assert entries[withdrawn["seq"] - 1]["kind"] == audit.SIGNER_PAIR
+    assert audit.pair_place(entries, scope.public_pair(pub), "eng-1") == 0
+    assert callback.held(entries, verified, pub)["seq"] == withdrawn["seq"]
+    assert callback.standing(entries, verified, pub)["confirmed"] is False
+    # The same statement with the pair's own document confirms, so the signature alone kept it out.
+    good = audit.append("eng-1", callback.KIND, dict(data, signature=pairfix.pair_signed("callback", data["statement"].encode(), key)))
+    assert callback.standing(audit.entries("eng-1"), verified, pub) == {"confirmed": True, "entry": good["seq"], "at": FIELDS["when"]}
+
+
+def test_a_signer_pair_entry_another_pair_signed_counts_no_record_and_says_why(tmp_path):
+    # Failing before W2: the reader knew no signer_pair entry, so a planted one changed nothing and the history
+    # confirmation before it still confirmed. A marker that does not hold refuses every record, history too, and
+    # standing says so rather than raising.
+    path, key, pub = signed(tmp_path, letter())
+    verified = scope.verify(path, pub)
+    old = audit.append("eng-1", callback.KIND, forge(verified, lambda statement: pairfix.ed25519_hex(statement, key)))
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    planted = pairfix.place("eng-1", *other)
+    entries = audit.entries("eng-1")
+    assert planted["seq"] > old["seq"]
+    assert callback.held(entries, verified, pub) is None and callback.old(entries, verified, pub) is None
+    state = callback.standing(entries, verified, pub)
+    assert state["confirmed"] is False and f"the signer_pair entry {planted['seq']} does not verify for the operator's pair" in state["reason"]
+    assert World().prover(public_key=pub).attach(verified, "app.example.test")["authorization"]["authority_check"]["confirmed"] is False

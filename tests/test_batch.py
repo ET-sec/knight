@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from opabin import needs_opa
 
+import pairfix
 import planfile
 from knight import approval, audit, batch, cli, decision, dispatch, failure, gate, records, run, scope
 from knight.gate import repo_root
@@ -86,7 +87,7 @@ def test_a_batch_covers_only_the_ranks_it_lists(home, tmp_path, keys, capsys, do
     [
         (lambda b: b["items"][0].update(target="other.lab.test"), "does not match its contents"),
         (lambda b: b.update(signature=""), "has no signature"),
-        (lambda b: b.update(signature="!!"), "not valid base64"),
+        (lambda b: b.update(signature="!!"), "batch signature does not match its contents: the signature document is not a mapping"),
         (lambda b: b.update(format="other"), "not a knight-batch-approval/2 document"),
     ],
 )
@@ -100,9 +101,60 @@ def test_a_tampered_batch_is_refused(home, tmp_path, keys, capsys, docker, chang
     assert docker == []
 
 
+def hand_batch(keys, **changes):
+    """A batch as batch.sign writes one, made by hand so batch.expand can be shown a signature on its own."""
+    import pairfix
+
+    doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "r1", "plan_sha256": "b" * 64, "plan_entry": 1, "items": [],
+           "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=5)).strftime(approval.STAMP), "nonce": "n" * 22,
+           **changes}
+    doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), keys[0])
+    return doc
+
+
+def test_a_batch_holds_the_pairs_format_2_document(home, tmp_path, keys, capsys):
+    # Car W2: failing before, a batch held the Ed25519 half's signature in base64.
+    from knight import signer
+
+    code, *_, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    signed_batch = json.loads(out.read_text())
+    assert isinstance(signed_batch["signature"], dict) and signed_batch["signature"]["format"] == 2
+    signer.verify("batch", batch.canonical_bytes(signed_batch), signed_batch["signature"], scope.public_pair(keys[1]))
+
+
+@pytest.mark.parametrize("forge", ["the ML-DSA half stripped", "the ML-DSA half of another pair", "an approval's document", "before the pair"])
+def test_a_batch_signature_the_pair_did_not_make_whole_is_refused(home, keys, forge):
+    import base64
+
+    import pairfix
+
+    doc = hand_batch(keys)
+    covered = batch.canonical_bytes(doc)
+    if forge == "an approval's document":
+        doc["signature"] = pairfix.pair_signed("approval", covered, keys[0])
+    elif forge == "before the pair":
+        doc["signature"] = base64.b64encode(scope.private_pair(keys[0]).ed25519.sign(covered)).decode("ascii")
+    else:
+        doc["signature"] = pairfix.FORGED[forge]("batch", covered, keys[0])
+    with pytest.raises(batch.BatchError, match="batch signature does not match its contents"):
+        batch.expand(doc, {}, {"rank": 1, "sha256": "b" * 64}, "operator-1", keys[1])
+
+
+def test_a_plan_recording_the_scope_signature_from_before_the_pair_is_never_signed(home, tmp_path, keys, capsys):
+    # A plan an older Knight made recorded the scope's `.sig` as the Ed25519 half's base64. knight plan
+    # --check reads it as history; nothing acts on it, so batch.sign refuses it and says to make the plan again.
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    doc["recorded"]["scope_signature"] = __import__("pairfix").before_pair_scope_sig(path, keys[0]).strip()
+    code, *_ = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code != 0
+    err = capsys.readouterr().err
+    assert "does not reproduce" in err and "make the plan again" in err, err
+
+
 def resign(doc, keys, **changes):
     doc = dict(doc, **changes)
-    doc["signature"] = __import__("base64").b64encode(scope._private_key(keys[0]).sign(batch.canonical_bytes(doc))).decode()
+    doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), keys[0])
     return doc
 
 
@@ -399,6 +451,16 @@ def test_an_unreadable_batch_is_refused(tmp_path):
     bad = tmp_path / "b.json"
     bad.write_text("[]")
     with pytest.raises(batch.BatchError, match="not a JSON object"):
+        batch.load(bad)
+
+
+def test_a_batch_that_holds_one_name_twice_is_refused(tmp_path):
+    # Failing before the fix: approval.load_json parsed with json.loads, which keeps the last of two values for
+    # one name, so a batch holding "plan_sha256" twice was read as the second; another reader may take the first. It
+    # is read as signer.loads reads a signature, a name twice refused.
+    bad = tmp_path / "b.json"
+    bad.write_text('{"plan_sha256": "a", "plan_sha256": "b"}')
+    with pytest.raises(batch.BatchError, match=f"cannot read batch approval {bad}: a JSON object holds one name twice"):
         batch.load(bad)
 
 

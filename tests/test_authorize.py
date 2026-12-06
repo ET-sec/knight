@@ -32,6 +32,7 @@ from opabin import needs_opa
 import conftest
 import fakebackend
 import fakedns as f
+import pairfix
 import sealed
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
@@ -2441,8 +2442,9 @@ def test_cli_check_names_a_v1_record(tmp_path, capsys, monkeypatch, world_cli):
             "authority_check": dict(CALLBACK), "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
     text = json.dumps(said, sort_keys=True)
     old = audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text,
-                                                 "signature": scope._private_key(pub.parent / "op.key").sign(text.encode()).hex(),
+                                                 "signature": scope.private_pair(pub.parent / "op.key").ed25519.sign(text.encode()).hex(),
                                                  "signer": {"kind": "ed25519"}, "fields": dict(CALLBACK)})
+    _upgraded(pub)
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
     out = capsys.readouterr().out
     assert (f"\nphone callback: NOT confirmed, so every letter mode call is refused: the phone callback recorded at audit chain entry {old['seq']} "
@@ -2549,8 +2551,14 @@ def _v1_record(verified: dict, key: Path, **fields) -> dict:
             "authority_check": CALLBACK | fields, "operator": "op", "time": "2026-10-12T09:31:00+00:00"}
     text = json.dumps(said, sort_keys=True)
     return audit.append("eng-1", callback.KIND, {"operator": "op", "summary_sha256": said["summary_sha256"], "statement": text,
-                                                  "signature": scope._private_key(key).sign(text.encode()).hex(), "signer": {"kind": "ed25519"},
+                                                  "signature": scope.private_pair(key).ed25519.sign(text.encode()).hex(), "signer": {"kind": "ed25519"},
                                                   "fields": CALLBACK | fields})
+
+
+def _upgraded(pub: Path) -> dict:
+    """The signer_pair entry knight scope keygen --upgrade writes after the history the Ed25519 key signed alone, which
+    says history true: only before it does a record stored as Ed25519 hex count."""
+    return pairfix.place("eng-1", pub.parent / "op.key", pub, "op", history=True)
 
 
 def _letter_checked(tmp_path, world_cli) -> tuple[Path, Path, dict]:
@@ -2569,6 +2577,7 @@ def test_cli_check_names_no_old_record_once_a_current_one_is_for_another_summary
 
     path, pub, verified = _letter_checked(tmp_path, world_cli)
     _v1_record(verified, pub.parent / "op.key")
+    _upgraded(pub)
     wider = tmp_path / "wider.yaml"
     wider.write_text(yaml.safe_dump({"scope": letter(targets=("app.example.test", "www.example.test"))}))
     scope.sign(wider, pub.parent / "op.key")
@@ -2587,6 +2596,7 @@ def test_cli_check_names_no_old_record_the_operator_key_did_not_sign(tmp_path, c
     path, pub, verified = _letter_checked(tmp_path, world_cli)
     scope.generate_key(tmp_path / "other.key", tmp_path / "other.pub")
     _v1_record(verified, tmp_path / "other.key")
+    _upgraded(pub)
     assert callback.old(audit.entries("eng-1"), verified, pub) is None
     out = _check(path, pub, capsys, monkeypatch)
     assert ("\nphone callback: NOT confirmed, so every letter mode call is refused: the audit chain holds no phone callback record for this "
@@ -3653,7 +3663,14 @@ def test_a_letter_mode_call_without_the_callback_is_refused_by_the_gate(lab):
 
     other = (pub.parent / "other.key", pub.parent / "other.pub")
     scope.generate_key(*other)
-    callback.record(verified["engagement"], verified["operator"], *other, verified_scope=verified, fields=CALLBACK | {"when": "2026-10-13T08:00:00+00:00"})
+    stranger = CALLBACK | {"when": "2026-10-13T08:00:00+00:00"}
+    # Knight refuses to sign it into a chain under the operator's pair, before anything is signed. Made
+    # outside that refusal, as a record made outside Knight would be, the gate still counts it for nothing.
+    with pytest.raises(callback.CallbackError, match=audit.ANOTHER_PAIR):
+        callback.record(verified["engagement"], verified["operator"], *other, verified_scope=verified, fields=stranger)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(audit, "under_another_pair", lambda chain, public: False)
+        callback.record(verified["engagement"], verified["operator"], *other, verified_scope=verified, fields=stranger)
     result = run.execute(dict(CALL), verified, pub, prover=world.prover(public_key=pub))
     assert result.status == "refused" and "did not confirm the signer's authority" in result.reasons[0]
     # A call at the same time as the withdrawal never confirms; a later one the operator's key signs does.

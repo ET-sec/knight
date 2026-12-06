@@ -8,8 +8,8 @@ This page has a part for the operator who makes a bundle and a part for the pers
 
 | Path | What it is |
 |---|---|
-| `manifest.json` | The engagement, the chain's entry count and head, the operator key's fingerprint, the report's path, and the SHA-256 of every file below but its signature and the witness |
-| `manifest.sig.json` | The operator's signature over one statement that names the manifest by its SHA-256, the engagement and the head |
+| `manifest.json` | The engagement, the chain's entry count and head, the fingerprint of the operator's signer pair, the report's path, and the SHA-256 of every file below but its signature and the witness |
+| `manifest.sig.json` | The operator's signer pair's signature document, both halves, over one statement that names the manifest by its SHA-256, the engagement and the head |
 | `chain/<engagement>.jsonl` | The whole audit chain, as one read of it verified |
 | `scope/scope.yaml`, `scope/scope.yaml.sig` | The signed scope as the operator keeps it, and its signature |
 | `scope/scope.canonical.json` | The bytes the scope's signature covers, made from that YAML and held equal to the scope that verified |
@@ -17,7 +17,7 @@ This page has a part for the operator who makes a bundle and a part for the pers
 | `scope/scope.yaml.cosig` | The client's co-signature of the scope, when there is one, held to the layout of an OpenSSH signature |
 | `report/<name>.md`, `report/<name>.md.sig.json` | The full tier of the report, and its signature file |
 | `notes.yaml` | The tester's notes the report was rendered with |
-| `public/operator.pub.pem` | The operator's public key |
+| `public/operator.pub.pem` | The operator's signer pair, as two Privacy-Enhanced Mail (PEM) blocks: the Ed25519 public key, then the module lattice digital signature algorithm (ML-DSA) public key, ML-DSA-65 |
 | `knight_check.py` | A copy of the stand-alone checker, there for the record |
 | `README.txt` | The page for the person who receives the bundle |
 | `witness/manifest.json.sig`, `witness/client.pub` | The client's witness, once `knight bundle witness` added it |
@@ -58,7 +58,7 @@ ssh-keygen -Y sign -f CLIENT_KEY -n knight-bundle manifest.json
 knight bundle witness FOLDER --sig manifest.json.sig --client-key client.pub
 ```
 
-The command refuses a folder whose manifest's head is not an entry of this machine's chain of its engagement, and a signature that does not have the whole layout of an OpenSSH signature under `knight-bundle`, before `ssh-keygen` reads it. It then verifies the signature with `ssh-keygen` under `knight-bundle`, never under the scope co-signature's namespace. It takes only an `ssh-ed25519` key, the one key type the checker verifies itself, and refuses the operator's own key. It runs Knight's own checker on the folder before it writes anything, and refuses then with "no witness was written". It writes the two files under `witness/` and runs the checker again with `--require-witness`; a failure then names `witness/` as the thing to remove. It prints the client key's fingerprint, to compare with the key the client holds. A folder holds one witness. Once the command passes, the operator sends that folder back to the client, whose own copy holds no witness: `--require-witness` is for the copy that came back.
+The command refuses a folder whose manifest's head is not an entry of this machine's chain of its engagement, and a signature that does not have the whole layout of an OpenSSH signature under `knight-bundle`, before `ssh-keygen` reads it. It then verifies the signature with `ssh-keygen` under `knight-bundle`, never under the scope co-signature's namespace. It takes only an `ssh-ed25519` key, the one key type the checker verifies itself, and refuses the operator's own key, the Ed25519 half of the signer pair. It runs Knight's own checker on the folder before it writes anything, and refuses then with "no witness was written". It writes the two files under `witness/` and runs the checker again with `--require-witness`; a failure then names `witness/` as the thing to remove. It prints the client key's fingerprint, to compare with the key the client holds. A folder holds one witness. Once the command passes, the operator sends that folder back to the client, whose own copy holds no witness: `--require-witness` is for the copy that came back.
 
 ### The demo's bundle
 
@@ -68,9 +68,9 @@ The command refuses a folder whose manifest's head is not an entry of this machi
 
 `README.txt` in the bundle says this in fewer words.
 
-Copy the folder to a disk of your own before you check it: a check made straight from a shared or network folder can be misled by whoever can still change that folder while the check runs. The checker to run is the one you fetched yourself from the Knight project, not the copy in the folder; the copy is there for the record. With your copy saved as `knight_check.py` beside the bundle, run `python3 -I knight_check.py BUNDLE` from the folder that holds both. Use `-I`, and run the file itself, never with `-m`. It runs on any Python from 3.8 on, and needs nothing else. A check of a very large record may need about 2 GiB of memory, and the signatures of a chain at the checker's cap take some minutes.
+Copy the folder to a disk of your own before you check it: a check made straight from a shared or network folder can be misled by whoever can still change that folder while the check runs. The checker to run is the one you fetched yourself from the Knight project, not the copy in the folder; the copy is there for the record. With your copy saved as `knight_check.py` beside the bundle, run `python3 -I knight_check.py BUNDLE` from the folder that holds both. Use `-I`, and run the file itself, never with `-m`. It runs on any Python from 3.8 on, and needs nothing else. A check of a very large record may need about 2 GiB of memory. The signatures of a chain at the checker's cap, some 166,000 entries, take about 21 minutes: the checker verifies both halves of each entry the signer pair signed, and on a laptop the ML-DSA-65 half measured 8.9 milliseconds for the first verify under a key and a median of 4.1 after it, and the Ed25519 half a median of 3.5. An entry from before the pair is the Ed25519 half's alone.
 
-The checker ends with "every check this tool can make held", exit 0, or "N checks did not hold", exit 1; exit 2 means it could not read the folder or its manifest. A pass means the files are the ones the operator's key signed, the chain is whole and ends where the signed manifest says, every signed entry is the operator key's, and the report was signed by that key and is pinned to that chain. Compare the fingerprint it prints with the one in the engagement letter. With your own witness in the folder, run it with `--require-witness`.
+The checker ends with "every check this tool can make held", exit 0, or "N checks did not hold", exit 1; exit 2 means it could not read the folder or its manifest. A pass means the files are the ones the operator's signer pair signed, with both halves verified, the chain is whole and ends where the signed manifest says, every signed entry is the pair's but the history before a `signer_pair` entry that says history true, and the report was signed by that pair and is pinned to that chain. That history, the entries and a report signed before `knight scope keygen --upgrade` made the key file a pair, carries the Ed25519 half's signature alone: the checker holds it to that half and counts it on a line of its own, never in the line that says the pair's entries held. A chain with no `signer_pair` entry, or whose first one says history false, holds no history, and a `signer_pair` entry that does not hold, as Knight reads one, fails the check and counts no signature in the chain. Compare the fingerprint it prints with the one in the engagement letter. With your own witness in the folder, run it with `--require-witness`.
 
 ## What the checker cannot check
 

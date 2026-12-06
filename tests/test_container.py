@@ -4605,7 +4605,7 @@ def test_docker_run_forwards_the_oast_callback_to_the_guard(backend, monkeypatch
 # The model pipe's feed is the tool's standard input, as a key's is, and only for a call whose profile declares the
 # pipe. Each test failed before 2.3: Docker.run and the fake took no `pipe`, and container had no check_pipe.
 
-PIPE_TOOL = profile.Profile({**UNWRAPPED.data, "model_pipe": {"max_turns": "turns"}})
+PIPE_TOOL = profile.Profile({**UNWRAPPED.data, "model_pipe": {"max_turns": "turns", "requests": {"turns": 4}}})
 
 
 def a_pipe(written: bytes = b"\x01\x11\x00\x00\x00\x00\x00\x00"):

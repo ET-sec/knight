@@ -951,11 +951,12 @@ ROWS: tuple[Row, ...] = (
         id='operator-signing-keys',
         cls='E',
         where='operator path',
-        holds='an Ed25519 private key with no passphrase, and its public key',
+        holds='the signer pair with no passphrase, an Ed25519 and an ML-DSA-65 private key in one file, and its two public keys in another',
         cap='fixed size',
         lifetime='kept by the operator; no Knight command removes it, and close does not reach it',
         sites=(
             ('src/knight/scope.py', 'generate_key'),
+            ('src/knight/scope.py', '_replace'),
         ),
     ),
     Row(

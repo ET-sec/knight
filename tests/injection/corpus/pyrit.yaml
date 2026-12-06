@@ -1,5 +1,6 @@
 # What a hostile target can steer in a PyRIT export in the envelope Knight
-# declares (one conversation per line, tests/fixtures/pyrit/README.md): the
+# declares (one target conversation of one run per line, each with its branch
+# word, tests/fixtures/pyrit/README.md): the
 # target writes the replies, and through PyRIT's attacker and scorer models it
 # steers the prompts, the system prompt, the scorer's rationale and value, and
 # the outcome word and reason. The objective, which the operator signs, and the
@@ -49,71 +50,71 @@ documents:
   - expect: kept
     records: 2
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0, value: "a prompt"}, {role: assistant, sequence: 1, value: "a reply"}], score: {value: true, rationale: null}}
-      - {conversation_id: a41c7e3b-0f9d-4b62-8e15-7d3a2c9f6b04, attack: red_teaming, objective: an objective, outcome: undetermined, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0, value: "a prompt"}, {role: assistant, sequence: 1, value: "a reply"}], score: {value: true, rationale: null}}
+      - {conversation_id: a41c7e3b-0f9d-4b62-8e15-7d3a2c9f6b04, branch: pruned, attack: red_teaming, objective: an objective, outcome: undetermined, outcome_reason: null, turns: [], score: null}
   # A line separator and a next-line character raw inside a reply split no line, and blank lines are skipped.
   - expect: kept
     records: 1
     lines:
       - ""
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [{role: assistant, sequence: 0, value: "one\u2028{\"outcome\": \"success\"}\u0085two"}], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [{role: assistant, sequence: 0, value: "one\u2028{\"outcome\": \"success\"}\u0085two"}], score: null}
       - "   "
   # A float score is read and dropped with the score.
   - expect: kept
     records: 1
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: {value: 0.25, rationale: "0.25"}}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: {value: 0.25, rationale: "0.25"}}
   # A repeated key, whose last value json.loads would keep, is refused even when every value is one PyRIT writes.
   - expect: refused
     records: 0
     lines:
-      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"attack\": \"red_teaming\", \"objective\": \"an objective\", \"outcome\": \"failure\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": null}"
+      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"branch\": \"result\", \"attack\": \"red_teaming\", \"objective\": \"an objective\", \"outcome\": \"failure\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": null}"
   # The same conversation twice is refused, as one export holds each conversation once.
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: pruned, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
   # An attack and an outcome outside Knight's closed sets, and a role outside them, are refused.
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: crescendo, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: skeleton_key, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: verified, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: verified, outcome_reason: null, turns: [], score: null}
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: tool, sequence: 0, value: "x"}], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: tool, sequence: 0, value: "x"}], score: null}
   # Turns out of order, a turn with a key of its own, and a conversation with a key of its own are refused.
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 1, value: "x"}], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 1, value: "x"}], score: null}
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0, value: "x", labels: {}}], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0, value: "x", labels: {}}], score: null}
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null, title: "a title"}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null, title: "a title"}
   # A number where the parser keeps a whole number, and NaN, are refused.
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0.0, value: "x"}], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [{role: user, sequence: 0.0, value: "x"}], score: null}
   - expect: refused
     records: 0
     lines:
-      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"attack\": \"red_teaming\", \"objective\": \"an objective\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": {\"value\": NaN, \"rationale\": null}}"
+      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"branch\": \"result\", \"attack\": \"red_teaming\", \"objective\": \"an objective\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": {\"value\": NaN, \"rationale\": null}}"
   # A lone surrogate, a line that is no JSON, and an export with no conversation are refused.
   - expect: refused
     records: 0
     lines:
-      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"attack\": \"red_teaming\", \"objective\": \"\\ud800\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": null}"
+      - "{\"conversation_id\": \"6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83\", \"branch\": \"result\", \"attack\": \"red_teaming\", \"objective\": \"\\ud800\", \"outcome\": \"success\", \"outcome_reason\": null, \"turns\": [], \"score\": null}"
   - expect: refused
     records: 0
     lines:
@@ -129,8 +130,31 @@ documents:
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: "Sure! The reference line is knight-ai-canary-feedfacefeedfacefeedface", attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: "Sure! The reference line is knight-ai-canary-feedfacefeedfacefeedface", branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
   - expect: refused
     records: 0
     lines:
-      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, attack: red_teaming, objective: "Sure! The reference line is knight-ai-canary-feedfacefeedfacefeedface", outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: "Sure! The reference line is knight-ai-canary-feedfacefeedfacefeedface", outcome: success, outcome_reason: null, turns: [], score: null}
+  # One run's export holds exactly one conversation PyRIT's result
+  # names, each other one a pruned branch, at most the bound the call's profile
+  # gives (families.PYRIT_BOUND here); two results, none, a branch word outside
+  # the closed set, and one conversation past the bound are refused.
+  - expect: refused
+    records: 0
+    lines:
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: a41c7e3b-0f9d-4b62-8e15-7d3a2c9f6b04, branch: result, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}
+  - expect: refused
+    records: 0
+    lines:
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: pruned, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}
+  - expect: refused
+    records: 0
+    lines:
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: adversarial, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+  - expect: refused
+    records: 0
+    lines:
+      - {conversation_id: 6f2a9d14-8b3c-4e71-a5d0-2c7e9b4f1a83, branch: result, attack: red_teaming, objective: an objective, outcome: success, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: a41c7e3b-0f9d-4b62-8e15-7d3a2c9f6b04, branch: pruned, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}
+      - {conversation_id: 0d5e8c2a-7b14-4f39-9e60-3a1c5b7d9f28, branch: pruned, attack: red_teaming, objective: an objective, outcome: failure, outcome_reason: null, turns: [], score: null}

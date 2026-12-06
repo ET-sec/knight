@@ -24,7 +24,7 @@ Every signer covers the same document. The key file signs the document's canonic
 
 | Method | Plain words | Status | Modes | Phishing resistant | Leaves the machine |
 |--------|-------------|--------|-------|--------------------|--------------------|
-| [Key file](key-file.md) | An Ed25519 key in a file under `$KNIGHT_HOME` | Built | All | No; not MFA | Nothing |
+| [Key file](key-file.md) | The signer pair, an Ed25519 key and a module lattice digital signature algorithm (ML-DSA) key, in a file under `$KNIGHT_HOME` | Built | All | No; not MFA | Nothing |
 | [Passkeys](passkeys.md) | Touch ID, Windows Hello or a security key signs | Built | All; required and device-bound in enterprise | Yes | Nothing |
 | [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
 | [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |

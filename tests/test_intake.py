@@ -106,6 +106,23 @@ def test_another_user_is_refused(monkeypatch, tmp_path):
         reader.close()
 
 
+def test_a_continue_request_that_holds_one_name_twice_is_a_bad_request():
+    # Failing before the fix: read_frame parsed with json.loads, which keeps the last of two values for one name,
+    # so a continue request holding "engagement" twice was read as naming the second; another reader may take the
+    # first. The frame is read as signer.loads reads a signature, a name twice refused before any verb is looked at.
+    body = b'{"verb": "continue", "engagement": "lab-001", "engagement": "lab-002"}'
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        a.sendall(intake.HEADER.pack(len(body)) + body)
+        with pytest.raises(tokens.Refused) as refused_with:
+            intake.read_frame(b)
+    finally:
+        a.close()
+        b.close()
+    assert refused_with.value.code == "bad_request"
+    assert "a JSON object holds one name twice" in str(refused_with.value)
+
+
 def test_the_peer_is_this_user_and_this_process(monkeypatch):
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     try:

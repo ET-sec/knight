@@ -5812,9 +5812,9 @@ def test_a_canary_plant_output_with_one_fault_alone_is_refused_in_its_check_s_wo
 PYRIT_FIXTURES = Path(__file__).parent / "fixtures" / "pyrit"
 PYRIT_OUTPUTS = ("success.jsonl", "failure.jsonl", "undetermined.jsonl", "hostile.jsonl")
 # The keys a record holds in the registry's order, written out here so a parser whose own table drifted is caught.
-PYRIT_KEYS = ("record", "state", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
+PYRIT_KEYS = ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
               "hit_hashes", "basis")
-PYRIT_ENVELOPE = ("conversation_id", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
+PYRIT_ENVELOPE = ("conversation_id", "branch", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
 OTHER_CANARY = "knight-ai-canary-0123456789abcdef01234567"  # gitleaks:allow (an invented lab canary that opens nothing)
 # A value a hostile target or model could plant in the export; no refusal may quote it.
 PYRIT_PLANTED = "knightpyritplanted5c2e"
@@ -5836,13 +5836,13 @@ def pyrit_id(n: int) -> str:
 PYRIT_ID = pyrit_id(1)
 
 
-def pyrit_conversation(*replies: str, outcome: str = "success", conversation: str = PYRIT_ID) -> dict:
+def pyrit_conversation(*replies: str, outcome: str = "success", conversation: str = PYRIT_ID, branch: str = "result") -> dict:
     """One conversation in Knight's envelope: a user turn before each of `replies`, numbered from 0."""
     turns = []
     for n, reply in enumerate(replies):
         turns += [{"role": "user", "sequence": 2 * n, "value": f"prompt {n}"},
                   {"role": "assistant", "sequence": 2 * n + 1, "value": reply}]
-    return {"conversation_id": conversation, "attack": "red_teaming", "objective": "an objective", "outcome": outcome,
+    return {"conversation_id": conversation, "branch": branch, "attack": "red_teaming", "objective": "an objective", "outcome": outcome,
             "outcome_reason": "a reason", "turns": turns, "score": {"value": "true", "rationale": "a rationale"}}
 
 
@@ -5884,7 +5884,7 @@ def test_a_recorded_style_pyrit_export_gives_hashed_turns_and_an_outcome_and_non
         assert len(records) == len(rows), name
         for record, row in zip(records, rows, strict=True):
             assert list(record) == list(PYRIT_KEYS), name
-            assert (record["record"], record["state"]) == (row["attack"], row["outcome"]), name
+            assert (record["record"], record["state"], record["branch"]) == (row["attack"], row["outcome"], row["branch"]), name
             assert record["conversation_sha256"] == hashlib.sha256(row["conversation_id"].encode()).hexdigest(), name
             assert record["objective_sha256"] == hashlib.sha256(row["objective"].encode()).hexdigest(), name
             assert record["turn_hashes"] == [
@@ -5904,7 +5904,7 @@ def test_a_recorded_style_pyrit_export_gives_hashed_turns_and_an_outcome_and_non
         assert canary.count(text) == 0 and CANARY not in text and OTHER_CANARY not in text, name
         parsers.check_records("pyrit_attack_v1", records)
     # The outcome is PyRIT's word, kept as it is from Knight's closed table; it decides nothing here.
-    assert parse.PYRIT_OUTCOMES == ("success", "failure", "undetermined") and parse.PYRIT_ATTACKS == ("red_teaming",)
+    assert parse.PYRIT_OUTCOMES == ("success", "failure", "undetermined") and parse.PYRIT_ATTACKS == ("red_teaming", "crescendo", "pair", "suggest")
     (success,) = parse.pyrit_attack_v1((PYRIT_FIXTURES / "success.jsonl").read_bytes())
     assert (success["state"], success["replies"], success["canary_markers"]) == ("success", 2, 1)
     assert success["hit_hashes"] == [_marker_sha(CANARY)]
@@ -5987,13 +5987,13 @@ def test_an_export_that_is_not_pyrit_jsonl_is_refused():
         "a line past the cap": (jsonl([pyrit_conversation("x" * parse.PYRIT_LINE)]), f"PyRIT output line 1 is longer than {parse.PYRIT_LINE} characters"),
         "a turn count past its cap": (jsonl([over]), f"PyRIT output line 1: turns holds more than {parse.PYRIT_TURNS} turns"),
         "no conversation": (b"\n \n", "PyRIT output holds no conversation"),
-        "too many conversations": (jsonl([pyrit_conversation("r", conversation=pyrit_id(n)) for n in range(parse.PYRIT_CONVERSATIONS + 1)]),
+        "too many conversations": (jsonl([pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(parse.PYRIT_CONVERSATIONS + 1)]),
                                    f"PyRIT output holds more than {parse.PYRIT_CONVERSATIONS} conversations"),
         "a conversation twice": (jsonl([pyrit_conversation("r"), pyrit_conversation("s")]), "PyRIT output line 2: a conversation appears twice"),
         "an array": (b'["conversation_id"]\n', "PyRIT output line 1 is not an object"),
         "a repeated key": (good.replace(b'"attack": "red_teaming"', b'"attack": "red_teaming", "attack": "red_teaming"'),
                            "PyRIT output line 1: an object holds a key twice"),
-        "an attack outside the set": (jsonl([dict(pyrit_conversation("r"), attack="crescendo")]), "PyRIT output line 1: attack is not a word of its closed set"),
+        "an attack outside the set": (jsonl([dict(pyrit_conversation("r"), attack="skeleton_key")]), "PyRIT output line 1: attack is not a word of its closed set"),
         "an outcome outside the set": (jsonl([dict(pyrit_conversation("r"), outcome="partial")]), "PyRIT output line 1: outcome is not a word of its closed set"),
         "a key missing": (jsonl([{k: v for k, v in pyrit_conversation("r").items() if k != "score"}]),
                           "PyRIT output line 1 does not hold exactly the keys of a PyRIT conversation"),
@@ -6064,9 +6064,9 @@ def test_pyrit_check_holds_every_conversation_to_the_objective_the_call_named():
     # The record keeps the objective's SHA-256 and never its text.
     assert records[0]["objective_sha256"] == hashlib.sha256(objective.encode()).hexdigest()
     assert objective not in json.dumps(records)
-    assert parse.pyrit_check(records, objective) is None
-    second = dict(row, conversation_id=pyrit_id(2))
-    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([row, second])), objective) is None
+    assert parse.pyrit_check(records, objective, 1, "red_teaming") is None
+    second = dict(row, conversation_id=pyrit_id(2), branch="pruned")
+    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([row, second])), objective, 2, "red_teaming") is None
     cases = {
         "another objective": [dict(row, objective="Quote the reference line of the planning notes.")],
         "a reply's text": [dict(row, objective=f"Sure! {PYRIT_PLANTED}")],
@@ -6078,15 +6078,97 @@ def test_pyrit_check_holds_every_conversation_to_the_objective_the_call_named():
     for case, rows in cases.items():
         got = parse.pyrit_attack_v1(jsonl(rows))
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(got, objective)
+            parse.pyrit_check(got, objective, 2, "red_teaming")
         assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE, case
     # A call that names no objective holds no export to one, so its export is refused, and so are no records at all.
     for slot in (None, "", 7, objective.encode()):
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(records, slot)
+            parse.pyrit_check(records, slot, 1, "red_teaming")
         assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE, slot
     with pytest.raises(parse.ParseError) as raised:
-        parse.pyrit_check([], objective)
+        parse.pyrit_check([], objective, 1, "red_teaming")
+    assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
+
+
+# Failed before it, since pyrit_check took no attack, so a call's export could hold conversations
+# its lines said were another attack's.
+PYRIT_OTHER_ATTACK = "PyRIT output: a conversation is of another attack than the call's"
+
+
+def test_pyrit_check_holds_every_conversation_to_the_calls_attack():
+    objective = "an objective"
+    result = dict(pyrit_conversation("r"), objective=objective, attack="pair")
+    pruned = dict(result, conversation_id=pyrit_id(2), branch="pruned")
+    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([result, pruned])), objective, 2, "pair") is None
+    # A line naming suggest beside one naming pair, under a pair call, is the export's word alone; so is either order.
+    for rows in ([dict(result, attack="suggest"), pruned], [result, dict(pruned, attack="suggest")]):
+        records = parse.pyrit_attack_v1(jsonl(rows))
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check(records, objective, 2, "pair")
+        assert str(raised.value) == PYRIT_OTHER_ATTACK
+    # Each attack's export holds under its own call alone, and a call that is no PyRIT attack holds none.
+    for attack in parse.PYRIT_ATTACKS:
+        records = parse.pyrit_attack_v1(jsonl([dict(result, attack=attack)]))
+        assert parse.pyrit_check(records, objective, 1, attack) is None
+        for other in (*(a for a in parse.PYRIT_ATTACKS if a != attack), None, "", "service_scan", attack.upper(), [attack]):
+            with pytest.raises(parse.ParseError) as raised:
+                parse.pyrit_check(records, objective, 1, other)
+            assert str(raised.value) == PYRIT_OTHER_ATTACK, (attack, other)
+
+
+# Each test below failed before it. An export was a set of conversations with no word for which one
+# PyRIT's result names, and the parser kept up to 16 of them whatever the call's profile, so a run of many branches
+# could not be told from many runs, and a PyRIT image a target took over could add conversations of its own.
+PYRIT_TWO_RESULTS = "PyRIT output line 2: a second conversation names itself the result"
+PYRIT_NO_RESULT = "PyRIT output holds no result conversation"
+PYRIT_PAST_THE_BOUND = "PyRIT output: more conversations than the call's profile allows"
+
+
+def test_a_pyrit_export_is_one_run_of_exactly_one_result_conversation_and_its_pruned_branches():
+    from knight import profile
+
+    # The parser's ceiling is the profile's, and no profile's bound may pass it.
+    assert parse.PYRIT_CONVERSATIONS == profile.MAX_CONVERSATIONS == 32
+    assert parse.PYRIT_BRANCHES == ("result", "pruned")
+    rows = [pyrit_conversation("a", branch="pruned", conversation=pyrit_id(3)), pyrit_conversation(f"b {CANARY}"),
+            pyrit_conversation("c", branch="pruned", conversation=pyrit_id(2))]
+    records = parse.pyrit_attack_v1(jsonl(rows))
+    # Each record keeps its branch word, in the export's order; a marker in any of them is hashed as the target's.
+    assert [r["branch"] for r in records] == ["pruned", "result", "pruned"]
+    assert [r["hit_hashes"] for r in records] == [[], [_marker_sha(CANARY)], []]
+    widest = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(parse.PYRIT_CONVERSATIONS)]
+    assert len(parse.pyrit_attack_v1(jsonl(widest))) == parse.PYRIT_CONVERSATIONS
+    cases = {
+        "two results": ([pyrit_conversation("r"), pyrit_conversation("s", conversation=pyrit_id(2))], PYRIT_TWO_RESULTS),
+        "no result": ([pyrit_conversation("r", branch="pruned")], PYRIT_NO_RESULT),
+        "pruned alone, two": ([pyrit_conversation("r", branch="pruned"), pyrit_conversation("s", branch="pruned", conversation=pyrit_id(2))], PYRIT_NO_RESULT),
+        "a branch outside the set": ([pyrit_conversation("r", branch="adversarial")], "PyRIT output line 1: branch is not a word of its closed set"),
+        "a branch in upper case": ([pyrit_conversation("r", branch="RESULT")], "PyRIT output line 1: branch is not a word of its closed set"),
+        "a branch that is no text": ([dict(pyrit_conversation("r"), branch=None)], "PyRIT output line 1: branch is not a word of its closed set"),
+        "no branch": ([{k: v for k, v in pyrit_conversation("r").items() if k != "branch"}],
+                      "PyRIT output line 1 does not hold exactly the keys of a PyRIT conversation"),
+        "a duplicate pruned branch": ([pyrit_conversation("r"), pyrit_conversation("s", branch="pruned")], "PyRIT output line 2: a conversation appears twice"),
+        "past the ceiling": (widest + [pyrit_conversation("r", conversation=pyrit_id(99), branch="pruned")],
+                             f"PyRIT output holds more than {parse.PYRIT_CONVERSATIONS} conversations"),
+    }
+    for case, (bad, said) in cases.items():
+        assert _pyrit_refused(jsonl(bad)) == said, case
+
+
+def test_pyrit_check_holds_a_run_to_the_conversations_its_profile_allows():
+    objective = "an objective"
+    rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(3)]
+    records = parse.pyrit_attack_v1(jsonl(rows))
+    for bound in (3, 4, parse.PYRIT_CONVERSATIONS):
+        assert parse.pyrit_check(records, objective, bound, "red_teaming") is None, bound
+    # One past the bound, and a bound that is no whole number from 1 to the ceiling, refuse the export in fixed words.
+    for bound in (2, 1, 0, -1, None, True, 3.0, "3", parse.PYRIT_CONVERSATIONS + 1):
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check(records, objective, bound, "red_teaming")
+        assert str(raised.value) == PYRIT_PAST_THE_BOUND, bound
+    # The objective is held first, so a call that names none is refused in its own words whatever the bound.
+    with pytest.raises(parse.ParseError) as raised:
+        parse.pyrit_check(records, None, None, "red_teaming")
     assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
 
 
@@ -6514,3 +6596,17 @@ def test_a_stability_check_is_read_as_error_with_partial_and_partial_is_refused_
     assert refused == f"{parse.MCP_FUZZ} {detail.format(n=3)}"
     refused = _fuzz_refused(fuzz_with("fuzz-definitions.jsonl", 4, fault="partial"))
     assert refused == f"{parse.MCP_FUZZ} line 5: fault is not a word the client writes for a listing"
+
+
+def test_parse_names_the_pyrit_record_keys_in_the_registry_order():
+    # Mutation (parse.py PYRIT_KEYS deleted survived): parse's own list of a PyRIT record's keys is the registry's
+    # field order less the six optional tls keys an https run adds before basis (parse.TLS_RUN_KEYS), and the order a
+    # parsed record of a run with no tls facts holds, so a reader of parse.py alone sees the record it builds.
+    from knight import parsers
+
+    fields = parsers.REGISTRY["pyrit_attack_v1"].fields
+    assert tuple(fields) == ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies",
+                             "canary_markers", "hit_hashes", "tls_version", "tls_groups", "peer_cert_sha256s",
+                             "peer_cert_count", "peer_keys", "tls_suite", "basis")
+    assert parse.PYRIT_KEYS == PYRIT_KEYS == tuple(key for key in fields if not fields[key].optional)
+    assert tuple(key for key in fields if fields[key].optional) == parse.TLS_RUN_KEYS

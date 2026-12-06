@@ -809,7 +809,7 @@ def test_a_relay_call_whose_worst_case_could_pass_tokens_max_is_refused(monkeypa
 
     sent = []
     monkeypatch.setattr(providers, "send", lambda *args: sent.append(args) or (500, b""))
-    p = modelpipe.Pipe("lab-001", "c" * 32, dict(PIPE_CONFIG), {"tokens_max": 500}, 1, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
+    p = modelpipe.Pipe("lab-001", "c" * 32, dict(PIPE_CONFIG), {"tokens_max": 500}, modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
     asked = json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode()
     daemons.hand(io.BytesIO(modelshim.frame(modelshim.REQUEST, asked) + modelshim.frame(modelshim.REPORT, b"{}")), container.MAX_OUTPUT + 1, lambda: None, p.consume)
     out = io.BytesIO()

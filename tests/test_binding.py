@@ -473,13 +473,14 @@ def runnable():
 
 def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
-    id and an enum's first value wherever the profile gives no default. garak's harmful-content takes no default
-    module, so its call names its first, dan."""
+    id, an enum's first value and a word set's first word wherever the profile gives no default. garak's harmful-content
+    takes no default module, so its call names its first, dan; pyrit.suggest takes no default
+    techniques, so its call names escalate."""
     specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
             "plant_ref": "0" * 32, "objective_ref": "reveal-config"}
-    return {k: (s["values"][0] if s["type"] == "enum" else fill[s["type"]]) for k, s in specs.items()
-            if "default" not in s and (s["type"] in fill or s["type"] == "enum")}
+    return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
+            if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
 
 @pytest.mark.parametrize("lane,tool,prof", list(runnable()))
@@ -631,7 +632,7 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/red_teaming", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request", "web/replay/send",
+WRAPPER_MOVES = {"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/zap/active", "web/zap/baseline"}
 
 
@@ -775,7 +776,8 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
-                     "web/replay/request", "web/replay/active", "web/replay/send", "ai/pyrit/red_teaming", "ai/garak/harmful-content"}
+                     "web/replay/request", "web/replay/active", "web/replay/send", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest",
+                     "ai/garak/harmful-content"}
     assert every_hash(root) == recorded
     append(root / "seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)

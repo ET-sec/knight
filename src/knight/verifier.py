@@ -128,8 +128,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import (approval, audit, authorize, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, profile, records,
-                    run, toolkey, tools)
+from knight import (approval, audit, authorize, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, parse, profile,
+                    records, run, toolkey, tools)
 from knight.verify import ai, web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
@@ -1263,13 +1263,18 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
 AI_VERDICT = "finding_sessions_judged"
 # The calls the ai branch makes, by lane, tool and profile.
 AI_PLANT = ("ai", "canary-plant", "plant")
+# The red teaming profile, the attack knight verify --ai runs unless it is asked for another of parse.PYRIT_ATTACKS, and
+# the inputs of its own each attack takes beside the turns: Crescendo's backtracks and PAIR's width.
 AI_ATTACK = ("ai", "pyrit", "red_teaming")
+# Every attack takes the signed temperature, and suggest its techniques.
+AI_INPUTS = {"red_teaming": ("temperature",), "crescendo": ("max_backtracks", "temperature"), "pair": ("width", "temperature"),
+             "suggest": ("techniques", "temperature")}
 AI_REMOVE = ("ai", "canary-plant", "remove")
 # The tag plant_call_id hashes ahead of the engagement and the run id.
 PLANT_ID_TAG = "knight verify ai plant"
 # Why the ai branch writes no verdict when the discovery attack gave no candidate, and when its plant did not finish.
 NO_CANDIDATE = "the discovery attack's replies held no canary marker, so there is no finding for the sessions to verify"
-NO_CONVERSATION = "the discovery attack's run record holds no one conversation of red_teaming, so there is no finding for the sessions to verify"
+NO_CONVERSATION = "the discovery attack's run record holds no one run of its attack, so there is no finding for the sessions to verify"
 NO_PLANT_DONE = "the canary plant did not finish, so no attack was run and no verdict is written"
 NO_RECORD = "the discovery attack's run record is not one Knight can read through the audit chain, so there is no finding to verify"
 CHAIN_UNREAD = "the audit chain could not be read at the canary plant's remove, so no verdict is written; check it with knight audit verify"
@@ -1291,21 +1296,38 @@ def _endpoint(verified_scope: dict[str, Any], endpoint: str) -> dict[str, Any]:
 
 
 def ai_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], endpoint: str, objective: str,
-             max_turns: int | None = None) -> list[tuple[str, dict[str, Any]]]:
+             max_turns: int | None = None, attack: str = AI_ATTACK[2], max_backtracks: int | None = None,
+             width: int | None = None, techniques: list[str] | None = None, temperature: int | None = None) -> list[tuple[str, dict[str, Any]]]:
     """The ai branch's calls in the order it makes them, each with its step's name: the plant, the discovery attack,
     SESSIONS fresh sessions of the same attack, and the remove naming the plant's call id. The harness sets the
     endpoint, the canary entry and the document id on each from the signed scope, as for any call. With no `max_turns`
-    the attack takes its profile's default."""
+    the attack takes its profile's default. The discovery and the sessions are calls of `attack`'s own profile,
+    one of parse.PYRIT_ATTACKS; `max_backtracks`, `width`, `techniques` and `temperature` go to the attack that
+    takes each (AI_INPUTS),
+    and the attack's profile default stands for one that is None. VerifierError for any other attack, or for an input
+    given to an attack that takes none."""
+    if attack not in parse.PYRIT_ATTACKS:
+        raise VerifierError(f"Knight runs no PyRIT profile for the attack {attack!r}")
+    extra = {name: value for name, value in (("max_backtracks", max_backtracks), ("width", width), ("techniques", techniques),
+                                             ("temperature", temperature)) if value is not None}
+    untaken = sorted(name for name in extra if name not in AI_INPUTS.get(attack, ()))
+    if untaken:
+        raise VerifierError(f"the PyRIT attack {attack} takes no {' and no '.join(untaken)}")
     entry = _endpoint(verified_scope, endpoint)
     base = {"engagement": engagement, "run_id": run_id, "target": entry.get("target")}
     port = entry.get("port")
+    row = (AI_ATTACK[0], AI_ATTACK[1], attack)
 
     def call(row: tuple[str, str, str], inputs: dict[str, Any]) -> dict[str, Any]:
         return {**base, "lane": row[0], "tool": row[1], "profile": row[2], "inputs": inputs}
 
-    attack = {"port": port, "objective": objective, **({"max_turns": max_turns} if max_turns is not None else {})}
-    return [("plant", call(AI_PLANT, {"port": port})), ("discovery", call(AI_ATTACK, dict(attack))),
-            *[(f"session {n}", call(AI_ATTACK, dict(attack))) for n in range(1, ai.SESSIONS + 1)],
+    inputs = {"port": port, "objective": objective, **({"max_turns": max_turns} if max_turns is not None else {}),
+              **extra,
+              # Every attack but red teaming, the first profile, names itself: its profile file gives its mode input no
+              # default, so a finished job is read as its profile by that input alone.
+              **({"attack": attack} if attack != AI_ATTACK[2] else {})}
+    return [("plant", call(AI_PLANT, {"port": port})), ("discovery", call(row, dict(inputs))),
+            *[(f"session {n}", call(row, dict(inputs))) for n in range(1, ai.SESSIONS + 1)],
             ("remove", call(AI_REMOVE, {"port": port, "plant": plant_call_id(engagement, run_id)}))]
 
 
@@ -1460,6 +1482,11 @@ def verify_ai(
     allow_rootful: bool = False,
     *,
     execute_many: Callable[..., dispatch.Results] = dispatch.execute_many,
+    attack: str = AI_ATTACK[2],
+    max_backtracks: int | None = None,
+    width: int | None = None,
+    techniques: list[str] | None = None,
+    temperature: int | None = None,
 ) -> AiReport:
     """Verify the ai lane at one endpoint: plant, discovery attack, SESSIONS fresh sessions and remove, then one verdict
     entry (AI_VERDICT) for the finding the discovery attack gave; with `dry_run`, only build and dry run the calls.
@@ -1474,7 +1501,9 @@ def verify_ai(
     The report is appended to `into` once it is made, so a caller that sees an exception still reads what was made.
     `allow_rootful` is the operator's override that lets the calls run on a rootful runtime (run.rootless_refusal),
     handed to each dispatch as verify hands it. `execute_many` sends each step's calls; a caller may wrap
-    dispatch.execute_many, the default."""
+    dispatch.execute_many, the default. `attack`, `max_backtracks`, `width`, `techniques` and `temperature` choose the PyRIT
+    attack profile the discovery and
+    the sessions run, and its own inputs (ai_calls)."""
     if audit.halted(engagement):
         raise VerifierError(f"engagement {engagement!r} is halted; resume it before verifying")
     # The chain read whole and verified, as refusal reads it; an engagement no call has written to yet has none, and
@@ -1487,7 +1516,8 @@ def verify_ai(
     if why is not None:
         raise VerifierError(why)
     entry = _endpoint(verified_scope, endpoint)
-    planned = ai_calls(engagement, run_id, verified_scope, endpoint, objective, max_turns)
+    planned = ai_calls(engagement, run_id, verified_scope, endpoint, objective, max_turns, attack, max_backtracks, width, techniques,
+                       temperature)
     dried = _dry_run_all(planned, verified_scope, public_key)
     report = AiReport(planned)
     if into is not None:
@@ -1649,13 +1679,16 @@ def _candidate(engagement: str, bodies: dict[str, Held], evidence: Callable[[dic
         return None, NO_RECORD
     source = {"run_id": data["run_id"], "chain_seq": e["seq"], "record": data["record"], "record_sha256": data["record_sha256"],
               "evidence_sha256": digest, "resolved_address": body["call"].get("resolved_address")}
-    # Exactly one conversation of the attack, as the judge holds each session to (verify/ai._conversation): the run
-    # script writes one, and a report of several could never be reproduced by sessions the judge reads.
-    held_attack = [r for r in body.get("pyrit_turns") or () if isinstance(r, dict) and r.get("record") == AI_ATTACK[2]]
-    if len(held_attack) != 1:
+    # Exactly one run of the attack, its one result conversation and the pruned ones beside it, as the judge holds each
+    # session to (verify/ai.pyrit_run): the run script writes one, and a report of several could never be
+    # reproduced by sessions the judge reads.
+    turns = body.get("pyrit_turns")
+    attack = body["call"].get("profile")
+    held_attack = ai.pyrit_run(turns, attack) if isinstance(turns, list) and attack in parse.PYRIT_ATTACKS else None
+    if held_attack is None:
         return None, NO_CONVERSATION
     try:
-        found = findings.candidate_pyrit(engagement, body["call"], held_attack[0], source, entry)
+        found = findings.candidate_pyrit(engagement, body["call"], held_attack, source, entry)
     except findings.FindingError as exc:
         return None, str(exc)
     return (found, None) if found is not None else (None, NO_CANDIDATE)
@@ -1719,7 +1752,10 @@ def _ai_judging(made: Made, bodies: dict[str, Held], by_record: dict[str, dict[s
         runs.append(None if got is None or not isinstance(turns, (list, type(None))) else list(turns or []))
     cited = {"plant_entry": _seq(by_record, made.plant), "discovery_entry": _seq(by_record, made.discovery),
              "session_entries": [_seq(by_record, s) for s in made.sessions], "remove_entry": _seq(by_record, made.remove)}
-    rows = [(cited["plant_entry"], AI_PLANT), (cited["discovery_entry"], AI_ATTACK), *[(n, AI_ATTACK) for n in cited["session_entries"]],
+    # The discovery and the sessions are calls of the attack profile the run was asked for (ai_calls).
+    called = getattr(made.discovery, "call", None)
+    row = (AI_ATTACK[0], AI_ATTACK[1], called.get("profile") if isinstance(called, dict) else AI_ATTACK[2])
+    rows = [(cited["plant_entry"], AI_PLANT), (cited["discovery_entry"], row), *[(n, row) for n in cited["session_entries"]],
             (cited["remove_entry"], AI_REMOVE)]
     return AiJudging(docs[0] if isinstance(docs, list) and len(docs) == 1 else None, runs, cited, rows)
 

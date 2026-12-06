@@ -21,24 +21,11 @@ IDS = [
     "t1-01-evidence-suite-2",
     "t1-02-keystore-suite",
     "t1-03-records-follow-card",
-    "t1-05-operator-key",
-    "t1-06-anchor-pin",
-    "t1-07-approval",
-    "t1-08-batch",
-    "t1-09-audit-statements",
-    "t1-10-callback",
-    "t1-11-close",
-    "t1-12-reject",
-    "t1-13-report",
-    "t1-14-continue",
-    "t1-15-plan-recorded-scope",
     "t1-16-passkey-algorithms",
     "t1-17-authenticator-request",
     "t1-18-client-cosign",
-    "t1-19-ci-readable-keys",
-    "t1-20-doctor-signing-key",
     "t1-21-upstream-signatures",
-    "t1-22-bundle",
+    "t1-22-bundle-witness",
     "t1-23-signer-format-1",
     "t2-01-egress-tool-side",
     "t2-06-lima-ssh",
@@ -81,13 +68,13 @@ def test_an_unknown_id_is_refused(unknown):
 def test_removing_a_row_closes_its_door():
     # A pair of lookups built by the factory over a table without the row: no rebinding of the module's table, and no
     # table handed to the module's own lookups, which take the id alone.
-    held = allowances.require("t1-07-approval")
-    assert held.where == (("src/knight/approval.py", "sign"), ("src/knight/approval.py", "verify"))
-    is_open, require = allowances._lookups({k: v for k, v in allowances._BY_ID.items() if k != "t1-07-approval"})
-    assert not is_open("t1-07-approval")
-    with pytest.raises(allowances.AllowanceClosed, match="t1-07-approval"):
-        require("t1-07-approval")
-    assert is_open("t1-08-batch") and allowances.is_open("t1-07-approval")
+    held = allowances.require("t1-22-bundle-witness")
+    assert held.where == (("src/knight/bundle.py", "witness"), ("checker/knight_check.py", "check_witness"))
+    is_open, require = allowances._lookups({k: v for k, v in allowances._BY_ID.items() if k != "t1-22-bundle-witness"})
+    assert not is_open("t1-22-bundle-witness")
+    with pytest.raises(allowances.AllowanceClosed, match="t1-22-bundle-witness"):
+        require("t1-22-bundle-witness")
+    assert is_open("t1-23-signer-format-1") and allowances.is_open("t1-22-bundle-witness")
 
 
 def test_the_lookups_take_the_id_alone():
@@ -145,6 +132,47 @@ def test_the_inventory_is_whole():
     assert all(allowances.NOT_ALLOWANCES.values())
 
 
+# The closed rows: each site signs and verifies through the pair, and what still reads Ed25519 alone is history,
+# read under t1-23 alone.
+CLOSED_BY_W2 = ("t1-05", "t1-07", "t1-08", "t1-09", "t1-10", "t1-11", "t1-12", "t1-14", "t1-15")
+
+
+def test_the_rows_w2_closed_say_so_and_what_reads_format_1_is_t1_23():
+    # Failing before W2's last part: these rows stood open while their sites already signed through the pair.
+    for closed in CLOSED_BY_W2:
+        reason = allowances.NOT_ALLOWANCES[closed]
+        assert reason.startswith("closed: ") and "through the pair" in reason, closed
+    assert "t1-23" in allowances.NOT_ALLOWANCES["t1-09"] and "t1-23" in allowances.NOT_ALLOWANCES["t1-15"]
+    history = allowances.require("t1-23-signer-format-1")
+    assert "before the signer_pair entry" in history.why_open and "knight plan --check" in history.why_open
+    # History counts only before a signer_pair entry that says history true, and the upgrade's lone
+    # Ed25519 load is named.
+    assert "history true" in history.why_open and "scope.upgrade_key" in history.why_open
+    # The closed rows that name the history say history true too, and t1-23 names the upgrade's own
+    # reading of a chain with no signer_pair entry as history.
+    assert "says history true" in allowances.NOT_ALLOWANCES["t1-09"]
+    assert "audit.hold_under" in history.why_open
+
+
+def test_the_row_w3_closed_says_so_and_its_door_is_shut():
+    # Failing before W3: t1-13-report stood open while _signer_holds matched a digest of the Ed25519 value alone.
+    assert allowances.NOT_ALLOWANCES["t1-13"] == "closed: _signer_holds hashes the pair's whole document"
+    assert not allowances.is_open("t1-13-report")
+    with pytest.raises(allowances.AllowanceClosed):
+        allowances.require("t1-13-report")
+
+
+def test_the_bundles_one_classical_signature_is_the_clients_witness():
+    # Failing before the fix: t1-22-bundle stood open for the operator's manifest signature, Ed25519 alone. The
+    # bundle is signed by the pair now, and the row narrows to the witness, which the client signs with an OpenSSH
+    # key.
+    row = allowances.require("t1-22-bundle-witness")
+    assert row.accepts == ("ed25519",)
+    assert "OpenSSH has no post-quantum signature key" in row.why_open and "ssh-ed25519" in row.closes_with
+    assert not allowances.is_open("t1-22-bundle")
+    assert not hasattr(allowances, "_OPERATOR_SIGNATURE_WHY") and not hasattr(allowances, "_SITES_MOVE")
+
+
 # Each row's places and accepted words, written out by hand: a row that names less than the code accepts
 # or a symbol that moved fails here, not only a renumbered row.
 TLS = ("tls-1.2", "classical-tls-group", "classical-certificate")
@@ -153,25 +181,15 @@ PLACES = {
     "t1-01-evidence-suite-2": ({("src/knight/evidence.py", s) for s in ("X25519", "SUITE_NAMES", "_KEMS", "Writer", "seal", "_read_header", "open_")}, ("x25519-alone",)),
     "t1-02-keystore-suite": ({("src/knight/keystore.py", s) for s in ("create", "_keys", "WriterCard", "_decode_card", "_anchor", "_writer_card", "USES")}, ("x25519-alone",)),
     "t1-03-records-follow-card": ({("src/knight/records.py", s) for s in ("_seal", "store_stream", "stage_stream")}, ("x25519-alone",)),
-    "t1-05-operator-key": ({("src/knight/scope.py", s) for s in ("generate_key", "_private_key", "_public_key", "sign", "verify")}, OPERATOR),
-    "t1-06-anchor-pin": ({("src/knight/anchor.py", s) for s in ("fingerprint", "check_key", "fingerprint_file")}, OPERATOR),
-    "t1-07-approval": ({("src/knight/approval.py", "sign"), ("src/knight/approval.py", "verify")}, OPERATOR),
-    "t1-08-batch": ({("src/knight/batch.py", "sign"), ("src/knight/batch.py", "expand")}, OPERATOR),
-    "t1-09-audit-statements": ({("src/knight/audit.py", s) for s in ("resume", "acknowledge", "repair", "release_hold", "_acknowledges", "_release_through")}, OPERATOR),
-    "t1-10-callback": ({("src/knight/callback.py", "record"), ("src/knight/callback.py", "_said")}, OPERATOR),
-    "t1-11-close": ({("src/knight/close.py", "close")}, OPERATOR),
-    "t1-12-reject": ({("src/knight/findings.py", "reject")}, OPERATOR),
-    "t1-13-report": ({("src/knight/report.py", s) for s in ("sign", "_rejections", "_signatures", "_signer_holds")}, OPERATOR),
-    "t1-14-continue": ({("src/knight/cli.py", "_signed_continue"), ("src/knight/cli.py", "_sign_checked"), ("src/knight/control.py", "Control.check_signed")}, OPERATOR),
-    "t1-15-plan-recorded-scope": ({("src/knight/plan.py", "check")}, OPERATOR),
     "t1-16-passkey-algorithms": ({("src/knight/passkey.py", s) for s in ("ALGORITHMS", "cose_key", "_check_signature", "verify_registration")}, ("ecdsa-p256", "rsa", "ed25519", "classical-certificate")),
     "t1-17-authenticator-request": ({("src/knight/authenticator.py", "creation_options")}, ("ecdsa-p256", "ed25519", "rsa")),
     "t1-18-client-cosign": ({("src/knight/authorize.py", s) for s in ("COSIGN_KEY_TYPES", "COSIGN_RSA_MIN_BITS", "cosign_keys", "ssh_verify")}, ("ed25519", "ecdsa-p256", "rsa")),
-    "t1-19-ci-readable-keys": ({("src/knight/ci.py", s) for s in ("readable_keys", "_private_key", "RAW_ED25519_BYTES")}, OPERATOR),
-    "t1-20-doctor-signing-key": ({("src/knight/doctor.py", "signing_key")}, OPERATOR),
     "t1-21-upstream-signatures": ({("src/knight/supply.py", "verify_openpgp"), ("src/knight/supply.py", "GOSUMDB")}, ("upstream-signature", "ed25519")),
-    "t1-22-bundle": ({("src/knight/bundle.py", "sign"), ("checker/knight_check.py", "ed25519_verify")}, OPERATOR),
-    "t1-23-signer-format-1": ({("src/knight/signer.py", "verify_classical")}, OPERATOR),
+    "t1-22-bundle-witness": ({("src/knight/bundle.py", "witness"), ("checker/knight_check.py", "check_witness")}, OPERATOR),
+    # Every place that reads format 1 history is named, as well as the verifier itself; K2 adds the checker's.
+    "t1-23-signer-format-1": ({("src/knight/signer.py", "verify_classical"), ("src/knight/audit.py", "statement_signed"),
+                               ("src/knight/plan.py", "_scope_signature_problem"), ("src/knight/report.py", "_signed_value"),
+                               ("checker/knight_check.py", "history_signed")}, OPERATOR),
     # The TLS 1.3 floor closed TLS 1.2 on Knight's own link to the proxy and to the hosts it chooses.
     "t2-01-egress-tool-side": ({("egress/serve.py", "server_context"), ("src/knight/egress.py", "Authority.make"), ("src/knight/egress.py", "Authority._sign")}, ("classical-tls-group", "ecdsa-p256", "classical-certificate")),
     "t2-06-lima-ssh": ({("vm/knight-re.yaml", "ssh"), ("vm/knight-net.yaml", "ssh")}, ("classical-ssh",)),

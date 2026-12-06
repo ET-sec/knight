@@ -21,13 +21,13 @@ Nothing that decides opens the sealed object; `records.Reader.callback_detail` o
 erased on this disk only, still waiting for a close cut short to finish, or could not be looked for, and why.
 
 The record is one `authority_check` entry in the engagement's audit chain, signed as `audit.acknowledge` signs a lifted
-pause: the operator's key signs a statement that names its purpose (STATEMENT) and binds the engagement, the hash of the
-scope's summary (the part the owner's record covers, letter_sha256 among it), the letter's hash, the clear fields and the
-salted hash, the operator and the time; when the
+pause: the operator's signer pair signs, as a callback document, a statement that names its purpose (STATEMENT) and
+binds the engagement, the hash of the scope's summary (the part the owner's record covers, letter_sha256 among it), the
+letter's hash, the clear fields and the salted hash, the operator and the time; when the
 scope lists passkey approvers a passkey signs the same statement, held to the scope's `approval_signers`. The entry
-holds the statement, the signature, the signer (never the passkey assertion) and those same four fields.
+holds the statement, the pair's format 2 document, the signer (never the passkey assertion) and those same four fields.
 
-`held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator's key signed
+`held` reads it back from a verified read of the chain: of the `authority_check` entries that the operator signed
 for this engagement and this letter, the confirmations for this summary and the withdrawals for any summary, the one
 whose signed `when` is latest, compared as instants, wherever it sits in the chain. Every decision reads the verified
 statement, never the entry's unsigned data, which must match it besides. The callback confirms the authority
@@ -41,6 +41,9 @@ sealing (OLD_STATEMENT), which kept the personal fields in clear, counts for not
 for the call to be recorded again; it is refused, never migrated, since the chain is append-only. A withdrawal in that
 format still withdraws (`_old_withdrawal`): it reads only its call time and outcome, never confirms, and the reason
 never asks for it to be recorded again, so a confirmation recorded again in the current format never outruns it.
+Each record is checked by its place against the chain's signer_pair entry: before it,
+the Ed25519 hex of the history counts, checked by the pair's Ed25519 half; from it on, only the pair's document. A
+signer_pair entry that is not the operator's pair counts no record at all, and `standing` says why.
 `standing` turns that into what the harness writes for the gate under `authorization.authority_check`
 (authorize.Prover.attach): letter mode runs only while it says confirmed. Internal and self_owned mode need no
 callback, and admin mode waives nothing.
@@ -48,7 +51,6 @@ callback, and admin mode waives nothing.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
@@ -56,10 +58,9 @@ import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from knight import audit
-from knight.anchor import AnchorError
 
 KIND = "authority_check"
 # The purpose a callback statement names, and the keys it holds, exactly: the operator's key signs scopes too, so a scope
@@ -176,11 +177,13 @@ def record(
 ) -> dict[str, Any]:
     """Record one phone callback for the scope's summary, signed as the scope's signer policy asks; return the `authority_check` entry.
 
-    Built as `audit.acknowledge` is. The operator's key signs a statement binding the engagement, the summary hash, the
-    letter's hash, the fields, the operator and the time, and the public key, which the anchor pins when there is one,
-    checks it. When the scope lists passkey approvers `passkey_signer` is asked for an assertion over the same statement,
-    and `passkey.check_document` holds the pair to the scope's `approval_signers`. The settings in force and the
-    passkey's counter are recorded, then the entry with its signer (never the assertion, only its digest). Refused
+    Built as `audit.acknowledge` is. The operator's signer pair signs a statement binding the engagement, the summary
+    hash, the letter's hash, the fields, the operator and the time as a callback document (`audit.sign_statement`), and
+    the public pair, which the anchor pins when there is one, checks both halves before a passkey is asked. When the
+    scope lists passkey approvers `passkey_signer` is asked for an assertion over the same statement, and
+    `passkey.check_document` holds the pair to the scope's `approval_signers`. The settings in force and the passkey's
+    counter are recorded, then the entry with the format 2 document and its signer (never the assertion, only its
+    digest), behind the chain's signer_pair entry when the chain holds none yet (`audit.append_signed`). Refused
     outside letter mode, for a scope of another engagement, and for a field that does not validate, before anything is signed.
 
     The PERSONAL fields are sealed to the engagement's evidence key (`personal_bytes`, `records.store_evidence`) and the
@@ -193,7 +196,6 @@ def record(
     """
     from knight import keystore, passkey, records
     from knight.authorize import summary_sha256
-    from knight.scope import _private_key, _public_key
 
     if verified_scope.get("engagement") != engagement:
         raise CallbackError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
@@ -210,15 +212,13 @@ def record(
     summary = summary_sha256(verified_scope)
     said = {"kind": STATEMENT, "engagement": engagement, "summary_sha256": summary, "letter_sha256": auth.get("letter_sha256"), "authority_check": kept, "operator": operator, "time": audit._now()}
     statement = json.dumps(said, sort_keys=True).encode()
-    signature = _private_key(private_key).sign(statement)
     try:
-        _public_key(public_key).verify(signature, statement)
-    except AnchorError:
-        raise  # the anchor pins another key: say so, not that the two halves differ
-    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
-        raise CallbackError("the private key does not match the operator's public key") from exc
+        # AnchorError passes as it is: the anchor pins another key, which is said, not that the two halves differ.
+        document, _ = audit.sign_statement("callback", statement, private_key, public_key, chain=audit.entries(engagement))
+    except audit.AuditError as exc:
+        raise CallbackError(str(exc)) from exc
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     answer = "confirmed" if checked["outcome"] == CONFIRMED else "did not confirm"
     try:
         if listed and passkey_signer is not None:
@@ -237,8 +237,8 @@ def record(
         raise CallbackError(f"the phone callback's personal fields could not be sealed, so nothing was recorded: {exc}") from exc
     # A close that lands between the seal and here refuses the entry under the chain's lock, as a call's append is
     # refused, so a closed chain never ends with a callback naming sealed fields close has removed (X-seal-after-close).
-    return audit.append(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": signature.hex(), "signer": signer, "fields": kept},
-                        check=audit.not_closed(engagement))
+    return audit.append_signed(engagement, KIND, {"operator": operator, "summary_sha256": summary, "statement": statement.decode(), "signature": document, "signer": signer,
+                                                  "fields": kept}, operator, private_key, public_key, check=audit.not_closed(engagement))
 
 
 def _instant(value: Any) -> datetime | None:
@@ -251,24 +251,35 @@ def _instant(value: Any) -> datetime | None:
         return None
 
 
-def _said(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
-    """The statement of an `authority_check` entry, once the operator's key verifies its signature and it names
-    `engagement`, as does the entry; None otherwise. Its purpose is not checked here."""
+class _Key(NamedTuple):
+    """The operator's public pair and where the chain's history ends (`audit.pair_place`: the seq of a signer_pair entry
+    that says history true, 0 otherwise): `_said` checks each record by its place against it, never by the form of its
+    stored signature."""
+
+    pair: Any
+    place: int
+
+
+def _said(entry: dict[str, Any], engagement: str, key: _Key) -> dict[str, Any] | None:
+    """The statement of an `authority_check` entry, once the operator signed it as a callback and it names
+    `engagement`, as does the entry; None otherwise. Before a signer_pair entry that says history true the Ed25519 hex
+    of the history counts, checked by the pair's Ed25519 half; from it on only the pair's format 2 document
+    (`audit.statement_signed`). Its purpose is not checked here."""
+    from knight import signer
+
     data = entry.get("data")
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not audit.statement_signed("callback", entry, key.pair, key.place):
         return None
     try:
-        statement = data["statement"]
-        key.verify(bytes.fromhex(data["signature"]), statement.encode())
-        said = json.loads(statement)
-    except Exception:  # noqa: BLE001 - a record that does not verify says nothing
+        said = signer.loads(data["statement"])
+    except signer.SignerError:
         return None
     if not isinstance(said, dict) or said.get("engagement") != engagement or entry.get("engagement") != engagement:
         return None
     return said
 
 
-def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
+def _signed(entry: dict[str, Any], engagement: str, key: _Key) -> dict[str, Any] | None:
     """The statement of an `authority_check` entry the operator's key signed for `engagement`, whose data says what it says; None otherwise.
 
     The statement must name the purpose STATEMENT and hold exactly STATEMENT_KEYS, so nothing else the key signed counts.
@@ -293,7 +304,7 @@ def _signed(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] 
     return said
 
 
-def _old_withdrawal(entry: dict[str, Any], engagement: str, key: Any) -> dict[str, Any] | None:
+def _old_withdrawal(entry: dict[str, Any], engagement: str, key: _Key) -> dict[str, Any] | None:
     """The statement of an `authority_check` entry in the format before sealing (OLD_STATEMENT) that the operator's key
     signed for `engagement` and that did not confirm, held to the shape Knight wrote it in: exactly STATEMENT_KEYS, its
     data's fields and summary hash the statement's, a call time `validate` accepts. None otherwise. Only its call time
@@ -312,20 +323,31 @@ def _old_withdrawal(entry: dict[str, Any], engagement: str, key: Any) -> dict[st
     return said
 
 
-def _key(public_key: Path | None) -> Any:
-    from knight.scope import _public_key
+def _pair(public_key: Path | None) -> Any:
+    """The operator's public pair from `public_key`, which the anchor pins when there is one; None without a file. The
+    file or the anchor refusing it raises."""
+    from knight import scope
 
-    return _public_key(public_key) if public_key is not None else None
+    return scope.public_pair(public_key) if public_key is not None else None
+
+
+def _key(entries: list[dict[str, Any]], pair: Any, engagement: str | None) -> _Key:
+    """`pair` with the place of the chain's signer_pair entry, held to `engagement`, the scope's.
+    AuditError when that entry is not the pair's: then no record counts, history included, rather than any being read
+    with the Ed25519 half alone."""
+    return _Key(pair, audit.pair_place(entries, pair, engagement))
 
 
 def statement_fields(entry: dict[str, Any]) -> dict[str, Any]:
     """The `authority_check` fields of the signed statement of `entry`, a record `held` returned, which verified that
     statement: what decides is read there, never from the entry's unsigned data."""
-    fields = json.loads(entry["data"]["statement"])["authority_check"]
+    from knight import signer
+
+    fields = signer.loads(entry["data"]["statement"])["authority_check"]
     return dict(fields) if isinstance(fields, dict) else {}
 
 
-def _old(entries: list[dict[str, Any]], engagement: str, key: Any) -> dict[str, Any] | None:
+def _old(entries: list[dict[str, Any]], engagement: str, key: _Key) -> dict[str, Any] | None:
     """The last `authority_check` entry the operator's key signed for `engagement` in the format before sealing
     (OLD_STATEMENT), which counts for nothing; None when there is none."""
     found = None
@@ -337,7 +359,7 @@ def _old(entries: list[dict[str, Any]], engagement: str, key: Any) -> dict[str, 
     return found
 
 
-def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: _Key) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """The record that decides for this summary, its verified statement, and the last record in the chain signed for this engagement at all.
 
     The one whose signed `when` is latest of the confirmations for this summary and the withdrawals (not_confirmed) for
@@ -380,7 +402,7 @@ def _newest(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any) -> t
     return found, found_said, newest_any
 
 
-def _later_old_confirmation(entries: list[dict[str, Any]], scope: dict[str, Any], key: Any, after: datetime) -> tuple[dict[str, Any], str] | None:
+def _later_old_confirmation(entries: list[dict[str, Any]], scope: dict[str, Any], key: _Key, after: datetime) -> tuple[dict[str, Any], str] | None:
     """The record in the format before sealing that the operator's key signed for this engagement, letter and summary,
     confirming the signer's authority for a call later than `after`, with its call time; of several, the one with the
     latest call time. It counts for nothing, and the reason names it so the operator records that call again. None
@@ -412,14 +434,18 @@ def held(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path 
     The one whose signed `when` is latest of the confirmations for this summary and the withdrawals for any summary of
     the letter; on the same time, one that did not confirm.
 
-    `entries` must come from a verified read of the chain. Without the operator's key (None, a file that cannot be read,
-    or one the anchor does not pin) no record counts.
+    `entries` must come from a verified read of the chain. Without the operator's pair (None, a file that cannot be read,
+    or one the anchor does not pin) no record counts, nor when the chain's signer_pair entry is not the pair's.
     """
     try:
-        key = _key(public_key)
-    except Exception:  # noqa: BLE001 - without the operator's key no record can count
+        pair = _pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, not a verify: without the operator's pair no record can count
         return None
-    if key is None:
+    if pair is None:
+        return None
+    try:
+        key = _key(entries, pair, scope.get("engagement"))
+    except audit.AuditError:
         return None
     return _newest(entries, scope, key)[0]
 
@@ -442,9 +468,13 @@ def standing(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: P
     if public_key is None:
         return {"confirmed": False, "reason": NO_KEY}
     try:
-        key = _key(public_key)
-    except Exception as exc:  # noqa: BLE001 - the anchor or the file refuses it: nothing counts, and the reason says why
+        pair = _pair(public_key)
+    except Exception as exc:  # noqa: BLE001 - loading the key, not a verify: the anchor or the file refuses it, nothing counts, and the reason says why
         return {"confirmed": False, "reason": f"the operator's public key cannot be used: {exc}"}
+    try:
+        key = _key(entries, pair, scope.get("engagement"))
+    except audit.AuditError as exc:
+        return {"confirmed": False, "reason": f"no phone callback record counts, since {exc}"}
     found, said, newest = _newest(entries, scope, key)
     summary = summary_sha256(scope)[:16]
     if found is None and newest is not None:
@@ -476,10 +506,16 @@ def old(entries: list[dict[str, Any]], scope: dict[str, Any], public_key: Path |
     for the scope's engagement, when the key signed no record in the current format for it. It counts for nothing. None
     when there is no such record, or no key to check it with. `entries` must come from a verified read."""
     try:
-        key = _key(public_key)
-    except Exception:  # noqa: BLE001 - without the operator's key no record is read as one
+        pair = _pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, not a verify: without the operator's pair no record is read as one
         return None
-    if key is None or _newest(entries, scope, key) != (None, None, None):
+    if pair is None:
+        return None
+    try:
+        key = _key(entries, pair, scope.get("engagement"))
+    except audit.AuditError:
+        return None
+    if _newest(entries, scope, key) != (None, None, None):
         return None
     return _old(entries, str(scope.get("engagement", "")), key)
 

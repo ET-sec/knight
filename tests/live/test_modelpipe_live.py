@@ -156,7 +156,7 @@ def where() -> Lab:
     box = container.Docker(daemons.lanes())
     censys = profile.load("osint", "censys")
     assert censys.data.get("build") == "osint", "the censys profile names no osint build"
-    prof = profile.Profile({**censys.data, "binary": PYTHON, "model_pipe": {"max_turns": "turns"}})
+    prof = profile.Profile({**censys.data, "binary": PYTHON, "model_pipe": {"max_turns": "turns", "requests": {"turns": modelpipe.FRAMES_PER_TURN}}})
     target = run.resolve(profile.load("scout", "nmap"), TARGET, lab.NETWORK, "m", eng)
     return Lab(box=box, engagement=eng, prof=prof, image=box.image(prof, eng), guard_image=box.guard_image(eng),
                holder_image=box.holder_image(eng), target=target)
@@ -218,7 +218,7 @@ def live_pipe(engagement: str, call: str, base_url: str, deadline: datetime) -> 
     """The pipe `called` makes for one call to the stand-in model at `base_url`, held to the call's `deadline` on the
     clock now reads. tests/test_modelpipe.py builds it too, since the unit gates never run this file."""
     config = {"provider": "ollama", "model": MODEL, "base_url": base_url, "timeout_seconds": 60, "max_tokens": 256, "digest": PIN}
-    return modelpipe.Pipe(engagement, call, config, {"model_calls_max": 10}, 1, container.MAX_OUTPUT, deadline,
+    return modelpipe.Pipe(engagement, call, config, {"model_calls_max": 10}, modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT, deadline,
                           clock=lambda: datetime.now(UTC))
 
 

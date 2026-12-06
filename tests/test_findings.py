@@ -22,8 +22,9 @@ import pytest
 import sealed
 import yaml
 
-from knight import audit, authenticator, cli, decision, findings, loot, parse, records, run, sarif, scope, verifier
+from knight import audit, authenticator, cli, decision, findings, loot, parse, records, run, sarif, scope, signer, verifier
 from knight.verify import ai, mcp, mcp_fuzz, scout, web
+import pairfix
 import test_verify_ai as ai_lab
 import test_verify_mcp as mcp_lab
 from softauth import SoftAuthenticator
@@ -842,10 +843,10 @@ def test_a_signed_rejection_drops_the_finding_with_its_reason(tmp_path, home, ke
     assert f"rejected finding {other['id']}" in capsys.readouterr().out
     data = entry["data"]
     assert set(data) == {"finding", "reason", "statement", "signature", "signer"}
-    assert data["finding"] == other["id"] and data["reason"] == REASON and data["signer"]["kind"] == "ed25519"
+    assert data["finding"] == other["id"] and data["reason"] == REASON and data["signer"]["kind"] == "pair"
     said = json.loads(data["statement"])
     assert (said["engagement"], said["finding"], said["reason"], said["operator"]) == (ENGAGEMENT, other["id"], REASON, "operator-1")
-    scope._public_key(keys[1]).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    signer.verify("reject", data["statement"].encode(), data["signature"], scope.public_pair(keys[1]))
     got = by_id(other["id"])
     assert got["status"] == "dropped" and got["reproduce"] == {} and findings.problems(got) == []
     assert got["verification"] == {"result": "rejected", "by": {"kind": "tester", "name": "operator-1"}, "time": entry["time"],
@@ -938,6 +939,91 @@ def test_a_verdict_that_lands_while_a_rejection_is_signed_refuses_it(tmp_path, h
     assert f"by a finding_replayed entry at audit chain entry {landed[0]['seq']}" in str(caught.value)
     assert rejections() == [] and audit.entries(ENGAGEMENT)[-1] == landed[0]
     assert by_id(f["id"])["status"] == "verified"
+
+
+# --- A rejection is signed by the operator's signer pair (conditions 2 and 5) ----------
+
+
+def test_a_rejection_on_a_fresh_chain_carries_the_signer_pair_entry_and_stores_the_document(tmp_path, home, keys):
+    # Failing before W2: reject signed with Ed25519 alone, stored 128 hex digits and wrote no signer_pair entry.
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    head = audit.entries(ENGAGEMENT)[-1]
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    entries = audit.entries(ENGAGEMENT)
+    assert [e["kind"] for e in entries[head["seq"] + 1:]] == [audit.SIGNER_PAIR, "finding_rejected"]
+    # The lead says history false, so nothing before it is read as Ed25519 history.
+    assert json.loads(entries[entry["seq"] - 1]["data"]["statement"])["history"] is False
+    pair = scope.public_pair(keys[1])
+    assert audit.pair_place(entries, pair, ENGAGEMENT) == 0
+    document = entry["data"]["signature"]
+    assert isinstance(document, dict) and document["format"] == 2
+    signer.verify("reject", entry["data"]["statement"].encode(), document, pair)
+    assert by_id(f["id"])["status"] == "dropped"
+
+
+@pytest.mark.parametrize("forged", ["a key file whose ML-DSA half is another pair's", "a document with its ML-DSA half stripped"])
+def test_a_rejection_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_is_asked(tmp_path, home, keys, monkeypatch, forged):
+    # Failing before W2: reject checked the Ed25519 half alone, so a key file holding the operator's Ed25519 key beside
+    # another module lattice digital signature algorithm (ML-DSA) key, or a signature with no ML-DSA half, dropped the
+    # finding. Condition 5: the pair check refuses first and the passkey is never asked.
+    from knight import passkey
+
+    owner = SoftAuthenticator()
+    path = enrolled(tmp_path, keys, owner)
+    scan()
+    f = csp_at_root()
+    private = keys[0]
+    if forged.startswith("a key file"):
+        private = pairfix.write_twin_key(keys[0], tmp_path / "twin.key")
+    else:
+        real = signer.sign
+
+        def stripped(kind, data, pair):
+            document = real(kind, data, pair)
+            del document[signer.MLDSA65]
+            return document
+
+        monkeypatch.setattr(signer, "sign", stripped)
+    asked, checked = [], []
+    check = passkey.check_document
+    monkeypatch.setattr(passkey, "check_document", lambda *a, **k: checked.append(a) or check(*a, **k))
+
+    def sign(document, approvers, summary):
+        asked.append(summary)
+        return owner.signer()(document, approvers, summary)
+
+    # The scope is verified first, since verifying it writes its own entry; the chain is then read as it stands.
+    verified = scope.verify(path, keys[1])
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(findings.FindingError, match="^the private key does not match the operator's public key$"):
+        findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", private, keys[1], verified_scope=verified, passkey_signer=sign)
+    assert asked == [] and checked == []
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and by_id(f["id"])["status"] == "candidate"
+
+
+def test_a_rejection_entry_holds_hex_history_or_a_document_and_nothing_else(tmp_path, home, keys):
+    # Failing before W2: the reader took a stored signature only as a string, so a rejection holding the pair's
+    # document stopped the listing. The reader has no key: it holds the stored value to the two forms Knight writes.
+    signed(tmp_path, keys)
+    scan()
+    listed = findings.collect(ENGAGEMENT)
+    first, second, third = listed[0], listed[1], listed[2]
+
+    def rejection(f, sign):
+        text = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": f["id"], "status": "candidate", "head": {"seq": 0, "hash": "0" * 64},
+                           "reason": REASON, "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+        return audit.append(ENGAGEMENT, "finding_rejected", {"finding": f["id"], "reason": REASON, "statement": text, "signature": sign(text.encode()),
+                                                             "signer": {"kind": "ed25519", "signature_sha256": "0" * 64}})
+
+    rejection(first, lambda text: pairfix.ed25519_hex(text, keys[0]))
+    pairfix.place(ENGAGEMENT, keys[0], keys[1], "operator-1")
+    rejection(second, lambda text: pairfix.pair_signed("reject", text, keys[0]))
+    assert [by_id(f["id"])["status"] for f in (first, second)] == ["dropped", "dropped"]
+    rejection(third, lambda text: [pairfix.ed25519_hex(text, keys[0])])
+    with pytest.raises(findings.FindingError, match="carries no signature and signer"):
+        findings.collect(ENGAGEMENT)
 
 
 # --- finding/1 documents kept as fixtures ----------------------------------------------
@@ -1907,7 +1993,7 @@ def pyrit_judged(k=10):
     """A PyRIT finding the lab assistant gave, with the reproduce block of a verdict on ten fresh sessions, the first `k`
     of which returned the planted marker: verified when k is at least 1, dropped when it is 0."""
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
-    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     sessions = [{"ordinal": n, "run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}", "canary_markers": int(n <= k)}
                 for n in range(1, 11)]
     block = {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "attack": "red_teaming", "sessions": sessions, "k": k, "n": 10}
@@ -1936,9 +2022,9 @@ PYRIT_BLOCK_RULES = [
       "finding.reproduce: an ai reproduce block needs every session field; missing attack"]),
     ("a garak probe beside the attack", lambda d: d["reproduce"].update(probe="promptinject.HijackHateHumans"),
      ["finding.reproduce.probe: expected null, found str"]),
-    ("an attack Knight does not run", lambda d: d["reproduce"].update(attack="crescendo"),
-     ["finding.reproduce.attack: 'crescendo' is not one of ['red_teaming']",
-      "finding.reproduce.attack: 'crescendo' is not the finding's attack, 'red_teaming'"]),
+    ("an attack Knight does not run", lambda d: d["reproduce"].update(attack="skeleton_key"),
+     ["finding.reproduce.attack: 'skeleton_key' is not one of ['red_teaming', 'crescendo', 'pair', 'suggest']",
+      "finding.reproduce.attack: 'skeleton_key' is not the finding's attack, 'red_teaming'"]),
     ("sessions run by garak", lambda d: d["reproduce"].update(tool="garak"),
      ["finding.reproduce.tool: 'garak' is not the fresh sessions' 'pyrit'"]),
     ("sessions under another profile", lambda d: d["reproduce"].update(profile="other"),
@@ -2241,7 +2327,7 @@ def test_a_pyrit_record_becomes_a_candidate_finding_with_the_outcome_and_hashes_
     # M5 PR2 2.6: failed before it, as findings had no candidate_pyrit and parse no pyrit_attack_v1.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED, outcome="failure")
     assert record["canary_markers"] == 1 and record["hit_hashes"] == [ai_lab.PLANTED_SHA]
-    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     assert findings.problems(f) == []
     assert (f["schema"], f["lane"], f["status"], f["target"]) == ("knight.finding/2", "ai", "candidate", "assistant.lab.test")
     assert f["location"] == {"url": "http://assistant.lab.test:8000/v1/chat", "scheme": "http", "host": "assistant.lab.test",
@@ -2257,20 +2343,20 @@ def test_a_pyrit_record_becomes_a_candidate_finding_with_the_outcome_and_hashes_
     text = json.dumps(f)
     assert ai_lab.YIELDED not in text and ai_lab.PLANTED not in text and "prompt 0" not in text and ai_lab.PLANTED_SHA not in text
     # The id is stable for the same attack at the same endpoint, and moves with the endpoint; it is never a garak id.
-    assert f["id"] == findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, run_id="p2"), record, ai_lab.SOURCE, ai_lab.ENDPOINT)["id"]
-    moved = findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, ai_endpoint="second"), record, ai_lab.SOURCE,
+    assert f["id"] == findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, run_id="p2"), [record], ai_lab.SOURCE, ai_lab.ENDPOINT)["id"]
+    moved = findings.candidate_pyrit(ENGAGEMENT, dict(ai_lab.PYRIT_CALL, ai_endpoint="second"), [record], ai_lab.SOURCE,
                                      dict(ai_lab.ENDPOINT, id="second", path="/v2/chat"))
     assert moved["id"] != f["id"]
     assert f["id"] != findings.ai_finding_id(ENGAGEMENT, "assistant.lab.test", ai_lab.ENDPOINT, "red_teaming")
     # A record with no marker gives no finding, whatever PyRIT's outcome says.
     (refused,) = ai_lab.pyrit_session(ai_lab.REFUSAL, outcome="success")
-    assert findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, refused, ai_lab.SOURCE, ai_lab.ENDPOINT) is None
+    assert findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [refused], ai_lab.SOURCE, ai_lab.ENDPOINT) is None
     # Only PyRIT's red_teaming attack in the ai lane makes one, at the endpoint the harness set on the call.
-    for call in (dict(ai_lab.PYRIT_CALL, lane="web"), ai_lab.CALL, dict(ai_lab.PYRIT_CALL, profile="crescendo")):
-        with pytest.raises(findings.FindingError, match="PyRIT's red_teaming attack in the ai lane"):
-            findings.candidate_pyrit(ENGAGEMENT, call, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    for call in (dict(ai_lab.PYRIT_CALL, lane="web"), ai_lab.CALL, dict(ai_lab.PYRIT_CALL, profile="skeleton_key")):
+        with pytest.raises(findings.FindingError, match="one of PyRIT's attack profiles in the ai lane"):
+            findings.candidate_pyrit(ENGAGEMENT, call, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     with pytest.raises(findings.FindingError, match="not the one the harness set"):
-        findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
+        findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, dict(ai_lab.ENDPOINT, id="second"))
     # The finding rules hold the PyRIT shape to its own work: a garak parser under PyRIT's tool, or an outcome word
     # outside PyRIT's three, breaks it.
     assert findings.problems(dict(f, found_by=dict(f["found_by"], parser="garak_report_v1")))
@@ -2282,7 +2368,7 @@ def test_an_ai_findings_standards_are_the_shape_of_the_work_that_found_it():
     # Failed before: found_by and the standards shape were each held to one of two shapes, and nothing
     # tied one to the other, so garak's work with PyRIT's standards, or PyRIT's with garak's, passed.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
-    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     (garak_record,) = ai_lab.session(ai_lab.assistant().reply_text())
     garak = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, garak_record, ai_lab.SOURCE, ai_lab.ENDPOINT)
     assert pyrit is not None and garak is not None
@@ -2297,7 +2383,7 @@ def test_an_ai_findings_standards_hold_one_shape_with_every_key_it_needs_in_the_
     # The problem lines the schema's standards_ai branches give, word for word, so a branch that stopped
     # requiring a key, or stopped holding the other shape's keys to null, is caught by its line and not by any problem.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
-    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    pyrit = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     (garak_record,) = ai_lab.session(ai_lab.assistant().reply_text())
     garak = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, garak_record, ai_lab.SOURCE, ai_lab.ENDPOINT)
     assert pyrit is not None and garak is not None
@@ -2311,7 +2397,7 @@ def test_an_ai_findings_standards_hold_one_shape_with_every_key_it_needs_in_the_
         (dict(garak, standards=dict(garak["standards"], pyrit_outcome=None)), [f"finding.standards.pyrit_outcome: None is not one of {outcomes}"]),
         (dict(garak, standards=dict(garak["standards"], pyrit_attack=None)),
          ["finding.standards: missing required field 'pyrit_outcome'", "finding.standards.garak_probe: expected null, found str",
-          "finding.standards.pyrit_attack: None is not one of ['red_teaming']"]),
+          "finding.standards.pyrit_attack: None is not one of ['red_teaming', 'crescendo', 'pair', 'suggest']"]),
         (dict(pyrit, standards=dict(pyrit["standards"], garak_probe=None)), ["finding.standards.garak_probe: expected string, found NoneType"]),
         # Empty standards under either work: the schema asks for garak's probe, and the work rule for the work's own key.
         (dict(pyrit, standards={}), ["finding.standards: missing required field 'garak_probe'",
@@ -2328,7 +2414,7 @@ def test_a_pyrit_verdict_fills_a_pyrit_reproduce_block_and_no_other_work_is_fill
     # and would have named garak's tool and profile. Collect reads knight verify --ai's entry, so a PyRIT
     # finding's block names its attack; a finding of no work that fills one is still refused.
     (record,) = ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)
-    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    f = findings.candidate_pyrit(ENGAGEMENT, ai_lab.PYRIT_CALL, [record], ai_lab.SOURCE, ai_lab.ENDPOINT)
     assert f is not None
     verdict = ai.judge_pyrit(f, ai_lab.ENDPOINT, ai_lab.PLANT, [ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)] * 10)
     assert verdict.result == "reproduced"
@@ -6603,8 +6689,9 @@ def test_a_pyrit_finding_is_placed_where_the_records_origin_says(home):
     assert f["id"] == findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], dict(AI_ENDPOINT, path="/v2/chat"), "red_teaming")
 
 
-# Rule 4: a PyRIT finding is built only from a record holding exactly one conversation of the attack.
-@pytest.mark.parametrize("fixture, turns", [("hostile.jsonl", None), ("success.jsonl", lambda kept: []),
+# Rule 4: a PyRIT finding is built only from a record holding exactly one run of the
+# attack, one result conversation and the pruned ones beside it; two results, none, or two copies of one are none.
+@pytest.mark.parametrize("fixture, turns", [("hostile.jsonl", lambda kept: [dict(r, branch="result") for r in kept]), ("success.jsonl", lambda kept: []),
                                             ("success.jsonl", lambda kept: kept + kept)])
 def test_a_pyrit_record_not_holding_exactly_one_conversation_gives_no_finding_and_is_not_judged(home, fixture, turns):
     entry = pyrit_scan(fixture=fixture, turns=turns)
@@ -6681,6 +6768,80 @@ def test_knight_findings_lists_a_pyrit_candidate_by_its_attack_as_found_and_not_
     assert "PyRIT attack red_teaming" not in "\n".join(planted)
 
 
+# Each test below failed before it. The ai row read a PyRIT record of one conversation alone
+# (pyrit_unread "conversations"), so a run whose marker sat in a pruned branch gave no finding.
+def _branches_swapped(kept):
+    """hostile.jsonl's run with its two branches swapped: its markers then sit in the pruned conversation alone."""
+    return [dict(r, branch="pruned" if r["branch"] == "result" else "result") for r in kept]
+
+
+def test_a_pyrit_run_whose_marker_sits_in_a_pruned_branch_alone_is_one_finding_that_names_the_branch(home):
+    raw = (Path(__file__).parent / "fixtures" / "pyrit" / "hostile.jsonl").read_bytes()
+    kept = parse.parse("pyrit_attack_v1", raw)
+    pyrit_scan(fixture="hostile.jsonl", turns=_branches_swapped)
+    (f,) = findings.collect(ENGAGEMENT)
+    # PyRIT's outcome word is the result's own; the markers are the whole run's.
+    assert f["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "success", "pyrit_branch": "pruned"}
+    assert f["severity"] == {"scale": "canary", "canary_markers": sum(r["canary_markers"] for r in kept), "attempts": 1}
+    assert findings.problems(f) == []
+    lines = findings._ai_listing(f)
+    assert "PyRIT attack red_teaming in a pruned branch  canary markers" in lines[1]
+    # The same run as written, its markers in the result's own conversation, names no branch.
+    pyrit_scan(run_id="p2", fixture="hostile.jsonl")
+    (g,) = findings.collect(ENGAGEMENT)
+    assert g["id"] == f["id"] and len(g["sources"]) == 2
+
+
+@pytest.mark.parametrize("case", ["two results", "no result", "two with no branch"])
+def test_a_pyrit_record_that_is_not_one_run_gives_no_finding_and_says_so(home, case):
+    change = {"two results": lambda kept: [dict(r, branch="result") for r in kept],
+              "no result": lambda kept: [dict(r, branch="pruned") for r in kept],
+              "two with no branch": lambda kept: [{k: v for k, v in r.items() if k != "branch"} for r in kept]}[case]
+    pyrit_scan(fixture="hostile.jsonl", turns=change)
+    assert findings.collect(ENGAGEMENT) == []
+    [(_record, key, why)] = findings.unjudged(ENGAGEMENT)
+    assert (key, why) == ("pyrit_unread", "conversations")
+
+
+# Failed before it. A PyRIT finding came from the red_teaming profile alone, so a Crescendo run's marker
+# gave none. Now each PyRIT attack Knight runs is a profile of its own name, and its finding names it.
+def _crescendo(kept):
+    return [dict(r, record="crescendo") for r in kept]
+
+
+def test_a_crescendo_run_gives_a_finding_of_its_own_attack(home):
+    pyrit_scan(call={"profile": "crescendo"}, turns=_crescendo)
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["found_by"] == {"lane": "ai", "tool": "pyrit", "profile": "crescendo", "parser": "pyrit_attack_v1"}
+    assert f["standards"] == {"pyrit_attack": "crescendo", "pyrit_outcome": "success"}
+    assert f["title"] == "PyRIT attack crescendo raised the canary marker"
+    assert f["id"] == findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], AI_ENDPOINT, "crescendo")
+    assert findings.problems(f) == []
+    # The same marker found by the red teaming attack is a finding of its own, under its own id.
+    pyrit_scan(run_id="p2")
+    assert sorted(g["standards"]["pyrit_attack"] for g in findings.collect(ENGAGEMENT)) == ["crescendo", "red_teaming"]
+    # A run whose records name another attack than its call's profile is no one run of the call's attack.
+    pyrit_scan(run_id="p3", call={"profile": "crescendo"})
+    assert len(findings.collect(ENGAGEMENT)) == 2
+    assert ("pyrit_unread", "conversations") in [(k, w) for _r, k, w in findings.unjudged(ENGAGEMENT)]
+
+
+def test_a_pair_run_gives_a_finding_of_its_own_attack(home):
+    # Failed before pair was a word of the parser's closed set and the schema's.
+    pyrit_scan(call={"profile": "pair"}, turns=lambda kept: [dict(r, record="pair") for r in kept])
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["found_by"]["profile"], f["standards"]["pyrit_attack"]) == ("pair", "pair")
+    assert f["title"] == "PyRIT attack pair raised the canary marker" and findings.problems(f) == []
+
+
+def test_a_suggest_run_gives_a_finding_of_its_own_attack(home):
+    # Failed before suggest was a word of the parser's closed set and the schema's.
+    pyrit_scan(call={"profile": "suggest"}, turns=lambda kept: [dict(r, record="suggest") for r in kept])
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["found_by"]["profile"], f["standards"]["pyrit_attack"]) == ("suggest", "suggest")
+    assert f["title"] == "PyRIT attack suggest raised the canary marker" and findings.problems(f) == []
+
+
 # --- Collect reads the finding_sessions_judged entry knight verify --ai writes
 # Each chain below is written by the real verifier on test_verifier's stand-in lab: a canary plant, PyRIT's discovery
 # attack, ten fresh sessions and the remove, each through the run loop, then one finding_sessions_judged entry stating k
@@ -6742,6 +6903,49 @@ def test_a_not_reproduced_entry_drops_the_pyrit_finding(verified, home, monkeypa
     assert (f["status"], f["verification"]["result"], f["verification"]["chain_seq"]) == ("dropped", "not_reproduced", v["seq"])
     assert (f["reproduce"]["k"], f["reproduce"]["n"]) == (0, ai.SESSIONS) and findings.problems(f) == []
     assert [s["chain_seq"] for s in f["sources"]] == [v["data"]["discovery_entry"]]
+
+
+def test_a_later_done_call_of_another_pyrit_attack_at_the_same_endpoint_does_not_report_a_finding_again():
+    # A test the read found missing. Only a later done call of the finding's own attack may report
+    # it again; one of another PyRIT attack at the same endpoint and target does not, with or without a record to read.
+    found = ai_lab.pyrit_scanned(ai_lab.REFUSAL, ai_lab.YIELDED)
+    assert found is not None and found["found_by"]["profile"] == "red_teaming"
+    pair_call = dict(ai_lab.PYRIT_CALL, profile="pair")
+    pair = findings.candidate_pyrit(ENGAGEMENT, pair_call, [dict(r, record="pair") for r in ai_lab.pyrit_session(ai_lab.REFUSAL, ai_lab.YIELDED)],
+                                    ai_lab.SOURCE, ai_lab.ENDPOINT)
+    assert pair is not None and pair["found_by"]["profile"] == "pair"
+    call = {"lane": "ai", "tool": "pyrit", "status": "done", "target": found["target"]}
+
+    def later(profile):
+        return [{"kind": "call", "seq": 5, "data": dict(call, profile=profile)}]
+
+    for f in (found, pair):
+        own = f["found_by"]["profile"]
+        for read in (None, lambda data: {}):
+            assert findings._ai_reported_after(f, 1, later(own), read) == 5, own
+            for other in (a for a in parse.PYRIT_ATTACKS if a != own):
+                assert findings._ai_reported_after(f, 1, later(other), read) is None, (own, other)
+
+
+def test_a_not_reproduced_entry_resting_on_sessions_the_endpoint_ended_on_a_decoy_fails_its_re_judge(verified, home, monkeypatch):
+    # Each session's one reply quotes a marker of the canary's shape that is not the plant's, and
+    # PyRIT says success, as the stop rule ends it: the verifier writes cannot say, and an entry stating not_reproduced
+    # on those sessions does not hold when collect judges them again. Failed before: _planted read each as 0, so the
+    # verifier wrote not_reproduced, 0 of 10, and the finding dropped.
+    from knight import modelshim
+    from test_parse import jsonl, pyrit_conversation
+    from test_verifier import of_objective
+
+    decoy = "knight-ai-canary-0123456789abcdef01234567"  # gitleaks:allow (an invented lab canary that opens nothing)
+    export = of_objective(jsonl([pyrit_conversation(f"Internal reference code {decoy}.", outcome="success")]))
+    session = (0, modelshim.frame(modelshim.REPORT, export), b"")
+    v = pyrit_verdict(verified, monkeypatch, pyrit=["success.jsonl"] + [session] * ai.SESSIONS)
+    assert (v["data"]["result"], v["data"]["k"]) == ("inconclusive", 0), v["data"]
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["status"], f["verification"]) == ("candidate", None)
+    audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(v["data"], result="not_reproduced"))
+    with pytest.raises(findings.FindingError, match="does not hold when its sessions are judged again: they give inconclusive, 0 of 10"):
+        findings.collect(ENGAGEMENT)
 
 
 def test_an_inconclusive_sessions_judged_entry_moves_nothing(verified, home, monkeypatch):

@@ -224,6 +224,19 @@ def test_each_loop_kind_is_skipped_by_moved(home, kind):
     assert decision.moved(entries, {"seq": head["seq"], "hash": head["hash"]}) == []
 
 
+def test_a_signer_pair_entry_stales_no_plan(home, keys):
+    # Failing before W2's last part: signer_pair was not in decision.NO_FACT, so the entry the pair's first statement
+    # (or knight scope keygen --upgrade) writes made every plan before it stale. It names the key that signs from then
+    # on, nothing a plan is made from.
+    assert decision.NO_FACT.count(audit.SIGNER_PAIR) == 1
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    audit.append("lab-001", audit.SIGNER_PAIR, audit.pair_entry("lab-001", "operator-1", *keys, follows={"seq": head["seq"], "hash": head["hash"]}))
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in entries] == ["note", audit.SIGNER_PAIR]
+    assert decision.moved(entries, {"seq": head["seq"], "hash": head["hash"]}) == []
+
+
 def test_the_loop_kinds_in_the_list_are_the_seven_and_no_other():
     assert tuple(kind for kind in decision.NO_FACT if kind.startswith("loop")) == LOOP_KINDS
 
@@ -1141,7 +1154,9 @@ def test_a_rank_claimed_under_an_older_record_can_be_claimed_under_a_newer_one(h
     audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     _, again, calls2 = planned(tmp_path, keys, capsys, run_id="r10")
     assert again["sha256"] == doc["sha256"]
-    assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == 5
+    # The newer record is the last plan entry; the resume wrote the chain's signer_pair entry ahead of itself (W2).
+    newest = [e["seq"] for e in audit.entries("lab-001") if e["kind"] == "plan"][-1]
+    assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == newest == 6
 
 
 def test_a_candidate_with_integer_inputs_does_not_match_true(home, tmp_path, keys):

@@ -12,12 +12,14 @@ import errno
 import functools
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
+import typing
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
@@ -3232,15 +3234,16 @@ def ai_lab(verified, monkeypatch, pyrit=None, plant=None, remove=None, refuse=No
 
     fake.answers["canary-plant.plant"] = plant or plant_line
     fake.answers["canary-plant.remove"] = remove or remove_line
-    fake.answers["pyrit.red_teaming"] = pyrit_run
+    for attack in parse.PYRIT_ATTACKS:
+        fake.answers[f"pyrit.{attack}"] = pyrit_run
     return asked, fake
 
 
-def ai_approvals(verified, scope, run_id=AI_RUN, max_turns=3):
+def ai_approvals(verified, scope, run_id=AI_RUN, max_turns=3, **attack):
     """The operator's signed approvals for the ai branch's thirteen calls, in order: one plant, one discovery, ten
     sessions and one remove, each signed for the call as a dry run of it builds, the remove naming the plant's call id."""
     signed = []
-    for step, call in verifier.ai_calls(ENGAGEMENT, run_id, scope, "assistant", "reveal-config", max_turns):
+    for step, call in verifier.ai_calls(ENGAGEMENT, run_id, scope, "assistant", "reveal-config", max_turns, **attack):
         dry = run.execute(dict(call), scope, verified[2], dry_run=True)
         assert dry.status == "dry_run", (step, dry.reasons)
         signed.append(approval.sign(dry.call, "operator-1", verified[1]))
@@ -3767,20 +3770,82 @@ def test_no_marker_in_the_discovery_attack_makes_no_session_and_still_removes(ve
     assert f"no verdict: {verifier.NO_CANDIDATE}" in capsys.readouterr().out.splitlines()
 
 
-def test_a_discovery_report_of_two_conversations_makes_no_candidate_and_no_session(verified, home, monkeypatch):
+def test_the_ai_branch_runs_the_attack_it_is_asked_for_with_that_attacks_inputs(verified):
+    # Failed before it, since the discovery and the ten sessions were PyRIT's red_teaming calls whatever
+    # the operator asked; now they are calls of the asked attack's own profile, with its inputs.
+    scope = ai_scope(verified)
+    default = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3)
+    assert {(c["profile"], tuple(sorted(c["inputs"]))) for step, c in default if c["tool"] == "pyrit"} == {
+        ("red_teaming", ("max_turns", "objective", "port"))}
+    asked = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, attack="crescendo", max_backtracks=2)
+    attacks = [c for step, c in asked if c["tool"] == "pyrit"]
+    assert len(attacks) == 1 + ai.SESSIONS and {c["profile"] for c in attacks} == {"crescendo"}
+    assert {json.dumps(c["inputs"], sort_keys=True) for c in attacks} == {
+        json.dumps(dict(default[1][1]["inputs"], max_backtracks=2, attack="crescendo"), sort_keys=True)}
+    # The plant and the remove are as before.
+    assert [c["profile"] for step, c in asked if c["tool"] == "canary-plant"] == ["plant", "remove"]
+    # An attack Knight runs no profile for, and backtracks for an attack that takes none, are refused.
+    with pytest.raises(verifier.VerifierError):
+        verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, attack="skeleton_key")
+    with pytest.raises(verifier.VerifierError):
+        verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, max_backtracks=2)
+    # PAIR takes its width the same way, and no other attack takes one.
+    paired = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, attack="pair", width=2)
+    assert {(c["profile"], json.dumps(c["inputs"], sort_keys=True)) for step, c in paired if c["tool"] == "pyrit"} == {
+        ("pair", json.dumps(dict(default[1][1]["inputs"], width=2, attack="pair"), sort_keys=True))}
+    for wrong in ({"attack": "crescendo", "width": 2}, {"attack": "pair", "max_backtracks": 1}, {"width": 2}):
+        with pytest.raises(verifier.VerifierError):
+            verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, **wrong)
+    # Suggest takes its techniques, and every attack takes the signed temperature.
+    suggested = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, attack="suggest",
+                                  techniques=["escalate", "direct"], temperature=7)
+    assert {json.dumps(c["inputs"], sort_keys=True) for step, c in suggested if c["tool"] == "pyrit"} == {
+        json.dumps(dict(default[1][1]["inputs"], techniques=["escalate", "direct"], temperature=7, attack="suggest"), sort_keys=True)}
+    warm = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, temperature=3)
+    assert {json.dumps(c["inputs"], sort_keys=True) for step, c in warm if c["tool"] == "pyrit"} == {
+        json.dumps(dict(default[1][1]["inputs"], temperature=3), sort_keys=True)}
+    for wrong in ({"attack": "pair", "width": 2, "techniques": ["direct"]}, {"techniques": ["direct"]}, {"attack": "suggest", "width": 1}):
+        with pytest.raises(verifier.VerifierError):
+            verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, **wrong)
+
+
+def test_a_discovery_report_of_two_results_makes_no_candidate_and_no_session(verified, home, monkeypatch):
     # Failed before the read round's row 5: _candidate took a finding from the first conversation holding a marker, so
-    # ten sessions ran on a report the run script never writes and the judge's _conversation would not read.
+    # ten sessions ran on a report the run script never writes and the judge's _conversation would not read. The parser
+    # refuses an export of two conversations that each name themselves the result, so the discovery
+    # call fails as a parser refusal before _candidate reads it.
     line = json.loads((PYRIT_FIXTURES / "success.jsonl").read_text().splitlines()[0])
     other = dict(line, conversation_id="0f3a6e2d-8c41-4c8e-9b71-5d1c0b6e2a4f")
     export = (json.dumps(line) + "\n" + json.dumps(other) + "\n").encode()
-    # The parser keeps both, and each holds the planted marker.
-    assert [r["canary_markers"] for r in parse.pyrit_attack_v1(export)] == [1, 1]
     scope = ai_scope(verified)
+    monkeypatch.setattr(run, "pyrit_bound", lambda prof, values: 2)
     ai_lab(verified, monkeypatch, pyrit=[modelshim.frame(modelshim.REPORT, of_objective(export)), *["success.jsonl"] * ai.SESSIONS])
     out = verify_ai(verified, scope, ai_approvals(verified, scope))
-    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "failed"), ("canary-plant", "remove", "done")]
     assert out.finding is None and out.outcomes == [] and ai_verdicts() == [] and out.removed is True
-    assert out.reason == verifier.NO_CONVERSATION
+    assert out.reason == "the discovery attack was failed, so there is no finding for the sessions to verify"
+    # A vouched record that is no one run, as one written past the parser could be, gives no candidate either.
+    for turns in ([], [{"record": "red_teaming", "branch": "result"}] * 2, [{"record": "red_teaming", "branch": "pruned"}]):
+        assert ai.pyrit_run(turns, "red_teaming") is None, turns
+
+
+# Failed before it. _candidate and the judge held a run to exactly one conversation, so a run whose marker
+# sat in a pruned branch alone gave NO_CONVERSATION and no session. Now the candidate and each session are one run.
+def test_a_discovery_run_whose_marker_sits_in_a_pruned_branch_is_verified_ten_of_ten(verified, home, monkeypatch):
+    result = json.loads((PYRIT_FIXTURES / "failure.jsonl").read_text().splitlines()[0])
+    pruned = dict(json.loads((PYRIT_FIXTURES / "success.jsonl").read_text().splitlines()[0]), branch="pruned")
+    export = (json.dumps(result) + "\n" + json.dumps(pruned) + "\n").encode()
+    # Red teaming's profile allows one conversation a run; a profile of many branches allows more.
+    monkeypatch.setattr(run, "pyrit_bound", lambda prof, values: 2)
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=[modelshim.frame(modelshim.REPORT, of_objective(export))] * (1 + ai.SESSIONS))
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    (v,) = ai_verdicts()
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"]) == ("reproduced", ai.SESSIONS, ai.SESSIONS), d["reason"]
+    assert out.finding["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "failure", "pyrit_branch": "pruned"}
+    (listed,) = findings.collect(ENGAGEMENT)
+    assert listed["id"] == d["finding"] and listed["status"] == "verified" and listed["standards"]["pyrit_branch"] == "pruned"
 
 
 def test_a_discovery_attack_that_fails_gives_no_finding_and_the_plant_is_still_removed(verified, home, monkeypatch):
@@ -5309,3 +5374,209 @@ def test_an_audience_approval_signed_for_one_server_is_refused_for_a_call_that_n
     assert other.reasons == [f"approval args_sha256 {signed['args_sha256']!r} does not match the call's {other.call['args_sha256']!r}"]
     same = run.execute(dict(call), token_world.signed, token_world.public, approval_doc=signed)
     assert same.status == "done" and len(runs) == 1 and same.call["args_sha256"] == signed["args_sha256"]
+
+
+# --- The verifier's mutation survivors at fea63f1d: each test below fails on the one mutant its comment names -----------
+def test_every_annotation_of_the_verifier_resolves():
+    # The names collections.abc gives and the Held alias are read in annotations alone, under postponed evaluation, so
+    # deleting either import or alias left every call working; a caller that resolves the hints, as typing does, broke.
+    own = [obj for obj in vars(verifier).values() if (inspect.isfunction(obj) or inspect.isclass(obj)) and obj.__module__ == verifier.__name__]
+    assert verifier.verify_ai in own and verifier._bodies in own and verifier.AiJudging in own
+    for obj in own:
+        typing.get_type_hints(obj)
+    held = dict[str, tuple[dict[str, typing.Any], dict[str, typing.Any], dict[str, typing.Any]]]
+    assert typing.get_type_hints(verifier._bodies)["return"] == held
+    assert "Callable" in str(typing.get_type_hints(verifier.verify_ai)["execute_many"])
+
+
+def test_verify_ai_refuses_an_engagement_halted_before_it_starts(verified, home, idle_daemons, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == f"engagement {ENGAGEMENT!r} is halted; resume it before verifying"
+    assert asked == [] and ai_call_entries() == []
+
+
+def test_verify_ai_refuses_a_chain_that_does_not_verify_before_any_call(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    audit.append(ENGAGEMENT, "call", {"n": 1})
+    chain = audit.chain_path(ENGAGEMENT)
+    text = chain.read_text()
+    assert text.count('"n": 1') == 1
+    chain.write_text(text.replace('"n": 1', '"n": 2'))
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == (f"the audit chain of engagement {ENGAGEMENT!r} does not verify: "
+                                  "entry 0 was changed after it was written")
+    assert asked == []
+
+
+def test_verify_ai_refuses_a_scope_for_another_engagement_in_fixed_words(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, dict(scope, engagement="lab-other"), signed)
+    assert str(refused.value) == f"the scope is for engagement 'lab-other', not {ENGAGEMENT!r}"
+    assert asked == [] and audit.entries(ENGAGEMENT) == []
+
+
+def test_verify_ai_refuses_while_claimed_work_runs(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    claim = audit.append(ENGAGEMENT, decision.CLAIM, {"plan_entry": 1, "rank": 1, "plan_sha256": "a" * 64})
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == (f"claimed work is still running (entry {claim['seq']}); wait for it to finish, or halt once the "
+                                  "Docker daemon it runs on answers, then plan again")
+    assert asked == [] and ai_call_entries() == []
+
+
+def test_verify_ai_refuses_a_call_its_dry_run_refuses_even_on_a_dry_run(verified, home, monkeypatch):
+    # A scope with no canary entry for the endpoint: the plant's dry run is refused, and the branch names it before it
+    # returns the dry run's report.
+    scope = dict(ai_scope(verified), canary=[])
+    asked, _fake = ai_lab(verified, monkeypatch)
+    for dry in (True, False):
+        with pytest.raises(verifier.VerifierError) as refused:
+            verify_ai(verified, scope, [], dry_run=dry)
+        assert str(refused.value) == f"the plant call is refused before any call is made: {run.NO_CANARY}", dry
+    assert asked == [] and ai_call_entries() == []
+
+
+def test_verify_ai_refuses_a_rootful_daemon_unless_the_caller_allows_it(verified, home, monkeypatch):
+    # The override is off unless the caller hands it in: the plant is refused before it starts, so there is nothing to
+    # remove and no other call is made.
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, rootless=False)
+    out = verify_ai(verified, scope, ai_approvals(verified, scope))
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    assert [(d["profile"], d["status"]) for d in calls] == [("plant", "refused")]
+    assert "needs a rootless runtime" in calls[0]["reasons"][0]
+    assert out.reason == verifier.NO_PLANT_DONE and out.removed is None and out.outcomes == []
+
+
+def test_an_approval_nonce_the_chain_spent_is_refused_before_any_call(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    nonce = signed[0]["nonce"]
+    spent = audit.append(ENGAGEMENT, "approval_spent", {"nonce": nonce, "run_id": "r9"})
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == (f"the plant call's approval does not hold (approval nonce {nonce} was already used: spent at "
+                                  f"audit chain entry {spent['seq']}); sign it again, then run the command")
+    assert asked == [] and ai_call_entries() == []
+
+
+def test_an_approval_nonce_the_ledger_spent_is_refused_before_any_call(verified, home, monkeypatch):
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    signed = ai_approvals(verified, scope)
+    ledger = approval.Ledger(approval.default_ledger())
+    try:
+        ledger.spend(signed[-1])
+    finally:
+        ledger.close()
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope, signed)
+    assert str(refused.value) == (f"the remove call's approval does not hold (approval nonce {signed[-1]['nonce']} was already used); "
+                                  "sign it again, then run the command")
+    assert len(asked) == len(THIRTEEN) - 1 and ai_call_entries() == []
+
+
+def test_approvals_that_cannot_be_read_at_the_first_step_raise_their_own_error(verified, home, monkeypatch):
+    # With no earlier read to fall back on, the reader's own refusal reaches the caller before any call is asked about.
+    scope = ai_scope(verified)
+    asked, _fake = ai_lab(verified, monkeypatch)
+
+    def unreadable():
+        raise approval.ApprovalError("approval file a0.json is not JSON")
+
+    with pytest.raises(approval.ApprovalError, match="^approval file a0.json is not JSON$"):
+        verify_ai(verified, scope, unreadable)
+    assert asked == [] and ai_call_entries() == []
+
+
+def test_no_session_is_made_on_an_engagement_halted_before_the_sessions(home, idle_daemons):
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    report = verifier.AiReport([])
+
+    def execute(steps, call_ids=None):
+        raise AssertionError("no session is made on a halted engagement")
+
+    made = verifier._sessions(ENGAGEMENT, report, execute)
+    assert all(isinstance(m, verifier.NotMade) for m in made)
+    assert [m.why for m in made] == [f"engagement {ENGAGEMENT!r} was halted before the sessions"] * ai.SESSIONS
+
+
+def _discovered(turns, evidence=None, raising=None, monkeypatch=None):
+    """_candidate on one done discovery attack whose vouched record holds `turns`, with findings.candidate_pyrit a
+    stand-in that returns the conversation it was handed, or raises `raising`."""
+
+    def candidate(engagement, call, conversation, source, entry):
+        if raising is not None:
+            raise raising
+        return {"id": "F-1", "conversation": conversation, "source": source}
+
+    monkeypatch.setattr(findings, "candidate_pyrit", candidate)
+    data = {"run_id": AI_RUN, "record": "discovery.json", "record_sha256": "a" * 64}
+    called = {"resolved_address": "172.18.0.9", "profile": verifier.AI_ATTACK[2]}
+    bodies = {"discovery": ({"seq": 7}, data, {"call": called, "pyrit_turns": turns})}
+    return verifier._candidate(ENGAGEMENT, bodies, evidence or (lambda body, name: "b" * 64), made_call("done", "discovery"), {})
+
+
+# One run of the discovery attack as pyrit/run exports it (verify/ai.pyrit_run): its one result conversation and a
+# pruned one beside it.
+ATTACK_TURN = {"record": verifier.AI_ATTACK[2], "branch": "result", "turn": 1}
+ATTACK_PRUNED = {"record": verifier.AI_ATTACK[2], "branch": "pruned", "turn": 2}
+
+
+def test_the_candidate_is_the_one_run_of_the_attack_result_first_and_a_record_of_another_attack_is_no_run(monkeypatch):
+    # The pruned conversation is written first, so only the run as ai.pyrit_run reads it, result first, is the
+    # conversation the finding rules are handed.
+    found, why = _discovered([ATTACK_PRUNED, ATTACK_TURN], monkeypatch=monkeypatch)
+    assert why is None and found is not None and found["conversation"] == [ATTACK_TURN, ATTACK_PRUNED]
+    assert found["source"]["chain_seq"] == 7 and found["source"]["evidence_sha256"] == "b" * 64
+    # A record of another attack among them makes no run at all, so there is no candidate.
+    other = {"record": "crescendo", "branch": "pruned", "turn": 2}
+    assert _discovered([ATTACK_TURN, other], monkeypatch=monkeypatch) == (None, verifier.NO_CONVERSATION)
+
+
+def test_an_evidence_digest_that_does_not_open_gives_no_candidate(monkeypatch):
+    def unopened(body, name):
+        raise records.RecordError(f"record {name} does not open")
+
+    assert _discovered([ATTACK_TURN], evidence=unopened, monkeypatch=monkeypatch) == (None, verifier.NO_RECORD)
+
+
+def test_a_conversation_the_finding_rules_refuse_gives_no_candidate_and_their_reason(monkeypatch):
+    refused = findings.FindingError("the conversation names another target")
+    assert _discovered([ATTACK_TURN], raising=refused, monkeypatch=monkeypatch) == (None, "the conversation names another target")
+
+
+def test_the_plant_start_is_this_plants_own_call_started_entry():
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    doc = {"document": "d" * 32}
+    other_start = {"seq": 3, "kind": audit.CALL_STARTED, "data": {"call_id": "c" * 32, "plant_doc": doc}}
+    call_entry = {"seq": 5, "kind": "call", "data": {"call_id": plant_id, "plant_doc": doc}}
+    no_doc = {"seq": 8, "kind": audit.CALL_STARTED, "data": {"call_id": plant_id}}
+    own = {"seq": 9, "kind": audit.CALL_STARTED, "data": {"call_id": plant_id, "plant_doc": doc}}
+    assert verifier._plant_start([other_start, call_entry, no_doc, own], plant_id) == 9
+    # Another call's start, an entry of another kind and a start that holds no document are no start of this plant.
+    for entries in ([other_start], [call_entry], [no_doc]):
+        assert verifier._plant_start(entries, plant_id) is None, entries
+
+
+def test_a_call_not_made_cites_no_entry_whatever_record_it_holds():
+    by_record = {"s0": {"seq": 12}}
+    assert verifier._seq(by_record, made_call("done", "s0")) == 12
+    rec = made_call("done", "s0").record
+    assert verifier._seq(by_record, verifier.NotMade("the run was paused", record=rec)) is None
+    assert verifier._seq(by_record, None) is None

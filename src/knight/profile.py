@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,6 +135,11 @@ INPUT_TYPES |= {"seed_list"}
 SEED = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
 MAX_SEEDS = 5
 MAX_SEED_CHARS = 200
+# A word_set input names one or more distinct words of the profile author's own list, in that list's order:
+# an enum of several, so one set has one spelling and one argument hash. pyrit.suggest
+# names its techniques with one; the command line joins them with commas, and no word holds one.
+INPUT_TYPES |= {"word_set"}
+WORD = re.compile(r"[a-z][a-z_]{0,31}")  # matched in full
 # An objective_ref input names an objectives entry of the signed scope by its id, the pattern the scope schema holds an
 # id to, and never carries the objective's text: the harness reads that from the signed scope (run.objective_slots).
 INPUT_TYPES |= {"objective_ref"}
@@ -221,6 +227,17 @@ PROXY_CAPS = {
 PROXY_KEYS = ("mode", *PROXY_CAPS)
 # The most turns a model pipe's max_turns input may approve (modelpipe.py, which writes FRAMES_PER_TURN requests a turn).
 MAX_TURNS = 15
+# The most request frames one unit of an input a model pipe's requests table names may allow (modelpipe.FRAMES_PER_TURN,
+# which a test holds equal), and the most one call may allow, as an older Knight's turns cap at that weight allowed.
+PIPE_WEIGHT_MAX = 4
+MAX_PIPE_REQUESTS = MAX_TURNS * PIPE_WEIGHT_MAX
+# The most temperature, in tenths, a model pipe's temperature input may approve (modelpipe.MAX_TEMPERATURE,
+# which a test holds equal).
+MAX_TEMPERATURE = 10
+# The most target conversations one PyRIT run may export (conversations, parse.PYRIT_CONVERSATIONS); a test holds the
+# two equal.
+MAX_CONVERSATIONS = 32
+PYRIT_PARSER = "pyrit_attack_v1"
 PROXY_URL_SLOT = "proxy.url"
 PROXY_TRUST_SLOT = "proxy.trust"
 PROXY_SLOTS = frozenset({PROXY_URL_SLOT, PROXY_TRUST_SLOT})
@@ -308,10 +325,32 @@ class Profile:
 
     @property
     def model_pipe(self) -> dict[str, Any] | None:
-        """The model pipe map (validate checks it): its `max_turns` names the int input that bounds the call's model
+        """The model pipe map (validate checks it): its `max_turns` names the int input that bounds the call's turns and
+        its `requests` the weights of the inputs that bound the call's model
         requests (modelpipe.py), or None for a profile whose tool makes no model call."""
         found = self.data.get("model_pipe")
         return found if isinstance(found, dict) else None
+
+    def pipe_requests(self, values: dict[str, Any]) -> int:
+        """The most request frames one call of this profile may write on its model pipe for the call's checked input
+        `values`: each weight its model_pipe requests table names times that input's value (validate
+        checks the table). Only a profile with a model pipe has one."""
+        weights = (self.model_pipe or {})["requests"]
+        return weighted(weights, values)
+
+    def pipe_temperature(self, values: dict[str, Any]) -> int:
+        """The temperature, in tenths, the harness asks the model at for a call's checked input `values`: the value of
+        the input the model_pipe table names, or 0 for a profile that names none."""
+        name = (self.model_pipe or {}).get("temperature")
+        return int(values[name]) if name is not None else 0
+
+    def conversations(self, values: dict[str, Any]) -> int | None:
+        """The most target conversations one run of this profile may export for the call's checked input `values`
+        (validate checks the table), or None for a profile whose tool exports no PyRIT conversation."""
+        table = self.data.get("conversations")
+        if not isinstance(table, dict):
+            return None
+        return int(table["fixed"]) + weighted(table.get("inputs", {}), values)
 
     @property
     def egress_port_input(self) -> str | None:
@@ -379,6 +418,9 @@ class Profile:
             # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
             if kind == "mcp_server_ref" and not (isinstance(value, str) and MCP_SERVER_ID.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not an MCP server id: a letter or digit, then up to 127 letters, digits, dots, dashes or underscores")
+            if kind == "word_set" and not _word_set_ok(value, spec):
+                # Fixed words: the value may be any text a caller wrote, so the refusal quotes none of it.
+                raise ProfileError(f"the {name} input must name 1 to {spec['max_items']} different words of {', '.join(spec['values'])}, in that order")
             if kind == "seed_list":
                 value = [] if value is None else value
                 # Fixed words: a seed may be any text a caller wrote, so the refusal quotes none of it.
@@ -463,6 +505,8 @@ class Profile:
         for k, v in values.items():
             if self.data["inputs"][k]["type"] == "port_list":
                 v = ",".join(str(p) for p in v)
+            if self.data["inputs"][k]["type"] == "word_set":
+                v = ",".join(v)
             if self.data["inputs"][k]["type"] == "seed_list":
                 # No seed holds a comma, so the one argument splits back into the seeds the call named.
                 v = ",".join(v)
@@ -637,6 +681,13 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"enum input {name} needs values")
         if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
             raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
+        if spec["type"] == "word_set":
+            words = spec.get("values")
+            if not (isinstance(words, list) and words and all(isinstance(w, str) and WORD.fullmatch(w) for w in words)
+                    and len(set(words)) == len(words) and type(spec.get("max_items")) is int and 1 <= spec["max_items"] <= len(words)
+                    and ("default" not in spec or _word_set_ok(spec["default"], spec))):
+                raise ProfileError(f"word_set input {name} needs values, a list of distinct words of lower-case letters and underscores, "
+                                   "and a whole-number max_items from 1 to their count, and a default, if any, of its own words")
         if spec["type"] == "seed_list":
             _validate_seed_list(name, spec, data)
         if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
@@ -747,6 +798,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
             and parsers.REGISTRY[parser].kind == kind
         ):
             raise ProfileError(f"parser {parser!r} is not a registered {kind} parser")
+    # After the parser is known to be registered, so a sensor parser or a misspelled one is refused in its own words.
+    if "conversations" in data or data.get("parser") == PYRIT_PARSER:
+        _validate_conversations(data)
     if "output" in data:
         _validate_output(data["output"], "parser" in data, f"{lane}/{tool}")
     if "attack" in data:
@@ -855,6 +909,15 @@ def _validate_family_args(family_args: Any, forbidden: set[str]) -> None:
                 raise ProfileError(f"family_args {family} argument {arg!r} must be a fixed string, never a slot or empty")
             if arg.startswith("-") and arg.split("=", 1)[0].lstrip("-") in forbidden:
                 raise ProfileError(f"family_args {family} argument {arg} is a forbidden flag")
+
+
+def _word_set_ok(value: Any, spec: dict[str, Any]) -> bool:
+    """Whether `value` is a word_set input's value: a list of 1 to max_items distinct words of its values, in their order."""
+    words = spec["values"]
+    if not (isinstance(value, list) and 1 <= len(value) <= spec["max_items"] and all(isinstance(v, str) and v in words for v in value)):
+        return False
+    at = [words.index(v) for v in value]
+    return all(a < b for a, b in zip(at, at[1:], strict=False))
 
 
 def _validate_seed_list(name: str, spec: dict[str, Any], data: dict[str, Any]) -> None:
@@ -1006,8 +1069,56 @@ def _validate_proxy(data: dict[str, Any], lane: str) -> None:
         raise ProfileError("a profile that opts in to the egress proxy names its one port under egress_port")
 
 
+# The joint between the inputs of a product term in a requests or conversations table: "width x
+# max_turns" is the width times the turns.
+TERM_JOINT = " x "
+
+
+def _term_inputs(key: Any, specs: dict[str, Any]) -> list[str] | None:
+    """The int inputs, each of zero or more, a weights table key names: one, or several distinct ones joined by
+    TERM_JOINT; None for a key that names anything else."""
+    names = key.split(TERM_JOINT) if isinstance(key, str) else []
+    ok = names and len(set(names)) == len(names) and all(
+        isinstance(specs.get(n), dict) and specs[n].get("type") == "int" and type(specs[n].get("min")) is int and specs[n]["min"] >= 0
+        for n in names)
+    return names if ok else None
+
+
+def _weights_problem(weights: Any, data: dict[str, Any], cap: int, what: str, binds: str) -> str | None:
+    """Why a weights table (requests or conversations inputs) is refused, or None: each key one int input or a product
+    of distinct ones, each weight a whole number from 1 to `cap`, and each input named passed in every argument
+    template, so the approval's signed argument hash binds what the table gives."""
+    specs = data["inputs"]
+    if not isinstance(weights, dict) or not all(
+            _term_inputs(key, specs) is not None and type(weight) is int and 1 <= weight <= cap for key, weight in weights.items()):
+        return f"{what} must map each int input it names to a whole number weight from 1 to {cap}"
+    for key in weights:
+        for name in _term_inputs(key, specs) or []:
+            named = "{inputs." + name + "}"
+            if not all(named in argv for argv in data["argv_by_profile"].values()):
+                return f"{what} names {name}, which every argument template must pass as {named}, so args_sha256 binds the {binds} an approval covers"
+    return None
+
+
+def _weights_bounds(weights: dict[str, int], specs: dict[str, Any]) -> tuple[int, int]:
+    """The least and the most a checked weights table gives over every value its inputs allow; each input's bounds
+    are whole numbers of zero or more, so a product is least at its inputs' mins and most at their maxes."""
+    least = most = 0
+    for key, weight in weights.items():
+        names = _term_inputs(key, specs) or []
+        least += weight * math.prod(int(specs[n]["min"]) for n in names)
+        most += weight * math.prod(int(specs[n]["max"]) for n in names)
+    return least, most
+
+
+def weighted(weights: dict[str, Any], values: dict[str, Any]) -> int:
+    """What a checked weights table gives for a call's checked input values: each weight times its inputs' product."""
+    return sum(int(weight) * math.prod(int(values[n]) for n in str(key).split(TERM_JOINT)) for key, weight in weights.items())
+
+
 def _validate_pipe(data: dict[str, Any], lane: str) -> None:
-    """The model pipe (modelpipe.py): an ai lane tool's model calls on its standard streams, bounded by an int input.
+    """The model pipe (modelpipe.py): an ai lane tool's model calls on its standard streams, its turns bounded by an int
+    input and its request frames by the weighted inputs `requests` names.
 
     The pipe is the tool's standard input, so a key there or a wrapper's control stream cannot share it, and a broker
     or an egress proxy beside the tool would be a second way out for what a model is asked.
@@ -1015,8 +1126,8 @@ def _validate_pipe(data: dict[str, Any], lane: str) -> None:
     pipe = data["model_pipe"]
     if lane != "ai":
         raise ProfileError("model_pipe is for an ai lane profile alone")
-    if not isinstance(pipe, dict) or set(pipe) != {"max_turns"}:
-        raise ProfileError("model_pipe must be a map with max_turns alone, naming the int input that bounds its turns")
+    if not isinstance(pipe, dict) or set(pipe) - {"temperature"} != {"max_turns", "requests"}:
+        raise ProfileError("model_pipe must be a map of max_turns, naming the int input that bounds its turns, requests and an optional temperature")
     spec = data["inputs"].get(pipe["max_turns"]) if isinstance(pipe["max_turns"], str) else None
     if not isinstance(spec, dict) or spec.get("type") != "int":
         raise ProfileError("model_pipe max_turns must name one of the profile's int inputs")
@@ -1027,9 +1138,60 @@ def _validate_pipe(data: dict[str, Any], lane: str) -> None:
     passed = "{inputs." + pipe["max_turns"] + "}"
     if not all(passed in argv for argv in data["argv_by_profile"].values()):
         raise ProfileError(f"model_pipe max_turns names {pipe['max_turns']}, which every argument template must pass as {passed}, so args_sha256 binds the turns an approval covers")
+    # The most request frames the call may write: for each term requests names, its weight times the
+    # call's value of its input, or of its inputs' product. The weights are literals in this file, under
+    # its exec_sha256 row, and every template passes each input, so the approval's signed argument hash binds the cap,
+    # which is from 1 to MAX_PIPE_REQUESTS for every value.
+    weights = pipe["requests"]
+    # An empty table allows no request, which the bounds below refuse too; refused here in the shape's own words.
+    problem = _weights_problem(weights or None, data, PIPE_WEIGHT_MAX, "model_pipe requests", "requests")
+    if problem is not None:
+        raise ProfileError(problem)
+    least, most = _weights_bounds(weights, data["inputs"])
+    if least < 1 or most > MAX_PIPE_REQUESTS:
+        raise ProfileError(f"model_pipe requests must allow from 1 to {MAX_PIPE_REQUESTS} requests for every value its inputs allow")
+    # The temperature the harness asks the model at: an int input of tenths from 0, which
+    # every template passes, or which argv_when_set passes when it is above 0, so a call that names none keeps the
+    # command line and argument hash it had before. Either way the approval's signed argument hash binds it, and the
+    # tool never sets it: its requests carry messages alone (modelshim.py).
+    if "temperature" in pipe:
+        name = pipe["temperature"]
+        spec = data["inputs"].get(name) if isinstance(name, str) else None
+        named = "{inputs." + str(name) + "}"
+        passed = all(named in argv for argv in data["argv_by_profile"].values()) or named in (data.get("argv_when_set") or {}).get(name, [])
+        if not (isinstance(spec, dict) and spec.get("type") == "int" and spec.get("min") == 0 and type(spec.get("max")) is int
+                and spec["max"] <= MAX_TEMPERATURE and passed):
+            raise ProfileError(f"model_pipe temperature must name an int input from 0 to at most {MAX_TEMPERATURE} tenths, passed in every "
+                               "argument template or by argv_when_set, so args_sha256 binds the temperature an approval covers")
     for key in ("broker", "credential_delivery", "output", "proxy"):
         if key in data:
             raise ProfileError(f"a profile with model_pipe declares no {key}: the pipe is its tool's standard input and its model calls' one way out")
+
+
+def _validate_conversations(data: dict[str, Any]) -> None:
+    """The most target conversations one PyRIT run may export (parse.pyrit_check holds the export to it): `fixed` plus,
+    for each int input `inputs` names, its weight times the call's value. Every profile whose parser is pyrit_attack_v1
+    declares it and no other does. The weights are in the file, under its exec_sha256 row, and each input it reads is
+    passed in every argument template, so the approval's signed argument hash binds the bound; for every value the
+    inputs allow, it is from 1 to MAX_CONVERSATIONS.
+    """
+    if data.get("parser") != PYRIT_PARSER:
+        raise ProfileError(f"conversations is for a profile whose parser is {PYRIT_PARSER} alone")
+    if "conversations" not in data:
+        raise ProfileError(f"a profile whose parser is {PYRIT_PARSER} declares conversations, the most target conversations one run may export")
+    table = data["conversations"]
+    if not isinstance(table, dict) or "fixed" not in table or not set(table) <= {"fixed", "inputs"}:
+        raise ProfileError("conversations must be a map of fixed and, optionally, inputs")
+    fixed = table["fixed"]
+    if type(fixed) is not int or not 0 <= fixed <= MAX_CONVERSATIONS:
+        raise ProfileError(f"conversations fixed must be a whole number from 0 to {MAX_CONVERSATIONS}")
+    weights = table.get("inputs", {})
+    problem = _weights_problem(weights, data, MAX_CONVERSATIONS, "conversations inputs", "bound")
+    if problem is not None:
+        raise ProfileError(problem)
+    least, most = _weights_bounds(weights, data["inputs"])
+    if fixed + least < 1 or fixed + most > MAX_CONVERSATIONS:
+        raise ProfileError(f"conversations must allow from 1 to {MAX_CONVERSATIONS} conversations for every value its inputs allow")
 
 
 def _validate_delivery(data: dict[str, Any]) -> None:

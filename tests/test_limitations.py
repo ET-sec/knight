@@ -728,7 +728,7 @@ def test_the_callback_docs_say_when_a_withdrawal_holds_and_what_is_checked() -> 
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, "Knight cannot prove a letter is real")
     assert "passkey must sign" not in effect
-    for phrase in ("only then, when it writes the record", "ed25519 signature alone", "slice 3B pull request 2",
+    for phrase in ("only then, when it writes the record", "the key file's signature alone", "slice 3B pull request 2",
                    "any summary of the same engagement and letter", "a future one included", "knight.authority_check.v2"):
         assert phrase in effect, f"the letter row does not say {phrase!r}"
     gap, effect, closed = _row_with(rows, "withdrawn phone callback")
@@ -3404,7 +3404,7 @@ def test_the_architecture_says_what_of_the_proxy_and_its_authority_is_built() ->
 def test_the_ai_page_says_the_proxy_is_built_and_names_the_relay() -> None:
     """The relay sits beside the proxy, never in place of it, and the page says both."""
     ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text()
-    [pyrit] = [line for line in ai_page.splitlines() if line.startswith("- **PyRIT's attacker and scorer models read target output.**")]
+    [pyrit] = [line for line in ai_page.splitlines() if line.startswith("- **PyRIT's attacker model, and the refusal judge of `crescendo`, read target output.**")]
     # The relay is built, so the note names the egress proxy it sits beside.
     for phrase in ("behind the egress guard", "egress proxy", "`replay.request`", "no ai profile opts in yet",
                    "relay", "the model pipe (`src/knight/modelpipe.py`)", "beside the egress proxy"):
@@ -3600,7 +3600,7 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
     # PyRIT's red_teaming is built and knight verify --ai judges its finding, so
     # the status line says so and keeps only PyRIT's other attacks as design.
-    for phrase in ("the PyRIT `red_teaming` attack built with the `pyrit_attack_v1` parser", "`knight verify --ai`",
+    for phrase in ("the PyRIT `red_teaming`, `crescendo`, `pair` and `suggest` attacks built with the `pyrit_attack_v1` parser", "`knight verify --ai`",
                    "`finding_sessions_judged`", "Still design: PyRIT's `crescendo` and `tap` attacks"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
     for stale in ("`knight findings` and `knight verify` handle no ai finding yet", "Still design: PyRIT,"):
@@ -6340,12 +6340,12 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
     live = (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")
     assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
     # No module of the harness reads the MCP call client's hit hashes, so none compares them with a planted set. Since
-    # M5 PR2 2.6 the ai judge reads PyRIT's, once, and only from a conversation of the finding's PyRIT attack.
+    # M5 PR2 2.6 the ai judge reads PyRIT's, once, and only from one run of the finding's PyRIT attack.
     src = ROOT / "src" / "knight"
     assert [p.relative_to(src).as_posix() for p in sorted(src.rglob("*.py")) if "hit_hashes" in p.read_text(encoding="utf-8")
             and p.name not in ("parse.py", "parsers.py")] == ["verify/ai.py"]
     judge = (src / "verify" / "ai.py").read_text(encoding="utf-8")
-    assert judge.count("hit_hashes") == 1 and "record = _conversation(session, attack)" in judge
+    assert judge.count("hit_hashes") == 1 and "run = pyrit_run(session, attack)" in judge
 
 
 def test_the_roadmap_and_the_threat_page_put_the_replay_client_after_m5_key_route() -> None:
@@ -7169,7 +7169,7 @@ def test_the_relay_row_says_a_model_request_in_flight_at_a_halt_writes_its_reply
                                 "prompt_eval_count": 10, "eval_count": 20}).encode()
 
     monkeypatch.setattr(providers, "send", model)
-    pipe = modelpipe.Pipe(engagement, "c" * 32, dict(config), {"model_calls_max": 20}, 3, container.MAX_OUTPUT,
+    pipe = modelpipe.Pipe(engagement, "c" * 32, dict(config), {"model_calls_max": 20}, 3 * modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT,
                           datetime.now(UTC) + timedelta(seconds=600))
     stream = (modelshim.frame(modelshim.REQUEST, json.dumps({"messages": [{"role": "user", "content": "hello"}]}).encode())
               + modelshim.frame(modelshim.REPORT, b'{"report": "done"}'))

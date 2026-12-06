@@ -16,7 +16,7 @@ How Knight uses this letter: in authorization mode `letter`, the SHA-256 hash of
 - **System owner (the Client):** [Client legal name], [registered address], [registration number, if any]
 - **Tester:** [Tester legal name], [address]
 - **Tester of record (the named person accountable for the work and the report):** [full name], [role], [qualifications relevant to this engagement]
-- **Operator key fingerprint:** [the line `knight anchor fingerprint --pub` prints for the operator's public key, starting `sha256:`]. It names the one key that signs this engagement's scope, report and engagement bundle; whoever reads the bundle compares it with the fingerprint the bundle's checker prints.
+- **Operator key fingerprint:** [the line `knight anchor fingerprint --pub` prints for the operator's public key file, the signer pair, starting `pair-sha256:`]. It names the one key that signs this engagement's scope, report and engagement bundle; whoever reads the bundle compares it with the fingerprint the bundle's checker prints.
 
 ## 2. Authority of the signer
 

@@ -24,6 +24,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import anchorfix
+import pairfix
 import childenv
 from test_approval import check_profile, file_call  # noqa: F401 - check_profile is a fixture
 from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, records, scope
@@ -252,20 +253,26 @@ def test_no_test_reads_the_machines_anchor():
 # --- the fingerprint -----------------------------------------------------------------------------
 
 
-def test_the_fingerprint_is_the_sha256_of_the_keys_der_public_key_info(tmp_path):
+def test_the_fingerprint_is_the_sha256_of_both_public_keys_of_the_pair(tmp_path):
+    # Since W1 (P5) the anchor pins the pair: pair-sha256 over the Ed25519 public key's raw bytes then the module
+    # lattice digital signature algorithm (ML-DSA) public key's, the checker's pair fingerprint. One Ed25519 key keeps
+    # the sha256 of its DER public key info, the form an anchor written before the pair holds.
     scope.generate_key(tmp_path / "op.key", tmp_path / "op.pub")
-    key = serialization.load_pem_public_key((tmp_path / "op.pub").read_bytes())
-    der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    want = "sha256:" + hashlib.sha256(der).hexdigest()
-    assert anchor.fingerprint_file(tmp_path / "op.pub") == want
+    pair = scope.read_public_pair(tmp_path / "op.pub")
+    want = "pair-sha256:" + hashlib.sha256(pair.ed25519.public_bytes_raw() + pair.mldsa65.public_bytes_raw()).hexdigest()
+    assert anchor.fingerprint_file(tmp_path / "op.pub") == want == anchor.fingerprint(pair)
+    der = pair.ed25519.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    assert anchor.fingerprint(pair.ed25519) == "sha256:" + hashlib.sha256(der).hexdigest()
 
 
-def test_the_fingerprint_takes_only_an_ed25519_public_key(tmp_path):
+def test_the_fingerprint_takes_only_a_pair_file_or_key(tmp_path):
     scope.generate_key(tmp_path / "op.key", tmp_path / "op.pub")
-    with pytest.raises(anchor.AnchorError, match="not an ed25519 public key"):
+    with pytest.raises(anchor.AnchorError, match="is not a signer pair key file"):
         anchor.fingerprint_file(tmp_path / "op.key")
     with pytest.raises(anchor.AnchorError, match="cannot read"):
         anchor.fingerprint_file(tmp_path / "missing.pub")
+    with pytest.raises(anchor.AnchorError, match="an operator key is a signer pair or an Ed25519 public key, not bytes"):
+        anchor.fingerprint(b"a key")
 
 
 # --- the knight anchor commands and keygen -----------------------------------------------------------
@@ -275,6 +282,39 @@ def test_keygen_prints_the_new_keys_fingerprint(tmp_path, capsys):
     assert cli.main(["scope", "keygen", "--private", str(tmp_path / "op.key"), "--public", str(tmp_path / "op.pub")]) == 0
     out = capsys.readouterr().out
     assert f"fingerprint {anchor.fingerprint_file(tmp_path / 'op.pub')}" in out
+
+
+def _ed25519_key_files(tmp_path):
+    """An operator key as knight scope keygen wrote it before the pair, one Ed25519 key in each file: (key, private, public)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    private, public = tmp_path / "old.key", tmp_path / "old.pub"
+    private.touch(mode=0o600)
+    private.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    public.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    return key, private, public
+
+
+def test_keygen_upgrade_on_an_anchored_host_keeps_only_the_ed25519_key_the_anchor_pins(tmp_path, monkeypatch, capsys):
+    # Failing before the fix: the upgrade never asked the anchor about the Ed25519 key it keeps, so a key file
+    # swapped before it became the pair the owner was then asked to pin. With an anchor installed it refuses, before
+    # either file changes, unless the anchor pins the kept key's sha256 fingerprint, and it prints that fingerprint
+    # beside the new pair's.
+    key, private, public = _ed25519_key_files(tmp_path)
+    kept = anchor.fingerprint(key.public_key())
+    swapped_in = anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
+    before = (private.read_bytes(), public.read_bytes())
+    upgrade = ["scope", "keygen", "--private", str(private), "--public", str(public), "--upgrade"]
+    assert cli.main(upgrade) == 1
+    err = capsys.readouterr().err
+    assert f"the Ed25519 key in {private}, {kept}, is not a key the anchor {swapped_in} pins" in err
+    assert (private.read_bytes(), public.read_bytes()) == before
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=(kept,)))
+    assert cli.main(upgrade) == 0
+    out = capsys.readouterr().out
+    pair = scope.read_public_pair(public)
+    assert f"signer pair fingerprint {anchor.fingerprint(pair)}, kept Ed25519 key fingerprint {kept};" in out
 
 
 def test_anchor_fingerprint_prints_the_keys_fingerprint(tmp_path, capsys):
@@ -600,7 +640,7 @@ def test_admin_mode_is_read_from_the_anchor_alone_when_the_passkey_rules_ask(tmp
     assert current.anchored is True and current.anchor_admin is False
     assert passkey.approvals_need_passkey(current) is True
     gated = scope.load(_owner_scope(tmp_path, owner))
-    gated["approval_signers"] = ["ed25519"]
+    gated["approval_signers"] = ["pair"]
     signed = approval.sign(dict(CALL), "operator-1", owner[0])
     with pytest.raises(approval.ApprovalError, match="needs a passkey signature"):
         approval.verify(signed, dict(CALL), "operator-1", owner[1], gated)
@@ -811,12 +851,12 @@ def test_anchor_init_pins_the_attestation_roots_it_is_given(tmp_path, monkeypatc
 
 def test_anchor_init_never_loads_the_private_key(tmp_path, capsys, monkeypatch, terminal):
     pub = _keys(tmp_path)
-    monkeypatch.setattr(scope, "_private_key", lambda path: pytest.fail(f"anchor init loaded a private key, {path}"))
+    monkeypatch.setattr(scope, "private_pair", lambda path: pytest.fail(f"anchor init loaded a private key, {path}"))
     assert cli.main(["anchor", "init", "--pub", str(pub)]) == 0
     capsys.readouterr()
     # A private key named as --pub is refused as not a public key; it is never parsed as a private one.
     assert cli.main(["anchor", "init", "--pub", str(tmp_path / "op.key")]) == 2
-    assert "not an ed25519 public key" in capsys.readouterr().err
+    assert "is not a signer pair key file" in capsys.readouterr().err
     assert not any("key" == a.dest or a.dest.startswith("private") for a in _init_parser()._actions)
 
 
@@ -846,7 +886,7 @@ def test_nothing_that_builds_the_install_command_can_run_a_program():
 
 # --- the operator key is the pinned key (step 3B/4) -----------------------------------------------------------
 #
-# Every sign and verify loads the operator's key through scope._private_key or scope._public_key, so the pin sits
+# Every sign and verify loads the operator's key through scope.private_pair or scope.public_pair, so the pin sits
 # there and covers scope sign and verify, approvals, plan batches, the plan check, findings reject, report sign, the
 # records commands, and the audit chain's resume, acknowledge and repair. Each test below that installs an anchor
 # failed before step 3B/4, when any key pair signed and verified whatever the anchor pinned.
@@ -1029,7 +1069,9 @@ def test_doctor_checks_the_signing_key_against_the_anchor(tmp_path, monkeypatch,
 
 
 def test_only_the_choke_point_loads_an_operator_key():
-    # The pin holds because every operator key is loaded in scope._private_key or scope._public_key. The anchor's own
+    # The pin holds because every operator key is loaded in scope.private_pair or scope.public_pair (scope.read_public_pair
+    # parses a public pair file for both and for the anchor's fingerprint_file, which prints or pins it and never decides
+    # what verifies; scope.upgrade_key reads the Ed25519 key it keeps as the pair's half and signs nothing). The anchor's own
     # fingerprint_file reads a public key to print or pin it, and never decides what verifies. keystore._keys loads
     # an engagement's evidence key from the bytes its own root derives (decision 0022), never an operator key.
     # ci._private_key loads a file only to tell whether it holds a private key and refuse the run; it returns a bool,
@@ -1037,7 +1079,7 @@ def test_only_the_choke_point_loads_an_operator_key():
     import ast
 
     loaders = {"load_pem_private_key", "load_pem_public_key", "load_der_private_key", "load_der_public_key",
-               "load_ssh_private_key", "from_private_bytes"}
+               "load_ssh_private_key", "from_private_bytes", "from_seed_bytes"}
     found = []
     for path in sorted((ROOT / "src" / "knight").glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1046,10 +1088,69 @@ def test_only_the_choke_point_loads_an_operator_key():
                 for node in ast.walk(fn):
                     if isinstance(node, ast.Attribute) and node.attr in loaders:
                         found.append(f"{path.name}:{fn.name}:{node.attr}")
-    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "ci.py:_private_key:load_der_private_key",
-                     "ci.py:_private_key:load_ssh_private_key", "ci.py:_private_key:from_private_bytes",
-                     "keystore.py:_keys:from_private_bytes",
-                     "scope.py:_private_key:load_pem_private_key", "scope.py:_public_key:load_pem_public_key"]
+    assert found == ["ci.py:_private_key:load_der_private_key", "ci.py:_private_key:load_ssh_private_key",
+                     "ci.py:_private_key:from_private_bytes", "ci.py:_private_key:from_seed_bytes",
+                     "keystore.py:_keys:from_private_bytes", "keystore.py:_keys:from_seed_bytes",
+                     "scope.py:upgrade_key:load_pem_private_key", "scope.py:read_public_pair:load_pem_public_key",
+                     "scope.py:private_pair:load_pem_private_key"]
+
+
+def test_no_module_defines_or_calls_the_ed25519_loaders():
+    # Failing before W2's last part: scope._private_key and scope._public_key handed the sites not yet moved the
+    # Ed25519 half of the pair, and bundle.py called both. Every operator key is now loaded whole, by private_pair or
+    # public_pair; a site that takes one half names it (`.ed25519`) on the pair it loaded. ci._private_key is ci's own
+    # check of a file on the runner and loads no operator key, so it stands.
+    import ast
+
+    gone = {"_private_key", "_public_key"}
+    found = []
+    for path in sorted((ROOT / "src" / "knight").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if path.name == "scope.py" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in gone:
+                found.append(f"scope.py defines {node.name}")
+            if path.name == "scope.py" and isinstance(node, ast.Name) and node.id in gone:
+                found.append(f"scope.py names {node.id}")
+            if isinstance(node, ast.Attribute) and node.attr in gone and isinstance(node.value, ast.Name) and node.value.id == "scope":
+                found.append(f"{path.name} calls scope.{node.attr}")
+            if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("scope") and gone & {a.name for a in node.names}:
+                found.append(f"{path.name} imports a loader from scope")
+    assert found == []
+    assert not gone & set(vars(scope))
+
+
+def test_the_anchor_pins_the_signer_pair_and_an_ed25519_pin_admits_no_pair(tmp_path, monkeypatch, owner_and_agent):
+    # Failing before W1 (P5): the anchor pinned the Ed25519 key's sha256 fingerprint. It pins the pair's now, as
+    # pair-sha256 over both public keys; an anchor written before the pair, pinning that half alone, refuses the pair
+    # and says what to install; and check_key refuses an Ed25519 key alone whatever the anchor holds.
+    owner, agent = owner_and_agent
+    pair = scope.read_public_pair(owner[1])
+    assert anchor.fingerprint_file(owner[1]) == anchor.fingerprint(pair) and anchor.fingerprint(pair).startswith("pair-sha256:")
+    _pin(tmp_path, monkeypatch, owner[1])
+    assert scope.public_pair(owner[1]) == pair == scope.private_pair(owner[0]).public()
+    with pytest.raises(anchor.AnchorError, match=PINNED):
+        scope.public_pair(agent[1])
+    with pytest.raises(anchor.AnchorError, match="the operator key is a signer pair, never Ed25519PublicKey alone"):
+        anchor.check_key(pair.ed25519)
+    half = anchor.fingerprint(pair.ed25519)
+    assert half.startswith("sha256:")
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=(half,)))
+    with pytest.raises(anchor.AnchorError, match=f"{PINNED}: .* pins {half}; those are keys made before the signer pair, and the owner installs an anchor that pins {anchor.fingerprint(pair)}"):
+        scope.private_pair(owner[0])
+
+
+def test_doctor_reads_the_signing_key_as_the_pair_and_fails_a_key_alone(tmp_path, monkeypatch, owner_and_agent):
+    # Failing before W1 (P5, condition 1): doctor read the signing key as Ed25519 alone, so a key file holding only
+    # the old Ed25519 key passed under an anchor pinning it. It reads the pair whole now and says what is wrong.
+    from cryptography.hazmat.primitives import serialization as ser
+
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    good = doctor.signing_key(owner[0])
+    assert good.status == doctor.OK and "is the signer pair the anchor pins" in good.detail and anchor.fingerprint_file(owner[1]) in good.detail
+    owner[0].write_bytes(scope.private_pair(owner[0]).ed25519.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    alone = doctor.signing_key(owner[0])
+    assert alone.status == doctor.FAIL and "holds one key alone, not the signer pair" in alone.detail
 
 
 # --- the state folder and the ledger are the pinned ones (step 3B/5) --------------------------------------------
@@ -1294,24 +1395,22 @@ def test_exploit_scope_refuses_a_key_file_only_signature(tmp_path, monkeypatch, 
 
 
 def test_an_exploit_scope_that_takes_the_key_file_alone_is_refused(tmp_path, monkeypatch, owner_and_agent, laptop):
-    # Failed before 3B/6: approval_signers [webauthn, ed25519] let the key file alone approve capture work.
+    # Failed before 3B/6: approval_signers [webauthn, ed25519] (now [webauthn, pair]) let the key file alone approve capture work.
     owner, _ = owner_and_agent
     entry = laptop.approver("laptop")
     _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry)
-    path = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"], **GATED["capture"])
+    path = _scope_doc(tmp_path, approval_signers=["webauthn", "pair"], **GATED["capture"])
     scope.add_approver(path, entry)
-    with pytest.raises(scope.ScopeError, match="must not accept the key file alone: remove ed25519 from approval_signers"):
+    with pytest.raises(scope.ScopeError, match="must not accept the key file alone: remove pair from approval_signers"):
         scope.sign(path, owner[0], laptop.signer())
 
 
 def _batch(private, **changes):
-    import base64
-
     from knight import batch
 
     doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "r1", "plan_sha256": "b" * 64, "plan_entry": 0, "items": [],
            "signed_by": "operator-1", "expires": approval._now().strftime(approval.STAMP), "nonce": "n1", **changes}
-    doc["signature"] = base64.b64encode(scope._private_key(private).sign(batch.canonical_bytes(doc))).decode("ascii")
+    doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), private)
     return doc
 
 
@@ -1369,7 +1468,7 @@ def test_admin_mode_waives_the_passkey_on_exploit_and_capture_work_and_nothing_e
     scope.sign(path, owner[0])
     verified = scope.verify(path, owner[1])
     signed = approval.sign(dict(CALL), "operator-1", owner[0])
-    assert approval.verify(signed, CALL, "operator-1", owner[1], verified)["signer"]["kind"] == passkey.ED25519
+    assert approval.verify(signed, CALL, "operator-1", owner[1], verified)["signer"]["kind"] == passkey.PAIR
     # Admin mode never widens: a passkey the anchor does not list is still refused.
     agents = SoftAuthenticator()
     other = _lab(tmp_path, "other.yaml")
@@ -1458,7 +1557,7 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
     owner, _ = owner_and_agent
     entry = laptop.approver("laptop")
     _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry, admin=admin)
-    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"])
+    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "pair"])
     scope.add_approver(lab, entry)
     scope.sign(lab, owner[0], laptop.signer())
     verified = scope.verify(lab, owner[1])
@@ -1490,7 +1589,7 @@ def test_approve_call_refuses_a_key_file_only_approval_when_anchored(tmp_path, m
     owner, _ = owner_and_agent
     entry = laptop.approver("laptop")
     _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry, admin=admin)
-    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"] if listed else ["ed25519"])
+    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "pair"] if listed else ["pair"])
     if listed:
         scope.add_approver(lab, entry)
         scope.sign(lab, owner[0], laptop.signer())
@@ -1895,8 +1994,6 @@ def test_a_batch_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, 
     # The plan batch half of the test above. The run reads the anchor once and hands that read to
     # batch.expand, so an anchor turned to admin mode after the read does not let a key-file-only batch through.
     # Checked by mutation: with batch.expand reading the anchor again, the batch got past its passkey check.
-    import base64
-
     from knight import batch, run
 
     owner, _ = owner_and_agent
@@ -1913,7 +2010,7 @@ def test_a_batch_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, 
         "items": [{"rank": 1, "lane": SCAN["lane"], "tool": SCAN["tool"], "target": SCAN["target"], "args_sha256": args}],
         "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=5)).strftime(approval.STAMP), "nonce": "n" * 22,
     }
-    doc["signature"] = base64.b64encode(batch._private_key(owner[0]).sign(batch.canonical_bytes(doc))).decode("ascii")
+    doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), owner[0])
     monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     _flip_after_require(monkeypatch, path, body(True))
     result = run.execute(dict(SCAN, plan_sha256=plan_sha, rank=1), verified, owner[1], batch_doc=doc)

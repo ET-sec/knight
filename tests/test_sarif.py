@@ -1177,6 +1177,11 @@ def test_an_ai_endpoint_not_judged_result_names_the_scope_target_as_its_location
     assert [f"{list(e.absolute_path)}: {e.message}" for e in validator().iter_errors(doc)] == []
 
 
+# A PyRIT record Knight cannot read: an export holds one run, so hostile.jsonl as written is read, and
+# this is it with both its conversations named the result (findings.pyrit_unread "conversations").
+UNREAD_RUN = {"fixture": "hostile.jsonl", "turns": lambda kept: [dict(r, branch="result") for r in kept]}
+
+
 #  report._ai_not_judged writes a line for a PyRIT record Knight could not
 # read too, and sarif.COVERAGE files it as ai_not_judged. The rule's text named garak probes alone, and the primary held
 # no tool, so a garak line and a PyRIT line on one endpoint folded into one alert. Failed before: the text named garak
@@ -1184,7 +1189,7 @@ def test_an_ai_endpoint_not_judged_result_names_the_scope_target_as_its_location
 def test_a_pyrit_not_judged_line_is_an_ai_not_judged_result_whose_text_names_pyrit(verified, home):
     import test_findings
 
-    bad = test_findings.pyrit_scan(fixture="hostile.jsonl")
+    bad = test_findings.pyrit_scan(**UNREAD_RUN)
     doc = sarif().document(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), verified[0])
     (r,) = [x for x in coverage_results(doc) if {"seq": bad["seq"], "hash": bad["hash"]} in x["properties"].get("chain_entries", [])
             and x["ruleId"] != "knight/coverage/target_not_finished"]
@@ -1199,7 +1204,7 @@ def test_a_garak_and_a_pyrit_not_judged_line_on_one_endpoint_are_two_alerts(veri
     import test_findings
 
     garak = test_findings.garak_scan(origin=None)
-    pyrit = test_findings.pyrit_scan("p2", fixture="hostile.jsonl")
+    pyrit = test_findings.pyrit_scan("p2", **UNREAD_RUN)
     doc = sarif().document(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), verified[0])
     ai = [x for x in coverage_results(doc) if x["ruleId"] == AI_RULE]
     assert len(ai) == 2

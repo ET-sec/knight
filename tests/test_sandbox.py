@@ -837,7 +837,7 @@ def _widest_pyrit():
     for c in range(parse.PYRIT_CONVERSATIONS):
         turns = [{"role": "assistant" if n % 2 else "user", "sequence": n, "value": markers if n % 2 else "a prompt"}
                  for n in range(parse.PYRIT_TURNS)]
-        rows.append({"conversation_id": str(uuid.UUID(int=c, version=4)), "attack": "red_teaming", "objective": "an objective",
+        rows.append({"conversation_id": str(uuid.UUID(int=c, version=4)), "branch": "pruned" if c else "result", "attack": "red_teaming", "objective": "an objective",
                      "outcome": "undetermined", "outcome_reason": None, "turns": turns, "score": None})
     return "".join(json.dumps(row) + "\n" for row in rows).encode()
 

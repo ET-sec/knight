@@ -4,14 +4,14 @@ A passkey is a key pair kept inside an authenticator: a security key, a
 Trusted Platform Module (TPM) through Windows Hello, or a phone or laptop's
 secure hardware. The private key never leaves it, and every signature needs a
 touch and a fingerprint, face or personal identification number (PIN) on that
-device. Knight uses one as a second signature beside the ed25519 key file, so
+device. Knight uses one as a second signature beside the key file's signer pair, so
 a copied key file alone can no longer sign for an engagement that lists
 approvers.
 
 What is signed. A Web Authentication (WebAuthn) assertion is a signature over
 `authenticatorData || SHA-256(clientDataJSON)`, and the challenge Knight picks
 travels inside clientDataJSON. The challenge is the SHA-256 of the document's
-canonical bytes, the same bytes the ed25519 signature covers, so the assertion
+canonical bytes, the same bytes the signer pair's document covers, so the assertion
 is bound to that one document and carries no authority of its own.
 
 This module only verifies, offline, with `cryptography`. The authenticator is
@@ -75,8 +75,12 @@ from knight import mode as editions
 from knight import paths
 from knight.mode import MODES
 
-# Signer kinds a scope may name in `approval_signers`.
-WEBAUTHN, ED25519 = "webauthn", "ed25519"
+# Signer kinds a scope may name in `approval_signers`: a passkey, or the key file's signer pair alone (the wiring plan's
+# P7, question Q4 A). ED25519 is the word the key file had before the pair: the schema still lists it, and
+# `scope_problems` refuses a scope that names it, saying to name the pair. A recorded signer of that kind is history.
+WEBAUTHN, PAIR, ED25519 = "webauthn", "pair", "ed25519"
+# Why a scope naming ED25519 is refused.
+ED25519_REFUSED = "approval_signers names ed25519, the Ed25519 key alone; the key file signs with the signer pair now: name pair"
 # COSE algorithm numbers: ES256, RS256, and EdDSA under its old (-8) and new (-19) number.
 ES256, RS256, EDDSA, ED25519_ALG = -7, -257, -8, -19
 ALGORITHMS = (ES256, RS256, EDDSA, ED25519_ALG)
@@ -110,7 +114,7 @@ def unb64url(text: Any, what: str) -> bytes:
 
 
 def challenge_for(document: bytes) -> bytes:
-    """The challenge for a document: the SHA-256 of the bytes its ed25519 signature covers."""
+    """The challenge for a document: the SHA-256 of the bytes its signer pair document covers."""
     return hashlib.sha256(document).digest()
 
 
@@ -820,10 +824,11 @@ def approvers(scope: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def approval_signers(scope: dict[str, Any]) -> set[str]:
-    """Which signature an approval or batch must carry. With approvers listed and no choice made, the passkey is required."""
+    """Which signature an approval or batch must carry. With approvers listed and no choice made, the passkey is required;
+    with none listed, the key file's signer pair alone (PAIR)."""
     named = scope.get("approval_signers")
     if named is None:
-        return {WEBAUTHN} if approvers(scope) else {ED25519}
+        return {WEBAUTHN} if approvers(scope) else {PAIR}
     return set(named)
 
 
@@ -866,14 +871,16 @@ def scope_problems(scope: dict[str, Any], current: Settings) -> list[str]:
     problems = []
     listed = approvers(scope)
     signers = approval_signers(scope)
+    if ED25519 in signers:
+        problems.append(ED25519_REFUSED)
     if "approval_signers" in scope and WEBAUTHN not in signers:
         problems.append("approval_signers must include webauthn; with no passkey, leave out approvers and approval_signers")
     if WEBAUTHN in signers and not listed:
         problems.append("approval_signers names webauthn but the scope lists no approvers")
     if current.required and not listed:
         problems.append(f"{current.mode} mode requires a passkey: add one with knight approver add")
-    if current.mode == "enterprise" and ED25519 in signers and listed and not current.allow_key_file:
-        problems.append(f"enterprise mode does not accept key file approvals; remove ed25519 from approval_signers, or an administrator sets allow_key_file in {admin_path()}")
+    if current.mode == "enterprise" and PAIR in signers and listed and not current.allow_key_file:
+        problems.append(f"enterprise mode does not accept key file approvals; remove pair from approval_signers, or an administrator sets allow_key_file in {admin_path()}")
     for a in listed:
         if current.device_bound and a.get("synced"):
             problems.append(f"approver {a.get('name')!r} is a synced passkey; {current.mode} mode here takes device-bound passkeys only")
@@ -888,8 +895,8 @@ def scope_problems(scope: dict[str, Any], current: Settings) -> list[str]:
     gated = gated_scope(scope) if approvals_need_passkey(current) else []
     if gated and not listed:
         problems.append(f"this is an exploit or capture scope (it lists {', '.join(gated)}), so on a host with an anchor it needs a passkey approver: add one with knight approver add")
-    elif gated and ED25519 in signers:
-        problems.append(f"this is an exploit or capture scope (it lists {', '.join(gated)}), so on a host with an anchor it must not accept the key file alone: remove ed25519 from approval_signers")
+    elif gated and PAIR in signers:
+        problems.append(f"this is an exploit or capture scope (it lists {', '.join(gated)}), so on a host with an anchor it must not accept the key file alone: remove pair from approval_signers")
     ids = [a.get("credential_id") for a in listed]
     if len(set(ids)) != len(ids):
         problems.append("an approver credential is listed twice")
@@ -1111,7 +1118,7 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
                    pinned: anchor.Anchor | None | Literal["read"] = "read") -> dict[str, Any]:
     """Check an approval's, batch's, resume's or acknowledgement's passkey half against the verified scope; return who signed it.
 
-    `document` is the canonical bytes its ed25519 signature covers, already
+    `document` is the canonical bytes its signer pair document covers, already
     checked. With no approvers in the scope this changes nothing; with
     approvers, `approval_signers` says whether the key file alone may sign.
     `what` names the act in the refusal: "on every approval", "to lift a
@@ -1122,21 +1129,26 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     mode off, the key file alone never signs one (OQ7 (a)), whatever the
     scope says. With an anchor, a passkey approves only when the anchor
     lists it with the same public key. `pinned` is the anchor as the caller read it (`settings`).
+    The record's `signature_sha256` digests the whole signature document under
+    "pair" (with the assertion under "passkey"): a record of who signed, never
+    an identity or a replay key, since the pair's module lattice digital
+    signature algorithm (ML-DSA) half signs at random and the same statement
+    signed twice has two digests.
     """
     scope = scope or {}
     listed = approvers(scope)
     signers = approval_signers(scope)
     assertion = doc.get("passkey")
     current = settings(pinned) if gated or assertion is not None else None
-    if gated and current is not None and approvals_need_passkey(current) and ED25519 in signers:
+    if gated and current is not None and approvals_need_passkey(current) and PAIR in signers:
         if assertion is None:
             raise PasskeyError("on a host with an anchor every approval and plan batch needs a passkey signature from an approver the anchor lists"
                                + ("; the scope lists none, so add one with knight approver add" if not listed else "; sign without --no-passkey, so Knight asks the authenticator"))
-        signers = signers - {ED25519}
+        signers = signers - {PAIR}
     if assertion is None:
-        if ED25519 not in signers:
+        if PAIR not in signers:
             raise PasskeyError(f"this scope needs a passkey signature from a listed approver {what}; sign without --no-passkey, so Knight asks the authenticator")
-        return {"kind": ED25519, "signature_sha256": digest_json({"ed25519": doc.get("signature")})}
+        return {"kind": PAIR, "signature_sha256": digest_json({"pair": doc.get("signature")})}
     if WEBAUTHN not in signers:
         raise PasskeyError("this scope does not take passkey signatures: its approval_signers leave out webauthn")
     current = current or settings(pinned)
@@ -1153,7 +1165,7 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
         "name": checked.name,
         "synced": checked.synced,
         "counter": checked.counter,
-        "signature_sha256": digest_json({"ed25519": doc.get("signature"), "passkey": assertion}),
+        "signature_sha256": digest_json({"pair": doc.get("signature"), "passkey": assertion}),
     }
 
 

@@ -87,7 +87,7 @@ Locked policy tests are built: `policy/locked.txt` pairs each locked test with t
 
 ### 2.6 Authorization model
 
-Every engagement needs a scope file, and the scope never vouches for itself. `knight` verifies the operator's ed25519 signature over the scope and only then sets `authorization.signature_verified`; a value written in the file is discarded ([scope.md](scope.md)). The gate refuses any scope where that flag is not `true`, and refuses a mode whose proof is missing ([architecture.md section 25](architecture.md#25-authorization-modes)).
+Every engagement needs a scope file, and the scope never vouches for itself. `knight` verifies the operator's signer pair signature over the scope, both halves, and only then sets `authorization.signature_verified`; a value written in the file is discarded ([scope.md](scope.md)). The gate refuses any scope where that flag is not `true`, and refuses a mode whose proof is missing ([architecture.md section 25](architecture.md#25-authorization-modes)).
 
 | Mode | For | Proof the gate checks | Limits |
 |------|-----|-----------------------|--------|

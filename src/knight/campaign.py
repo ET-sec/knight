@@ -432,7 +432,13 @@ def answered(entries: list[dict[str, Any]], public_key: Path | None) -> dict[int
     id it names, and for that run id alone: a pause that names several run ids takes one acknowledgement per run id
     (audit.acknowledge signs for one), and `unanswered` and `refusals` hold it unanswered until each has its own.
     Without the operator's key none counts.
+
+    Each pause and acknowledgement is judged as a pair of entries, by the place of the whole chain `entries`
+    (`audit.place_for`), so the chain's signer_pair entry decides what counts as it does for audit.paused; when that
+    entry does not hold, none counts.
     """
+    place = audit.place_for(entries, public_key)
+    key = public_key if place is not None else None
     by_seq = {e["seq"]: e for e in entries}
     found: dict[int, list[dict[str, Any]]] = {}
     for ack in entries:
@@ -444,7 +450,7 @@ def answered(entries: list[dict[str, Any]], public_key: Path | None) -> dict[int
         # which would read as answered.
         if pause is None or audit.paused([pause], run_id, None) is not pause:
             continue
-        if audit.paused([pause, ack], run_id, public_key) is None:
+        if audit.paused([pause, ack], run_id, key, place) is None:
             found.setdefault(pause["seq"], []).append(ack)
     return found
 
@@ -492,13 +498,16 @@ def counted_refusals(entries: list[dict[str, Any]], public_key: Path | None) -> 
     if current is None:
         return []
     ids, by_seq = current.run_ids, {e["seq"]: e for e in entries}
+    # Each slice is judged by the place of the whole chain, which a slice may not reach.
+    place = audit.place_for(entries, public_key)
+    key = public_key if place is not None else None
     lifts = {ack["seq"]: seq for seq, acks in answered(entries, public_key).items() for ack in acks}
     floor = current.started["seq"]
     for at, e in enumerate(entries):
         if e["seq"] not in lifts:
             continue
         named = audit._paused_ids(by_seq[lifts[e["seq"]]])
-        if set(named) & ids and all(audit.paused(entries[: at + 1], run_id, public_key) is None for run_id in named):
+        if set(named) & ids and all(audit.paused(entries[: at + 1], run_id, key, place) is None for run_id in named):
             floor = max(floor, e["seq"])
     return [e["seq"] for e in entries if e["seq"] > floor and e.get("kind") in CALL_KINDS and _under(e, ids) and failure.counted(_data(e))]
 

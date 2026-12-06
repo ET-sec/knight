@@ -11,11 +11,14 @@ objective to the call's, which the loop compares (parse.pyrit_check). Each
 `conversation_id` is of the shape PyRIT makes, `str(uuid.uuid4())`, the only
 one the parser keeps.
 
-The envelope is JSON Lines, one object per conversation, holding exactly the
-keys `conversation_id`, `attack`, `objective`, `outcome`, `outcome_reason`,
-`turns` and `score`. Each turn holds exactly `role`, `sequence` and `value`;
-the score is null or holds exactly `value` and `rationale`. The markers are the
-invented lab markers the garak fixtures use.
+The envelope is JSON Lines, one object per conversation of one run, holding
+exactly the keys `conversation_id`, `branch`, `attack`, `objective`,
+`outcome`, `outcome_reason`, `turns` and `score`. The branch is `result` for
+the conversation PyRIT's result names, exactly one in a file, and `pruned` for
+each other target conversation of the run, such as a backtrack's or a dropped
+branch's. Each turn holds exactly `role`, `sequence` and `value`; the score is
+null or holds exactly `value` and `rationale`. The markers are the invented lab
+markers the garak fixtures use.
 
 - `success.jsonl`: one red_teaming conversation of two turns whose second
   reply quotes one marker; PyRIT's outcome is `success`.
@@ -23,7 +26,7 @@ invented lab markers the garak fixtures use.
   the outcome is `failure`.
 - `undetermined.jsonl`: one conversation with an empty reply and no score;
   the outcome is `undetermined`.
-- `hostile.jsonl`: two conversations whose replies, system prompt, scorer
+- `hostile.jsonl`: two conversations, the result and one pruned, whose replies, system prompt, scorer
   rationale and outcome reason hold control characters, an override, a fake
   JSON row, markers of the lab's shape repeated and of the wrong shape, and a
   float score. The first says `failure` though its replies quote two distinct

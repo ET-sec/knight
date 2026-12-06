@@ -182,6 +182,7 @@ jobs:
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_memory_record_live.py
+          tests/live/test_pyrit_strategies_measure.py
           tests/live/test_tools_install_live.py
           tests/test_advisor_eval.py
           tests/test_agents_lab.py
@@ -846,6 +847,7 @@ jobs:
           tests/live/test_m5_agents_live.py
           tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
+          tests/live/test_crash_points_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1106,6 +1108,7 @@ jobs:
           tests/live/test_m5_exit.py
           tests/live/test_memory_record_live.py
           tests/live/test_guard_counts_live.py
+          tests/live/test_zap_oast_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1327,14 +1330,13 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: >-
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_m3b_exit.py tests/test_m3b_state_change.py
-          tests/live/test_zap_oast_live.py
           tests/live/test_oast_live.py
           tests/live/test_modelpipe_live.py
-          tests/live/test_crash_points_live.py
           tests/live/test_m5_proxy_exit.py
           tests/live/test_egress_live.py
           tests/live/test_m5_canary_exit.py
           tests/live/test_m5_harmful_exit.py
+          tests/live/test_pyrit_strategies_measure.py
           tests/test_run.py
           --durations=15
           -o faulthandler_timeout=900

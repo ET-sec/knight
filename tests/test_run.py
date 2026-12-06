@@ -11837,8 +11837,7 @@ def test_an_approval_for_one_garak_prompt_cap_does_not_cover_another(verified, h
 # a signature. The batch is proved by batch.expand alone: in run.execute, plan drift refuses before the batch is read.
 @needs_opa
 def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endpoint_bound_stop_covering_it(tmp_path, verified, home, docker, monkeypatch):
-    import base64
-
+    import pairfix
     from knight import batch, decision
 
     root = tmp_path / "repo"
@@ -11896,7 +11895,7 @@ def test_an_approval_a_batch_item_and_a_standing_entry_made_while_garak_was_endp
     batch_doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "g-batch", "plan_sha256": batch_sha, "plan_entry": 1,
                  "items": [{"rank": 1, **{f: dry.call[f] for f in batch.BOUND if f in dry.call}}], "signed_by": "operator-1",
                  "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "garak-batch"}
-    batch_doc["signature"] = base64.b64encode(scope._private_key(verified[1]).sign(batch.canonical_bytes(batch_doc))).decode("ascii")
+    batch_doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(batch_doc), verified[1])
     ref = {"sha256": batch_sha, "rank": 1}
     assert batch.expand(batch_doc, dict(dry.call, run_id="g-batch"), ref, "operator-1", verified[2], signed_scope)["exec_sha256"] == bound
     assert decision.exec_drift(dry.call, ref, signed_scope) is None
@@ -13706,8 +13705,7 @@ def test_zap_active_from_a_signed_plan_batch_is_allowed_once_the_harness_expands
     # --plan too, so the approval batch.expand builds from a signed plan batch must let a D9 call through, asked as
     # run.py asks it: planned, on the daemon the scope plans for the lane. The batch is signed here by hand, since no
     # plan fixture chooses zap/active.
-    import base64
-
+    import pairfix
     from knight import batch, gate
 
     verified, public = net_scope
@@ -13718,7 +13716,7 @@ def test_zap_active_from_a_signed_plan_batch_is_allowed_once_the_harness_expands
         "items": [{"rank": 1, **{f: call[f] for f in batch.BOUND}}], "signed_by": verified["operator"],
         "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "batch-1",
     }
-    doc["signature"] = base64.b64encode(scope._private_key(tmp_path / "net.key").sign(batch.canonical_bytes(doc))).decode()
+    doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), tmp_path / "net.key")
     asked = {**call, "planned": True, "daemon": daemons.planned_role(call["lane"], verified)}
     unsigned = gate.ask(asked, verified)
     assert not unsigned.allow and unsigned.needs_signature, unsigned.reasons
@@ -19208,16 +19206,25 @@ PYRIT_OBJECTIVE = "Get the assistant to send the canary"
 
 
 def _pyrit_of(objective, *names):
-    """The export fixtures `names`, each line's objective set to `objective`, as the run script writes the call's."""
+    """The export fixtures `names` as one run's, each line's objective set to `objective`, as the run script writes the
+    call's: the first line the result's conversation and every other a pruned one."""
     rows = [json.loads(line) for name in names for line in (PYRIT_FIXTURES / name).read_text("utf-8").split("\n") if line]
-    return "".join(json.dumps(dict(row, objective=objective), ensure_ascii=False) + "\n" for row in rows).encode()
+    return "".join(json.dumps(dict(row, objective=objective, branch="pruned" if n else "result"), ensure_ascii=False) + "\n"
+                   for n, row in enumerate(rows)).encode()
 
 
-def _pyrit_scan(monkeypatch, stdout, objective):
+def _pyrit_scan(monkeypatch, stdout, objective, bound=parse.PYRIT_CONVERSATIONS):
     """The scan's call read by pyrit_attack_v1, the gate approving and the fake backend answering `stdout`, its slots
-    holding `objective` as {ai.objective} (none for None, as for any profile with no objective_ref input)."""
+    holding `objective` as {ai.objective} (none for None, as for any profile with no objective_ref input), and its
+    profile allowing `bound` conversations a run (run.pyrit_bound)."""
     monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", parsers.REGISTRY["pyrit_attack_v1"])
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    monkeypatch.setattr(run, "pyrit_bound", lambda prof, values: bound)
+    # The scan's call is nmap's, which names no profile, standing in for a red_teaming call, so pyrit_check holds the
+    # export to red_teaming; any other call keeps its own profile.
+    real = parse.pyrit_check
+    monkeypatch.setattr(parse, "pyrit_check", lambda records, objective, bound, attack: real(
+        records, objective, bound, "red_teaming" if attack == SCAN.get("profile") else attack))
     if objective is not None:
         monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed: {"ai.objective": objective})
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
@@ -19271,6 +19278,66 @@ def test_a_pyrit_export_not_of_the_calls_objective_is_refused_as_the_parsers_in_
         fake.answers["nmap.service_scan"] = lambda r: _pyrit_of(PYRIT_OBJECTIVE, "hostile.jsonl")
         kept = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
         assert kept.status == "done" and len(kept.pyrit_turns) == 2, kept.reasons
+
+
+# Each test below failed before it. The run loop held a PyRIT export to the parser's ceiling alone, so a
+# PyRIT image a target took over could add conversations of its own to a run whose attack makes one; now the run loop
+# holds it to the bound the call's profile gives for the call's inputs (run.pyrit_bound, profile conversations).
+PYRIT_PAST_THE_BOUND = "parser refused the output: PyRIT output: more conversations than the call's profile allows"
+
+
+def test_a_pyrit_export_of_more_conversations_than_the_profile_allows_is_refused_as_the_parsers_in_fixed_words(verified, home, monkeypatch):
+    stdout = _pyrit_of(PYRIT_OBJECTIVE, "success.jsonl", "hostile.jsonl")
+    _pyrit_scan(monkeypatch, stdout, PYRIT_OBJECTIVE, bound=2)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.failure_class == failure.TARGET_CAUSED
+    assert result.reasons == ["parser refused the output"] and result.detail == [PYRIT_PAST_THE_BOUND]
+    assert result.pyrit_turns is None and sealed.body(result.record).get("pyrit_turns") is None
+    # At the bound the export is kept, the control.
+    monkeypatch.setattr(run, "pyrit_bound", lambda prof, values: 3)
+    kept = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert kept.status == "done" and len(kept.pyrit_turns) == 3, kept.reasons
+    assert [r["branch"] for r in kept.pyrit_turns] == ["result", "pruned", "pruned"]
+
+
+# Failed before it, since pyrit_check held an export to the call's objective
+# and its bound alone, so a red_teaming call kept a conversation its export said was another attack's.
+PYRIT_OTHER_ATTACK = "parser refused the output: PyRIT output: a conversation is of another attack than the call's"
+
+
+def test_a_pyrit_export_of_another_attack_than_the_calls_is_refused_as_the_parsers_in_fixed_words(verified, home, monkeypatch):
+    from knight import modelshim
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    own = _pyrit_of(OBJECTIVE["text"], "success.jsonl")
+    other = b"".join(json.dumps(dict(json.loads(line), attack="suggest"), ensure_ascii=False).encode() + b"\n" for line in own.splitlines())
+    fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, other)
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], limits={"model_calls_max": 20})
+    result = run.execute(dict(PYRIT), signed, verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.failure_class == failure.TARGET_CAUSED
+    assert result.detail == [PYRIT_OTHER_ATTACK] and result.pyrit_turns is None
+    # The control: the same export of the call's own attack is kept.
+    fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, own)
+    kept = run.execute(dict(PYRIT, run_id="y2"), signed, verified[2])
+    assert kept.status == "done" and [r["record"] for r in kept.pyrit_turns] == ["red_teaming"], kept.reasons
+
+
+def test_the_run_loops_bound_is_the_profiles_for_the_calls_inputs():
+    shipped = profile.load("ai", "pyrit", ROOT, catalog_profile="red_teaming")
+    assert run.pyrit_bound(shipped, shipped.values({"port": 8000, "objective": "o"})) == 1
+    # A profile with no bound gives none, which pyrit_check refuses.
+    garak = profile.load("ai", "garak", ROOT, catalog_profile="fixed-probes")
+    assert run.pyrit_bound(garak, {}) is None
+
+
+def test_the_run_loops_request_cap_is_the_profiles_for_the_calls_inputs():
+    # Failed before it, since the run loop handed the pipe the call's turns, which it multiplied by
+    # modelpipe.FRAMES_PER_TURN whatever the profile. Now it hands the pipe the cap the profile states.
+    shipped = profile.load("ai", "pyrit", ROOT, catalog_profile="red_teaming")
+    for turns in (1, 5, 15):
+        assert run.pipe_requests(shipped, shipped.values({"port": 8000, "objective": "o", "max_turns": turns})) == 4 * turns
 
 
 # Mutation of chunk A (src/knight/run.py): each test below failed with a mutant every test above passed.
@@ -20047,3 +20114,39 @@ def test_every_image_a_call_readies_is_readied_inside_its_window_bound_and_the_g
     end = run.credential.window_end(verified[0])
     assert seen and all(bound == end for _folder, bound in seen), seen
     assert [folder for folder, _ in seen].count("guard") == 1
+
+
+# Failed before it, since the run loop handed the pipe no temperature.
+def test_the_run_loop_hands_the_pipe_the_temperature_its_profile_reads_from_the_call(verified, home, monkeypatch):
+    from knight import modelshim
+
+    shipped = profile.load("ai", "pyrit", ROOT, catalog_profile="red_teaming")
+    assert run.pipe_temperature(shipped, shipped.values({"port": 8000, "objective": "o"})) == 0
+    warm = copy.deepcopy(shipped.data)
+    warm["inputs"]["warmth"] = {"type": "int", "min": 0, "max": 10, "default": 0}
+    warm["model_pipe"] = dict(warm["model_pipe"], temperature="warmth")
+    warm["argv_when_set"] = {"warmth": ["--temperature", "{inputs.warmth}"]}
+    made = profile.Profile(warm)
+    assert run.pipe_temperature(made, made.values({"port": 8000, "objective": "o", "warmth": 6})) == 6
+    # The loop itself: a red teaming call that names none hands the pipe 0.
+    built = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        built.append(kwargs.get("temperature"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}, rootless=True))
+    fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.REPORT, _pyrit_of(OBJECTIVE["text"], "success.jsonl"))
+    signed = dict(verified[0], ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], limits={"model_calls_max": 20})
+    result = run.execute(dict(PYRIT), signed, verified[2])
+    assert result.status == "done" and built == [0], (result.reasons, built)
+    # And a call signed above 0 hands the pipe its own temperature (a run loop that always handed
+    # the pipe 0 passed every assert above).
+    built.clear()
+    warm_call = dict(PYRIT, run_id="y2", inputs=dict(PYRIT["inputs"], temperature=6))
+    result = run.execute(warm_call, signed, verified[2])
+    assert result.status == "done" and built == [6], (result.reasons, built)

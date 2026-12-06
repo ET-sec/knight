@@ -37,6 +37,7 @@ RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff
     && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
     && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
 COPY --chmod=0444 modelpipe_shim.py /opt/knight/modelpipe_shim.py
+COPY --chmod=0444 techniques.yaml /opt/knight/techniques.yaml
 COPY --chmod=0555 run /opt/knight/run
 USER 65534:65534
 ENTRYPOINT ["/opt/knight/run"]

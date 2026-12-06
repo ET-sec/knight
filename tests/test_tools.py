@@ -246,15 +246,16 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # README.md, docs/scope.md, docs/architecture.md and decision 0021 name mcp/mcp-call/call and
     # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
     # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
-    # ai/pyrit/red_teaming, and ai/garak/harmful-content as the
-    # exploit class profiles with a file, and say no capture class profile has one. web/zap/active is signed-only, so
-    # docs/scope.md's standing-entry example names nuclei's kev-verify with a placeholder hash and no standing entry
+    # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
+    # and ai/garak/harmful-content as the exploit class profiles with a file, and say no capture class profile has one.
+    # web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's kev-verify with a
+    # placeholder hash and no standing entry
     # there names web/zap/active; docs/architecture.md's names grandfathered Metasploit. A new exploit or capture class
     # profile with a hash fails here, so the scope.md example is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
-        "ai/pyrit/red_teaming", "ai/garak/harmful-content"}
+        "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -1059,6 +1060,11 @@ def test_tools_list_and_the_advisor_menu_offer_mcp_scan_as_its_inspect_profile(c
     assert set(item["inputs"]) == {"port", "port_profile"} and item["inputs"]["port_profile"]["values"] == ["inspect"]
 
 
+# PyRIT's catalog profiles, sorted as tools list prints them: red_teaming, the others since the M5 PyRIT
+# strategies. None has a hash until a call names its port.
+PYRIT_RUNS = ("crescendo", "pair", "red_teaming", "suggest")
+
+
 # With its grandfathered key off and its red_teaming profile in, PyRIT is listed as runnable, built from
 # pyrit/, as an exploit class profile, which the gate allows only behind a signed approval. The advisor menu never
 # offers it (advisor.NOT_ON_MENU). Failed before: pyrit was grandfathered, so tools list named no runnable
@@ -1068,17 +1074,17 @@ def test_tools_list_offers_pyrit_behind_an_approval_and_the_advisor_menu_does_no
 
     assert "pyrit" not in tools.grandfathered()
     entry = tools.catalog()["pyrit"]
-    assert entry["class"] == "exploit" and entry["profiles"] == {"red_teaming": "exploit"}
+    assert entry["class"] == "exploit" and entry["profiles"] == dict.fromkeys(PYRIT_RUNS, "exploit")
     assert cli.main(["tools", "list"]) == 0
     lines = capsys.readouterr().out.splitlines()
     at = next(i for i, line in enumerate(lines) if line.startswith("pyrit "))
-    assert "runs as: ai/pyrit/red_teaming" in lines[at + 1] and "grandfathered" not in lines[at + 1]
+    assert "runs as: " + ", ".join(f"ai/pyrit/{name}" for name in PYRIT_RUNS) in lines[at + 1] and "grandfathered" not in lines[at + 1]
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
-    assert rows["pyrit"]["runnable"] == ["ai/pyrit/red_teaming"] and rows["pyrit"]["builds"] == ["pyrit"]
+    assert rows["pyrit"]["runnable"] == [f"ai/pyrit/{name}" for name in PYRIT_RUNS] and rows["pyrit"]["builds"] == ["pyrit"]
     assert rows["pyrit"]["grandfathered"] is None
     # The port and the objective have no default, so the hash waits for a call that names them.
-    assert rows["pyrit"]["exec_sha256"] == {"ai/pyrit/red_teaming": None}
+    assert rows["pyrit"]["exec_sha256"] == {f"ai/pyrit/{name}": None for name in PYRIT_RUNS}
     assert "pyrit" in advisor.NOT_ON_MENU and not [m for m in advisor.menu() if m["tool"] == "pyrit"]
 
 

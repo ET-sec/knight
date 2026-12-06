@@ -1,6 +1,6 @@
 # Data map
 
-Acronyms: open source intelligence (OSINT), application programming interface (API), Hypertext Transfer Protocol
+Acronyms: open source intelligence (OSINT), module lattice digital signature algorithm (ML-DSA), application programming interface (API), Hypertext Transfer Protocol
 Secure (HTTPS), JavaScript Object Notation (JSON), Open Policy Agent (OPA), process id (pid), Static Analysis Results
 Interchange Format (SARIF), Uniform Resource Locator (URL).
 
@@ -695,10 +695,10 @@ The check reads the Python modules under `src/knight` and nothing else:
 ### operator-signing-keys
 
 - Where: `operator path`
-- Holds: an Ed25519 private key with no passphrase, and its public key
+- Holds: the signer pair with no passphrase, an Ed25519 and an ML-DSA-65 private key in one file, and its two public keys in another
 - Cap: fixed size
 - Lifetime: kept by the operator; no Knight command removes it, and close does not reach it
-- Written by: `src/knight/scope.py` `generate_key`
+- Written by: `src/knight/scope.py` `generate_key`, `src/knight/scope.py` `_replace`
 
 ### approvers-pin
 

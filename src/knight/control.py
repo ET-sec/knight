@@ -40,8 +40,9 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
   `passkey_required`, the answer naming the entry (`crash_entry`, `{"seq", "hash"}`) and this knightd's `epoch`.
   A continue with presence `signed` then carries `statement`, `signature`, an optional `passkey` assertion and the
   absolute `scope` and `pub`. The scope verifies read only and names the engagement, the statement is
-  `continue_statement`'s canonical JSON naming that entry, this epoch and the scope's operator, the signature checks
-  with the public key, and `passkey.check_document` holds it to the scope's signer policy, as knight resume's
+  `continue_statement`'s canonical JSON naming that entry, this epoch and the scope's operator, the signature is the
+  signer pair's format 2 document signed as a continue and checks, both halves, with the public pair before anything
+  else, and `passkey.check_document` holds it to the scope's signer policy, as knight resume's
   statement is held (`check_signed`); a scope with no approver takes the key file alone. Anything else is refused
   `signature_refused`, naming why. knightd writes no policy record and no counter for it; knight continue does.
   Otherwise the continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, a signed one with
@@ -69,7 +70,6 @@ entries under the chain's lock, as `knight reconcile` does.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -83,7 +83,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any
 
-from knight import admission, anchor, audit, commitsvc, intake, osint, passkey, paths, queuestore, scope, tokens
+from knight import admission, anchor, audit, commitsvc, intake, osint, passkey, paths, queuestore, scope, signer, tokens
 from knight.output import terminal as t
 
 PAUSE_FOLDER = "pause"
@@ -720,8 +720,8 @@ class Control(intake.Intake):
             raise ControlError("the statement is not UTF-8 text") from None
         if len(raw) > STATEMENT_MAX:
             raise ControlError(f"the statement takes {len(raw)} bytes, and one takes at most {STATEMENT_MAX}")
-        if not isinstance(signature, str) or not signature:
-            raise ControlError("a signed continue carries the operator's signature, in base64")
+        if signature is None:
+            raise ControlError("a signed continue carries the operator's signature document")
         named: list[Path] = []
         for key in ("scope", "pub"):
             value = request.get(key)
@@ -739,8 +739,11 @@ class Control(intake.Intake):
         if verified.get("engagement") != engagement:
             raise ControlError(f"the scope is for {verified.get('engagement')!r}, not {engagement!r}")
         try:
-            body = json.loads(raw)
-        except (ValueError, RecursionError):
+            # signer.loads, as every signed statement is read. What refuses a name twice in one object here
+            # is the canonical bytes check below: the canonical text of what was read holds each name once, so it is
+            # never the raw bytes.
+            body = signer.loads(raw)
+        except signer.SignerError:
             raise ControlError("the statement is not JSON") from None
         if not isinstance(body, dict) or set(body) != STATEMENT_KEYS:
             raise ControlError(f"the statement holds exactly {', '.join(sorted(STATEMENT_KEYS))}")
@@ -755,15 +758,14 @@ class Control(intake.Intake):
         if not isinstance(body["time"], str) or not body["time"]:
             raise ControlError("the statement's time is the time it was signed, as text")
         try:
-            signed = base64.b64decode(signature, validate=True)
-        except ValueError:
-            raise ControlError("the signature is not base64") from None
-        try:
-            scope._public_key(pub_path).verify(signed, raw)
-        except anchor.AnchorError as exc:
+            pair = scope.public_pair(pub_path)
+        except (scope.ScopeError, anchor.AnchorError, OSError) as exc:
             raise ControlError(str(exc)) from None
-        except Exception:  # noqa: BLE001 - any failure means the signature does not check
-            raise ControlError("the signature does not check with the operator's public key") from None
+        try:
+            # Format 2 alone, both halves, signed as a continue: the pair check runs before the signer policy is read.
+            signer.verify("continue", raw, signature, pair)
+        except signer.SignerError as exc:
+            raise ControlError(f"the signature does not check with the operator's signer pair: {exc}") from None
         doc: dict[str, Any] = {"signature": signature}
         if request.get("passkey") is not None:
             doc["passkey"] = request["passkey"]

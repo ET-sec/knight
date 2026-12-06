@@ -9,6 +9,7 @@ its fix did so against an older signer.py.
 import base64
 import dataclasses
 import hashlib
+import json
 import typing
 
 import pytest
@@ -530,3 +531,72 @@ def test_verify_classical_refuses_a_bad_signature_and_an_unknown_kind(pair, othe
     for kind in ("scopes", "", "knight/scope/2", 7):
         with pytest.raises(signer.SignerError, match="kind"):
             signer.verify_classical(kind, DATA, document, pair.public().ed25519)
+
+
+# --- the strict reader and the stored forms -------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ('{"format": 2, "format": 2}', "holds one name twice"),
+        ('{"a": {"b": 1, "b": 2}}', "holds one name twice"),
+        ('{"format": NaN}', "which is no number"),
+        ('{"format": Infinity}', "which is no number"),
+        ('{"format": 2} {"format": 2}', "is not one JSON value"),
+        ('{"format": 2}x', "is not one JSON value"),
+        ("[" * 100000, "is not one JSON value"),
+        (b"\xff\xfe", "is not one JSON value"),
+        ("", "is not one JSON value"),
+    ],
+)
+def test_the_strict_reader_refuses_a_name_twice_a_non_number_and_trailing_data(text, why):
+    # Failing before W2 (condition 3): there was no strict reader, and json.loads keeps the last of two equal names.
+    with pytest.raises(signer.SignerError, match=why):
+        signer.loads(text)
+
+
+def test_the_strict_reader_refuses_a_number_past_a_floats_range_as_it_refuses_infinity():
+    # Failing before the fix: parse_constant sees only the words NaN, Infinity and -Infinity, so 1e999 read as
+    # an infinite float, and a chain line holding it verified, its hash worked out over the word Infinity, which no
+    # strict JSON reader takes. A float that is not finite is refused however it is written.
+    from knight import audit
+
+    for text in ('{"a": 1e999}', '{"a": -1e999}', '[1E400]', '{"a": 2.5e308}'):
+        with pytest.raises(signer.SignerError, match="a number that is not finite"):
+            signer.loads(text)
+    assert signer.loads('{"a": 1e308, "b": -0.5, "c": 1e-999}') == {"a": 1e308, "b": -0.5, "c": 0.0}
+    entry = {"seq": 0, "engagement": "lab-001", "kind": "note", "data": {"n": float("inf")}, "prev": audit.GENESIS, "time": "2026-12-04T00:00:00Z"}
+    entry["hash"] = audit._digest(entry)
+    line = json.dumps(entry, sort_keys=True).replace("Infinity", "1e999") + "\n"
+    assert "1e999" in line
+    with pytest.raises(audit.AuditError, match="line 1 is not JSON"):
+        audit.verified_entries(line)
+
+
+def test_a_stored_document_reads_back_as_written_and_is_an_object(pair):
+    document = signer.sign("scope", b"data", pair)
+    text = signer.dumps(document)
+    assert "\n" not in text and " " not in text and signer.parse_document(text) == document
+    assert signer.parse_document(text + "\n") == document  # white space after the value is no data
+    signer.verify("scope", b"data", signer.parse_document(text.encode()), pair.public())
+    with pytest.raises(signer.SignerError, match="a signature document is a JSON object"):
+        signer.parse_document('["format", 2]')
+
+
+def test_a_signature_stored_before_the_pair_is_wrapped_by_the_reader_as_format_1(pair):
+    # Failing before W2 (condition 2): the chain holds an Ed25519 signature as 128 hex digits, and the reader, never
+    # the stored value, says it is format 1.
+    data = b"a statement signed before the pair"
+    stored = pair.ed25519.sign(data).hex()
+    document = signer.classical_document(stored)
+    assert document == {"format": 1, "ed25519": base64.b64encode(bytes.fromhex(stored)).decode("ascii")}
+    signer.verify_classical("acknowledge", data, document, pair.ed25519.public_key())
+    for bad in (stored.upper(), stored[:-2], stored + "00", {"format": 1}, None, 5, "zz" * 64):
+        with pytest.raises(signer.SignerError, match="128 lowercase hex digits"):
+            signer.classical_document(bad)
+
+
+def test_the_pair_entry_has_a_kind_of_its_own():
+    # The chain entry that marks where the pair begins is a kind of its own, never a neighbour's.
+    assert "signer_pair" in signer.KINDS and signer.label("signer_pair") == b"knight/signer_pair/2"

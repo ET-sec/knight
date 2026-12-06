@@ -25,7 +25,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import audit, cli, demo, gate, joust, keystore, loot, metrics, output, parse, records, report, scope
+from knight import audit, cli, demo, gate, joust, keystore, loot, metrics, output, parse, records, report, scope, signer
 from test_report import fact_lines, index_rows, rows_with, section, seqs_of, text_of
 from test_run import docker, home  # noqa: F401 - fixtures
 from test_report import frozen_table  # noqa: F401 - a fixture
@@ -680,9 +680,6 @@ def test_the_demo_leaves_the_knight_home_entry_unset_when_it_was_unset(home, tmp
 
 
 def test_the_demo_makes_a_new_key_each_run_and_leaves_no_key_in_the_output(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import serialization
-
     made = _homes_made(monkeypatch)
     publics: list[bytes] = []
     real = scope.generate_key
@@ -697,24 +694,29 @@ def test_the_demo_makes_a_new_key_each_run_and_leaves_no_key_in_the_output(home,
         code, _said, err = _knight_demo(out, capsys)
         assert code == 0, err
     assert len(publics) == 2 and publics[0] != publics[1]
-    keys = [serialization.load_pem_public_key(pub) for pub in publics]
+    # The report's signature files hold the pair's report document, checked with each run's public pair.
+    pairs = []
+    for n, pub in enumerate(publics):
+        (tmp_path / f"run-{n}.pub").write_bytes(pub)
+        pairs.append(scope.read_public_pair(tmp_path / f"run-{n}.pub"))
     for n, out in enumerate(outs):
         sigs = sorted(out.glob("*.sig.json"))
         assert len(sigs) == 2
         for sig in sigs:
             kept = json.loads(sig.read_bytes())
-            signature, statement = bytes.fromhex(kept["signature"]), kept["statement"].encode()
-            keys[n].verify(signature, statement)  # type: ignore[union-attr]
-            with pytest.raises(InvalidSignature):
-                keys[1 - n].verify(signature, statement)  # type: ignore[union-attr]
+            document, statement = kept["signature"], kept["statement"].encode()
+            signer.verify("report", statement, document, pairs[n])
+            with pytest.raises(signer.SignerError):
+                signer.verify("report", statement, document, pairs[1 - n])
         for path in out.rglob("*"):
             if path.is_dir():
                 continue
             raw = path.read_bytes()
             assert b"PRIVATE KEY" not in raw, path
-            # The bundle's one key file is the run's public key, and its checker copy names the armor it reads.
+            # The bundle's one key file is the run's public key file whole, both halves of the pair, and its
+            # checker copy names the armor it reads.
             if path == out / demo.BUNDLE_OUT / "public" / "operator.pub.pem":
-                assert raw == keys[n].public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo), path
+                assert raw == publics[n], path
                 continue
             assert not path.name.lower().endswith((".key", ".pem", ".pub")) and "private" not in path.name.lower(), path
             if path == out / demo.BUNDLE_OUT / "knight_check.py":
@@ -830,10 +832,7 @@ def _run_keys(folder: Path, monkeypatch) -> list[Path]:  # noqa: ANN001 - a pyte
 
 
 def test_the_demo_reports_equal_their_goldens_byte_for_byte(home, tmp_path, monkeypatch, capsys):  # noqa: F811 - a fixture
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import serialization
-
-    kept = _run_keys(tmp_path / "run-keys", monkeypatch)
+    kept =_run_keys(tmp_path / "run-keys", monkeypatch)
     out = tmp_path / "demo-out"
     code, _said, err = _knight_demo(out, capsys)
     assert code == 0, err
@@ -847,14 +846,13 @@ def test_the_demo_reports_equal_their_goldens_byte_for_byte(home, tmp_path, monk
     assert not [e for e in recorded if e["kind"] == report.SIGNED]
     other_private, other_pub = tmp_path / "other.key", tmp_path / "other.pub"
     scope.generate_key(other_private, other_pub)
-    run_key = serialization.load_pem_public_key(pub.read_bytes())
-    other_key = serialization.load_pem_public_key(other_pub.read_bytes())
+    run_pair, other_pair = scope.read_public_pair(pub), scope.read_public_pair(other_pub)
     for tier in (full, clean):
         sig = json.loads(tier.with_name(tier.name + ".sig.json").read_bytes())
-        signature, statement = bytes.fromhex(sig["signature"]), sig["statement"].encode()
-        run_key.verify(signature, statement)  # type: ignore[union-attr]
-        with pytest.raises(InvalidSignature):
-            other_key.verify(signature, statement)  # type: ignore[union-attr]
+        document, statement = sig["signature"], sig["statement"].encode()
+        signer.verify("report", statement, document, run_pair)
+        with pytest.raises(signer.SignerError):
+            signer.verify("report", statement, document, other_pair)
 
 
 def test_the_report_commands_render_the_installed_bundle_to_the_goldens_byte_for_byte(home, tmp_path):  # noqa: F811 - a fixture
@@ -1077,7 +1075,10 @@ def test_the_demo_report_signature_verifies_only_under_the_run_key(home, tmp_pat
     for tier, (under_run, under_other, unsigned) in seen.items():
         assert under_run == [], (tier, under_run)
         assert unsigned == [], (tier, unsigned)
-        assert under_other and all("does not verify with the operator's public key" in p for p in under_other), (tier, under_other)
+        # Under another key the chain's signer_pair entry is not that key's pair, so no signature counts and lint says
+        # why: each problem is the report's signature refused.
+        assert under_other and all("its signature does not count, since the signer_pair entry" in p and "does not verify for the operator's pair" in p
+                                   for p in under_other), (tier, under_other)
 
 
 def test_the_policy_job_runs_knight_demo_from_the_source_tree_before_the_anchor_step_and_bounds_it_at_900_seconds():

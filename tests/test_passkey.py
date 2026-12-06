@@ -509,9 +509,9 @@ def test_settings_summary():
 
 
 def test_approval_signers_default():
-    assert passkey.approval_signers({}) == {"ed25519"}
+    assert passkey.approval_signers({}) == {"pair"}
     assert passkey.approval_signers({"approvers": [{"x": 1}]}) == {"webauthn"}
-    assert passkey.approval_signers({"approvers": [{}], "approval_signers": ["webauthn", "ed25519"]}) == {"webauthn", "ed25519"}
+    assert passkey.approval_signers({"approvers": [{}], "approval_signers": ["webauthn", "pair"]}) == {"webauthn", "pair"}
     assert passkey.approvers({"approvers": "x"}) == []
 
 
@@ -525,11 +525,11 @@ def test_scope_problems(approver):
     s = passkey.Settings
     assert passkey.scope_problems(ok, s()) == []
     assert passkey.scope_problems({}, s()) == []
-    assert "must include webauthn" in passkey.scope_problems({**ok, "approval_signers": ["ed25519"]}, s())[0]
+    assert "must include webauthn" in passkey.scope_problems({**ok, "approval_signers": ["pair"]}, s())[0]
     assert "lists no approvers" in passkey.scope_problems({"approval_signers": ["webauthn"]}, s())[0]
     assert "requires a passkey" in passkey.scope_problems({}, s("team", required=True))[0]
-    assert "does not accept key file" in passkey.scope_problems({**ok, "approval_signers": ["webauthn", "ed25519"]}, s("enterprise", True, True))[0]
-    assert passkey.scope_problems({**ok, "approval_signers": ["webauthn", "ed25519"]}, s("enterprise", True, True, allow_key_file=True)) == []
+    assert "does not accept key file" in passkey.scope_problems({**ok, "approval_signers": ["webauthn", "pair"]}, s("enterprise", True, True))[0]
+    assert passkey.scope_problems({**ok, "approval_signers": ["webauthn", "pair"]}, s("enterprise", True, True, allow_key_file=True)) == []
     synced = {**approver, "synced": True}
     assert "device-bound passkeys only" in passkey.scope_problems({"approvers": [synced]}, s("enterprise", True, True))[0]
     assert passkey.scope_problems({"approvers": [synced]}, s()) == []
@@ -607,11 +607,11 @@ def test_check_scope_against_the_pin():
 
 def test_check_document_with_the_key_file_alone(approver):
     doc = {"signature": "abc"}
-    assert passkey.check_document(doc, DOC, None)["kind"] == "ed25519"
+    assert passkey.check_document(doc, DOC, None)["kind"] == "pair"
     with pytest.raises(passkey.PasskeyError, match="needs a passkey signature"):
         passkey.check_document(doc, DOC, {"approvers": [approver]})
-    got = passkey.check_document(doc, DOC, {"approvers": [approver], "approval_signers": ["webauthn", "ed25519"]})
-    assert got == {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": "abc"})}
+    got = passkey.check_document(doc, DOC, {"approvers": [approver], "approval_signers": ["webauthn", "pair"]})
+    assert got == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": "abc"})}
 
 
 def test_check_document_with_a_passkey():
@@ -620,9 +620,53 @@ def test_check_document_with_a_passkey():
     doc = {"signature": "abc", "passkey": auth.assertion(DOC)}
     got = passkey.check_document(doc, DOC, {"approvers": [approver]})
     assert got["kind"] == "webauthn" and got["credential_id"] == approver["credential_id"] and got["synced"] is False
-    assert got["signature_sha256"] == passkey.digest_json({"ed25519": "abc", "passkey": doc["passkey"]})
+    assert got["signature_sha256"] == passkey.digest_json({"pair": "abc", "passkey": doc["passkey"]})
     with pytest.raises(passkey.PasskeyError, match="does not take passkey"):
         passkey.check_document(doc, DOC, {})
+
+
+# --- The signer words (P7, question Q4 A) ----------------------------------------------------
+# Failing before W3: approval_signers took ed25519 as the key file's word and knew no pair, and check_document recorded
+# the key file as ed25519, its digest keyed by that word.
+
+ED25519_REFUSED = "approval_signers names ed25519, the Ed25519 key alone; the key file signs with the signer pair now: name pair"
+
+
+def test_a_scope_naming_ed25519_in_approval_signers_is_refused_naming_pair(approver):
+    for named in (["webauthn", "ed25519"], ["ed25519"], ["webauthn", "ed25519", "pair"]):
+        assert ED25519_REFUSED in passkey.scope_problems({"approvers": [approver], "approval_signers": named}, passkey.Settings()), named
+    assert passkey.scope_problems({"approvers": [approver], "approval_signers": ["webauthn", "pair"]}, passkey.Settings()) == []
+
+
+def test_pair_lets_the_key_file_alone_approve_as_ed25519_did(approver):
+    doc = {"signature": {"format": 2, "ed25519": "e", "mldsa65": "m"}}
+    assert passkey.approval_signers({}) == {"pair"}
+    assert passkey.approval_signers({"approvers": [approver]}) == {"webauthn"}
+    for policy in ({}, {"approval_signers": ["pair"]}, {"approvers": [approver], "approval_signers": ["webauthn", "pair"]}):
+        assert passkey.check_document(doc, DOC, policy) == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": doc["signature"]})}, policy
+    # The old word no longer lets the key file alone approve, should a scope naming it reach this far.
+    with pytest.raises(passkey.PasskeyError, match="needs a passkey signature"):
+        passkey.check_document(doc, DOC, {"approvers": [approver], "approval_signers": ["webauthn", "ed25519"]})
+    s = passkey.Settings
+    both = {"approvers": [approver], "approval_signers": ["webauthn", "pair"]}
+    assert "remove pair from approval_signers" in passkey.scope_problems(both, s("enterprise", True, True))[0]
+    assert passkey.scope_problems(both, s("enterprise", True, True, allow_key_file=True)) == []
+
+
+def test_the_digest_covers_the_whole_pair_document():
+    from knight import signer
+
+    pair = signer.generate()
+    first, second = (signer.sign("approval", DOC, pair) for _ in range(2))
+    # Ed25519 signs the same bytes the same way and the module lattice digital signature algorithm (ML-DSA) half signs at
+    # random, so only the ML-DSA half differs.
+    assert first["ed25519"] == second["ed25519"] and first["mldsa65"] != second["mldsa65"]
+    alone = [passkey.check_document({"signature": d}, DOC, None)["signature_sha256"] for d in (first, second)]
+    assert alone[0] != alone[1] and alone == [passkey.digest_json({"pair": d}) for d in (first, second)]
+    auth = SoftAuthenticator()
+    approver, assertion = auth.approver(), auth.assertion(DOC)
+    both = [passkey.check_document({"signature": d, "passkey": assertion}, DOC, {"approvers": [approver]})["signature_sha256"] for d in (first, second)]
+    assert both[0] != both[1] and both == [passkey.digest_json({"pair": d, "passkey": assertion}) for d in (first, second)]
 
 
 def test_counter_warnings():

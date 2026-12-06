@@ -240,7 +240,8 @@ def _pipe_config(root: Path, sc: dict[str, Any]) -> tuple[dict[str, Any] | None,
 def _pipe_job(prof: profile.Profile, values: dict[str, Any], config: dict[str, Any] | None, refused: str | None) -> dict[str, Any]:
     """A model pipe job's model calls and tokens at most, from its own max_turns input and the configured max_tokens.
 
-    The run allows at most the input's value times modelpipe.FRAMES_PER_TURN request frames, and reserves each in the
+    The run allows at most the request frames the profile states for the call's inputs (profile.Profile.pipe_requests;
+    for the red teaming profile, the turns times modelpipe.FRAMES_PER_TURN), and reserves each in the
     audit chain at consult.worst_case: a frame body of at most modelshim.MAX_REQUEST bytes holds no more prompt bytes
     than that, each byte one token at the most, plus consult.FRAMING_TOKENS, and max_tokens out. With no model named
     there is no max_tokens, so the tokens are not estimated.
@@ -249,7 +250,7 @@ def _pipe_job(prof: profile.Profile, values: dict[str, Any], config: dict[str, A
 
     name = (prof.model_pipe or {})["max_turns"]
     turns = values[name]
-    calls = turns * modelpipe.FRAMES_PER_TURN
+    calls = prof.pipe_requests(values)
     max_tokens = config.get("max_tokens") if config is not None else None
     return {
         "max_turns_input": name,

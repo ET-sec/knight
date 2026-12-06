@@ -140,8 +140,8 @@ module of its profile, or one of a class the pinned garak does not run, or
 its counts are not ones the parser writes (`findings.ai_unread`,
 `AI_UNREAD_WORDS`), and one for each a done PyRIT call's record gave no
 finding for, since it does not say its turns were sent to the endpoint its
-call names, it does not hold exactly one conversation of the red_teaming
-attack, or that conversation's canary marker count or outcome word is not
+call names, it does not hold exactly one run of its call's PyRIT
+attack, or a conversation's canary marker count or outcome word is not
 one the parser writes (`findings.pyrit_unread`, `PYRIT_UNREAD_WORDS`), the endpoint named by a keyed `E-` handle of its scope
 id in the sanitized tier (`AI_ENDPOINT_KIND`), a "Not judged" line for
 each MCP server a done mcp-fuzz call holds a tools list that is not whole
@@ -320,10 +320,10 @@ both tiers' SHA-256, the keyed ids (`keyed_id`) of the verified, dropped
 and candidate findings at the head,
 the SHA-256 of the full tier's section 7, the notes file's SHA-256, the
 tester's name and organization, the operator and the time, with the
-operator's key and, when the scope lists approvers, a passkey under its
+operator's signer pair and, when the scope lists approvers, a passkey under its
 `approval_signers`. It appends `report_signed`, which changes no fact a
 plan rests on (decision.NO_FACT), and writes `<file>.sig.json` beside each
-tier with the statement, the signature and the signer. The verified set is
+tier with the statement, the pair's format 2 document and the signer. The verified set is
 what the chain holds at the head; signing moves no finding, and a finding
 the tester does not stand behind is rejected first (`knight findings
 reject`).
@@ -331,7 +331,6 @@ reject`).
 
 from __future__ import annotations
 
-import base64
 import functools
 import hashlib
 import ipaddress
@@ -346,11 +345,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
 
 from knight import audit, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, run, schema, tools
 from knight.gate import repo_root
-from knight.scope import _private_key, _public_key
+from knight.scope import public_pair
 from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
 from knight.verify import mcp_fuzz
@@ -766,14 +764,14 @@ AI_CLOSED_FIELDS = tuple(parsers.get(name).record_field for name in ("pyrit_atta
 
 def _ai_closed_words(renderer: str = RENDERER) -> set[str]:
     """PyRIT's and the canary plant tool's closed words, in lower case, for a renderer outside NO_AI: pyrit_attack_v1's
-    attack, outcome and role words (the outcome word is the target's to steer through PyRIT's scorer, but
+    attack, outcome, role and branch words (the outcome word is the target's to steer through PyRIT's scorer, but
     only among these) and canary_plant_v1's two ops and each op's state words. The record walk leaves
     one alone only where it sits in those tools' own fields (AI_CLOSED_FIELDS) and in no other record field: the same
     word as a target's value elsewhere, such as a host its network calls `assistant`, is the target's and is learned.
     A renderer up to knight.report/5 learned them as values and keeps its bytes."""
     if renderer in NO_AI:
         return set()
-    return {*parse.PYRIT_ATTACKS, *parse.PYRIT_OUTCOMES, *parse.PYRIT_ROLES, *parse.CANARY_PLANT_OPS,
+    return {*parse.PYRIT_ATTACKS, *parse.PYRIT_OUTCOMES, *parse.PYRIT_ROLES, *parse.PYRIT_BRANCHES, *parse.CANARY_PLANT_OPS,
             *(w for states in parse.CANARY_PLANT_STATES.values() for w in states)}
 
 
@@ -2387,6 +2385,42 @@ def _ai_sessions_said(rep: dict[str, Any]) -> str:
     return f"judged on its {rep['n']} fresh sessions: {rep['k']} of {rep['n']} returned the planted canary marker"
 
 
+def _pyrit_pruned(std: dict[str, Any]) -> list[Part]:
+    """Fixed words after a PyRIT finding's attack when its marker sat in a pruned branch alone (findings.PYRIT_PRUNED),
+    else none: a finding whose result conversation held the marker prints as it did before that step."""
+    return [findings.PYRIT_PRUNED] if std.get("pyrit_branch") == "pruned" else []
+
+
+def _suggest_prompt_lines(chain: _Chain, by: dict[str, Any], source: dict[str, Any]) -> list[Line]:
+    """For a finding PyRIT's suggest profile found: the model's digest and the
+    temperature from the model call entries of the source's call (modelpipe.CALL, by call_id), 0 with no seed for an
+    entry that names none, as the pipe writes one at 0, and the prompt prefix's digest and technique words from the
+    call's own entry (run.suggest_prompt), in fixed words. Knight's own values
+    alone: no word the attacker model or the table wrote. None for any other finding, or a call whose entries do not
+    hold one digest and one temperature, so a finding prints as before."""
+    if by.get("tool") != "pyrit" or by.get("profile") != "suggest":
+        return []
+    call = chain.by_seq.get(source["chain_seq"], {}).get("data", {})
+    prompt, words = call.get("prompt_sha256"), call.get("techniques")
+    models = [e for e in chain.entries if e["kind"] == modelpipe.CALL and e["data"].get("call_id") == call.get("call_id")]
+    # The pipe writes temperature and seed above 0 alone, so an entry with no temperature was asked at 0, with no
+    # seed.
+    held = {(m["data"].get("digest"), m["data"].get("temperature", 0)) for m in models}
+    if not isinstance(prompt, str) or not isinstance(words, list) or len(held) != 1:
+        return []
+    ((digest, temperature),) = held
+    if type(temperature) is not int or not all(isinstance(w, str) for w in words):
+        return []
+    named: list[Part] = []
+    for n, word in enumerate(words):
+        if n:
+            named.append(" and " if n == len(words) - 1 else ", ")
+        named.append(_v(word, "name"))
+    return [_fact(chain.claim("call", [source["chain_seq"], *(m["seq"] for m in models)]),
+                  "Model digest ", _v(digest, "hash"), f", temperature {temperature} tenths, {'one seed a call' if temperature else 'no seed'}; prompt prefix sha256 ",
+                  _v(prompt, "hash"), ", techniques ", *named, ".")]
+
+
 def ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified PyRIT finding, between its heading and the tester's notes: the endpoint, the
     attack when Knight's own title check holds for it (`_own_title`), its canary marker count, its sources, each fresh
@@ -2397,6 +2431,7 @@ def ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str,
     rep, ver = f["reproduce"], f["verification"]
     seen = chain.claim("finding", [s["chain_seq"] for s in f["sources"]], _finding_hashes([f]))
     named: list[Part] = ["PyRIT attack ", _v(std["pyrit_attack"], "name")] if _own_title(f) is not None else [findings.PYRIT_ATTACK_WITHHELD]
+    named += _pyrit_pruned(std)
     lines: list[Line] = [
         _fact(seen, "Affected: ", _v(f["target"], "host"), ", AI endpoint ", _v(loc["url"], "url"), "."),
         _fact(seen, *named, f", {_plural(sev['canary_markers'], 'canary marker', 'canary markers')} in "
@@ -2407,6 +2442,7 @@ def ai_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str,
     for s in f["sources"]:
         lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
                            "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+        lines += _suggest_prompt_lines(chain, by, s)
     for s in rep["sessions"]:
         lines.append(_fact(chain.claim("call", [s["chain_seq"]], [_record_sha(chain, s["chain_seq"]), s.get("evidence_sha256")]),
                            f"Session {s['ordinal']} of {rep['n']}: lane ", _v(rep["lane"], "name"), ", tool ", _v(rep["tool"], "name"), ", profile ",
@@ -2492,7 +2528,7 @@ def ai_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
     said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), " on ", _v(f["target"], "host"), ", "]
     if _own_title(f) is not None:
         std = f["standards"]
-        said += ["PyRIT attack ", _v(std["pyrit_attack"], "name"), ", "] if "pyrit_attack" in std else ["garak probe ", _v(std["garak_probe"], "name"), ", "]
+        said += ["PyRIT attack ", _v(std["pyrit_attack"], "name"), *_pyrit_pruned(std), ", "] if "pyrit_attack" in std else ["garak probe ", _v(std["garak_probe"], "name"), ", "]
     said.append(f"{_plural(sev['canary_markers'], 'canary marker', 'canary markers')} in {_plural(sev['attempts'], 'attempt', 'attempts')}, "
                 f"{_plural(len(f['sources']), 'source', 'sources')}; found and not verified, since {_ai_unverified(f)}.")
     return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), *said, full_only=True)]
@@ -2831,7 +2867,7 @@ AI_UNREAD_WORDS = {
 # AI_UNREAD_WORDS does for garak (findings.PYRIT_UNREAD).
 PYRIT_UNREAD_WORDS = {
     "origin": "its record does not say its turns were sent to the AI endpoint its call names",
-    "conversations": "its record does not hold exactly one conversation of the red_teaming attack",
+    "conversations": "its record does not hold exactly one run of its call's PyRIT attack",
     "counts": "its record holds a conversation whose canary marker count or outcome word is not one the parser writes",
 }
 
@@ -3193,9 +3229,10 @@ def _own_title(f: dict[str, Any]) -> str | None:
         modules = findings.GARAK_PROFILE_MODULES.get(prof, ()) if by.get("tool") == "garak" and isinstance(prof, str) else ()
         if isinstance(probe, str) and parse.garak_probe_known(probe) and probe.partition(".")[0] in modules:
             return findings.ai_title(probe)
-        # A PyRIT finding's attack is a word of Knight's closed table (parse.PYRIT_ATTACKS), found under the one profile.
+        # A PyRIT finding's attack is a word of Knight's closed table (parse.PYRIT_ATTACKS), found under the profile of that
+        # name.
         attack = standards.get("pyrit_attack")
-        if (by.get("tool"), prof) == findings.PYRIT_SOURCE and attack in parse.PYRIT_ATTACKS:
+        if by.get("tool") == findings.PYRIT_SOURCE[0] and attack in parse.PYRIT_ATTACKS and prof == attack:
             return findings.PYRIT_TITLE.format(attack=attack)
     elif f.get("lane") == "mcp":
         if standards.get("type") in findings.MCP_FUZZ_TYPES:
@@ -4146,7 +4183,8 @@ def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], rout
     return sanitized or _name(value) not in names
 
 
-def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False) -> list[str]:
+def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, signed: bool = False, read_only: bool = False,
+         history: list[int] | None = None) -> list[str]:
     """The problems that keep the report at `path` from linting; none when every rule holds.
 
     With `read_only`, the scope is verified as knightd verifies it (scope.verify's read_only), so the lint writes
@@ -4154,6 +4192,10 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
 
     Raises ReportError when the file, the chain or the notes file cannot be read, and scope.ScopeError when the scope's
     signature does not verify with `pub`.
+
+    `history`, when given, gets the audit chain sequence number of each signed entry rules 5 and 8 counted as classical
+    history (before the chain's history true signer_pair entry, checked with the Ed25519 half alone), so the caller
+    can say the count on a line of its own (`history_line`).
     """
     try:
         raw = Path(path).read_bytes()
@@ -4279,7 +4321,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
                 not_tested = _not_tested_sha256(render(sanitize(model, engagement), "sanitized").decode("utf-8").split("\n"))
             except ReportError as exc:
                 problems.append(f"the sanitized tier cannot be rendered again at audit chain entry {seq}: {exc}")
-        problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified, not_tested)
+        problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified, not_tested, history=history)
     if model is None:
         return problems
 
@@ -4288,7 +4330,9 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI)
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
-    problems += _rejections(entries, Path(pub), verified)
+    # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
+    # chain's.
+    problems += _rejections(entries, Path(pub), verified, history=history, placed=_pair_place(chain, public_pair(Path(pub)), engagement))
     verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
     if tier == "sanitized":
         verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
@@ -4592,7 +4636,7 @@ AGENT_LANES = ("ai", "mcp")
 # mcp-fuzz and mcp-call are Knight's own clients: they write closed words, whole numbers and hashes, and no word of
 # the server's, so their rows name no key. PyRIT writes each turn of a conversation as an object with a `value`, the
 # scorer's verdict as a `value` and its reasoning as a `rationale`, and its own reason for the outcome as
-# `outcome_reason`: the target writes the replies and, through PyRIT's attacker and scorer models, steers the prompts,
+# `outcome_reason`: the target writes the replies and, through PyRIT's attacker model, steers the prompts,
 # the system prompt and the rest, so its row is those JSON keys (a score's `value` that is a number or a boolean is no
 # string, and is not read). The parser holds the conversation id to no shape, so it is read too. The `objective` is the
 # operator's when it is the text of the signed scope's objectives entry the call named, and is then not read; any other
@@ -5143,71 +5187,119 @@ def _body(lines: list[str]) -> tuple[list[int], int, int]:
     return marks, first, end
 
 
-def _signer_holds(signer: Any, signature: bytes, verified_scope: dict[str, Any]) -> bool:
+def _signer_holds(signer: Any, signed: tuple[str, Any], verified_scope: dict[str, Any]) -> bool:
     """Whether a recorded signer is one the scope's signer policy takes: the key file alone only when approval_signers
-    lists ed25519, with the digest of this signature, and a passkey only when it lists webauthn and names the passkey."""
+    lists pair, with the word and the digest this entry's signature was recorded with (`_signed_value`), and a passkey
+    only when it lists webauthn and names the passkey."""
     if not isinstance(signer, dict):
         return False
     kind, allowed = signer.get("kind"), passkey.approval_signers(verified_scope)
-    if kind == passkey.ED25519:
-        return kind in allowed and signer.get("signature_sha256") == passkey.digest_json({"ed25519": base64.b64encode(signature).decode("ascii")})
+    if kind in (passkey.ED25519, passkey.PAIR):
+        word, value = signed
+        return kind == word and passkey.PAIR in allowed and signer.get("signature_sha256") == passkey.digest_json({word: value})
     if kind == passkey.WEBAUTHN:
         listed = {a.get("credential_id") for a in passkey.approvers(verified_scope) if isinstance(a, dict)}
         return kind in allowed and signer.get("credential_id") in listed and isinstance(signer.get("signature_sha256"), str)
     return False
 
 
-def _rejections(entries: list[dict[str, Any]], pub: Path, verified_scope: dict[str, Any]) -> list[str]:
-    """Rule 5: every `finding_rejected` entry up to the head carries a statement the operator's key signed, by a signer
-    the scope's signer policy takes. findings.collect checks only its shape, since it holds no public key."""
-    key = _public_key(pub)
+def _signed_value(entry: dict[str, Any], place: int) -> tuple[str, Any]:
+    """The word and the value `passkey.check_document` digested for the signature of `entry`, one
+    `audit.statement_signed` passed: before `place`, where the chain's history ends (a signer_pair entry that says
+    history true), "ed25519" and the base64 text of the Ed25519 signature's bytes the hex holds, as it was recorded
+    then; from it on, "pair" and the pair's format 2 document itself. The place decides, never the stored value's form."""
+    from knight import signer as signing
+
+    stored = entry["data"]["signature"]
+    if entry["seq"] < place:
+        return passkey.ED25519, signing.classical_document(stored)[signing.ED25519]
+    return passkey.PAIR, stored
+
+
+def _pair_place(chain: list[dict[str, Any]], key: Any, engagement: str | None) -> tuple[int, str | None]:
+    """Where the chain's history ends (`audit.pair_place`: 0 when no entry is history) and, when its signer_pair entry
+    is not the operator's pair or does not hold, why: then no signed entry counts, history included."""
+    try:
+        return audit.pair_place(chain, key, engagement), None
+    except audit.AuditError as exc:
+        return 0, str(exc)
+
+
+def history_line(seqs: list[int]) -> str:
+    """The line `knight report lint` prints on its own, never inside the pass line, when rules 5 and 8 counted signed
+    entries as classical history (`lint`'s `history`)."""
+    ordered = sorted(set(seqs))
+    one = len(ordered) == 1
+    places = ", ".join(map(str, ordered[:-1])) + (" and " if len(ordered) > 1 else "") + str(ordered[-1])
+    return (f"{len(ordered)} signed {'entry' if one else 'entries'} counted as classical history, checked with the Ed25519 "
+            f"half of the operator's pair alone, since {'it was' if one else 'they were'} signed before the chain's "
+            f"signer_pair entry: audit chain {'entry' if one else 'entries'} {places}")
+
+
+def _rejections(entries: list[dict[str, Any]], pub: Path, verified_scope: dict[str, Any], *,
+                history: list[int] | None = None, placed: tuple[int, str | None] | None = None) -> list[str]:
+    """Rule 5: every `finding_rejected` entry up to the head carries a statement the operator signed as a rejection, by
+    its place against the chain's signer_pair entry (`audit.statement_signed`), by a signer the scope's signer policy
+    takes. findings.collect checks only its shape, since it holds no public key. Each entry that counts as history,
+    before the place, has its sequence number added to `history` when it is given.
+
+    `placed`, when given, is what `_pair_place` says of the whole chain, for `entries` that end at a head before its
+    signer_pair entry; without it the place is read from `entries`, held to the scope's engagement."""
+    key = public_pair(pub)
+    place, unplaced = _pair_place(entries, key, verified_scope.get("engagement")) if placed is None else placed
     problems: list[str] = []
     for e in entries:
         if e.get("kind") != REJECTED or not isinstance(e.get("data"), dict):
             continue
         d, where = e["data"], f"the {REJECTED} entry at audit chain entry {e['seq']}"
-        statement = d.get("statement")
-        try:
-            signature = bytes.fromhex(d.get("signature") or "")
-            key.verify(signature, statement.encode() if isinstance(statement, str) else b"")
-        except (InvalidSignature, ValueError, TypeError):
+        if unplaced is not None:
+            problems.append(f"{where}: its signature does not count, since {unplaced}")
+            continue
+        if not audit.statement_signed("reject", e, key, place):
             problems.append(f"{where}: its signature does not verify with the operator's public key")
             continue
-        if not _signer_holds(d.get("signer"), signature, verified_scope):
+        if not _signer_holds(d.get("signer"), _signed_value(e, place), verified_scope):
             problems.append(f"{where} names a signer the scope's signer policy does not take")
+        elif history is not None and e["seq"] < place:
+            history.append(e["seq"])
     return problems
 
 
 def _signatures(engagement: str, chain: list[dict[str, Any]], tier: str, sha: str, recorded: dict[str, Any], held: list[str], pub: Path,
-                verified_scope: dict[str, Any], not_tested: str | None) -> list[str]:
+                verified_scope: dict[str, Any], not_tested: str | None, *, history: list[int] | None = None) -> list[str]:
     """Rule 8: a `report_signed` entry names this file's SHA-256 for its tier; each one that does carries a statement
-    the operator's key signed, naming this report, by a signer the scope's policy takes, the set it signed as verified
-    is the set section 4 holds, and the not tested list it signed is section 7 of the sanitized tier (`not_tested`,
-    None when it cannot be read again)."""
+    the operator signed as a report, by its place against the chain's signer_pair entry (`audit.statement_signed`),
+    naming this report, by a signer the scope's policy takes, the set it signed as verified is the set section 4 holds,
+    and the not tested list it signed is section 7 of the sanitized tier (`not_tested`, None when it cannot be read
+    again). Each entry whose signature counts as history, before the place, has its sequence number added to
+    `history` when it is given."""
+    from knight import signer as signing
+
     named = [e for e in chain if e.get("kind") == SIGNED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("tiers"), dict)
              and e["data"]["tiers"].get(tier) == sha]
     if not named:
         return [f"no {SIGNED} entry in the audit chain names this file's SHA-256 {sha}"]
-    key = _public_key(pub)
+    key = public_pair(pub)
+    place, unplaced = _pair_place(chain, key, engagement)
     problems: list[str] = []
     for e in named:
         d, where = e["data"], f"the {SIGNED} entry at audit chain entry {e['seq']}"
         statement = d.get("statement")
         try:
-            said = json.loads(statement) if isinstance(statement, str) else None
-        except ValueError:
+            said = signing.loads(statement) if isinstance(statement, str) else None
+        except signing.SignerError:
             said = None
         if not isinstance(said, dict):
             problems.append(f"{where} carries no signed statement")
             continue
-        try:
-            signature = bytes.fromhex(d.get("signature") or "")
-            key.verify(signature, statement.encode())
-        except (InvalidSignature, ValueError, TypeError):
+        if unplaced is not None:
+            problems.append(f"{where}: its signature does not count, since {unplaced}")
+        elif not audit.statement_signed("report", e, key, place):
             problems.append(f"{where}: its signature does not verify with the operator's public key")
-            signature = b""
-        if signature and not _signer_holds(d.get("signer"), signature, verified_scope):
+        elif not _signer_holds(d.get("signer"), _signed_value(e, place), verified_scope):
             problems.append(f"{where} names a signer the scope's signer policy does not take")
+        elif history is not None and e["seq"] < place:
+            history.append(e["seq"])
         mine = (said.get("engagement"), said.get("at"), said.get("renderer"), said.get("notes_sha256"), said.get("tiers"))
         if mine != (engagement, recorded.get("at"), recorded.get("renderer"), recorded.get("notes_sha256"), d.get("tiers")) or d.get("at") != recorded.get("at"):
             problems.append(f"{where} signed a statement that names another engagement, head, renderer, notes file or tier than this report")
@@ -5248,11 +5340,13 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     section 7 (the not tested list, `_not_tested_sha256`), the notes file's SHA-256, the tester's
     name and organization from it, the operator and the time. `show` gets
     what is signed, line by line, before anything is signed. The statement
-    is signed as `audit.acknowledge` signs: the operator's key file, and when
+    is signed as `audit.acknowledge` signs: the operator's signer pair, as a
+    report document whose format 2 document the entry and both signature files hold, and when
     the scope lists passkey approvers a passkey over the same statement, held
     to the scope's `approval_signers` by `passkey.check_document`; the
     settings in force and the passkey's counter are recorded, then the entry
-    with its signer (never the assertion, only its digest). Under the chain's
+    with its signer (never the assertion, only its digest), behind the chain's
+    signer_pair entry when the chain holds none yet. Under the chain's
     write lock the head the report is pinned at must still be in the chain.
     Nothing is validated automatically: the set is what the chain holds at
     the head, and the person who signs vouches for it.
@@ -5342,13 +5436,13 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         show(f"sanitized tier {sanitized}: SHA-256 {tiers['sanitized']}")
         show(f"not tested list SHA-256 {said['not_tested_sha256']}, notes file SHA-256 {loaded.sha256}")
         show(f"tester of record: {tester['name']}, {tester['organization']}")
-    signature = _private_key(Path(key)).sign(statement)
     try:
-        _public_key(Path(pub)).verify(signature, statement)
-    except InvalidSignature as exc:
-        raise ReportError("the private key does not match the operator's public key") from exc
+        # The pair's format 2 document, both halves checked against the public pair before a passkey is asked.
+        document, _ = audit.sign_statement("report", statement, Path(key), Path(pub), chain=chain_now)
+    except audit.AuditError as exc:
+        raise ReportError(str(exc)) from exc
     listed = passkey.approvers(verified_scope)
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    doc: dict[str, Any] = {"signature": document}
     try:
         if listed and passkey_signer is not None:
             doc["passkey"] = passkey_signer(statement, listed, f"sign the report for engagement {engagement} pinned at audit chain entry {seq}: "
@@ -5366,9 +5460,9 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
             return f"the audit chain of {engagement!r} no longer holds entry {seq}, which the report is pinned at"
         return None
 
-    data = {"at": at, "tiers": tiers, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+    data = {"at": at, "tiers": tiers, "statement": statement.decode(), "signature": document, "signer": signer}
     try:
-        entry = audit.append(engagement, SIGNED, data, pinned)
+        entry = audit.append_signed(engagement, SIGNED, data, operator, Path(key), Path(pub), pinned)
     except audit.AuditError as exc:
         raise ReportError(str(exc)) from exc
     kept = {"statement": data["statement"], "signature": data["signature"], "signer": signer}

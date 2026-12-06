@@ -19,7 +19,7 @@ from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab t
 import planfile
 import sealed
 from test_run import assert_verify_would_write, assert_wrote_nothing, docker, tightened_passkey_settings, watch_for_writes  # noqa: F401 - the fake Docker fixture
-from knight import audit, binding, cli, decision, evidence, gate, graph, keystore, parse, paths, plan, profile, records, run, scope
+from knight import audit, binding, cli, decision, evidence, gate, graph, keystore, parse, paths, plan, profile, records, run, scope, signer
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -679,14 +679,14 @@ def test_any_changed_input_or_output_fails_the_check(made, change, expected):
 def test_a_scope_edited_after_signing_fails_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"]["scope"]["targets"].append("evil.example")), keys[1])
-    assert problems[-1].startswith("recorded inputs do not check out: InvalidSignature")
+    assert problems[-1] == "recorded inputs do not check out: SignerError: the ed25519 half does not verify as a scope signature for this key"
 
 
 @needs_opa
 def test_another_operators_key_fails_the_check(made, tmp_path):
     doc, _ = made
     scope.generate_key(tmp_path / "other.key", tmp_path / "other.pub")
-    assert plan.check(doc, tmp_path / "other.pub")[-1].startswith("recorded inputs do not check out: InvalidSignature")
+    assert plan.check(doc, tmp_path / "other.pub")[-1] == "recorded inputs do not check out: SignerError: the ed25519 half does not verify as a scope signature for this key"
 
 
 @needs_opa
@@ -886,8 +886,9 @@ def test_a_plan_file_holds_no_plaintext(home, tmp_path, keys, capsys):
     scan("top100")
     record = planned_record(tmp_path, keys, capsys)
     blob = record.read_bytes()
-    signature = scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii").strip()
-    for clear in (TARGET.encode(), b"172.18.0.2", signature.encode(), b"knight-plan/2"):
+    # The scope's signature is the pair's format 2 document: neither half may be readable.
+    halves = signer.parse_document(scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii"))
+    for clear in (TARGET.encode(), b"172.18.0.2", halves[signer.ED25519].encode(), halves[signer.MLDSA65].encode(), b"knight-plan/2"):
         assert clear not in blob, clear
     with pytest.raises(ValueError):
         json.loads(blob)
@@ -1112,13 +1113,13 @@ def test_planning_leaves_no_plan_plaintext_anywhere_under_the_home(home, tmp_pat
     # record in clear by design, and no other file holds the scope's signature or the plan document.
     scan("top100")
     planned_record(tmp_path, keys, capsys)
-    signature = scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii").strip()
+    halves = signer.parse_document(scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii"))
     chains = {audit.chain_path("lab-001")}
     kept = [p for p in home.rglob("*") if p.is_file() and p not in chains]
     assert any(p.suffix == ".plan" for p in kept)
     for p in kept:
         blob = p.read_bytes()
-        for clear in (signature.encode(), b"knight-plan/2"):
+        for clear in (halves[signer.ED25519].encode(), halves[signer.MLDSA65].encode(), b"knight-plan/2"):
             assert clear not in blob, (p, clear)
 
 
@@ -1876,9 +1877,85 @@ def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys)
 
 @needs_opa
 def test_a_signature_with_junk_appended_fails_the_check(made):
+    # The recorded scope signature is the pair's format 2 document; the junk goes on its Ed25519 half.
     doc, keys = made
-    problems = plan.check(mutated(doc, lambda d: d["recorded"].update(scope_signature=d["recorded"]["scope_signature"] + "!")), keys[1])
+    problems = plan.check(mutated(doc, lambda d: d["recorded"]["scope_signature"].update(ed25519=d["recorded"]["scope_signature"]["ed25519"] + "!")), keys[1])
     assert problems and problems[-1].startswith("recorded inputs do not check out")
+
+
+def before_the_pair(doc, tmp_path, keys):
+    """The plan as an older Knight made it: its recorded scope signature is the scope's `.sig` of then, the
+    Ed25519 half's signature over the scope's canonical bytes in base64. The plan hash leaves it out, so it still holds."""
+    import pairfix
+
+    return mutated(doc, lambda d: d["recorded"].update(scope_signature=pairfix.before_pair_scope_sig(tmp_path / "scope.yaml", keys[0]).strip()))
+
+
+@needs_opa
+def test_a_new_plan_records_the_pairs_format_2_scope_signature(made, tmp_path):
+    # Failing before: the plan recorded the `.sig` text, the Ed25519 half's signature in base64.
+    doc, keys = made
+    recorded = doc["recorded"]["scope_signature"]
+    assert recorded == signer.parse_document(scope.signature_path(tmp_path / "scope.yaml").read_text(encoding="ascii"))
+    signer.verify("scope", scope.canonical_bytes(doc["recorded"]["scope"]), recorded, scope.public_pair(keys[1]))
+    assert plan.check(doc, keys[1]) == [] and plan.check(doc, keys[1], history=True) == []
+
+
+@needs_opa
+@pytest.mark.parametrize("forge", ["the ML-DSA half stripped", "the ML-DSA half of another pair"])
+def test_a_recorded_scope_signature_the_pair_did_not_make_whole_fails_the_check(made, forge):
+    import pairfix
+
+    doc, keys = made
+    forged = pairfix.FORGED[forge]("scope", scope.canonical_bytes(doc["recorded"]["scope"]), keys[0])
+    bad = mutated(doc, lambda d: d["recorded"].update(scope_signature=forged))
+    for history in (False, True):
+        problems = plan.check(bad, keys[1], history=history)
+        assert problems and problems[-1].startswith("recorded inputs do not check out: SignerError"), problems
+
+
+@needs_opa
+def test_a_plan_recording_the_scope_signature_from_before_the_pair_fails_the_check_unless_read_as_history(made, tmp_path):
+    # The caller picks the path, never the document. Failing before: check took no history argument.
+    doc, keys = made
+    old = before_the_pair(doc, tmp_path, keys)
+    assert old["sha256"] == doc["sha256"]
+    problems = plan.check(old, keys[1])
+    assert problems == ["recorded inputs do not check out: the plan records the scope signature Knight wrote before the "
+                        "signer pair, the Ed25519 half alone; make the plan again"], problems
+    assert plan.check(old, keys[1], history=True) == []
+    # Read as history it is checked with the pair's Ed25519 half: another pair's refuses it.
+    other = tmp_path / "x.key", tmp_path / "x.pub"
+    scope.generate_key(*other)
+    assert plan.check(old, other[1], history=True)[-1].startswith("recorded inputs do not check out: SignerError")
+
+
+@needs_opa
+def test_a_plan_from_before_the_pair_is_refused_as_history_once_t1_23_is_closed(made, tmp_path, monkeypatch):
+    # The register closes format 1 by naming an id it lacks, as tests/test_signer.py closes it.
+    doc, keys = made
+    old = before_the_pair(doc, tmp_path, keys)
+    assert plan.check(old, keys[1], history=True) == []
+    monkeypatch.setattr(signer, "CLASSICAL_ALLOWANCE", "t1-23-closed")
+    problems = plan.check(old, keys[1], history=True)
+    assert problems and "format 1 is closed" in problems[-1] and "t1-23-closed" in problems[-1], problems
+    # A plan the pair signed does not lean on the allowance.
+    assert plan.check(doc, keys[1], history=True) == []
+
+
+@needs_opa
+def test_plan_check_reads_a_plan_from_before_the_pair_as_history_and_says_so(made, tmp_path, capsys):
+    doc, keys = made
+    record = written(before_the_pair(doc, tmp_path, keys))
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    out = capsys.readouterr().out
+    assert f"reproduces: {len(doc['candidates'])} candidates, rank for rank" in out
+    assert ("  note: the recorded scope signature is the Ed25519 one Knight wrote before the signer pair, checked as "
+            "history; nothing acts on this plan, so make the plan again to sign a batch over it") in out.splitlines(), out
+    # A plan the pair signed prints no such note.
+    capsys.readouterr()
+    assert cli.main(["plan", "--check", str(written(doc)), "--pub", str(keys[1])]) == 0
+    assert "before the signer pair" not in capsys.readouterr().out
 
 
 @needs_opa
@@ -1896,7 +1973,7 @@ def test_a_signed_scope_that_breaks_the_schema_fails_the_check(home, tmp_path, k
     sig = tmp_path / "s.yaml"
     sig.write_text(yaml.safe_dump({"scope": bad["recorded"]["scope"]}))
     scope.sign(sig, keys[0])
-    bad["recorded"]["scope_signature"] = scope.signature_path(sig).read_text().strip()
+    bad["recorded"]["scope_signature"] = signer.parse_document(scope.signature_path(sig).read_text(encoding="ascii"))
     assert any("does not match the scope schema" in p for p in plan.check(bad, keys[1]))
 
 

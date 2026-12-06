@@ -25,7 +25,7 @@ import dockerargv
 import dockercli
 import fakebackend
 from flushes import Flushes
-from knight import audit, cli, container, daemons, decision, guard, run, scope
+from knight import audit, cli, container, daemons, decision, guard, run, scope, signer
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 from softauth import SoftAuthenticator
 
@@ -88,6 +88,26 @@ def test_a_line_nested_past_the_recursion_limit_breaks_the_chain_as_an_audit_err
         audit.read("lab-001")
 
 
+def test_a_chain_line_that_holds_one_name_twice_breaks_the_chain(home):
+    # Failing before the fix: the chain was parsed with json.loads, which keeps the last of two values for one
+    # name, so a line holding "kind" twice with the same value hashed as the entry did and verified; another reader of
+    # the same line may take the first value. The chain is read as signer.loads reads a signature, a name twice refused.
+    entry = audit.append("lab-001", "call", {"n": 0})
+    path = audit.chain_path("lab-001")
+    line = path.read_text().splitlines()[0]
+    twice = '{"kind": "call", ' + line[1:]
+    assert json.loads(twice) == entry
+    path.write_text(twice + "\n")
+    with pytest.raises(audit.AuditError, match="line 1 is not JSON"):
+        audit.verify(path)
+    with pytest.raises(audit.AuditError, match="line 1 is not JSON"):
+        audit.entries("lab-001")
+    # An append reads the tail the same way, so nothing is chained onto the line.
+    with pytest.raises(audit.AuditError, match="line 1 is not JSON"):
+        audit.append("lab-001", "call", {"n": 1})
+    assert path.read_text() == twice + "\n"
+
+
 def test_a_deleted_entry_breaks_the_chain(chain):
     lines = _lines(chain)
     del lines[1]
@@ -141,6 +161,21 @@ def test_engagement_ids_cannot_escape_the_directory(home, name):
 # --- An append verifies the chain's tail, and only a halt writes on one that does not ----------
 # Each test below failed before its fix. The two torn-line tests stay as pins: append still refuses a torn tail, and
 # only the signed knight audit repair, a command outside append, cuts one.
+
+
+@pytest.mark.parametrize("number", [float("inf"), float("-inf"), float("nan")], ids=["infinity", "minus infinity", "nan"])
+@pytest.mark.parametrize("checked", [False, True], ids=["no check", "a check"])
+def test_append_refuses_a_number_that_is_not_finite_and_the_chain_stays_readable(chain, number, checked):
+    # Failing before the fix: the line was written with the number as Infinity or NaN, which signer.loads refuses,
+    # so every later read and append of the chain refused it as not JSON. The entry is refused
+    # before anything is written, and the chain reads and takes the next entry.
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="a number that is not finite"):
+        audit.append("lab-001", "call", {"took": number}, check=(lambda _chain: None) if checked else None)
+    assert chain.read_bytes() == before
+    head = audit.entries("lab-001")[-1]
+    assert audit.append("lab-001", "call", {"took": 1.5})["seq"] == head["seq"] + 1
+    assert audit.entries("lab-001")[-1]["data"] == {"took": 1.5}
 
 
 def test_append_refuses_a_chain_whose_last_entry_was_edited(chain):
@@ -588,7 +623,7 @@ def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(ho
     entry = audit.read("lab-001")[-1]
     assert entry["kind"] == "pause_acknowledged" and entry["data"]["run_id"] == "r1" and entry["data"]["operator"] == "operator-1"
     assert entry["data"]["pause_entry"] == {"seq": 0, "hash": audit.read("lab-001")[0]["hash"]}
-    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+    assert entry["data"]["signer"]["kind"] == "pair" and len(entry["data"]["signer"]["signature_sha256"]) == 64
     assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
     # Its run id only: r2 shares the pause entry and stays paused, and so does r3.
     assert audit.paused(audit.entries("lab-001"), "r2", keys[1])["seq"] == 0
@@ -624,7 +659,9 @@ def hand_ack(private, seq=1, statement=None, data=None, **said):
     named = {"seq": 0, "hash": PAUSE_HASH}
     body = {"engagement": "lab-001", "run_id": "r1", "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": "2026-10-26T00:00:00Z", **said}
     text = statement if statement is not None else json.dumps(body, sort_keys=True)
-    fields = {"run_id": "r1", "operator": "operator-1", "pause_entry": named, "statement": text, "signature": scope._private_key(private).sign(text.encode()).hex(), "signer": {"kind": "ed25519"}}
+    # Signed by the pair: a hand-built chain holds no signer_pair entry, so nothing in it is history.
+    fields = {"run_id": "r1", "operator": "operator-1", "pause_entry": named, "statement": text,
+              "signature": signer.sign("acknowledge", text.encode(), scope.private_pair(private)), "signer": {"kind": "pair"}}
     return {"seq": seq, "engagement": "lab-001", "kind": audit.ACKNOWLEDGED, "data": {**fields, **(data or {})}, "hash": "b" * 64}
 
 
@@ -741,10 +778,12 @@ def test_a_signed_release_lifts_the_hold_and_a_later_trigger_sets_a_new_one(home
     assert cli.main(hold_args(lab, keys)) == 0
     out = capsys.readouterr().out
     assert "released the legal hold set at audit chain entry 0 and the 1 later trigger through entry 1" in out and "signed with the key file" in out
-    entry = audit.read("lab-001")[-1]
+    # The first pair-signed entry of the chain carries the signer_pair entry just ahead of it.
+    marker, entry = audit.read("lab-001")[-2:]
+    assert marker["kind"] == audit.SIGNER_PAIR and marker["seq"] == 3 and entry["prev"] == marker["hash"]
     assert entry["kind"] == "legal_hold_released" and entry["data"]["operator"] == "operator-1"
     assert entry["data"]["hold_entry"] == {"seq": 0, "hash": first["hash"]} and entry["data"]["through"] == {"seq": 1, "hash": second["hash"]}
-    assert entry["data"]["reason"] == "the client confirmed no dispute" and entry["data"]["signer"]["kind"] == "ed25519"
+    assert entry["data"]["reason"] == "the client confirmed no dispute" and entry["data"]["signer"]["kind"] == "pair"
     assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
     # Without the operator's key no release counts, so the hold stands.
     assert audit.legal_hold(audit.entries("lab-001"), None)["seq"] == 0
@@ -753,8 +792,11 @@ def test_a_signed_release_lifts_the_hold_and_a_later_trigger_sets_a_new_one(home
     # A trigger after the release sets a new hold, which needs a release of its own.
     audit.append("lab-001", "credential_revoke", {"run_id": "r2", "token_id": "abcdefgh", "reason": "engagement halted"})
     assert audit.legal_hold(audit.entries("lab-001"), keys[1])["kind"] == "credential_revoke"
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1])["seq"] == 5
     assert cli.main(hold_args(lab, keys)) == 0
-    assert "released the legal hold set at audit chain entry 4" in capsys.readouterr().out
+    # The chain holds its signer_pair entry already, so the second release writes no second one.
+    assert "released the legal hold set at audit chain entry 5 on lab-001, signed with the key file; recorded as entry 6" in capsys.readouterr().out
+    assert [e["kind"] for e in audit.read("lab-001")].count(audit.SIGNER_PAIR) == 1
     assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
 
 
@@ -813,7 +855,9 @@ def hand_release(private, seq=2, statement=None, data=None, **said):
     named, through = {"seq": 0, "hash": HOLD_HASH}, {"seq": 1, "hash": LATER_HASH}
     body = {"engagement": "lab-001", "release": "legal_hold", "hold_entry": named, "through": through, "reason": "r", "operator": "operator-1", "time": "2026-10-30T00:00:00Z", **said}
     text = statement if statement is not None else json.dumps(body, sort_keys=True)
-    fields = {"operator": "operator-1", "reason": "r", "hold_entry": named, "through": through, "statement": text, "signature": scope._private_key(private).sign(text.encode()).hex(), "signer": {"kind": "ed25519"}}
+    # Signed by the pair: a hand-built chain holds no signer_pair entry, so nothing in it is history.
+    fields = {"operator": "operator-1", "reason": "r", "hold_entry": named, "through": through, "statement": text,
+              "signature": signer.sign("release_hold", text.encode(), scope.private_pair(private)), "signer": {"kind": "pair"}}
     return {"seq": seq, "engagement": "lab-001", "kind": audit.HOLD_RELEASED, "data": {**fields, **(data or {})}, "hash": "f" * 64}
 
 
@@ -851,6 +895,627 @@ def test_a_release_through_an_earlier_trigger_leaves_the_later_one_holding(keys)
     # A release lifts the triggers from its hold through the one it names; a trigger after that still holds.
     release = hand_release(keys[0], through={"seq": 0, "hash": HOLD_HASH}, data={"through": {"seq": 0, "hash": HOLD_HASH}})
     assert audit.legal_hold([HAND_HOLD, HAND_LATER, release], keys[1]) is HAND_LATER
+
+
+# --- the signer pair in the chain --- Every statement the operator signs into the chain is signed by the pair, and
+# an engagement's chain holds one signer_pair entry whose signed statement says whether what precedes it is history.
+# A reader decides by the entry's place: before a signer_pair entry that says history true, the one knight scope
+# keygen --upgrade writes, the stored hex is history, checked with the pair's Ed25519 half; with no signer_pair
+# entry, before one that says history false, and at or after any, only a format 2 document checked with both halves
+# counts.
+
+W2_TIME = "2026-12-04T00:00:00Z"
+
+
+def ed25519_alone(keys, kind):
+    """Sign as Knight did before the pair: the pair's Ed25519 half over the bare statement, stored as hex."""
+    return lambda text: scope.private_pair(keys[0]).ed25519.sign(text.encode()).hex()
+
+
+def with_the_pair(keys, kind):
+    """Sign as Knight does now: a format 2 document of `kind`, stored whole."""
+    return lambda text: signer.sign(kind, text.encode(), scope.private_pair(keys[0]))
+
+
+def written_ack(pause, sign, run_id="r1"):
+    """A pause_acknowledged entry written straight to the chain, as Knight wrote one before it signed with a pair, signed by `sign`."""
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    text = json.dumps({"engagement": "lab-001", "run_id": run_id, "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": W2_TIME}, sort_keys=True)
+    data = {"run_id": run_id, "operator": "operator-1", "pause_entry": named, "statement": text, "signature": sign(text), "signer": {"kind": "ed25519"}}
+    return audit.append("lab-001", audit.ACKNOWLEDGED, data)
+
+
+def written_release(hold, through, sign):
+    """A legal_hold_released entry written straight to the chain, signed by `sign`."""
+    named, last = {"seq": hold["seq"], "hash": hold["hash"]}, {"seq": through["seq"], "hash": through["hash"]}
+    text = json.dumps({"engagement": "lab-001", "release": "legal_hold", "hold_entry": named, "through": last, "reason": "r", "operator": "operator-1", "time": W2_TIME}, sort_keys=True)
+    data = {"operator": "operator-1", "reason": "r", "hold_entry": named, "through": last, "held": 1, "statement": text, "signature": sign(text), "signer": {"kind": "ed25519"}}
+    return audit.append("lab-001", audit.HOLD_RELEASED, data)
+
+
+def chain_head(engagement="lab-001"):
+    """The entry a signer_pair entry appended to the chain now follows, as its statement names it: the
+    last entry's seq and hash, or seq -1 and the genesis hash on an empty chain."""
+    written = audit.read(engagement)
+    return {"seq": written[-1]["seq"], "hash": written[-1]["hash"]} if written else {"seq": -1, "hash": audit.GENESIS}
+
+
+def hand_marker(private, public, engagement="lab-001", **said):
+    """The data of a signer_pair entry built by hand, signed by the pair in `private`, naming the pair in `public` and,
+    unless `said` names another, the entry it would follow if appended to the chain now."""
+    from knight import anchor
+
+    pair = scope.read_public_pair(public)
+    body = {"engagement": engagement, "signer_pair": anchor.fingerprint(pair), "before": anchor.fingerprint(pair.ed25519), "operator": "operator-1",
+            "time": W2_TIME, "history": False, "follows": chain_head(engagement), **said}
+    text = json.dumps(body, sort_keys=True)
+    return {"operator": "operator-1", "statement": text, "signature": signer.sign("signer_pair", text.encode(), scope.private_pair(private)), "pair": anchor.fingerprint(pair)}
+
+
+def test_an_acknowledgement_and_a_release_signed_before_the_pair_count_only_before_the_upgrades_history_marker(home, keys, tmp_path):
+    # Failing before the fix: a chain with no signer_pair entry was read as history from end to end, so the
+    # Ed25519 hex acknowledgement and release below lifted the pause and the hold before any marker was written.
+    # History written by Ed25519 alone, as hex, counts only before the signer_pair entry that says history true, the one
+    # knight scope keygen --upgrade writes.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    old_ack = written_ack(pause, ed25519_alone(keys, "acknowledge"))
+    old_release = written_release(pause, pause, ed25519_alone(keys, "release_hold"))
+    # No signer_pair entry: nothing is history, so neither counts.
+    history = audit.entries("lab-001")
+    assert audit.paused(history, "r1", keys[1]) == pause
+    assert audit.legal_hold(history, keys[1]) == pause
+    # The upgrade's signer_pair entry, history true, makes them history.
+    marker = audit.append("lab-001", "signer_pair", hand_marker(*keys, history=True))
+    later = audit.append("lab-001", "credential_revoke", {"run_id": "r2", "token_id": "abcdefgh", "reason": "engagement halted"})
+    audit.acknowledge("lab-001", "r2", "operator-1", keys[0], keys[1], verified_scope=verified)
+    audit.release_hold("lab-001", "operator-1", keys[0], keys[1], reason="r", verified_scope=verified)
+    entries = audit.entries("lab-001")
+    assert [e["kind"] for e in entries[marker["seq"]:]] == ["signer_pair", "credential_revoke", "pause_acknowledged", "legal_hold_released"]
+    # The Ed25519 history before the signer_pair entry counts, and so does what the pair signed after it.
+    assert audit.paused(entries, "r1", keys[1]) is None and audit.paused(entries, "r2", keys[1]) is None
+    assert audit.legal_hold(entries, keys[1]) is None
+    pair = scope.public_pair(keys[1])
+    place = audit.pair_place(entries, pair, "lab-001")
+    assert audit.pair_place(history, pair, "lab-001") == 0
+    assert place == marker["seq"] < later["seq"] and old_ack["seq"] < place and old_release["seq"] < place
+
+
+ANOTHER_PAIR = "this engagement's chain is under another pair; close it or start a new one"
+
+
+def test_a_pair_signed_write_to_a_chain_under_another_pair_is_refused_before_anything_is_signed(home, keys, tmp_path, monkeypatch):
+    # Failing before the fix: after a key rotation the new pair signed its acknowledgement and release and wrote
+    # them to a chain whose signer_pair entry is the old pair's, where neither can ever count. A key rotation within an
+    # engagement is not supported, so the write is refused with words before the new pair signs anything.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    audit.append("lab-001", "signer_pair", hand_marker(*keys))
+    rotated = (tmp_path / "rotated.key", tmp_path / "rotated.pub")
+    scope.generate_key(*rotated)
+    before = audit.read_text("lab-001")
+    signed: list[str] = []
+    real_sign = signer.sign
+    monkeypatch.setattr(signer, "sign", lambda kind, *rest: signed.append(kind) or real_sign(kind, *rest))
+    with pytest.raises(audit.AuditError, match=ANOTHER_PAIR):
+        audit.acknowledge("lab-001", "r1", "operator-1", *rotated, verified_scope=verified)
+    with pytest.raises(audit.AuditError, match=ANOTHER_PAIR):
+        audit.release_hold("lab-001", "operator-1", *rotated, reason="r", verified_scope=verified)
+    with pytest.raises(audit.AuditError, match=ANOTHER_PAIR):
+        audit.sign_statement("acknowledge", b"{}", *rotated, chain=audit.entries("lab-001"))
+    assert signed == [] and audit.read_text("lab-001") == before
+    # The pair the chain is under still signs into it.
+    audit.acknowledge("lab-001", "r1", "operator-1", *keys, verified_scope=verified)
+    assert signed == ["acknowledge"] and audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) == pause
+
+
+@pytest.mark.parametrize("history", [None, False, True], ids=["no signer_pair entry", "before a history false entry", "before a history true entry"])
+def test_a_forged_ed25519_acknowledgement_and_release_count_only_before_a_history_true_signer_pair_entry(home, keys, history):
+    # Failing before the fix for the first two: with no signer_pair entry the chain was all history, and a
+    # signer_pair entry said nothing of what precedes it, so an Ed25519 hex acknowledgement and release appended by a
+    # writer of the chain file lifted the pause and the hold. Only the entry knight scope keygen --upgrade writes,
+    # history true, makes what precedes it history; the third case keeps that.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    written_ack(pause, ed25519_alone(keys, "acknowledge"))
+    written_release(pause, pause, ed25519_alone(keys, "release_hold"))
+    if history is not None:
+        audit.append("lab-001", "signer_pair", hand_marker(*keys, history=history))
+    entries = audit.entries("lab-001")
+    counted = None if history else pause
+    assert audit.paused(entries, "r1", keys[1]) == counted
+    assert audit.legal_hold(entries, keys[1]) == counted
+
+
+def test_after_the_signer_pair_entry_only_the_pair_counts_and_before_it_only_ed25519_history(home, keys):
+    # Failing before W2: the reader knew no signer_pair entry and checked every stored signature as Ed25519 hex, so an
+    # Ed25519-only acknowledgement written after the pair took over still lifted the pause. Condition 2: the place
+    # decides, never the stored value's own form.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    # A format 2 document written before the signer_pair entry is not history, so it counts for nothing.
+    early = written_ack(pause, with_the_pair(keys, "acknowledge"))
+    assert isinstance(early["data"]["signature"], dict) and early["data"]["signature"]["format"] == 2
+    marker = audit.append("lab-001", "signer_pair", hand_marker(*keys, history=True))
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) == pause
+    # Ed25519 alone after it is refused: the pause stands.
+    written_ack(pause, ed25519_alone(keys, "acknowledge"))
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) == pause
+    # The same for a release of a legal hold: Ed25519 alone after the signer_pair entry releases nothing.
+    written_release(pause, pause, ed25519_alone(keys, "release_hold"))
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) == pause
+    # The pair's own document after it counts, so the refusals above came from the place alone.
+    written_ack(pause, with_the_pair(keys, "acknowledge"))
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    written_release(pause, pause, with_the_pair(keys, "release_hold"))
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
+    assert audit.pair_place(audit.entries("lab-001"), scope.public_pair(keys[1]), "lab-001") == marker["seq"] > early["seq"]
+
+
+def test_acknowledge_on_a_fresh_chain_writes_the_signer_pair_entry_just_ahead_of_its_own(home, keys, tmp_path):
+    # Failing before W2: acknowledge signed with Ed25519 alone, stored 128 hex digits and wrote no signer_pair entry,
+    # so the chain held two entries and the signature was a string.
+    from knight import anchor
+
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    returned = audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified)
+    entries = audit.entries("lab-001")
+    assert [e["kind"] for e in entries] == ["injection_suspected", "signer_pair", "pause_acknowledged"]
+    marker, entry = entries[1], entries[2]
+    assert returned == entry and marker["prev"] == pause["hash"] and entry["prev"] == marker["hash"]
+    pair = scope.public_pair(keys[1])
+    # The signer_pair entry is signed by the pair and names the pair and the Ed25519 key that signed the history.
+    signer.verify("signer_pair", marker["data"]["statement"].encode(), marker["data"]["signature"], pair)
+    said = json.loads(marker["data"]["statement"])
+    assert said["engagement"] == "lab-001" and said["signer_pair"] == anchor.fingerprint(pair) == marker["data"]["pair"]
+    assert said["before"] == anchor.fingerprint(pair.ed25519) and said["operator"] == "operator-1"
+    # Written ahead of a pair-signed entry, it says that nothing before it is history, and names the
+    # entry it follows.
+    assert said["history"] is False
+    assert said["follows"] == {"seq": pause["seq"], "hash": pause["hash"]}
+    # The acknowledgement stores the format 2 document whole, and it verifies with both halves.
+    document = entry["data"]["signature"]
+    assert isinstance(document, dict) and document["format"] == 2 and sorted(document) == ["ed25519", "format", "mldsa65"]
+    signer.verify("acknowledge", entry["data"]["statement"].encode(), document, pair)
+    assert audit.pair_place(entries, pair, "lab-001") == 0
+    assert audit.paused(entries, "r1", keys[1]) is None
+
+
+def _altered_marker(keys, tmp_path):
+    data = hand_marker(*keys)
+    data["statement"] = data["statement"].replace('"operator-1"', '"operator-2"')
+    return data, "does not verify"
+
+
+def _another_pairs_marker(keys, tmp_path):
+    private, public = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(private, public)
+    return hand_marker(private, public), "does not verify"
+
+
+BROKEN_MARKERS = {
+    "its statement altered after signing": _altered_marker,
+    "signed by another pair": _another_pairs_marker,
+    "naming another engagement": lambda keys, tmp: (hand_marker(*keys, engagement="lab-002"), "names another pair or another engagement"),
+    "naming another pair": lambda keys, tmp: (hand_marker(*keys, signer_pair="pair-sha256:" + "0" * 64), "names another pair or another engagement"),
+    # The statement says true or false of what precedes it, and anything else is no marker to read by.
+    "saying neither true nor false of history": lambda keys, tmp: (hand_marker(*keys, history="yes"), "does not say whether what precedes it is history"),
+    # The statement names the entry it follows, and the entry stands just after that one.
+    "naming no entry it follows": lambda keys, tmp: (hand_marker(*keys, follows=None), "does not name the entry it follows"),
+    "naming another entry's hash": lambda keys, tmp: (hand_marker(*keys, follows=dict(chain_head(), hash="f" * 64)), "does not follow the entry its statement names"),
+    "naming another entry's seq": lambda keys, tmp: (hand_marker(*keys, follows=dict(chain_head(), seq=5)), "does not follow the entry its statement names"),
+}
+
+
+@pytest.mark.parametrize("broken", BROKEN_MARKERS.values(), ids=BROKEN_MARKERS.keys())
+def test_a_signer_pair_entry_that_does_not_hold_counts_no_acknowledgement_or_release(home, keys, tmp_path, broken):
+    # Failing before W2: the reader knew no signer_pair entry, so a broken one changed nothing and the Ed25519 hex
+    # acknowledgement and release after it still counted; audit.pair_place did not exist. A planted or broken marker
+    # must close every signed entry after it, never open them to Ed25519 alone.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    data, why = broken(keys, tmp_path)
+    # Written raw, so the hash chain stays whole and only the marker's own signature or words are wrong.
+    marker = audit.append("lab-001", "signer_pair", data)
+    for sign in (with_the_pair, ed25519_alone):
+        written_ack(pause, sign(keys, "acknowledge"))
+        written_release(pause, pause, sign(keys, "release_hold"))
+    entries = audit.entries("lab-001")
+    assert audit.verify(audit.chain_path("lab-001")) == 6
+    assert audit.paused(entries, "r1", keys[1]) == pause
+    assert audit.legal_hold(entries, keys[1]) == pause
+    with pytest.raises(audit.AuditError, match=f"the signer_pair entry {marker['seq']} {why}"):
+        audit.pair_place(entries, scope.public_pair(keys[1]), "lab-001")
+    # With a sound signer_pair entry in its place the same chain lifts both, so the marker alone closed them.
+    follows = {"seq": marker["seq"] - 1, "hash": marker["prev"]}
+    sound = [dict(e, data=hand_marker(*keys, follows=follows)) if e["seq"] == marker["seq"] else e for e in entries]
+    assert audit.paused(sound, "r1", keys[1]) is None and audit.legal_hold(sound, keys[1]) is None
+
+
+def test_a_signer_pair_entry_moved_after_a_forged_acknowledgement_and_release_is_refused(home, keys):
+    # Failing before the fix: the signer_pair statement named no place in the chain, so a writer of the chain file
+    # could cut the chain back to the pause, append an Ed25519 hex acknowledgement and release, append the upgrade's
+    # genuine history true marker again after them and hash every entry anew; the chain verified, the marker still
+    # verified, and the forged entries counted as history before it.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    genuine = audit.append("lab-001", "signer_pair", hand_marker(*keys, history=True))
+    assert audit.pair_place(audit.entries("lab-001"), scope.public_pair(keys[1]), "lab-001") == genuine["seq"]
+    # The chain written again from the pause on, every entry hashed anew by append.
+    path = audit.chain_path("lab-001")
+    path.write_text(path.read_text().splitlines(keepends=True)[0])
+    written_ack(pause, ed25519_alone(keys, "acknowledge"))
+    written_release(pause, pause, ed25519_alone(keys, "release_hold"))
+    moved = audit.append("lab-001", "signer_pair", genuine["data"])
+    assert audit.verify(path) == 4 and moved["seq"] == 3
+    entries = audit.entries("lab-001")
+    assert audit.paused(entries, "r1", keys[1]) == pause
+    assert audit.legal_hold(entries, keys[1]) == pause
+    with pytest.raises(audit.AuditError, match="the signer_pair entry 3 does not follow the entry its statement names"):
+        audit.pair_place(entries, scope.public_pair(keys[1]), "lab-001")
+
+
+def test_a_pair_signed_entry_is_refused_when_the_chain_moves_while_its_signer_pair_entry_is_signed(home, keys, tmp_path, monkeypatch):
+    # Failing before the fix: the signer_pair entry append_signed puts ahead of a pair-signed entry was signed
+    # before the chain's lock was taken and named no place, so an entry another writer appended meanwhile went
+    # unnoticed and the marker landed after it. The statement names the head it was signed for; a chain whose head
+    # moved refuses the entry, writes nothing, and the command is run again.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    signed = audit.pair_entry
+
+    def then_a_note(*args, **kwargs):
+        data = signed(*args, **kwargs)
+        audit.append("lab-001", "note", {})
+        return data
+
+    monkeypatch.setattr(audit, "pair_entry", then_a_note)
+    with pytest.raises(audit.AuditError, match="the chain moved while the signer_pair entry was signed; run again"):
+        audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert [e["kind"] for e in audit.entries("lab-001")] == ["injection_suspected", "note"]
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["no signer_pair entry at the read", "its own signer_pair entry at the read"])
+def test_a_pair_signed_entry_is_refused_when_another_pairs_signer_pair_entry_lands_before_the_lock(home, keys, tmp_path, monkeypatch, held):
+    # Failing before the fix: sign_statement refused a chain under another pair as it read the chain, before the
+    # lock, and under the lock with_pair looked only for a chain with no signer_pair entry. Another
+    # pair's entry landing between the read and the lock let the acknowledgement through, written after it where it can
+    # never count and the engagement no longer signable. Under the lock the write is refused with the same words, and
+    # nothing is written.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    if held:
+        audit.append("lab-001", "signer_pair", hand_marker(*keys))
+    rotated = (tmp_path / "rotated.key", tmp_path / "rotated.pub")
+    scope.generate_key(*rotated)
+    # The other pair's entry lands as the last signing before the lock ends: the lead's signer_pair entry when the chain
+    # held none at append_signed's read, else the acknowledgement's own statement.
+    name = "sign_statement" if held else "pair_entry"
+    real = getattr(audit, name)
+
+    def then_another_pair(*args, **kwargs):
+        signed = real(*args, **kwargs)
+        audit.append("lab-001", "signer_pair", hand_marker(*rotated))
+        return signed
+
+    monkeypatch.setattr(audit, name, then_another_pair)
+    with pytest.raises(audit.AuditError, match=ANOTHER_PAIR):
+        audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified)
+    kinds = [e["kind"] for e in audit.entries("lab-001")]
+    assert kinds == ["injection_suspected"] + ["signer_pair"] * (2 if held else 1)
+    assert audit.entries("lab-001")[-1]["data"]["pair"] == hand_marker(*rotated)["pair"]
+
+
+def test_a_resume_is_refused_and_the_halt_stays_when_another_pairs_signer_pair_entry_lands_before_the_lock(home, keys, tmp_path, monkeypatch, idle_daemons):
+    # Failing before the fix: with another pair's signer_pair entry landing between the resume's read and the
+    # chain's lock, the resume was written after it, where no reader of this pair can verify it, and the halt file was
+    # removed, so the halt lifted. Under the lock it is refused with ANOTHER_PAIR: nothing is written and the halt file
+    # stays. The statements were signed before the lock, so the test cannot say nothing was signed.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    audit.halt("lab-001", "drill", "tester")
+    halt_file = audit.halt_path("lab-001").read_bytes()
+    rotated = (tmp_path / "rotated.key", tmp_path / "rotated.pub")
+    scope.generate_key(*rotated)
+    real = audit.pair_entry
+
+    def then_another_pair(*args, **kwargs):
+        signed = real(*args, **kwargs)
+        audit.append("lab-001", "signer_pair", hand_marker(*rotated))
+        return signed
+
+    monkeypatch.setattr(audit, "pair_entry", then_another_pair)
+    with pytest.raises(audit.AuditError, match=ANOTHER_PAIR):
+        audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+    chain = audit.entries("lab-001")
+    assert "resume" not in [e["kind"] for e in chain] and chain[-1]["data"]["pair"] == hand_marker(*rotated)["pair"]
+    assert audit.halted("lab-001") and audit.halt_path("lab-001").read_bytes() == halt_file
+
+
+def test_a_signer_pair_entry_whose_seq_is_no_whole_number_is_refused(home, keys):
+    # Failing before the fix: pair_place returned 0 for a history true signer_pair entry whose seq was not
+    # a whole number, a place no verified chain gives, so a reader took it as a marker that makes nothing history and
+    # said nothing. Such a place is refused as the other broken markers are.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    marker = audit.append("lab-001", "signer_pair", hand_marker(*keys, history=True))
+    pair = scope.public_pair(keys[1])
+    assert audit.pair_place([pause, marker], pair, "lab-001") == 1
+    with pytest.raises(audit.AuditError, match=r"the signer_pair entry 1\.0 does not stand at a whole seq"):
+        audit.pair_place([pause, dict(marker, seq=1.0)], pair, "lab-001")
+
+
+def test_a_signer_pair_entry_is_held_to_the_engagement_being_read_not_to_its_own_field(home, keys):
+    # Failing before the fix: pair_place held the signer_pair entry's statement to the entry's own engagement
+    # field, so in a chain of lab-001 an entry and statement that both named lab-002 gave a place, and the pair-signed
+    # acknowledgement after it lifted the pause, where the bundle's checker, holding the entry to the manifest's
+    # engagement, counts no signature in the chain. It is held to the engagement being read now: the one its caller
+    # names, or for a reader handed the chain alone the one every entry names (audit.chain_engagement).
+    pair = scope.public_pair(keys[1])
+    follows = {"seq": 0, "hash": PAUSE_HASH}
+    data = hand_marker(*keys, engagement="lab-002", history=True, follows=follows)
+    marker = {"seq": 1, "engagement": "lab-002", "kind": audit.SIGNER_PAIR, "prev": PAUSE_HASH, "data": data, "hash": "c" * 64}
+    chain = [HAND_PAUSE, marker, hand_ack(keys[0], seq=2)]
+    assert audit.paused(chain, "r1", keys[1]) is HAND_PAUSE
+    assert audit.place_for(chain, keys[1]) is None
+    for named in ("lab-001", None):
+        with pytest.raises(audit.AuditError, match=r"the signer_pair entry 1 names another pair or another engagement"):
+            audit.pair_place(chain, pair, named)
+    # Read as lab-002's, the entry is that engagement's own.
+    assert audit.pair_place(chain, pair, "lab-002") == 1
+    assert audit.chain_engagement(chain) is None and audit.chain_engagement(chain[:1]) == "lab-001" and audit.chain_engagement([]) is None
+    # The same entry naming lab-001, in the entry and in its statement, holds for lab-001 alone.
+    mine = dict(marker, engagement="lab-001", data=hand_marker(*keys, history=True, follows=follows))
+    assert audit.pair_place([HAND_PAUSE, mine], pair, "lab-001") == 1 and audit.paused([HAND_PAUSE, mine, hand_ack(keys[0], seq=2)], "r1", keys[1]) is None
+    with pytest.raises(audit.AuditError, match=r"names another pair or another engagement"):
+        audit.pair_place([HAND_PAUSE, mine], pair, "lab-002")
+
+
+def test_a_statement_with_a_lone_surrogate_reads_as_not_signed_never_a_traceback(home, keys):
+    # Failing before the fix: a statement holding a lone surrogate, which a chain line can carry escaped, has no
+    # UTF-8 bytes, so encoding it raised UnicodeEncodeError out of pair_place and statement_signed, past every reader
+    # that catches AuditError or SignerError. It reads as not signed, as at a4849832.
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    marker = audit.append("lab-001", "signer_pair", dict(hand_marker(*keys, history=True), statement="\ud800"))
+    pair = scope.public_pair(keys[1])
+    with pytest.raises(audit.AuditError, match=r"the signer_pair entry 1 does not verify for the operator's pair"):
+        audit.pair_place(audit.entries("lab-001"), pair, "lab-001")
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) == pause and audit.legal_hold(audit.entries("lab-001"), keys[1]) == pause
+    ack = hand_ack(keys[0])
+    ack["data"]["statement"] = "\ud800"
+    assert audit.statement_signed("acknowledge", ack, pair, 0) is False and audit.statement_signed("acknowledge", ack, pair, 2) is False
+    assert audit.paused([HAND_PAUSE, ack], "r1", keys[1]) is HAND_PAUSE
+    assert marker["seq"] == 1
+
+
+def test_repair_on_a_chain_with_no_signer_pair_entry_writes_it_then_the_repair(chain, keys, tmp_path):
+    # Failing before W2: repair signed with Ed25519 alone and wrote its chain_repair entry right after the head, with
+    # no signer_pair entry ahead of it, so the chain held 5 entries and no place to read the pair from.
+    verified = scope.verify(signed_lab(tmp_path, keys), keys[1])
+    head = audit.entries("lab-001")[-1]
+    tear(chain)
+    entry = audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert audit.verify(chain) == 6
+    entries = audit.entries("lab-001")
+    marker = entries[4]
+    assert marker["kind"] == audit.SIGNER_PAIR and marker["prev"] == head["hash"]
+    assert entry == entries[5] and entry["kind"] == "chain_repair" and entry["prev"] == marker["hash"]
+    pair = scope.public_pair(keys[1])
+    # Written ahead of the pair-signed repair, it says that nothing before it is history.
+    assert json.loads(marker["data"]["statement"])["history"] is False
+    # It names the head the torn tail hung from, the entry it follows.
+    assert json.loads(marker["data"]["statement"])["follows"] == {"seq": head["seq"], "hash": head["hash"]}
+    assert audit.pair_place(entries, pair, "lab-001") == 0
+    signer.verify("repair", entry["data"]["statement"].encode(), entry["data"]["signature"], pair)
+    # A chain that holds its signer_pair entry already takes the next repair with no second one.
+    tear(chain)
+    again = audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert again["seq"] == 6 and audit.verify(chain) == 7
+    assert [e["kind"] for e in audit.entries("lab-001")].count(audit.SIGNER_PAIR) == 1
+
+
+# --- knight scope keygen --upgrade writes the signer_pair entries (the wiring plan's Q7 A) ---
+# The upgrade fixes where each engagement's Ed25519 history ends at one known moment: once the key files hold the pair,
+# it writes a signer_pair entry in every engagement of the Knight home whose chain is there, is not closed and holds
+# none yet. It refuses before the key files change when one of them is halted or under a legal hold.
+
+
+def old_operator_key(tmp_path):
+    """An operator key as knight scope keygen wrote it before the pair: one Ed25519 key in each file."""
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.generate()
+    private, public = tmp_path / "old.key", tmp_path / "old.pub"
+    private.touch(mode=0o600)
+    private.write_bytes(key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    public.write_bytes(key.public_key().public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo))
+    return key, private, public
+
+
+def old_history(engagement, key):
+    """A pause, which is also a legal hold, acknowledged and released as Knight did before the pair: each statement
+    signed by the Ed25519 key alone and stored as hex."""
+    pause = audit.append(engagement, "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    ack = json.dumps({"engagement": engagement, "run_id": "r1", "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": W2_TIME}, sort_keys=True)
+    audit.append(engagement, audit.ACKNOWLEDGED, {"run_id": "r1", "operator": "operator-1", "pause_entry": named, "statement": ack,
+                                                  "signature": key.sign(ack.encode()).hex(), "signer": {"kind": "ed25519"}})
+    release = json.dumps({"engagement": engagement, "release": "legal_hold", "hold_entry": named, "through": named, "reason": "r",
+                          "operator": "operator-1", "time": W2_TIME}, sort_keys=True)
+    audit.append(engagement, audit.HOLD_RELEASED, {"operator": "operator-1", "reason": "r", "hold_entry": named, "through": named, "held": 1,
+                                                   "statement": release, "signature": key.sign(release.encode()).hex(), "signer": {"kind": "ed25519"}})
+    return pause
+
+
+def upgrade(private, public, *more):
+    return cli.main(["scope", "keygen", "--private", str(private), "--public", str(public), "--upgrade", *more])
+
+
+def snapshot(tmp_path, private, public, engagements):
+    """The key files' bytes, the folder's names and each chain's bytes, to show that a refused upgrade changed none."""
+    return (private.read_bytes(), public.read_bytes(), sorted(p.name for p in tmp_path.iterdir()),
+            {e: audit.chain_path(e).read_bytes() for e in engagements})
+
+
+def test_keygen_upgrade_writes_a_signer_pair_entry_in_each_open_engagement_and_its_history_still_counts(home, tmp_path, capsys):
+    # Failing before W2's last part: the upgrade rewrote the key files and wrote no chain entry, so the place where each
+    # engagement's history ends waited for whichever pair-signed command ran there first.
+    from knight import anchor
+
+    key, private, public = old_operator_key(tmp_path)
+    pause = old_history("eng-open", key)
+    audit.append("eng-closed", "note", {})
+    audit.append("eng-closed", audit.CLOSED, {"operator": "operator-1"})
+    audit.append("eng-marked", "note", {})
+    audit.closed_path("eng-marked").parent.mkdir(parents=True, exist_ok=True)
+    audit.closed_path("eng-marked").touch()
+    closed = {e: audit.chain_path(e).read_bytes() for e in ("eng-closed", "eng-marked")}
+    # A chain that does not verify takes none, and the upgrade names it.
+    audit.append("eng-broken", "note", {})
+    with audit.chain_path("eng-broken").open("a") as fh:
+        fh.write("not an entry\n")
+    broken = audit.chain_path("eng-broken").read_bytes()
+    before = audit.entries("eng-open")
+    assert upgrade(private, public, "--operator", "operator-1") == 0
+    out, err = capsys.readouterr()
+    entries = audit.entries("eng-open")
+    assert entries[:-1] == before and entries[-1]["kind"] == audit.SIGNER_PAIR
+    pair = scope.public_pair(public)
+    marker = entries[-1]
+    assert audit.pair_place(entries, pair, "eng-open") == marker["seq"]
+    said = json.loads(marker["data"]["statement"])
+    assert said["signer_pair"] == anchor.fingerprint(pair) and said["before"] == anchor.fingerprint(key.public_key())
+    assert said["engagement"] == "eng-open" and said["operator"] == "operator-1"
+    # It says that what precedes it is history, so the acknowledgement and the release Ed25519 signed
+    # alone before it still count, read by their place.
+    assert said["history"] is True
+    # It names the chain's head under the lock, the entry it follows.
+    assert said["follows"] == {"seq": before[-1]["seq"], "hash": before[-1]["hash"]}
+    assert audit.paused(entries, "r1", public) is None and audit.legal_hold(entries, public) is None
+    assert pause["seq"] < marker["seq"]
+    # The closed engagements, by their entry or by their marker alone, take none.
+    assert {e: audit.chain_path(e).read_bytes() for e in closed} == closed
+    assert [line for line in out.splitlines() if "signer_pair" in line] == [
+        f"wrote the signer_pair entry at audit chain entry {marker['seq']} of engagement eng-open"]
+    assert audit.chain_path("eng-broken").read_bytes() == broken
+    assert "the audit chain of engagement eng-broken does not verify" in err
+
+
+def _halted(engagement):
+    audit.append(engagement, "note", {})
+    path = audit.halt_path(engagement)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}\n")
+    return "is halted"
+
+
+def _held(engagement):
+    audit.append(engagement, "lane_stopped", {"lane": "recon"})
+    return "is under a legal hold"
+
+
+@pytest.mark.parametrize("stopped", [_halted, _held], ids=["halted", "under a legal hold"])
+def test_keygen_upgrade_refuses_before_the_key_files_change_when_an_open_engagement_is_halted_or_held(home, tmp_path, capsys, stopped):
+    # Failing before W2's last part: the upgrade read no chain, so it rewrote the key files with an engagement halted or
+    # under a legal hold. It names each such engagement and what to do, and changes no file.
+    key, private, public = old_operator_key(tmp_path)
+    old_history("eng-open", key)
+    why = stopped("eng-stopped")
+    kept = snapshot(tmp_path, private, public, ("eng-open", "eng-stopped"))
+    assert upgrade(private, public, "--operator", "operator-1") == 1
+    err = capsys.readouterr().err
+    assert f"engagement eng-stopped {why}" in err and "eng-open" not in err
+    assert "then run knight scope keygen --upgrade again" in err
+    assert snapshot(tmp_path, private, public, ("eng-open", "eng-stopped")) == kept
+
+
+def test_keygen_upgrade_needs_the_operator_only_when_an_engagement_takes_an_entry(home, tmp_path, capsys):
+    # Failing before W2's last part: keygen had no --operator, and the signer_pair entry's statement names the operator.
+    key, private, public = old_operator_key(tmp_path)
+    old_history("eng-open", key)
+    kept = snapshot(tmp_path, private, public, ("eng-open",))
+    assert upgrade(private, public) == 1
+    assert "--operator" in capsys.readouterr().err
+    assert snapshot(tmp_path, private, public, ("eng-open",)) == kept
+    # With no chain to write in, the upgrade needs no operator.
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    _key, private, public = old_operator_key(alone)
+    audit.chain_path("eng-open").unlink()
+    assert upgrade(private, public) == 0
+    assert "signer_pair" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fails, error", [(1, audit.LockTimeout("the audit chain of 'eng-open' was still locked by another writer after 60 seconds")),
+                                          (2, OSError(errno.ENOSPC, "No space left on device"))], ids=["once, the lock", "twice, a full disk"])
+def test_keygen_upgrade_tries_a_failed_signer_pair_append_once_more_before_it_names_the_engagement(home, tmp_path, capsys, monkeypatch, fails, error):
+    # Failing before the fix: one failed append of the history true signer_pair entry, a chain lock held past
+    # its 60 seconds or a full disk, left the engagement with none for good, since the key files already hold the pair
+    # and a second upgrade is refused. The append is tried once more; failing again, the engagement is named and the
+    # command exits 1.
+    key, private, public = old_operator_key(tmp_path)
+    old_history("eng-open", key)
+    before = audit.entries("eng-open")
+    real = audit.append
+    tries = []
+
+    def failing(engagement, kind, *args, **kwargs):
+        if kind == audit.SIGNER_PAIR:
+            tries.append(engagement)
+            if len(tries) <= fails:
+                raise error
+        return real(engagement, kind, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", failing)
+    status = upgrade(private, public, "--operator", "operator-1")
+    err = capsys.readouterr().err
+    assert tries == ["eng-open", "eng-open"]
+    entries = audit.entries("eng-open")
+    if fails == 1:
+        assert status == 0 and "took no signer_pair entry" not in err
+        assert entries[:-1] == before and audit.pair_place(entries, scope.public_pair(public), "eng-open") == entries[-1]["seq"]
+    else:
+        assert status == 1 and entries == before
+        assert f"knight scope keygen --upgrade: engagement eng-open took no signer_pair entry, tried twice: {error}" in err
+
+
+def test_a_second_keygen_upgrade_is_refused_and_writes_nothing(home, tmp_path, capsys):
+    # Failing before W2's last part: the first upgrade wrote no signer_pair entry, so the chain below held one entry
+    # fewer. The second is refused (the files already hold the pair) and writes no second entry.
+    key, private, public = old_operator_key(tmp_path)
+    old_history("eng-open", key)
+    assert upgrade(private, public, "--operator", "operator-1") == 0
+    assert [e["kind"] for e in audit.entries("eng-open")].count(audit.SIGNER_PAIR) == 1
+    capsys.readouterr()
+    kept = snapshot(tmp_path, private, public, ("eng-open",))
+    assert upgrade(private, public, "--operator", "operator-1") == 1
+    assert "already holds a signer pair" in capsys.readouterr().err
+    assert snapshot(tmp_path, private, public, ("eng-open",)) == kept
+
+
+def test_keygen_upgrade_on_a_host_whose_anchor_does_not_pin_the_pair_yet_still_writes_the_history_true_entry(home, tmp_path, capsys, monkeypatch):
+    # Failing before the fix: with the anchor pinning the old Ed25519 key, the upgrade wrote no entry and left
+    # it to the first statement the pair signed, so the chain had no signer_pair entry meanwhile and that later entry
+    # put any forgery written in between into history. The upgrade signs the entry with the pair it holds, at once.
+    from knight import anchor
+
+    key, private, public = old_operator_key(tmp_path)
+    old_history("eng-open", key)
+    before = audit.chain_path("eng-open").read_bytes()
+
+    def not_pinned(pair):
+        raise anchor.AnchorError("the operator key is not the key the anchor pins")
+
+    monkeypatch.setattr(anchor, "check_key", not_pinned)
+    assert upgrade(private, public, "--operator", "operator-1") == 0
+    out = capsys.readouterr().out
+    pair = scope.read_public_pair(public)
+    assert pair.ed25519.public_bytes_raw() == key.public_key().public_bytes_raw()
+    text = audit.chain_path("eng-open").read_text()
+    assert text.startswith(before.decode())
+    entries = audit.verified_entries(text)
+    marker = entries[-1]
+    assert marker["kind"] == audit.SIGNER_PAIR and marker["seq"] == len(entries) - 1
+    signer.verify("signer_pair", marker["data"]["statement"].encode(), marker["data"]["signature"], pair)
+    assert json.loads(marker["data"]["statement"])["history"] is True
+    assert f"wrote the signer_pair entry at audit chain entry {marker['seq']} of engagement eng-open" in out
 
 
 # --- command line ---------------------------------------------------------------
@@ -1818,21 +2483,23 @@ def test_repair_cuts_a_torn_tail_signed_and_records_it(chain, keys, tmp_path, ca
     tear(chain)
     assert cli.main(repair_args(lab, keys)) == 0
     assert f"cut the torn tail of the audit chain of lab-001 after entry 3: {len(TORN)} bytes, signed with the key file" in capsys.readouterr().out
-    assert audit.verify(chain) == 5
-    entry = audit.entries("lab-001")[-1]
+    # The chain held no signer_pair entry, so the repair writes one just ahead of its own entry.
+    assert audit.verify(chain) == 6
+    marker, entry = audit.entries("lab-001")[-2:]
     data = entry["data"]
-    assert entry["kind"] == "chain_repair" and entry["sync"] == "full" and entry["prev"] == head["hash"]
+    assert marker["kind"] == audit.SIGNER_PAIR and marker["sync"] == "full" and marker["prev"] == head["hash"]
+    assert entry["kind"] == "chain_repair" and entry["sync"] == "full" and entry["prev"] == marker["hash"]
     assert data["head"] == {"seq": 3, "hash": head["hash"]} and data["operator"] == "operator-1"
     assert data["length"] == len(TORN) and data["sha256"] == hashlib.sha256(TORN).hexdigest()
-    assert data["signer"]["kind"] == "ed25519" and len(data["signer"]["signature_sha256"]) == 64 and "passkey" not in data
-    # The statement the operator signed names this engagement, the head the fragment hung from and the fragment.
-    scope._public_key(keys[1]).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    assert data["signer"]["kind"] == "pair" and len(data["signer"]["signature_sha256"]) == 64 and "passkey" not in data
+    # The statement the operator signed, with the pair, names this engagement, the head the fragment hung from and the fragment.
+    signer.verify("repair", data["statement"].encode(), data["signature"], scope.public_pair(keys[1]))
     said = json.loads(data["statement"])
     assert said["engagement"] == "lab-001" and said["repair"] == "torn_tail" and said["head"] == data["head"]
     assert said["fragment"] == {"length": len(TORN), "sha256": hashlib.sha256(TORN).hexdigest()}
     # The chain takes writes again.
     audit.append("lab-001", "call", {"n": 5})
-    assert audit.verify(chain) == 6
+    assert audit.verify(chain) == 7
 
 
 def test_repair_takes_a_chain_whose_older_entries_carry_no_marker(home, keys, tmp_path):
@@ -1842,7 +2509,9 @@ def test_repair_takes_a_chain_whose_older_entries_carry_no_marker(home, keys, tm
     hand_chain(path, [False, False, True, True])
     tear(path)
     entry = audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=scope.verify(signed_lab(tmp_path, keys), keys[1]))
-    assert entry["seq"] == 4 and audit.verify(path) == 5
+    # The signer_pair entry takes seq 4, just ahead of the repair.
+    assert entry["seq"] == 5 and audit.verify(path) == 6
+    assert audit.entries("lab-001")[4]["kind"] == audit.SIGNER_PAIR
 
 
 def _edited(chain, keys, tmp_path, monkeypatch):
@@ -2114,7 +2783,9 @@ def test_a_lock_timeout_names_the_holder_pid_and_what(chain, home, keys, tmp_pat
     finally:
         gate.set()
         worker.join(5)
-    assert not sidecar(home).exists() and audit.verify(chain) == 6 and audit.read("lab-001")[-1]["kind"] == "chain_repair"
+    # The repair writes the chain's signer_pair entry just ahead of its own.
+    assert not sidecar(home).exists() and audit.verify(chain) == 7
+    assert [e["kind"] for e in audit.read("lab-001")[-2:]] == [audit.SIGNER_PAIR, "chain_repair"]
 
 
 def test_a_timeout_with_no_sidecar_or_a_dead_pid_says_unknown(chain, home, monkeypatch):
@@ -2420,12 +3091,15 @@ def test_a_look_opens_nothing(look, monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError(f"the look opened a file: {args!r}")
 
-    monkeypatch.setattr(audit.os, "open", refuse)
-    monkeypatch.setattr("builtins.open", refuse)
-    monkeypatch.setattr(Path, "open", refuse)
-    monkeypatch.setattr(Path, "read_bytes", refuse)
-    monkeypatch.setattr(Path, "read_text", refuse)
-    assert asked("lab-001") == (True, None)
+    # The patches end with the look: left in place, the patched os.open is still there when pytest removes the
+    # passed test's folder at teardown, and that removal errors.
+    with monkeypatch.context() as patched:
+        patched.setattr(audit.os, "open", refuse)
+        patched.setattr("builtins.open", refuse)
+        patched.setattr(Path, "open", refuse)
+        patched.setattr(Path, "read_bytes", refuse)
+        patched.setattr(Path, "read_text", refuse)
+        assert asked("lab-001") == (True, None)
 
 
 def test_both_marker_refusals_take_the_helper_answer(home, monkeypatch):
@@ -2525,12 +3199,13 @@ def halt_a_folder(halt: Path) -> str:
 
 
 def signing_watched(monkeypatch) -> list[str]:
-    """The private key files resume loads to sign with, so a test sees whether it got past its first read of the halt file."""
+    """The private key files resume loads to sign with, so a test sees whether it got past its first read of the halt file.
+    Resume loads the operator's signer pair through scope.private_pair."""
     from knight import scope as scope_module
 
     loaded: list[str] = []
-    real = scope_module._private_key
-    monkeypatch.setattr(scope_module, "_private_key", lambda path: loaded.append(os.fspath(path)) or real(path))
+    real = scope_module.private_pair
+    monkeypatch.setattr(scope_module, "private_pair", lambda path: loaded.append(os.fspath(path)) or real(path))
     return loaded
 
 

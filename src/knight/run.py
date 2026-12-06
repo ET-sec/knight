@@ -1523,6 +1523,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "attack_ids": extra.get("attack_ids"),
             # Only a call to a profile that names ATLAS ids carries them, so every other entry keeps its shape.
             **({"atlas_ids": extra["atlas_ids"]} if extra.get("atlas_ids") else {}),
+            # A suggest call's prompt digest and technique words (suggest_prompt), so the report names its prompt.
+            **({"prompt_sha256": extra["prompt_sha256"], "techniques": extra["techniques"]} if extra.get("prompt_sha256") else {}),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a decoy refusal the gate gave no answer about carries why its decision is absent (gate.Decision.no_answer).
@@ -2856,6 +2858,41 @@ def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dic
     return {"mcp.path": path, "mcp.scheme": scheme, "mcp.server_name": name}
 
 
+def pipe_requests(prof: profile.Profile, values: dict[str, Any]) -> int:
+    """The most request frames a call of `prof` may write on its model pipe for the call's checked input `values`, the
+    cap the profile states (profile.Profile.pipe_requests): weights in the file, under its exec_sha256 row,
+    times inputs the approval's signed argument hash binds. The run loop hands it to modelpipe.Pipe."""
+    return prof.pipe_requests(values)
+
+
+def pipe_temperature(prof: profile.Profile, values: dict[str, Any]) -> int:
+    """The temperature, in tenths, a call of `prof` asks its model at for the call's checked input `values`:
+    the input its model_pipe table names, which the approval's signed argument hash binds, or 0. The run loop hands
+    it to modelpipe.Pipe, which alone sends it; the tool's requests cannot carry one."""
+    return prof.pipe_temperature(values)
+
+
+def suggest_prompt(prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
+    """For a PyRIT suggest call: the SHA-256 of the system prompt prefix pyrit/run hands
+    PyRIT, the lead and the paragraphs of the call's technique words from Knight's table pyrit/techniques.yaml in its
+    order, and those words, which the run loop writes on the call's chain entry so the report names the prompt. The
+    table is under the profile's exec_sha256 row, so this is the image's table. {} for every other call."""
+    if prof.data.get("tool") != "pyrit" or prof.data.get("catalog_profile") != "suggest":
+        return {}
+    table = yaml.safe_load((gate.repo_root() / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))
+    words = [w for w in table["techniques"] if w in values["techniques"]]
+    text = "\n\n".join([table["lead"], *(table["techniques"][w] for w in words)])
+    return {"prompt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "techniques": words}
+
+
+def pyrit_bound(prof: profile.Profile, values: dict[str, Any]) -> int | None:
+    """The most target conversations one run of `prof` may export for the call's checked input `values`, which the run
+    loop holds a PyRIT export to (parse.pyrit_check): the profile's conversations table, under its exec_sha256 row, read
+    from inputs the approval's signed argument hash binds. None for a profile that declares none, which refuses every
+    export."""
+    return prof.conversations(values)
+
+
 def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
     """{ai.objective} (profile.OBJECTIVE_SLOTS) from the one objectives entry of the signed scope whose id the profile's
     objective_ref input names, or {} for a profile with no such input.
@@ -3232,7 +3269,7 @@ def _execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
-    extra["attack_ids"] = list(prof.attack)
+    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values))  # and a suggest call's prompt digest and words
     # Its MITRE ATLAS ids (an ai or mcp profile's, profile.ATLAS_LANES), from the loaded profile alone, only when it names
     # one: the run record takes `extra` whole, so a key set for every call would change every record's shape. Nothing
     # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
@@ -4126,8 +4163,8 @@ def _execute(
         if pipe_config is not None and prof.model_pipe is not None:
             limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
             # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads.
-            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, values[prof.model_pipe["max_turns"]], output_cap, hard,
-                                        clock=lambda: credential._now())
+            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard,
+                                        clock=lambda: credential._now(), temperature=pipe_temperature(prof, values))
             kept.callback(model_pipe.close)
             # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says
             # where, as parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own
@@ -4529,10 +4566,10 @@ def _execute(
                 # tool: any other is the tool's word alone, refused as the parser's in fixed words.
                 parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
             elif entry.record_field == "pyrit_turns":
-                # Every conversation of the objective the call named, the {ai.objective} text objective_slots read from
-                # the signed scope: any other, or a call that names none, is the export's word alone, refused as the
-                # parser's in fixed words. The sandboxed parser sees the export alone, so it keeps the hash for this.
-                parse.pyrit_check(records, slots.get("ai.objective"))
+                # Every conversation of the objective the call named (the {ai.objective} text from the signed scope) and of the call's
+                # attack, and no more than the profile allows one run for the call's inputs (pyrit_bound): any other, or a call naming
+                # none, is the export's word alone, refused as the parser's in fixed words. The sandboxed parser sees the export alone.
+                parse.pyrit_check(records, slots.get("ai.objective"), pyrit_bound(prof, values), call.get("profile"))
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.

@@ -113,11 +113,11 @@
           "items": { "$ref": "#/$defs/approver" }
         },
         "approval_signers": {
-          "description": "Which signature approves an exploit or capture call once approvers are listed; it must include webauthn. [webauthn] (the default) needs a passkey signature on every approval and batch, beside the key file's. [webauthn, ed25519] also accepts the key file alone, for machines with no authenticator.",
+          "description": "Which signature approves an exploit or capture call once approvers are listed; it must include webauthn. [webauthn] (the default) needs a passkey signature on every approval and batch, beside the key file's. [webauthn, pair] also accepts the key file's signer pair alone, for machines with no authenticator. ed25519, the word the key file had before the signer pair, is refused at verify: name pair.",
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "enum": ["webauthn", "ed25519"] }
+          "items": { "enum": ["webauthn", "pair", "ed25519"] }
         },
         "require_attestation": {
           "description": "Accept only approvers whose authenticator proved its model with an attestation chained to a vendor root in $KNIGHT_HOME/attestation-roots.",

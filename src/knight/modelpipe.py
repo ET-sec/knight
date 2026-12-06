@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import threading
 import time
 import tomllib
@@ -43,8 +44,13 @@ from knight import audit, daemons, failure, modelshim, parse, parsers, sandbox
 from knight.gate import repo_root
 
 CALL, REPLY = "model_pipe_call", "model_pipe_reply"
-# The most request frames one approved turn may write; profile.MAX_TURNS caps the turns a profile may approve.
+# The most request frames one approved turn of the red teaming attack may write, its profile's requests weight for
+# max_turns, and the most weight any profile may give an input (profile.PIPE_WEIGHT_MAX, which a test holds equal).
+# The pipe takes the cap the profile states for the call (profile.Profile.pipe_requests).
 FRAMES_PER_TURN = 4
+# The most temperature a profile may sign, in tenths: 10 is 1.0, the most Ollama's
+# documented range uses. profile.MAX_TEMPERATURE is held equal by a test.
+MAX_TEMPERATURE = 10
 # The most bytes of frames one call may write, the report's among them.
 MAX_CALL_BYTES = 8 * 1024 * 1024
 # The shim refuses a request past these before it writes a frame; the decode holds every frame to them again.
@@ -65,7 +71,9 @@ FRAME_SHORT = modelshim.SHORT
 FRAME_FORMAT = modelshim.FORMAT
 FRAME_KIND = modelshim.KIND
 FRAME_CAP = modelshim.PAST_CAP
-FRAMES_CAP = "the tool wrote more model requests than its approved max_turns allow"
+# The request cap is the profile's for the call's approved inputs (profile.Profile.pipe_requests): max_turns sets it for
+# red_teaming and suggest, max_turns and max_backtracks for crescendo, and width times max_turns for pair.
+FRAMES_CAP = "the tool wrote more model requests than its profile's cap for its approved inputs allows"
 BYTES_CAP = "the tool's model pipe frames passed the cap on one call's bytes"
 REQUEST_REFUSED = "a model request frame was refused by the strict decode"
 AFTER_REPORT = "the tool wrote a frame after its report frame"
@@ -292,16 +300,27 @@ class Pipe:
     `stream` is every byte of the tool's stdout, `report` its report frame's body, and `error` why the stream ended
     the call, in fixed words, or None. The token lives in this object alone and is zeroed once written.
 
+    `max_requests` is the most request frames the call may write, the cap its profile states for its inputs
+    (profile.Profile.pipe_requests, run.pipe_requests); one more ends the call (FRAMES_CAP).
+
     `deadline` is the call's hard deadline (commit.hard_deadline), read against `clock`: no feed write waits past it
     and no model call is made, or waited for, past it. One request is answered at a time: a request frame read while
     the answer to the last one is owed ends the call (PIPELINED). Once the harness closes the pipe, the tool's
     process has ended or the deadline has passed, a request frame read after is answered by no model call at all.
     """
 
-    def __init__(self, engagement: str, call_id: str, config: dict[str, Any], limits: dict[str, Any], max_turns: int, cap: int, deadline: datetime,
-                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+    def __init__(self, engagement: str, call_id: str, config: dict[str, Any], limits: dict[str, Any], max_requests: int, cap: int, deadline: datetime,
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC), temperature: int = 0) -> None:
         self.engagement, self.call_id, self.config, self.limits = engagement, call_id, config, limits
-        self.max_requests = max_turns * FRAMES_PER_TURN
+        self.max_requests = max_requests
+        # The signed temperature in tenths: 0, every call but one whose profile names one, sends
+        # temperature 0 and no seed as before, and its model call entries are as before. Above 0, one seed is drawn from
+        # the operating system for the whole call and sent on each of its model requests, and each model call entry
+        # records both, so a run is one draw, a fresh one for every call, and the record says which.
+        if type(temperature) is not int or not 0 <= temperature <= MAX_TEMPERATURE:
+            raise ValueError(f"a pipe's temperature is a whole number of tenths from 0 to {MAX_TEMPERATURE}")
+        self.temperature = temperature
+        self.seed: int | None = secrets.randbits(32) if temperature > 0 else None
         self.cap = cap
         self._deadline, self._clock = deadline, clock
         self._token = _token()
@@ -455,6 +474,7 @@ class Pipe:
             "call_id": self.call_id, "provider": config["provider"], "model": config["model"], "endpoint": consult.endpoint(config),
             "digest": config["digest"], "request_sha256": hashlib.sha256(body).hexdigest(), "request_bytes": len(body),
             "messages": len(messages), "worst": worst,
+            **({"temperature": self.temperature, "seed": self.seed} if self.seed is not None else {}),
         }
         try:
             call = audit.append(self.engagement, CALL, data, check=reserve)
@@ -473,8 +493,12 @@ class Pipe:
             reply = providers.Reply(status="not_called")
         elif left <= 0:
             reply = providers.Reply(status="error", error="timeout")
-        else:
+        elif self.seed is None:
+            # A call at 0 is made as an older Knight made every call: temperature 0 and no seed.
             reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left)
+        else:
+            reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left,
+                                          temperature=self.temperature / 10, seed=self.seed)
         reason, number = failed_why(found, reply, left)
         seconds = round(time.monotonic() - started, 3)
         counted, tokens_in, tokens_out = counts(reply, worst, left)

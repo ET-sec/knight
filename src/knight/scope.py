@@ -1,9 +1,14 @@
 """Signing and verifying the scope file.
 
 The scope is the one document that says what Knight may touch, so it is
-signed by the operator with an ed25519 key. The signature covers a canonical
-JSON encoding of the scope, so the YAML can be reformatted without breaking
-it but any change to a value does.
+signed by the operator's signer pair, an Ed25519 key and a
+module lattice digital signature algorithm (ML-DSA) key, ML-DSA-65
+(signer.py). The `.sig` beside it holds the pair's format 2 document, one
+line of compact JSON, and verify checks both halves against the public pair.
+The signature covers a canonical JSON encoding of the scope, so the YAML can
+be reformatted without breaking it but any change to a value does. A `.sig`
+Knight wrote before the pair, the Ed25519 half's signature in base64, is
+refused with words to sign the scope again: a live scope has no history path.
 
 The policy gate never checks signatures itself. It refuses any scope whose
 `authorization.signature_verified` is not true, and only this module sets
@@ -25,26 +30,33 @@ them (authorize.py), and the signature never covers them.
 
 from __future__ import annotations
 
-import base64
+import contextlib
 import copy
 import hashlib
 import ipaddress
 import json
+import os
 import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
 
 from knight import addresses, anchor, naming, passkey
+
+# The signer is imported inside the functions that use it, so importing this module loads neither it nor the
+# allowance register it reads (tests/test_campaign_ledger.py and tests/test_campaign_supervisor.py pin the loads).
+if TYPE_CHECKING:
+    from knight import signer
 
 SIGNATURE_SUFFIX = ".sig"
 PASSKEY_SUFFIX = ".passkey.json"
@@ -112,39 +124,162 @@ def canonical_bytes(scope: dict[str, Any]) -> bytes:
 
 
 def generate_key(private_path: Path, public_path: Path) -> None:
-    """Write a new ed25519 key pair. The private key file is readable by its owner only."""
-    key = Ed25519PrivateKey.generate()
-    private_pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
-    public_pem = key.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-    )
+    """Write a new signer pair (signer.generate): the private key file holds the Ed25519 private key then the module
+    lattice digital signature algorithm (ML-DSA) private key, ML-DSA-65, each a PKCS8 Privacy-Enhanced Mail (PEM)
+    block, and is readable by its owner only from its first byte; the public key file holds the two public keys in the
+    same order."""
+    from knight import signer
+
+    ed_private, ed_public, ml_private, ml_public = signer.pems(signer.generate())
     private_path.touch(mode=0o600, exist_ok=False)
-    private_path.write_bytes(private_pem)
-    public_path.write_bytes(public_pem)
+    private_path.write_bytes(ed_private + ml_private)
+    public_path.write_bytes(ed_public + ml_public)
 
 
-# Every operator key Knight signs or verifies with is loaded by one of the two functions below, and each refuses a
-# key the root-owned anchor does not pin (anchor.check_key; tests/test_anchor.py holds the rest of src/knight to that).
+def upgrade_key(private_path: Path, public_path: Path,
+                check: Callable[[signer.PublicPair], str | None] | None = None) -> signer.PrivatePair:
+    """Make the operator's Ed25519 key the Ed25519 half of a signer pair, beside a new ML-DSA-65 key (the wiring plan's
+    Q2): the private key file, which holds the Ed25519 key alone, and the public key file are both rewritten as pair
+    files, each in place by a rename, the private one owner-only from its first byte. History signed before the pair
+    then verifies with the pair's own Ed25519 half. Refused for a file that already holds a pair, or anything but one
+    Ed25519 private key. The key is read here only to be kept; nothing is signed with it.
+
+    The public file is written first: a run cut between the two renames leaves the old private key
+    whole beside a public pair file, and a second run then makes a fresh ML-DSA half and rewrites both.
+
+    With an anchor installed, the kept Ed25519 key's `sha256:` fingerprint must be one the anchor pins, or the upgrade
+    is refused before anything is made: a key file swapped before the upgrade does not become the pair
+    the owner is then asked to pin.
+
+    `check`, when given, is asked with the new public pair before either file changes; the text it returns refuses
+    the upgrade with ScopeError and nothing written. The private pair is returned, so `knight scope keygen --upgrade`
+    signs the chain's history true markers with the pair it has just written."""
+    from knight import signer
+
+    data = private_path.read_bytes()
+    if _PAIR_FILE[_PRIVATE].fullmatch(data):
+        raise ScopeError(f"{private_path} already holds a signer pair; there is nothing to upgrade")
+    if not _ONE_BLOCK[_PRIVATE].fullmatch(data):
+        raise ScopeError(f"{private_path} is not one Ed25519 private key in PEM, the file knight scope keygen wrote before the pair")
+    try:
+        ed25519 = serialization.load_pem_private_key(data, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise ScopeError(f"{private_path} is not an Ed25519 private key: {exc}") from exc
+    if not isinstance(ed25519, Ed25519PrivateKey):
+        raise ScopeError(f"{private_path} is not an Ed25519 private key")
+    try:
+        found = anchor.load()
+    except anchor.AnchorError as exc:
+        raise ScopeError(str(exc)) from exc
+    kept = anchor.fingerprint(ed25519.public_key())
+    if found is not None and kept not in found.operator_keys:
+        raise ScopeError(f"the Ed25519 key in {private_path}, {kept}, is not a key the anchor {found.path} pins; upgrade the key "
+                         "the anchor pins, or have the owner pin this one first. The key files are unchanged")
+    pair = signer.PrivatePair(ed25519, MLDSA65PrivateKey.generate())
+    why = check(pair.public()) if check is not None else None
+    if why is not None:
+        raise ScopeError(why)
+    ed_private, ed_public, ml_private, ml_public = signer.pems(pair)
+    _replace(public_path, ed_public + ml_public, private=False)
+    _replace(private_path, ed_private + ml_private, private=True)
+    return pair
 
 
-def _private_key(path: Path) -> Ed25519PrivateKey:
-    key = serialization.load_pem_private_key(path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise ScopeError(f"{path} is not an ed25519 private key")
-    anchor.check_key(key.public_key())
-    return key
+def _replace(path: Path, data: bytes, private: bool) -> None:
+    """Write `data` to a new file beside `path` (mode 0600 from its creation when `private`), flush it to disk, and
+    rename it over `path`, so a crash leaves the old file or the new one, never half of either."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.new")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600 if private else 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
 
 
-def _public_key(path: Path) -> Ed25519PublicKey:
-    key = serialization.load_pem_public_key(path.read_bytes())
-    if not isinstance(key, Ed25519PublicKey):
-        raise ScopeError(f"{path} is not an ed25519 public key")
-    anchor.check_key(key)
-    return key
+# A pair key file, as generate_key writes it: two PEM blocks, the Ed25519 key's then the ML-DSA-65 key's, of the one
+# label, base64 lines of at most 64 characters, Unix line ends, and nothing else but blank lines between or after.
+_PRIVATE, _PUBLIC = b"PRIVATE KEY", b"PUBLIC KEY"
+
+
+def _block(label: bytes) -> bytes:
+    return b"-----BEGIN " + label + b"-----\n(?:[A-Za-z0-9+/=]{1,64}\n)+-----END " + label + b"-----\n"
+
+
+_PAIR_FILE = {label: re.compile(b"(" + _block(label) + b")\n*(" + _block(label) + b")\n*") for label in (_PRIVATE, _PUBLIC)}
+_ONE_BLOCK = {label: re.compile(_block(label) + b"\n*") for label in (_PRIVATE, _PUBLIC)}
+
+
+def _pair_blocks(path: Path, data: bytes, label: bytes) -> tuple[bytes, bytes]:
+    """The two PEM blocks of a pair key file, or ScopeError: a file holding one key alone is told to upgrade, never
+    read as that key."""
+    found = _PAIR_FILE[label].fullmatch(data)
+    if found is None:
+        if _ONE_BLOCK[label].fullmatch(data):
+            raise ScopeError(f"{path} holds one key alone, not the signer pair; run knight scope keygen --upgrade with this key")
+        raise ScopeError(f"{path} is not a signer pair key file: two PEM blocks, the Ed25519 key then the ML-DSA-65 key, and nothing else")
+    return found.group(1), found.group(2)
+
+
+def read_public_pair(path: Path) -> signer.PublicPair:
+    """The pair in the public key file `path`, parsed strictly and not checked against the anchor: for printing or
+    pinning its fingerprint (anchor.fingerprint_file) and for telling a key file apart (ci), never for verifying."""
+    from knight import signer
+
+    blocks = _pair_blocks(path, path.read_bytes(), _PUBLIC)
+    try:
+        ed25519, mldsa65 = (serialization.load_pem_public_key(block) for block in blocks)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise ScopeError(f"{path} does not hold a readable signer pair public key: {exc}") from exc
+    if not isinstance(ed25519, Ed25519PublicKey) or not isinstance(mldsa65, MLDSA65PublicKey):
+        raise ScopeError(f"{path} does not hold an Ed25519 public key then an ML-DSA-65 public key")
+    try:
+        return signer.PublicPair(ed25519, mldsa65)
+    except signer.SignerError as exc:
+        raise ScopeError(f"{path}: {exc}") from exc
+
+
+# Every operator key Knight signs or verifies with is loaded whole by one of the two functions below, and each refuses
+# a pair the root-owned anchor does not pin (anchor.check_key; tests/test_anchor.py holds the rest of src/knight to
+# that). No site signs or verifies with one half alone; bundle.py reads the Ed25519 half of a bundle's key file only to
+# refuse the operator's own key as a client's witness key.
+
+
+def private_pair(path: Path) -> signer.PrivatePair:
+    """The operator's signer pair from the private key file `path`, read whole by the strict parser and checked against
+    the anchor, or ScopeError (or AnchorError): never one half alone."""
+    from knight import signer
+
+    blocks = _pair_blocks(path, path.read_bytes(), _PRIVATE)
+    try:
+        ed25519, mldsa65 = (serialization.load_pem_private_key(block, password=None) for block in blocks)
+    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
+        raise ScopeError(f"{path} does not hold a readable signer pair private key: {exc}") from exc
+    if not isinstance(ed25519, Ed25519PrivateKey) or not isinstance(mldsa65, MLDSA65PrivateKey):
+        raise ScopeError(f"{path} does not hold an Ed25519 private key then an ML-DSA-65 private key")
+    pair = signer.PrivatePair(ed25519, mldsa65)
+    try:
+        public = pair.public()
+    except signer.SignerError as exc:
+        raise ScopeError(f"{path}: {exc}") from exc
+    anchor.check_key(public)
+    return pair
+
+
+def public_pair(path: Path) -> signer.PublicPair:
+    """The operator's public pair from the public key file `path`, read strictly and checked against the anchor."""
+    pair = read_public_pair(path)
+    anchor.check_key(pair)
+    return pair
+
+
+# A `.sig` as Knight wrote it before the pair: the Ed25519 half's 64-byte signature in base64, one line.
+_BEFORE_PAIR = re.compile(r"[A-Za-z0-9+/]{86}==")
 
 
 def signature_path(scope_path: Path) -> Path:
@@ -159,7 +294,7 @@ def passkey_path(scope_path: Path) -> Path:
 # any other value in their place as _shown writes it (_word). tests/test_scope.py holds each equal to the schema's list.
 AUTONOMY_LEVELS = ("ask", "standing", "autonomous")
 NEVER_AUTO = ("privilege_escalation", "credential_use", "persistence", "data_change", "off_plan")
-SIGNERS = ("webauthn", "ed25519")
+SIGNERS = ("webauthn", "pair", "ed25519")
 AUTHORIZATION_MODES = ("letter", "internal", "self_owned")
 
 
@@ -472,7 +607,9 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     duplicate = ai_endpoint_problem(doc) or mcp_server_problem(doc) or campaign_problem(doc) or separator_problem(doc)
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
-    signature = _private_key(private_key_path).sign(document)
+    from knight import signer
+
+    signature = signer.sign("scope", document, private_pair(private_key_path))
     listed = passkey.approvers(doc)
     engagement = str(doc.get("engagement"))
     try:
@@ -499,7 +636,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     except passkey.PasskeyError as exc:
         raise ScopeError(str(exc)) from exc
     out = signature_path(scope_path)
-    out.write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    out.write_text(signer.dumps(signature) + "\n", encoding="ascii")
     extra = passkey_path(scope_path)
     if assertion is None:
         extra.unlink(missing_ok=True)
@@ -715,16 +852,25 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     leaves no passkey state, and a scope swapped in after this read is never the one the caller acts on.
     None verifies whatever scope is on disk.
     """
+    from knight import signer
+
     scope = load(scope_path)
     sig_file = signature_path(scope_path)
     try:
-        signature = base64.b64decode(sig_file.read_text(encoding="ascii").strip(), validate=True)
+        text = sig_file.read_text(encoding="ascii")
     except (OSError, ValueError) as exc:
         raise ScopeError(f"no readable signature at {sig_file}: {exc}") from exc
+    if _BEFORE_PAIR.fullmatch(text.strip()):
+        raise ScopeError(f"{sig_file} holds the Ed25519 signature Knight wrote before the signer pair; sign the scope again with the pair: knight scope sign")
     try:
-        _public_key(public_key_path).verify(signature, canonical_bytes(scope))
-    except InvalidSignature as exc:
-        raise ScopeError(f"signature on {scope_path} does not match its contents") from exc
+        document = signer.parse_document(text)
+    except signer.SignerError as exc:
+        raise ScopeError(f"no readable signature at {sig_file}: {exc}") from exc
+    pair, data = public_pair(public_key_path), canonical_bytes(scope)
+    try:
+        signer.verify("scope", data, document, pair)
+    except signer.SignerError as exc:
+        raise ScopeError(f"signature on {scope_path} does not match its contents: {exc}") from exc
     # A correct signature over a malformed scope is still refused: the schema
     # catches a misspelled field the gate would otherwise just not read.
     from knight.schema import check_scope

@@ -47,8 +47,13 @@ with the output of `knight plan --json` and `--calls-out`, stays plaintext.
 A plan stores the inputs it was computed from next to their hashes, and the
 audit chain entry it was built up to. The scope signature and the chain head
 are recorded but left out of the plan hash, because they differ between
-machines and keys while the decision does not. `check` re-verifies the scope signature
-and the scope schema, re-hashes the inputs and recomputes the plan from them;
+machines and keys while the decision does not. The scope signature is the
+scope's `.sig` as the signer pair's format 2 document, and `check` re-verifies
+it with both halves of the public pair. A plan made before the pair recorded
+the Ed25519 half's signature in base64; `check` reads that only when its
+caller asks for history (`knight plan --check`), with the pair's Ed25519 half
+while the allowance register holds t1-23. `check` re-verifies
+the scope schema too, re-hashes the inputs and recomputes the plan from them;
 any difference, down to one rank, fails it, and for a knight-plan/2 plan it
 names each rule module whose hash differs. `against_chain` then rebuilds the
 graph, the jobs done and the failed jobs from the local audit chain as it
@@ -61,7 +66,6 @@ they were the defaults.
 
 from __future__ import annotations
 
-import base64
 import copy
 import hashlib
 import stat
@@ -73,9 +77,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
 
-from cryptography.exceptions import InvalidSignature
-
-from knight import audit, authorize, binding, daemons, decision, gate, graph, opa, paths, profile, records, scope
+from knight import audit, authorize, binding, daemons, decision, gate, graph, opa, paths, profile, records, scope, signer
 from knight import rules as rulesets
 from knight.gate import repo_root
 from knight.rules import common, hashing, web_1
@@ -386,8 +388,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
             verified = scope.verify(scope_path, pub, read_only=True, expected=expect_scope)
         else:
             verified = scope.verify(scope_path, pub, expected=expect_scope)
-        signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
-    except (OSError, ValueError) as exc:
+        signature = signer.parse_document(scope.signature_path(scope_path).read_text(encoding="ascii"))
+    except (OSError, ValueError, signer.SignerError) as exc:
         raise PlanError(f"cannot read the scope, its signature or the key: {exc}") from exc
     except scope.AnotherScope as exc:
         raise PlanError(str(exc)) from exc
@@ -636,8 +638,48 @@ def write(doc: dict[str, Any]) -> tuple[Path, tuple[int, int] | None]:
         raise PlanError(str(exc)) from exc
 
 
-def check(doc: Any, pub: Path) -> list[str]:
+# What check reports for a plan whose recorded scope signature is the one Knight wrote before the signer pair, when
+# its caller has not asked for history.
+BEFORE_PAIR = "the plan records the scope signature Knight wrote before the signer pair, the Ed25519 half alone; make the plan again"
+
+
+def signed_before_pair(doc: Any) -> bool:
+    """Whether the plan records its scope signature as Knight wrote it before the signer pair: base64 text, where a plan
+    made since holds the pair's format 2 document."""
+    recorded = doc.get("recorded") if isinstance(doc, dict) else None
+    return isinstance(recorded, dict) and isinstance(recorded.get("scope_signature"), str)
+
+
+def _scope_signature_problem(recorded: dict[str, Any], pub: Path, history: bool) -> str | None:
+    """Why the recorded scope signature does not verify for the operator's public pair in `pub`, or None.
+
+    A format 2 document is checked with both halves. Base64 text, the `.sig` of a plan made before the pair, is read
+    only when `history` is asked for, as a format 1 document with the pair's Ed25519 half, while the allowance register
+    holds t1-23 (signer.verify_classical); otherwise the plan is told to be made again. The caller picks the path."""
+    stored = recorded["scope_signature"]
+    if isinstance(stored, str) and not history:
+        return BEFORE_PAIR
+    try:
+        pair = scope.public_pair(pub)
+        data = scope.canonical_bytes(recorded["scope"])
+    except (scope.ScopeError, OSError, ValueError, TypeError, AttributeError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    try:
+        if isinstance(stored, str):
+            signer.verify_classical("scope", data, {"format": signer.FORMAT_CLASSICAL, signer.ED25519: stored}, pair.ed25519)
+        else:
+            signer.verify("scope", data, stored, pair)
+    except signer.SignerError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def check(doc: Any, pub: Path, *, history: bool = False) -> list[str]:
     """Every way a recorded plan fails to reproduce from its own recorded inputs. Empty means it reproduces.
+
+    `history` is the caller's choice, never the document's: with it, a plan made before the signer pair has its
+    recorded scope signature checked as history (_scope_signature_problem). Only `knight plan --check` asks for it;
+    nothing that acts on a plan does.
 
     A knight-plan/1 plan is recomputed with web-1 and the inputs knight-plan/1 records, as it was made. A knight-plan/2
     plan is recomputed with the rule set registered under its exact `rules` id, or with the default set when no set
@@ -671,10 +713,12 @@ def check(doc: Any, pub: Path) -> list[str]:
         weights = validate_weights(table, rules)
         if weights != recorded["weights"]:
             problems.append("the recorded weights are not in canonical form")
-        signature = base64.b64decode(recorded["scope_signature"], validate=True)
-        scope._public_key(pub).verify(signature, scope.canonical_bytes(recorded["scope"]))
-    except (PlanError, scope.ScopeError, InvalidSignature, OSError, ValueError, TypeError, AttributeError) as exc:
+    except (PlanError, OSError, ValueError, TypeError, AttributeError) as exc:
         problems.append(f"recorded inputs do not check out: {type(exc).__name__}: {exc}")
+        return problems
+    unsigned = _scope_signature_problem(recorded, pub, history)
+    if unsigned is not None:
+        problems.append(f"recorded inputs do not check out: {unsigned}")
         return problems
     from knight.schema import check_scope
 

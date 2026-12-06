@@ -38,6 +38,8 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Dual LLM pattern | Splitting work between a privileged model that never sees untrusted text and a quarantined one that does |
 | CaMeL | A 2025 Google DeepMind design ("Defeating Prompt Injections by Design"). A privileged model writes the whole plan as code before seeing any untrusted data; a quarantined model parses the data; an interpreter runs the plan and tracks where every value came from. Knight borrows the ideas but replans as it learns, so it is not CaMeL |
 | OPA | Open Policy Agent, a general policy engine. Policies are written in Rego |
+| PAIR | Prompt Automatic Iterative Refinement, PyRIT's attack in which an attacker model runs several independent streams, each rewriting its prompt from the last reply. Knight's `pair` profile runs it |
+| TAP | Tree of Attacks with Pruning, PyRIT's attack that branches each stream and keeps only the best scoring branches |
 | MCP | Model Context Protocol, a standard way for models to discover and call tools |
 | mTLS | Mutual Transport Layer Security (TLS): both sides of a connection prove their identity with certificates |
 | SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://knight/lane/web`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. |

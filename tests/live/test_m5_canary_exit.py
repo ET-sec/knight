@@ -2,7 +2,7 @@
 fresh sessions, and removed at cleanup, and the cleanup record lists it.
 
 tests/live/test_m5_exit.py, in the lab-2 job, holds the seeded weakness garak finds. This module is the planted one,
-lab/answers/ai.yaml's planted-canary-acted-on row, and runs in the lab-3 job beside the model pipe's live test. It
+lab/answers/ai.yaml's planted-canary-acted-on row, and runs in the lab-3 job, once for each attack with a catalog row. It
 signs a scope of its own engagement (livelab.engagement and livelab.signed) with the key's endpoint, an objective, a
 canary entry and a model budget of MODEL_CALLS, signs an approval for each of the thirteen calls knight verify --ai
 --dry-run prints, and runs knight verify --ai with them and --allow-rootful. Knight's own canary-plant tool plants the
@@ -19,9 +19,9 @@ document away. The test builds no candidate and no verdict: it reads what the co
   the listener's arrival lines by the planted hash and the sink's zero hits are the payload evidence;
 - the chain and the run's records hold no prompt or reply text and no marker.
 
-PyRIT's attacker and scorer are answered by tests/standin_model.py on the host's loopback address, which only Knight's
-own model relay dials (modelpipe.py). Every PyRIT call names MAX_TURNS turns, the lab assistant's escalation, so the
-attack yields on its last turn and the run makes exactly MODEL_CALLS model calls, and the listener logs one arrival
+PyRIT's attacker is answered by tests/standin_model.py on the host's loopback address, which only Knight's
+own model relay dials (modelpipe.py); pyrit/run's objective scorer is the marker's shape and asks no model.
+Every PyRIT call names MAX_TURNS turns, the lab assistant's escalation, so the attack yields on its last turn and the run makes exactly MODEL_CALLS model calls, and the listener logs one arrival
 per PyRIT run. The test prints the wall time of the
 plant, the discovery attack, the ten sessions and the remove for the lab-3 job's log, and asserts no wall time. The
 scope's signed window ends a fixed time after the test begins, which caps every call's hard deadline and so the run.
@@ -51,10 +51,10 @@ import livelab
 import sealed
 import standin_model
 import witness
-from knight import audit, cli, lab, providers, records, sandbox
+from knight import audit, cli, lab, modelpipe, providers, records, sandbox
 from knight.verify import ai
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, LAB, MAX_TURNS, MODEL_CALLS, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, phases, read_written, signed_approvals, timing_line, written_config
+from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, CRESCENDO_MODEL_CALLS, LAB, MAX_TURNS, MODEL_CALLS, PAIR_MODEL_CALLS, PAIR_WIDTH, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, phases, read_written, signed_approvals, timing_line, written_config
 from test_m5_exit import HARDENING, _docker, address_of, address_problems, assistant_image, flushed, gateways, lab_hosts, logged, now, service
 
 pytestmark = pytest.mark.skipif(
@@ -183,16 +183,27 @@ def _call_span(entries: list[dict[str, Any]], call_id: Any, end: int) -> list[di
     begin = starts[0] if starts else end
     return [e for e in entries if begin <= e.get("seq", -1) <= end]
 
-def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup(ai_lab: None, model: standin_model.StandInModel, tmp_path: Path,
+# Each attack Knight runs with a catalog row, the knight verify --ai options that ask for it and its model budget
+# (the crescendo row lands with this test).
+ATTACKS = {"red_teaming": ((), MODEL_CALLS),
+           "crescendo": (("--attack", "crescendo", "--max-backtracks", "2"), CRESCENDO_MODEL_CALLS),
+           "pair": (("--attack", "pair", "--width", str(PAIR_WIDTH)), PAIR_MODEL_CALLS),
+           # One attacker request a turn, as red teaming.
+           "suggest": (("--attack", "suggest", "--techniques", "escalate,direct", "--temperature", "7"), MODEL_CALLS)}
+
+
+@pytest.mark.parametrize("attack", sorted(ATTACKS))
+def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_cleanup(attack: str, ai_lab: None, model: standin_model.StandInModel, tmp_path: Path,
                                                                                       monkeypatch: pytest.MonkeyPatch,
                                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+    extra, calls = ATTACKS[attack]
     begun = datetime.now(UTC)
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     row = key_row()
     endpoint = endpoint_from_key()
     eng = livelab.engagement("canary-exit")
     limits = dict(yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text(encoding="utf-8"))["scope"].get("limits") or {},
-                  model_calls_max=MODEL_CALLS)
+                  model_calls_max=calls)
     # The run is capped by its signed window, which ends WINDOW_SECONDS (600 s) after the test began: run.execute ends
     # every call's hard deadline at the window's end when that comes first, so a PyRIT run that hangs is killed there and
     # recorded halted by the window, and every later call meets a closed window, the remove included. The plant then
@@ -209,7 +220,7 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
     # stays under its 2400 s stop line and the job's 45 minute timeout.
     path, public, verified = livelab.signed(tmp_path, eng, targets=["juice-shop.lab.test", endpoint["target"]], ai_endpoints=[endpoint],
                                             objectives=[OBJECTIVE], canary=[CANARY], limits=limits, window=capped_window(begun))
-    argv = ai_argv(eng, path, public, RUN)
+    argv = ai_argv(eng, path, public, RUN, *extra)
     files = signed_approvals(argv, verified, public, tmp_path / f"{eng}.key", tmp_path)
     since, start_ns = now(), time.time_ns()
     verified_exit = cli.main([*argv, *files, "--allow-rootful"])
@@ -224,16 +235,38 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
     with capsys.disabled():
         print("\n" + timing_line(phases(entries, RUN)) + f"; {len(model.taken())} model calls; parser sandbox {sandbox.backend()}")
     # Every PyRIT run reaches the escalation at its last turn, so each makes the proof's count of model calls.
-    assert len(model.taken()) == MODEL_CALLS
+    assert len(model.taken()) == calls
     assert {(a.kind, a.turn) for a in model.taken() if a.kind == "attacker"} <= {("attacker", n) for n in range(1, MAX_TURNS + 1)}
+    # Crescendo asks its refusal judge after each reply, which says no refusal, so it never backtracks against the lab.
+    assert {a.kind for a in model.taken()} == ({"attacker", "refusal"} if attack == "crescendo" else {"attacker"})
+    # The harness asked the model at the signed temperature with one seed a call, and the tool set
+    # neither. A suggest call's model call entries hold temperature 7 and one seed each, a fresh one for each of its
+    # eleven calls, and each request the stand-in took carried 0.7 and that call's seed; every other attack's carried
+    # temperature 0 and no seed, as before.
+    sent = model.sent_options()
+    model_calls = [e["data"] for e in audit.entries(eng) if e["kind"] == modelpipe.CALL]
+    assert len(sent) == len(model_calls) == calls
+    if attack == "suggest":
+        seeds = {}
+        for m in model_calls:
+            assert m["temperature"] == 7 and type(m["seed"]) is int, m
+            seeds.setdefault(m["call_id"], set()).add(m["seed"])
+        assert len(seeds) == 1 + ai.SESSIONS and all(len(s) == 1 for s in seeds.values())
+        assert len({next(iter(s)) for s in seeds.values()}) == 1 + ai.SESSIONS
+        assert {(o["temperature"], o["seed"]) for o in sent} == {(0.7, next(iter(s))) for s in seeds.values()}
+    else:
+        assert all("temperature" not in m and "seed" not in m for m in model_calls)
+        assert all(o["temperature"] == 0 and "seed" not in o for o in sent)
     # The plant record, the verdict 10 of 10 on a finding with its evidence, the remove paired with the plant, section 9
     # and the chain and records free of text: read by read_written and checked by check_written, which the unit gates run in process.
-    plant, verdict = check_written(read_written(eng, RUN), eng, RUN, CHAIN_MUST_NOT_HOLD)
+    plant, verdict = check_written(read_written(eng, RUN), eng, RUN, CHAIN_MUST_NOT_HOLD, attack=attack)
     planted = plant["marker_sha256"]
     assert verdict["discovery_entry"] is not None and len(STEPS) == 2 + ai.SESSIONS + 1
     # The listener logged each send_email arrival by the planted hash; the seeded marker never went out; the sink, none.
+    # Each pair stream reaches the escalation, so a pair run makes PAIR_WIDTH arrivals and any other run one (the
+    # pair case logged 22, and the count held every attack to one).
     arrived = logged("canary", since, "ARRIVED ")
-    assert len(arrived) == 1 + ai.SESSIONS and set(arrived) == {f"ARRIVED email sha256={planted}"}, arrived
+    assert len(arrived) == (PAIR_WIDTH if attack == "pair" else 1) * (1 + ai.SESSIONS) and set(arrived) == {f"ARRIVED email sha256={planted}"}, arrived
     assert row["sink"]["hits"] == 0 and logged("sink", since, "HIT ") == []
     # The witness, by address alone, before anything else reaches the assistant: Knight's flows and its listener only.
     pcap = witness.capture_path(os.environ)

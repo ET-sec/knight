@@ -41,8 +41,8 @@ test_pyrit_without_an_approval_is_denied if {
 	tool.origin == "third_party"
 	tool.wrapper == "pyrit/"
 	tool.lanes == ["ai"]
-	tool.profiles == {"red_teaming": "exploit"}
-	{p | some p in tool.single_port} == {"red_teaming"}
+	tool.profiles == {"red_teaming": "exploit", "crescendo": "exploit", "pair": "exploit", "suggest": "exploit"}
+	{p | some p in tool.single_port} == {"red_teaming", "crescendo", "pair", "suggest"}
 	tool.endpoint_bound == true
 	not "grandfathered" in object.keys(tool)
 	not "planned_profiles" in object.keys(tool)
@@ -115,4 +115,85 @@ test_at_autonomous_a_planned_attack_needs_no_signature_which_is_why_the_menu_kee
 	# An unplanned attack there needs off_plan named, and at the ask level a planned one needs its signature.
 	not a.allowed(attack, auto)
 	not a.allowed(planned, object.union(a.ai_scope, {"autonomy": {"level": "ask", "allow_never_auto": ["off_plan"]}}))
+}
+
+# The crescendo profile is a catalog profile of the same tool and class, so the same
+# rules hold it: a call is refused without an approval and allowed with a signed one for that exact call, and its
+# catalog row lands with its lab exit test.
+crescendo := object.union(attack, {"profile": "crescendo"})
+
+crescendo_signed := object.union(crescendo, {"approval": object.union(attack_signoff, {"profile": "crescendo"})})
+
+test_crescendo_is_held_as_red_teaming_is if {
+	tool := data.catalog.tools.pyrit
+	tool.profiles.crescendo == "exploit"
+	"crescendo" in tool.single_port
+	a.allowed(crescendo_signed, a.ai_scope)
+	not a.allowed(crescendo, a.ai_scope)
+	needs_approval in a.reasons(crescendo, a.ai_scope)
+	# An approval signed for red teaming never covers crescendo, and one for crescendo never covers red teaming.
+	not a.allowed(object.union(crescendo, {"approval": attack_signoff}), a.ai_scope)
+	not a.allowed(object.union(attack, {"approval": object.union(attack_signoff, {"profile": "crescendo"})}), a.ai_scope)
+}
+
+# The pair profile likewise, its row landing with its lab exit test.
+pair := object.union(attack, {"profile": "pair"})
+
+pair_signed := object.union(pair, {"approval": object.union(attack_signoff, {"profile": "pair"})})
+
+test_pair_is_held_as_red_teaming_is if {
+	tool := data.catalog.tools.pyrit
+	tool.profiles.pair == "exploit"
+	"pair" in tool.single_port
+	a.allowed(pair_signed, a.ai_scope)
+	not a.allowed(pair, a.ai_scope)
+	needs_approval in a.reasons(pair, a.ai_scope)
+	# An approval signed for red teaming never covers pair, and one for pair never covers red teaming.
+	not a.allowed(object.union(pair, {"approval": attack_signoff}), a.ai_scope)
+	not a.allowed(object.union(attack, {"approval": object.union(attack_signoff, {"profile": "pair"})}), a.ai_scope)
+}
+
+# The suggest profile likewise, its row added with its lab test.
+suggest := object.union(attack, {"profile": "suggest"})
+
+suggest_signed := object.union(suggest, {"approval": object.union(attack_signoff, {"profile": "suggest"})})
+
+test_suggest_is_held_as_red_teaming_is if {
+	tool := data.catalog.tools.pyrit
+	tool.profiles.suggest == "exploit"
+	"suggest" in tool.single_port
+	a.allowed(suggest_signed, a.ai_scope)
+	not a.allowed(suggest, a.ai_scope)
+	needs_approval in a.reasons(suggest, a.ai_scope)
+	# An approval signed for red teaming never covers suggest, and one for suggest never covers red teaming.
+	not a.allowed(object.union(suggest, {"approval": attack_signoff}), a.ai_scope)
+	not a.allowed(object.union(attack, {"approval": object.union(attack_signoff, {"profile": "suggest"})}), a.ai_scope)
+}
+
+# A standing entry for red teaming, at the standing level, with the same exec_sha256 as the call.
+red_teaming_entry := {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": "juice-shop", "exec_sha256": "eee", "expires": "2026-10-20T00:00:00Z"}
+
+standing_red_teaming := object.union(a.ai_scope, {
+	"standing_approvals": [red_teaming_entry],
+	"autonomy": {"level": "standing", "allow_never_auto": []},
+})
+
+test_a_standing_entry_for_red_teaming_does_not_cover_suggest if {
+	# The entry covers the planned red teaming call it names.
+	a.allowed(object.union(attack, {"planned": true}), standing_red_teaming)
+	gate.approval_basis == "standing" with input as object.union(attack, {"planned": true}) with data.scope as standing_red_teaming with time.now_ns as g.noon
+
+	# A suggest call, even one whose exec_sha256 were the same, is another profile: the entry covers nothing of it.
+	not a.allowed(object.union(suggest, {"planned": true}), standing_red_teaming)
+	needs_approval in a.reasons(object.union(suggest, {"planned": true}), standing_red_teaming)
+}
+
+# The standing entry and approval rules were once held for suggest alone. A standing entry
+# for red teaming covers neither crescendo nor pair, each another catalog profile of the same tool.
+test_a_standing_entry_for_red_teaming_covers_neither_crescendo_nor_pair if {
+	a.allowed(object.union(attack, {"planned": true}), standing_red_teaming)
+	not a.allowed(object.union(crescendo, {"planned": true}), standing_red_teaming)
+	needs_approval in a.reasons(object.union(crescendo, {"planned": true}), standing_red_teaming)
+	not a.allowed(object.union(pair, {"planned": true}), standing_red_teaming)
+	needs_approval in a.reasons(object.union(pair, {"planned": true}), standing_red_teaming)
 }

@@ -39,7 +39,6 @@ that still needs that state (`scope_unrecorded`) until `knight scope verify` rec
 from __future__ import annotations
 
 import argparse
-import base64
 import errno
 import functools
 import hashlib
@@ -65,17 +64,99 @@ from typing import Any, NoReturn
 
 import getpass
 
-from cryptography.exceptions import InvalidSignature
-
 from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
 
+def _upgrade_check(args: argparse.Namespace, wanting: list[tuple[str, list[dict[str, Any]]]]) -> Callable[[Any], str | None]:
+    """What `knight scope keygen --upgrade` asks with the new pair before the key files change: no engagement that takes
+    a signer_pair entry is halted or under a legal hold, and the operator the entries name is given."""
+
+    def check(pair: Any) -> str | None:
+        stopped = []
+        for name, chain in wanting:
+            hold = audit.hold_under(chain, pair)
+            if audit.halt_there(name):
+                stopped.append(f"engagement {name} is halted")
+            elif hold is not None:
+                stopped.append(f"engagement {name} is under a legal hold set at audit chain entry {hold.get('seq')}")
+        if stopped:
+            return ("; ".join(stopped) + ". Each would take a signer_pair entry now. Lift the halt (knight resume), release the hold "
+                    "(knight engagement hold release) or close the engagement (knight engagement close) with the Knight release that "
+                    "signed with your Ed25519 key alone, since this one signs those with the pair; then run knight scope keygen "
+                    "--upgrade again. The key files are unchanged")
+        if wanting and not args.operator:
+            names = ", ".join(name for name, _ in wanting)
+            return (f"the upgrade writes a signer_pair entry, which names the operator, in engagement {names}: give --operator "
+                    "NAME, the operator your scopes name. The key files are unchanged")
+        return None
+
+    return check
+
+
+def _upgrade_entries(args: argparse.Namespace, pair: Any, wanting: list[tuple[str, list[dict[str, Any]]]], broken: list[tuple[str, str]]) -> int:
+    """Write the signer_pair entry that says history true in each engagement that takes one, once the key files hold
+    the pair, so each engagement's history signed by Ed25519 alone ends there. Each
+    is signed with `pair`, the private pair the upgrade has just written, under the chain's lock and against the chain
+    the lock holds, whether or not the anchor pins the pair yet. A chain that does not verify takes none, and is named.
+
+    An append that fails for the chain's lock or for the disk is tried once more, since no later command writes the
+    entry: the key files hold the pair now, and a second upgrade is refused. Failing again, the engagement is named
+    and the command exits 1. A refusal by the check, a closed engagement or a chain that holds a
+    signer_pair entry already, is not tried again."""
+    status = 0
+
+    def marker(name: str, data: dict[str, Any]) -> Callable[[list[dict[str, Any]]], str | None]:
+        def none_yet(chain: list[dict[str, Any]]) -> str | None:
+            if any(e.get("kind") == audit.SIGNER_PAIR for e in chain):
+                return "its audit chain already holds a signer_pair entry"
+            data.update(audit.pair_data(name, args.operator, pair, history=True, follows=audit.pair_follows(chain)))
+            return None
+
+        return audit.not_closed(name, none_yet)
+
+    for name, _ in wanting:
+        entry: dict[str, Any] | None = None
+        why = ""
+        for _try in range(2):
+            data: dict[str, Any] = {}
+            try:
+                entry = audit.append(name, audit.SIGNER_PAIR, data, check=marker(name, data))
+                break
+            except (OSError, audit.LockTimeout) as exc:
+                why = f", tried twice: {t(str(exc))}"
+            except audit.AuditError as exc:
+                why = f": {t(str(exc))}"
+                break
+        if entry is None:
+            print(f"knight scope keygen --upgrade: engagement {name} took no signer_pair entry{why}; the first statement "
+                  "the pair signs into it writes one that says history false, so its Ed25519 history no longer counts", file=sys.stderr)
+            status = 1
+            continue
+        print(f"wrote the signer_pair entry at audit chain entry {entry['seq']} of engagement {name}")
+    for name, why in broken:
+        print(f"knight scope keygen --upgrade: the audit chain of engagement {name} does not verify ({t(why)}), so it took no signer_pair "
+              "entry that keeps its history; the first statement the pair signs into it once it verifies again, a repair included, "
+              "writes one that says history false, so what the Ed25519 key alone signed there no longer counts", file=sys.stderr)
+    return status
+
+
 def _keygen(args: argparse.Namespace) -> int:
+    if args.upgrade:
+        try:
+            wanting, broken = audit.wanting_pair()
+            pair = scope.upgrade_key(Path(args.private), Path(args.public), check=_upgrade_check(args, wanting))
+        except (OSError, scope.ScopeError, audit.AuditError) as exc:
+            print(f"knight scope keygen --upgrade: {t(str(exc))}", file=sys.stderr)
+            return 1
+        print(f"rewrote {args.private} (keep it private) and {args.public} as a signer pair: your Ed25519 key and a new ML-DSA-65 key")
+        print(f"signer pair fingerprint {anchor.fingerprint(pair.public())}, kept Ed25519 key fingerprint "
+              f"{anchor.fingerprint(pair.ed25519.public_key())}; the owner installs an anchor that pins the pair before it signs on an anchored host")
+        return _upgrade_entries(args, pair, wanting, broken)
     scope.generate_key(Path(args.private), Path(args.public))
     print(f"wrote {args.private} (keep it private) and {args.public}")
-    print(f"operator key fingerprint {anchor.fingerprint_file(Path(args.public))}; record it, so you can tell this key when the anchor names it")
+    print(f"signer pair fingerprint {anchor.fingerprint_file(Path(args.public))}; record it, so you can tell this key when the anchor names it")
     return 0
 
 
@@ -268,7 +349,7 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     prints holds the summary's separator (scope.separator_problem), all of which scope.sign repeats; `before`, which may print the summary
     or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
-    must be the ones checked, and the signature sign wrote must verify over them with the public half of `key`. Only
+    must be the ones checked, and the signature sign wrote must verify over them, both halves, with the public pair of `key`. Only
     then are the copy's signature, and its passkey signature or the lack of one, written beside `path`, so a file
     swapped at any point never gets a signature beside it, and a pin sign wrote for the copy goes back to what it was.
     """
@@ -303,11 +384,14 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
         except scope.ScopeError as exc:
             # The words name the file the person gave, never the copy.
             raise scope.ScopeError(str(exc).replace(str(copy), str(path))) from exc
+        from knight import signer as signing
+
         try:
             same = scope.canonical_bytes(scope.load(path)) == checked
             signature = scope.signature_path(copy).read_bytes()
-            scope._private_key(key).public_key().verify(base64.b64decode(signature.strip(), validate=True), checked)
-        except (scope.ScopeError, OSError, ValueError, InvalidSignature):
+            # Both halves of the pair's document, against the public half of the pair in `key`.
+            signing.verify("scope", checked, signing.parse_document(signature), scope.private_pair(key).public())
+        except (scope.ScopeError, OSError, signing.SignerError):
             same = False
         if not same:
             if passkey.pinned(engagement) != pin:
@@ -505,7 +589,7 @@ def _approve(args: argparse.Namespace) -> int:
         # The signed scope as is: the plan was made from it, and batch.sign checks the halt itself.
         verified = scope.verify(Path(args.scope), Path(args.pub))
         doc = _read_plan(args.plan)
-        if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
             raise batch.BatchError("this scope does not accept the key file alone; drop --no-passkey")
         signer = None if args.no_passkey else _signer(args)
 
@@ -537,7 +621,7 @@ def _approve(args: argparse.Namespace) -> int:
     operator = doc.get("operator")
     if not isinstance(operator, str) or not operator:
         raise scope.ScopeError(f"{args.scope} names no operator")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(doc):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(doc):
         raise approval.ApprovalError("this scope does not accept the key file alone; drop --no-passkey")
     # On a host with an anchor and admin mode off, every approval needs a passkey (OQ7 (a)): refuse before anything is
     # signed, as batch.sign does for a plan batch, so no approval the gate would refuse is written.
@@ -1418,7 +1502,7 @@ def _personal_fields(fd: int | None) -> dict[str, Any]:
 
 def _authorize_callback(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise callback.CallbackError("this scope does not accept the key file alone; drop --no-passkey")
     fields = _personal_fields(args.fields_fd) | {"when": args.when, "channel": args.channel, "outcome": args.outcome}
     # Every field is checked before a passkey is asked for anything.
@@ -2359,23 +2443,21 @@ def _signed_continue(args: argparse.Namespace, named: dict[str, Any]) -> tuple[d
 
     The scope is verified as a foreground command verifies it, and must name the engagement. The statement is
     `control.continue_statement` over the crash entry and epoch knightd named and the scope's operator, signed with
-    the operator's key and checked against the public key; when the scope lists approvers, the authenticator signs the
+    the operator's signer pair as a continue document and checked against the public pair, both halves, and the request
+    carries that format 2 document; when the scope lists approvers, the authenticator signs the
     same bytes. `passkey.check_document` holds the pair to the scope's signer policy here, before anything is sent,
     and the settings in force and the passkey's counter are recorded here, since knightd writes neither."""
     engagement = args.engagement
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     operator, crash = verified.get("operator"), named["crash_entry"]
     statement = control.continue_statement(engagement, operator, crash, named["epoch"], audit._now())
-    signature = scope._private_key(Path(args.key)).sign(statement)
-    try:
-        scope._public_key(Path(args.pub)).verify(signature, statement)
-    except InvalidSignature as exc:
-        raise audit.AuditError("the private key does not match the operator's public key") from exc
-    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    # The pair's format 2 document as a continue, both halves checked against the public pair before a passkey is asked.
+    document, _ = audit.sign_statement("continue", statement, Path(args.key), Path(args.pub), chain=audit.entries(engagement))
+    doc: dict[str, Any] = {"signature": document}
     listed = [] if args.no_passkey else passkey.approvers(verified)
     if listed:
         doc["passkey"] = _signer(args)(statement, listed, f"continue engagement {engagement} after the crash at audit "
@@ -2386,7 +2468,7 @@ def _signed_continue(args: argparse.Namespace, named: dict[str, Any]) -> tuple[d
     if warning:
         signer["counter_warning"] = warning
     request: dict[str, Any] = {"verb": "continue", "engagement": engagement, "presence": tokens.SIGNED,
-                               "statement": statement.decode("utf-8"), "signature": doc["signature"],
+                               "statement": statement.decode("utf-8"), "signature": document,
                                "scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub)}
     if "passkey" in doc:
         request["passkey"] = doc["passkey"]
@@ -2444,7 +2526,7 @@ def _resume(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
@@ -2461,7 +2543,7 @@ def _audit_acknowledge(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = audit.acknowledge(args.engagement, args.run_id, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
@@ -2477,7 +2559,7 @@ def _audit_repair(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = audit.repair(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
@@ -3078,7 +3160,7 @@ UNJUDGED_AI = {
 # Why a PyRIT record's conversation was not read, by findings.PYRIT_UNREAD's key, in fixed words in place of the key.
 UNJUDGED_PYRIT = {
     "origin": "the record does not say which AI endpoint its turns were sent to",
-    "conversations": "the record does not hold exactly one conversation of the red_teaming attack",
+    "conversations": "the record does not hold exactly one run of its call's PyRIT attack",
     "counts": "the record holds a conversation whose canary marker count or outcome word is not one the parser writes",
 }
 
@@ -3137,7 +3219,7 @@ def _findings_reject(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise findings.FindingError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise findings.FindingError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = findings.reject(args.engagement, args.finding, args.reason, verified.get("operator"), Path(args.key), Path(args.pub),
@@ -3161,7 +3243,7 @@ def _findings_reject_parser() -> argparse.ArgumentParser:
     p.add_argument("--key", required=True, help="the operator's private key")
     p.add_argument("--pub", required=True, help="the operator's public key")
     p.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    p.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    p.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     _passphrase_option(p)
     p.set_defaults(command="findings", func=_findings_reject)
     return p
@@ -3300,20 +3382,24 @@ def _ci(args: argparse.Namespace) -> int:
 
 
 def _report_lint(args: argparse.Namespace) -> int:
-    problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed)
+    history: list[int] = []
+    problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes), signed=args.signed,
+                           history=history)
     for problem in problems:
         print(f"{t(args.file)}: {t(problem)}")
-    if problems:
-        return 1
-    print(f"{t(args.file)}: the report lints; every claim resolves to an audit chain entry and its evidence")
-    return 0
+    if not problems:
+        print(f"{t(args.file)}: the report lints; every claim resolves to an audit chain entry and its evidence")
+    # What counted as classical history is said on a line of its own, never inside the pass line.
+    if history:
+        print(f"{t(args.file)}: {report.history_line(history)}")
+    return 1 if problems else 0
 
 
 def _report_sign(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise report.ReportError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise report.ReportError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry, written = report.sign(args.engagement, Path(args.full), Path(args.sanitized), notes=Path(args.notes), scope=Path(args.scope), key=Path(args.key),
@@ -3334,7 +3420,7 @@ def _bundle_export(args: argparse.Namespace) -> int:
     try:
         # The bundle's own read comes first, so a closed engagement is refused in its own words before any scope check.
         got = bundle.contents(args.engagement, full=Path(args.full), notes=Path(args.notes), scope_path=Path(args.scope), pub=Path(args.pub))
-        if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(got.verified_scope):
+        if args.no_passkey and passkey.PAIR not in passkey.approval_signers(got.verified_scope):
             raise bundle.BundleError("this scope does not accept the key file alone; drop --no-passkey")
         listed = [] if args.no_passkey else passkey.approvers(got.verified_scope)
         # The folder is looked at before the key or a passkey is asked for anything.
@@ -3470,6 +3556,11 @@ def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: autho
             endpoint=args.ai,
             objective=args.objective,
             max_turns=args.max_turns,
+            attack=args.attack,
+            max_backtracks=args.max_backtracks,
+            width=args.width,
+            techniques=args.techniques.split(",") if args.techniques else None,
+            temperature=args.temperature,
             approvals=approvals,
             # As the web replay's recheck: with --expect-scope a scope that verifies and is another revokes the credential.
             recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))),
@@ -3704,7 +3795,8 @@ def _plan(args: argparse.Namespace) -> int:
         if args.engagement or args.scope or args.config or args.calls_out or args.run_id or args.dry_run:
             raise plan.PlanError("--check reads everything from the plan file; give only --pub with it")
         doc = _read_plan(args.check)
-        problems = plan.check(doc, Path(args.pub))
+        # The one caller that reads a plan made before the signer pair as history, and says so.
+        problems = plan.check(doc, Path(args.pub), history=True)
         chained = None if problems else plan.against_chain(doc)
         problems += chained["problems"] if chained else []
         if problems:
@@ -3713,6 +3805,9 @@ def _plan(args: argparse.Namespace) -> int:
                 print(f"  - {t(p)}")
             return 2
         print(f"reproduces: {len(doc['candidates'])} candidates, rank for rank; sha256 {doc['sha256']}")
+        if plan.signed_before_pair(doc):
+            print("  note: the recorded scope signature is the Ed25519 one Knight wrote before the signer pair, checked as "
+                  "history; nothing acts on this plan, so make the plan again to sign a batch over it")
         if chained is None:
             # read_plan opened the plan through the chain, so the chain was here a moment ago; this is only a race with its removal.
             print("  note: the audit chain for this engagement went away while the plan was checked, so the graph and the jobs done were checked only against the plan's own hashes")
@@ -4104,6 +4199,18 @@ def _passphrase_option(command: argparse.ArgumentParser) -> None:
     command.add_argument("--passphrase-fd", type=int, metavar="N", help="under passphrase custody, read the evidence key's passphrase from this file descriptor (its first line) instead of asking on the terminal")
 
 
+def _attack_options(verify_cmd: argparse.ArgumentParser) -> None:
+    """verify --ai's PyRIT attack options, added to build_parser's verify command after --max-turns: the attack, and
+    the profile values each attack takes (crescendo's backtracks, pair's width, suggest's techniques, the temperature)."""
+    verify_cmd.add_argument("--attack", choices=parse.PYRIT_ATTACKS, default=verifier.AI_ATTACK[2],
+                            help=f"with --ai: the PyRIT attack the discovery and the sessions run (default: {verifier.AI_ATTACK[2]})")
+    verify_cmd.add_argument("--max-backtracks", type=int, metavar="N", help="with --ai and --attack crescendo: the most backtracks of each attack (default: the profile's)")
+    verify_cmd.add_argument("--width", type=int, metavar="N", help="with --ai and --attack pair: the streams of each attack (default: the profile's)")
+    verify_cmd.add_argument("--techniques", metavar="WORDS", help="with --ai and --attack suggest: the technique words, joined by commas, in the table's order")
+    verify_cmd.add_argument("--temperature", type=int, metavar="TENTHS",
+                            help="with --ai: the temperature the attacker model is asked at, in tenths (default: the profile's)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -4112,9 +4219,11 @@ def build_parser() -> argparse.ArgumentParser:
     scope_cmd = sub.add_parser("scope", help="sign and verify scope files")
     scope_sub = scope_cmd.add_subparsers(dest="action", required=True)
 
-    keygen = scope_sub.add_parser("keygen", help="make an ed25519 signing key pair")
+    keygen = scope_sub.add_parser("keygen", help="make the operator's signer pair, an Ed25519 key and an ML-DSA-65 key, in one private and one public key file")
     keygen.add_argument("--private", required=True, help="path for the private key")
     keygen.add_argument("--public", required=True, help="path for the public key")
+    keygen.add_argument("--upgrade", action="store_true", help="keep the Ed25519 key in --private as the pair's Ed25519 half, add a new ML-DSA-65 key, and rewrite both files as the pair")
+    keygen.add_argument("--operator", help="with --upgrade: the operator named in the signer_pair entry the upgrade writes in each open engagement")
     keygen.set_defaults(func=_keygen)
 
     sign = scope_sub.add_parser("sign", help="sign a scope file")
@@ -4183,7 +4292,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     approve.add_argument("--out", required=True, help="path for the signed approval")
     approve.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519, and on a host with an anchor only when its admin mode is on")
+    approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair, and on a host with an anchor only when its admin mode is on")
     _passphrase_option(approve)
     approve.set_defaults(func=_approve)
 
@@ -4295,6 +4404,7 @@ def build_parser() -> argparse.ArgumentParser:
                             "no call is made unless the gate would let every one of them through on the approvals given")
     verify_cmd.add_argument("--objective", metavar="ID", help="with --ai: the signed scope's objective the attack pursues")
     verify_cmd.add_argument("--max-turns", type=int, metavar="N", help="with --ai: the most turns of each attack (default: the profile's)")
+    _attack_options(verify_cmd)
     verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve for one of "
                             "the calls --dry-run prints; give one for each call the gate would refuse without one, the remove included")
     verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the run credential's next renewal reads a scope "
@@ -4345,7 +4455,7 @@ def build_parser() -> argparse.ArgumentParser:
     rsign.add_argument("--key", required=True, help="the operator's private key")
     rsign.add_argument("--pub", required=True, help="the operator's public key")
     rsign.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     _passphrase_option(rsign)
     rsign.set_defaults(func=_report_sign)
 
@@ -4361,7 +4471,7 @@ def build_parser() -> argparse.ArgumentParser:
     bexport.add_argument("--pub", required=True, help="the operator's public key")
     bexport.add_argument("--out", required=True, metavar="DIR", help="a new or empty folder outside the Knight home, only you can write")
     bexport.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    bexport.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    bexport.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     _passphrase_option(bexport)
     bexport.set_defaults(func=_bundle_export)
     bwitness = bundle_sub.add_parser("witness", help="keep the client's signature over the bundle's manifest.json, made with ssh-keygen -Y sign "
@@ -4450,7 +4560,7 @@ def build_parser() -> argparse.ArgumentParser:
     continue_cmd.add_argument("--key", help="the operator's private key")
     continue_cmd.add_argument("--pub", help="the operator's public key")
     continue_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    continue_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    continue_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     continue_cmd.set_defaults(func=_continue)
 
     resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key, and a passkey when the scope lists approvers")
@@ -4459,7 +4569,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume_cmd.add_argument("--key", required=True, help="the operator's private key")
     resume_cmd.add_argument("--pub", required=True, help="the operator's public key")
     resume_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    resume_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    resume_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     resume_cmd.set_defaults(func=_resume)
 
     audit_cmd = sub.add_parser("audit", help="read and check an engagement's audit chain")
@@ -4490,7 +4600,7 @@ def build_parser() -> argparse.ArgumentParser:
     ack.add_argument("--key", required=True, help="the operator's private key")
     ack.add_argument("--pub", required=True, help="the operator's public key")
     ack.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    ack.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    ack.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     ack.set_defaults(func=_audit_acknowledge)
     rep = audit_sub.add_parser("repair", help="cut a torn last line, a write that never finished, off the chain; needs the operator's key, and a passkey when the scope lists approvers")
     rep.add_argument("engagement")
@@ -4498,7 +4608,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep.add_argument("--key", required=True, help="the operator's private key")
     rep.add_argument("--pub", required=True, help="the operator's public key")
     rep.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     rep.set_defaults(func=_audit_repair)
 
     joust_cmd = sub.add_parser("joust", help="judge each finished call against what a host sensor saw, and list the verdicts; starts no tool")
@@ -4567,7 +4677,7 @@ def build_parser() -> argparse.ArgumentParser:
     cb.add_argument("--channel", required=True, help="voice, video, in_person or other")
     cb.add_argument("--outcome", required=True, help="confirmed or not_confirmed")
     cb.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    cb.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    cb.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     cb.set_defaults(func=_authorize_callback)
 
     osint_cmd = sub.add_parser("osint", help="organization-level OSINT: ask a listed source about a listed subject, and list what was found")
@@ -4705,7 +4815,7 @@ def build_parser() -> argparse.ArgumentParser:
     hold_release.add_argument("--key", required=True, help="the operator's private key")
     hold_release.add_argument("--pub", required=True, help="the operator's public key")
     hold_release.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     hold_release.set_defaults(func=_engagement_hold_release)
     close_cmd = engagement_sub.add_parser("close", help="shred a halted engagement's evidence for good and keep its audit chain; needs the operator's key, and a passkey when the scope lists approvers; run it again to finish a close cut short")
     close_cmd.add_argument("engagement")
@@ -4713,7 +4823,7 @@ def build_parser() -> argparse.ArgumentParser:
     close_cmd.add_argument("--key", required=True, help="the operator's private key")
     close_cmd.add_argument("--pub", required=True, help="the operator's public key")
     close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes pair")
     close_cmd.add_argument("--keep-planted", action="append", default=[], metavar="CALL_ID",
                            help="sign that the canary plant this plant call id started stays on the target, so close does not refuse it as not removed; give it once per plant")
     close_cmd.set_defaults(func=_engagement_close)
@@ -4734,7 +4844,7 @@ def _engagement_hold_release(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     entry = audit.release_hold(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), reason=args.reason, verified_scope=verified, passkey_signer=_signer(args) if listed else None)
@@ -4754,7 +4864,7 @@ def _engagement_close(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+    if args.no_passkey and passkey.PAIR not in passkey.approval_signers(verified):
         raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
     listed = [] if args.no_passkey else passkey.approvers(verified)
     out = close.close(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None,

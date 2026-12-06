@@ -98,11 +98,13 @@ def test_no_evidence_key_is_unwrapped_and_no_evidence_reader_loaded_after_a_whol
     # loaded here. The scope
     # verifier's schema check finds the schema folder through gate.repo_root, and gate loads opa, which loads the
     # approval module: that is the scope verifier's own load, the same for `knight scope verify`, and the supervisor
-    # calls nothing in it. The list is held whole, so any module a later change loads is seen here.
+    # calls nothing in it. The list is held whole, so any module a later change loads is seen here. The scope
+    # verifier checks the `.sig` with both halves of the signer pair, so it loads the signer and the allowance
+    # register the signer reads.
     assert not {m.split(".")[1] for m in eval(loaded) if m.count(".") == 1} & (FORBIDDEN - {"approval"}), loaded
-    assert eval(loaded) == ["knight", "knight.addresses", "knight.anchor", "knight.approval", "knight.audit", "knight.campaign", "knight.failure",
-                            "knight.gate", "knight.mode", "knight.naming", "knight.observe", "knight.opa", "knight.output", "knight.passkey",
-                            "knight.paths", "knight.schema", "knight.scope"]
+    assert eval(loaded) == ["knight", "knight.addresses", "knight.allowances", "knight.anchor", "knight.approval", "knight.audit", "knight.campaign",
+                            "knight.failure", "knight.gate", "knight.mode", "knight.naming", "knight.observe", "knight.opa", "knight.output",
+                            "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
 
 
 WHOLE_LOOP = """

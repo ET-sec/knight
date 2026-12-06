@@ -17,7 +17,7 @@ import pytest
 from opabin import needs_opa
 from test_decision import docker, home, keys, planned, signed  # noqa: F401 - fixtures, and the helpers that sign and plan a lab scope
 
-from knight import audit, campaign, commit, credential, decision, failure, findings, profile, reconcile, run, scope
+from knight import audit, campaign, commit, credential, decision, failure, findings, profile, reconcile, run, scope, signer
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = datetime(2026, 11, 29, tzinfo=UTC)
@@ -69,12 +69,13 @@ def refused(chain, run_id, **more):
 
 
 def ack_for(chain, pause, run_id, private, **said):
-    """An acknowledgement of `pause` for `run_id`, signed with `private` as audit.acknowledge signs one."""
+    """An acknowledgement of `pause` for `run_id`, signed with `private` as audit.acknowledge signs one: by the pair, as
+    its format 2 document. These chains hold no signer_pair entry, so nothing in them is Ed25519 history."""
     named = {"seq": pause["seq"], "hash": pause["hash"]}
     body = {"engagement": "lab-001", "run_id": run_id, "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": "2026-11-29T00:00:00Z"} | said
     text = json.dumps(body, sort_keys=True)
     return chain.add(audit.ACKNOWLEDGED, run_id=run_id, operator="operator-1", pause_entry=named, statement=text,
-                     signature=scope._private_key(private).sign(text.encode()).hex(), signer={"kind": "ed25519"})
+                     signature=signer.sign("acknowledge", text.encode(), scope.private_pair(private)), signer={"kind": "pair"})
 
 
 # --- turns and the loop's identity and state -------------------------------------
@@ -793,6 +794,71 @@ def test_refusals_before_a_signed_acknowledgement_do_not_count(keys):  # noqa: F
     chain.add("loop_paused", loop="L1")
     chain.add("loop_resumed", loop="L1")
     assert campaign.refusals(chain, keys[1]) == 1 and campaign.refusals(chain, None) == 3
+
+
+def old_ack_for(chain, pause, run_id, private):
+    """An acknowledgement as Knight stored one before the pair: the Ed25519 half's signature over the statement, as hex."""
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    body = {"engagement": "lab-001", "run_id": run_id, "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": "2026-11-29T00:00:00Z"}
+    text = json.dumps(body, sort_keys=True)
+    return chain.add(audit.ACKNOWLEDGED, run_id=run_id, operator="operator-1", pause_entry=named, statement=text,
+                     signature=scope.private_pair(private).ed25519.sign(text.encode()).hex(), signer={"kind": "ed25519"})
+
+
+def marker_on(chain, private, public, history=True):
+    """A signer_pair entry signed by the pair in `private`, naming the pair in `public`, after the chain's last entry, as
+    knight scope keygen --upgrade writes one (history true) or append_signed's lead (history false)."""
+    from knight import anchor
+
+    pair = scope.read_public_pair(public)
+    last = chain[-1]
+    body = {"engagement": "lab-001", "signer_pair": anchor.fingerprint(pair), "before": anchor.fingerprint(pair.ed25519), "operator": "operator-1",
+            "time": "2026-11-29T00:00:00Z", "history": history, "follows": {"seq": last["seq"], "hash": last["hash"]}}
+    text = json.dumps(body, sort_keys=True)
+    return chain.add(audit.SIGNER_PAIR, operator="operator-1", statement=text, pair=anchor.fingerprint(pair),
+                     signature=signer.sign("signer_pair", text.encode(), scope.private_pair(private)))
+
+
+def test_answered_judges_each_acknowledgement_by_the_place_of_the_whole_chain(keys, tmp_path):  # noqa: F811
+    # Failing before the fix: answered judged each acknowledgement in a list of two entries, its pause and itself,
+    # which holds no signer_pair entry. An acknowledgement signed before the pair, ahead of the upgrade's history true
+    # entry, lifted the pause for audit.paused and counted for nothing here; and one the pair signed counted here on a
+    # chain under another pair, where audit.paused counts nothing. answered now agrees with audit.paused on both.
+    chain = Chain()
+    chain.start()
+    chain.turn(1)
+    pause = chain.add("injection_suspected", run_ids=["L1.t1"], threshold=3)
+    ack = old_ack_for(chain, pause, "L1.t1", keys[0])
+    marker_on(chain, *keys)
+    assert audit.paused(chain, "L1.t1", keys[1]) is None
+    assert campaign.answered(chain, keys[1]) == {pause["seq"]: [ack]}
+    other = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(*other)
+    chain = Chain()
+    chain.start()
+    chain.turn(1)
+    marker_on(chain, *other)
+    pause = chain.add("injection_suspected", run_ids=["L1.t1"], threshold=3)
+    ack_for(chain, pause, "L1.t1", keys[0])
+    assert audit.paused(chain, "L1.t1", keys[1]) == pause
+    assert campaign.answered(chain, keys[1]) == {}
+
+
+def test_the_refusal_count_restarts_at_an_acknowledgement_by_the_place_of_the_whole_chain(keys):  # noqa: F811
+    # Failing before the fix: counted_refusals asked audit.paused of the chain up to each acknowledgement, a
+    # slice that ends before the upgrade's history true signer_pair entry, so an acknowledgement signed before the pair
+    # restarted no count while audit.paused on the whole chain said the run was not paused.
+    chain = Chain()
+    chain.start()
+    chain.turn(1)
+    refused(chain, "L1.t1")
+    refused(chain, "L1.t1")
+    pause = chain.add("injection_suspected", run_ids=["L1.t1"], threshold=3)
+    old_ack_for(chain, pause, "L1.t1", keys[0])
+    marker_on(chain, *keys)
+    refused(chain, "L1.t1")
+    assert audit.paused(chain, "L1.t1", keys[1]) is None
+    assert campaign.refusals(chain, keys[1]) == 1
 
 
 def test_a_pause_is_answered_only_when_every_run_id_it_names_is_answered(keys):  # noqa: F811

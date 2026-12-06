@@ -1,16 +1,16 @@
 """Passkeys on scopes, approvals, batches and the run loop (decision 0013)."""
 
-import base64
 import json
 import shutil
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 import yaml
-from cryptography.exceptions import InvalidSignature
 from opabin import needs_opa
 
-from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope
+import pairfix
+from knight import approval, audit, authenticator, batch, cli, decision, doctor, passkey, records, run, schema, scope, signer
 from softauth import SoftAuthenticator
 from test_binding import reclassed
 from test_decision import docker, home, keys  # noqa: F401 - fixtures
@@ -77,7 +77,7 @@ def test_key_file_alone_cannot_widen_a_passkey_scope(tmp_path, keys, owner):
     scope.verify(path, keys[1])
     # A copied key file re-signs a wider scope; the old passkey signature no longer covers it.
     edit(path, lambda s: s["targets"].append("bank.example"))
-    (path.with_name(path.name + ".sig")).write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(path)))).decode())
+    pairfix.sign_scope_file(path, keys[0])
     with pytest.raises(scope.ScopeError, match="challenge does not match"):
         scope.verify(path, keys[1])
 
@@ -93,7 +93,7 @@ def test_a_copied_key_file_cannot_add_its_own_approver(tmp_path, keys, owner):
         scope.sign(path, keys[0], thief.signer(), change_approvers=True)
     # Writing the files by hand gets no further: verify wants a pinned approver too.
     doc = scope.load(path)
-    path.with_name(path.name + ".sig").write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(doc))).decode())
+    pairfix.sign_scope_file(path, keys[0])
     scope.passkey_path(path).write_text(json.dumps(thief.assertion(scope.canonical_bytes(doc))))
     with pytest.raises(scope.ScopeError, match="not a listed approver"):
         scope.verify(path, keys[1])
@@ -118,7 +118,7 @@ def test_verify_refuses_approvers_that_differ_from_the_pin(tmp_path, keys, owner
     scope.verify(path, keys[1])
     scope.add_approver(path, SoftAuthenticator().approver("other"))
     doc = scope.load(path)
-    path.with_name(path.name + ".sig").write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(doc))).decode())
+    pairfix.sign_scope_file(path, keys[0])
     scope.passkey_path(path).write_text(json.dumps(owner.assertion(scope.canonical_bytes(doc))))
     with pytest.raises(scope.ScopeError, match="differ from the ones pinned"):
         scope.verify(path, keys[1])
@@ -173,14 +173,14 @@ def test_scope_summary_shows_every_field_that_grants_authority():
     doc = {
         "engagement": "e",
         "approvers": [{"name": "k", "credential_id": "c1"}],
-        "approval_signers": ["webauthn", "ed25519"],
+        "approval_signers": ["webauthn", "pair"],
         "require_attestation": True,
         "autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
         "standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "t", "exec_sha256": "ab" * 32, "expires": "2027-12-31T23:59:59Z"}, {"lane": "infra", "tool": "x", "target": "u"}],
         "capture": ["10.0.0.0/24"],
     }
     text = scope.summary(doc)
-    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: 'web'/'zap'/'active' on 't' exec 'abababababab' until '2027-12-31T23:59:59Z', 'infra'/'x' on 'u' exec none until none", "capture '10.0.0.0/24'"):
+    for part in ("approval signers pair, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: 'web'/'zap'/'active' on 't' exec 'abababababab' until '2027-12-31T23:59:59Z', 'infra'/'x' on 'u' exec none until none", "capture '10.0.0.0/24'"):
         assert part in text
 
 
@@ -188,7 +188,7 @@ def test_the_schema_holds_approver_entries(owner):
     doc = yaml.safe_load(EXAMPLE.read_text())
     good = owner.approver()
     doc["scope"]["approvers"] = [good]
-    doc["scope"]["approval_signers"] = ["webauthn", "ed25519"]
+    doc["scope"]["approval_signers"] = ["webauthn", "pair"]
     doc["scope"]["require_attestation"] = False
     assert schema.check_scope(doc) == []
     doc["scope"]["approvers"] = [{**good, "rp_id": "evil.test", "alg": -36, "extra": 1}]
@@ -276,10 +276,86 @@ def test_approval_passkey_for_another_approval_is_refused(tmp_path, keys, owner)
         approval.verify(swapped, CALL, "operator-1", keys[1], verified)
 
 
+def watch_check_document(monkeypatch):
+    """Every call that reaches passkey.check_document, recorded before it runs as it would."""
+    checked, real = [], passkey.check_document
+
+    def watched(*args, **kwargs):
+        checked.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(passkey, "check_document", watched)
+    return checked
+
+
+FORGES = ["the ML-DSA half stripped", "the ML-DSA half of another pair"]
+
+
+@pytest.mark.parametrize("forge", FORGES)
+def test_an_approval_with_a_bad_mldsa_half_is_refused_before_its_passkey_is_read(tmp_path, keys, owner, monkeypatch, forge):
+    # Car W2: the passkey assertion is the owner's, over the approval's bytes; the pair's document beside it is not
+    # whole. The pair is checked first, so passkey.check_document is never reached. Failing before: the approval
+    # held a base64 Ed25519 signature, and a document in its place was refused as not base64.
+    import pairfix
+
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    signed = approval.sign(dict(CALL), "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
+    signed["signature"] = pairfix.FORGED[forge]("approval", approval.canonical_bytes(signed), keys[0])
+    checked = watch_check_document(monkeypatch)
+    with pytest.raises(approval.ApprovalError, match="approval signature does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", keys[1], verified)
+    assert checked == []
+    # The pair's own document beside the same assertion passes, through passkey.check_document.
+    signed["signature"] = pairfix.pair_signed("approval", approval.canonical_bytes(signed), keys[0])
+    assert approval.verify(signed, CALL, "operator-1", keys[1], verified)["signer"]["kind"] == "webauthn"
+    assert len(checked) == 1
+
+
+@pytest.mark.parametrize("forge", FORGES)
+def test_a_batch_with_a_bad_mldsa_half_is_refused_before_its_passkey_is_read(tmp_path, keys, owner, monkeypatch, forge):
+    import pairfix
+
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    doc = {"format": batch.FORMAT, "engagement": "lab-001", "run_id": "r1", "plan_sha256": "b" * 64, "plan_entry": 1, "items": [],
+           "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=5)).strftime(approval.STAMP), "nonce": "n" * 22}
+    covered = batch.canonical_bytes(doc)
+    doc["passkey"] = owner.signer()(covered, verified["approvers"], "approve plan bbbbbbbbbbbb")
+    doc["signature"] = pairfix.FORGED[forge]("batch", covered, keys[0])
+    checked = watch_check_document(monkeypatch)
+    with pytest.raises(batch.BatchError, match="batch signature does not match its contents"):
+        batch.expand(doc, dict(CALL), {"rank": 1, "sha256": "b" * 64}, "operator-1", keys[1], verified)
+    assert checked == []
+    # The pair's own document gets past the signature to the passkey check, and on to the items, which list nothing.
+    doc["signature"] = pairfix.pair_signed("batch", covered, keys[0])
+    with pytest.raises(batch.BatchError, match="batch does not approve rank 1"):
+        batch.expand(doc, dict(CALL), {"rank": 1, "sha256": "b" * 64}, "operator-1", keys[1], verified)
+    assert len(checked) == 1
+
+
 def test_key_file_alone_when_the_scope_allows_it(tmp_path, keys, owner):
-    verified = scope.verify(enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"]), keys[1])
+    # W3 (P7): the key file's word is pair, and [webauthn, pair] takes the key file alone as [webauthn, ed25519] did.
+    verified = scope.verify(enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "pair"]), keys[1])
     plain = approval.sign(dict(CALL), "operator-1", keys[0])
-    assert approval.verify(plain, CALL, "operator-1", keys[1], verified)["signer"]["kind"] == "ed25519"
+    got = approval.verify(plain, CALL, "operator-1", keys[1], verified)["signer"]
+    assert got == {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": plain["signature"]})}
+
+
+ED25519_REFUSED = "approval_signers names ed25519, the Ed25519 key alone; the key file signs with the signer pair now: name pair"
+
+
+def test_a_scope_naming_ed25519_in_approval_signers_is_refused_with_pair_in_the_reason(tmp_path, keys, owner):
+    # Failing before W3: the scope signed and verified, and its key file alone approved, under a word that says Ed25519
+    # while the key file signs with the pair. Signing with a passkey checks the scope's passkey fields and refuses it.
+    with pytest.raises(scope.ScopeError, match=ED25519_REFUSED):
+        enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
+    # A scope with no approvers signs with the key file alone, which reads no passkey field, and verify refuses it.
+    path = tmp_path / "plain.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["approval_signers"] = ["ed25519"]
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    with pytest.raises(scope.ScopeError, match=ED25519_REFUSED):
+        scope.verify(path, keys[1])
 
 
 # --- the run loop and the audit chain ----------------------------------------------------
@@ -367,7 +443,7 @@ def test_a_key_file_spend_names_its_signer_too(tmp_path, home, keys, docker, exp
     dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=approval.sign(dry.call, "operator-1", keys[0])).status == "done"
     (spent,) = [e["data"] for e in approval.spends(audit.read("lab-001"))]
-    assert spent["signer"]["kind"] == "ed25519"
+    assert spent["signer"]["kind"] == "pair"
 
 
 # --- the command line ---------------------------------------------------------------
@@ -501,8 +577,9 @@ def _callback_statement_text() -> str:
 def _signed_over(path, public) -> bool:
     """Whether the signature beside `path` verifies over the file's canonical bytes now."""
     try:
-        scope._public_key(public).verify(base64.b64decode(scope.signature_path(path).read_text().strip()), scope.canonical_bytes(scope.load(path)))
-    except (OSError, InvalidSignature):
+        document = signer.parse_document(scope.signature_path(path).read_text(encoding="ascii"))
+        signer.verify("scope", scope.canonical_bytes(scope.load(path)), document, scope.public_pair(public))
+    except (OSError, signer.SignerError):
         return False
     return True
 
@@ -601,7 +678,7 @@ def test_approve_a_call_from_the_command_line(tmp_path, keys, soft, capsys):
 
 
 def test_approve_with_the_key_file_alone_when_allowed(tmp_path, keys, soft):
-    path = enrolled(tmp_path, keys, soft, approval_signers=["webauthn", "ed25519"])
+    path = enrolled(tmp_path, keys, soft, approval_signers=["webauthn", "pair"])
     call = tmp_path / "call.json"
     call.write_text(json.dumps(file_call(path, keys)[0]))
     out = tmp_path / "approval.json"
@@ -697,14 +774,14 @@ def test_a_resume_assertion_for_one_halt_cannot_lift_the_next(tmp_path, home, ke
 
 
 def test_a_scope_that_allows_the_key_file_resumes_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
-    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "pair"])
     audit.halt("lab-001", "drill", "tester")
     monkeypatch.setattr(authenticator, "signer", no_authenticator)
     assert cli.main(resume_args(path, keys, "--no-passkey")) == 0
     assert "signed with the key file" in capsys.readouterr().out
     assert not audit.halted("lab-001")
     (entry,) = resumes()
-    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+    assert entry["data"]["signer"]["kind"] == "pair" and len(entry["data"]["signer"]["signature_sha256"]) == 64
 
 
 # --- lifting a pause ------------------------------------------------------
@@ -799,14 +876,14 @@ def test_an_acknowledgement_counter_that_did_not_go_up_is_warned_in_the_chain_an
 
 
 def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
-    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "pair"])
     pause_r1()
     monkeypatch.setattr(authenticator, "signer", no_authenticator)
     assert cli.main(acknowledge_args(path, keys, "--no-passkey")) == 0
     assert "signed with the key file" in capsys.readouterr().out
     assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
     (entry,) = acknowledgements()
-    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+    assert entry["data"]["signer"]["kind"] == "pair" and len(entry["data"]["signer"]["signature_sha256"]) == 64
 
 
 @needs_opa
@@ -850,7 +927,7 @@ def test_a_batch_without_its_passkey_is_refused(tmp_path, home, keys, soft, caps
 
 @needs_opa
 def test_a_batch_with_the_key_file_alone_when_allowed(tmp_path, home, keys, soft, capsys, docker):
-    path = enrolled(tmp_path, keys, soft, approval_signers=["webauthn", "ed25519"])
+    path = enrolled(tmp_path, keys, soft, approval_signers=["webauthn", "pair"])
     calls_file = tmp_path / "calls.json"
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(calls_file), "--run-id", "r9", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
@@ -858,7 +935,7 @@ def test_a_batch_with_the_key_file_alone_when_allowed(tmp_path, home, keys, soft
     signed = batch.sign(doc, verified, keys[1], keys[0], "r9")
     assert "passkey" not in signed
     expanded = batch.expand(signed, dict(json.loads(calls_file.read_text())[0], args_sha256=signed["items"][0]["args_sha256"], exec_sha256=signed["items"][0]["exec_sha256"]), {"sha256": doc["sha256"], "rank": 1}, "operator-1", keys[1], verified)
-    assert expanded["signer"]["kind"] == "ed25519"
+    assert expanded["signer"]["kind"] == "pair"
 
 
 # --- doctor --------------------------------------------------------------------------
@@ -890,11 +967,11 @@ def test_gate_check_holds_approvals_to_the_scope_approvers(tmp_path, keys, soft,
 
 
 def resign_key_file(path, keys):
-    path.with_name(path.name + ".sig").write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(path)))).decode())
+    pairfix.sign_scope_file(path, keys[0])
 
 
 def test_an_older_passkey_signed_scope_put_back_is_refused(tmp_path, keys, owner):
-    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"], targets=["juice-shop.lab.test", "wide.lab.test"])
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "pair"], targets=["juice-shop.lab.test", "wide.lab.test"])
     old = {f: f.read_bytes() for f in (path, scope.signature_path(path), scope.passkey_path(path))}
     edit(path, lambda s: s.update(approval_signers=["webauthn"], targets=["juice-shop.lab.test"]))
     scope.sign(path, keys[0], owner.signer())
@@ -991,9 +1068,9 @@ def test_an_authority_change_shows_in_the_summary(tmp_path, keys, owner):
     path = enrolled(tmp_path, keys, owner)
     seen = []
     scope.sign(path, keys[0], lambda d, a, s: (seen.append(s), owner.assertion(d))[1])
-    edit(path, lambda s: s.update(approval_signers=["webauthn", "ed25519"]))
+    edit(path, lambda s: s.update(approval_signers=["webauthn", "pair"]))
     scope.sign(path, keys[0], lambda d, a, s: (seen.append(s), owner.assertion(d))[1])
-    assert seen[0] != seen[1] and "approval signers ed25519, webauthn" in seen[1]
+    assert seen[0] != seen[1] and "approval signers pair, webauthn" in seen[1]
 
 
 def test_a_relaxed_setting_is_recorded_in_the_chain(tmp_path, keys, owner):
@@ -1032,9 +1109,9 @@ def test_dropping_the_approvers_and_the_passkey_file_does_not_get_back_to_the_ke
 @pytest.mark.parametrize(
     "toml, changes, why",
     [
-        ('mode = "enterprise"\n', {"approval_signers": ["webauthn", "ed25519"]}, "does not accept key file approvals"),
+        ('mode = "enterprise"\n', {"approval_signers": ["webauthn", "pair"]}, "does not accept key file approvals"),
         ("", {"require_attestation": True}, "attestation chained to a vendor root"),
-        ("", {"approval_signers": ["ed25519"]}, "must include webauthn"),
+        ("", {"approval_signers": ["pair"]}, "must include webauthn"),
     ],
 )
 def test_scope_verify_applies_the_passkey_rules(tmp_path, keys, owner, toml, changes, why):

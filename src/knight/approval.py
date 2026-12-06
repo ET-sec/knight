@@ -15,7 +15,11 @@ catalog entry, the images or the limits after signing refuses the call. An
 approval signed before approvals bound the hash names none and is refused;
 it lived at most `TTL_MAX_MINUTES` minutes, so nothing migrates. The signature covers
 a canonical JSON encoding of every field except the signature itself, so a
-field added after signing breaks it.
+field added after signing breaks it. `signature` holds the operator's signer
+pair's format 2 document of kind "approval" (signer.py), and verify checks
+both halves against the public pair before it reads the passkey assertion.
+An approval signed before the pair, the Ed25519 half's signature in base64,
+is refused as one whose signature does not match; it too lived minutes.
 
 As with the scope, the policy gate never checks the signature. It refuses an
 approval whose `signature_verified` is not true, and only `verify` here sets
@@ -47,7 +51,6 @@ lets an approval run twice.
 
 from __future__ import annotations
 
-import base64
 import copy
 import json
 import secrets
@@ -57,10 +60,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from cryptography.exceptions import InvalidSignature
-
-from knight import anchor, passkey, paths
-from knight.scope import PasskeySigner, _private_key, _public_key
+from knight import anchor, passkey, paths, signer
+from knight.scope import PasskeySigner, private_pair, public_pair
 
 # Fields copied from the call and checked against it again on verify.
 BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
@@ -103,14 +104,15 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
     """The JSON object in `path`, or an ApprovalError. The text is held to records.check_depth's cap before the parser
     reads it, as records._loads holds it, so a file nested past the cap is refused on every interpreter, whether its
     parser would raise or read it. records imports approval, so the import is made here, when the first file is read.
-    A RecursionError from the parser is refused as unreadable too."""
+    The parser is signer.loads, so a name twice in one object is refused, and a RecursionError from it
+    is refused as unreadable too."""
     from knight.records import check_depth
 
     try:
         text = path.read_text(encoding="utf-8")
         check_depth(text)
-        doc = json.loads(text)
-    except (OSError, ValueError, RecursionError) as exc:
+        doc = signer.loads(text)
+    except (OSError, ValueError, signer.SignerError) as exc:
         raise ApprovalError(f"cannot read {what} {path}: {exc}") from exc
     if not isinstance(doc, dict):
         raise ApprovalError(f"{path} is not a JSON object")
@@ -146,8 +148,7 @@ def sign(
     approval["expires"] = (_now() + timedelta(minutes=ttl_minutes)).strftime(STAMP)
     approval["nonce"] = secrets.token_urlsafe(16)
     document = canonical_bytes(approval)
-    signature = _private_key(private_key_path).sign(document)
-    approval["signature"] = base64.b64encode(signature).decode("ascii")
+    approval["signature"] = signer.sign("approval", document, private_pair(private_key_path))
     if approvers:
         if passkey_signer is None:
             raise ApprovalError("the scope lists passkey approvers, so this approval needs a passkey signature")
@@ -163,19 +164,17 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     `knight gate check` always pass it; without it the approval is checked as
     one for a scope with no approvers. `pinned` is the anchor as the caller read it (passkey.settings).
     """
-    try:
-        signature = base64.b64decode(str(approval.get("signature", "")), validate=True)
-    except ValueError as exc:
-        raise ApprovalError("approval signature is not valid base64") from exc
-    if not signature:
+    if not approval.get("signature"):
         raise ApprovalError("approval has no signature")
     document = canonical_bytes(approval)
+    pair = public_pair(public_key_path)
+    # Both halves of the pair, before the passkey assertion is read at all.
     try:
-        _public_key(public_key_path).verify(signature, document)
-    except InvalidSignature as exc:
-        raise ApprovalError("approval signature does not match its contents") from exc
+        signer.verify("approval", document, approval["signature"], pair)
+    except signer.SignerError as exc:
+        raise ApprovalError(f"approval signature does not match its contents: {exc}") from exc
     try:
-        signer = passkey.check_document(approval, document, verified_scope, gated=True, pinned=pinned)
+        signed_by = passkey.check_document(approval, document, verified_scope, gated=True, pinned=pinned)
     except passkey.PasskeyError as exc:
         raise ApprovalError(f"approval passkey: {exc}") from exc
     if not approval.get("nonce"):
@@ -194,7 +193,7 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     if expires > _now() + timedelta(minutes=TTL_MAX_MINUTES):
         raise ApprovalError(f"approval expires at {approval['expires']}, more than {TTL_MAX_MINUTES} minutes away")
     verified = unverified(approval)
-    verified["signer"] = signer
+    verified["signer"] = signed_by
     verified["signature_verified"] = True
     return verified
 

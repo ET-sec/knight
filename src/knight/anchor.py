@@ -5,7 +5,7 @@ typed by hand. The file pins the operator's public keys by fingerprint, the pass
 that holds Knight's state, the attestation roots, the hashes of data files and of the toolchain, and whether the
 owner's admin mode is on (`admin`, decision B10 of the 3B plan). `knight anchor show`, `knight anchor check` and
 `knight doctor` read it. Four pins are acted on so far. `check_key` refuses any other key wherever Knight signs or
-verifies with the operator's key (scope.py `_private_key` and `_public_key`). The state folder is the Knight home:
+verifies with the operator's key (scope.py `private_pair` and `public_pair`). The state folder is the Knight home:
 paths.py `home` refuses a home the environment names elsewhere, and `check_ledger` refuses a spent-approval ledger
 other than the pinned folder's (approval.py `Ledger`). The approvers and the attestation roots are read by passkey.py
 `settings` and `attestation_roots`: only a passkey the anchor lists, with the public key it pins, approves, and with
@@ -72,6 +72,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+    from knight.signer import PublicPair
+
 VERSION = 1
 REAL_PATH = Path("/etc/knight/anchor.toml")
 # Who must own the anchor and every folder above it. A module constant so tests can stand in for root.
@@ -91,7 +93,10 @@ FREE_CLASSES: frozenset[str] = frozenset()
 ALGORITHMS = (-7, -257, -8, -19)
 
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-FINGERPRINT = re.compile(r"sha256:[0-9a-f]{64}")
+# An operator key pin: `pair-sha256:` over a signer pair (the form the anchor pins), or
+# `sha256:` over one Ed25519 key, which an anchor written before the pair holds and which pins no pair.
+FINGERPRINT = re.compile(r"(?:pair-)?sha256:[0-9a-f]{64}")
+PAIR_PREFIX = "pair-sha256:"
 CREDENTIAL_ID = re.compile(r"[A-Za-z0-9_-]+")
 # A startup file is named without a folder, then a colon and its SHA-256.
 SITE_FILE = re.compile(r"[^/:\x00]+:[0-9a-f]{64}")
@@ -249,7 +254,7 @@ def _operator(where: Path, table: object) -> tuple[str, ...]:
         raise AnchorError(f"{where}: [operator] keys lists one or two key fingerprints; two only while a key is rotated")
     for key in keys:
         if not isinstance(key, str) or not FINGERPRINT.fullmatch(key):
-            raise AnchorError(f"{where}: [operator] key {key!r} is not sha256: followed by 64 lowercase hex digits")
+            raise AnchorError(f"{where}: [operator] key {key!r} is not pair-sha256: (or sha256:) followed by 64 lowercase hex digits")
     if len(set(keys)) != len(keys):
         raise AnchorError(f"{where}: [operator] keys lists one fingerprint twice")
     return tuple(keys)
@@ -381,26 +386,47 @@ def load() -> Anchor | None:
     return parse(text, path)
 
 
-def fingerprint(public_key: Ed25519PublicKey) -> str:
-    """`sha256:` and the SHA-256 of the key's DER SubjectPublicKeyInfo, the form the anchor pins operator keys in."""
+def fingerprint(public_key: PublicPair | Ed25519PublicKey) -> str:
+    """The pin of an operator key: for a signer pair, `pair-sha256:` and the hex of signer.binding, the SHA-256 of
+    the Ed25519 public key's raw bytes then the module lattice digital signature algorithm (ML-DSA) public key's (the
+    form the anchor pins, the one a bundle's manifest names, and the checker's pair fingerprint); for one Ed25519 key,
+    `sha256:` and the SHA-256 of its DER SubjectPublicKeyInfo, the form an anchor written before the pair holds and the
+    one a signer_pair entry names as the key's before the pair."""
     from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+    from knight import signer
+
+    if type(public_key) is signer.PublicPair:
+        return PAIR_PREFIX + signer.binding(public_key).hex()
+    if not isinstance(public_key, Ed25519PublicKey):
+        raise AnchorError(f"an operator key is a signer pair or an Ed25519 public key, not {type(public_key).__name__}")
     der = public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     return "sha256:" + hashlib.sha256(der).hexdigest()
 
 
-def check_key(public_key: Ed25519PublicKey) -> None:
-    """Refuse an operator key the installed anchor does not pin. With no anchor installed, every key passes.
+def check_key(public_key: PublicPair) -> None:
+    """Refuse an operator pair the installed anchor does not pin. With no anchor installed, every pair passes.
 
-    scope._private_key and scope._public_key call it on every key they load, so every sign and verify of the operator
-    key asks it. An anchor that is unsafe or not understood raises here too: no key signs or verifies until it is fixed.
+    scope.private_pair and scope.public_pair call it on every pair they load, so every sign and verify of the operator
+    key asks it. Only a signer pair is checked: an Ed25519 key alone is refused whatever the anchor holds, and an
+    anchor that pins only `sha256:` fingerprints, written before the pair, refuses every pair until the maintainer
+    installs one that pins the pair. An anchor that is unsafe or not understood raises here too: no key signs or
+    verifies until it is fixed.
     """
+    from knight import signer
+
+    if type(public_key) is not signer.PublicPair:
+        raise AnchorError(f"the operator key is a signer pair, never {type(public_key).__name__} alone")
     found = load()
     if found is None:
         return
     got = fingerprint(public_key)
     if got not in found.operator_keys:
-        raise AnchorError(f"operator key {got} is not the key the anchor pins: {found.path} pins {', '.join(found.operator_keys)}")
+        # An anchor written before the pair pins Ed25519 keys alone: the refusal says so and what to install.
+        before = "" if any(pin.startswith(PAIR_PREFIX) for pin in found.operator_keys) else \
+            f"; those are keys made before the signer pair, and the owner installs an anchor that pins {got}"
+        raise AnchorError(f"operator key {got} is not the key the anchor pins: {found.path} pins {', '.join(found.operator_keys)}{before}")
 
 
 def require(tool_class: str) -> Anchor | None:
@@ -445,20 +471,16 @@ def check_ledger(path: Path) -> None:
 
 
 def fingerprint_file(path: Path) -> str:
-    """The fingerprint of the ed25519 public key in the PEM file `path`."""
-    from cryptography.exceptions import UnsupportedAlgorithm
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    """The fingerprint of the signer pair in the public key file `path`, read by scope's strict parser and not checked
+    against the anchor, since this is what prints or pins it."""
+    from knight import scope
 
     try:
-        key = serialization.load_pem_public_key(path.read_bytes())
+        return fingerprint(scope.read_public_pair(path))
     except OSError as exc:
         raise AnchorError(f"cannot read {path}: {exc}") from exc
-    except (ValueError, TypeError, UnsupportedAlgorithm) as exc:
-        raise AnchorError(f"{path} is not an ed25519 public key: {exc}") from exc
-    if not isinstance(key, Ed25519PublicKey):
-        raise AnchorError(f"{path} is not an ed25519 public key")
-    return fingerprint(key)
+    except scope.ScopeError as exc:
+        raise AnchorError(str(exc)) from exc
 
 
 def certificate_hashes(path: Path) -> list[str]:

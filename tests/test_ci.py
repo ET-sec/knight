@@ -458,25 +458,48 @@ def test_ci_refuses_a_readable_private_key_on_the_runner(verified, home, docker,
 
 @needs_opa
 def test_ci_refuses_the_raw_bytes_of_a_second_key_the_anchor_pins(verified, home, docker, monkeypatch, tmp_path, capsys):
-    # The raw form is refused when it derives any key the anchor pins, as well as the one in --pub: a second operator's
-    # key, kept as its 32 raw bytes in the home, signs a scope the anchor accepts.
+    # The raw form is refused when it derives a key the anchor pins, as well as a half of the pair in --pub: a second
+    # operator's Ed25519 key, pinned by its sha256 fingerprint in an anchor written before the pair and kept as its 32
+    # raw bytes in the home. A pair-sha256 pin names no single half, so the raw seed of a half of another pair is found
+    # only as a half of the pair in --pub; a half alone signs no pair document.
+    from cryptography.hazmat.primitives import serialization as ser
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    scanning(docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    second = Ed25519PrivateKey.generate()
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), admin=False,
+                          operator_keys=(anchor.fingerprint_file(verified[2]), anchor.fingerprint(second.public_key())))
+    anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+    home.mkdir(parents=True, exist_ok=True)
+    raw = home / "second.bin"
+    raw.write_bytes(second.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()))
+    raw.chmod(0o600)
+    jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
+    assert ci(verified, jobs, out, "--fail-on", "critical") == 1
+    refused(capsys, docker, out, f"a private key this user can read: {raw}")
+
+
+@needs_opa
+def test_ci_and_its_dry_run_refuse_a_pub_file_that_is_not_a_signer_pair(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # Failing before the fix: readable_keys passed over a --pub file it could not parse as a pair, so the raw
+    # seed of a half of the operator's pair was never looked for and knight ci went on to the scope. Here --pub holds
+    # the pair's Ed25519 public key alone and the home holds that half's 32 raw bytes. Both refuse before the key
+    # check, naming the --pub file.
     from cryptography.hazmat.primitives import serialization as ser
 
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
-    (tmp_path / "second").mkdir()
-    second = _operator_key(tmp_path / "second" / "op2.key")
-    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), admin=False,
-                          operator_keys=(anchor.fingerprint_file(verified[2]), anchor.fingerprint_file(second.with_name("op2.key.pub"))))
-    anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+    pair = scope.private_pair(verified[1])
+    verified[2].write_bytes(pair.ed25519.public_key().public_bytes(ser.Encoding.PEM, ser.PublicFormat.SubjectPublicKeyInfo))
     home.mkdir(parents=True, exist_ok=True)
-    raw = home / "second.bin"
-    raw.write_bytes(ser.load_pem_private_key(second.read_bytes(), None).private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()))
+    raw = home / "half.bin"
+    raw.write_bytes(pair.ed25519.private_bytes_raw())
     raw.chmod(0o600)
-    second.unlink()
     jobs, out = write_jobs(tmp_path, ZAP), tmp_path / "knight.sarif"
-    assert ci(verified, jobs, out, "--fail-on", "critical") == 1
-    refused(capsys, docker, out, f"a private key this user can read: {raw}")
+    for extra in (("--fail-on", "critical"), ("--dry-run",)):
+        assert ci(verified, jobs, out, *extra) == 1
+        refused(capsys, docker, out, f"--pub {verified[2]} cannot be read as a signer pair")
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
@@ -493,12 +516,14 @@ def test_a_public_key_and_a_private_key_this_user_cannot_read_are_no_refusal(ver
 
 
 def _encodings(private):
-    """The operator's Ed25519 private key at `private` in every encoding a file on the runner could hold it, and an EC
-    key in the traditional OpenSSL form, each as the bytes a file would hold."""
+    """The operator's Ed25519 private key, the Ed25519 half of the pair at `private`, in every encoding a file on the
+    runner could hold it, the 32-byte seed of the pair's module lattice digital signature algorithm (ML-DSA) half,
+    and an elliptic curve (EC) key in the traditional OpenSSL form, each as the bytes a file would hold."""
     from cryptography.hazmat.primitives import serialization as ser
     from cryptography.hazmat.primitives.asymmetric import ec
 
-    key = ser.load_pem_private_key(private.read_bytes(), None)
+    pair = scope.private_pair(private)
+    key = pair.ed25519
     enc = ser.BestAvailableEncryption(b"a passphrase for the test")
     return {
         "pkcs8-pem": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()),
@@ -507,16 +532,19 @@ def _encodings(private):
         "pkcs8-der-encrypted": key.private_bytes(ser.Encoding.DER, ser.PrivateFormat.PKCS8, enc),
         "openssh": key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.OpenSSH, ser.NoEncryption()),
         "raw": key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()),
+        "mldsa-raw-seed": pair.mldsa65.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption()),
         "ec-traditional-pem": ec.generate_private_key(ec.SECP256R1()).private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption()),
     }
 
 
 @needs_opa
-@pytest.mark.parametrize("encoding", ["pkcs8-pem", "pkcs8-pem-encrypted", "pkcs8-der", "pkcs8-der-encrypted", "openssh", "raw",
+@pytest.mark.parametrize("encoding", ["pkcs8-pem", "pkcs8-pem-encrypted", "pkcs8-der", "pkcs8-der-encrypted", "openssh", "raw", "mldsa-raw-seed",
                                       "ec-traditional-pem"])
 def test_ci_refuses_a_private_key_in_any_encoding(verified, home, docker, monkeypatch, tmp_path, capsys, encoding):
     # Only the unencrypted PKCS #8 PEM header was looked for, so the same key kept encrypted, as
-    # OpenSSH writes it, as DER or as its 32 raw bytes, under any name beside the public key, passed.
+    # OpenSSH writes it, as DER or as its 32 raw bytes, under any name beside the public key, passed. Failed before for
+    # mldsa-raw-seed: a raw 32-byte file was tried as an Ed25519 key alone, so the seed of the
+    # pair's ML-DSA-65 half passed.
     scanning(docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
     held = _encodings(verified[1])[encoding]

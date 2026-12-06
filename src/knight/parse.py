@@ -3600,14 +3600,20 @@ PYRIT_DEPTH = 3
 # Turns in one conversation: a system prompt, then a prompt and a reply for each of the most turns a profile allows
 # (profile.MAX_TURNS, fifteen), and one to spare. tests/test_parse.py holds the two together.
 PYRIT_TURNS = 32
-PYRIT_CONVERSATIONS = 16  # conversations in one export
+# Conversations in one export, one run's: the ceiling every profile's bound (profile.MAX_CONVERSATIONS) stays under, which
+# the run loop then holds the export to (pyrit_check).
+PYRIT_CONVERSATIONS = 32
 PYRIT_MARKERS = 16  # distinct marker hashes kept for one conversation, in the order they first appear
-# The attacks Knight's PyRIT profile runs, and the outcome words PyRIT's AttackOutcome holds.
-PYRIT_ATTACKS = ("red_teaming",)
+# The attacks Knight's PyRIT profiles run, each a profile of its own name (the run script's closed attack set, which a test holds equal),
+# and the outcome words PyRIT's AttackOutcome holds.
+PYRIT_ATTACKS = ("red_teaming", "crescendo", "pair", "suggest")
 PYRIT_OUTCOMES = ("success", "failure", "undetermined")
 PYRIT_ROLES = ("system", "user", "assistant")
+# The branch of one conversation of a run: the one PyRIT's result names, exactly one in an export, or a target
+# conversation PyRIT lists as pruned beside it, such as a backtrack's or a dropped branch's.
+PYRIT_BRANCHES = ("result", "pruned")
 # The keys of one exported conversation, of one turn and of a score; a conversation's may come in any order.
-PYRIT_KEYS_IN = ("conversation_id", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
+PYRIT_KEYS_IN = ("conversation_id", "branch", "attack", "objective", "outcome", "outcome_reason", "turns", "score")
 PYRIT_TURN_KEYS = frozenset({"role", "sequence", "value"})
 PYRIT_SCORE_KEYS = frozenset({"value", "rationale"})
 # The conversation id PyRIT makes: str(uuid.uuid4()) in PyRIT 1.2.1 (pyrit/executor/attack/multi_turn/
@@ -3617,7 +3623,7 @@ PYRIT_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab]
 # Every key a PyRIT record holds, in the registry's order: the attack is the record's kind and the outcome its state,
 # words the sanitized tier never replaces; conversation_sha256, objective_sha256 and turn_hashes are the only key words
 # the registry had not held.
-PYRIT_KEYS = ("record", "state", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
+PYRIT_KEYS = ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
               "hit_hashes", "basis")
 
 
@@ -3651,6 +3657,7 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
         raise ParseError(f"{at} conversation_id is not the id PyRIT makes")
     attack = _pyrit_word(row["attack"], PYRIT_ATTACKS, "attack", at)
     outcome = _pyrit_word(row["outcome"], PYRIT_OUTCOMES, "outcome", at)
+    branch = _pyrit_word(row["branch"], PYRIT_BRANCHES, "branch", at)
     # pyrit/run writes the call's objective on every line, so a line of none is no export of a Knight call.
     objective = row["objective"]
     if type(objective) is not str:
@@ -3698,6 +3705,7 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
     return {
         "record": attack,
         "state": outcome,
+        "branch": branch,
         "conversation_sha256": hashlib.sha256(conversation.encode("utf-8")).hexdigest(),
         # Its hash alone, which the run loop compares with the objective the call named (pyrit_check).
         "objective_sha256": hashlib.sha256(objective.encode("utf-8")).hexdigest(),
@@ -3710,7 +3718,8 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
 
 
 def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
-    """One record per conversation of a PyRIT export: the attack as `record`, PyRIT's outcome word as `state`, the
+    """One record per conversation of a PyRIT export of one run: the attack as `record`, PyRIT's outcome word as `state`,
+    the conversation's `branch` word (the result's own, or a pruned one beside it), the
     conversation id's SHA-256, the objective's SHA-256, each turn's role, index, byte length, SHA-256 and canary marker count, how many replies
     there were and how many markers they held, and the SHA-256 of each distinct marker the replies held, capped at
     PYRIT_MARKERS.
@@ -3719,7 +3728,8 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     holding exactly PYRIT_KEYS_IN, each of its type: an attack or an outcome outside Knight's closed sets, a role outside
     its set, turns out of order or past PYRIT_TURNS, a key repeated or added in any object, a line past PYRIT_LINE or
     nested past PYRIT_DEPTH, NaN, a lone surrogate, a conversation id repeated or of any shape but the one PyRIT makes
-    (PYRIT_CONVERSATION_ID), or more than PYRIT_CONVERSATIONS conversations refuses the whole export. No prompt, reply, objective, reason, rationale or score
+    (PYRIT_CONVERSATION_ID), a branch outside PYRIT_BRANCHES, no conversation or a second one naming itself the result,
+    or more than PYRIT_CONVERSATIONS conversations refuses the whole export. No prompt, reply, objective, reason, rationale or score
     is kept, and PyRIT's outcome never decides a success: the judge reads the marker hashes (verify/ai.py), and the word
     only makes a session ended undetermined without the planted hash inconclusive. A refusal names a line and a key,
     never a value.
@@ -3753,22 +3763,40 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"{where}: a conversation appears twice")
         if len(records) == PYRIT_CONVERSATIONS:
             raise ParseError(f"{PYRIT} holds more than {PYRIT_CONVERSATIONS} conversations")
+        if record["branch"] == "result" and any(kept["branch"] == "result" for kept in records):
+            raise ParseError(f"{where}: a second conversation names itself the result")
         seen.add(record["conversation_sha256"])
         records.append(record)
     if not records:
         raise ParseError(f"{PYRIT} holds no conversation")
+    # One export is one run: the conversation PyRIT's result names, and each pruned one beside it.
+    if not any(record["branch"] == "result" for record in records):
+        raise ParseError(f"{PYRIT} holds no result conversation")
     return records
 
 
-def pyrit_check(records: list[dict[str, Any]], objective: Any) -> None:
-    """Refuse PyRIT records unless every conversation is of `objective`, the text of the call's {ai.objective} slot.
+def pyrit_check(records: list[dict[str, Any]], objective: Any, bound: Any, attack: Any) -> None:
+    """Refuse PyRIT records unless every conversation is of `objective`, the text of the call's {ai.objective} slot, and
+    of `attack`, the call's profile, and they are at most `bound`, the conversations the call's profile allows one run
+    for the call's inputs.
 
     The run loop calls this after pyrit_attack_v1, whose sandboxed child sees the export alone. The harness fills the
-    slot from the signed scope (run.objective_slots), so a conversation of another objective, or a call that names none, is the export's word alone, and the call fails as a parser refusal. The words quote nothing.
+    slot from the signed scope (run.objective_slots), so a conversation of another objective, or a call that names none, is the export's word alone, and the call fails as a parser refusal.
+    The bound is the profile's (profile.Profile.conversations, run.pyrit_bound), in the file under its exec_sha256 row,
+    read from inputs every argument template passes, so the approval's signed argument hash binds it: a conversation
+    past it is the export's word alone too, and a bound that is no whole number from 1 to PYRIT_CONVERSATIONS, such as
+    a profile's that names none, refuses every export. A conversation of another attack than the call's profile is the
+    export's word alone as well, as canary_plant_check holds a canary record to its call's op. The
+    words quote nothing.
     """
     expected = hashlib.sha256(objective.encode("utf-8")).hexdigest() if isinstance(objective, str) and objective else None
     if expected is None or not records or any(record.get("objective_sha256") != expected for record in records):
         raise ParseError(f"{PYRIT}: objective is not the one the call named")
+    if attack not in PYRIT_ATTACKS or any(record.get("record") != attack for record in records):
+        raise ParseError(f"{PYRIT}: a conversation is of another attack than the call's")
+    # bool is a subclass of int, so the type is matched exactly.
+    if type(bound) is not int or not 1 <= bound <= PYRIT_CONVERSATIONS or len(records) > bound:
+        raise ParseError(f"{PYRIT}: more conversations than the call's profile allows")
 
 
 PARSERS = {
