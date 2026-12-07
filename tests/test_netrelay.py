@@ -9,6 +9,7 @@ loopback, and the relay is given a loopback target only in-process, past the app
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from pathlib import Path
 import pytest
 
 import childenv
-from knight import netrelay
+from knight import addresses, netrelay
 
 ROOT = Path(__file__).resolve().parent.parent
 PROFILE = ROOT / "vm" / "sandbox-netrelay.sb"
@@ -157,6 +158,67 @@ def test_the_approval_refuses_a_port_that_is_not_one_whole_tcp_port(port: object
         netrelay.approved(GLOBAL, port)
 
 
+def test_the_approval_refuses_each_of_this_machines_own_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The relay runs on the Mac outside the virtual machine, so an approved address that is
+    # one of this machine's own would carry guest traffic to the Mac's own services. Refused in the relay itself.
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset({ipaddress.IPv4Address("198.51.100.20")}))
+    monkeypatch.setattr(netrelay, "default_gateways", lambda: frozenset())
+    with pytest.raises(netrelay.RelayError, match="this machine's own address"):
+        netrelay.approved("198.51.100.20", 22)
+    assert netrelay.approved(GLOBAL, 443) == (GLOBAL, 443)
+
+
+def test_the_approval_refuses_a_default_gateway_where_it_can_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset())
+    monkeypatch.setattr(netrelay, "default_gateways", lambda: frozenset({ipaddress.IPv4Address("198.51.100.1")}))
+    with pytest.raises(netrelay.RelayError, match="default gateway"):
+        netrelay.approved("198.51.100.1", 80)
+
+
+def test_the_approval_refuses_when_this_machines_own_addresses_cannot_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unread() -> frozenset[ipaddress.IPv4Address]:
+        raise netrelay.RelayError("cannot read this machine's own addresses: no")
+
+    monkeypatch.setattr(netrelay, "own_addresses", unread)
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's own addresses"):
+        netrelay.approved(GLOBAL, 443)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the host with ip, as authorize.host_networks does on Linux")
+def test_the_relays_own_read_finds_every_global_ipv4_address_the_host_reports() -> None:
+    # The relay reads the interfaces with getifaddrs in its own process, since its profile starts no process; the
+    # harness reads them with ip. Every IPv4 address the harness calls this machine's own, the relay finds too.
+    from knight import authorize
+
+    harness = {n.network.network_address for n in authorize.host_networks() if n.kind == "address" and n.network.version == 4}
+    found = netrelay.own_addresses()
+    assert harness and harness <= found
+    assert ipaddress.IPv4Address("127.0.0.1") in found
+
+
+def test_the_default_gateway_is_read_from_the_kernels_route_table_on_linux() -> None:
+    table = (
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+        "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+        "eth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+        "wg0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\n"
+        "eth1\t00000000\t0101A8C0\t0001\t0\t0\t200\t00000000\t0\t0\t0\n"
+    )
+    # A default route with the gateway flag names its gateway; one with no gateway flag (a link route) names none.
+    assert netrelay.proc_route_gateways(table) == frozenset({ipaddress.IPv4Address("10.0.0.1")})
+
+
+def test_the_approval_of_the_command_line_refuses_this_machines_own_address(home: Path) -> None:
+    own = next((str(a) for a in netrelay.own_addresses() if not a.is_loopback and not a.is_link_local
+                and addresses.never_kind(a) is None and a not in netrelay.LIMA_NETWORK), None)
+    if own is None:
+        pytest.skip("this host has no IPv4 address of its own outside loopback")
+    proc = _start(home, own, "22", "--listen-port", "0")
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == netrelay.EXIT_REFUSED
+    assert "this machine's own address" in json.loads(out.splitlines()[0])["reason"]
+
+
 def test_the_approval_gives_the_one_spelling_of_a_global_ipv4_address_and_its_port() -> None:
     assert netrelay.approved(GLOBAL, 443) == (GLOBAL, 443)
     assert netrelay.approved("10.20.30.40", 8443) == ("10.20.30.40", 8443)
@@ -267,6 +329,19 @@ def test_the_command_line_closes_on_sigterm(home: Path) -> None:
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 0
     assert json.loads(out.splitlines()[-1])["event"] == "closed"
+    assert _free(port)
+
+
+def test_the_command_line_closes_on_sigterm_while_its_run_loop_still_holds_the_pipe(home: Path) -> None:
+    # A halt signals a relay whose run loop still lives, so its input stays open and the
+    # watcher thread is still blocked reading it when the main thread ends. The relay ends cleanly all the same.
+    proc = _start(home, GLOBAL, "443", "--listen-port", "0")
+    port = int(_ready(proc)["port"])  # type: ignore[call-overload]
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=30) == 0
+    assert proc.stdout is not None and proc.stdin is not None
+    assert json.loads(proc.stdout.read().splitlines()[-1])["event"] == "closed"
+    proc.stdin.close()
     assert _free(port)
 
 

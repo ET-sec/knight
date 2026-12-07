@@ -29,8 +29,10 @@ names no --listen-port: it is for the tests, which may not hold the fixed port.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import ipaddress
 import json
+import os
 import signal
 import socket
 import sys
@@ -66,8 +68,12 @@ def approved(address: object, port: object) -> tuple[str, int]:
     The address is exactly one literal by the guard's own rule (guard.one_literal: no name, prefix, list, range, zone
     or mapped form). It must be IPv4, because the turn sends it to Lima's host alias, which is IPv4. It must not be in
     Lima's user-mode network, and run.literal_refusal must pass it with no daemon to ask: no loopback and nothing on
-    the never-connect list. The run loop asks the daemon's own networks before it starts the relay. The port is one
-    whole number from 1 to 65535, never text, a bool or a float.
+    the never-connect list. Last, read here in the relay itself (read 9f7f7c3b, medium 1), it must not be one of this
+    machine's own addresses (own_addresses) or a default gateway where one can be read (default_gateways): the relay
+    dials from the Mac, outside the virtual machine, so either would carry guest traffic to the Mac's own services or
+    its router. An own address that cannot be read refuses. The run loop asks the daemon's own networks and the prefixes
+    this machine is on before it starts the relay. The port is one whole number from 1 to 65535, never text, a bool or
+    a float.
     """
     if type(port) is not int or not 1 <= port <= 65535:
         raise RelayError(f"the relay dials one TCP port, a whole number from 1 to 65535, and {port!r} is not one")
@@ -86,7 +92,99 @@ def approved(address: object, port: object) -> tuple[str, int]:
     refused = run.literal_refusal(canonical, canonical)
     if refused:
         raise RelayError(refused)
+    if ip in own_addresses():
+        raise RelayError(f"{canonical!r} is this machine's own address; the relay dials from the Mac, so it would reach this machine's own services, and Knight does not connect to it")
+    if ip in default_gateways():
+        raise RelayError(f"{canonical!r} is this machine's default gateway, its router, which no target off the lab can be")
     return canonical, port
+
+
+class _IfAddrs(ctypes.Structure):
+    """The head of libc's struct ifaddrs: the fields every platform puts first, read only through libc's own list."""
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.c_void_p),
+]
+
+
+def own_addresses() -> frozenset[ipaddress.IPv4Address]:
+    """Every IPv4 address on this machine's interfaces, loopback included, read with getifaddrs in this process.
+
+    In this process and with no command, since the relay's profile starts no process (authorize.host_networks runs
+    ifconfig or ip). getifaddrs reads the kernel's interface list (sysctl on macOS, netlink on Linux) and allocates
+    the list itself; this reads each entry's address family (one byte after the length byte on macOS and the other
+    BSDs, a native short on Linux) and, for IPv4, the four address bytes that follow the port. A failed read is a
+    RelayError, so approved() refuses rather than passing an address it could not judge.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    getifaddrs = libc.getifaddrs
+    getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+    getifaddrs.restype = ctypes.c_int
+    freeifaddrs = libc.freeifaddrs
+    freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+    freeifaddrs.restype = None
+    head = ctypes.POINTER(_IfAddrs)()
+    if getifaddrs(ctypes.byref(head)) != 0:
+        raise RelayError(f"cannot read this machine's own addresses: getifaddrs: {os.strerror(ctypes.get_errno())}")
+    found: set[ipaddress.IPv4Address] = set()
+    try:
+        node = head
+        while node:
+            sockaddr = node.contents.ifa_addr
+            if sockaddr:
+                raw = ctypes.string_at(sockaddr, 8)
+                family = raw[1] if sys.platform == "darwin" else int.from_bytes(raw[:2], sys.byteorder)
+                if family == socket.AF_INET:
+                    found.add(ipaddress.IPv4Address(raw[4:8]))
+            node = node.contents.ifa_next
+    finally:
+        freeifaddrs(head)
+    return frozenset(found)
+
+
+ROUTE_TABLE = "/proc/net/route"
+RTF_GATEWAY = 0x2
+
+
+def proc_route_gateways(text: str) -> frozenset[ipaddress.IPv4Address]:
+    """The gateways of the default routes in Linux's /proc/net/route text: destination 0.0.0.0 with the gateway flag.
+
+    Each field is hexadecimal, an address in the kernel's byte order (little endian on every host Knight runs on).
+    """
+    found: set[ipaddress.IPv4Address] = set()
+    for line in text.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        try:
+            destination, gateway, flags = int(fields[1], 16), int(fields[2], 16), int(fields[3], 16)
+        except ValueError:
+            continue
+        if destination == 0 and flags & RTF_GATEWAY and gateway:
+            found.add(ipaddress.IPv4Address(gateway.to_bytes(4, "little")))
+    return frozenset(found)
+
+
+def default_gateways() -> frozenset[ipaddress.IPv4Address]:
+    """This machine's IPv4 default gateways where they can be read in this process with no command; empty otherwise.
+
+    On Linux from /proc/net/route. On macOS the route table is read only through routing messages (sysctl
+    NET_RT_DUMP), which this version does not parse: there the gateway is left to the run loop, which refuses every
+    address on a prefix this machine is on unless the scope names it (authorize.own_networks), and it is a check
+    for the Mac before pull request 13's run loop commit. A table that cannot be read gives no gateway, never a
+    refusal of every call: the own addresses above are the check that must read.
+    """
+    if sys.platform != "linux":
+        return frozenset()
+    try:
+        with open(ROUTE_TABLE, encoding="ascii", errors="replace") as table:
+            return proc_route_gateways(table.read())
+    except OSError:
+        return frozenset()
 
 
 def dial(address: str, port: int) -> socket.socket:
