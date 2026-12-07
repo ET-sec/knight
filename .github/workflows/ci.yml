@@ -329,6 +329,7 @@ jobs:
           tests/test_livemods.py
           tests/test_make_metrics.py
           tests/test_mcp_fuzz_surface.py
+          tests/test_netrelay.py
           tests/test_notes.py
           tests/test_nuclei_idle.py
           tests/test_oast.py

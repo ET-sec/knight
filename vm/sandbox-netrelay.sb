@@ -1,0 +1,22 @@
+(version 1)
+; knight's net relay (src/knight/netrelay.py), one per off-lab knight-net call.
+; The relay runs under this profile of its own. Deny by default; outbound TCP to the call's
+; approved port only, given as the PORT parameter (the sandbox cannot name an address, only * or localhost, so the
+; address limit is the relay's own); its one loopback listener on 60023 (netrelay.RELAY_PORT); no file writes; no
+; process start beyond sandbox-exec's own exec of the one Python named by the PYTHON parameter.
+; Checked on a Mac: that a parameter may stand in a network rule, and
+; which reads Python needs under (deny default). A rule this profile cannot state is a stop and ask, never a wider one.
+(deny default)
+(allow process-exec (literal (param "PYTHON")))
+(deny process-fork)
+; Python reads its own files and Knight's source; nothing here writes.
+(allow file-read*)
+(deny file-write*)
+(allow sysctl-read)
+; The relay's own SIGTERM from the run loop or halt.
+(allow signal (target self))
+; The one listener: Lima's host agent dials it on the guest's behalf (knight-net's run profile opens this port alone).
+(allow network-bind (local tcp "localhost:60023"))
+(allow network-inbound (local tcp "localhost:60023"))
+; The one road out: TCP to the approved port, on whatever address the relay itself was approved for.
+(allow network-outbound (remote tcp (string-append "*:" (param "PORT"))))
