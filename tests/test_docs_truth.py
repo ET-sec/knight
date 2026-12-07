@@ -2387,8 +2387,10 @@ def test_ai_md_states_the_class_of_each_garak_profile_and_that_neither_is_on_the
     page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
     status = page.split("\n", 3)[2]
     for phrase in ("Built since M5 pull request 3: garak's `harmful-content` profile", "`tests/live/test_m5_harmful_exit.py`",
-                   "Still design: PyRIT's `crescendo` and `tap` attacks, Playwright, and garak's `adaptive` profile"):
+                   "Still design: Playwright and garak's `adaptive` profile"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
+    # Crescendo is built and tap is no attack of the closed list, so neither is called design.
+    assert "`crescendo` and `tap` attacks" not in status and "`tap`" not in status, status
     # The harmful exit test is in lab-3 (AGENTS ground rule 5); it passed there on 2026-12-03.
     harmful = status.split("`tests/live/test_m5_harmful_exit.py`", 1)[1].split("The PyRIT exit test", 1)[0]
     assert "It has passed in CI." in harmful and "not yet run" not in harmful
@@ -2637,3 +2639,212 @@ def test_the_campaign_loop_decision_record_is_indexed_and_says_what_was_decided(
     status = next(line for line in text.splitlines() if line.startswith("Status: "))
     assert "Partly built" in status and "`knight campaign start` (point 1), which writes the loop's entries and runs turns" in status and "until a stop stands" in status and "the verify step after a run" in status and "Resume and status are the commits that follow" in status and "Design only" not in status
     assert "the two goal checks beside it (point 6)" in status
+
+
+def test_web_md_says_the_paths_and_names_an_api_definition_names_reach_the_report():
+    # web.md said nothing of the definition's text reaches the run record but its hash
+    # and size, though the paths and parameter names it names are sent as named, come back in ZAP's alert as uri and
+    # param, and zap_json_v1 keeps both in the record and the finding's location. Failed before the sentence was reworded.
+    import inspect
+
+    from knight import parse
+
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    [records] = [line for line in web.splitlines() if line.startswith("What it records. ZAP's report, read by `zap_json_v1`")]
+    assert "Nothing of the definition's text reaches the run record" not in records
+    for phrase in ("The reader and the summary line quote nothing of the definition",
+                   "the paths and parameter names it names are sent, so they appear in ZAP's report and in finding locations "
+                   "as any scanned path does"):
+        assert phrase in records, phrase
+    source = inspect.getsource(parse)
+    assert '**_zap_location(inst.get("uri"), at)' in source and '"param": _zap_text(inst.get("param"), "param", at)' in source
+
+
+def test_scope_md_describes_the_accounts_block_and_its_never_stored_list():
+    """docs/scope.md has one section on the `accounts` block, which the gate reads, so its
+    row leaves the planned fields. The section names the fields, the typed sign-in step with its dotted bearer path,
+    the handle, the sealed password and the secret rule as records.check_key holds it, the id and role patterns as the
+    schema holds them, the account's target, the top-level `account` field, the signed approval that binds the
+    account, and what Knight never stores."""
+    import json
+
+    from knight import records
+
+    scope_md = (ROOT / "docs" / "scope.md").read_text()
+    gate_table = scope_md.split("## Fields the gate reads today", 1)[1].split("\n### ", 1)[0]
+    planned = scope_md.split("## Planned fields", 1)[1].split("\n## ", 1)[0]
+    assert "| `accounts` |" in gate_table
+    assert "| `accounts` |" not in planned
+    section = " ".join(scope_md.split("\n### Test accounts\n", 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0].split())
+    for field in ("`id`", "`target`", "`role`", "`credential_ref`", "`signin`", "`kind`", "`path`", "`username_field`",
+                  "`password_field`", "`session`", "`check_path`", "`cookie`", "`bearer`", "`port`"):
+        assert field in section, field
+    assert "dotted path" in section and "`authentication.token`" in section and "at most four" in section
+    assert "handle" in section and "`acct-`" in section and "`knight account key add`" in section
+    assert "sealed" in section and "shown nowhere" in section
+    assert "`<user name>:<password>`" in section
+    assert "printable ASCII" in section and "0x21 to 0x7E" in section
+    assert f"{records.TOOL_KEY_MIN} to {records.TOOL_KEY_MAX} bytes" in section
+    assert "nine" in section
+    for byte in records.TOOL_KEY_REFUSED.decode("ascii"):
+        assert f"`{byte}`" in section, byte
+    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text())
+    entry = schema["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]
+    assert entry["id"]["pattern"] == "^[a-z0-9_-]{1,64}$" and "1 to 64 characters" in section
+    # The pattern stays the gate's, and a second pattern beside it refuses the source prefix.
+    assert entry["id"]["allOf"] == [{"pattern": "^(?!acct-)[a-z0-9_-]{1,64}$"}]
+    assert "does not begin with `acct-`" in section and "begins with acct-" in entry["id"]["description"]
+    assert entry["role"]["pattern"] == "^[a-z][a-z0-9_-]{0,31}$" and "a letter, then up to 31 characters" in section
+    assert "one of the scope's `targets`" in section
+    assert "top-level `account` field" in section
+    assert "signed approval" in section and "`credential_use`" in section and "binds the account" in section
+    never = section.split("Knight never stores", 1)[1]
+    for item in ("the password", "encoding", "the session"):
+        assert item in never, item
+    for kept in ("account id", "key id", "`credential_key_id`", "`session_sha256`", "SHA-256"):
+        assert kept in never, kept
+    # A password's form, its handle and the account it belongs to. The chain entry keeps the account id and the key
+    # id, and the sealed run record alone keeps the session's hash and the check body's. The secret's form.
+    # The sign-in step's port. Each failed before: the chain kept the session's hash, the form was a sentence
+    # with no floor, and the step had no port.
+    chain = never.split("audit chain entry keeps", 1)[1].split(". ", 1)[0]
+    assert "`credential_key_id`" in chain and "`account`" in chain and "`session_sha256`" not in chain
+    record = never.split("sealed run record keeps", 1)[1].split(". ", 1)[0]
+    assert "`session_sha256`" in record and "`check_body_sha256`" in record
+    # The chain's evidence and record hashes each cover a random nonce, and the sealed files keep the
+    # session's and the check body's hashes. Failed before: the paragraph said the chain held no hash a guess could meet.
+    assert "holds no hash a guess" not in never and "nonce of 32 random bytes" in never
+    assert "SHA-256 of the call's evidence" in never and "still hold `session_sha256` and `check_body_sha256`" in never
+    password = section.split("**The password.**", 1)[1].split("**", 1)[0]
+    for phrase in ("first colon", "8 bytes", "no colon", "empty user name", "fixed reason"):
+        assert phrase in password, phrase
+    step = section.split("**The sign-in step.**", 1)[1].split("**", 1)[0]
+    assert "`port`" in step and "1 to 65535" in step and "before the gate" in step
+    assert "      port: 3000" in scope_md.split("\n### Test accounts\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_web_md_names_the_signin_profile_and_no_longer_says_vault_handles():
+    """The web page's safety note and the architecture page say the test account's password
+    is sealed in the engagement's key store, not a vault handle, and the replay section says the proposed `signin` tool
+    and its `account` profile exist, need a signed approval and a promotion by docs/maintenance.md before they run,
+    and record the session by its hash alone."""
+    web = (ROOT / "docs" / "tools" / "web.md").read_text()
+    architecture = (ROOT / "docs" / "architecture.md").read_text()
+    assert "vault handles" not in web
+    assert "credentials come from vault handles" not in architecture
+    [note] = [line for line in web.splitlines() if line.startswith("- **Test accounts only.**")]
+    assert "sealed" in note and "key store" in note and "`knight account key add`" in note
+    [line] = [line for line in architecture.splitlines() if "test account in the scope's `accounts:` block" in line]
+    assert "sealed" in line and "key store" in line
+    replay = " ".join(web.split("\n### Free verification: replay\n", 1)[1].split("\n### ", 1)[0].split())
+    signin = replay.split("**Signing in as a test account.**", 1)[1].split("**", 1)[0]
+    for phrase in ("`signin`", "`account`", "[profiles/web/signin.account.yaml](../../profiles/web/signin.account.yaml)",
+                   "`proposed`", "so the gate refuses it", "signed approval", "`credential_use`",
+                   "[maintenance.md](../maintenance.md#attaching-a-tool)", "`current`", "`session_sha256`",
+                   "SHA-256", "`signin_v1`", "[scope.md](../scope.md#test-accounts)"):
+        assert phrase in signin, phrase
+    assert "never" in signin and "by its hash" in signin
+    # The check's refusal is a word of its own, and the hash is in the sealed run
+    # record alone. Failed before: the page put the hash in the chain entry too and named no check_refused.
+    assert "`check_refused`" in signin and "sealed run record alone" in signin
+    assert "in the call's audit chain entry beside" not in signin
+
+
+def test_decision_0043_notes_the_signin_reuse_and_keeps_its_pinned_phrases():
+    """Decision 0043 gains one note of 2026-12-01, last in its notes, saying a third profile
+    takes a lab test account's sealed password on the standard input frame, the password is never spent and the broker
+    is unchanged. The pinned phrases and the earlier notes stay as they were."""
+    adr = (ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text()
+    assert adr.startswith("# 0043: ")
+    notes = [line for line in adr.split("## Notes", 1)[1].splitlines() if line.startswith("- Note, ")]
+    assert [n.split(":", 1)[0] for n in notes] == ["- Note, 2026-11-23", "- Note, 2026-11-24", "- Note, 2026-11-27",
+                                                   "- Note, 2026-11-30", "- Note, 2026-12-01"]
+    note = notes[-1]
+    for phrase in ("`profiles/web/signin.account.yaml`", "third", "a third profile takes its secret", "`accounts.PROFILES`",
+                   "`toolkey.PROFILES`", "sealed password", "standard input", "never spent", "reusable",
+                   "The broker is unchanged", "`knight account key add`", "the earlier notes were accurate on their dates"):
+        assert phrase in note, phrase
+    assert adr.count("- Note, 2026-11-23:") == 1
+    assert "`profiles/mcp/mcp-call.call_token.yaml`" in notes[0]
+    assert "writes its standard output and standard error past no scrub" in " ".join(adr.split())
+
+
+def test_the_sign_in_docs_say_the_password_opens_after_the_gate_and_reaches_the_tool_after_the_start_entry() -> None:
+    """The run loop opens a test account's sealed password once the gate has allowed the call
+    (run.open_password, before the commit) and writes it as the tool's frame only after the start entry. A first draft
+    of the docs said the file opened after the start entry, which the code does not do."""
+    scope_md = " ".join((ROOT / "docs" / "scope.md").read_text().split())
+    web_md = " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
+    assert "opens the sealed file only once the gate has allowed the call" in scope_md
+    assert "only after the call's start entry is written" in scope_md
+    assert "opens the account's sealed `<user name>:<password>` once the gate has allowed the call" in web_md
+    assert "after the call's start entry is written" in web_md
+    for doc in (scope_md, web_md):
+        assert "opens the sealed file only after the call's start entry" not in doc
+        assert "once the call's start entry is written and writes it" not in doc
+
+
+def test_the_loop_steers_pyrit_decision_record_is_indexed_and_says_what_was_decided():
+    """The record that the campaign loop steers PyRIT through a planning rule over a menu the operator signs.
+    One file, a status line, the five sections the campaign loop's record has, the ten numbered decisions of the plan
+    (the rule and its rule set, the signed menu, consent by standing approvals, typed facts, the order and its two
+    properties, one run per plan, the plant and the remove behind a signature, what the loop gains, the reader's one
+    boolean, the proof that does not move), the roads not taken, and one row in the index. The number is the owner's
+    to give, so the file is found by its name and the row by its link. Failed before: no such record or row."""
+    folder = ROOT / "docs" / "decisions"
+    found = sorted(folder.glob("*-loop-steers-pyrit.md"))
+    assert len(found) == 1, found
+    record = found[0]
+    number = record.name.removesuffix("-loop-steers-pyrit.md")
+    text = record.read_text()
+    assert re.match(r"# `?" + re.escape(number) + r"`?: \S", text), text.splitlines()[0]
+    assert re.search(r"(?m)^Status: proposed, 2026-12-04", text)
+    status = next(line for line in text.splitlines() if line.startswith("Status: "))
+    assert "Design only: nothing of it is built yet" in status and "The record's number is the owner's to give" in status, status
+    sections = {name: body for name, body in (part.split("\n", 1) for part in text.split("\n## ")[1:])}
+    assert list(sections) == ["Context", "Decision", "Editions", "Alternatives considered", "Consequences"], list(sections)
+    context = " ".join(sections["Context"].split())
+    for phrase in ("sets the aim: the loop chooses", "every run a signed and gated call", "could plan a PyRIT run and never start one"):
+        assert phrase in context, f"the Context section does not say {phrase!r}"
+    assert re.findall(r"(?m)^(\d+)\. \*\*", sections["Decision"]) == [str(n) for n in range(1, 11)]
+    decision = " ".join(sections["Decision"].split())
+    for phrase in (
+        "`ai.pyrit-steer`", "`ai-2`", "ai-1's rules, then this one", "no model", "`campaign.steer`", "`reader: false`",
+        "owner's record", "`standing`", "`standing_approvals`", "`autonomous`", "`allow_never_auto`", "`ask` only",
+        "No gate rule changes", "typed facts only", "`planted`", "marker hash", "Inside the menu", "Coverage floor",
+        "A target can reorder the menu, and it can stop a pair after one run by returning a canary-shaped marker",
+        "that run spends no try", "notes it for the operator", "never plain `rules_exhausted`",
+        "the one way a pair goes without its first try", "One PyRIT run per plan", "`awaiting_signature`",
+        "two signing stops", "`limits.model_calls_max`", "plants in place", "`knight read <engagement> --call ID`",
+        "`[model_pipe]`", "pinned by digest", "A hosted provider is refused", "no tools, no memory",
+        "one fresh request", "`refusal`", "`unclear`", "No retry", "written nowhere", "at most 16 replies",
+        "whole numbers only", "measured as its own arm", "a hit is the planted canary's hash in a target reply",
+        "never make a hit", "`knight verify --ai`", "which a person starts",
+    ):
+        assert phrase in decision, f"the Decision section does not say {phrase!r}"
+    # Since a run whose marker is not the plant's stops its pair, a target can shrink the menu; the record says how.
+    assert "cannot shrink" not in text, "the record still says a target cannot shrink the menu"
+    assert re.findall(r"(?m)^\*\*(.+?)\*\*", sections["Alternatives considered"]) == [
+        "Pre-signed exact calls with use counts.",
+        "The loop stays at `ask` and a person signs a batch every turn.",
+        "The operator plants the canary by hand.",
+        "Lifting `data_change` for the canary in a loop's scope.",
+        "The reader as its own later change.",
+        "A verdict inside the loop.",
+        "The rule added to `ai-1`.",
+    ]
+    for mode in ("| Solo (", "| Team (design only, not built) |", "| Enterprise (design only, not built) |"):
+        assert mode in sections["Editions"], mode
+    consequences = " ".join(sections["Consequences"].split())
+    for phrase in ("`steer` menu inside the `campaign` block", "keeps working",
+                   "the first unattended exploit class work a loop can start", "a model reads what a target wrote",
+                   "reorder the menu", "it can stop a pair after one run", "the pair is noted for the operator",
+                   "the loop ends `exhausted_with_gaps`", "stays in place", "a lab number"):
+        assert phrase in consequences, f"the Consequences section does not say {phrase!r}"
+    index = (folder / "README.md").read_text()
+    rows = [line for line in index.splitlines() if f"]({record.name}) |" in line]
+    assert len(rows) == 1 and rows[0].startswith("| [") and rows[0].endswith("| Proposed, design only |"), rows
+    # The row sits right after the campaign loop's row.
+    lines = index.splitlines()
+    campaign = next(n for n, line in enumerate(lines) if "-campaign-loop.md) |" in line)
+    assert lines[campaign + 1] == rows[0]

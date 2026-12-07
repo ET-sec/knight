@@ -21,10 +21,10 @@ will make those images from a Dockerfile that only copies files the folder
 hash covers onto a base already on the daemon, so the build has nothing to
 run and nothing to fetch.
 
-The folders in WRAPPED, naabu and nmap, carry the in-image wrapper: their
-hash covers the wrapper tree under wrapper/ beside the folder's own files,
-and `stage_wrapper` copies that tree into the build context, so an edit to
-the wrapper gives both images a new tag. `bake` copies the folder alone and
+The folders in WRAPPED, naabu, nmap and zap-active, carry the
+in-image wrapper: their hash covers the wrapper tree under wrapper/ beside
+the folder's own files, and `stage_wrapper` copies that tree into the build
+context, so an edit to the wrapper gives each of those images a new tag. `bake` copies the folder alone and
 stages no wrapper tree. The folders in STAGED take single files from other
 folders the same way: zap-active's hash covers zap/harden.py as its own
 harden.py, and `stage_wrapper` copies the file into its build context, so one
@@ -69,7 +69,9 @@ FOLDER = re.compile(r"[a-z0-9_-]+")
 # hashed into each one's folder hash as paths under wrapper/, and staged into each one's build context there
 # (`stage_wrapper`), so a wrapper edit moves the tag and `build:<folder>@<hash>`. Every other folder hashes and builds
 # from its own files alone.
-WRAPPED = ("naabu", "nmap")
+# zap-active joined for ZAP's API scan, zap.api, the one profile of that image that declares an output manifest;
+# its active scan declares none and still runs unwrapped.
+WRAPPED = ("naabu", "nmap", "zap-active")
 # The wrapper tree's folder in the repository, and its path in a build context.
 WRAPPER_TREE = "wrapper"
 # The build folders whose image takes files held in another folder: each row is (the file's name in the build

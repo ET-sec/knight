@@ -1290,11 +1290,14 @@ def test_a_checker_that_cannot_be_run_is_said(exported, monkeypatch):
 
 
 def test_ssh_keygen_missing_failing_to_start_or_silent_is_said(monkeypatch):
+    # false is /bin/false on Linux and /usr/bin/false on macOS (the macOS triage of main 04694f2e, row 10).
+    false = shutil.which("false")
+    assert false is not None
     monkeypatch.setattr(shutil, "which", lambda name: None)
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"") == "ssh-keygen is not on PATH"
     monkeypatch.setattr(shutil, "which", lambda name: "/nonexistent/ssh-keygen")
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"").startswith("ssh-keygen could not be run: ")
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/false")
+    monkeypatch.setattr(shutil, "which", lambda name: false)
     assert bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"") == "ssh-keygen exited 1"
 
 

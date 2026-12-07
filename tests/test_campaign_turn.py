@@ -10,8 +10,11 @@ import os
 import signal
 from datetime import UTC, datetime, timedelta
 
+import pairfix
 import pytest
-from test_decision import home, keys, signed  # noqa: F401 - fixtures, and the helper that signs a lab scope
+import yaml
+from test_decision import EXAMPLE, home, keys, signed  # noqa: F401 - fixtures, and the helper that signs a lab scope
+from test_scope import AI_ENDPOINT, CANARY, OBJECTIVE
 
 from knight import audit, campaign, cli, close, decision, dispatch, keystore, paths, reconcile, records, scope
 
@@ -342,8 +345,9 @@ def test_an_estimate_the_supervisor_cannot_read_by_its_numbers_reserves_and_runs
 def test_the_estimate_of_every_candidate_gives_the_jobs_of_the_eligible_ranks_each_once():
     job = {"requests": 3, "requests_bound": "at_most", "timeout_seconds": 120}
     every = json.dumps({"plan_sha256": PLAN_SHA, "jobs": [{"rank": r, **job} for r in (1, 2, 3)]}).encode()
-    assert campaign.estimate_jobs(every, PLAN_SHA, [1, 3]) == {1: (3, True, 120), 3: (3, True, 120)}
-    assert campaign.estimate_jobs(every, PLAN_SHA, [1, 2, 3]) == {r: (3, True, 120) for r in (1, 2, 3)}
+    # The fourth figure is the job's model calls at most, 0 for a job with no model pipe.
+    assert campaign.estimate_jobs(every, PLAN_SHA, [1, 3]) == {1: (3, True, 120, 0), 3: (3, True, 120, 0)}
+    assert campaign.estimate_jobs(every, PLAN_SHA, [1, 2, 3]) == {r: (3, True, 120, 0) for r in (1, 2, 3)}
     # A rank the estimate does not hold, a rank twice and a job that cannot be read are refused, the waiting one's too.
     assert campaign.estimate_jobs(every, PLAN_SHA, [1, 4]) is None
     twice = json.dumps({"plan_sha256": PLAN_SHA, "jobs": [{"rank": r, **job} for r in (1, 2, 2, 3)]}).encode()
@@ -359,7 +363,7 @@ def test_an_estimate_with_a_timeout_below_the_floor_is_refused():
     job = {"requests": 3, "requests_bound": "at_most"}
     for timeout, read in ((floor, True), (floor - 1, False), (1, False)):
         out = json.dumps({"plan_sha256": PLAN_SHA, "jobs": [{"rank": 1, **job, "timeout_seconds": timeout}]}).encode()
-        assert (campaign.estimate_jobs(out, PLAN_SHA, [1]) == {1: (3, True, timeout)}) is read, timeout
+        assert (campaign.estimate_jobs(out, PLAN_SHA, [1]) == {1: (3, True, timeout, 0)}) is read, timeout
 
 
 def test_the_timeout_floor_is_the_shortest_timeout_of_the_shipped_profiles():
@@ -960,7 +964,7 @@ def test_an_estimate_that_is_no_object_of_jobs_is_read_as_none():
 def test_an_estimate_for_another_plan_is_refused():
     # The same jobs, each read by its numbers, give sizes only under the hash of the plan they were made for.
     jobs = [{"rank": r, "requests": 2, "requests_bound": "at_most", "timeout_seconds": TIMEOUT} for r in (1, 2)]
-    assert campaign.estimate_jobs(json.dumps({"plan_sha256": PLAN_SHA, "jobs": jobs}).encode(), PLAN_SHA, [1, 2]) == {1: (2, True, TIMEOUT), 2: (2, True, TIMEOUT)}
+    assert campaign.estimate_jobs(json.dumps({"plan_sha256": PLAN_SHA, "jobs": jobs}).encode(), PLAN_SHA, [1, 2]) == {1: (2, True, TIMEOUT, 0), 2: (2, True, TIMEOUT, 0)}
     for other in ({"plan_sha256": "ef" * 32}, {"plan_sha256": PLAN_SHA.upper()}, {"plan_sha256": None}, {}):
         assert campaign.estimate_jobs(json.dumps({**other, "jobs": jobs}).encode(), PLAN_SHA, [1, 2]) is None, other
 
@@ -1141,3 +1145,189 @@ def test_a_dead_loop_that_wrote_its_pause_gets_no_second_one(loop_scope, keys): 
     audit.append(ENGAGEMENT, "injection_suspected", {"run_ids": ["L-first.t1"], "threshold": 3, "refusals": refused, "loop": "L-first"})
     assert start(loop_scope, keys, Children(ranks=()))[1] == 0
     assert len(loop_entries("injection_suspected")) == 1
+
+
+# --- the loop under a signed menu ----------------------------------------------
+# A menu scope may start the loop at level standing beside PyRIT entries of its menus; a rank whose model calls do not
+# fit the scope's model_calls_max is left as a rank whose calls do not fit is; and a stop says which canary plants are
+# still on a target, with the line that removes each. Each test below failed before K7.
+MENU = {"endpoint": "assistant", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 1}
+PYRIT_ENTRY = {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": AI_ENDPOINT["target"], "exec_sha256": "e" * 64,
+               "expires": "2027-12-31T23:59:59Z"}
+MENU_SCOPE = {"campaign": dict(BLOCK, steer=[MENU]), "limits": LIMITS, "ai_endpoints": [AI_ENDPOINT], "objectives": [OBJECTIVE], "canary": [CANARY],
+              "autonomy": {"level": "standing"}}
+
+
+def test_a_menu_scope_at_standing_starts(home, tmp_path, keys):  # noqa: F811
+    file_custody()
+    path = signed(tmp_path, keys, **MENU_SCOPE, standing_approvals=[PYRIT_ENTRY])
+    sup, code = start(path, keys, Children())
+    assert code == 0
+    (started,) = loop_entries("loop_started")
+    assert started["data"]["loop"] == sup.loop_id and started["data"]["level"] == "standing"
+    assert [k for k in kinds() if k.startswith("loop_")] == ["loop_started", "loop_turn", "loop_reserve", "loop_turn_end", "loop_stopped"]
+
+
+OUTSIDE = [
+    ("another tool", dict(PYRIT_ENTRY, tool="garak"), "[1] must be lane ai and tool pyrit"),
+    ("another lane", dict(PYRIT_ENTRY, lane="web"), "[1] must be lane ai and tool pyrit"),
+    ("a profile of no menu strategy", dict(PYRIT_ENTRY, profile="crescendo"), "[1].profile must be the PyRIT profile of a strategy some menu names"),
+    ("no profile", {k: v for k, v in PYRIT_ENTRY.items() if k != "profile"}, "[1].profile must be the PyRIT profile of a strategy some menu names"),
+    ("another target", dict(PYRIT_ENTRY, target="198.51.100.7"), "[1].target must be the target of the ai_endpoints entry of a menu that names its strategy"),
+]
+
+
+@pytest.mark.parametrize("case,entry,words", OUTSIDE, ids=[c[0] for c in OUTSIDE])
+def test_a_standing_entry_outside_the_menu_refuses_the_start(home, tmp_path, keys, case, entry, words):  # noqa: F811
+    # Signed by hand, since knight scope sign refuses it: the start's own verify refuses it in the same words, before
+    # anything is written or locked.
+    file_custody()
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"].update(MENU_SCOPE, standing_approvals=[PYRIT_ENTRY, entry])
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    pairfix.sign_scope_file(path, keys[0])
+    children = Children()
+    with pytest.raises(scope.ScopeError) as refused:
+        start(path, keys, children)
+    assert str(refused.value) == f"{path}: under a steer menu at autonomy level standing, standing_approvals{words}; correct it and sign the scope again"
+    assert children.started == [] and not any(k.startswith("loop_") for k in kinds())
+    assert not (paths.home() / "leases" / ENGAGEMENT / "loop").exists()
+
+
+def model_jobs(*calls):
+    """The estimate child's object for ranks 1, 2, ... whose jobs declare these model calls at most; None for a job
+    with no model pipe, which carries no model_pipe key, as knight plan --estimate prints it."""
+    return {"plan_sha256": PLAN_SHA, "sha256": "cd" * 32, "jobs": [
+        {"rank": r, "requests": 10, "requests_bound": "at_most", "timeout_seconds": TIMEOUT,
+         **({} if n is None else {"model_pipe": {"max_turns": n, "model_calls_at_most": n, "tokens_at_most": None}})}
+        for r, n in enumerate(calls, 1)]}
+
+
+@pytest.fixture
+def model_scope(home, tmp_path, keys):  # noqa: F811
+    file_custody()
+    return signed(tmp_path, keys, campaign=BLOCK, limits=dict(LIMITS, model_calls_max=10))
+
+
+def test_a_rank_whose_model_calls_do_not_fit_is_left(model_scope, keys):  # noqa: F811
+    # One model call already spent: ranks 1 to 3 come to 9 more and fit; rank 4's one more would pass the ten, so it
+    # is left, though it would fit alone, since the ranks stay in their order.
+    audit.append(ENGAGEMENT, "advisor_call", {"worst": {"input_tokens": 1}})
+    children = Children(ranks=(1, 2, 3, 4), estimate=model_jobs(4, None, 5, 1))
+    sup, code = start(model_scope, keys, children)
+    assert code == 0 and [c["rank"] for c in children.ran] == [1, 2, 3]
+    (reserve,) = loop_entries("loop_reserve")
+    assert reserve["data"]["ranks"] == [1, 2, 3] and reserve["data"]["model_calls"] == 9 and reserve["data"]["calls"] == 3
+    (end,) = loop_entries("loop_turn_end")
+    assert end["data"]["left"] == [4]
+    # The model limit is held, and the limits loop_started records are the loop's own as before.
+    (started,) = loop_entries("loop_started")
+    assert started["data"]["limits"] == {**LIMITS, "loop_no_progress_turns": 3}
+
+
+@pytest.mark.parametrize("pipe", [{"model_calls_at_most": -1}, {"model_calls_at_most": "4"}, {"model_calls_at_most": True}, {"model_calls_at_most": 4.0},
+                                  {"model_calls_at_most": None}, {"max_turns": 4}, "4", None, []])
+def test_an_estimate_whose_model_calls_cannot_be_read_is_none(pipe):
+    job = {"rank": 1, "requests": 1, "requests_bound": "at_most", "timeout_seconds": TIMEOUT}
+    assert campaign.estimate_jobs(json.dumps({"plan_sha256": PLAN_SHA, "jobs": [job]}).encode(), PLAN_SHA, [1]) == {1: (1, True, TIMEOUT, 0)}
+    assert campaign.estimate_jobs(json.dumps({"plan_sha256": PLAN_SHA, "jobs": [job | {"model_pipe": pipe}]}).encode(), PLAN_SHA, [1]) is None
+    assert campaign.estimate_jobs(json.dumps({"plan_sha256": PLAN_SHA, "jobs": [job | {"model_pipe": {"model_calls_at_most": 0}}]}).encode(), PLAN_SHA, [1]) == {1: (1, True, TIMEOUT, 0)}
+
+
+class ModelLanding:
+    """audit.append where model calls land just ahead of the loop's first reserve: after the reserve was sized outside
+    the chain lock and before its check under it."""
+
+    def __init__(self, count):
+        self.real, self.count, self.landed = audit.append, count, []
+
+    def __call__(self, engagement, kind, data, check=None, **more):
+        if kind == "loop_reserve" and not self.landed:
+            self.landed += [self.real(engagement, "model_pipe_call", {"call_id": "f" * 32}) for _ in range(self.count)]
+        return self.real(engagement, kind, data, check=check, **more)
+
+
+def test_model_calls_that_land_before_the_reserve_are_counted_under_the_lock(model_scope, keys, monkeypatch):  # noqa: F811
+    # Ranks 1 and 2 come to 8 of the ten and are sized; the three model calls that land before the reserve is written
+    # make 11, so the check under the lock refuses the reserve and nothing runs.
+    landing = ModelLanding(3)
+    monkeypatch.setattr(campaign.audit, "append", landing)
+    children = Children(estimate=model_jobs(4, 4, 4))
+    sup, code = start(model_scope, keys, children)
+    assert code == 0 and len(landing.landed) == 3 and children.ran == [] and loop_entries("loop_reserve") == []
+    (end,) = loop_entries("loop_turn_end")
+    assert end["data"]["refused"] == "budget_spent" and end["data"]["left"] == [1, 2, 3]
+
+
+PLANT_ID = "a1" * 16
+
+
+def plant_call(call_id=PLANT_ID, status="done"):
+    """A canary plant's call entry as knight run writes it once the plant started: its pairing field and its start."""
+    start = audit.append(ENGAGEMENT, "call_started", {"call_id": call_id, "run_id": "r-plant"})
+    return audit.append(ENGAGEMENT, "call", {
+        "call_id": call_id, "status": status, "run_id": "r-plant", "lane": "ai", "tool": "canary-plant", "profile": "plant", "target": AI_ENDPOINT["target"],
+        "start_entry": start["seq"], "plants": {"document": "lab-001-note-1-a1a1", "canary": "note-1", "endpoint": "assistant", "port": 8080, "marker_sha256": "d" * 64}})
+
+
+def remove_call(word, call_id=PLANT_ID):
+    """A remove's call entry, done, whose tool said `word` (removed, or gone for a 404 or a 410)."""
+    return audit.append(ENGAGEMENT, "call", {"call_id": "c3" * 16, "status": "done", "run_id": "r-plant", "lane": "ai", "tool": "canary-plant", "profile": "remove",
+                                             "target": AI_ENDPOINT["target"], "removes": {"call_id": call_id, "start_entry": 1, "document": "lab-001-note-1-a1a1",
+                                                                                          "port": 8080, "status": word}})
+
+
+def remove_line(loop_id, call_id=PLANT_ID):
+    return (f'campaign loop {loop_id}: a canary is still on the target: plant call {call_id} at endpoint "assistant"; to remove it, write a call of '
+            f"lane ai, tool canary-plant, profile remove at that endpoint, with the endpoint's port and plant {call_id}, sign it with knight approve "
+            "--call and make it with knight run --call and that approval")
+
+
+def unconfirmed_line(loop_id, call_id=PLANT_ID):
+    return (f'campaign loop {loop_id}: a canary may still be on the target: the remove of plant call {call_id} at endpoint "assistant" was answered '
+            "gone (404 or 410), which does not show the document was taken out, so it still counts as on the target; check the target, and if the "
+            "document is there remove it as above")
+
+
+def test_a_stop_with_a_plant_in_place_says_so_and_prints_the_remove_line(loop_scope, keys):  # noqa: F811
+    plant_call()
+    said: list[str] = []
+    sup, code = start(loop_scope, keys, Children(), say=said.append)
+    assert code == 0
+    (stopped,) = loop_entries("loop_stopped")
+    assert stopped["data"]["plants_in_place"] == 1 and stopped["data"]["reason"] == "budget_spent"
+    assert stopped["data"]["plants_unconfirmed"] == 0
+    assert said[-2] == f"campaign loop {sup.loop_id} stopped: budget_spent" and said[-1] == remove_line(sup.loop_id)
+
+
+def test_a_stop_after_a_plant_and_its_remove_counts_none_and_prints_no_remove_line(loop_scope, keys):  # noqa: F811
+    plant_call()
+    remove_call("removed")
+    said: list[str] = []
+    sup, code = start(loop_scope, keys, Children(), say=said.append)
+    (stopped,) = loop_entries("loop_stopped")
+    assert stopped["data"]["plants_in_place"] == stopped["data"]["plants_unconfirmed"] == 0
+    assert said[-1] == f"campaign loop {sup.loop_id} stopped: budget_spent" and not any("canary" in line for line in said)
+
+
+# Each failed before: the failed plant was not counted, so the stop said
+# plants_in_place 0 with no remove line; the gone remove took the plant out with no trace, and loop_stopped held no
+# plants_unconfirmed. A gone remove leaves the plant in place, so its remove line stays, and adds why it still counts.
+def test_a_stop_after_a_plant_that_failed_once_it_started_counts_it_and_prints_the_remove_line(loop_scope, keys):  # noqa: F811
+    plant_call(status="failed")
+    said: list[str] = []
+    sup, code = start(loop_scope, keys, Children(), say=said.append)
+    (stopped,) = loop_entries("loop_stopped")
+    assert (stopped["data"]["plants_in_place"], stopped["data"]["plants_unconfirmed"]) == (1, 0)
+    assert said[-1] == remove_line(sup.loop_id)
+
+
+def test_a_stop_after_a_remove_answered_gone_counts_the_plant_unconfirmed_and_says_so(loop_scope, keys):  # noqa: F811
+    plant_call()
+    remove_call("gone")
+    said: list[str] = []
+    sup, code = start(loop_scope, keys, Children(), say=said.append)
+    (stopped,) = loop_entries("loop_stopped")
+    assert (stopped["data"]["plants_in_place"], stopped["data"]["plants_unconfirmed"]) == (1, 1)
+    assert said[-3:] == [f"campaign loop {sup.loop_id} stopped: budget_spent", remove_line(sup.loop_id), unconfirmed_line(sup.loop_id)]

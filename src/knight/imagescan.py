@@ -38,13 +38,13 @@ from typing import Any
 
 from knight import daemons, images, paths, supply
 
-GRYPE_VERSION = "0.121.0"
+GRYPE_VERSION = "0.122.1"
 # The SHA-256 of each release archive, from the release's checksums file; linux_amd64 is the one the workflow pins.
 GRYPE_SHA256 = {
-    "darwin_amd64": "27eef17e42f0340af6582cdbc33ad18faf9f601c613ab81d2e1658a94cbc357f",
-    "darwin_arm64": "7be39d3a0428c664ce0183e4aba31ed9accffce9eda7e7f6fa84e9c512285f27",
-    "linux_amd64": "64e07133d3486115de647a66581461dccf5c732748a0a3119077395565f15519",
-    "linux_arm64": "86f570f75ca947ea3dd6486309232bcff6d78e44ba081ae75ab14eab72be3dae",
+    "darwin_amd64": "8063aef11b52e6da342068aa6980e92f40b28849eff990c8375a0a8e6b6dfbc5",
+    "darwin_arm64": "8bbb3c01695d1e954875cf9f7403c5d3cdb652caf763867955fad520e3cd6c00",
+    "linux_amd64": "f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538",
+    "linux_arm64": "819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da",
 }
 URL = "https://github.com/anchore/grype/releases/download/v{version}/grype_{version}_{platform}.tar.gz"
 FETCH_SECONDS = 120

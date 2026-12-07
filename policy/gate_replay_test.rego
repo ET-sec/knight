@@ -90,7 +90,7 @@ test_replay_active_off_knight_net_is_refused if {
 # replay.active replays a ZAP active-scan finding, so the gate refuses it for any other source,
 # even on knight-net with the daemon right. A baseline-source replay.active is a hand-built call the verifier never
 # plans. Failing-first: without the source rule the verify-class call is allowed on knight-net.
-not_active_scan_reason(name) := sprintf("the replay.active profile replays a finding from ZAP's active scan, so its replay_of must be zap/active, not %s", [name])
+not_active_scan_reason(name) := sprintf("the replay.active profile replays a finding from ZAP's active scan or its API scan, so its replay_of must be zap/active or zap/api, not %s", [name])
 
 test_replay_active_of_a_non_active_scan_source_is_refused if {
 	# A baseline source is refused on knight-net (only the source is wrong) and off it (the daemon rule refuses it too).
@@ -459,5 +459,24 @@ test_every_unsigned_replay_send_refusal_names_replay_and_above_ask_says_it_chang
 			says_it_changes_data(l, g.reasons_with(send_of_active, s))
 			count({text | some text in g.reasons_with(send_of_active, s); contains(text, "never-auto effects")}) == 0
 		}
+	}
+}
+
+# A GET finding from ZAP's API scan is replayed as an active-scan finding is, through replay.active on
+# knight-net, and a replay of zap/api is exploit class work, so it needs its own signed approval. Failing-first: the
+# source rule named zap/active alone, so the signed replay of a zap/api finding was refused on knight-net.
+signed_api := object.union(signed_active, {"replay_of": object.union(baseline, {"profile": "api"})})
+
+test_a_signed_replay_active_of_the_api_scan_is_allowed_on_knight_net_alone if {
+	g.allowed(signed_api)
+	every daemon in ["lanes", "knight-re"] {
+		not g.allowed(object.union(signed_api, {"daemon": daemon}))
+		active_net_reason(daemon) in g.reasons(object.union(signed_api, {"daemon": daemon}))
+	}
+	not g.allowed(object.remove(signed_api, ["approval"]))
+	every other in ["baseline", "spider", "apis"] {
+		call := object.union(signed_api, {"replay_of": object.union(baseline, {"profile": other})})
+		not g.allowed(call)
+		not_active_scan_reason(sprintf("zap/%s", [other])) in g.reasons(call)
 	}
 }

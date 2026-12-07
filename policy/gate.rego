@@ -51,6 +51,7 @@ checks_but_approval if {
 	ai_endpoint_ok
 	in_window
 	mcp_server_ok
+	api_definition_ok
 	autonomy_sound
 	isolation_ok
 	daemon_ok
@@ -71,6 +72,7 @@ checks_but_approval if {
 	callback_ok
 	not listener_is_target
 	metadata_reach_ok
+	accounts_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -335,6 +337,69 @@ mcp_server_ok if {
 	count(mcp_servers_streamable) == 1
 }
 
+# A web API scan (tool zap, profile api) reads one API definition
+# the signed scope lists under api_definitions by its SHA-256, for one target,
+# port and scheme, with the methods and values words the owner allows. The
+# harness names the entry in `api_definition`: the id of the one entry that
+# lists the call's pinned definition for its target, egress_port and scheme,
+# with a caller's value discarded (profile.py api_fields), sets `api_methods`
+# and `api_values` from the call's typed inputs, defaults applied, and sets
+# `api_sha256` and `api_scheme` from its pin and scheme. The call runs only
+# when that id names one entry for the call's target and egress_port whose pin
+# and scheme are the call's, the entry lists both words, and a destructive
+# scan, which sends DELETE, runs on a target the scope marks staging, by the
+# same marker the staging-only tools read. Targets are
+# compared as written, as the harness compares them. Any other call is judged
+# without it.
+default scope_api_definitions := []
+
+scope_api_definitions := data.scope.api_definitions if is_array(data.scope.api_definitions)
+
+api_scan_call if {
+	input.tool == "zap"
+	object.get(input, "profile", "") == "api"
+}
+
+api_definitions_named := [e | some e in scope_api_definitions; is_string(input.api_definition); e.id == input.api_definition]
+
+api_definitions_placed := [e | some e in api_definitions_named; e.target == input.target; e.port == input.egress_port]
+
+# The entry's pin and scheme are the call's too: the harness sets api_sha256 and
+# api_scheme beside the id, so a harness fault that named an entry for another definition or scheme is refused here.
+api_definitions_fitting := [e | some e in api_definitions_placed; e.sha256 == input.api_sha256; e.scheme == input.api_scheme]
+
+api_words_sound if {
+	object.get(input, "api_methods", null) in {"read", "write", "destructive"}
+	object.get(input, "api_values", null) in {"fixed", "examples"}
+}
+
+api_entry_allows(e) if {
+	is_array(e.methods)
+	input.api_methods in e.methods
+	is_array(e.values)
+	input.api_values in e.values
+}
+
+api_staging_ok if input.api_methods != "destructive"
+
+api_staging_ok if {
+	input.api_methods == "destructive"
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+}
+
+api_definition_ok if not api_scan_call
+
+api_definition_ok if {
+	api_scan_call
+	api_words_sound
+	count(api_definitions_placed) == 1
+	count(api_definitions_fitting) == 1
+	api_entry_allows(api_definitions_fitting[0])
+	api_staging_ok
+}
+
 # The isolation class the call runs under: the harness reads it
 # from the profile and hands it over as `isolation`, and a call with none runs
 # under runc, Docker's default runtime. A tool's catalog entry may name the
@@ -430,8 +495,12 @@ default replay_active_source_ok := true
 replay_active_source_ok := false if {
 	input.tool == "replay"
 	input.profile == "active"
-	replay_source_name != "zap/active"
+	not replay_source_name in replay_active_sources
 }
+
+# The work replay.active replays: ZAP's active scan, and its API scan, whose GET findings carry an attack
+# in the query as the active scan's do. A replay of either is exploit class work by the catalog's row.
+replay_active_sources := {"zap/active", "zap/api"}
 
 free_classes := {"recon", "scan", "analyze", "verify"}
 
@@ -1301,6 +1370,7 @@ signed if {
 	a.args_sha256 == input.args_sha256
 	nonempty(a.exec_sha256)
 	a.exec_sha256 == input.exec_sha256
+	object.get(a, "account", null) == object.get(input, "account", null)
 	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
 }
 
@@ -1365,6 +1435,30 @@ uncovered contains e if {
 	some e in call_effects
 	not e in allowed_never_auto
 }
+
+# A call that names a test account the signed scope lists for its
+# target signs in, which is the plainest use of a credential. An unlisted or
+# malformed account raises no effect here: accounts_ok refuses it with its
+# own one reason. It always carries credential_use, and the scope cannot
+# waive it under allow_never_auto, so only a
+# signed approval lets it run, and `signed` holds that approval's account
+# equal to the call's, so an approval for no account or for another account
+# covers nothing here. An OSINT call never names an account; its own reason
+# says so.
+account_named if {
+	not osint_call
+	account_listed
+}
+
+call_effects contains "credential_use" if account_named
+
+# The one switch point while the owner's decision on it is open: a
+# sign-in's credential_use stays uncovered whatever the scope lists. If it
+# is decided the other way, this rule, the reason below and their tests
+# change, and nothing else.
+sign_in_unwaivable if account_named
+
+uncovered contains "credential_use" if sign_in_unwaivable
 
 # A standing approval is written into the signed scope: this lane may run
 # this tool profile against this target until the entry's expires, as long as
@@ -1852,6 +1946,34 @@ staging_profiles_listed(key) if {
 
 staging_covers(key) if object.get(input, "profile", "") in key.profiles
 
+# --- test accounts ---------------------------------------------
+
+# A call may name one test account of the signed scope's `accounts` block,
+# and only one the scope lists for the call's own target. A call that carries
+# an `account` key at all is checked: a value that is not an id of 1 to 64
+# lower-case letters, digits, hyphens or underscores (the schema's id
+# pattern), or an id the scope does not list for this target, is refused. An
+# `accounts` value that is not a list lists nothing.
+account_given if "account" in object.keys(input)
+
+account_id if {
+	is_string(input.account)
+	regex.match(`^[a-z0-9_-]{1,64}$`, input.account)
+}
+
+account_listed if {
+	account_id
+	listed := object.get(data.scope, "accounts", [])
+	is_array(listed)
+	some a in listed
+	a.id == input.account
+	matches(a.target)
+}
+
+accounts_ok if not account_given
+
+accounts_ok if account_listed
+
 staging_ok if not staging_only_call
 
 staging_ok if {
@@ -2230,6 +2352,82 @@ deny contains msg if {
 	msg := sprintf("mcp_server %q of the signed scope does not use the transport streamable_http, so %q may not reach it: Knight reaches an MCP server over Streamable HTTP alone and never starts a stdio server", [input.mcp_server, input.tool])
 }
 
+# One reason for each way a web API scan fails api_definition_ok. The id they
+# name is the harness's, read from the signed scope.
+deny contains msg if {
+	api_scan_call
+	not is_string(object.get(input, "api_definition", null))
+	msg := sprintf("%q reads an API definition and the call carries no api_definition; Knight sets it only when exactly one api_definitions entry of the signed scope lists the call's definition for its target, port and scheme", [input.tool])
+}
+
+deny contains msg if {
+	api_scan_call
+	is_string(input.api_definition)
+	count(api_definitions_named) == 0
+	msg := sprintf("%q may read only an API definition the signed scope lists, and api_definition %q is not in its api_definitions", [input.tool, input.api_definition])
+}
+
+deny contains msg if {
+	api_scan_call
+	count(api_definitions_named) > 0
+	count(api_definitions_placed) == 0
+	msg := sprintf("api_definition %q of the signed scope is for another target or port than the call's, so %q may not read it here", [input.api_definition, input.tool])
+}
+
+deny contains msg if {
+	api_scan_call
+	count(api_definitions_placed) == 1
+	count(api_definitions_fitting) == 0
+	msg := sprintf("api_definition %q of the signed scope lists another definition or scheme than the call's, so %q may not read it here", [input.api_definition, input.tool])
+}
+
+deny contains msg if {
+	api_scan_call
+	count(api_definitions_placed) > 1
+	msg := sprintf("the signed scope lists more than one api_definitions entry with id %q for the call's target and port, so it names no one definition; give each entry its own id", [input.api_definition])
+}
+
+deny contains "an API scan's api_methods is read, write or destructive and its api_values is fixed or examples, as the harness sets them from the call's typed inputs" if {
+	api_scan_call
+	not api_words_sound
+}
+
+deny contains msg if {
+	api_scan_call
+	api_words_sound
+	count(api_definitions_fitting) == 1
+	not input.api_methods in object.get(api_definitions_fitting[0], "methods", [])
+	msg := sprintf("api_definition %q of the signed scope does not allow the methods word %q; the owner lists each word the scan may use in the entry's methods", [input.api_definition, input.api_methods])
+}
+
+deny contains msg if {
+	api_scan_call
+	api_words_sound
+	count(api_definitions_fitting) == 1
+	not input.api_values in object.get(api_definitions_fitting[0], "values", [])
+	msg := sprintf("api_definition %q of the signed scope does not allow example values; the owner lists examples in the entry's values to let the scan send them", [input.api_definition])
+}
+
+# A destructive scan on a host the scope does not mark staging names the scope
+# target that is not marked, as the staging-only refusal does, and counts
+# toward the injection pause as that one does.
+deny contains msg if {
+	api_scan_call
+	input.api_methods == "destructive"
+	target_in_scope
+	some e in unstaged_targets
+	msg := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and target %q matches scope target %q, which is not marked staging in the scope's environments", [input.target, e])
+}
+
+deny contains msg if {
+	api_scan_call
+	input.api_methods == "destructive"
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	msg := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [resolved_address, input.target, e])
+}
+
 deny contains msg if {
 	not osint_call
 	isolation_rank[call_isolation] < isolation_rank[isolation_floor]
@@ -2267,8 +2465,8 @@ deny contains msg if {
 deny contains msg if {
 	input.tool == "replay"
 	input.profile == "active"
-	replay_source_name != "zap/active"
-	msg := sprintf("the replay.active profile replays a finding from ZAP's active scan, so its replay_of must be zap/active, not %s", [replay_source_name])
+	not replay_source_name in replay_active_sources
+	msg := sprintf("the replay.active profile replays a finding from ZAP's active scan or its API scan, so its replay_of must be zap/active or zap/api, not %s", [replay_source_name])
 }
 
 deny contains msg if {
@@ -2666,6 +2864,7 @@ deny contains msg if {
 	not signed
 	never_auto_blocked
 	not signed_only
+	not sign_in_unwaivable
 	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }
 
@@ -2681,6 +2880,15 @@ deny contains msg if {
 
 # Named when a never-auto effect is what stands in the way: a free class
 # call, or a level that would otherwise have covered the call.
+# A sign-in is never lifted by the scope, so its reason offers only a signature.
+deny contains msg if {
+	not osint_call
+	sign_in_unwaivable
+	account_listed
+	not signed
+	msg := sprintf("a call that signs in as test account %q uses a credential and needs a signed approval for that call: knight approve --call; no standing approval, autonomy level or allow_never_auto entry covers it", [input.account])
+}
+
 never_auto_blocked if call_class in free_classes
 
 never_auto_blocked if autonomy_level in {"standing", "autonomous"}
@@ -2739,6 +2947,7 @@ osint_checks if {
 	autonomy_sound
 	call_class == "recon"
 	not "target" in object.keys(input)
+	not "account" in object.keys(input)
 	not "resolved_address" in object.keys(input)
 	scope_targets_ascii
 	osint_sound
@@ -2764,6 +2973,9 @@ osint_checks if {
 # call reaches a third-party source, never a target, so it carries none of them; any one present refuses it.
 # canary joins them: the harness sets it on a canary-plant call alone, the planting path's one field,
 # and an osint call reaches a third-party source and plants nothing, so an osint call that carries one is refused.
+# The API scan's five fields join them: the
+# harness sets them on a zap.api call alone, from the scope entry that lists the definition for the call's origin, and
+# an osint call scans no API.
 osint_no_listener_fields if {
 	not "callback_address" in object.keys(input)
 	not "callback_port" in object.keys(input)
@@ -2772,6 +2984,11 @@ osint_no_listener_fields if {
 	not "oast_network" in object.keys(input)
 	not "metadata_reach" in object.keys(input)
 	not "canary" in object.keys(input)
+	not "api_definition" in object.keys(input)
+	not "api_methods" in object.keys(input)
+	not "api_values" in object.keys(input)
+	not "api_sha256" in object.keys(input)
+	not "api_scheme" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run
@@ -3026,7 +3243,30 @@ osint_bad_address(a) if {
 	not net.cidr_contains("2000::/3", a)
 }
 
+# --- test account reasons ---------------------------------------------------
+
+# Each reason names the account id and the call's target and nothing else of
+# the entry, so no role or credential handle reaches the attempt log.
+deny contains msg if {
+	not osint_call
+	account_given
+	not account_id
+	msg := sprintf("the account this call names for target %q is not an id of 1 to 64 lower-case letters, digits, hyphens or underscores, so it names no test account of the signed scope", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	account_id
+	not account_listed
+	msg := sprintf("test account %q is not listed in the signed scope for target %q", [input.account, target])
+}
+
 # --- OSINT reasons -------------------------------------------------------------
+
+deny contains "an OSINT call names a subject, never a test account; remove account" if {
+	osint_call
+	"account" in object.keys(input)
+}
 
 deny contains "an OSINT call names a subject, never a target; remove target" if {
 	osint_call

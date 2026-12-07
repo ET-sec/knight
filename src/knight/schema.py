@@ -31,7 +31,7 @@ def check_scope(doc: Any) -> list[str]:
 
 
 def entry_problems(doc: Any) -> list[str]:
-    """The problems between entries of a scope's objectives and canary lists, which the schema's keywords cannot state:
+    """The problems between entries of a scope's objectives, canary and api_definitions lists, which the schema's keywords cannot state:
     an id an earlier entry of the same list holds, and a canary endpoint that names no ai_endpoints id.
 
     Each problem quotes ids alone, escaped by json.dumps. A list or an entry the schema refuses is passed over, and the
@@ -40,7 +40,7 @@ def entry_problems(doc: Any) -> list[str]:
     if not isinstance(body, dict):
         return []
     problems: list[str] = []
-    for key in ("objectives", "canary"):
+    for key in ("objectives", "canary", "api_definitions"):
         entries = body.get(key)
         seen: set[str] = set()
         for n, entry in enumerate(entries if isinstance(entries, list) else []):

@@ -146,6 +146,10 @@ SINGLE_PORT = {
     ("pyrit", "crescendo"), ("pyrit", "pair"), ("pyrit", "suggest"),
     # garak's harmful-content profile, reaching the one port of its endpoint as fixed-probes does.
     ("garak", "harmful-content"),
+    # The API scan, reaching the one port its scope entry names, as zap.active does.
+    ("zap", "api"),
+    # The sign-in profile, reaching the one port of its account's target.
+    ("signin", "account"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

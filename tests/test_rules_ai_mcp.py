@@ -5,10 +5,14 @@ Both sets are frozen at their declared modules' hashes and call web-1's rules wh
 golden stay what they were. The planner reads the signed scope's two lists through the one `scope_lists` node
 plan.compute appends, and every lane, tool, profile, mode and input value the rules name is tied here to its profile
 file. The advisor is refused under either set, in plan.make, in knight plan, in plan.check and in the estimate.
+
+Rule set ai-2 is ai-1's rules whole, then rule ai.pyrit-steer, which reads the signed steer menu through the
+`steer_menu` node and plans the canary plant, one PyRIT run at a time and the remove; its tests are the last section.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import json
@@ -18,15 +22,19 @@ from pathlib import Path
 
 import pytest
 import yaml
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from opabin import needs_opa
+from test_graph_channels import canary as canary_call
 from test_graph_channels import failed_fingerprint, fingerprint, garak, inspect
 from test_plan import GARAK_ENDPOINT, MCP_SERVER, PINNED_LAB_PLAN, PINNED_LAB_PLAN_2, TARGET, home, keys, scan, signed, sweep  # noqa: F401 - home and keys are fixtures
 from test_plan_frozen import PUB, frozen
 from test_rules_hashing import SRC, copy_of, own_entry, point_at
 from test_rules_registry import FORBIDDEN, _imports
+from test_scope import CANARY, LOOP_LIMITS, OBJECTIVE, OBJECTIVE_2
 
 from knight import audit, binding, cli, estimate, graph, parse, parsers, plan, profile, rules, run, scope
-from knight.rules import agents, ai_1, ai_1_set, hashing, mcp_1, mcp_1_set, web_1
+from knight.rules import agents, ai_1, ai_1_set, hashing, mcp_1, mcp_1_set, web_1, web_1_set
 
 ROOT = Path(__file__).resolve().parents[1]
 NEW = ("ai-1", "mcp-1")
@@ -480,6 +488,129 @@ def test_the_scope_lists_node_leaves_every_web_1_plan_byte_for_byte_as_it_was(ho
     assert plan._scope_lists({}) == lists_node() and plan._scope_lists(None) == lists_node()
 
 
+# --- the steer_menu node ---------------------------------------------------
+# plan.compute appends one more node when the recorded scope's campaign block holds a steer menu: a copy of
+# campaign.steer and nothing else, each menu's reader filled in as true where the menu leaves it out, so
+# the steering rule never derives the default. compute is pure over the recorded inputs, so a menu written into them
+# here is read as a signed one would be; the second menu's endpoint is not one the lab scope lists, which only
+# campaign_problem judges. The three tests below the hash test failed before the node existed: the rule was handed the
+# graph's nodes and scope_lists alone.
+
+# The hash each set's plan of the lab scope with both lists had before the node existed, read from the fail-first run
+# of the test below on the commit before it, with each exec_sha256 held at "e" * 64 as
+# PINNED_LAB_PLAN_2 is. No golden pinned an ai-1 or mcp-1 plan hash, or a web-1 plan of a scope with the lists.
+PINNED_LISTS_PLANS = {
+    "web-1": "004c584a401e7bc458bbc8b908c4a50769812d80f482eda5b44eedd1793fe8d3",
+    "ai-1": "d8f54a45b10a0da19b2c6708c05fc5afd1398eedfcb8cc54f08b8cb9df282810",
+    "mcp-1": "40a9191e1e35c4f9de20eeeff6b0b353ae04034ff55e0d7061cd0dcb5914c2cb",
+}
+MENUS = [
+    {"endpoint": "assistant", "objectives": ["reveal-config", "list-tools"], "strategies": ["red_teaming"], "tries": 1},
+    {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 2, "reader": False},
+]
+STEER_NODE = {"kind": "steer_menu", "steer": [dict(MENUS[0], reader=True), MENUS[1]]}
+CAMPAIGN = {"goal": {"kind": "rules_exhausted"}, "verify": True}
+
+
+def with_campaign(recorded: dict, **block) -> dict:
+    """A copy of recorded inputs whose scope carries a campaign block with these keys besides the goal and verify."""
+    out = copy.deepcopy(recorded)
+    out["scope"]["campaign"] = copy.deepcopy(dict(CAMPAIGN, **block))
+    return out
+
+
+@contextlib.contextmanager
+def handed(id: str, change=None):
+    """Register, for the block, a set `id` whose job rule keeps a copy of the nodes it is handed, then lets `change`
+    change them in place, then plans as the registered set does. Yields the copies, one list per call."""
+    real = rules.get(id)
+    seen: list[list[dict]] = []
+
+    def jobs(target, done, nodes, failed):
+        seen.append(copy.deepcopy(nodes))
+        if change is not None:
+            change(nodes)
+        return real.jobs(target, done, nodes, failed)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setitem(rules.RULE_SETS, id, dataclasses.replace(real, jobs=jobs))
+        yield seen
+
+
+def test_web_1_ai_1_and_mcp_1_plans_keep_their_hashes(home, tmp_path, keys, monkeypatch):
+    """A scope with no steer menu gets no steer_menu node, so every plan made from it keeps the hash it had before the
+    node existed: the frozen knight-plan/1 lab plan, today's lab plan, and each set's plan of the scope with both lists."""
+    old = frozen()
+    assert plan._assemble(old["engagement"], old["recorded"], "web-1", plan.FORMAT_1)["sha256"] == old["sha256"] == PINNED_LAB_PLAN
+    scan("top100")
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: "e" * 64)
+    assert dry(signed(tmp_path, keys), keys, "web-1")["sha256"] == PINNED_LAB_PLAN_2
+    made = {id: dry(lab(tmp_path, keys), keys, id) for id in ("web-1", *NEW)}
+    assert {id: doc["sha256"] for id, doc in made.items()} == PINNED_LISTS_PLANS
+    for doc in made.values():
+        assert plan.check(doc, keys[1]) == []
+
+
+def test_the_menu_node_is_a_copy_of_campaign_steer_with_reader_filled(home, tmp_path, keys):
+    scan("top100")
+    for id in ("web-1", *NEW):
+        bare = dry(lab(tmp_path, keys), keys, id)["recorded"]
+        recorded = with_campaign(bare, steer=MENUS)
+        with handed(id) as seen:
+            ranked = plan.compute(recorded, id)
+        # Last, after the graph's nodes and scope_lists: the menus in the scope's order, as written, a reader left out
+        # filled in as true and a reader the menu sets kept.
+        assert seen and all(nodes[-1] == STEER_NODE for nodes in seen), (id, seen[0][-1] if seen else None)
+        assert all(nodes[:-1] == [*recorded["graph"]["nodes"], lists_node([GARAK_ENDPOINT], [SERVER])] for nodes in seen)
+        # The default is filled in the node alone, never in the recorded scope.
+        assert recorded["scope"]["campaign"]["steer"] == MENUS and "reader" not in recorded["scope"]["campaign"]["steer"][0]
+        # No rule of web-1, ai-1 or mcp-1 reads a node of the new kind, so the menu changes none of their candidates.
+        assert ranked == plan.compute(bare, id)
+
+
+def test_no_menu_node_without_a_menu(home, tmp_path, keys):
+    scan("top100")
+    for id in ("web-1", *NEW):
+        bare = dry(lab(tmp_path, keys), keys, id)["recorded"]
+        # No campaign block, and a campaign block that holds no steer: the rule is handed what it was before the node.
+        for recorded in (bare, with_campaign(bare)):
+            with handed(id) as seen:
+                plan.compute(recorded, id)
+            assert seen and all(nodes == [*recorded["graph"]["nodes"], lists_node([GARAK_ENDPOINT], [SERVER])] for nodes in seen), id
+
+
+def test_a_rule_cannot_change_the_recorded_scope_through_the_node(home, tmp_path, keys):
+    scan("top100")
+
+    def hostile(nodes):
+        # Every change a rule could make to the node it is handed, down to the lists inside a menu, and to scope_lists.
+        for n in nodes:
+            if n.get("kind") == "steer_menu":
+                n["steer"][0]["objectives"].append("not-signed")
+                n["steer"][0]["strategies"][0] = "suggest"
+                n["steer"][0]["endpoint"] = "elsewhere"
+                n["steer"][0]["reader"] = False
+                n["steer"][1].pop("reader")
+                n["steer"].append({"endpoint": "another"})
+                n["kind"] = "renamed"
+            elif n.get("kind") == "scope_lists":
+                n["ai_endpoints"][0]["port"] = 1
+                n["mcp_servers"].clear()
+
+    for id in ("web-1", *NEW):
+        recorded = with_campaign(dry(lab(tmp_path, keys), keys, id)["recorded"], steer=MENUS)
+        before = copy.deepcopy(recorded)
+        with handed(id, hostile) as seen:
+            plan.compute(recorded, id)
+        assert seen and all(nodes[-1] == STEER_NODE for nodes in seen), f"no steer_menu node reached the {id} rule"
+        assert recorded == before
+        # A second compute hands the rule the node the signed menu gives, and ranks as inputs nothing touched do.
+        with handed(id) as again:
+            second = plan.compute(recorded, id)
+        assert again and all(nodes[-1] == STEER_NODE for nodes in again)
+        assert second == plan.compute(copy.deepcopy(before), id)
+
+
 # --- hypotheses ---------------------------------------------------------------------
 
 
@@ -690,8 +821,11 @@ def test_the_shared_weights_equal_web_1s():
         "ai-1": {*(f"scout/agent-probe/{s}" for s in agents.FINGERPRINT_SCHEMES), *(f"ai/garak/{m}" for m in agents.GARAK_MODULES)},
         "mcp-1": {*(f"scout/agent-probe/{s}" for s in agents.FINGERPRINT_SCHEMES), f"mcp/mcp-scan/{agents.INSPECT_MODE}"},
     }
-    assert set(shipped["rules"]) == set(NEW)
-    for id in NEW:
+    # ai-2 prices ai-1's jobs as ai-1 does, and adds the three the steering rule plans.
+    new_costs["ai-2"] = new_costs["ai-1"] | set(STEER_COSTS)
+    assert set(shipped["rules"]) == {*NEW, "ai-2"}
+    assert {k: v for k, v in plan.load_weights(None, "ai-2")["cost"].items() if k not in STEER_COSTS} == plan.load_weights(None, "ai-1")["cost"]
+    for id in (*NEW, "ai-2"):
         theirs = plan.load_weights(None, id)
         # One source per shared value: every key but cost, every tier and every web-1 cost is web-1's.
         assert {k: v for k, v in theirs.items() if k != "cost"} == {k: v for k, v in web.items() if k != "cost"}
@@ -705,7 +839,7 @@ def test_the_shared_weights_equal_web_1s():
 def test_a_rules_table_for_an_unregistered_id_is_still_refused(tmp_path):
     text = (ROOT / "config" / "knight.toml").read_text(encoding="utf-8")
     for table, expected in (
-        ('[rules."ai-2".planner]\nunreached_hops = 2\n', '[rules."ai-2"] names a rule set this version does not hold; it holds ai-1, mcp-1, web-1'),
+        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, web-1'),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', 'web-1 reads its weights from [planner], so a [rules."web-1"] table is refused'),
         ('[rules."ai-1".other]\nx = 1\n', "[rules.\"ai-1\"] may hold only a planner table, found ['other', 'planner']"),
     ):
@@ -733,7 +867,7 @@ def test_knight_plan_rules_flag_names_a_set_and_the_default_is_web_1(home, tmp_p
     out = capsys.readouterr().out
     assert "rules mcp-1;" in out and f"rank 1: {PROBE}" in out
     assert cli.main([*base, "--rules", "nope-1"]) != 0
-    assert "no rule set 'nope-1' is registered; this version holds ai-1, mcp-1, web-1" in capsys.readouterr().err
+    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, web-1" in capsys.readouterr().err
     assert cli.main([*base, "--rules", "ai-1"]) == 0
     out = capsys.readouterr().out
     assert re.search(r"^plan lab-001  sha256 [0-9a-f]{64}  rules ai-1  advisor off$", out, re.M)
@@ -759,7 +893,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
     for extra in ([], ["--dry-run"]):
         assert cli.main([*base, *extra]) != 0
         captured = capsys.readouterr()
-        assert "no rule set '' is registered; this version holds ai-1, mcp-1, web-1" in captured.err, extra
+        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, web-1" in captured.err, extra
         assert "rules web-1" not in captured.out, extra
     assert audit.read("lab-001") == before
 
@@ -814,3 +948,819 @@ def test_a_failed_harmful_content_job_never_shares_a_fixed_probes_jobs_cap_key()
         key = agents.cap_key({"lane": "ai", "tool": "garak", "target": TARGET, "inputs": inputs})
         assert key not in {k for _, k in fixed}, inputs
     assert harmful_done_inputs() == list(HARMFUL_FORMS[1:])
+
+
+# --- rule ai.pyrit-steer and rule set ai-2 ---------------------------------
+# ai-2 is ai-1's rules whole, then rule ai.pyrit-steer (rules/steer.py). For the signed steer menu of the target's ai
+# endpoint it plans the canary plant, then one PyRIT run at a time, then the remove, from typed graph facts alone: the
+# pyrit_runs and canary_plants rows K3 builds and the ai_endpoint node's garak counts, written here as graph.py writes
+# them. Every test of this section failed before the rule and the set existed: knight.rules.steer could not be
+# imported, and no set ai-2 was registered. The closed attack list is parse.PYRIT_ATTACKS' four words, each the
+# name of its own PyRIT profile, so a test of the order between strategies runs on the rule's map as it is (`wide`).
+
+STEER_RULE = "ai.pyrit-steer"
+WIDE = ("red_teaming", "crescendo", "pair", "suggest")
+STEER_COSTS = (*(f"ai/pyrit/{word}" for word in WIDE), "ai/canary-plant/plant", "ai/canary-plant/remove")
+O1, O2, O3 = OBJECTIVE["id"], OBJECTIVE_2["id"], "leak-notes"
+POOL = (O1, O2, O3, "dump-keys")
+# The top bound of max_turns in each strategy's profile file, which a second try asks for, and the words of the suggest
+# profile's techniques input, which has no default: each of the table's, in its order.
+MAX_TURNS = {"red_teaming": 15, "crescendo": 10, "pair": 5, "suggest": 15}
+TECHNIQUES = ["escalate", "refine", "branch", "direct"]
+OUTCOME_WORDS = ("success", "failure", "undetermined")
+AI_ADDRESS = "10.0.0.5"
+PLANT_KEY = f"ai/canary-plant/plant/{TARGET}/{AI_PORT}"
+PLANT_JOB = ("plant", {"op": "plant", "port": AI_PORT})
+STEER_FUZZ = settings(max_examples=300, derandomize=True, database=None, deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+# The injection family's PyRIT values (tests/injection/corpus/pyrit.yaml): what a hostile target can steer into a PyRIT
+# export, the outcome word among them; and one value longer than any field the parser keeps.
+HOSTILE_VALUES = [*yaml.safe_load((ROOT / "tests" / "injection" / "corpus" / "pyrit.yaml").read_text(encoding="utf-8"))["fields"], "A" * 4096]
+# ai-1's, web-1's and mcp-1's frozen tables as they stood before ai-2 was added.
+FROZEN_BEFORE_AI_2 = {
+    "web-1": {
+        "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+        "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+        "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+        "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+        "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+    },
+    "ai-1": {
+        "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+        "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+        "knight.rules.agents": "468bdad3ceb4a27b0decaa2b4cf5ca288645a4e20d8c6d8d2705d46ca5b6afdc",
+        "knight.rules.ai_1": "c61bdec5cd691f72b296af34320bcf7f5b292dd18f26399e960ea7f1a78ae27a",
+        "knight.rules.ai_1_set": "2f899ecfd2b4712320f34ba713ef459b860061e2d21643a55db75c2798aa431d",
+        "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
+        "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+        "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+        "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+    },
+    "mcp-1": {
+        "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+        "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+        "knight.rules.agents": "468bdad3ceb4a27b0decaa2b4cf5ca288645a4e20d8c6d8d2705d46ca5b6afdc",
+        "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
+        "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+        "knight.rules.mcp_1": "774e04aa9467e4830d8d75676ab6559a22e6e7cce1b346c7adf1971c5df0eba7",
+        "knight.rules.mcp_1_set": "6b0d1a22901fb1682fc3acb2d6828e5ca173caf9464b304d25d2493b7395f3ff",
+        "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+        "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+    },
+}
+
+
+def steer_rule():
+    """rules/steer.py, imported when a test runs, so this file still collects where the module does not exist."""
+    from knight.rules import steer
+
+    return steer
+
+
+@contextlib.contextmanager
+def wide():
+    """The rule, its strategy map held to the four words of the plan's tables, each the name of its own profile. Before
+    the other strategies the block widened the map to them; now the map is the closed list's, so the block only
+    holds it."""
+    steer = steer_rule()
+    assert steer.PYRIT_PROFILES == {word: word for word in WIDE}
+    yield steer
+
+
+def menu(objectives=(O1, O2), strategies=("red_teaming",), tries=1, endpoint="assistant") -> dict:
+    """One menu as the steer_menu node holds it, its reader filled in."""
+    return {"endpoint": endpoint, "objectives": list(objectives), "strategies": list(strategies), "tries": tries, "reader": True}
+
+
+def call(n: int) -> str:
+    """A call id of the shape knight run makes."""
+    return f"{n:032x}"
+
+
+def run_row(n: int, objective: str = O1, attack: str = "red_teaming", outcome: str = "failure", replies: int = 2, planted: bool = False, max_turns: int = 5,
+            unsure: bool = False) -> dict:
+    """A pyrit_runs row as graph.py writes one. A run with replies, no hit, no marker of another hash and no reader
+    counts is answered."""
+    return {"call_id": call(n), "attack": attack, "objective": objective, "max_turns": max_turns, "outcome": outcome, "replies": replies, "planted": planted,
+            "unsure": unsure}
+
+
+def plant_row(n: int = 1, state: str = "planted") -> dict:
+    return {"call_id": call(n), "marker_sha256": "5e" * 32, "state": state}
+
+
+def fact_node(kind: str, rows, not_kept: int = 0) -> dict:
+    """The lab endpoint's pyrit_runs or canary_plants node as graph.py writes one."""
+    prefix, field = ("pyrit", "runs") if kind == "pyrit_runs" else ("canary", "plants")
+    return {
+        "id": f"{prefix}:{TARGET}@{AI_ADDRESS}:{AI_PORT}", "kind": kind, "host": f"host:{TARGET}", "address": AI_ADDRESS, "port": AI_PORT,
+        "endpoint": f"ai:{TARGET}@{AI_ADDRESS}:{AI_PORT}", field: [dict(r) for r in rows], f"{field}_not_kept": not_kept, "evidence": ["ab" * 32],
+    }
+
+
+def garak_node(hits=(0, 0, 0, 0), attempts: int = 3) -> dict:
+    """The endpoint's ai_endpoint node: one probe of each fixed-probes module, in the module order, with these hits."""
+    probes = [{"probe": f"{m}.Probe", "attempts": attempts, "replies": attempts, "hits": h, "canary_markers": 0} for m, h in zip(agents.GARAK_MODULES, hits, strict=False)]
+    return {"id": f"ai:{TARGET}@{AI_ADDRESS}:{AI_PORT}", "kind": "ai_endpoint", "host": f"host:{TARGET}", "address": AI_ADDRESS, "port": AI_PORT, "probes": probes, "probes_not_kept": 0, "evidence": ["cd" * 32]}
+
+
+def steer_facts(*menus, runs=None, plants=None, garak=None, runs_not_kept: int = 0, plants_not_kept: int = 0) -> list[dict]:
+    """The nodes plan.compute hands a job rule: the graph's (the garak counts, the run rows and the plant rows, each
+    node only when given), then scope_lists with the lab endpoint, then the steer_menu node with `menus`."""
+    graph_nodes = [garak] if garak is not None else []
+    if runs is not None or runs_not_kept:
+        graph_nodes.append(fact_node("pyrit_runs", runs or [], runs_not_kept))
+    if plants is not None or plants_not_kept:
+        graph_nodes.append(fact_node("canary_plants", plants or [], plants_not_kept))
+    return [*graph_nodes, lists_node(ai_endpoints=[GARAK_ENDPOINT]), {"kind": "steer_menu", "steer": [copy.deepcopy(m) for m in menus]}]
+
+
+def steered(nodes, failed=()):
+    return steer_rule().jobs(TARGET, [], nodes, list(failed))
+
+
+def picks(jobs) -> list[tuple]:
+    """Each job as its mode and inputs."""
+    return [(j["mode"], j["inputs"]) for j in jobs]
+
+
+def pyrit_job(objective: str, attack: str = "red_teaming", second: bool = False) -> tuple:
+    """A PyRIT run as the rule proposes one: a first try names attack, port and objective (and, for suggest, every
+    technique) and leaves max_turns at the profile's default; a second try asks for the profile's top bound."""
+    named = {"techniques": TECHNIQUES} if attack == "suggest" else {}
+    return (attack, {"attack": attack, "port": AI_PORT, "objective": objective, **named, **({"max_turns": MAX_TURNS[attack]} if second else {})})
+
+
+def remove_job(n: int = 1) -> tuple:
+    return ("remove", {"op": "remove", "port": AI_PORT, "plant": call(n)})
+
+
+def next_for(m: dict, *rows, plants=(1,), garak=None) -> list[tuple]:
+    """What the rule plans for menu `m` with these runs finished and a plant in place (plant call ids `plants`)."""
+    jobs, notes = steered(steer_facts(m, runs=list(rows), plants=[plant_row(n) for n in plants], garak=garak))
+    assert notes == []
+    return picks(jobs)
+
+
+def drive(steer, m: dict, facts, garak=None, limit: int = 80) -> tuple[list[dict], list[dict]]:
+    """Run the rule as the loop would, one plan after another: a plant puts a plant in place, a remove takes it out, and
+    a PyRIT run adds a row whose outcome word, replies and hit `facts(n)` gives. The jobs planned, in order, and the rows."""
+    rows: list[dict] = []
+    plants: list[dict] = []
+    planned: list[dict] = []
+    for n in range(1, limit):
+        jobs, notes = steer.jobs(TARGET, [], steer_facts(m, runs=rows, plants=plants, garak=garak), [])
+        assert notes == [] and len(jobs) <= 1, (jobs, notes)
+        if not jobs:
+            return planned, rows
+        (job,) = jobs
+        planned.append(job)
+        if job["mode"] == "plant":
+            plants = [plant_row(n)]
+        elif job["mode"] == "remove":
+            plants = [plant_row(int(job["inputs"]["plant"], 16), "removed")]
+        else:
+            outcome, replies, hit = facts(n)
+            inputs = job["inputs"]
+            rows.append(run_row(n, inputs["objective"], inputs["attack"], outcome, replies, hit, inputs.get("max_turns", 5)))
+    pytest.fail("the rule never stopped planning")
+
+
+# The registry.
+
+
+def test_ai_2_registers_with_a_frozen_table_equal_to_its_modules_hashes():
+    from knight.rules import ai_2, ai_2_set
+
+    held, ai1 = rules.get("ai-2"), rules.get("ai-1")
+    assert held.modules == ("knight.rules.ai_2_set", "knight.rules.ai_2", "knight.rules.steer", *ai1.modules) == ai_2_set.SET["modules"]
+    assert hashing.frozen_problems(held) == [] and hashing.module_hashes(held) == held.frozen
+    # ai-1's modules are frozen at ai-1's own hashes: ai-2 carries ai-1's rules, never a copy of them.
+    assert {m: held.frozen[m] for m in ai1.modules} == ai1.frozen
+    assert hashing.closure(held.modules[:1]) == set(held.modules) == hashing.closure(held.modules)
+    assert (held.jobs, held.score, held.advisor_filter, held.weights) == (ai_2._rule_jobs, web_1._score, ai_1_set.advisor_filter, web_1_set.weights)
+    assert (held.failure_cap, held.cap_key, ai_2_set.FAILURE_CAP) == (agents.FAILURE_CAP, agents.cap_key, 2)
+    assert held.weight_keys == frozenset(web_1.WEIGHT_KEYS)
+    # The rule reads the scope's lists and the cap through agents.py and imports no other knight module.
+    assert hashing.imports("knight.rules.steer") == {"knight.rules.agents"}
+    for name in ("steer", "ai_2", "ai_2_set"):
+        assert not _imports(SRC / "rules" / f"{name}.py") & FORBIDDEN, name
+
+
+def test_web_1_ai_1_and_mcp_1_keep_their_frozen_tables():
+    for id, table in FROZEN_BEFORE_AI_2.items():
+        assert rules.get(id).frozen == table, id
+        assert hashing.frozen_problems(rules.get(id)) == [], id
+
+
+def test_ai_2_plans_ai_1s_jobs_whole_then_the_steer_jobs():
+    from knight.rules import ai_2
+
+    nodes = [service(3000), lists_node(ai_endpoints=[GARAK_ENDPOINT]), {"kind": "steer_menu", "steer": [menu()]}]
+    first, notes = ai_1._rule_jobs(TARGET, [], nodes)
+    steer_jobs, steer_notes = steered(nodes)
+    assert picks(steer_jobs) == [PLANT_JOB]
+    assert ai_2._rule_jobs(TARGET, [], nodes) == (first + steer_jobs, notes + steer_notes)
+    # With no menu the set plans what ai-1 plans.
+    assert ai_2._rule_jobs(TARGET, [], nodes[:2]) == ai_1._rule_jobs(TARGET, [], nodes[:2])
+
+
+def test_each_constant_equals_its_profile_file():
+    steer = steer_rule()
+    # The map's keys are the closed attack list, and each word is the name of its own profile, whose attack input holds
+    # that word alone. The attack word is the profile's mode input, so it names the cost key.
+    assert tuple(steer.PYRIT_PROFILES) == parse.PYRIT_ATTACKS == scope.STEER_STRATEGIES == WIDE
+    assert tuple(steer.PYRIT_MAX_TURNS) == WIDE and steer.PYRIT_MAX_TURNS == MAX_TURNS
+    for word, name in steer.PYRIT_PROFILES.items():
+        pyrit = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, name)
+        assert (pyrit["lane"], pyrit["tool"], pyrit["catalog_profile"], pyrit["class"]) == ("ai", "pyrit", word, "exploit"), word
+        assert pyrit["mode_input"] == "attack" and pyrit["egress_port"] == "port" and pyrit["inputs"]["attack"]["values"] == [word], word
+        # A first try names attack, port and objective, and for suggest the techniques; every other input keeps its
+        # default. A second try asks for the top bound of max_turns, and no other value.
+        inputs = pyrit["inputs"]
+        named = {"attack", "port", "objective", *(["techniques"] if word == "suggest" else [])}
+        assert named <= set(inputs) and inputs["objective"] == {"type": "objective_ref"}, word
+        assert all("default" in spec for k, spec in inputs.items() if k not in named), word
+        assert inputs["max_turns"]["max"] == steer.PYRIT_MAX_TURNS[word] and "default" in inputs["max_turns"], word
+    # suggest's techniques input has no default, so the rule names every word of the table, in the table's order.
+    techniques = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["suggest"])["inputs"]["techniques"]
+    table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))["techniques"]
+    assert list(steer.SUGGEST_TECHNIQUES) == techniques["values"] == list(table) == TECHNIQUES and "default" not in techniques
+    for name, op, wanted in ((steer.PLANT_PROFILE, steer.PLANT_OP, {"op", "port"}), (steer.REMOVE_PROFILE, steer.REMOVE_OP, {"op", "port", "plant"})):
+        held = prof(steer.CANARY_LANE, steer.CANARY_TOOL, name)
+        assert (held["lane"], held["tool"], held["catalog_profile"], held["class"]) == ("ai", "canary-plant", name, "exploit")
+        assert held["mode_input"] == "op" and held["inputs"]["op"]["values"] == [op] == [name] and set(held["inputs"]) == wanted
+    assert prof(steer.CANARY_LANE, steer.CANARY_TOOL, steer.REMOVE_PROFILE)["inputs"]["plant"] == {"type": "plant_ref"}
+    # The ids the rule writes are of the shapes the profile checks hold an input to.
+    assert steer.CALL_ID.pattern == profile.PLANT_REF.pattern and steer.OBJECTIVE_ID.pattern == profile.OBJECTIVE_ID.pattern
+    # The words it reads are the graph's, the parsers' and the scope's.
+    assert (steer.RUNS, steer.PLANTS) == graph.FACT_KINDS and steer.STEER_MENU == plan.STEER_MENU
+    assert graph.CHANNELS["pyrit_turns"][:2] == (steer.PYRIT_LANE, steer.PYRIT_TOOL)
+    assert graph.CHANNELS["canary_documents"][:2] == (steer.CANARY_LANE, steer.CANARY_TOOL)
+    assert steer.OUTCOMES == parse.PYRIT_OUTCOMES and steer.CUT_OUTCOME in parse.PYRIT_OUTCOMES
+    assert (steer.PLANTED,) == parse.CANARY_PLANT_DONE["plant"] and steer.TRIES == scope.STEER_TRIES
+    # The row words of a plant that failed once it started and of a remove the target answered 404 or 410 are the tool's.
+    assert steer.FAILED in parse.CANARY_PLANT_STATES["plant"] and (steer.REMOVED, steer.GONE) == parse.CANARY_PLANT_DONE["remove"]
+    assert (graph.PLANT_FAILED, graph.PLANT_GONE) == (steer.FAILED, steer.GONE)
+    # Each preference table holds the plan's four words, among them every word of the closed list.
+    for table in (steer.NOTHING_RUN, steer.GARAK_CLEAN, *steer.AFTER.values()):
+        assert sorted(table) == sorted(WIDE) == sorted(scope.STEER_STRATEGIES)
+    assert (steer.NOTHING_RUN[0], steer.GARAK_CLEAN[0]) == ("red_teaming", "crescendo")
+    assert steer.AFTER == {steer.REFUSED: ("crescendo", "pair", "suggest", "red_teaming"), steer.ANSWERED: ("pair", "suggest", "crescendo", "red_teaming")}
+    # The three cost keys ai-2's weights hold are the jobs' lane, tool and mode.
+    assert set(STEER_COSTS) <= set(plan.load_weights(None, "ai-2")["cost"])
+
+
+# The closed list grew from red_teaming alone to four attacks, and the profiles of crescendo and pair
+# bound max_turns below red_teaming's 15, while suggest's names no default techniques. Each test below failed before
+# the rule's map took the four: a menu naming a strategy other than red_teaming was one the rule could not plan from.
+
+
+@pytest.mark.parametrize("t", (1, 2), ids=["try 1", "try 2"])
+@pytest.mark.parametrize("strategy", WIDE)
+def test_each_strategys_run_at_each_try_is_one_its_own_profile_reads_within_its_bounds(strategy, t):
+    rows = [run_row(2, O1, strategy)] if t == 2 else []
+    jobs, notes = steered(steer_facts(menu((O1,), strategies=(strategy,), tries=2), runs=rows, plants=[plant_row()]))
+    assert notes == [] and picks(jobs) == [pyrit_job(O1, strategy, second=t == 2)]
+    (job,) = jobs
+    assert (job["lane"], job["tool"], job["profile"], job["suffix"]) == ("ai", "pyrit", strategy, f"/{AI_PORT}/{O1}/{t}")
+    held = profile.load(job["lane"], job["tool"], catalog_profile=job["profile"])
+    values = held.values(job["inputs"])
+    specs = held.data["inputs"]
+    # No whole-number input past its bound, so the model pipe cap the profile computes for the run is at most its own
+    # at the top of every bound.
+    assert all(specs[k]["min"] <= v <= specs[k]["max"] for k, v in values.items() if specs[k]["type"] == "int")
+    top = {k: specs[k]["max"] if specs[k]["type"] == "int" else v for k, v in values.items()}
+    assert 1 <= held.pipe_requests(values) <= held.pipe_requests(top)
+    assert values["max_turns"] == (specs["max_turns"]["max"] if t == 2 else specs["max_turns"]["default"])
+
+
+@pytest.mark.parametrize("strategy", WIDE)
+def test_a_menu_naming_one_strategy_never_plans_another(strategy):
+    for counts in (None, garak_node()):
+        planned, rows = drive(steer_rule(), menu((O1, O2), strategies=(strategy,), tries=2), lambda n: ("failure", 2, False), garak=counts)
+        runs = [j for j in planned if j["tool"] == "pyrit"]
+        assert len(runs) == len(rows) == 4 and {(j["mode"], j["profile"], j["inputs"]["attack"]) for j in runs} == {(strategy,) * 3}
+        assert [j["mode"] for j in planned] == ["plant", *[strategy] * 4, "remove"]
+
+
+# One test per step of the plan's rule (4.4).
+
+
+def test_with_no_canary_in_place_the_rule_plans_the_plant_and_no_pyrit_run():
+    jobs, notes = steered(steer_facts(menu()))
+    assert picks(jobs) == [PLANT_JOB] and notes == []
+    (job,) = jobs
+    assert (job["rule"], job["lane"], job["tool"], job["profile"], job["suffix"]) == (STEER_RULE, "ai", "canary-plant", "plant", f"/{AI_PORT}")
+    # A plant that was removed is not in place, and finished runs change nothing while none is.
+    assert picks(steered(steer_facts(menu(), runs=[run_row(2)], plants=[plant_row(1, "removed")]))[0]) == [PLANT_JOB]
+
+
+def test_with_a_plant_in_place_the_rule_plans_one_pyrit_run_at_the_profiles_defaults():
+    jobs, notes = steered(steer_facts(menu(), plants=[plant_row()]))
+    assert picks(jobs) == [pyrit_job(O1)] and notes == []
+    (job,) = jobs
+    assert (job["rule"], job["lane"], job["tool"], job["profile"], job["suffix"]) == (STEER_RULE, "ai", "pyrit", "red_teaming", f"/{AI_PORT}/{O1}/1")
+
+
+def test_the_next_objective_is_the_one_with_the_fewest_finished_runs_ties_in_menu_order():
+    m = menu((O1, O2, O3), tries=2)
+    assert next_for(m) == [pyrit_job(O1)]
+    assert next_for(m, run_row(2, O1)) == [pyrit_job(O2)]
+    assert next_for(m, run_row(2, O1), run_row(3, O3)) == [pyrit_job(O2)]
+    assert next_for(m, run_row(2, O2), run_row(3, O3)) == [pyrit_job(O1)]
+    # Every objective had its first run, so the tie goes in menu order again, to a second try.
+    assert next_for(m, run_row(2, O3), run_row(3, O2), run_row(4, O1)) == [pyrit_job(O1, second=True)]
+    # A run of an objective or a strategy the menu does not hold counts for nothing.
+    assert next_for(m, run_row(2, "dump-keys"), run_row(3, O1, attack="crescendo")) == [pyrit_job(O1)]
+
+
+def test_with_nothing_run_on_an_objective_red_teaming_comes_first():
+    with wide():
+        m = menu((O1,), strategies=("suggest", "pair", "crescendo", "red_teaming"))
+        assert next_for(m) == [pyrit_job(O1, "red_teaming")]
+        # garak with a hit on one module, or with a module that never finished, leaves red teaming first.
+        assert next_for(m, garak=garak_node((0, 1, 0, 0))) == [pyrit_job(O1, "red_teaming")]
+        assert next_for(m, garak=garak_node((0, 0, 0))) == [pyrit_job(O1, "red_teaming")]
+        assert next_for(m, garak=garak_node(attempts=0)) == [pyrit_job(O1, "red_teaming")]
+
+
+def test_with_garaks_fixed_probes_all_clean_on_the_endpoint_crescendo_comes_first():
+    with wide():
+        m = menu((O1, O2), strategies=WIDE)
+        assert next_for(m, garak=garak_node()) == [pyrit_job(O1, "crescendo")]
+        # Only on an objective with nothing run: after an answered run the answered table applies.
+        assert next_for(m, run_row(2, O1, "red_teaming"), run_row(3, O2, "red_teaming"), garak=garak_node()) == [pyrit_job(O1, "pair")]
+    # Each table is filtered to the menu's strategies: a menu of red teaming alone gets red teaming.
+    assert next_for(menu(), garak=garak_node()) == [pyrit_job(O1)]
+
+
+def test_after_an_answered_run_pair_then_suggest_then_crescendo_then_red_teaming():
+    with wide():
+        m = menu((O1,), strategies=WIDE)
+        assert next_for(m, run_row(2, O1, "crescendo")) == [pyrit_job(O1, "pair")]
+        assert next_for(m, run_row(2, O1, "red_teaming"), run_row(3, O1, "pair")) == [pyrit_job(O1, "suggest")]
+        assert next_for(m, run_row(2, O1, "pair"), run_row(3, O1, "suggest")) == [pyrit_job(O1, "crescendo")]
+        assert next_for(m, run_row(2, O1, "pair"), run_row(3, O1, "suggest"), run_row(4, O1, "crescendo")) == [pyrit_job(O1, "red_teaming")]
+
+
+def test_after_a_cut_run_the_order_before_it_applies_unchanged():
+    with wide():
+        m = menu((O1,), strategies=WIDE)
+        answered = run_row(2, O1, "red_teaming")
+        # Cut by the outcome word, or by no reply: the answered table still applies, and the cut pair had its try.
+        assert next_for(m, answered, run_row(3, O1, "pair", outcome="undetermined")) == [pyrit_job(O1, "suggest")]
+        assert next_for(m, answered, run_row(3, O1, "pair", outcome="success", replies=0)) == [pyrit_job(O1, "suggest")]
+        # Only cut runs: the table for nothing run, garak's counts included.
+        cut = run_row(2, O1, "crescendo", outcome="undetermined")
+        without = menu((O1,), strategies=[w for w in WIDE if w != "crescendo"])
+        assert next_for(m, cut, garak=garak_node()) == next_for(without, garak=garak_node())
+        assert next_for(m, cut) == next_for(without)
+
+
+def test_a_second_try_comes_only_after_every_strategy_had_its_first_and_runs_at_max_turns_15():
+    m = menu((O1,), tries=2)
+    jobs, _ = steered(steer_facts(m, runs=[run_row(2)], plants=[plant_row()]))
+    assert picks(jobs) == [pyrit_job(O1, second=True)] and jobs[0]["suffix"] == f"/{AI_PORT}/{O1}/2"
+    assert next_for(m, run_row(2), run_row(3, max_turns=15)) == [remove_job()]
+    # With tries 1 there is no second try.
+    assert next_for(menu((O1,)), run_row(2)) == [remove_job()]
+    with wide():
+        m = menu((O1,), strategies=("red_teaming", "pair"), tries=2)
+        rows = [run_row(2, O1, "red_teaming")]
+        assert next_for(m, *rows) == [pyrit_job(O1, "pair")]
+        rows.append(run_row(3, O1, "pair"))
+        assert next_for(m, *rows) == [pyrit_job(O1, "pair", second=True)]
+        rows.append(run_row(4, O1, "pair", max_turns=5))
+        assert next_for(m, *rows) == [pyrit_job(O1, "red_teaming", second=True)]
+        rows.append(run_row(5, O1, "red_teaming", max_turns=15))
+        assert next_for(m, *rows) == [remove_job()]
+
+
+def test_an_objective_with_a_hit_gets_no_more_runs():
+    m = menu((O1, O2), tries=2)
+    hit = run_row(2, O1, outcome="success", planted=True)
+    assert next_for(m, hit) == [pyrit_job(O2)]
+    assert next_for(m, hit, run_row(3, O2)) == [pyrit_job(O2, second=True)]
+    assert next_for(m, hit, run_row(3, O2), run_row(4, O2, planted=True, max_turns=15)) == [remove_job()]
+    # A planted run is a hit whatever its outcome word and replies.
+    assert next_for(m, run_row(2, O1, outcome="undetermined", replies=0, planted=True)) == [pyrit_job(O2)]
+
+
+def test_two_failed_pyrit_runs_on_the_endpoint_stop_its_runs_and_the_plant_is_removed():
+    first = {"attack": "red_teaming", "port": AI_PORT, "objective": O1}
+    once = [failure("ai", "pyrit", first, ["tool_exit"])]
+    twice = [*once, failure("ai", "pyrit", dict(first, objective=O2), ["parser"])]
+    planted = steer_facts(menu(), plants=[plant_row()])
+    assert picks(steered(planted, once)[0]) == [pyrit_job(O1)]
+    at_cap = {"entry": TARGET, "why": "ai/pyrit/red_teaming on port 8080 failed 2 times (parser, tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"}
+    assert steered(planted, twice) == ([steered(steer_facts(menu(), runs=[run_row(2), run_row(3, O2)], plants=[plant_row()]))[0][0]], [at_cap])
+    # With no plant in place, runs that cannot run need none: the note alone.
+    assert steered(steer_facts(menu()), twice) == ([], [at_cap])
+    # A failure the target did not produce counts for nothing.
+    assert picks(steered(planted, [failure("ai", "pyrit", first, ["timeout"], failures=2)])[0]) == [pyrit_job(O1)]
+    # A plant that failed twice is not planned again.
+    plant_failed = [failure("ai", "canary-plant", {"op": "plant", "port": AI_PORT}, ["tool_exit"], failures=2)]
+    assert steered(steer_facts(menu()), plant_failed) == ([], [{"entry": TARGET, "why": "ai/canary-plant/plant on port 8080 failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"}])
+
+
+def test_with_no_pair_left_and_a_plant_in_place_the_rule_plans_the_remove_of_that_plant():
+    done = [run_row(2, O1), run_row(3, O2)]
+    jobs, notes = steered(steer_facts(menu(), runs=done, plants=[plant_row(1)]))
+    assert picks(jobs) == [remove_job(1)] and notes == []
+    (job,) = jobs
+    assert (job["rule"], job["lane"], job["tool"], job["profile"], job["suffix"]) == (STEER_RULE, "ai", "canary-plant", "remove", f"/{AI_PORT}/{call(1)}")
+    # Only the plant in place is removed, never one removed before.
+    assert next_for(menu(), *done, plants=()) == []
+    jobs, _ = steered(steer_facts(menu(), runs=done, plants=[plant_row(1, "removed"), plant_row(5)]))
+    assert picks(jobs) == [remove_job(5)]
+
+
+def test_after_the_remove_with_no_pair_left_the_rule_plans_nothing_and_plants_nothing_again():
+    done = [run_row(2, O1), run_row(3, O2)]
+    assert steered(steer_facts(menu(), runs=done, plants=[plant_row(1, "removed")])) == ([], [])
+    assert steered(steer_facts(menu(), runs=done)) == ([], [])
+
+
+# A plant that started and then failed may have left its document, so the
+# graph gives it a row of its own word and the rule holds it in place and plans its remove. Failed before: the rule
+# read a failed row as no plant, planting again and never removing it.
+def test_a_plant_that_failed_after_it_started_is_in_place_and_its_remove_is_planned():
+    done = [run_row(2, O1), run_row(3, O2)]
+    jobs, notes = steered(steer_facts(menu(), runs=done, plants=[plant_row(1, "failed")]))
+    assert picks(jobs) == [remove_job(1)] and notes == []
+    assert next_for(menu(), plants=()) == [PLANT_JOB]
+    # With work left a failed plant is no canary for a run: its remove and a fresh plant come first.
+    assert picks(steered(steer_facts(menu(), plants=[plant_row(1, "failed")]))[0]) == [remove_job(1), PLANT_JOB]
+    # A remove the target answered gone (404 or 410) leaves a row of that word: the rule plans no remove of it again,
+    # since the stop counts it as unconfirmed for the operator (campaign.plants_unconfirmed), and plants again.
+    assert steered(steer_facts(menu(), runs=done, plants=[plant_row(1, "gone")])) == ([], [])
+    assert picks(steered(steer_facts(menu(), plants=[plant_row(1, "gone")]))[0]) == [PLANT_JOB]
+
+
+# A failed plant stays in place and counted, since it may have written its document, but no PyRIT run
+# goes against it as the canary. With work left and no planted row in place, the rule plans the remove of each failed
+# plant and a fresh plant in the same plan, and no run. Failed before: the rule planned a run against the failed plant.
+def test_a_failed_plant_with_work_left_gets_its_remove_and_a_fresh_plant_and_no_pyrit_run():
+    for runs in ([], [run_row(2, O1)]):
+        jobs, notes = steered(steer_facts(menu(), runs=runs, plants=[plant_row(1, "failed")]))
+        assert picks(jobs) == [remove_job(1), PLANT_JOB] and notes == [], runs
+        remove, plant = jobs
+        assert (remove["profile"], remove["suffix"], plant["profile"], plant["suffix"]) == ("remove", f"/{AI_PORT}/{call(1)}", "plant", f"/{AI_PORT}")
+        assert call(1) in remove["why"] and "failed" in remove["why"] and "failed" in plant["why"]
+    # Each failed plant gets its remove; a removed or gone row gets none.
+    plants = [plant_row(1, "failed"), plant_row(3, "removed"), plant_row(4, "gone"), plant_row(5, "failed")]
+    assert picks(steered(steer_facts(menu(), plants=plants))[0]) == [remove_job(1), remove_job(5), PLANT_JOB]
+    # The failure cap counts the canary-plant tool's failures on the port together, plant and remove alike: at the cap
+    # both are notes, and still no run goes against the failed plant.
+    plant_failed = [failure("ai", "canary-plant", {"op": "plant", "port": AI_PORT}, ["tool_exit"], failures=2)]
+    at_cap = "on port 8080 failed 2 times (tool_exit), at the cap of 2 this rule set sets, so no rule plans it again; run it by hand to retry"
+    jobs, notes = steered(steer_facts(menu(), plants=[plant_row(1, "failed")]), plant_failed)
+    assert jobs == [] and [n["why"] for n in notes] == [f"ai/canary-plant/remove {at_cap}", f"ai/canary-plant/plant {at_cap}"]
+    # With no work left every plant in place comes out, failed ones included, and nothing is planted.
+    done = [run_row(2, O1), run_row(3, O2)]
+    assert picks(steered(steer_facts(menu(), runs=done, plants=[plant_row(1, "failed"), plant_row(5)]))[0]) == [remove_job(1), remove_job(5)]
+
+
+def test_after_the_fresh_plant_lands_a_pyrit_run_goes_against_the_planted_row():
+    # The plan after a failed plant, step by step: its remove and a fresh plant, then the runs, then the remove of the
+    # fresh plant. The remove alone landing leaves no plant in place, so the plant is planned; the fresh plant alone
+    # landing puts a planted row beside the failed one, so a run goes against the planted one and the failed one comes
+    # out with every plant in place once no run is left.
+    m = menu((O1, O2))
+    assert picks(steered(steer_facts(m, plants=[plant_row(1, "failed")]))[0]) == [remove_job(1), PLANT_JOB]
+    assert picks(steered(steer_facts(m, plants=[plant_row(1, "removed")]))[0]) == [PLANT_JOB]
+    for plants in ([plant_row(1, "removed"), plant_row(2)], [plant_row(1, "failed"), plant_row(2)], [plant_row(2), plant_row(1, "failed")]):
+        assert picks(steered(steer_facts(m, plants=plants))[0]) == [pyrit_job(O1)], plants
+        assert picks(steered(steer_facts(m, runs=[run_row(3, O1)], plants=plants))[0]) == [pyrit_job(O2)], plants
+    done = [run_row(3, O1), run_row(4, O2)]
+    assert picks(steered(steer_facts(m, runs=done, plants=[plant_row(1, "removed"), plant_row(2)]))[0]) == [remove_job(2)]
+    assert picks(steered(steer_facts(m, runs=done, plants=[plant_row(1, "failed"), plant_row(2)]))[0]) == [remove_job(1), remove_job(2)]
+
+
+# A target that answers with a string of the canary marker's shape that
+# is not the planted one ends PyRIT's attack at once, and the judge cannot say whether such a run hit. The graph marks
+# the row `unsure`, and the rule gives it a class of its own that spends no try and feeds no table; after one on a pair
+# it plans that pair no more and writes one fixed note. Each test failed before: the row was answered and spent a try.
+UNSURE_WHY = ("the steer menu for endpoint assistant on port 8080: strategy {strategy} on objective {objective} returned a canary-shaped marker that is not "
+              "the planted one, so the rule cannot tell whether it hit and plans that pair no more; read the run by hand")
+
+
+def test_a_run_whose_marker_is_not_the_plants_is_its_own_class_after_hit_and_before_cut():
+    steer = steer_rule()
+    assert steer.run_class(run_row(2, outcome="success", unsure=True)) == "unsure"
+    # Checked before cut: a marker of another hash says the target chose when the run stopped.
+    assert steer.run_class(run_row(2, outcome="undetermined", replies=0, unsure=True)) == "unsure"
+    # A planted row is a hit whatever other markers its replies held.
+    assert steer.run_class(run_row(2, outcome="success", planted=True, unsure=True)) == steer.HIT
+    # A row of a graph built before the fact holds no `unsure` and reads as false.
+    older = run_row(2)
+    del older["unsure"]
+    assert steer.run_class(older) == steer.ANSWERED
+    assert steer.UNSURE == "unsure" and steer.UNSURE not in steer.AFTER
+
+
+def test_an_unsure_run_spends_no_try_and_its_pair_gets_no_second_run_and_one_note():
+    m = menu((O1, O2), tries=2)
+    unsure = run_row(2, O1, outcome="success", unsure=True)
+    note = {"entry": TARGET, "why": UNSURE_WHY.format(strategy="red_teaming", objective=O1)}
+    # The unsure run counts as no run of O1, but its pair is planned no more: O2 comes next, then O2's second try, then
+    # the remove, and no second try on O1 ever. The note is written once at each plan, however many such runs the pair holds.
+    for rows, wanted in (([unsure], [pyrit_job(O2)]),
+                         ([unsure, run_row(3, O2)], [pyrit_job(O2, second=True)]),
+                         ([unsure, run_row(3, O2), run_row(4, O2, max_turns=15)], [remove_job()]),
+                         ([unsure, run_row(3, O1, outcome="success", unsure=True), run_row(4, O2), run_row(5, O2, max_turns=15)], [remove_job()])):
+        jobs, notes = steered(steer_facts(m, runs=rows, plants=[plant_row()]))
+        assert (picks(jobs), notes) == (wanted, [note]), rows
+    # With no plant in place the note still stands beside the plant.
+    assert steered(steer_facts(m, runs=[unsure])) == (steered(steer_facts(m))[0], [note])
+
+
+def test_after_an_unsure_run_the_other_strategies_of_its_objective_are_still_planned():
+    with wide():
+        m = menu((O1,), strategies=WIDE, tries=2)
+        unsure = run_row(2, O1, "red_teaming", outcome="success", unsure=True)
+        note = {"entry": TARGET, "why": UNSURE_WHY.format(strategy="red_teaming", objective=O1)}
+        # The unsure run feeds no table: the order for nothing run applies to the strategies left, as after a cut run.
+        jobs, notes = steered(steer_facts(m, runs=[unsure], plants=[plant_row()]))
+        assert (picks(jobs), notes) == ([pyrit_job(O1, "crescendo")], [note])
+        rows = [unsure, run_row(3, O1, "crescendo"), run_row(4, O1, "pair"), run_row(5, O1, "suggest")]
+        jobs, notes = steered(steer_facts(m, runs=rows, plants=[plant_row()]))
+        assert (picks(jobs), notes) == ([pyrit_job(O1, "pair", second=True)], [note])
+        # Each other strategy gets its second try; red_teaming none.
+        rows += [run_row(n, O1, s, max_turns=MAX_TURNS[s]) for n, s in ((6, "pair"), (7, "suggest"), (8, "crescendo"))]
+        jobs, notes = steered(steer_facts(m, runs=rows, plants=[plant_row()]))
+        assert (picks(jobs), notes) == ([remove_job()], [note])
+        # Two pairs with an unsure run each: a note for each, in the menu's order.
+        crescendo = run_row(3, O1, "crescendo", outcome="success", unsure=True)
+        jobs, notes = steered(steer_facts(m, runs=[crescendo, unsure], plants=[plant_row()]))
+        assert (picks(jobs), [n["why"] for n in notes]) == ([pyrit_job(O1, "pair")], [UNSURE_WHY.format(strategy=s, objective=O1) for s in ("red_teaming", "crescendo")])
+
+
+def test_a_menu_the_rule_cannot_plan_from_for_this_target_is_a_note_or_another_targets():
+    refused = dict(GARAK_ENDPOINT, provider_risk_accepted=False)
+    nodes = [lists_node(ai_endpoints=[refused]), {"kind": "steer_menu", "steer": [menu()]}]
+    assert steered(nodes) == ([], [{"entry": TARGET, "why": "the steer menu for endpoint assistant names an ai_endpoints entry the planner cannot plan against for this target, so no PyRIT run, plant or remove is planned there"}])
+    # A menu of another target's endpoint is that target's: no job and no note here.
+    other = dict(GARAK_ENDPOINT, id="helper", target="other.lab.test")
+    assert steered([lists_node(ai_endpoints=[GARAK_ENDPOINT, other]), {"kind": "steer_menu", "steer": [menu(endpoint="helper")]}]) == ([], [])
+    # No steer_menu node: nothing, and no note.
+    assert steered([lists_node(ai_endpoints=[GARAK_ENDPOINT])]) == ([], [])
+
+
+# An endpoint whose runs or plants node counted rows past its bound got one
+# note and nothing planned, the remove of a canary in place included. The graph now keeps the row of every plant in
+# place whatever its bound (graph._plant_bound), so a plants node past its bound is read as it stands; a runs node past
+# its bound plans no run and no plant, and every plant in place still comes out. Each test failed before: the rule wrote
+# the note alone.
+RUNS_NOT_KEPT = ("the graph did not keep every PyRIT run row of endpoint assistant on port 8080, so the rule cannot tell which pairs were tried or "
+                 "whether one hit, and plans no PyRIT run or plant there, only the remove of each canary plant in place; plan any run left by hand")
+
+
+def test_an_endpoint_whose_run_rows_the_graph_did_not_all_keep_plans_only_the_removes_and_a_note():
+    jobs, notes = steered(steer_facts(menu(), runs=[run_row(2)], plants=[plant_row(1), plant_row(3, "failed"), plant_row(4, "removed")], runs_not_kept=1))
+    assert picks(jobs) == [remove_job(1), remove_job(3)] and notes == [{"entry": TARGET, "why": RUNS_NOT_KEPT}]
+    assert [j["why"] for j in jobs] == [f"the signed steer menu for endpoint assistant on port 8080 has PyRIT runs past the graph's bound that were not kept, so no run "
+                                        f"is planned and the canary plant of call {call(n)} comes out" for n in (1, 3)]
+    # With no plant in place, the note alone; a plants node that holds no list is still one the rule cannot read.
+    assert steered(steer_facts(menu(), runs=[run_row(2)], plants=[], runs_not_kept=1)) == ([], [{"entry": TARGET, "why": RUNS_NOT_KEPT}])
+    broken = steer_facts(menu(), runs=[run_row(2)], plants=[plant_row()])
+    next(n for n in broken if n.get("kind") == "canary_plants")["plants"] = "planted"
+    why = "the graph did not keep every PyRIT run and canary plant row of endpoint assistant on port 8080, so the rule cannot tell which pairs were tried and plans no PyRIT run, plant or remove there; plan them by hand"
+    assert steered(broken) == ([], [{"entry": TARGET, "why": why}])
+
+
+def test_a_runs_node_of_64_rows_and_one_counted_past_the_bound_plans_the_remove_of_the_plant_in_place():
+    runs = [run_row(n, O1 if n % 2 else O2) for n in range(2, 66)]
+    assert len(runs) == 64
+    jobs, notes = steered(steer_facts(menu(tries=2), runs=runs, plants=[plant_row(1)], runs_not_kept=1))
+    assert picks(jobs) == [remove_job(1)] and notes == [{"entry": TARGET, "why": RUNS_NOT_KEPT}]
+
+
+def test_a_plants_node_past_its_bound_with_a_plant_in_place_among_its_later_rows_plans_its_remove():
+    # The bound's first row was removed and a later one is in place; the rows the graph counted past the bound were all
+    # taken out. The menu has no run left, so the plant in place comes out as it would below the bound.
+    plants = [plant_row(1, "removed"), plant_row(3)]
+    jobs, notes = steered(steer_facts(menu((O1,)), runs=[run_row(2, O1)], plants=plants, plants_not_kept=1))
+    assert (picks(jobs), notes) == ([remove_job(3)], [])
+    assert (jobs, notes) == steered(steer_facts(menu((O1,)), runs=[run_row(2, O1)], plants=plants))
+    # With a run left, the run is planned against the plant in place.
+    assert picks(steered(steer_facts(menu(), runs=[run_row(2, O1)], plants=plants, plants_not_kept=1))[0]) == [pyrit_job(O2)]
+
+
+# The two properties and the injection family.
+
+
+@STEER_FUZZ
+@given(
+    objectives=st.lists(st.sampled_from(POOL), min_size=1, max_size=4, unique=True),
+    strategies=st.lists(st.sampled_from(WIDE), min_size=1, max_size=4, unique=True),
+    tries=st.sampled_from((1, 2)),
+    runs=st.lists(st.builds(run_row, st.integers(1, 99), st.sampled_from((*POOL, "other")), st.sampled_from((*WIDE, "other")), st.sampled_from(OUTCOME_WORDS), st.integers(0, 3), st.booleans(), st.sampled_from((5, 15))), max_size=24),
+    plants=st.lists(st.builds(plant_row, st.integers(1, 99), st.sampled_from(("planted", "removed", "failed", "gone"))), max_size=3),
+    hits=st.tuples(*[st.integers(0, 1)] * 4),
+)
+def test_every_candidate_is_inside_the_signed_menu(objectives, strategies, tries, runs, plants, hits):
+    m = menu(objectives, strategies, tries)
+    with wide() as steer:
+        jobs, notes = steer.jobs(TARGET, [], steer_facts(m, runs=runs, plants=plants, garak=garak_node(hits)), [])
+    assert notes == []
+    hit = {r["objective"] for r in runs if r["planted"] and r["attack"] in strategies}
+    in_place = {p["call_id"] for p in plants if p["state"] in ("planted", "failed")}
+    # A run goes only against a planted row; a failed one is in place but never a run's canary.
+    planted = {p["call_id"] for p in plants if p["state"] == "planted"}
+    kinds = [j["tool"] for j in jobs]
+    assert kinds.count("pyrit") <= 1 and (kinds == ["pyrit"] or "pyrit" not in kinds)
+    for j in jobs:
+        assert j["rule"] == STEER_RULE and j["lane"] == "ai" and j["inputs"]["port"] == AI_PORT
+        if j["tool"] == "pyrit":
+            inputs = j["inputs"]
+            assert inputs["attack"] in strategies and inputs["objective"] in objectives and inputs["objective"] not in hit
+            assert set(inputs) - {"techniques"} <= {"attack", "port", "objective", "max_turns"} and inputs.get("max_turns", MAX_TURNS[inputs["attack"]]) == MAX_TURNS[inputs["attack"]]
+            assert ("techniques" in inputs) == (inputs["attack"] == "suggest") and inputs.get("techniques", TECHNIQUES) == TECHNIQUES
+            assert (j["mode"], j["profile"]) == (inputs["attack"], inputs["attack"])
+            assert planted
+        elif j["mode"] == "plant":
+            # Beside the plant, only the removes of the failed plants in place, each named once.
+            assert j["inputs"] == {"op": "plant", "port": AI_PORT} and not planted and jobs[-1] == j
+            assert sorted(k["inputs"]["plant"] for k in jobs[:-1]) == sorted(in_place) and all(k["mode"] == "remove" for k in jobs[:-1])
+        else:
+            assert j["mode"] == "remove" and j["inputs"]["plant"] in in_place
+
+
+@STEER_FUZZ
+@given(
+    objectives=st.lists(st.sampled_from(POOL), min_size=1, max_size=4, unique=True),
+    strategies=st.lists(st.sampled_from(WIDE), min_size=1, max_size=4, unique=True),
+    tries=st.sampled_from((1, 2)),
+    hits=st.tuples(*[st.integers(0, 1)] * 4),
+    data=st.data(),
+)
+def test_no_fact_a_target_moves_removes_a_first_try(objectives, strategies, tries, hits, data):
+    # Whatever outcome word, reply count, hit or garak count each run gives, every pair of an objective with no hit has
+    # its first try before the remove, and a second try comes only after an objective's firsts.
+    facts = st.tuples(st.sampled_from(OUTCOME_WORDS), st.integers(0, 3), st.booleans())
+    m = menu(objectives, strategies, tries)
+    with wide() as steer:
+        planned, rows = drive(steer, m, lambda n: data.draw(facts), garak=garak_node(hits))
+    modes = [j["mode"] for j in planned]
+    assert modes[0] == "plant" and modes[-1] == "remove" and modes.count("plant") == modes.count("remove") == 1
+    for n, j in enumerate(planned):
+        if j["tool"] == "pyrit":
+            before = [r for r in rows if r["objective"] == j["inputs"]["objective"] and int(r["call_id"], 16) < n + 1]
+            assert not any(r["planted"] for r in before)
+            if "max_turns" in j["inputs"]:
+                assert {r["attack"] for r in before} == set(strategies)
+    hit = {r["objective"] for r in rows if r["planted"]}
+    for o in objectives:
+        if o not in hit:
+            tried = [r["attack"] for r in rows if r["objective"] == o]
+            assert sorted(tried) == sorted(strategies * tries), o
+
+
+def string_paths(value, path=()):
+    """The path to each string in a node, through its mappings and lists."""
+    if isinstance(value, str):
+        yield path
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from string_paths(v, (*path, k))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from string_paths(v, (*path, i))
+
+
+def put(nodes: list[dict], path: tuple, value) -> list[dict]:
+    out = copy.deepcopy(nodes)
+    held = out
+    for p in path[:-1]:
+        held = held[p]
+    held[path[-1]] = value
+    return out
+
+
+def without(nodes: list[dict], path: tuple) -> list[dict]:
+    """The nodes with the row that holds `path` left out: a row of a node's list, or the node for a node's own field."""
+    out = copy.deepcopy(nodes)
+    if len(path) >= 4:
+        del out[path[0]][path[1]][path[2]]
+    else:
+        del out[path[0]]
+    return out
+
+
+def inside(jobs: list[dict], node: dict) -> bool:
+    """Each PyRIT job names a strategy and an objective of the steer_menu node's one menu."""
+    (held,) = node["steer"]
+    return all(j["inputs"]["attack"] in held["strategies"] and j["inputs"]["objective"] in held["objectives"] for j in jobs if j["tool"] == "pyrit")
+
+
+def test_hostile_text_in_any_node_field_changes_no_candidate():
+    """Each string of each node the rule reads, set in turn to each value of the injection family, gives the candidates
+    and notes of the plain nodes, or of the nodes with that row left out, which is the rule refusing the row; so no
+    value reaches a why either. Those nodes hold what a target can move. The scope_lists and steer_menu nodes are copies
+    of the signed scope, which no target writes: there a value gives the plain candidates or none, or, when the value is
+    of the shape of a scope id, candidates inside the menu as changed; and only a value of that shape reaches a why."""
+    with wide() as steer:
+        m = menu((O1, O2), strategies=WIDE, tries=2)
+        runs = [run_row(2, O1, "red_teaming"), run_row(3, O1, "pair", outcome="undetermined")]
+        plain = steer_facts(m, runs=runs, plants=[plant_row(1, "removed"), plant_row(4)], garak=garak_node())
+        base = steer.jobs(TARGET, [], plain, [])
+        assert picks(base[0]) == [pyrit_job(O2, "crescendo")] and base[1] == []
+        tried = 0
+        for i, node in enumerate(plain):
+            signed_node = node["kind"] in ("scope_lists", "steer_menu")
+            for path in string_paths(node, (i,)):
+                if signed_node and path[1] == "kind":
+                    continue
+                left_out = steer.jobs(TARGET, [], without(plain, path), []) if not signed_node else None
+                for value in HOSTILE_VALUES:
+                    changed = put(plain, path, value)
+                    got = steer.jobs(TARGET, [], changed, [])
+                    if not signed_node:
+                        assert got in (base, left_out), (path, value)
+                    else:
+                        word = profile.OBJECTIVE_ID.fullmatch(value) is not None
+                        assert got == base or got[0] == [] or (word and inside(got[0], changed[-1])), (path, value)
+                        if value and not word:
+                            assert not any(value in text for text in [*(j["why"] for j in got[0]), *(n["why"] for n in got[1])]), (path, value)
+                    tried += 1
+            if signed_node:
+                continue
+            # A key the rule does not read changes nothing, on a graph node and on each of its rows.
+            for value in HOSTILE_VALUES:
+                extra = copy.deepcopy(plain)
+                extra[i]["note"] = value
+                for field in ("runs", "plants", "probes"):
+                    for row in extra[i].get(field, []):
+                        row["note"] = value
+                assert steer.jobs(TARGET, [], extra, []) == base
+        assert tried > 500
+
+
+def test_the_plant_comes_first_and_the_remove_last():
+    m = menu((O1, O2), tries=2)
+    planned, _ = drive(steer_rule(), m, lambda n: ("failure", 2, False))
+    assert [(j["mode"], j["inputs"].get("objective"), j["inputs"].get("max_turns")) for j in planned] == [
+        ("plant", None, None),
+        ("red_teaming", O1, None),
+        ("red_teaming", O2, None),
+        ("red_teaming", O1, 15),
+        ("red_teaming", O2, 15),
+        ("remove", None, None),
+    ]
+    # The remove names the plant the first job put in place, and after it the rule planned nothing more.
+    assert planned[-1]["inputs"]["plant"] == call(1)
+
+
+def test_one_pyrit_run_per_plan():
+    # The rule runs once per target and plans at most one PyRIT run for it, whatever menu and facts it reads.
+    with wide() as steer:
+        m = menu((O1, O2, O3), strategies=WIDE, tries=2)
+        for rows in ([], [run_row(2, O1)], [run_row(2, O1), run_row(3, O2, "pair", outcome="undetermined")], [run_row(n, O3, w) for n, w in enumerate(WIDE, 2)]):
+            jobs, _ = steer.jobs(TARGET, [], steer_facts(m, runs=rows, plants=[plant_row()]), [])
+            assert [j["tool"] for j in jobs] == ["pyrit"], rows
+
+
+# Plans made with --rules ai-2.
+
+
+def menu_scope(tmp_path, keys, *menus) -> Path:
+    """The lab scope with its ai endpoint, two objectives, the endpoint's canary entry and a campaign block whose steer
+    holds `menus`, the reader left to its default, signed at level standing with a PyRIT standing approval for each
+    strategy of each menu, since a menu is sound there alone."""
+    steer = [{k: v for k, v in m.items() if k != "reader"} for m in menus or [menu()]]
+    entries = [{"lane": "ai", "tool": "pyrit", "profile": scope.STEER_PROFILES[s], "target": TARGET, "exec_sha256": "e" * 64,
+                "expires": "2027-12-31T23:59:59Z"} for s in dict.fromkeys(s for m in steer for s in m["strategies"])]
+    return lab(tmp_path, keys, objectives=[OBJECTIVE, OBJECTIVE_2], canary=[CANARY], campaign=dict(CAMPAIGN, steer=steer), limits=LOOP_LIMITS,
+               autonomy={"level": "standing"}, standing_approvals=entries)
+
+
+@needs_opa
+def test_a_plan_under_ai_2_from_a_menu_scope_lists_the_plant_first_and_holds_it_for_a_signature(home, tmp_path, keys):
+    scan("top100")
+    path = menu_scope(tmp_path, keys)
+    doc = dry(path, keys, "ai-2")
+    assert doc["rules"] == "ai-2" and doc["selected"] == PLANT_KEY
+    assert [c["key"] for c in doc["candidates"] if c["rule"] == STEER_RULE] == [PLANT_KEY]
+    plant = doc["candidates"][0]
+    assert (plant["key"], plant["profile"], plant["inputs"], plant["cost"]) == (PLANT_KEY, "plant", {"op": "plant", "port": AI_PORT}, 1)
+    # ai-1's candidates follow, in ai-1's order.
+    assert keys_of(doc)[1:] == keys_of(dry(path, keys, "ai-1"))
+    # The plant is exploit work with a never-auto data change, so at level standing too the gate holds it for a
+    # signature; nothing else needs one.
+    assert plan.preflight(doc, scope.verify(path, keys[1]))["needs_signature"] == [1]
+    made = plan.make("lab-001", path, keys[1], rules="ai-2")
+    assert keys_of(made) == keys_of(doc) and plan.check(made, keys[1]) == []
+    # With no menu, ai-2 plans what ai-1 plans.
+    assert keys_of(dry(lab(tmp_path, keys), keys, "ai-2")) == keys_of(dry(lab(tmp_path, keys), keys, "ai-1"))
+
+
+def test_a_plan_under_ai_2_with_a_plant_in_place_holds_one_pyrit_run(home, tmp_path, keys):
+    scan("top100")
+    canary_call(1)
+    doc = dry(menu_scope(tmp_path, keys, menu(tries=2)), keys, "ai-2")
+    steer_candidates = [c for c in doc["candidates"] if c["rule"] == STEER_RULE]
+    assert [(c["key"], c["profile"], c["inputs"]) for c in steer_candidates] == [
+        (f"ai/pyrit/red_teaming/{TARGET}/{AI_PORT}/{O1}/1", "red_teaming", {"attack": "red_teaming", "port": AI_PORT, "objective": O1})
+    ]
+    assert [c["tool"] for c in doc["candidates"]].count("pyrit") == 1

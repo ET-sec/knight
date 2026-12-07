@@ -705,7 +705,7 @@ def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
     # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
-    assert changelog.KINDS == {("replay", "send"): "replay", ("zap", "active"): "scan", ("mcp-call", "call"): "call",
+    assert changelog.KINDS == {("replay", "send"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("mcp-call", "call"): "call",
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary"}
     assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
     refused = []
@@ -737,3 +737,83 @@ def test_a_canary_plant_and_its_remove_through_the_run_loop_write_canary_changes
                                            "profile": name, "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "undo": "see_evidence"}
     assert [c["data"]["change_outcome"] for c in calls()] == [{"sent": None, "status": None, "replied": None}] * 2
     assert [c["change"]["profile"] for c in changelog.entries(audit.read("lab-001"))] == ["plant", "remove"]
+
+
+# The change log commit: a web API scan's change names what it read and what it may send. One key, `api`,
+# joins the entry: the definition's hash, its kind, format and base path, the methods and values words, and the id of
+# the scope entry the harness named. Every other scan's entry keeps its bytes.
+API_SLOTS = {"api.base_path": "/api", "api.kind": "openapi", "api.format": "json"}
+
+
+def api_call(methods: str = "read", values: str = "fixed") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    inputs = {"scheme": "http", "port": 3000, "definition": run_lab.API_PIN, "methods": methods, "values": values}
+    call = {**run_lab.API_SCAN, "inputs": inputs, "target": "juice-shop.lab.test", "api_definition": "apishop",
+            "api_methods": methods, "api_values": values}
+    return call, bound_for("web", "zap", "api", inputs), profile.load("web", "zap", catalog_profile="api").values(inputs)
+
+
+@pytest.mark.parametrize("methods", ["read", "write", "destructive"])
+@pytest.mark.parametrize("values", ["fixed", "examples"])
+def test_an_api_scan_names_its_definition_and_its_words(methods, values):
+    call, bound, read = api_call(methods, values)
+    entry, refused = changelog.change(call, bound, API_SLOTS, read, 3000)
+    assert refused is None and entry is not None
+    assert tuple(entry) == (*KEYS, "api")
+    assert (entry["kind"], entry["tool"], entry["profile"], entry["undo"], entry["scheme"], entry["port"]) == ("scan", "zap", "api", "see_evidence", "http", 3000)
+    assert entry["api"] == {"entry": "apishop", "definition_sha256": run_lab.API_PIN, "kind": "openapi", "format": "json", "base_path": "/api",
+                            "methods": methods, "values": values}
+    # A scan names no finding, method, path, body or request hash, as every scan's change does.
+    assert all(entry[k] is None for k in ("finding", "source", "method", "path", "content_type", "body_sha256", "body_bytes", "request_sha256"))
+
+
+def test_an_api_scan_whose_api_slots_or_entry_are_missing_is_refused_in_fixed_words():
+    # The run loop refuses a call with no api slots before it asks the gate (run.NO_API_DEFINITION), so neither refusal
+    # is reached today; each is a fixed refusal, so a later caller that skips it still cannot run unlogged.
+    call, bound, read = api_call()
+    for key in API_SLOTS:
+        slots = {k: v for k, v in API_SLOTS.items() if k != key}
+        assert changelog.change(call, bound, slots, read, 3000) == (None, changelog.API_REFUSED), key
+    for broken in ({"api_definition": None}, {"api_definition": 7}, {"api_methods": "admin"}, {"api_values": None}):
+        assert changelog.change({**call, **broken}, bound, API_SLOTS, read, 3000) == (None, changelog.API_REFUSED), broken
+    # The words come from the call's harness fields and must agree with the typed inputs the argument hash binds.
+    assert changelog.change({**call, "api_methods": "write"}, bound, API_SLOTS, read, 3000) == (None, changelog.API_REFUSED)
+    # And the values word, which no case changed alone. Failed before on its comparison deleted.
+    assert changelog.change({**call, "api_values": "examples"}, bound, API_SLOTS, read, 3000) == (None, changelog.API_REFUSED)
+    for value in ("apishop", "/api", run_lab.API_PIN, "{"):
+        assert value not in changelog.API_REFUSED
+
+
+def test_a_zap_active_scans_change_keeps_its_keys_beside_the_api_scan():
+    values = profile.load("web", "zap", catalog_profile="active").values(run_lab.ZAP_ACTIVE["inputs"])
+    plain, _ = changelog.change({**run_lab.ZAP_ACTIVE}, bound_for("web", "zap", "active", run_lab.ZAP_ACTIVE["inputs"]), API_SLOTS, values, 3000)
+    assert plain is not None and tuple(plain) == KEYS and "api" not in plain
+
+
+@needs_opa
+def test_an_api_scan_writes_its_api_key_in_its_start_entry(home, tmp_path, monkeypatch):  # noqa: F811 - the fixture
+    import yaml
+
+    from knight import scope
+
+    path = tmp_path / "api.yaml"
+    doc = yaml.safe_load(run_lab.EXAMPLE.read_text())
+    doc["scope"]["web_daemon"] = "knight-net"
+    entry = {**run_lab.API_ENTRY, "port": 3000, "methods": ["read", "write"]}
+    doc["scope"]["api_definitions"] = [entry]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "net.key", tmp_path / "net.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed_scope = (scope.verify(path, public), public)
+    run_lab._api_member(home)
+    lanes, net, _ = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch)
+    stop_after_commit(monkeypatch, net)
+    call = {**run_lab.API_SCAN, "inputs": {**run_lab.API_SCAN["inputs"], "port": 3000, "methods": "write"}}
+    approved = approval.sign(loop.execute(dict(call), *signed_scope, dry_run=True).call, "operator-1", private)
+    stopped = loop.execute(dict(call), *signed_scope, approval_doc=approved)
+    assert stopped.status == "refused", stopped.reasons
+    change = starts()[-1]["data"]["change"]
+    assert change["api"] == {"entry": "apishop", "definition_sha256": run_lab.API_PIN, "kind": "openapi", "format": "json", "base_path": "/api",
+                             "methods": "write", "values": "fixed"}
+    assert calls()[-1]["data"]["change_outcome"] == {"sent": False, "status": None, "replied": None}

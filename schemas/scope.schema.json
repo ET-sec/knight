@@ -125,7 +125,7 @@
         },
         "limits": { "$ref": "#/$defs/limits" },
         "campaign": {
-          "description": "The campaign loop's goal and its verify switch (docs/scope.md). Sound only with the four loop budgets under limits, at autonomy level ask and with no allow_never_auto entry; knight scope sign and every verify refuse an unsound block (src/knight/scope.py campaign_problem). The gate does not read it.",
+          "description": "The campaign loop's goal, its verify switch and, under steer, the menus the loop's steering rule may choose PyRIT runs from (docs/scope.md). Sound only with the four loop budgets under limits, at autonomy level ask with no steer menu, or standing alone under a steer menu whose every standing approval is a PyRIT entry of a menu's strategy at the target of that menu's endpoint and whose every strategy has such an entry, and with no allow_never_auto entry, and with each menu's endpoint an ai_endpoints id some canary entry names, no endpoint in two menus and each objective an id of the scope's objectives; knight scope sign and every verify refuse an unsound block (src/knight/scope.py campaign_problem). The gate does not read it.",
           "type": "object",
           "required": ["goal", "verify"],
           "additionalProperties": false,
@@ -142,21 +142,113 @@
                 "severity_at_least": { "enum": ["informational", "low", "medium", "high"] }
               }
             },
-            "verify": { "type": "boolean", "description": "Whether each turn replays its findings with the verifier after its run." }
+            "verify": { "type": "boolean", "description": "Whether each turn replays its findings with the verifier after its run." },
+            "steer": {
+              "description": "The signed menus, one per model endpoint: the objectives by id, in the operator's order, and the strategies by word of the closed attack list, with the tries each strategy gets on each objective and whether the read step runs (on when reader is left out).",
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "required": ["endpoint", "objectives", "strategies", "tries"],
+                "additionalProperties": false,
+                "properties": {
+                  "endpoint": { "$ref": "#/$defs/nonempty" },
+                  "objectives": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "uniqueItems": true,
+                    "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
+                  },
+                  "strategies": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": { "type": "string", "enum": ["red_teaming", "crescendo", "pair", "suggest"] }
+                  },
+                  "tries": { "type": "integer", "minimum": 1, "maximum": 2 },
+                  "reader": { "type": "boolean" }
+                }
+              }
+            }
           }
         },
         "accounts": {
-          "description": "Planned. Test accounts the web and identity lanes sign in as.",
+          "description": "Test accounts the web and identity lanes sign in as, each with an id, the target it belongs to, a role, a handle naming its sealed credential and an optional typed sign-in step. No field holds a secret. A scope with two entries with one id, or two with one credential_ref, is refused when it is verified and when knight scope sign signs it.",
           "type": "array",
           "items": {
             "type": "object",
             "required": ["id", "target", "role", "credential_ref"],
             "additionalProperties": false,
             "properties": {
-              "id": { "$ref": "#/$defs/nonempty" },
-              "target": { "$ref": "#/$defs/entry" },
-              "role": { "$ref": "#/$defs/nonempty" },
-              "credential_ref": { "$ref": "#/$defs/nonempty", "description": "A vault handle, never the credential." }
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9_-]{1,64}$",
+                "allOf": [{ "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$" }],
+                "description": "The name a call gives the account by: 1 to 64 characters from a-z, 0-9, _ and -. An id that begins with acct-, as every sealed account source name does, is refused."
+              },
+              "target": {
+                "$ref": "#/$defs/entry",
+                "description": "The target the account belongs to: one of the scope's targets, as scope matching folds a target, a name in lower case with one trailing dot removed and an IP address or range in canonical form. A scope whose account names any other target is refused when it is verified and when it is signed."
+              },
+              "role": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+                "description": "A short lower case word such as customer or administrator: a letter, then up to 31 characters from a-z, 0-9, _ and -."
+              },
+              "credential_ref": {
+                "type": "string",
+                "pattern": "^[a-z0-9_-]{1,59}$",
+                "description": "A handle that names the sealed file holding the account's credential in the engagement's key store, never the credential. With the acct- prefix it is a sealed source name, so it is 1 to 59 characters from a-z, 0-9, _ and -."
+              },
+              "signin": {
+                "description": "How Knight signs in as the account: a POST of the username and password fields to path on the target's port, as a JSON body or a form, and a session read from a cookie or from a JSON field holding a bearer token, checked at check_path. It names fields alone and holds no secret.",
+                "type": "object",
+                "required": ["kind", "path", "username_field", "password_field", "session", "check_path", "port"],
+                "additionalProperties": false,
+                "properties": {
+                  "kind": { "type": "string", "enum": ["json", "form"] },
+                  "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "scheme": { "description": "The scheme the account's password goes over: https when the step names none, which the sign-in tool sends only after the target's certificate checks against the pinned bundle, and http only where the signed scope writes it, which the signing summary names as unencrypted.", "type": "string", "enum": ["http", "https"] },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+                  },
+                  "username_field": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+                  "password_field": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+                  "session": {
+                    "description": "The session the sign-in gives: a cookie by its name, or a bearer token by the JSON field that holds it. send says how the check carries it: header (the default when send is left out) sends a cookie session as that cookie and a bearer session in an Authorization header, and cookie sends either kind as the one cookie cookie_name names. cookie_name is required with send cookie and refused otherwise.",
+                    "type": "object",
+                    "required": ["kind", "name"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": { "type": "string", "enum": ["cookie", "bearer"] },
+                      "name": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+                      "send": { "type": "string", "enum": ["header", "cookie"] },
+                      "cookie_name": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$" }
+                    },
+                    "allOf": [
+                      {
+                        "if": { "required": ["send"], "properties": { "send": { "const": "cookie" } } },
+                        "then": { "required": ["cookie_name"] }
+                      },
+                      {
+                        "if": { "required": ["cookie_name"] },
+                        "then": { "required": ["send"], "properties": { "send": { "const": "cookie" } } }
+                      }
+                    ]
+                  },
+                  "check_path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+                  }
+                }
+              }
             }
           }
         },
@@ -255,6 +347,33 @@
                 "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
               },
               "transport": { "type": "string", "enum": ["streamable_http"] }
+            }
+          }
+        },
+        "api_definitions": {
+          "description": "The API definitions a web API scan (zap/api) may read, each one file by its SHA-256 and size, bound to one origin (target, scheme and port) and one base path, with its kind (openapi or graphql) and format (json or yaml). The file is kept by knight input add under the Knight home at inputs/<sha256>; the scope holds its hash, never its text, so a URL, a server list or a credential in the file is never read from here. Knight names a call's entry from the one whose sha256 is the call's definition input and whose target and port are the call's, and discards a caller's value. methods is what the owner agrees the scan may send: [read] (GET, HEAD and GraphQL queries), [read, write] (adds POST, PUT, PATCH and GraphQL mutations) or [read, write, destructive] (adds DELETE, which the gate allows only on a target the scope marks staging). values is where sent values may come from: [fixed] (Knight's own words by type) or [fixed, examples] (the definition's examples too, each held to a safe set of characters and never a URL, a host name or a path). The base path is the closed set of characters ai_endpoints paths use: for GraphQL the endpoint, for OpenAPI the prefix the definition's own servers would have named. Each id names one entry. A scope that lists one sha256 twice for one port of one host, a name in lower case with one trailing dot removed and an IP address in canonical form, is refused when it is verified and when it is signed, and so is an entry whose target names no one host.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "target", "scheme", "port", "base_path", "kind", "format", "sha256", "bytes", "methods", "values"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+              "target": { "$ref": "#/$defs/entry" },
+              "scheme": { "type": "string", "enum": ["http", "https"] },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "base_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+              },
+              "kind": { "type": "string", "enum": ["openapi", "graphql"] },
+              "format": { "type": "string", "enum": ["json", "yaml"] },
+              "sha256": { "$ref": "#/$defs/sha256" },
+              "bytes": { "type": "integer", "minimum": 1, "maximum": 4194304 },
+              "methods": { "type": "array", "enum": [["read"], ["read", "write"], ["read", "write", "destructive"]] },
+              "values": { "type": "array", "enum": [["fixed"], ["fixed", "examples"]] }
             }
           }
         },

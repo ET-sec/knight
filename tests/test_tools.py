@@ -237,7 +237,9 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
     assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}
-    assert rows["zap"]["exec_sha256"] == {"web/zap/active": active, "web/zap/baseline": zap}
+    # The API scan needs the hash of its definition, so it hashes only once a call names one.
+    assert f"{'':<15} exec_sha256 web/zap/api: none until a call names its inputs (definition None is not a SHA-256: 64 lower-case hex digits)" in lines
+    assert rows["zap"]["exec_sha256"] == {"web/zap/active": active, "web/zap/api": None, "web/zap/baseline": zap}
     assert rows["replay"]["exec_sha256"] == {"web/replay/request": None, "web/replay/active": None, "web/replay/send": None}
     # Each canary-plant profile needs the call's port, and the remove the plant call whose document it deletes, so
     # neither hashes until a call names its inputs.
@@ -247,20 +249,21 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
     # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
-    # and ai/garak/harmful-content as the exploit class profiles with a file, and say no capture class profile has one.
-    # web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's kev-verify with a
-    # placeholder hash and no standing entry
-    # there names web/zap/active; docs/architecture.md's names grandfathered Metasploit. A new exploit or capture class
-    # profile with a hash fails here, so the scope.md example is checked against it.
+    # ai/garak/harmful-content and web/zap/api (with no hash until a call names its definition)
+    # as the exploit class profiles with a file, and say no capture class
+    # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
+    # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
+    # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
+    # is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
-        "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content"}
+        "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
     entries = [line for line in example.splitlines() if line.lstrip().startswith("- {")]
-    assert entries and not [line for line in entries if "tool: zap" in line and "profile: active" in line]
+    assert entries and not [line for line in entries if "tool: zap" in line and ("profile: active" in line or "profile: api" in line)]
     assert "web/zap/active" not in example
     # The README's sentence and the two docs' name each of those profiles, and none
     # dates one by a step of an internal plan.
@@ -553,7 +556,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the twenty Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the twenty-three Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -570,11 +573,11 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The twenty Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The twenty-three Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
-# The images whose cleanup compiles the standard library first (the lab's seven do not).
+# The images whose cleanup compiles the standard library first (the lab's nine do not).
 COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
-            "replay"}
+            "replay", "signin"}
 
 
 def probed(tag: str) -> dict:
@@ -585,21 +588,23 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the twenty Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
-    Agent Scan as the debut install's images (images.ensure), Knight's own nine by images.ready, and the lab's seven by the
+    """The tag of one of the twenty-three Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
+    Agent Scan as the debut install's images (images.ensure), Knight's own ten by images.ready, and the lab's nine by the
     lab's compose file, as the lab job builds them (Q-B), under compose's own tags."""
     if name in ("agent-scan", "crawler", "garak", "pyrit"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("agent-probe", "broker", "canary", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay"):
+    if name in ("agent-probe", "broker", "canary", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),
+                    "lab/accounts": ("accounts", "knight-lab-accounts:local"),
                     "lab/assistant": ("canary", "knight-lab-assistant:local"),
                     "lab/ledgerapi": ("ledgerapi", "knight-lab-ledgerapi:local"),
                     "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local"),
                     "lab/agents": ("n8n", "knight-lab-agents:local"),
+                    "lab/apishop": ("apishop", "knight-lab-apishop:local"),
                     "lab/oast": ("oast-listener", "knight-lab-oast:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast"))
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 

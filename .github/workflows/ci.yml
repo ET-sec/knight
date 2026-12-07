@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
         run: |
           want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
@@ -89,11 +89,13 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
+          tests/live/test_accounts_live.py
           tests/live/test_egress_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_m5_agents_live.py
           tests/live/test_net_isolation_live.py
           tests/live/test_witness_live.py
+          tests/live/test_zap_api_live.py
           tests/live/test_zap_oast_live.py
           tests/property/test_gate_properties.py
           tests/test_audit.py
@@ -122,6 +124,7 @@ jobs:
           tests/test_pins.py
           tests/test_plan.py
           tests/test_plan_frozen.py
+          tests/test_reader.py
           tests/test_report_isolation_basis.py
           tests/test_report_reason_sites.py
           tests/test_sandbox.py
@@ -153,7 +156,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
         run: |
           want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
@@ -249,7 +252,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
         run: |
           want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
@@ -335,7 +338,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
         run: |
           want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
@@ -388,6 +391,7 @@ jobs:
           tests/test_findings.py
           tests/test_gate_metadata.py
           tests/test_graph_channels.py
+          tests/test_invoke_atomic_folder.py
           tests/test_keystore.py
           tests/test_keystore_closed.py
           tests/test_ledgerline.py
@@ -404,6 +408,7 @@ jobs:
           tests/test_pyrit_image.py
           tests/test_reconcile.py
           tests/test_replay.py
+          tests/test_signin.py
           tests/test_schedjournal.py
           tests/test_shardcount.py
           tests/test_supply_consent.py
@@ -423,7 +428,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
         run: |
           want="$(grep -oE '"opa_linux_amd64": "[0-9a-f]{64}"' src/knight/opa.py | cut -d'"' -f4)"
@@ -491,9 +496,12 @@ jobs:
           tests/test_report_joust.py
           tests/test_run.py
           tests/test_run_egress.py
+          tests/test_run_signin.py
           tests/test_sched.py
           tests/test_sched_scenarios.py
           tests/test_scope.py
+          tests/test_accounts.py
+          tests/test_accounts_keys.py
           tests/test_supply_trust.py
           tests/test_wire.py
           tests/test_wrapper_live.py
@@ -554,7 +562,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       # setup-opa checks no hash, so the opa it put on the path must be the
       # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
@@ -680,7 +688,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       # setup-opa checks no hash, so the opa it put on the path must be the
       # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
@@ -717,8 +725,8 @@ jobs:
         env:
           # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
           # and a GitHub release is what the tool freshness check can follow.
-          RELEASE: release-20261026.0
-          SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
+          RELEASE: release-20261123.1
+          SHA256: 95c23cd8eda66eab351717e5ee2b1a5703f848bb73ac855a7b281e1c6cd178e8
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
@@ -848,6 +856,7 @@ jobs:
           tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
           tests/live/test_crash_points_live.py
+          tests/live/test_zap_api_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -947,7 +956,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       # setup-opa checks no hash, so the opa it put on the path must be the
       # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
@@ -983,8 +992,8 @@ jobs:
         env:
           # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
           # and a GitHub release is what the tool freshness check can follow.
-          RELEASE: release-20261026.0
-          SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
+          RELEASE: release-20261123.1
+          SHA256: 95c23cd8eda66eab351717e5ee2b1a5703f848bb73ac855a7b281e1c6cd178e8
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
@@ -1171,7 +1180,7 @@ jobs:
           persist-credentials: false
       - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
-          version: 1.22.0
+          version: 1.23.0
       # setup-opa checks no hash, so the opa it put on the path must be the
       # release asset src/knight/opa.py pins for linux amd64 before anything runs it.
       - name: Check the OPA binary against the SHA-256 src/knight/opa.py pins
@@ -1207,8 +1216,8 @@ jobs:
         env:
           # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
           # and a GitHub release is what the tool freshness check can follow.
-          RELEASE: release-20261026.0
-          SHA256: 096589d2d6078ba4caa26aa0200932f571aa5da9d08a5156b98ab1d93fa54468
+          RELEASE: release-20261123.1
+          SHA256: 95c23cd8eda66eab351717e5ee2b1a5703f848bb73ac855a7b281e1c6cd178e8
         run: |
           set -euo pipefail
           if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
@@ -1320,6 +1329,10 @@ jobs:
       # image this job already builds for the proxy exit test serves it. The live tests of tests/test_run.py moved here
       # from lab when lab's run on 92720f40 took 39 minutes 57 seconds of its 45, so lab, lab-2 and
       # lab-3 each sit near 31 minutes at that run's speeds.
+      # M3b part 5's lab account test runs here (it ran in lab until lab passed
+      # the advisory line; scripts/lab-minutes.toml gives what it adds). The step prints short tracebacks
+      # (scripts/check_repo.py SHORT_TRACEBACK_MODULES): the long form prints each frame's arguments, and that test's
+      # frames hold the lab's seeded accounts.
       - name: Live tests against the bundled lab, the M3b exit and ZAP active-scan tests
         env:
           PYTHONPATH: src
@@ -1329,7 +1342,7 @@ jobs:
           KNIGHT_SHARD_COUNT: "1"
           PYTHONUNBUFFERED: "1"
         run: >-
-          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_m3b_exit.py tests/test_m3b_state_change.py
+          timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v --tb=short tests/test_m3b_exit.py tests/test_m3b_state_change.py
           tests/live/test_oast_live.py
           tests/live/test_modelpipe_live.py
           tests/live/test_m5_proxy_exit.py
@@ -1338,6 +1351,7 @@ jobs:
           tests/live/test_m5_harmful_exit.py
           tests/live/test_pyrit_strategies_measure.py
           tests/test_run.py
+          tests/live/test_accounts_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

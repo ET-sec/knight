@@ -803,3 +803,24 @@ test_an_osint_call_carrying_a_canary_is_refused if {
 	not A(i)
 	A(ct)
 }
+
+# The API scan's harness fields never ride the osint path either (the hash and the scheme):
+# each one alone fails osint_no_listener_fields, and allow with it, while the same call without it
+# passes.
+osint_api_fields := [
+	{"api_definition": "shop-definition"},
+	{"api_methods": "read"},
+	{"api_values": "fixed"},
+	{"api_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	{"api_scheme": "http"},
+]
+
+test_an_osint_call_carrying_an_api_field_is_refused if {
+	every f in osint_api_fields {
+		i := object.union(ct, f)
+		not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon
+		not A(i)
+	}
+	gate.osint_no_listener_fields with input as ct with data.scope as scope with time.now_ns as g.noon
+	A(ct)
+}

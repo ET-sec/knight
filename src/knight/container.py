@@ -131,8 +131,8 @@ cannot see that path fails the tool's docker run and no tool starts;
 knight-net's VM mounts no host folder, so the run loop refuses a proxied
 call there before anything is built or claimed (run.PROXY_KNIGHT_NET).
 
-A call runs under the in-image wrapper (wrapper/, at WRAPPER in nmap's and
-naabu's images) when `wrapped` says so: its profile declares `output` and its
+A call runs under the in-image wrapper (wrapper/, at WRAPPER in nmap's,
+naabu's and zap-active's images) when `wrapped` says so: its profile declares `output` and its
 spec is not a resolve lookup, so nmap's lab name lookup runs the tool itself.
 Such a container starts with stdin open and the wrapper as its entrypoint, and
 nothing follows the image: `control_feed` writes the control header, which

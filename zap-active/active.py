@@ -38,6 +38,15 @@ such listener, and oast's own counters must show no payload issued and no
 interaction seen, or the report is withheld. Any failed check fails the
 call with no report.
 
+With --plan api there is no spider and no seed. The definition the call pins by --definition-sha256
+comes on stdin, from the in-image wrapper, and is read before ZAP starts (definition_requests, with its caps), checked
+against the pin a third time, and dropped before ZAP takes its heap. Each request it names is built on this origin and
+the scope entry's base path, held to the scope pattern, and put into ZAP once through sendRequest with redirects off.
+The active scanner then runs on one node at a time, its own method and body, injecting into the query and a JSON or form body
+alone; for GraphQL the query text and operation name are kept whole. After the scan the whole of ZAP's history is read
+back, and a request to another origin, or with a method or path the call's methods word does not allow, withholds the
+report and fails the call (history_check).
+
 Run as `active.py --self-check` and nothing else, it is the image build's
 load check: it starts ZAP as a scan does, with no target and, in the
 Dockerfile, no network, and fails unless ZAP lists every rule id of every
@@ -70,6 +79,8 @@ stderr, and only when the scan fails.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import itertools
 import http.client
 import ipaddress
 import json
@@ -242,6 +253,751 @@ def oast_target(a: argparse.Namespace) -> tuple[str, int | None] | None:
     return (a.oast_listener, a.oast_port)
 
 
+# The API definition reader. A zap.api call hands the wrapper one definition, OpenAPI 3 or a GraphQL
+# introspection result, in JSON or YAML, as the file the owner listed in the signed scope by its SHA-256. The file is one
+# an outsider may have written, so it is read here, inside the container, before ZAP starts, with the limits below,
+# and nothing it says names where a request goes: every URL is this call's origin, then the scope entry's base path,
+# then a path the definition names, held to the seed characters and to the scope pattern. A server list, an absolute
+# link, a $ref to anything but this document, an anchor, an alias or a tag never reaches a request. What is read is
+# counted; what is refused stops the call with nothing sent, in fixed words that quote nothing of the file.
+MAX_DEFINITION_BYTES = 4 * 1024 * 1024
+DEFINITION_DEPTH = 64  # nesting of objects and lists, in either format
+DEFINITION_TOKENS = 200_000  # JSON's {, [ and , outside strings, counted before json reads the bytes
+DEFINITION_EVENTS = 200_000  # YAML's parser events, counted as they come
+REF_DEPTH = 32  # $ref links followed from one place
+REF_NODES = 100_000  # values looked at while $ref links are followed, over the whole read
+MAX_OPERATIONS_READ = 500
+MAX_OPERATIONS_BUILT = 200
+MAX_PARAMETERS = 64  # per operation
+MAX_PROPERTIES = 32  # per body object
+BODY_DEPTH = 4
+# Values built for one body, every object, list and scalar counted: a $ref used at each level fans out, so the shape
+# caps alone let one body reach 32 to the 4th values. Past it the operation is skipped. A null
+# counts too, and so does each allOf part and each property entry the body's objects hold, valid
+# name or not, against MAX_BODY_WORK, so one counted value cannot cost a walk of a whole large mapping.
+MAX_BODY_VALUES = 1024
+MAX_BODY_WORK = 16_384
+MAX_PATH_CHARS = 1024
+GRAPHQL_TYPES = 2000
+GRAPHQL_FIELDS = 20_000
+GRAPHQL_ARGUMENTS = 32  # per field
+GRAPHQL_TYPE_DEPTH = 8  # GraphQL's non-null and list wrappers around one named type
+API_KINDS = ("openapi", "graphql")
+API_FORMATS = ("json", "yaml")
+# Where the image holds 16 of the 17 Python files of the PyYAML release its pinned base ships, all but cyaml.py (zap-active/Dockerfile
+# copies them after the harden check, which strips the base's own copy, and pins each by SHA-256). read_yaml puts the
+# folder first on the import path when it is there; a test host reads with the PyYAML its dev lock pins, the same release.
+PYYAML = "/opt/knight/pyyaml"
+# Each methods word adds to the one before it; GraphQL queries go as POST under read.
+API_METHODS = {"read": ("GET", "HEAD"), "write": ("GET", "HEAD", "POST", "PUT", "PATCH"),
+               "destructive": ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")}
+API_VALUES = ("fixed", "examples")
+SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+API_NAME = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]{0,63}")
+# An example value is sent under values: examples only in the form of its schema's type, and
+# never as an address in any spelling a resolver reads, whatever type the definition gives it: a
+# string is a short word of letters, digits, _ and - that is not localhost and not a hexadecimal number; an integer, a
+# number or a string of digits alone is plain decimal and not an address number (address_number: 2130706433 is
+# 127.0.0.1 to inet_aton, 169.16689662 is 169.254.169.254, 0 is 0.0.0.0); a boolean is true or false. A word of one
+# label, such as metadata, cannot be told from a host name and is sent as a word.
+SAFE_EXAMPLE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SAFE_NUMBER = {"integer": re.compile(r"-?(0|[1-9][0-9]{0,17})"), "number": re.compile(r"-?(0|[1-9][0-9]{0,17})(\.[0-9]{1,17})?"),
+               "boolean": re.compile(r"true|false")}
+ADDRESS_WORD = re.compile(r"0[xX][0-9A-Fa-f]*")
+# inet_aton reads a whole number n as the address n, so below 2**24 it is an address in 0.0.0.0/8, which no route
+# reaches but 0 itself.
+LOW_ADDRESSES = 1 << 24
+POINTER_INDEX = re.compile(r"0|[1-9][0-9]{0,8}")
+FIXED_WORDS = {"string": "knight", "integer": "1", "number": "1", "boolean": "true"}
+GRAPHQL_FIXED = {"String": "knight", "ID": "knight", "Int": 1, "Float": 1, "Boolean": True}
+YAML_NULL = frozenset({"", "~", "null", "Null", "NULL"})
+YAML_TRUE = frozenset({"true", "True", "TRUE"})
+YAML_FALSE = frozenset({"false", "False", "FALSE"})
+YAML_INT = re.compile(r"-?(0|[1-9][0-9]{0,30})")
+YAML_FLOAT = re.compile(r"-?(0|[1-9][0-9]{0,30})(\.[0-9]{1,30})?([eE][-+]?[0-9]{1,3})?")
+DEFINITION_REFUSED = "the API definition is refused ({}); nothing was scanned"
+
+
+class ApiRequest:
+    """One request the definition names, built on this call's origin: its method, its URL, and its body and the body's
+    type for a write, or None."""
+
+    __slots__ = ("method", "url", "body", "content_type")
+
+    def __init__(self, method: str, url: str, body: str | None = None, content_type: str | None = None) -> None:
+        self.method, self.url, self.body, self.content_type = method, url, body, content_type
+
+    def __repr__(self) -> str:
+        return f"ApiRequest({self.method!r}, {self.url!r}, {self.body!r}, {self.content_type!r})"
+
+
+def refused(why: str) -> ScanError:
+    return ScanError(DEFINITION_REFUSED.format(why))
+
+
+def _duplicate_free(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise refused("a key is repeated in one object")
+        out[key] = value
+    return out
+
+
+def _no_constant(_name: str) -> object:
+    raise refused("it holds NaN or Infinity, which JSON does not")
+
+
+def read_json(data: bytes) -> object:
+    """The document in `data`, read by Python's json after one pass over the bytes outside strings that refuses nesting
+    past DEFINITION_DEPTH and more than DEFINITION_TOKENS of {, [ and ,, so a flood or a deep nest is refused before
+    json builds anything (100,000 brackets raise RecursionError in json, probe P8). Repeated keys, NaN and Infinity,
+    and bytes that are not UTF-8 are refused."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise refused("it is not UTF-8") from None
+    depth = tokens = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            tokens += 1
+            if depth > DEFINITION_DEPTH:
+                raise refused(f"it nests deeper than {DEFINITION_DEPTH}")
+        elif ch in "}]":
+            depth -= 1
+        elif ch == ",":
+            tokens += 1
+        if tokens > DEFINITION_TOKENS:
+            raise refused(f"it holds more than {DEFINITION_TOKENS} values")
+    try:
+        return json.loads(text, object_pairs_hook=_duplicate_free, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        raise refused("it is not one JSON document") from None
+
+
+def _yaml_scalar(value: str, plain: bool) -> object:
+    """A YAML scalar as JSON's types alone: a quoted or block scalar is text; a plain one is null, true, false, a whole
+    number or a decimal number in YAML 1.2's JSON spelling, and text otherwise, so 2026-12-02, yes and 0x1F stay text."""
+    if not plain:
+        return value
+    if value in YAML_NULL:
+        return None
+    if value in YAML_TRUE:
+        return True
+    if value in YAML_FALSE:
+        return False
+    if YAML_INT.fullmatch(value):
+        return int(value)
+    if YAML_FLOAT.fullmatch(value):
+        return float(value)
+    return value
+
+
+def read_yaml(data: bytes) -> object:
+    """The document in `data`, built from PyYAML's pure Python parser events alone: no constructor and no resolver of
+    PyYAML's runs, so nothing but JSON's types is ever made. An anchor, an alias, a tag, a tag directive, a merge key,
+    a key that is not a scalar, a repeated key, a second document, nesting past DEFINITION_DEPTH and more than
+    DEFINITION_EVENTS events refuse the file as they come, before the rest is read. Bytes that are not UTF-8, and
+    anything PyYAML's reader or parser refuses, such as a control character, refuse it too."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise refused("it is not UTF-8") from None
+    if os.path.isdir(PYYAML) and PYYAML not in sys.path:
+        sys.path.insert(0, PYYAML)
+    from yaml import events as ev
+    from yaml.error import YAMLError
+    from yaml.parser import Parser
+    from yaml.reader import Reader
+    from yaml.scanner import Scanner
+
+    class Events(Reader, Scanner, Parser):
+        def __init__(self, stream: str) -> None:
+            Reader.__init__(self, stream)
+            Scanner.__init__(self)
+            Parser.__init__(self)
+
+    # Each open collection is [container, key waiting for its value or None, keys seen]; a list has no keys.
+    stack: list[list] = []
+    root: list[object] = []
+    documents = count = 0
+    try:
+        events = Events(text)
+        while events.check_event():
+            event = events.get_event()
+            count += 1
+            if count > DEFINITION_EVENTS:
+                raise refused(f"it holds more than {DEFINITION_EVENTS} values")
+            if isinstance(event, ev.AliasEvent) or getattr(event, "anchor", None) is not None:
+                raise refused("it uses a YAML anchor or alias")
+            if getattr(event, "tag", None) is not None:
+                raise refused("it uses a YAML tag")
+            if isinstance(event, ev.DocumentStartEvent):
+                documents += 1
+                if documents > 1 or event.tags:
+                    raise refused("it is not one YAML document without directives")
+                continue
+            if isinstance(event, (ev.StreamStartEvent, ev.StreamEndEvent, ev.DocumentEndEvent)):
+                continue
+            if isinstance(event, (ev.MappingEndEvent, ev.SequenceEndEvent)):
+                done = stack.pop()[0]
+                value: object = done
+            elif isinstance(event, ev.MappingStartEvent):
+                stack.append([{}, None, set()])
+                if len(stack) > DEFINITION_DEPTH:
+                    raise refused(f"it nests deeper than {DEFINITION_DEPTH}")
+                continue
+            elif isinstance(event, ev.SequenceStartEvent):
+                stack.append([[], None, None])
+                if len(stack) > DEFINITION_DEPTH:
+                    raise refused(f"it nests deeper than {DEFINITION_DEPTH}")
+                continue
+            elif isinstance(event, ev.ScalarEvent):
+                plain = event.style is None
+                top = stack[-1] if stack else None
+                if top is not None and isinstance(top[0], dict) and top[1] is None:
+                    # A key: its text as written, so 200 and "200" are one key, as JSON has them.
+                    if plain and event.value == "<<":
+                        raise refused("it uses a YAML merge key")
+                    if event.value in top[2]:
+                        raise refused("a key is repeated in one object")
+                    top[1] = event.value
+                    top[2].add(event.value)
+                    continue
+                value = _yaml_scalar(event.value, plain)
+            else:
+                raise refused("it holds a YAML event the reader does not read")
+            if not stack:
+                root.append(value)
+                continue
+            top = stack[-1]
+            if isinstance(top[0], dict):
+                if top[1] is None:
+                    raise refused("a key is not text")
+                top[0][top[1]] = value
+                top[1] = None
+            else:
+                top[0].append(value)
+    except YAMLError:
+        raise refused("it is not one YAML document") from None
+    except RecursionError:
+        raise refused(f"it nests deeper than {DEFINITION_DEPTH}") from None
+    if len(root) != 1:
+        raise refused("it is not one YAML document")
+    return root[0]
+
+
+class _Refs:
+    """Follows a document's own $ref links: a text starting #/ alone, read as a JSON pointer, at most REF_DEPTH from one
+    place, at most REF_NODES values over the whole read, and never round a cycle."""
+
+    def __init__(self, doc: object) -> None:
+        self.doc = doc
+        self.nodes = 0
+        self.resolved = 0
+
+    def check_all(self) -> None:
+        """Refuse the document when any $ref in it, read or not, names anything but this document."""
+        # Not counted against REF_NODES: the walk is bounded by DEFINITION_TOKENS and DEFINITION_EVENTS already.
+        todo = [self.doc]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, dict):
+                if "$ref" in node and not (isinstance(node["$ref"], str) and node["$ref"].startswith("#/")
+                                           and "%" not in node["$ref"]):
+                    raise refused("a $ref names something outside this document")
+                todo.extend(node.values())
+            elif isinstance(node, list):
+                todo.extend(node)
+
+    def _spend(self) -> None:
+        self.nodes += 1
+        if self.nodes > REF_NODES:
+            raise refused(f"following its $ref links looks at more than {REF_NODES} values")
+
+    def _pointer(self, ref: str) -> object:
+        node = self.doc
+        for raw in ref[2:].split("/"):
+            part = raw.replace("~1", "/").replace("~0", "~")
+            self._spend()
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and POINTER_INDEX.fullmatch(part) and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                raise refused("a $ref names nothing in this document")
+        return node
+
+    def get(self, node: object) -> object:
+        """`node` with its $ref links followed."""
+        seen: list[str] = []
+        while isinstance(node, dict) and "$ref" in node:
+            ref = node["$ref"]
+            if ref in seen:
+                raise refused("its $ref links go round a cycle")
+            seen.append(ref)
+            if len(seen) > REF_DEPTH:
+                raise refused(f"its $ref links go deeper than {REF_DEPTH}")
+            node = self._pointer(ref)
+            self.resolved += 1
+        return node
+
+
+def address_number(text: str) -> bool:
+    """Whether plain decimal `text` may be read by a resolver as a usable IPv4 address: a whole number that is 0 or at
+    least LOW_ADDRESSES, or a number with a fraction whose whole part is not 0 (inet_aton's a.b form) or whose value is
+    0. A negative number no resolver reads as an address."""
+    if text.startswith("-"):
+        return False
+    whole, _, fraction = text.partition(".")
+    if not fraction:
+        return int(whole) == 0 or int(whole) >= LOW_ADDRESSES
+    return whole != "0" or int(fraction) == 0
+
+
+def safe_example(kind: str, text: str) -> bool:
+    """Whether example `text` may be sent for a value of JSON schema type `kind` (SAFE_EXAMPLE's comment)."""
+    if kind == "string" and text.isascii() and text.isdigit():
+        kind = "integer"
+    if kind in SAFE_NUMBER:
+        return bool(SAFE_NUMBER[kind].fullmatch(text)) and (kind == "boolean" or not address_number(text))
+    return bool(SAFE_EXAMPLE.fullmatch(text)) and not ADDRESS_WORD.fullmatch(text) and text.lower() != "localhost"
+
+
+class _Plan:
+    """What one read builds: the requests and the counts the summary reports. The counts name kinds of things and
+    never quote the definition."""
+
+    def __init__(self, methods: str, values: str, base: str, pattern: str) -> None:
+        self.methods, self.values, self.base, self.pattern = methods, values, base, pattern
+        self.requests: list[ApiRequest] = []
+        self.counts = {"operations_read": 0, "operations_built": 0, "servers_named": 0, "refs_resolved": 0,
+                       "examples_used": 0, "examples_refused": 0}
+        self.skipped: dict[str, int] = {}
+
+    def skip(self, why: str) -> None:
+        self.skipped[why] = self.skipped.get(why, 0) + 1
+
+    def add(self, request: ApiRequest) -> bool:
+        """Keep `request` when the built cap allows; False when it is full."""
+        if len(self.requests) >= MAX_OPERATIONS_BUILT:
+            self.skip("over_built_cap")
+            return False
+        # Every URL is built from the origin and checked characters; this holds it to the scope pattern again.
+        if not re.fullmatch(self.pattern, request.url):
+            raise refused("a built request does not stay on the scanned origin")
+        self.requests.append(request)
+        self.counts["operations_built"] = len(self.requests)
+        return True
+
+    def value(self, kind: str, candidates: list[object]) -> str:
+        """The text sent for one value of JSON schema type `kind`: under values fixed, Knight's word for the type; under
+        examples, the first candidate (an example, a default, the first enum value) in the safe form of its type
+        (safe_example), passing over each one that is not, and the fixed word when none is."""
+        fixed = FIXED_WORDS.get(kind, "knight")
+        if self.values != "examples":
+            return fixed
+        for candidate in candidates:
+            if isinstance(candidate, bool):
+                text = "true" if candidate else "false"
+            elif isinstance(candidate, int):
+                text = str(candidate)
+            elif isinstance(candidate, float) and candidate == candidate and abs(candidate) != float("inf"):
+                text = repr(candidate)
+            elif isinstance(candidate, str):
+                text = candidate
+            else:
+                continue
+            if safe_example(kind, text):
+                self.counts["examples_used"] += 1
+                return text
+            self.counts["examples_refused"] += 1
+        return fixed
+
+    def done(self) -> tuple[list[ApiRequest], dict[str, object]]:
+        sent: dict[str, int] = {}
+        for request in self.requests:
+            sent[request.method] = sent.get(request.method, 0) + 1
+        counts: dict[str, object] = dict(self.counts)
+        counts["skipped"] = dict(sorted(self.skipped.items()))
+        counts["sent_by_method"] = dict(sorted(sent.items()))
+        return self.requests, counts
+
+
+def _candidates(refs: _Refs, *nodes: object) -> list[object]:
+    """The example, default and first enum value of each node in order, followed through $ref."""
+    out: list[object] = []
+    for node in nodes:
+        node = refs.get(node)
+        if not isinstance(node, dict):
+            continue
+        for key in ("example", "default"):
+            if key in node:
+                out.append(node[key])
+        if isinstance(node.get("enum"), list) and node["enum"]:
+            out.append(node["enum"][0])
+    return out
+
+
+def _schema_type(schema: object) -> str:
+    kind = schema.get("type") if isinstance(schema, dict) else None
+    if isinstance(kind, list):  # OpenAPI 3.1 allows a list, such as [string, "null"]
+        kind = next((k for k in kind if k != "null"), None)
+    return kind if isinstance(kind, str) else "string"
+
+
+class _OverBodyCap(Exception):
+    """A body past MAX_BODY_VALUES or MAX_BODY_WORK; _openapi_request skips its operation."""
+
+
+def _spend(budget: list[int], which: int) -> None:
+    """Spend one of a body's values (0) or of its work (1), raising _OverBodyCap past the cap."""
+    budget[which] += 1
+    if budget[which] > (MAX_BODY_VALUES, MAX_BODY_WORK)[which]:
+        raise _OverBodyCap
+
+
+def _body_value(plan: _Plan, refs: _Refs, schema: object, depth: int, budget: list[int]) -> object:
+    """A value for a body built from its schema: an object of at most MAX_PROPERTIES properties whose names are in
+    the API name set, a list of one item, or a scalar by plan.value. Past BODY_DEPTH a value is null. Each value, a
+    null and a oneOf or anyOf choice among them, spends one of `budget`'s values, each allOf part and property entry
+    looked at spends one of its work, and _OverBodyCap is raised when the body would pass either cap."""
+    _spend(budget, 0)
+    schema = refs.get(schema)
+    if not isinstance(schema, dict) or depth > BODY_DEPTH:
+        return None
+    for key in ("oneOf", "anyOf"):
+        if isinstance(schema.get(key), list) and schema[key]:
+            return _body_value(plan, refs, schema[key][0], depth + 1, budget)
+    kind = _schema_type(schema)
+    properties: dict[str, object] = {}
+    parts = schema.get("allOf") if isinstance(schema.get("allOf"), list) else []
+    for part in itertools.chain((schema,), parts):  # read one by one, so a long list stops at the cap
+        _spend(budget, 1)
+        part = refs.get(part)
+        if isinstance(part, dict) and isinstance(part.get("properties"), dict):
+            kind = "object"
+            for name, sub in part["properties"].items():
+                _spend(budget, 1)
+                properties[name] = sub
+    if kind == "object":
+        out: dict[str, object] = {}
+        for name, sub in properties.items():
+            if len(out) >= MAX_PROPERTIES:
+                plan.skip("over_property_cap")
+                break
+            if not API_NAME.fullmatch(name):
+                plan.skip("property_name")
+                continue
+            out[name] = _body_value(plan, refs, sub, depth + 1, budget)
+        return out
+    if kind == "array":
+        return [_body_value(plan, refs, schema.get("items"), depth + 1, budget)]
+    text = plan.value(kind, _candidates(refs, schema))
+    if kind in ("integer", "number") and YAML_FLOAT.fullmatch(text):
+        return int(text) if YAML_INT.fullmatch(text) else float(text)
+    if kind == "boolean":
+        return text == "true"
+    return text
+
+
+def _openapi_path(path: object) -> list[tuple[str, str]] | None:
+    """The segments of a path the definition names, each ("literal", text) or ("param", name), or None when the path is
+    not one Knight sends: not text, too long, not starting /, an empty, . or .. segment, a character outside the seed
+    set (so no scheme, host, @, %, \\, ? or #), or a template that is not a whole segment."""
+    if not isinstance(path, str) or not path.startswith("/") or len(path) > MAX_PATH_CHARS:
+        return None
+    parts = path[1:].split("/")
+    trailing = len(parts) > 1 and parts[-1] == ""
+    if trailing:
+        parts = parts[:-1]  # one trailing slash, kept on the URL as the definition names it
+    if parts == [""]:
+        return None if trailing else []  # // is an empty segment, never the root
+    out: list[tuple[str, str]] = []
+    for part in parts:
+        if part.startswith("{") and part.endswith("}") and API_NAME.fullmatch(part[1:-1]):
+            out.append(("param", part[1:-1]))
+        elif SEGMENT.fullmatch(part) and part not in (".", ".."):
+            out.append(("literal", part))
+        else:
+            return None
+    return out + [("literal", "")] if trailing else out
+
+
+def _count_servers(node: object) -> int:
+    return 1 if isinstance(node, dict) and "servers" in node else 0
+
+
+def openapi_requests(doc: object, plan: _Plan, refs: _Refs) -> None:
+    if not isinstance(doc, dict) or "swagger" in doc or not (isinstance(doc.get("openapi"), str) and doc["openapi"].startswith("3.")):
+        raise refused("it is not an OpenAPI 3 document; Swagger 2.0 is not read")
+    plan.counts["servers_named"] = _count_servers(doc)
+    allowed = API_METHODS[plan.methods]
+    paths = doc.get("paths")
+    if not isinstance(paths, dict):
+        raise refused("it holds no paths object")
+    for path, item in paths.items():
+        item = refs.get(item)
+        if not isinstance(item, dict):
+            plan.skip("path_item")
+            continue
+        plan.counts["servers_named"] += _count_servers(item)
+        segments = _openapi_path(path)
+        shared = item.get("parameters") if isinstance(item.get("parameters"), list) else []
+        for verb in ("get", "head", "post", "put", "patch", "delete", "options", "trace"):
+            if verb not in item:
+                continue
+            if plan.counts["operations_read"] >= MAX_OPERATIONS_READ:
+                plan.skip("over_read_cap")
+                continue
+            plan.counts["operations_read"] += 1
+            operation = refs.get(item[verb])
+            plan.counts["servers_named"] += _count_servers(operation)
+            method = verb.upper()
+            if method not in API_METHODS["destructive"]:
+                plan.skip("method_never_sent")
+                continue
+            if method not in allowed:
+                plan.skip("method_not_allowed")
+                continue
+            if segments is None:
+                plan.skip("path")
+                continue
+            if not isinstance(operation, dict):
+                plan.skip("operation")
+                continue
+            request = _openapi_request(plan, refs, method, segments, shared, operation)
+            if request is not None and not plan.add(request):
+                return
+
+
+def _openapi_request(plan: _Plan, refs: _Refs, method: str, segments: list[tuple[str, str]], shared: list[object],
+                     operation: dict[str, object]) -> ApiRequest | None:
+    own = operation.get("parameters") if isinstance(operation.get("parameters"), list) else []
+    by_key: dict[tuple[str, str], dict[str, object]] = {}
+    for raw in [*shared, *own]:  # an operation's own parameter replaces the path item's of one name and place
+        param = refs.get(raw)
+        if isinstance(param, dict) and isinstance(param.get("name"), str) and isinstance(param.get("in"), str):
+            by_key[(param["in"], param["name"])] = param
+    if len(by_key) > MAX_PARAMETERS:
+        plan.skip("over_parameter_cap")
+        return None
+    filled: dict[str, str] = {}
+    query: list[tuple[str, str]] = []
+    for (place, name), param in by_key.items():
+        if place in ("header", "cookie"):
+            plan.skip("header_or_cookie_parameter")
+            continue
+        if not API_NAME.fullmatch(name):
+            if place == "path":
+                plan.skip("path_parameter_name")
+                return None
+            plan.skip("parameter_name")
+            continue
+        schema = refs.get(param.get("schema"))
+        text = plan.value(_schema_type(schema), _candidates(refs, param, schema))
+        if place == "path":
+            filled[name] = text
+        elif place == "query":
+            query.append((name, text))
+        else:
+            plan.skip("parameter_place")
+    parts = []
+    for kind, text in segments:
+        if kind == "param" and text not in filled:
+            plan.skip("path_parameter_missing")
+            return None
+        parts.append(filled[text] if kind == "param" else text)
+    url = plan.base + "/" + "/".join(parts)
+    if query:
+        url += "?" + "&".join(f"{n}={v}" for n, v in query)
+    if method not in ("POST", "PUT", "PATCH"):
+        return ApiRequest(method, url)
+    body = refs.get(operation.get("requestBody"))
+    content = refs.get(body.get("content")) if isinstance(body, dict) else None
+    if not isinstance(content, dict):
+        return ApiRequest(method, url, "", None)
+    for media, form in (("application/json", False), ("application/x-www-form-urlencoded", True)):
+        entry = refs.get(content.get(media))
+        if isinstance(entry, dict):
+            try:
+                value = _body_value(plan, refs, entry.get("schema"), 1, [0, 0])
+            except _OverBodyCap:
+                plan.skip("over_body_cap")
+                return None
+            if not form:
+                return ApiRequest(method, url, json.dumps(value, separators=(",", ":")), media)
+            if not isinstance(value, dict):
+                plan.skip("form_body")
+                return None
+            fields = [(k, v) for k, v in value.items() if isinstance(v, (str, int, float)) and not isinstance(v, bool)]
+            return ApiRequest(method, url, "&".join(f"{k}={v}" for k, v in fields), media)
+    plan.skip("body_type")
+    return None
+
+
+def _graphql_type(ref: object, depth: int = 0) -> tuple[str, str, str] | None:
+    """A field's or argument's type as (its GraphQL spelling, the named type's kind, the named type's name), or None
+    for one that is not GraphQL's non-null and list wrappers, at most GRAPHQL_TYPE_DEPTH, round one named type."""
+    if not isinstance(ref, dict) or depth > GRAPHQL_TYPE_DEPTH:
+        return None
+    kind = ref.get("kind")
+    if kind in ("NON_NULL", "LIST"):
+        inner = _graphql_type(ref.get("ofType"), depth + 1)
+        if inner is None:
+            return None
+        return (f"{inner[0]}!" if kind == "NON_NULL" else f"[{inner[0]}]"), inner[1], inner[2]
+    name = ref.get("name")
+    if isinstance(kind, str) and isinstance(name, str) and GRAPHQL_NAME.fullmatch(name):
+        return name, kind, name
+    return None
+
+
+def graphql_requests(doc: object, plan: _Plan) -> None:
+    data = doc.get("data") if isinstance(doc, dict) and isinstance(doc.get("data"), dict) else doc
+    schema = data.get("__schema") if isinstance(data, dict) else None
+    if not isinstance(schema, dict) or not isinstance(schema.get("types"), list):
+        raise refused("it is not a GraphQL introspection result")
+    if len(schema["types"]) > GRAPHQL_TYPES:
+        raise refused(f"it holds more than {GRAPHQL_TYPES} types")
+    types: dict[str, dict[str, object]] = {}
+    fields_seen = 0
+    for named in schema["types"]:
+        if isinstance(named, dict) and isinstance(named.get("name"), str) and GRAPHQL_NAME.fullmatch(named["name"]):
+            if named.get("fields") is not None and not isinstance(named.get("fields"), list):
+                raise refused("a type's fields is not a list")
+            fields = named.get("fields") or []
+            fields_seen += len(fields)
+            if fields_seen > GRAPHQL_FIELDS:
+                raise refused(f"it holds more than {GRAPHQL_FIELDS} fields")
+            types[named["name"]] = named
+    roots = [("query", schema.get("queryType"))]
+    if plan.methods != "read":
+        roots.append(("mutation", schema.get("mutationType")))
+    elif isinstance(schema.get("mutationType"), dict):
+        plan.skip("mutation_not_allowed")
+    for operation, root in roots:
+        root_type = types.get(root.get("name")) if isinstance(root, dict) and isinstance(root.get("name"), str) else None
+        if root_type is None:
+            continue
+        for field in root_type.get("fields") or []:
+            if plan.counts["operations_read"] >= MAX_OPERATIONS_READ:
+                plan.skip("over_read_cap")
+                return
+            plan.counts["operations_read"] += 1
+            request = _graphql_request(plan, types, operation, field, len(plan.requests))
+            if request is not None and not plan.add(request):
+                return
+
+
+def _graphql_request(plan: _Plan, types: dict[str, dict[str, object]], operation: str, field: object, n: int) -> ApiRequest | None:
+    if not isinstance(field, dict) or not isinstance(field.get("name"), str) or not GRAPHQL_NAME.fullmatch(field["name"]):
+        plan.skip("field_name")
+        return None
+    args = field.get("args") if isinstance(field.get("args"), list) else []
+    if len(args) > GRAPHQL_ARGUMENTS:
+        plan.skip("over_argument_cap")
+        return None
+    declared: list[str] = []
+    passed: list[str] = []
+    variables: dict[str, object] = {}
+    for arg in args:
+        spelled = _graphql_type(arg.get("type")) if isinstance(arg, dict) else None
+        name = arg.get("name") if isinstance(arg, dict) else None
+        required = spelled is not None and spelled[0].endswith("!")
+        # An argument Knight cannot fill (an input object, a name or type it does not read, an enum under fixed) is
+        # left out when it may be, and the field is skipped when it is required. GraphQL takes one value for a list.
+        value = None
+        if spelled is not None and isinstance(name, str) and GRAPHQL_NAME.fullmatch(name) and spelled[1] in ("SCALAR", "ENUM"):
+            value = _graphql_value(plan, types, spelled, arg)
+        if value is None:
+            plan.skip("argument")
+            if required or spelled is None:
+                return None
+            continue
+        declared.append(f"${name}: {spelled[0]}")
+        passed.append(f"{name}: ${name}")
+        variables[name] = value
+    returned = _graphql_type(field.get("type"))
+    if returned is None:
+        plan.skip("field_type")
+        return None
+    selection = ""
+    if returned[1] in ("OBJECT", "INTERFACE"):
+        inner = types.get(returned[2], {})
+        names = [f["name"] for f in (inner.get("fields") or []) if isinstance(f, dict) and isinstance(f.get("name"), str)
+                 and GRAPHQL_NAME.fullmatch(f["name"]) and (_graphql_type(f.get("type")) or ("", "", ""))[1] in ("SCALAR", "ENUM")
+                 and not f.get("args")]
+        selection = " { " + " ".join(names[:MAX_PROPERTIES] or ["__typename"]) + " }"
+    elif returned[1] not in ("SCALAR", "ENUM"):
+        selection = " { __typename }"  # a type of several object types, whose fields differ
+    op_name = f"knight_{'q' if operation == 'query' else 'm'}{n}"
+    head = f"{operation} {op_name}" + (f"({', '.join(declared)})" if declared else "")
+    call = field["name"] + (f"({', '.join(passed)})" if passed else "")
+    body = {"query": f"{head} {{ {call}{selection} }}", "operationName": op_name, "variables": variables}
+    return ApiRequest("POST", plan.base, json.dumps(body, separators=(",", ":")), "application/json")
+
+
+def _graphql_value(plan: _Plan, types: dict[str, dict[str, object]], spelled: tuple[str, str, str], arg: dict[str, object]) -> object:
+    """A variable's value. A scalar takes Knight's fixed word for its type, or under examples a safe default value. An
+    enum has no fixed word: under examples it takes a safe default or its first value, and under fixed it is left out
+    (None)."""
+    default = arg.get("defaultValue")
+    candidates: list[object] = [default.strip('"')] if isinstance(default, str) else []
+    if spelled[1] == "ENUM":
+        if plan.values != "examples":
+            return None
+        listed = types.get(spelled[2], {}).get("enumValues")
+        names = [v["name"] for v in (listed if isinstance(listed, list) else [])
+                 if isinstance(v, dict) and isinstance(v.get("name"), str) and GRAPHQL_NAME.fullmatch(v["name"])]
+        return plan.value("string", [*candidates, *names[:1]]) if names else None
+    fixed = GRAPHQL_FIXED.get(spelled[2], "knight")
+    kind = {"Int": "integer", "Float": "number", "Boolean": "boolean"}.get(spelled[2], "string")
+    text = plan.value(kind, candidates)
+    if kind == "string":
+        return text
+    if kind == "boolean":
+        return text == "true" if text in ("true", "false") else fixed
+    if kind == "integer":
+        return int(text) if YAML_INT.fullmatch(text) else fixed
+    return float(text) if YAML_FLOAT.fullmatch(text) else fixed
+
+
+def definition_requests(data: bytes, kind: str, fmt: str, base_path: str, methods: str, values: str, base: str,
+                        pattern: str) -> tuple[list[ApiRequest], dict[str, object]]:
+    """The requests one API definition names, built on this call's origin, and the counts for the summary.
+
+    `base` is the origin and the scope entry's base path (origin(a) + base_path, with no trailing slash for OpenAPI;
+    GraphQL's endpoint whole); `pattern` is scope_regex(a), which every URL is held to. A refusal raises ScanError in
+    DEFINITION_REFUSED's words, before any request is built."""
+    if kind not in API_KINDS or fmt not in API_FORMATS or methods not in API_METHODS or values not in API_VALUES:
+        raise refused("the call names a kind, format, methods or values word the reader does not know")
+    if len(data) > MAX_DEFINITION_BYTES:
+        raise refused(f"it is larger than {MAX_DEFINITION_BYTES} bytes")
+    doc = read_json(data) if fmt == "json" else read_yaml(data)
+    refs = _Refs(doc)
+    refs.check_all()
+    plan = _Plan(methods, values, base.rstrip("/") if kind == "openapi" else base, pattern)
+    if kind == "openapi":
+        openapi_requests(doc, plan, refs)
+    else:
+        graphql_requests(doc, plan)
+    plan.counts["refs_resolved"] = refs.resolved
+    return plan.done()
+
+
 def args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="zap-active")
     p.add_argument("--address", required=True)
@@ -249,8 +1005,9 @@ def args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--host", required=True, type=knight_host)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--scheme", choices=("http", "https"), required=True)
-    p.add_argument("--spider-minutes", type=int, required=True)
-    p.add_argument("--max-depth", type=int, required=True)
+    # A full scan names its spider's limits; an api scan runs no spider and names none (check).
+    p.add_argument("--spider-minutes", type=int, default=None)
+    p.add_argument("--max-depth", type=int, default=None)
     p.add_argument("--rate", type=int, required=True, help="requests per second, at most")
     p.add_argument("--scan-minutes", type=int, required=True, help="the active scan's limit")
     p.add_argument("--policy", choices=sorted(POLICIES), required=True)
@@ -260,6 +1017,15 @@ def args(argv: list[str] | None = None) -> argparse.Namespace:
     # commit; its presence alone flips oast from inert to pointed at the listener.
     p.add_argument("--oast-listener", default=None, help="Knight's OAST callback listener address; its presence makes this an OAST call")
     p.add_argument("--oast-port", type=int, default=None, help="the port Knight's OAST callback listener binds")
+    # The api plan: the definition comes on stdin, pinned by --definition-sha256, and the scope entry the
+    # harness picked names its kind, format and base path; the call's typed inputs name its methods and values words.
+    p.add_argument("--plan", choices=("full", "api"), default="full", help="full: spider, seeds and active scan; api: the requests a definition names")
+    p.add_argument("--definition-sha256", default=None)
+    p.add_argument("--api-kind", choices=API_KINDS, default=None)
+    p.add_argument("--api-format", choices=API_FORMATS, default=None)
+    p.add_argument("--api-base-path", default=None)
+    p.add_argument("--api-methods", choices=tuple(API_METHODS), default=None)
+    p.add_argument("--api-values", choices=API_VALUES, default=None)
     return p.parse_args(argv)
 
 
@@ -295,7 +1061,14 @@ def check(a: argparse.Namespace) -> None:
     except ValueError:
         if not HOSTNAME.fullmatch(host):
             raise ScanError("--host must be a DNS name or an IP address") from None
-    if (not 1 <= a.port <= 65535 or not 1 <= a.spider_minutes <= MAX_SPIDER_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH
+    api_given = [n for n in ("definition_sha256", "api_kind", "api_format", "api_base_path", "api_methods", "api_values") if getattr(a, n) is not None]
+    if a.plan == "api":
+        check_api(a)
+    elif a.spider_minutes is None or a.max_depth is None:
+        raise ScanError("a full scan names --spider-minutes and --max-depth")
+    elif api_given:
+        raise ScanError("a full scan takes no api argument; --plan api names them")
+    if (not 1 <= a.port <= 65535 or (a.plan == "full" and (not 1 <= a.spider_minutes <= MAX_SPIDER_MINUTES or not 1 <= a.max_depth <= MAX_DEPTH))
             or not 1 <= a.rate <= 10000 or not 1 <= a.scan_minutes <= MAX_SCAN_MINUTES):
         raise ScanError(f"out of range: port 1 to 65535, spider minutes 1 to {MAX_SPIDER_MINUTES}, depth 1 to {MAX_DEPTH}, rate 1 to 10000, scan minutes 1 to {MAX_SCAN_MINUTES}")
     if a.policy not in POLICIES:
@@ -310,6 +1083,25 @@ def check(a: argparse.Namespace) -> None:
         raise ScanError(f"an OAST call runs the callback policy {OAST_POLICY}, not {a.policy}")
     if a.oast_listener is None and a.policy == OAST_POLICY:
         raise ScanError(f"the callback policy {OAST_POLICY} runs only for an OAST call (one that names Knight's listener); a plain active scan may not use it")
+
+
+def check_api(a: argparse.Namespace) -> None:
+    """The api plan's own arguments, each in its one form, and none of the full plan's: no spider, no seed, no OAST."""
+    if a.definition_sha256 is None or not SHA256_HEX.fullmatch(a.definition_sha256):
+        raise ScanError("an api scan names its definition by its SHA-256 (--definition-sha256), 64 lower case hex digits")
+    for name, flag in (("api_kind", "kind"), ("api_format", "format"), ("api_methods", "methods"), ("api_values", "values")):
+        if getattr(a, name) is None:
+            raise ScanError(f"an api scan names its definition's {flag} (--{name.replace('_', '-')})")
+    if a.api_base_path is None or len(a.api_base_path) > 256 or not BASE_PATH.fullmatch(a.api_base_path):
+        raise ScanError("an api scan names a base path of the scope's closed set: a /, then segments of letters, digits and . _ ~ -, none . or ..")
+    if a.spider_minutes is not None or a.max_depth is not None:
+        raise ScanError("an api scan runs no spider; it takes no --spider-minutes or --max-depth")
+    if a.seeds:
+        raise ScanError("an api scan opens no seed; the definition names its requests")
+    if a.oast_listener is not None or a.oast_port is not None:
+        raise ScanError("an api scan is not an OAST call")
+    if a.policy == OAST_POLICY:
+        raise ScanError(f"an api scan runs a plain policy, never the callback policy {OAST_POLICY}")
 
 
 def bare_host(a: argparse.Namespace) -> str:
@@ -373,7 +1165,8 @@ class Zap:
         self.base = f"http://127.0.0.1:{port}"
         self.key = key
 
-    def call(self, kind: str, component: str, name: str, timeout: float = 30, **params: object) -> object:
+    # The names before / are positional only, so a ZAP parameter called name, as addExcludedParam takes, goes in params.
+    def call(self, kind: str, component: str, name: str, /, timeout: float = 30, **params: object) -> object:
         query = urllib.parse.urlencode({k: str(v) for k, v in params.items()})
         url = f"{self.base}/{'OTHER' if kind == 'other' else 'JSON'}/{component}/{kind}/{name}/" + (f"?{query}" if query else "")
         req = urllib.request.Request(url, headers={"X-ZAP-API-Key": self.key})
@@ -385,7 +1178,7 @@ class Zap:
             raise ScanError("ZAP's answer is larger than the report cap")
         return body if kind == "other" else json.loads(body)
 
-    def action(self, component: str, name: str, **params: object) -> object:
+    def action(self, component: str, name: str, /, **params: object) -> object:
         try:
             out = self.call("action", component, name, **params)
         except urllib.error.HTTPError as exc:
@@ -395,7 +1188,7 @@ class Zap:
             raise ScanError(f"ZAP answered {component}/{name} with {str(out)[:200]}")
         return out
 
-    def view(self, component: str, name: str, **params: object) -> object:
+    def view(self, component: str, name: str, /, **params: object) -> object:
         return self.call("view", component, name, **params)
 
 
@@ -589,9 +1382,9 @@ def no_payload(zap: Zap, oast: tuple[str, int | None] | None = None) -> None:
                 raise ScanError(f"oast counted {str(name)[:80]} at {value}: a scan rule reached an oast server that is not Knight's listener; the report is withheld")
 
 
-def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
-    url = origin(a) + "/"
-    rules = POLICIES[a.policy]
+def scope_zap(a: argparse.Namespace, zap: Zap) -> tuple[str, int]:
+    """Hold ZAP to this origin before it sends anything: protected mode, one context of this origin, and the scope's rate
+    as a rate limit rule ZAP must keep. Returns the context's id and the rate."""
     # Protected mode: ZAP refuses anything that could harm a URL outside the context, and the context is this origin.
     zap.action("core", "setMode", mode="protect")
     made = zap.action("context", "newContext", contextName="knight")
@@ -605,6 +1398,179 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     kept = zap.view("network", "getRateLimitRules").get("getRateLimitRules")
     if not any(r.get("matchString") == bare_host(a) and r.get("requestsPerSecond") == rate and r.get("enabled") is True for r in kept or []):
         raise ScanError("ZAP did not keep the rate limit rule; nothing was scanned")
+    return context_id, rate
+
+
+def scan_policy(a: argparse.Namespace, zap: Zap) -> tuple[str, ...]:
+    """Knight's own scan policy: every rule off, then the named policy's rules on, then read back."""
+    rules = POLICIES[a.policy]
+    zap.action("ascan", "addScanPolicy", scanPolicyName=POLICY_NAME)
+    zap.action("ascan", "disableAllScanners", scanPolicyName=POLICY_NAME)
+    zap.action("ascan", "enableScanners", ids=",".join(rules), scanPolicyName=POLICY_NAME)
+    on = enabled_rules(zap)
+    if on != set(rules):
+        raise ScanError(f"ZAP did not keep policy {a.policy} as asked: rules {sorted(on)} are on, and the policy names {sorted(rules)}; nothing was attacked")
+    return rules
+
+
+def passive_backlog(zap: Zap) -> int:
+    """Wait up to PASSIVE_SECONDS for the passive scanner's backlog to empty; what is left, or -1 when it was never read."""
+    deadline = time.monotonic() + PASSIVE_SECONDS
+    left = -1
+    while time.monotonic() < deadline:
+        left = int(zap.view("pscan", "recordsToScan").get("recordsToScan", 0))
+        if left == 0:
+            break
+        time.sleep(2)
+    return left
+
+
+# --- the api plan ---------------------------------------------------------------------------------------------------
+
+API_TARGET = 3  # injectable: 1 the query string and 2 POST data, the JSON body's values among them
+API_RPC = 4  # the one remote procedure call (RPC) kind ZAP reads in a body: JSON alone (ZAP's default, 191, is every kind; probe P3)
+JSON_PARAM_TYPE = "37"  # ZAP 2.17.0's excluded-parameter type for a JSON body field (probe P2)
+GRAPHQL_KEPT = ("^query$", "^operationName$")  # a GraphQL body's operation text and name, kept whole by the scan
+BASE_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def read_definition(a: argparse.Namespace, stream: object) -> tuple[list[ApiRequest], dict[str, object]]:
+    """The requests the definition on `stream` names. The wrapper hands the one input member on stdin after checking
+    it against its pin; it is read here up to MAX_DEFINITION_BYTES plus one and checked against --definition-sha256 a
+    third time, so a fault in the wrapper or the harness cannot hand ZAP another file."""
+    data = stream.read(MAX_DEFINITION_BYTES + 1)  # type: ignore[attr-defined]
+    if len(data) > MAX_DEFINITION_BYTES:
+        raise refused(f"it is larger than {MAX_DEFINITION_BYTES} bytes")
+    if hashlib.sha256(data).hexdigest() != a.definition_sha256:
+        raise refused("the file on stdin is not the one the call pins by its SHA-256")
+    base = origin(a) + a.api_base_path
+    return definition_requests(data, a.api_kind, a.api_format, a.api_base_path, a.api_methods, a.api_values, base, scope_regex(a))
+
+
+def raw_request(a: argparse.Namespace, request: ApiRequest) -> str:
+    """One built request as ZAP's sendRequest takes it: the request line with the whole URL, the origin's Host, Knight's
+    user agent, and for a body its type and length. Every part is Knight's own or held to the seed characters."""
+    host = url_host(a) + ("" if default_port(a) else f":{a.port}")
+    head = f"{request.method} {request.url} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\n"
+    if request.body is None:
+        return head + "\r\n"
+    if request.content_type is not None:
+        head += f"Content-Type: {request.content_type}\r\n"
+    return head + f"Content-Length: {len(request.body.encode())}\r\n\r\n" + request.body
+
+
+def allowed_sent(a: argparse.Namespace) -> frozenset[tuple[str, str | None]]:
+    """What the scan may have sent, as (method, path) with None for any path on the origin: the methods word's methods,
+    and for GraphQL POST to its endpoint alone; ZAP's analyser sends GETs on the origin, so GET is always allowed."""
+    allowed: set[tuple[str, str | None]] = {(m, None) for m in API_METHODS[a.api_methods]}
+    if a.api_kind == "graphql":
+        allowed.add(("POST", a.api_base_path))
+    return frozenset(allowed)
+
+
+def history_check(a: argparse.Namespace, zap: Zap) -> int:
+    """Read every message in ZAP's history after the scan, from its loopback API with no new request to the target,
+    and fail the call with no report when one leaves this origin or uses a method, or a path for GraphQL's POST, the
+    call did not allow. ZAP's method filter does not confine a scan (probe P3), so this is the check that what went is
+    what the methods word allows. Capped by count and size as callback_probes reads; a cap passed fails closed too.
+    Returns how many messages were read."""
+    allowed = allowed_sent(a)
+    counted = zap.view("core", "numberOfMessages")
+    total = counted.get("numberOfMessages") if isinstance(counted, dict) else None
+    if not isinstance(total, str) or not total.isdigit():
+        raise ScanError("ZAP's count of its messages is not a count; the report is withheld")
+    if int(total) > HISTORY_MAX_MESSAGES:
+        raise ScanError(f"ZAP's history holds more than {HISTORY_MAX_MESSAGES} messages, past the cap on reading it back; the report is withheld")
+    pattern = re.compile(scope_regex(a))
+    read = seen = 0
+    for start in range(1, int(total) + 1, HISTORY_PAGE):
+        page = zap.view("core", "messages", start=start, count=HISTORY_PAGE, timeout=120)
+        messages = page.get("messages") if isinstance(page, dict) else None
+        if not isinstance(messages, list) or len(messages) > HISTORY_PAGE:
+            raise ScanError("ZAP's message history is not a list of at most the messages asked for; the report is withheld")
+        for message in messages:
+            header = message.get("requestHeader") if isinstance(message, dict) else None
+            if not isinstance(header, str):
+                raise ScanError("ZAP's message history holds a message with no request to read; the report is withheld")
+            read += sum(len(v) for v in message.values() if isinstance(v, str))
+            if read > HISTORY_MAX_BYTES:
+                raise ScanError(f"ZAP's message history is larger than {HISTORY_MAX_BYTES} bytes, past the cap on reading it back; the report is withheld")
+            line = header.split("\r\n", 1)[0].split(" ")
+            if len(line) != 3 or not pattern.fullmatch(line[1]):
+                raise ScanError("ZAP's history holds a request that is not to the scanned origin; the report is withheld")
+            path = urllib.parse.urlsplit(line[1]).path
+            if (line[0], None) not in allowed and (line[0], path) not in allowed:
+                raise ScanError(f"ZAP's history holds a {line[0][:16]!r} request the call's methods word does not allow; the report is withheld")
+            seen += 1
+        if len(messages) < HISTORY_PAGE:
+            break
+    # A page shorter than asked before the count is reached ends the loop early, so a short read fails closed: what
+    # was not read was never held to the origin or the methods word.
+    if seen != int(total):
+        raise ScanError("ZAP's history was not read whole; the report is withheld")
+    return seen
+
+
+def keep_graphql_text(zap: Zap) -> None:
+    """For GraphQL, ZAP's excluded parameters keep a body's query and operationName whole, so the scan changes only the
+    variables; each name is anchored, as ZAP reads them as patterns, and read back exactly, or nothing is attacked."""
+    for name in GRAPHQL_KEPT:
+        zap.action("ascan", "addExcludedParam", name=name, type=JSON_PARAM_TYPE, url="")
+    listed = zap.view("ascan", "excludedParams")
+    rows = listed.get("excludedParams") if isinstance(listed, dict) else None
+    kept = {(r.get("parameter"), (r.get("type") or {}).get("id")) for r in rows or [] if isinstance(r, dict) and isinstance(r.get("type"), dict)}
+    if not all((name, JSON_PARAM_TYPE) in kept for name in GRAPHQL_KEPT):
+        raise ScanError("ZAP did not keep the GraphQL query and operation name out of the scan; nothing was attacked")
+
+
+def scan_api(a: argparse.Namespace, zap: Zap, requests: list[ApiRequest], counts: dict[str, object]) -> dict[str, object]:
+    """Scan the requests the definition names. Each enters ZAP through sendRequest, once, with redirects off, on this
+    origin; no spider runs and no seed is opened. The active scan then runs on one node at a time (recurse false, the
+    node's own method and body), which kept the attack on that node in probe P10, and the history is read after."""
+    context_id, rate = scope_zap(a, zap)
+    zap.action("pscan", "disableScanners", ids=",".join(str(i) for i in SKIP_RULES))
+    pattern = re.compile(scope_regex(a))
+    for request in requests:
+        if not pattern.fullmatch(request.url):
+            raise ScanError("a built request does not stay on the scanned origin; nothing was scanned")
+        zap.action("core", "sendRequest", request=raw_request(a, request), followRedirects="false")
+    zap.action("ascan", "setOptionTargetParamsInjectable", Integer=API_TARGET)
+    zap.action("ascan", "setOptionTargetParamsEnabledRPC", Integer=API_RPC)
+    zap.action("ascan", "setOptionAddQueryParam", Boolean="false")
+    zap.action("ascan", "setOptionScanHeadersAllRequests", Boolean="false")
+    zap.action("ascan", "setOptionHandleAntiCSRFTokens", Boolean="false")
+    zap.action("ascan", "setOptionInjectPluginIdInHeader", Boolean="false")
+    zap.action("ascan", "setOptionThreadPerHost", Integer=1)
+    zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=a.scan_minutes)
+    zap.action("ascan", "setOptionMaxRuleDurationInMins", Integer=a.scan_minutes)
+    if a.api_kind == "graphql":
+        keep_graphql_text(zap)
+    rules = scan_policy(a, zap)
+    deadline = time.monotonic() + a.scan_minutes * 60
+    scanned = stopped = 0
+    nodes = list(dict.fromkeys((r.method, r.url, r.body) for r in requests))
+    for method, url, body in nodes:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        extra = {"postData": body} if body else {}
+        started = zap.action("ascan", "scan", url=url, recurse="false", contextId=context_id, scanPolicyName=POLICY_NAME, method=method, **extra)
+        _, at_limit = wait_for(zap, "ascan", started_id(started, "active scan"), int(left) + 30)
+        scanned += 1
+        stopped += int(at_limit)
+    left_over = passive_backlog(zap)
+    messages = history_check(a, zap)
+    if messages == 0:
+        raise ScanError(f"{origin(a)} never answered; nothing to report")
+    return {"kind": "zap_api_summary", "policy": a.policy, "rules": list(rules), "api_kind": a.api_kind, "methods": a.api_methods,
+            "values": a.api_values, **counts, "nodes": len(nodes), "nodes_scanned": scanned, "nodes_stopped_at_limit": stopped,
+            "messages": messages, "passive_backlog": left_over, "rate": rate}
+
+
+def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
+    url = origin(a) + "/"
+    context_id, rate = scope_zap(a, zap)
     # Each seed is opened once, by ZAP itself, before the spider starts: the URL is this origin with the seed's path and
     # query, so it is inside the context, and ZAP keeps it in its site tree, which the spider and the active scan of the
     # origin then cover. A seed changes where the scan starts, never what it may reach, its rate, its rules or its caps.
@@ -632,23 +1598,11 @@ def scan(a: argparse.Namespace, zap: Zap) -> dict[str, object]:
     zap.action("ascan", "setOptionThreadPerHost", Integer=1)
     zap.action("ascan", "setOptionMaxScanDurationInMins", Integer=a.scan_minutes)
     zap.action("ascan", "setOptionMaxRuleDurationInMins", Integer=a.scan_minutes)
-    # Knight's own scan policy: every rule off, then the named policy's rules on, then read back.
-    zap.action("ascan", "addScanPolicy", scanPolicyName=POLICY_NAME)
-    zap.action("ascan", "disableAllScanners", scanPolicyName=POLICY_NAME)
-    zap.action("ascan", "enableScanners", ids=",".join(rules), scanPolicyName=POLICY_NAME)
-    on = enabled_rules(zap)
-    if on != set(rules):
-        raise ScanError(f"ZAP did not keep policy {a.policy} as asked: rules {sorted(on)} are on, and the policy names {sorted(rules)}; nothing was attacked")
+    rules = scan_policy(a, zap)
     started = zap.action("ascan", "scan", url=url, recurse="true", contextId=context_id, scanPolicyName=POLICY_NAME, method="GET")
     scan_id = started_id(started, "active scan")
     scan_progress, scan_stopped = wait_for(zap, "ascan", scan_id, a.scan_minutes * 60 + 30)
-    deadline = time.monotonic() + PASSIVE_SECONDS
-    left = -1
-    while time.monotonic() < deadline:
-        left = int(zap.view("pscan", "recordsToScan").get("recordsToScan", 0))
-        if left == 0:
-            break
-        time.sleep(2)
+    left = passive_backlog(zap)
     seen = zap.view("core", "numberOfMessages", baseurl=origin(a)).get("numberOfMessages", "0")
     if not str(seen).isdigit() or int(seen) == 0:
         raise ScanError(f"{origin(a)} never answered; nothing to report")
@@ -893,6 +1847,9 @@ def main(argv: list[str] | None = None) -> int:
     a = args(argv)
     try:
         check(a)
+        # The api plan reads its definition before ZAP starts, so the document is gone before ZAP's heap is taken, and a
+        # refused definition starts nothing. ZAP itself runs with stdin on /dev/null and never sees the file.
+        api = read_definition(a, sys.stdin.buffer) if a.plan == "api" else None
     except ScanError as exc:
         print(exc, file=sys.stderr)
         return 2
@@ -911,7 +1868,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             wait_up(zap, proc)
             held_inert(zap, oast)
-            summary = scan(a, zap)
+            summary = scan(a, zap) if api is None else scan_api(a, zap, *api)
             no_payload(zap, oast)
             report = zap.call("other", "core", "jsonreport", timeout=120)
             doc = json.loads(report)

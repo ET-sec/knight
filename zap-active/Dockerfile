@@ -5,7 +5,8 @@
 # (Apache-2.0). The base is the line zap/Dockerfile builds from, which
 # zap/tool.lock locks; scripts/check_repo.py fails when the two differ, so
 # both images move to a new base together. Knight builds this locally and
-# tags it by the hash of this folder with zap/harden.py staged in it.
+# tags it by the hash of this folder with zap/harden.py and wrapper/ staged
+# in it.
 #
 # harden.py is zap/harden.py, staged into the copy Knight builds from (this
 # folder holds none of its own), and runs at build time in its active mode,
@@ -41,6 +42,36 @@
 # that names fewer rules, returns while ZAP still runs or leaves its folder,
 # and a harden.py that does nothing or keeps one add-on fewer cannot pass.
 # The steps add no file to the image.
+#
+# Since ZAP's API scan, the image takes two things from two
+# named stages. The in-image wrapper (wrapper/), which Knight starts as the
+# first process of a zap.api call (src/knight/container.py WRAPPER), is
+# built as nmap/Dockerfile builds it, with the same Go builder, and copied to
+# /usr/local/bin/knight-wrapper before the strip, a path harden.py's active
+# mode allows for that program alone (ACTIVE_WRAPPER), so the
+# check above passes with it in place. The YAML reader of active.py takes the
+# 16 of the 17 Python files of the PyYAML release the pinned base ships,
+# 6.0.3, all but cyaml.py, which needs the compiled libyaml,
+# from a stage of that same base, after the harden check, which strips the
+# base's own copy with its compiled libyaml. They go to /opt/knight/pyyaml,
+# where active.py's PYYAML looks, with no --chmod: a COPY --chmod gives the
+# folders it makes that mode too, and a folder of mode 0444 is one user 65534
+# cannot enter. A build step run as 65534, the scan's user,
+# fails unless the folder holds yaml/ alone and yaml/ those 16 files alone,
+# each matching the SHA-256 pinned below, and they import as 6.0.3 from there
+# with libyaml off. No new fetch, no compiled
+# code; tests/test_zap.py holds the pins to the files of the PyYAML release
+# requirements-dev.txt pins. scripts/check_repo.py
+# check_extra_builds holds each stage to the base zap/tool.lock locks or to
+# nmap's Go builder, and the last FROM, with no stage name, to that base.
+FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af AS pyyaml
+
+FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS wrapper
+WORKDIR /src
+COPY wrapper/ ./
+ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
+RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
+
 FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af
 USER root
 # ascanrulesBeta is not in the base image, so the active image fetches the one version Knight lets in (release 67,
@@ -49,8 +80,11 @@ USER root
 RUN /usr/bin/curl -sSfL -o /zap/plugin/ascanrulesBeta-beta-67.zap https://github.com/zaproxy/zap-extensions/releases/download/ascanrulesBeta-v67/ascanrulesBeta-beta-67.zap \
  && echo "81e84d592b1f7ad803470bcc8d8b659d4f7e21370546a482b606207e57a7db69  /zap/plugin/ascanrulesBeta-beta-67.zap" | /usr/bin/sha256sum -c -
 COPY --chmod=0555 active.py harden.py /opt/knight/
+COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper
 RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip", "active"]
 RUN ["/usr/bin/python3", "-B", "-c", "import re, subprocess, sys; ran = subprocess.run([sys.executable, '-B', '/opt/knight/harden.py', 'check', 'active'], capture_output=True, text=True, check=False); sys.stderr.write(ran.stdout + ran.stderr); said = [line for line in ran.stderr.splitlines() if re.fullmatch('harden: the active image keeps 14 add-ons: [A-Za-z]+ [0-9.]+(, [A-Za-z]+ [0-9.]+){13}; every add-on dependency they declare is met', line)]; sys.exit(0 if ran.returncode == 0 and len(said) == 1 else 'harden.py check active did not pass: the build needs exit 0 and the one line naming the 14 add-ons the active image keeps, and found exit ' + str(ran.returncode) + ' and ' + str(len(said)) + ' such lines')"]
+COPY --from=pyyaml /usr/local/lib/python3.11/dist-packages/yaml/__init__.py /usr/local/lib/python3.11/dist-packages/yaml/composer.py /usr/local/lib/python3.11/dist-packages/yaml/constructor.py /usr/local/lib/python3.11/dist-packages/yaml/dumper.py /usr/local/lib/python3.11/dist-packages/yaml/emitter.py /usr/local/lib/python3.11/dist-packages/yaml/error.py /usr/local/lib/python3.11/dist-packages/yaml/events.py /usr/local/lib/python3.11/dist-packages/yaml/loader.py /usr/local/lib/python3.11/dist-packages/yaml/nodes.py /usr/local/lib/python3.11/dist-packages/yaml/parser.py /usr/local/lib/python3.11/dist-packages/yaml/reader.py /usr/local/lib/python3.11/dist-packages/yaml/representer.py /usr/local/lib/python3.11/dist-packages/yaml/resolver.py /usr/local/lib/python3.11/dist-packages/yaml/scanner.py /usr/local/lib/python3.11/dist-packages/yaml/serializer.py /usr/local/lib/python3.11/dist-packages/yaml/tokens.py /opt/knight/pyyaml/yaml/
 USER 65534:65534
+RUN --network=none ["/usr/bin/python3", "-B", "-I", "-c", "import hashlib, os, sys; d = '/opt/knight/pyyaml/yaml'; names = '__init__ composer constructor dumper emitter error events loader nodes parser reader representer resolver scanner serializer tokens'.split(); sums = 'b19dfcc333d6a75dfd73073901164507252f271b41d3b5f7d85510033a0547a7 fcaa37d16afa783594794a5ab94193dcb720f503c19ce3d59539c8311189f453 90d8247da78b524c10618fd0e857f54f3d97570fe91b5c5513d024ef3faf88b0 3cb72d66563064ba7b5e679477046ebf89d8399d940670c8532f3e94a7cb17ea 8e086d694ede170837d5b1b407b45979aff6f40762f422a65eafd08e04290a44 021f73fada072546c4f63f8cf18a7181244ce4280b09cc15cc980b2d1176171a e74fd392c810884e2ea7e94aa3f57e9c1cbeb402319083d0c58e6a0e1282787c 5156becc8aa6905482218abf3e04869b835226db4763645fff3438fdbd5f1cdd 80f28d8fca4a09d87677882bde021820d9cf39a3b11a12405226211919cf13ce 8a55a9e6fbe0a07146cef3990c8b45a068c3e83e369e1959ad9ca30306b4a09a d1d9b38ab3a20c6e17a38d519ee412ecaf6b918df18c78956ac7c330d4ea08dc 22e58ff9c016f6c1ca1274b4802a926bcf78935060e1c813c5a0f021c6d143e6 f4bf9561f9b89961f1503d558385fbae30d12bfed565de9bf76c33abb63620a6 60433788b652690c17710460da5d91e0c753d3318fd85f5e1e42862a71f25906 0a1b85826854d35863e31808f0668abfabdf33606e8f06bd8bb7761401e3edc0 953408cd2570f0c83dc2fe39f7e4e388e41eeb05738aa69196a5f6ffcf6ba79e'.split(); pins = dict(zip([n + '.py' for n in names], sums)); found = sorted(os.listdir(d)); top = sorted(os.listdir('/opt/knight/pyyaml')); bad = sorted(f for f in pins if f in found and hashlib.sha256(open(os.path.join(d, f), 'rb').read()).hexdigest() != pins[f]); sys.path.insert(0, '/opt/knight/pyyaml'); import yaml; ok = len(names) == len(sums) == len(pins) == 16 and top == ['yaml'] and found == sorted(pins) and not bad and yaml.__version__ == '6.0.3' and not yaml.__with_libyaml__ and yaml.__file__ == d + '/__init__.py'; sys.exit(0 if ok else 'the PyYAML files at ' + d + ' are not the 16 pinned files of release 6.0.3 alone in /opt/knight/pyyaml, read by user 65534: found ' + repr(top) + ' and ' + repr(found) + ', changed ' + repr(bad) + ', version ' + yaml.__version__ + ', libyaml ' + str(yaml.__with_libyaml__) + ', read from ' + yaml.__file__)"]
 RUN --network=none ["/usr/bin/python3", "-B", "-c", "import glob, importlib.util, os, subprocess, sys\npath ='/opt/knight/active.py'; spec = importlib.util.spec_from_file_location('knight_active_policies', path); active = importlib.util.module_from_spec(spec); spec.loader.exec_module(active); named = bool(active.POLICIES) and all(active.POLICIES.values()); want ='zap active: ZAP has loaded every rule of every policy: ' + ', '.join(sorted({rule for rules in active.POLICIES.values() for rule in rules})); ran = subprocess.run([sys.executable, '-B', path, '--self-check'], capture_output=True, text=True, check=False); sys.stderr.write(ran.stdout + ran.stderr); alive = []\nfor pid in [p for p in os.listdir('/proc') if p.isdigit() and int(p) != os.getpid()]:\n    try:\n        with open('/proc/' + pid + '/cmdline', 'rb') as fh:\n            alive += [pid] if b'/tmp/zap-check-' in fh.read() else []\n    except OSError:\n        pass\nleft = glob.glob('/tmp/zap-check-*'); sys.exit(0 if named and ran.returncode == 0 and want in ran.stderr.splitlines() and not alive and not left else 'active.py --self-check: the load check did not pass: the build needs every policy to name a rule, exit 0, the line ' + repr(want) + ', no process of a zap-check folder still running and no zap-check folder left in /tmp, and found ' + ('' if named else 'a policy names no rule, ') + 'exit ' + str(ran.returncode) + ', the processes ' + repr(alive) + ' and the folders ' + repr(left))"]
 ENTRYPOINT ["/opt/knight/active.py"]

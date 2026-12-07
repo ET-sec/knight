@@ -15,7 +15,7 @@
 # PyTorch pulls the Compute Unified Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image in a 10.3 minute
 # cold build, where the CPU build makes 2.9 gigabytes in 2.7 minutes (measured 2026-11-09). pip, ensurepip and every
 # shell are removed after install, and the build fails if pip or ensurepip is left.
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OPENSSL_CONF=/opt/knight/openssl.cnf
 # The trust list an https request checks a certificate against: Mozilla's
 # bundle, config/authorization/cacert.pem byte for byte, made read only and

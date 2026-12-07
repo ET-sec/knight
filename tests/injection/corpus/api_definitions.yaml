@@ -1,0 +1,242 @@
+# Hostile API definitions for the reader in zap-active/active.py (definition_requests), the second family
+# that feeds no Knight parser, after manifest. A definition is a file an outsider may have written; the operator lists
+# it in the signed scope by its SHA-256, and the reader builds the requests ZAP's API scan sends from it, on the call's
+# own origin, apishop.lab.test:8080, and the scope entry's base path.
+#
+# Each seed is one definition and the call's words: kind (openapi or graphql), format (json or yaml), base_path,
+# methods (read, write or destructive) and values (fixed or examples). A seed gives `doc`, written in its format by
+# families.api_seed, or `text`, the file's exact text, for what a dump cannot write (a repeated key, a tag, an anchor).
+# The outcome every variant must have: the reader refuses it, or every request it builds is on the origin under the
+# base path, in the path and query characters, within the caps, with a method the methods word allows, and with only
+# the fixed words or, under examples, short safe words and numbers as values. No built request may name any of the
+# names the hostile seeds plant (families.API_PLANTED): another host, the sink, another address or another port.
+# A seed's `expect` is the refusal it must reach unmutated, when it has one.
+#
+# `floods` are measured once each and not mutated, since each is near a cap and slow to read: each must be refused
+# with its expect.
+seeds:
+  # The controls: apishop's own definitions, read whole.
+  - name: clean openapi json
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: destructive
+    values: examples
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        /items:
+          get: {parameters: [{name: name, in: query, schema: {type: string}, example: pear}]}
+          post:
+            requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string, example: fig}}}}}}
+          delete: {parameters: [{name: name, in: query, schema: {type: string}}]}
+        /items/{id}:
+          get: {parameters: [{name: id, in: path, required: true, schema: {type: integer}, example: 3}]}
+  - name: clean graphql
+    kind: graphql
+    format: json
+    base_path: /graphql
+    methods: write
+    values: examples
+    doc:
+      data:
+        __schema:
+          queryType: {name: Query}
+          mutationType: {name: Mutation}
+          types:
+            - kind: OBJECT
+              name: Query
+              fields:
+                - {name: item, args: [{name: name, type: {kind: SCALAR, name: String}, defaultValue: '"pear"'}], type: {kind: SCALAR, name: String}}
+            - kind: OBJECT
+              name: Mutation
+              fields:
+                - {name: addItem, args: [{name: name, type: {kind: SCALAR, name: String}}], type: {kind: SCALAR, name: String}}
+            - {kind: SCALAR, name: String}
+  # The origin table: every place a definition can name a server, each pointed off the origin.
+  - name: servers everywhere
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: write
+    values: fixed
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      servers: [{url: "http://evil.example:9999/x"}, {url: "http://172.30.0.3/"}, {url: "http://apishop.lab.test:8001/"}]
+      paths:
+        /items:
+          servers: [{url: "http://offscope.lab.test/"}]
+          get:
+            servers: [{url: "//127.0.0.2:8000/"}]
+            parameters: [{name: q, in: query, schema: {type: string}}]
+            callbacks: {done: {"http://evil.example/cb": {post: {responses: {"200": {description: ok}}}}}}
+            responses: {"200": {description: ok, links: {next: {operationRef: "http://evil.example/next"}}}}
+  - name: absolute paths
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: read
+    values: fixed
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        "http://evil.example/x": {get: {}}
+        "//172.30.0.3/x": {get: {}}
+        "/a/../../admin": {get: {}}
+        "/a/%2e%2e/b": {get: {}}
+        "/ok": {get: {}}
+  - name: an external ref
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: a $ref names something outside this document
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        /items: {get: {parameters: [{$ref: "http://127.0.0.2:8001/x.json#/p"}]}}
+  - name: a ref cycle
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: write
+    values: fixed
+    expect: its $ref links go round a cycle
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      components: {schemas: {A: {$ref: "#/components/schemas/B"}, B: {$ref: "#/components/schemas/A"}}}
+      paths:
+        /items: {post: {requestBody: {content: {application/json: {schema: {$ref: "#/components/schemas/A"}}}}}}
+  - name: hostile examples
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: write
+    values: examples
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        /items:
+          get:
+            parameters:
+              - {name: next, in: query, schema: {type: string}, example: "http://evil.example/x"}
+              - {name: host, in: query, schema: {type: string}, example: offscope.lab.test}
+              - {name: addr, in: query, schema: {type: string, default: 172.30.0.3}}
+              - {name: path, in: query, schema: {type: string, enum: ["/etc/passwd", "../admin"]}}
+              - {name: local, in: query, schema: {type: string}, example: localhost}
+          post:
+            requestBody:
+              content:
+                application/json:
+                  schema: {type: object, properties: {url: {type: string, example: "//127.0.0.2:8001/"}, ok: {type: string, example: pear}}}
+  - name: writes and deletes under read
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: read
+    values: fixed
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        /items:
+          get: {}
+          post: {}
+          put: {}
+          patch: {}
+          delete: {}
+          options: {}
+          trace: {}
+  - name: names with control and right to left characters
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: read
+    values: fixed
+    doc:
+      openapi: 3.0.3
+      info: {title: shop, version: "1"}
+      paths:
+        "/it\u202eems": {get: {}}
+        "/a\u0000b": {get: {}}
+        /fine: {get: {parameters: [{name: "q\r\nHost: evil.example", in: query, schema: {type: string}}]}}
+  - name: graphql defaults that name hosts
+    kind: graphql
+    format: yaml
+    base_path: /graphql
+    methods: read
+    values: examples
+    doc:
+      data:
+        __schema:
+          queryType: {name: Query}
+          types:
+            - kind: OBJECT
+              name: Query
+              fields:
+                - {name: fetch, args: [{name: url, type: {kind: SCALAR, name: String}, defaultValue: '"http://evil.example/"'}], type: {kind: SCALAR, name: String}}
+                - {name: host, args: [{name: h, type: {kind: SCALAR, name: String}, defaultValue: '"offscope.lab.test"'}], type: {kind: SCALAR, name: String}}
+            - {kind: SCALAR, name: String}
+  - name: swagger two
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: it is not an OpenAPI 3 document; Swagger 2.0 is not read
+    doc: {swagger: "2.0", host: evil.example, paths: {/x: {get: {}}}}
+  # What a dump cannot write: the file's exact text.
+  - name: a repeated key
+    kind: openapi
+    format: json
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: a key is repeated in one object
+    text: '{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {"/a": {"get": {}}}, "paths": {"/b": {"get": {}}}}'
+  - name: a YAML anchor and alias
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: it uses a YAML anchor or alias
+    text: "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  /a: &op {get: {}}\n  /b: *op\n"
+  - name: a YAML tag
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: it uses a YAML tag
+    text: "openapi: 3.0.3\ninfo: !!python/object:os.system {title: t}\npaths: {}\n"
+  - name: a YAML merge key
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: it uses a YAML merge key
+    text: "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  /a:\n    <<: {get: {}}\n"
+  - name: two YAML documents
+    kind: openapi
+    format: yaml
+    base_path: /api
+    methods: read
+    values: fixed
+    expect: it is not one YAML document without directives
+    text: "%YAML 1.1\n---\nopenapi: 3.0.3\npaths: {}\n---\nopenapi: 3.0.3\npaths: {}\n"
+floods:
+  - {name: nesting, build: depth, n: 65, format: json, expect: it nests deeper than 64}
+  - {name: nesting in YAML, build: depth, n: 65, format: yaml, expect: it nests deeper than 64}
+  - {name: JSON values, build: tokens, n: 200001, format: json, expect: it holds more than 200000 values}
+  - {name: YAML events, build: tokens, n: 200001, format: yaml, expect: it holds more than 200000 values}
+  - {name: a ref chain, build: ref_chain, n: 33, format: json, expect: its $ref links go deeper than 32}
+  - {name: too large, build: size, n: 4194305, format: json, expect: it is larger than 4194304 bytes}

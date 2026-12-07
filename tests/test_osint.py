@@ -2104,6 +2104,103 @@ def test_a_parse_that_burns_cpu_past_the_limit_is_refused_infra_fatal(signed, bo
     assert again.status == "done" and again.facts == 3 and again.people == 2
 
 
+def test_a_parse_that_burns_cpu_is_ended_by_the_childs_cpu_timer_where_the_cpu_limit_never_fires(signed, box, monkeypatch, outer_deadline):
+    # On macOS the system's CPU limit did not end this spin, which reads the clock on every pass (the macOS triage of
+    # main 04694f2e, row 2). The child arms a CPU timer beside the limit, with the default action for its signal
+    # whatever handler this process has. Here the child's CPU limit is never set, as on such a system, and this process
+    # holds a SIGPROF handler that does nothing, so only the child's own timer, with the default action, ends the spin.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which: int, limits: tuple[int, int]) -> None:
+        if os.getpid() != parent and which == resource.RLIMIT_CPU:
+            return
+        real_setrlimit(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+    def spin() -> None:
+        start = time.process_time()
+        while time.process_time() - start < SPIN_SECONDS:
+            pass
+
+    stand_in(monkeypatch, spin)
+    monkeypatch.setattr(osint, "OSINT_PARSE_CPU_SECONDS", 1)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 600.0)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    before = signal.signal(signal.SIGPROF, lambda *args: None)
+    try:
+        result = go(box, call(), verified(signed))
+    finally:
+        signal.signal(signal.SIGPROF, before)
+    assert_refused_by_the_bound(result, "cpu_or_time")
+    assert signal.SIGPROF in osint.LIMIT_SIGNALS
+    # This process's own CPU timer is left alone.
+    assert signal.getitimer(signal.ITIMER_PROF) == (0.0, 0.0)
+
+
+@contextlib.contextmanager
+def blocked(signum: signal.Signals):
+    """`signum` blocked in this thread's signal mask, as a launcher that starts Knight with it blocked leaves it; the
+    mask from before is restored after."""
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+
+def test_a_parse_that_burns_cpu_is_ended_by_the_childs_cpu_timer_when_this_process_has_sigprof_blocked(signed, box, monkeypatch, outer_deadline):
+    # On macOS the child restored the forking thread's mask after arming its
+    # CPU timer, so with SIGPROF blocked here the timer's signal stayed pending and the spin ran to its end, its answer
+    # read as done. The child lets the limit signals through whatever mask it was forked with. As in the test above,
+    # the child's CPU limit is never set, so only its timer can end the spin.
+    allow_every_call(monkeypatch)
+    parent = os.getpid()
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which: int, limits: tuple[int, int]) -> None:
+        if os.getpid() != parent and which == resource.RLIMIT_CPU:
+            return
+        real_setrlimit(which, limits)
+
+    monkeypatch.setattr(resource, "setrlimit", setrlimit)
+
+    def spin() -> None:
+        start = time.process_time()
+        while time.process_time() - start < SPIN_SECONDS:
+            pass
+
+    stand_in(monkeypatch, spin)
+    monkeypatch.setattr(osint, "OSINT_PARSE_CPU_SECONDS", 1)
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 600.0)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    with blocked(signal.SIGPROF):
+        result = go(box, call(), verified(signed))
+        # This process's own mask is left as it was.
+        assert signal.SIGPROF in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    assert_refused_by_the_bound(result, "cpu_or_time")
+
+
+def test_a_parse_that_sleeps_is_ended_by_the_childs_own_deadline_when_this_process_has_sigalrm_blocked(signed, box, monkeypatch, outer_deadline):
+    # The same gap for the child's own deadline. With SIGALRM blocked here the child's timer would fire
+    # into a pending signal. This process's wait is stretched far past that deadline, so only the child's own timer
+    # (OSINT_PARSE_WALL_SECONDS and OSINT_PARSE_CHILD_SLACK_SECONDS, two seconds here) can end a parse that sleeps, and
+    # a sleep spends no CPU, so no CPU bound ends it either.
+    allow_every_call(monkeypatch)
+    stand_in(monkeypatch, lambda: time.sleep(SPIN_SECONDS))
+    monkeypatch.setattr(osint, "OSINT_PARSE_WALL_SECONDS", 1.0)
+    monkeypatch.setattr(osint, "OSINT_PARSE_CHILD_SLACK_SECONDS", 1.0)
+    real_answer = osint._answer
+    monkeypatch.setattr(osint, "_answer", lambda fd, deadline: real_answer(fd, deadline + 600.0))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    with blocked(signal.SIGALRM):
+        result = go(box, call(), verified(signed))
+        assert signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    assert_refused_by_the_bound(result, "cpu_or_time")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="the child sets its address space limit only where /proc/self/statm measures what it holds, which is Linux")
 def test_a_parse_that_allocates_past_the_memory_limit_is_refused_infra_fatal(signed, box, monkeypatch, outer_deadline):
     allow_every_call(monkeypatch)

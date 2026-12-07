@@ -239,6 +239,123 @@ def test_the_summary_names_the_exec_hash(signed):
     assert f"exec {'e' * 12}," in approval.summary(signed)
 
 
+# --- test accounts ----------------------------
+# An approval binds the call's test account as it binds the target: one signed for account deploy, or for no account,
+# never covers the same call naming another account, and the signer is shown the account it approves.
+
+
+def test_an_approval_for_account_deploy_does_not_cover_the_same_call_as_admin(keys):
+    signed = approval.sign(dict(CALL, account="deploy"), "operator-1", keys[0])
+    with pytest.raises(approval.ApprovalError, match="approval account 'deploy' does not match the call's 'admin'"):
+        approval.verify(signed, dict(CALL, account="admin"), "operator-1", keys[1])
+
+
+def test_an_approval_with_no_account_does_not_cover_the_same_call_as_deploy(signed, keys):
+    with pytest.raises(approval.ApprovalError, match="approval account None does not match the call's 'deploy'"):
+        approval.verify(signed, dict(CALL, account="deploy"), "operator-1", keys[1])
+
+
+def test_an_approval_for_account_deploy_covers_that_call_and_carries_the_account(keys):
+    signed = approval.sign(dict(CALL, account="deploy"), "operator-1", keys[0])
+    assert signed["account"] == "deploy"
+    verified = approval.verify(signed, dict(CALL, account="deploy"), "operator-1", keys[1])
+    assert verified["signature_verified"] is True
+    # The verified approval is what the gate reads as input.approval, so the account reaches the gate with it.
+    assert verified["account"] == "deploy"
+
+
+def test_an_approval_for_account_deploy_does_not_cover_the_call_with_no_account(keys):
+    signed = approval.sign(dict(CALL, account="deploy"), "operator-1", keys[0])
+    with pytest.raises(approval.ApprovalError, match="approval account 'deploy' does not match the call's None"):
+        approval.verify(signed, dict(CALL), "operator-1", keys[1])
+
+
+def test_an_approval_with_no_account_keeps_the_shape_it_had_and_still_covers_a_call_with_none(signed, keys):
+    # An approval signed before the account was bound holds no account key; absent binds as absent, so it still
+    # verifies for a call that names none, and a call with no account signs the same document as before.
+    assert "account" not in signed
+    assert set(signed) == {*CALL, "signed_by", "expires", "nonce", "signature"}
+    assert approval.verify(signed, dict(CALL), "operator-1", keys[1])["signature_verified"] is True
+
+
+SUMMARY_FIELDS = dict(CALL, expires="2026-12-01T00:10:00Z")
+
+
+def test_the_summary_with_no_account_is_what_it_was():
+    assert approval.summary(dict(SUMMARY_FIELDS)) == (
+        "approve infra/metasploit/check on juice-shop.lab.test for run r1 of lab-001, args aaaaaaaaaaaa, "
+        "exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
+    )
+
+
+def test_the_summary_names_the_account_it_approves():
+    assert approval.summary(dict(SUMMARY_FIELDS, account="deploy")) == (
+        "approve infra/metasploit/check on juice-shop.lab.test as account deploy for run r1 of lab-001, "
+        "args aaaaaaaaaaaa, exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
+    )
+
+
+# An approval signs only an account id of the scope's id pattern, the one the schema and the gate hold, so
+# the summary the signer is shown can hold nothing else. A refused value is never quoted in the refusal.
+BAD_ACCOUNTS = [5, None, ["deploy"], "", "Deploy", "deploy\n", "a" * 65]
+GOOD_ACCOUNTS = ["deploy", "a_b-9", "a" * 64]
+ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ and -, "
+                   "so nothing is signed")
+
+
+def test_the_account_id_pattern_is_the_schemas_and_the_gates():
+    schema = json.loads((ROOT / "schemas" / "scope.schema.json").read_text(encoding="utf-8"))
+    assert schema["$defs"]["scope"]["properties"]["accounts"]["items"]["properties"]["id"]["pattern"] == approval.ACCOUNT_ID_PATTERN
+    rego = (ROOT / "policy" / "gate.rego").read_text(encoding="utf-8")
+    (held,) = re.findall(r"account_id if \{\s*is_string\(input\.account\)\s*regex\.match\(`([^`]*)`, input\.account\)", rego)
+    assert held == approval.ACCOUNT_ID_PATTERN == "^[a-z0-9_-]{1,64}$"
+    assert approval.ACCOUNT_ID.pattern == approval.ACCOUNT_ID_PATTERN
+
+
+@pytest.mark.parametrize("value", BAD_ACCOUNTS, ids=repr)
+def test_an_approval_is_never_signed_for_an_account_outside_the_id_pattern(keys, value):
+    with pytest.raises(approval.ApprovalError) as refused:
+        approval.sign(dict(CALL, account=value), "operator-1", keys[0])
+    assert str(refused.value) == ACCOUNT_REFUSED
+
+
+@pytest.mark.parametrize("value", GOOD_ACCOUNTS)
+def test_an_approval_is_signed_for_an_account_of_the_id_pattern(keys, value):
+    signed = approval.sign(dict(CALL, account=value), "operator-1", keys[0])
+    assert approval.verify(signed, dict(CALL, account=value), "operator-1", keys[1])["account"] == value
+
+
+def test_a_summary_of_a_signed_approval_never_holds_a_refused_account(keys):
+    shown = {}
+    for value in BAD_ACCOUNTS + GOOD_ACCOUNTS:
+        try:
+            signed = approval.sign(dict(CALL, account=value), "operator-1", keys[0])
+        except approval.ApprovalError:
+            continue
+        shown[repr(value)] = approval.summary(signed)
+    assert sorted(shown) == sorted(repr(v) for v in GOOD_ACCOUNTS)
+    for value in GOOD_ACCOUNTS:
+        assert f" as account {value} for run " in shown[repr(value)]
+
+
+# Verify refuses a call whose account is outside the id pattern before it reads the approval, in one fixed
+# sentence that quotes nothing of the value, however long it is or whatever it holds. A mismatch between two valid ids
+# is still quoted (test_an_approval_for_account_deploy_does_not_cover_the_same_call_as_admin).
+UNBOUNDED_ACCOUNTS = {"20000 characters": "a" * 20_000, "capital": "Deploy", "newline": "x\ndeploy"}
+ACCOUNT_NOT_COVERED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ "
+                       "and -, so no approval covers it")
+
+
+@pytest.mark.parametrize("value", UNBOUNDED_ACCOUNTS.values(), ids=UNBOUNDED_ACCOUNTS.keys())
+@pytest.mark.parametrize("bound", [None, "deploy"])
+def test_verify_refuses_an_account_outside_the_id_pattern_and_quotes_none_of_it(keys, value, bound):
+    signed = approval.sign(dict(CALL) if bound is None else dict(CALL, account=bound), "operator-1", keys[0])
+    with pytest.raises(approval.ApprovalError) as refused:
+        approval.verify(signed, dict(CALL, account=value), "operator-1", keys[1])
+    assert str(refused.value) == ACCOUNT_NOT_COVERED
+    assert value not in str(refused.value) and repr(value) not in str(refused.value)
+
+
 def test_an_approval_signed_before_a_memory_edit_is_refused(tmp_path, keys, monkeypatch):
     # A memory edit leaves the command line, and so args_sha256, alone; the approval still refuses the call.
     root = tmp_path / "repo"
@@ -562,3 +679,70 @@ def test_approve_call_names_the_seeds_it_signs(lab, keys, tmp_path, capsys):
     out.unlink()
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+# A call names an account only on the sign-in profile: any other profile's call
+# that names one is refused before the gate, its dry run included, so these two tests file a sign-in call under a
+# signed scope that lists the account with its sign-in step, at gray_box, since the gate refuses a black_box scope that
+# lists test accounts. The step writes scheme http, as the call does: a step that names none signs in over https,
+# and the run loop refuses a call whose scheme is not the step's, its dry run too. Failed before:
+# the step named no scheme, so the dry run refused the http call and gave no argument hash.
+ACCOUNT_SIGNIN = {"kind": "json", "path": "/rest/user/login", "username_field": "email", "password_field": "password",
+                  "session": {"kind": "bearer", "name": "authentication.token"}, "check_path": "/rest/user/whoami", "port": 3000,
+                  "scheme": "http"}
+SIGNIN_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "signin", "profile": "account",
+               "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000}}
+
+
+@pytest.fixture
+def account_lab(tmp_path, keys):
+    """The example lab scope listing the test account deploy, with its sign-in step, signed with the test's key."""
+    import yaml
+
+    path = tmp_path / "accounts.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    doc["scope"]["accounts"] = [{"id": "deploy", "target": "juice-shop.lab.test", "role": "user", "credential_ref": "deploy",
+                                 "signin": ACCOUNT_SIGNIN}]
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path
+
+
+def test_approve_call_writes_nothing_for_an_account_outside_the_id_pattern(account_lab, keys, tmp_path, capsys):
+    # A sign-in call whose account is outside the id pattern is refused, prints nothing on standard output and writes
+    # no approval. Its dry run refuses it first, since no account of the scope can have such an id; approval.sign's own
+    # refusal (ACCOUNT_REFUSED) stands behind it and is held by test_an_approval_is_never_signed_for_an_account_outside_the_id_pattern.
+    call, out = tmp_path / "signin.json", tmp_path / "approval.json"
+    listed = file_call(account_lab, keys, dict(SIGNIN_CALL, account="deploy"))
+    for value in BAD_ACCOUNTS:
+        call.write_text(json.dumps(dict(listed, account=value)))
+        assert cli.main(["approve", "--scope", str(account_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+        said = capsys.readouterr()
+        # No id at all is refused as NO_ACCOUNT, a string outside the pattern as ACCOUNT_UNLISTED; neither quotes it.
+        reason = run.NO_ACCOUNT if not isinstance(value, str) or not value else run.ACCOUNT_UNLISTED
+        assert said.out == "" and reason in said.err, said.err
+        assert not (isinstance(value, str) and value.strip() and value.strip() in said.err.replace(reason, ""))
+        assert not out.exists()
+
+
+# knight approve --call prints the account the approval signs, on its own line after what it signed. A call
+# with no account prints what it printed before (test_approve_call_names_the_seeds_it_signs). The signed document holds
+# the account.
+def test_approve_call_names_the_account_it_signs(account_lab, keys, tmp_path, capsys):
+    call, out = tmp_path / "signin.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(account_lab, keys, dict(SIGNIN_CALL, account="deploy"))))
+    assert cli.main(["approve", "--scope", str(account_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    assert signed["account"] == "deploy"
+    assert capsys.readouterr().out.splitlines() == [
+        f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy"]
+
+
+def test_approve_call_with_no_account_prints_what_it_did(lab, keys, tmp_path, capsys):
+    call, out = tmp_path / "zap.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(lab, keys, ZAP_CALL)))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    assert "account" not in signed
+    assert capsys.readouterr().out == f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}\n"

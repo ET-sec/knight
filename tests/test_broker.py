@@ -43,6 +43,9 @@ from knight import records, tools
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
 ROOT = Path(__file__).resolve().parents[1]
+# The reason a test of code that only ever runs inside a Linux container (its image is Linux) is skipped elsewhere,
+# as on macOS, where it fails for want of what only Linux has (the macOS triage of main 04694f2e, rows 3, 4 and 6).
+CONTAINER_ONLY = "container-only code, runs on Linux"
 HOST = "api.example.test"
 ADDRESS = "192.0.2.10"
 PATH = "/v3/global/asset/host/192.0.2.1"
@@ -101,6 +104,9 @@ def load_serve():
 
 @pytest.fixture
 def serve(monkeypatch):
+    # Every test that takes this fixture runs the broker's code, which runs only in its Linux container.
+    if sys.platform != "linux":
+        pytest.skip(CONTAINER_ONLY)
     mod = load_serve()
     hardened = []
     monkeypatch.setattr(mod, "harden", lambda: hardened.append(True))

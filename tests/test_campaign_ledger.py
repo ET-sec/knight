@@ -1418,6 +1418,174 @@ def test_importing_the_ledger_loads_the_chain_the_failure_classes_and_the_scope_
     assert added == str(["knight.addresses", "knight.audit", "knight.campaign", "knight.failure", "knight.naming", "knight.scope"])
 
 
+# --- the model reserve and the plants in place ----------------------------
+# The loop holds a scope's model_calls_max as it holds its own budgets, and counts the canary plants a stop leaves on
+# a target, both from the chain by kinds and fields copied here. Each test below failed before K7: none of the names
+# existed.
+
+
+def test_the_model_call_kinds_and_the_plant_words_equal_their_sources():
+    # The ledger may not import consult, the steering rule or the parser; this test may.
+    from knight import consult, parse
+    from knight.rules import steer
+
+    assert campaign.MODEL_CALLS == consult.CALLS == ("advisor_call", "model_pipe_call", "reader_call")
+    assert (campaign.CANARY_LANE, campaign.CANARY_TOOL) == (steer.CANARY_LANE, steer.CANARY_TOOL)
+    assert (campaign.PLANT_PROFILE, campaign.REMOVE_PROFILE) == (steer.PLANT_PROFILE, steer.REMOVE_PROFILE)
+    assert campaign.REMOVED_WORDS == parse.CANARY_PLANT_DONE["remove"] == ("removed", "gone")
+    assert campaign.PLANT_CALL_ID.pattern == steer.CALL_ID.pattern
+
+
+def model_call(chain, kind="model_pipe_call", **data):
+    return chain.add(kind, worst={"input_tokens": 1}, **data)
+
+
+def test_model_calls_count_every_model_call_and_what_an_open_reserve_has_not_made_yet():
+    chain = Chain()
+    chain.start()
+    model_call(chain, "advisor_call")
+    assert campaign.model_calls_spent(chain) == 1
+    chain.turn(1)
+    reserve = chain.reserve(1, 2, 100, 2)
+    # A reserve with no model_calls reserved none.
+    assert campaign.model_calls_spent(chain) == 1
+    reserve["data"]["model_calls"] = 10
+    assert campaign.model_calls_spent(chain) == 11
+    # Three calls of the turn's own call, read by the call id of a start under its run id, and one of another
+    # process's call: all four count, and the turn's reserve stands at what its calls have not made yet.
+    chain.add("call_started", run_id="L1.t1", call_id="a" * 32)
+    for _ in range(3):
+        model_call(chain, call_id="a" * 32)
+    model_call(chain, call_id="b" * 32)
+    model_call(chain, "advisor_call")
+    assert campaign.model_calls_spent(chain) == 1 + 5 + 7
+    # Closed with an outcome in CLOSED, the turn gives back what it did not use.
+    end = chain.end(1)
+    assert campaign.model_calls_spent(chain) == 6
+    # Ended any other way, it counts at its reserve still.
+    end["data"]["outcome"] = campaign.SETTLED
+    assert campaign.model_calls_spent(chain) == 13
+    # A turn that made more than it reserved is counted at what it made, never below.
+    reserve["data"]["model_calls"] = 2
+    assert campaign.model_calls_spent(chain) == 6
+
+
+# A reserve holds the model calls of a turn's model pipe, while knight read
+# writes a reader_call entry under the same call id for each reply it reads. Those count once in the total and never
+# against the reserve. Failed before: the reader calls counted as made, so the reserve dropped below what was left.
+def test_reader_calls_under_a_turns_call_id_count_once_and_leave_its_reserve_standing():
+    chain = Chain()
+    chain.start()
+    chain.turn(1)
+    chain.reserve(1, 2, 100, 2)["data"]["model_calls"] = 5
+    chain.add("call_started", run_id="L1.t1", call_id="a" * 32)
+    for _ in range(2):
+        model_call(chain, call_id="a" * 32)
+    for _ in range(3):
+        model_call(chain, "reader_call", call_id="a" * 32)
+    model_call(chain, "advisor_call", call_id="a" * 32)
+    # Six model calls in the chain, and the reserve's 5 less the 2 pipe calls its turn made.
+    assert campaign.PIPE_CALL == "model_pipe_call"
+    assert campaign.model_calls_spent(chain) == 6 + 3
+
+
+@pytest.mark.parametrize("value", [-1, "3", True, 2.0, None])
+def test_a_reserve_whose_model_calls_cannot_be_read_is_the_ledgers_own_refusal(value):
+    chain = Chain()
+    chain.start()
+    chain.turn(1)
+    chain.reserve(1, 2, 100, 2)["data"]["model_calls"] = value
+    with pytest.raises(campaign.CampaignError, match="holds no whole number of 0 or more under 'model_calls'"):
+        campaign.model_calls_spent(chain)
+
+
+def test_the_model_call_limit_holds_only_when_the_scope_sets_it():
+    chain = Chain()
+    chain.start()
+    for _ in range(4):
+        model_call(chain)
+    limits = dict(LIMITS, model_calls_max=6)
+    assert campaign.budget_problem(chain, limits, model_calls=2) is None
+    assert campaign.budget_problem(chain, limits, model_calls=3) == "limits.model_calls_max is 6: 4 spent and 3 more would pass it"
+    # Named after the four loop budgets.
+    assert campaign.budget_problem(chain, limits, requests=10 ** 9, model_calls=3).startswith("limits.loop_requests_max ")
+    # With no model_calls_max the model calls hold nothing, as consult reads the same limits.
+    assert campaign.budget_problem(chain, LIMITS, model_calls=10 ** 6) is None
+    for odd in ("6", 6.0, True, None):
+        with pytest.raises(campaign.CampaignError, match="no whole number under model_calls_max"):
+            campaign.budget_problem(chain, dict(LIMITS, model_calls_max=odd))
+
+
+PLANT_A, PLANT_B, REMOVE_ID = "a1" * 16, "b2" * 16, "c3" * 16
+
+
+def plant(chain, call_id, endpoint="assistant", status="done", **more):
+    """A plant's call entry as knight run writes it once the plant started: its pairing field and its start entry."""
+    data = {"call_id": call_id, "run_id": "r1", "status": status, "lane": "ai", "tool": "canary-plant", "profile": "plant", "target": "t",
+            "start_entry": 1, "plants": {"document": f"doc-{call_id[:4]}", "canary": "note-1", "endpoint": endpoint, "port": 8080, "marker_sha256": "d" * 64}}
+    return chain.add("call", **(data | more))
+
+
+def remove(chain, plant_id, word="removed", status="done", **more):
+    data = {"call_id": REMOVE_ID, "run_id": "r1", "status": status, "lane": "ai", "tool": "canary-plant", "profile": "remove", "target": "t",
+            "removes": {"call_id": plant_id, "start_entry": 1, "document": f"doc-{plant_id[:4]}", "port": 8080, "status": word}}
+    return chain.add("call", **(data | more))
+
+
+def test_plants_in_place_are_the_started_plants_no_later_done_remove_took_out():
+    chain = Chain()
+    assert campaign.plants_in_place(chain) == campaign.plants_unconfirmed(chain) == []
+    plant(chain, PLANT_A)
+    plant(chain, PLANT_B, endpoint="helper")
+    assert campaign.plants_in_place(chain) == [(PLANT_A, "assistant"), (PLANT_B, "helper")]
+    # A remove that did not finish, or whose word says it failed, takes nothing out.
+    remove(chain, PLANT_A, status="failed")
+    remove(chain, PLANT_A, word="failed")
+    remove(chain, PLANT_A, word=None)
+    remove(chain, PLANT_A, tool="pyrit")
+    assert campaign.plants_in_place(chain) == [(PLANT_A, "assistant"), (PLANT_B, "helper")]
+    remove(chain, PLANT_A)
+    assert campaign.plants_in_place(chain) == [(PLANT_B, "helper")]
+    assert campaign.plants_unconfirmed(chain) == []
+    # A remove the target answered 404 or 410 (gone) removes no plant (report.Plant): the plant stays in place and is
+    # counted in plants_unconfirmed too, so the stop never says no canary is left for it.
+    remove(chain, PLANT_B, word="gone")
+    assert campaign.plants_in_place(chain) == [(PLANT_B, "helper")]
+    assert campaign.plants_unconfirmed(chain) == [(PLANT_B, "helper")]
+    remove(chain, PLANT_B, word="gone")
+    assert campaign.plants_unconfirmed(chain) == [(PLANT_B, "helper")]
+    # A later remove that said removed takes it out of both.
+    remove(chain, PLANT_B)
+    assert campaign.plants_in_place(chain) == campaign.plants_unconfirmed(chain) == []
+
+
+# A plant that wrote its document and then failed (the parser refused the
+# target's reply, or the deadline cut it) was not counted, since only a done plant was. Failed before: [].
+@pytest.mark.parametrize("status", ["failed", "done", "unknown"])
+def test_a_started_plant_counts_whatever_its_status(status):
+    chain = Chain()
+    plant(chain, PLANT_A, status=status)
+    assert campaign.plants_in_place(chain) == [(PLANT_A, "assistant")]
+    assert campaign.plants_unconfirmed(chain) == []
+
+
+def test_only_a_started_plant_call_of_the_canary_tool_is_a_plant_and_only_a_later_remove_removes_it():
+    chain = Chain()
+    remove(chain, PLANT_A)
+    plant(chain, PLANT_A)
+    plant(chain, PLANT_B, profile="remove")
+    plant(chain, PLANT_B, lane="web")
+    plant(chain, PLANT_B, plants=None)
+    plant(chain, "B2" * 16)
+    # A plant entry with no whole start entry never started, so it wrote nothing.
+    for start in (None, "1", 1.0, True):
+        plant(chain, PLANT_B, start_entry=start)
+    plant(chain, "e5" * 16, status="failed", start_entry=None)
+    # A plant's start alone names its document; the plant is counted from the call entry that closes it.
+    chain.add("call_started", call_id=PLANT_B, plant_doc={"document": "d", "endpoint": "assistant"})
+    assert campaign.plants_in_place(chain) == [(PLANT_A, "assistant")]
+
+
 def test_a_real_halt_is_the_kind_the_ledger_reads(home):  # noqa: F811
     audit.append("lab-001", "loop_started", {"loop": "L1"})
     audit.halt("lab-001", "drill", "tester")

@@ -182,7 +182,7 @@ TOP_KEYS = {"catalog/sensors.yaml": "sensors", "catalog/tools.yaml": "catalog", 
             "examples/scope/lab.yaml": "scope"}
 # YAML ends a line at a carriage return, at U+0085 and at U+2028 and U+2029 as well as at a line feed.
 BREAKS = ("\r", "\x85", "\u2028", "\u2029")
-# The bare names of the built-ins of OPA 1.22.0, the release src/knight/opa.py pins, the names in the output of
+# The bare names of the built-ins of OPA 1.23.0, the release src/knight/opa.py pins, the names in the output of
 # `opa capabilities --current` without a dot, which a test marked needs_opa holds this equal to. OPA reads a call to
 # one of these names, in the package of a rule of that name, as a call to the rule, so a rule so named in a package a
 # pair names is refused. A rule named after the first part of a dotted built-in, regex for regex.match, makes OPA refuse
@@ -196,7 +196,7 @@ BUILTINS = (
     "startswith", "substring", "sum", "to_number", "trace", "trim", "trim_left", "trim_prefix", "trim_right",
     "trim_space", "trim_suffix", "type_name", "union", "upper", "walk",
 )
-# The built-ins OPA 1.22.0 marks nondeterministic in the output of `opa capabilities --current`, which a test marked
+# The built-ins OPA 1.23.0 marks nondeterministic in the output of `opa capabilities --current`, which a test marked
 # needs_opa holds this equal to, a request over the network, a name lookup, a random number, the environment and the
 # clock among them. Each can answer one way while CI runs the locked tests and another way later in the gate, or under
 # the empty environment the gate runs OPA with. RULE_FILES name none of them, CLOCK aside. A name is

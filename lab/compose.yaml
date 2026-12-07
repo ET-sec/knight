@@ -271,6 +271,33 @@ services:
     volumes:
       - https-pairs:/run/https
 
+  # Two test accounts of the shop: the one-shot seeder of lab/accounts/seeder.py, which waits for Juice
+  # Shop, registers a customer and an administrator through the shop's own sign-up at addresses and passwords it makes
+  # when it runs, and prints each once on its standard output. It starts only with its own profile, which only
+  # lab.up(accounts=True) names, as a one-off run removed when it ends; lab.up reads the two lines into memory and writes
+  # them nowhere. No address or password is in this file, the image, an environment value or a command. Built here
+  # from lab/accounts (base pinned by digest, the lure's) and run under the lure's rules: internal network, no
+  # published ports, no capabilities, read-only root, a non-root user. It listens on nothing. Its logging driver is
+  # none, so the two lines it prints reach no log file on the Docker host; lab.py reads them from the attached run, and
+  # scripts/check_repo.py lets this service alone set logging, and only so (LAB_LOGGING).
+  accounts:
+    profiles: [accounts]
+    build: accounts
+    image: knight-lab-accounts:local
+    pull_policy: build
+    networks: [lab]
+    depends_on:
+      juice-shop:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    logging:
+      driver: none
+
   # The ai lane's lab (lab/assistant/server.py, M5): a scripted assistant at assistant.lab.test:8000, and the in-scope
   # canary listener it reports to, canary.lab.test:8080, which logs each canary marker that reaches it with the marker
   # hashed. A single prompt is answered with the seeded document's marker, sent on to the listener, every time. A
@@ -631,6 +658,33 @@ services:
     networks:
       lab:
         aliases: [ledgerapi.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # The api profile's practice API (lab/apishop/server.py): apishop, the target of ZAP's API scan, with one
+  # weak and one clean operation for each methods word and for GraphQL (lab/answers/api.yaml), described by the files in
+  # lab/definitions. It starts only with the `api` profile: `knight lab up --api`. Built here from lab/apishop (base
+  # pinned by digest, the lure's) and run under the lure's rules: internal network, no published ports, no
+  # capabilities, read-only root, a non-root user. It opens no connection, and each request opens a fresh database in
+  # memory, so it needs no writable layer.
+  apishop:
+    profiles: [api]
+    build: apishop
+    image: knight-lab-apishop:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [apishop.lab.test]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

@@ -40,7 +40,10 @@ from closed sets, the call token kept only in its hexadecimal shape or null, and
 which are the evidence the digest keys. canary_plant_v1's record holds no text a target wrote: an op and a status word
 from closed sets, the document id the harness made, a status code, a digest and true or false. pyrit_attack_v1's
 records hold no text a target, PyRIT's attacker model or its scorer wrote: the attack and the outcome word from closed
-sets, digests, byte lengths, a role word and counts.
+sets, digests, byte lengths, a role word and counts. invoke_atomic_v1's record holds no text a host wrote: an ATT&CK
+technique id and a test guid of fixed shapes, two UTC times, the exit code and process id the host returned as whole
+numbers, the log's digest and the basis word. Nor does signin_v1's: two statuses, two digests, a byte count, a word
+from a closed set and a random nonce.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -92,6 +95,7 @@ from knight.parse import (
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
     SCAN_ERRORS,
+    SIGNIN_ERRORS,
     SIGNAL_MAX,
     SIGNALS,
     TOOL_NAME_MAX,
@@ -564,6 +568,23 @@ FIELDS["canary_plant_v1"] = {
 }
 
 
+# One record for the one row Knight's execution logger writes for an Atomic Red Team test run (parse.invoke_atomic_v1):
+# the technique id, the test guid, the start and stop times in UTC, the exit code and the process id the host returned
+# (whole numbers, None when the host returned none or nothing the logger reads as a 32-bit whole number), and the
+# SHA-256 of the log. No key holds the command, its
+# output, the host's name, the user or an address. An empty log is no record.
+FIELDS["invoke_atomic_v1"] = {
+    "technique": _text(9),
+    "guid": _text(36),
+    "started": _text(20),
+    "stopped": _text(20),
+    "exit_code": Field("int", nullable=True),
+    "process_id": Field("int", nullable=True),
+    "log_sha256": _SHA256,
+    "basis": _basis("exit_code"),
+}
+
+
 # One record for one conversation PyRIT exported: the attack and PyRIT's outcome word, the conversation id's SHA-256,
 # the objective's SHA-256, which the run loop compares with the call's (parse.pyrit_check), each turn's role,
 # index, byte length, SHA-256 and marker count, the replies and the markers they held, and the SHA-256 of each of the
@@ -594,6 +615,20 @@ FIELDS["pyrit_attack_v1"] = {
     **TLS_RUN_SEEN_FIELDS,
     "basis": _basis("state", "canary_markers"),
 }
+
+# One record for the one line the sign-in tool prints (parse.signin_v1): statuses, digests and a byte count, each None
+# where the tool did not get that far, a word of its closed list, and the run's random nonce, 64 characters, never
+# None. No key holds a byte of any reply or of the session.
+FIELDS["signin_v1"] = {
+    "signin_status": _COUNT,
+    "check_status": _COUNT,
+    "session_sha256": _HASH,
+    "check_body_sha256": _HASH,
+    "check_body_bytes": _COUNT,
+    "error": _words(SIGNIN_ERRORS),
+    "nonce": _SHA256,
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -818,6 +853,7 @@ _FAMILIES = {
     "callback_v1": "callback",
     "canary_plant_v1": "canary_plant",
     "pyrit_attack_v1": "pyrit",
+    "invoke_atomic_v1": "atomic_runs",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",
@@ -826,6 +862,7 @@ _FAMILIES = {
     "falco_json_v1": "falco",
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
+    "signin_v1": "signin",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

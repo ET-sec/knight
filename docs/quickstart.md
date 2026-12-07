@@ -38,7 +38,7 @@ export PYTHONPATH="$PWD/src"
 knight opa install
 ```
 
-It downloads OPA 1.22.0<!--fact:opa_version--> from its GitHub release and keeps it in `$KNIGHT_HOME/bin` once its SHA-256 matches the one Knight pins for your platform. The Knight home is the folder `KNIGHT_HOME` names, or `~/.knight` when it names none, and this command makes it, owner-only, when it does not exist yet. Knight never runs an `opa` from your path.
+It downloads OPA 1.23.0<!--fact:opa_version--> from its GitHub release and keeps it in `$KNIGHT_HOME/bin` once its SHA-256 matches the one Knight pins for your platform. The Knight home is the folder `KNIGHT_HOME` names, or `~/.knight` when it names none, and this command makes it, owner-only, when it does not exist yet. Knight never runs an `opa` from your path.
 
 ## 3. Keep the lab's evidence key in a file
 

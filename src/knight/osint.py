@@ -207,7 +207,8 @@ FACTS_REFUSED = "the parser returned facts its declared fields do not allow, a f
 # 480 MiB, with a peak resident set of 527 MiB. With 256 MiB of headroom the empty-object replies ran out of memory;
 # 512 MiB was enough.
 # The limits are these constants alone: nothing in a reply or a scope widens or removes them.
-# CPU seconds the child may spend: past them the system signals it to stop, and sends SIGKILL one second later.
+# CPU seconds the child may spend: past them its own CPU timer ends it (SIGPROF), and the system's CPU limit signals it
+# to stop, and sends SIGKILL one second later.
 OSINT_PARSE_CPU_SECONDS = 10
 # Address space the child may add to what it holds at the fork, which is the parent's own and grows with its threads.
 # What it holds is read from /proc/self/statm; where that cannot be read, as on macOS, which has none, the child sets
@@ -226,9 +227,9 @@ PARSE_BOUND = "the osint parse ran past its CPU, memory or time limit, or its ch
 # cost more than the bound, so only BOUND_UNSET is Knight's alone.
 BOUND_CPU_OR_TIME, BOUND_MEMORY, BOUND_UNSET, BOUND_SHORT_ANSWER = "cpu_or_time", "memory", "unset", "short_answer"
 # The signals that end a child which ran past its CPU or its time: the CPU limit's SIGXCPU, and its SIGKILL a second
-# later, and the child's own timer. A SIGKILL this process did not send, such as the kernel's out-of-memory killer's,
-# is coded BOUND_CPU_OR_TIME too.
-LIMIT_SIGNALS = (signal.SIGXCPU, signal.SIGKILL, signal.SIGALRM)
+# later, the child's own CPU timer (SIGPROF) and its own deadline (SIGALRM). A SIGKILL this process did not send, such
+# as the kernel's out-of-memory killer's, is coded BOUND_CPU_OR_TIME too.
+LIMIT_SIGNALS = (signal.SIGXCPU, signal.SIGKILL, signal.SIGPROF, signal.SIGALRM)
 # The bytes that open the child's one answer: the length of the JSON that follows, big-endian.
 FRAME_HEADER = 8
 # The most JSON the parent reads as the child's answer, which is the facts and the redactor's state. The parent reads it
@@ -895,7 +896,8 @@ CHILD_IGNORES = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 def _bounded_facts(name: str, answered: dict[str, bytes], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
     """parsers.facts(name, answered, subject, kind, selectors, red, under), run in a forked child under the parse bound.
 
-    The child closes every descriptor but its pipe and the standard three, lowers its CPU (OSINT_PARSE_CPU_SECONDS),
+    The child closes every descriptor but its pipe and the standard three, arms a CPU timer and lowers its CPU limit
+    (both OSINT_PARSE_CPU_SECONDS),
     address space (OSINT_PARSE_AS_BYTES over what it holds at the fork, where _address_space measures that) and core
     file limits, runs the parse, writes one answer to the pipe and leaves by os._exit: it opens no file, takes no lock
     of its own and never raises past the fork, since another thread of this process may have held a lock when it
@@ -983,7 +985,15 @@ def _bounded_child(read_end: int, write_end: int, mask: set[int | signal.Signals
         # The child's own deadline, which the system keeps however the parent ends.
         signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.setitimer(signal.ITIMER_REAL, OSINT_PARSE_WALL_SECONDS + OSINT_PARSE_CHILD_SLACK_SECONDS)
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        # The child's own CPU timer, beside the CPU limit set below: on macOS that limit did not end a parse that reads
+        # the clock on every pass, and this timer did (the macOS triage of main 04694f2e, row 2).
+        signal.signal(signal.SIGPROF, signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_PROF, OSINT_PARSE_CPU_SECONDS)
+        # The CPU limit's own signal, with its default action whatever this process ignores (an ignore survives exec).
+        signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+        # The forking thread's mask comes back without the limit signals: one blocked there (a launcher's mask survives
+        # exec) would leave a timer's signal pending and the parse running on.
+        signal.pthread_sigmask(signal.SIG_SETMASK, set(mask) - set(LIMIT_SIGNALS))
         os.close(read_end)
         # Every descriptor this process held but the pipe and the standard three is closed, so the child keeps no
         # file lock (flock) and no other pipe's end open past the moment the parent lets go of it, up to MAX_FD.

@@ -771,3 +771,191 @@ def test_a_batch_dry_run_says_it_checks_no_batch_signature(home, tmp_path, keys,
     approval = "  approval: a dry run checks none, so the gate is asked about the call without one\n"
     note = "  batch: a dry run checks no batch signature, so a run under --batch may still refuse the call\n"
     assert shown.count(approval + note) == len(calls)
+
+
+# --- test accounts ----------------------------
+# A plan batch item binds the call's test account as it binds the target, so the approval batch.expand builds for a
+# call names the account the signer saw. The batch is signed here by hand with the test's own throwaway key, over an
+# item in the shape batch.sign writes; only the account differs between the item and the call.
+
+ACCOUNT_CALL = {
+    "engagement": "lab-001", "run_id": "r9", "lane": "infra", "tool": "metasploit", "profile": "check",
+    "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64,
+}
+ACCOUNT_REF = {"sha256": "b" * 64, "rank": 1}
+
+
+def account_batch(keys, **item):
+    doc = {
+        "format": batch.FORMAT, "engagement": ACCOUNT_CALL["engagement"], "run_id": ACCOUNT_CALL["run_id"],
+        "plan_sha256": ACCOUNT_REF["sha256"], "plan_entry": 1,
+        "items": [{"rank": 1, **{f: ACCOUNT_CALL[f] for f in ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256")}, **item}],
+        "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "batch-1",
+    }
+    return resign(doc, keys)
+
+
+def expand_for(doc, keys, **call):
+    return batch.expand(doc, dict(ACCOUNT_CALL, **call), dict(ACCOUNT_REF), "operator-1", keys[1], pinned=None)
+
+
+def test_a_batch_item_for_account_deploy_is_not_expanded_for_the_same_call_as_admin(keys):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account 'deploy' does not match the call's 'admin'"):
+        expand_for(account_batch(keys, account="deploy"), keys, account="admin")
+
+
+def test_a_batch_item_with_no_account_is_not_expanded_for_the_same_call_as_deploy(keys):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account None does not match the call's 'deploy'"):
+        expand_for(account_batch(keys), keys, account="deploy")
+
+
+def test_a_batch_item_for_account_deploy_expands_for_that_call_with_the_account(keys):
+    one = expand_for(account_batch(keys, account="deploy"), keys, account="deploy")
+    assert one["signature_verified"] is True
+    # The expansion is what the gate reads as input.approval, so the account reaches the gate with it.
+    assert one["account"] == "deploy"
+
+
+def test_a_batch_item_for_account_deploy_is_not_expanded_for_the_call_with_no_account(keys):
+    with pytest.raises(batch.BatchError, match="batch rank 1 account 'deploy' does not match the call's None"):
+        expand_for(account_batch(keys, account="deploy"), keys)
+
+
+def test_a_batch_item_with_no_account_still_expands_for_a_call_with_none(keys):
+    # A batch signed before the account was bound holds no account in its items; absent binds as absent.
+    one = expand_for(account_batch(keys), keys)
+    assert one["signature_verified"] is True and "account" not in one
+
+
+def test_the_batch_fields_name_the_account():
+    assert "account" in batch.BOUND and "account" in batch.ITEM_FIELDS
+
+
+# Expand refuses a call whose account is outside the id pattern before it reads the batch, in one fixed
+# sentence that quotes nothing of the value, however long it is or whatever it holds. A mismatch between two valid ids
+# is still quoted (test_a_batch_item_for_account_deploy_is_not_expanded_for_the_same_call_as_admin).
+UNBOUNDED_ACCOUNTS = {"20000 characters": "a" * 20_000, "capital": "Deploy", "newline": "x\ndeploy"}
+ACCOUNT_NOT_COVERED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ "
+                       "and -, so no approval covers it")
+
+
+@pytest.mark.parametrize("value", UNBOUNDED_ACCOUNTS.values(), ids=UNBOUNDED_ACCOUNTS.keys())
+@pytest.mark.parametrize("item", [{}, {"account": "deploy"}], ids=["no account", "deploy"])
+def test_expand_refuses_an_account_outside_the_id_pattern_and_quotes_none_of_it(keys, value, item):
+    with pytest.raises(batch.BatchError) as refused:
+        expand_for(account_batch(keys, **item), keys, account=value)
+    assert str(refused.value) == ACCOUNT_NOT_COVERED
+    assert value not in str(refused.value) and repr(value) not in str(refused.value)
+
+
+BATCH_SUMMARY = {"plan_sha256": "b" * 64, "plan_entry": 1, "run_id": "r9", "engagement": "lab-001", "expires": "2026-12-01T00:10:00Z"}
+SUMMARY_ITEM = {"rank": 1, "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test"}
+
+
+def test_the_batch_summary_with_no_account_is_what_it_was():
+    assert batch.summary(dict(BATCH_SUMMARY, items=[SUMMARY_ITEM])) == (
+        "approve plan bbbbbbbbbbbb (record 1) for run r9 of lab-001 until 2026-12-01T00:10:00Z: "
+        "rank 1 infra/metasploit/check on juice-shop.lab.test"
+    )
+
+
+def test_the_batch_summary_names_each_item_account():
+    assert batch.summary(dict(BATCH_SUMMARY, items=[dict(SUMMARY_ITEM, account="deploy")])) == (
+        "approve plan bbbbbbbbbbbb (record 1) for run r9 of lab-001 until 2026-12-01T00:10:00Z: "
+        "rank 1 infra/metasploit/check on juice-shop.lab.test as account deploy"
+    )
+
+
+# A plan batch signs an item's account only when it is an id of the scope's id pattern, the one
+# approval.ACCOUNT_ID holds, so the summary the signer is shown can hold nothing else. A planned call names no account
+# yet, so the call each dry run here hands back is given one. A refused value is never quoted in the refusal.
+BAD_ACCOUNTS = [5, None, ["deploy"], "", "Deploy", "deploy\n", "a" * 65]
+ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ and -, "
+                   "so nothing is signed")
+
+
+def dry_runs_as(patch, value):
+    # The account goes on the call the dry run hands back, which batch.sign binds: a call of a profile that does not sign
+    # in and names an account is refused before the gate (run.ACCOUNT_NOT_SIGNIN).
+    real = run.execute
+
+    def execute(call, *args, **kwargs):
+        result = real(call, *args, **kwargs)
+        if kwargs.get("dry_run"):
+            result.call = dict(result.call, account=value)
+        return result
+
+    patch.setattr(run, "execute", execute)
+
+
+def test_a_batch_is_never_signed_for_an_account_outside_the_id_pattern(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    for value in BAD_ACCOUNTS:
+        asked = []
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(batch.BatchError) as refused:
+            dry_runs_as(patch, value)
+            batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9", before_signing=asked.append)
+        assert str(refused.value) == f"rank 1: {ACCOUNT_REFUSED}"
+        assert asked == []
+
+
+def test_approve_plan_writes_nothing_for_an_account_outside_the_id_pattern(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    dry_runs_as(monkeypatch, "Deploy")
+    code, _, _, _, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    said = capsys.readouterr()
+    assert code == 2 and ACCOUNT_REFUSED in said.err and "approved plan" not in said.out
+    assert not out.exists()
+
+
+def test_a_summary_of_a_signed_batch_never_holds_a_refused_account(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    shown = {}
+    for value in [*BAD_ACCOUNTS, "deploy", "a" * 64]:
+        with pytest.MonkeyPatch.context() as patch:
+            dry_runs_as(patch, value)
+            try:
+                shown[repr(value)] = batch.summary(batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9"))
+            except batch.BatchError:
+                pass
+    assert sorted(shown) == sorted([repr("deploy"), repr("a" * 64)])
+    for value in ("deploy", "a" * 64):
+        assert f" as account {value}" in shown[repr(value)]
+        assert all(f" as account {value}" in job for job in shown[repr(value)].split(": ", 1)[1].split("; "))
+
+
+# knight approve --plan prints the account on each item's line that has one, after the item's ports, as it
+# prints them. An item with no account prints what it printed before. The signed batch is unchanged.
+def item_lines(said):
+    # The estimate shown before signing has lines of its own that start "  rank 1  ", with no colon.
+    return [line for line in said.splitlines() if re.match(r"  rank \d+: ", line)]
+
+
+def item_line(item, doc):
+    ports = next(c for c in doc["candidates"] if c["rank"] == item["rank"]).get("inputs", {}).get("ports")
+    named = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+    profile = f"/{item['profile']}" if item.get("profile") else ""
+    return (f"  rank {item['rank']}: {item['lane']}/{item['tool']}{profile} on {item['target']}  args {item['args_sha256'][:12]}  "
+            f"exec {item['exec_sha256'][:12]}{named}")
+
+
+def test_approve_plan_names_the_account_of_each_item(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    dry_runs_as(monkeypatch, "deploy")
+    code, _, _, _, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code == 0
+    items = json.loads(out.read_text())["items"]
+    assert items and all(i["account"] == "deploy" for i in items)
+    assert item_lines(capsys.readouterr().out) == [item_line(i, doc) + "  account deploy" for i in items]
+
+
+def test_approve_plan_with_no_account_prints_what_it_did(home, tmp_path, keys, capsys):
+    code, _, doc, _, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    signed_batch = json.loads(out.read_text())
+    assert all("account" not in i for i in signed_batch["items"])
+    said = capsys.readouterr().out
+    assert item_lines(said) == [item_line(i, doc) for i in signed_batch["items"]]
+    ranks = ", ".join(str(i["rank"]) for i in signed_batch["items"])
+    assert said.endswith(f"approved plan {signed_batch['plan_sha256'][:12]} (record {signed_batch['plan_entry']}) ranks {ranks} "
+                         f"for run r9 until {signed_batch['expires']}; wrote {out}\n")

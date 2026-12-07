@@ -17,6 +17,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import fdlist
 from fakedns import World
 from opabin import needs_opa
 
@@ -1238,7 +1239,7 @@ def test_f1_the_pre_check_cache_is_bounded(monkeypatch):
 
 def test_f1_the_catalog_file_is_read_without_following_a_link_or_waiting(tmp_path, monkeypatch):
     root = linked_catalog_root(tmp_path, monkeypatch)
-    fds = len(os.listdir("/proc/self/fd"))
+    fds = fdlist.count()
     with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
         gate.read_catalog(root)
     (root / "catalog" / "tools.yaml").unlink()
@@ -1253,7 +1254,7 @@ def test_f1_the_catalog_file_is_read_without_following_a_link_or_waiting(tmp_pat
     (root / "catalog" / "tools.yaml").write_bytes(b"catalog: {}\n" + b"#" * gate.CATALOG_MAX)
     data = gate.read_catalog(root)
     assert len(data) == gate.CATALOG_MAX + 1 and gate._catalog_refusal(data) == gate.CATALOG_TOO_LARGE
-    assert len(os.listdir("/proc/self/fd")) == fds  # every read, refused or not, closed its file
+    assert fdlist.count() == fds  # every read, refused or not, closed its file
 
 
 def test_f1_ask_refuses_a_catalog_it_cannot_read(tmp_path, monkeypatch):
@@ -1356,10 +1357,10 @@ def test_f1_a_catalog_that_opens_and_then_cannot_be_looked_at_or_read_is_a_plain
     monkeypatch.setattr(gate.os, "open", spy_open)
     monkeypatch.setattr(gate.os, "fstat", broken_fstat)
     monkeypatch.setattr(gate.os, "fdopen", broken_fdopen)
-    fds = len(os.listdir("/proc/self/fd"))
+    fds = fdlist.count()
     with pytest.raises(gate._Refused, match=gate.CATALOG_UNREAD):
         gate.read_catalog(REPO)
-    assert len(opened) == 1 and len(os.listdir("/proc/self/fd")) == fds  # the catalog's file was closed
+    assert len(opened) == 1 and fdlist.count() == fds  # the catalog's file was closed
     monkeypatch.setattr(opa, "argv", lambda *a: pytest.fail("OPA asked"))
     assert gate.ask(dict(F1_CALL), f1_scope(), REPO) == gate.Decision(False, [gate.CATALOG_UNREAD])
-    assert len(os.listdir("/proc/self/fd")) == fds
+    assert fdlist.count() == fds

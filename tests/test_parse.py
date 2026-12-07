@@ -6610,3 +6610,138 @@ def test_parse_names_the_pyrit_record_keys_in_the_registry_order():
                              "peer_cert_count", "peer_keys", "tls_suite", "basis")
     assert parse.PYRIT_KEYS == PYRIT_KEYS == tuple(key for key in fields if not fields[key].optional)
     assert tuple(key for key in fields if fields[key].optional) == parse.TLS_RUN_KEYS
+
+
+# --- invoke_atomic_v1, the row Knight's execution logger writes (M6 PR1 1.4) ------------------------------------------
+# Each test below failed before 1.4: no invoke_atomic_v1. recorded.jsonl is the row the logger wrote for the baked test
+# in a throwaway container of the invoke-atomic image; malformed.jsonl holds an exit code written as text, and
+# oversized.jsonl eight rows, past the parser's 1024-byte cap.
+ATOMIC_FIXTURES = Path(__file__).parent / "fixtures" / "invoke-atomic"
+
+
+def test_invoke_atomic_v1_keeps_only_typed_fields_and_hashes():
+    data = (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes()
+    [record] = parsers.parse("invoke_atomic_v1", data)
+    assert record == {"technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c",
+                      "started": "2026-12-05T18:13:41Z", "stopped": "2026-12-05T18:13:41Z", "exit_code": 0,
+                      "process_id": 32, "log_sha256": hashlib.sha256(data).hexdigest(),
+                      "basis": {"exit_code": "reported"}}
+    assert list(record) == list(parse.INVOKE_ATOMIC_KEYS) == list(parsers.REGISTRY["invoke_atomic_v1"].fields)
+    assert parsers.REGISTRY["invoke_atomic_v1"].record_field == "atomic_runs"
+    assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
+
+
+def test_an_empty_invoke_atomic_log_is_no_record_and_no_refusal():
+    assert parsers.parse("invoke_atomic_v1", b"") == []
+
+
+@pytest.mark.parametrize(("name", "words"), [
+    ("malformed.jsonl", "exit_code is not a whole number in the logger's range, or null"),
+    ("oversized.jsonl", "is larger than 1024 bytes"),
+])
+def test_the_malformed_and_oversized_logs_are_refused_in_words_that_quote_nothing(name, words):
+    data = (ATOMIC_FIXTURES / name).read_bytes()
+    with pytest.raises(parse.ParseError) as caught:
+        parse.invoke_atomic_v1(data)
+    assert words in str(caught.value) and '"0"' not in str(caught.value) and "T1082" not in str(caught.value)
+
+
+@pytest.mark.parametrize(("change", "key"), [
+    (lambda row: {**row, "format": "knight-atomic-log/2"}, "format"),
+    (lambda row: {**row, "technique": "t1082"}, "technique"),
+    (lambda row: {**row, "guid": row["guid"].upper()}, "guid"),
+    (lambda row: {**row, "started": "2026-02-30T00:00:00Z"}, "started"),
+    (lambda row: {**row, "stopped": "2026-12-5T18:13:41Z"}, "stopped"),
+    (lambda row: {**row, "technique": 1082}, "technique"),
+    (lambda row: {**row, "started": 20261205}, "started"),
+    (lambda row: {**row, "exit_code": True}, "exit_code"),
+    (lambda row: {**row, "exit_code": 2**31}, "exit_code"),
+    (lambda row: {**row, "exit_code": -(2**31) - 1}, "exit_code"),
+    (lambda row: {**row, "process_id": -(2**31) - 1}, "process_id"),
+    (lambda row: {**row, "process_id": 1.0}, "process_id"),
+    (lambda row: {k: v for k, v in row.items() if k != "process_id"}, "keys"),
+    (lambda row: {**row, "hostname": "lab-host"}, "keys"),
+    (lambda row: dict(reversed(list(row.items()))), "keys"),
+])
+def test_an_invoke_atomic_row_off_the_loggers_shape_is_refused_naming_its_key(change, key):
+    row = json.loads((ATOMIC_FIXTURES / "recorded.jsonl").read_text())
+    with pytest.raises(parse.ParseError) as caught:
+        parse.invoke_atomic_v1((json.dumps(change(row), separators=(",", ":")) + "\n").encode())
+    message = str(caught.value)
+    assert (key in message) if key != "keys" else ("exactly the keys the logger writes" in message)
+    assert "lab-host" not in message and "t1082" not in message
+
+
+def test_the_32_bit_bounds_and_null_are_kept():
+    row = json.loads((ATOMIC_FIXTURES / "recorded.jsonl").read_text())
+    # process_id takes the logger's whole range, a negative one too.
+    for code, pid in ((2**31 - 1, 0), (-(2**31), 2**31 - 1), (None, None), (0, -1), (0, -(2**31))):
+        [record] = parse.invoke_atomic_v1((json.dumps({**row, "exit_code": code, "process_id": pid}, separators=(",", ":")) + "\n").encode())
+        assert (record["exit_code"], record["process_id"]) == (code, pid)
+
+
+@pytest.mark.parametrize("data", [b"\xef\xbb\xbf{}\n", b"{}", b" {}\n", b"{}\r\n", b"\xff\n", b"[]\n", b"null\n"])
+def test_an_invoke_atomic_log_of_the_wrong_frame_is_refused(data):
+    with pytest.raises(parse.ParseError):
+        parse.invoke_atomic_v1(data)
+
+
+
+# Each test below kills a mutant by hand, or holds a fix;
+# each failed at 56eb7aba but the two that hold the widened range and the dropped order.
+def _atomic_recorded() -> bytes:
+    return (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("data", [
+    b"\xef\xbb\xbf" + (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes(),
+    b" " + (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes(),
+    (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes().replace(b",", b",\r", 1),
+    (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes().replace(b",", b",\n", 1),
+    (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes()[:-1] + b" ",
+    (ATOMIC_FIXTURES / "recorded.jsonl").read_bytes()[:-2] + b',"process_id":32}\n',
+])
+def test_a_recorded_row_framed_or_repeated_wrongly_is_refused(data):
+    with pytest.raises(parse.ParseError):
+        parse.invoke_atomic_v1(data)
+
+
+def test_the_size_cap_is_1024_bytes_exactly():
+    row = _atomic_recorded()[:-1]
+    pad = parse.ATOMIC_MAX_INPUT - len(row) - 1
+    at_cap = row.replace(b",", b"," + b" " * pad, 1) + b"\n"
+    assert len(at_cap) == parse.ATOMIC_MAX_INPUT and len(parse.invoke_atomic_v1(at_cap)) == 1
+    with pytest.raises(parse.ParseError, match="larger than 1024 bytes"):
+        parse.invoke_atomic_v1(row.replace(b",", b"," + b" " * (pad + 1), 1) + b"\n")
+
+
+def test_a_stop_read_before_the_start_is_kept_as_the_clock_gave_it():
+    row = json.loads(_atomic_recorded())
+    [record] = parse.invoke_atomic_v1((json.dumps({**row, "stopped": "2026-12-05T18:13:40Z"}, separators=(",", ":")) + "\n").encode())
+    assert (record["started"], record["stopped"]) == ("2026-12-05T18:13:41Z", "2026-12-05T18:13:40Z")
+
+
+GUID = "cccb070c-df86-4216-a5bc-9fb60c74e27c"
+
+
+def test_atomic_check_keeps_the_one_row_of_the_calls_test_with_exit_code_0():
+    parse.atomic_check(parse.invoke_atomic_v1(_atomic_recorded()), "T1082", GUID)
+
+
+@pytest.mark.parametrize(("records", "technique", "guid", "words"), [
+    ("recorded", None, None, "the call names no test"),
+    ("recorded", "T1082", "", "the call names no test"),
+    ("empty", "T1082", GUID, "the log does not hold exactly one row"),
+    ("two", "T1082", GUID, "the log does not hold exactly one row"),
+    ("recorded", "T1003.001", GUID, "the row is not the test the call named"),
+    ("recorded", "T1082", "31dad7ad-2286-4c02-ae92-274418c85fec", "the row is not the test the call named"),
+    ("exit 1", "T1082", GUID, "the row's exit code is not 0"),
+    ("exit null", "T1082", GUID, "the row's exit code is not 0"),
+])
+def test_atomic_check_refuses_any_other_row_in_words_that_quote_nothing(records, technique, guid, words):
+    [record] = parse.invoke_atomic_v1(_atomic_recorded())
+    rows = {"recorded": [record], "empty": [], "two": [record, record], "exit 1": [{**record, "exit_code": 1}],
+            "exit null": [{**record, "exit_code": None}]}[records]
+    with pytest.raises(parse.ParseError) as caught:
+        parse.atomic_check(rows, technique, guid)
+    assert str(caught.value) == f"invoke-atomic execution log: {words}"

@@ -332,14 +332,14 @@ def test_another_opa_version_in_any_workflow_is_reported(pr):
         "name: other\non: push\npermissions:\n  contents: read\njobs:\n  opa:\n    runs-on: ubuntu-latest\n"
         f"    steps:\n      - uses: open-policy-agent/setup-opa@{sha}\n        with:\n          version: 1.21.0\n")
     assert (".github/workflows/other.yml: job opa installs OPA 1.21.0 with setup-opa, and src/knight/opa.py VERSION"
-            " is 1.22.0") in pr()
+            " is 1.23.0") in pr()
 
 
 def test_the_opa_version_comes_from_the_repo_root_given(pr, root):
     opa = root / "src/knight/opa.py"
-    opa.write_text(opa.read_text().replace('\nVERSION = "1.22.0"\n', '\nVERSION = "1.23.0"\n', 1))
+    opa.write_text(opa.read_text().replace('\nVERSION = "1.23.0"\n', '\nVERSION = "1.24.0"\n', 1))
     gitrepo.stage(root, "src/knight/opa.py")
-    assert any(e.endswith("installs OPA 1.22.0 with setup-opa, and src/knight/opa.py VERSION is 1.23.0")
+    assert any(e.endswith("installs OPA 1.23.0 with setup-opa, and src/knight/opa.py VERSION is 1.24.0")
                for e in pr(repo_root=root)), pr(repo_root=root)
 
 

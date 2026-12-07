@@ -322,9 +322,12 @@ KEY_PLACES = frozenset({"env", "environment", "key_file"})
 # Decision 0043 item 11's stdin key frame is a fallback for a tool that does not speak HTTP. It is allowed on exactly
 # these two profiles of tools that do (the decision's note of 2026-11-23), and check_key_delivery refuses
 # credential_delivery on every other profile of a lane whose tools speak HTTP. The audience file ships since
-# M5-key-route K3 and the call_token file is the key route's call_token half. src/knight/toolkey.py PROFILES is the
-# same list, held equal by tests/test_profile.py.
-STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml")
+# M5-key-route K3 and the call_token file is the key route's call_token half. A third is the sign-in profile, which
+# takes a lab test account's sealed password on its standard input.
+# src/knight/toolkey.py PROFILES and src/knight/accounts.py PROFILES together are the same list, held equal by
+# tests/test_profile.py.
+STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+                      "profiles/web/signin.account.yaml")
 HTTP_LANES = ("ai", "mcp", "osint", "web")
 STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
@@ -888,7 +891,7 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
 
     No tracked profile and no catalog tool names env, environment or key_file as a key at any depth, in any case. No
     argument template of a profile holds a slot that names a key, such as {key} or {broker.api_token}, whole or inside
-    a word. No profile of a lane whose tools speak HTTP (HTTP_LANES) names credential_delivery but the two of
+    a word. No profile of a lane whose tools speak HTTP (HTTP_LANES) names credential_delivery but the profiles of
     STDIN_KEY_PROFILES, by the lane of its folder or the lane it declares. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them) names a key, in either of its
     forms, so no image config carries one.
     """
@@ -1401,7 +1404,7 @@ def check_authority_tls(errors: list[str]) -> None:
 # the folder a COPY makes the COPY's mode, so a first COPY --chmod=0444 into /opt/knight leaves it unenterable by the
 # image's user (the in-image pyrit proof of 2026-12-03). A profile that takes a credential
 # (credential_delivery) builds from one of them, so a secret never goes out on a client that cannot check a certificate.
-TOOL_TRUST_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit")
+TOOL_TRUST_FOLDERS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
 TOOL_BUNDLE = "/opt/knight/cacert.pem"
 TOOL_BUNDLE_COPY = f"COPY cacert.pem {TOOL_BUNDLE}"
 # What turns a certificate check off, by name: a verify mode that checks nothing or not always (the ssl module's two
@@ -2131,6 +2134,10 @@ def _staged_table() -> dict[str, tuple[tuple[str, str], ...]]:
 def check_extra_builds(errors: list[str]) -> None:
     """Each folder a catalog tool names under extra_builds builds from the base its wrapper folder's tool lock locks.
 
+    The last FROM, the image itself, names no stage and is that base. Each FROM before it names a stage and builds from
+    that same base or from the Go builder nmap/Dockerfile pins for the in-image wrapper (zap-active's pyyaml and wrapper
+    stages), so the image takes nothing from a third image.
+
     The folder holds no tool.lock of its own, so the tool is locked once and both images move to a new base together,
     and no file of a name images.STAGED stages into it, so the build copies the one file every image of the tool shares.
     A malformed extra_builds entry is check_catalog's to name.
@@ -2165,10 +2172,26 @@ def check_extra_builds(errors: list[str]) -> None:
                 errors.append(f"{folder}/Dockerfile: cannot be read: {exc}")
                 continue
             froms = [line.split(None, 1)[1].strip() if len(line.split(None, 1)) == 2 else "" for line in lines if re.match(r"\s*FROM(\s|$)", line, re.IGNORECASE)]
-            if len(froms) != 1:
-                errors.append(f"{folder}/Dockerfile: needs exactly one FROM line, {locks}")
-            elif froms[0] != base:
-                errors.append(f"{folder}/Dockerfile: its base {froms[0]} is not {base}, {locks}; {name}'s images move to a new base together")
+            staged_froms = [supply.FROM_LINE.fullmatch(f"FROM {ref}") for ref in froms]
+            if not froms or any(m is None for m in staged_froms) or [m["stage"] is None for m in staged_froms if m] != [False] * (len(froms) - 1) + [True]:
+                errors.append(f"{folder}/Dockerfile: needs exactly one FROM line with no stage name, last, {locks}")
+                continue
+            if froms[-1] != base:
+                errors.append(f"{folder}/Dockerfile: its base {froms[-1]} is not {base}, {locks}; {name}'s images move to a new base together")
+            go = _go_builder()
+            for m in staged_froms[:-1]:
+                if m is not None and m["ref"] not in (base, go):
+                    errors.append(f"{folder}/Dockerfile: its stage {m['stage']} builds from {m['ref']}, which is neither {locks} nor the Go builder nmap/Dockerfile pins")
+
+
+def _go_builder() -> str | None:
+    """The Go builder nmap/Dockerfile pins for the in-image wrapper, its one `FROM golang:` line's image, or None."""
+    try:
+        found = [line.split()[1] for line in (ROOT / "nmap" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+                 if line.startswith("FROM golang:") and len(line.split()) > 1]
+    except (OSError, UnicodeDecodeError):
+        return None
+    return found[0] if len(found) == 1 else None
 
 
 # --- seccomp profiles (C3) ---------------------------------------------------
@@ -2594,17 +2617,20 @@ def _lab_live_steps(job: dict) -> list[dict]:
 # and still switch the live tests off, run a listed module as a no-op, or move the witness off the tests.
 LAB_JOB_KEYS = frozenset({"runs-on", "timeout-minutes", "steps"})
 # The live step runs exactly pytest over tracked test modules, in the one hang dump form:
-# the fixed head below, then one or more tests/ module paths, then `--durations=N` and the dump option, and
-# nothing else. No -k, --deselect, --ignore, --collect-only, shell operator, comment or echo can ride along, so every
-# listed module runs. The form names each test as it starts (-v, -u, and `PYTHONUNBUFFERED: "1"` in the step's env,
-# which LAB_LIVE_ENV pins), prints every thread's stack after 900 silent seconds in one test (faulthandler_timeout),
-# and at 2520 s of the step sends SIGABRT, which -X faulthandler turns into a stack dump of every thread before
-# GitHub's 45 minute cancel (the live step starts 26 to 31 s into the job on run 47091893550), then kills 60 s later.
-# The plain `python -m pytest -q -rs` form the lab jobs held before is refused. No other option, value, order or
-# place passes.
+# the fixed head below, then optionally `--tb=short`, then one or more tests/ module paths, then `--durations=N`
+# and the dump option, and nothing else. No -k, --deselect, --ignore, --collect-only, shell operator, comment or echo
+# can ride along, so every listed module runs. The form names each test as it starts (-v, -u, and
+# `PYTHONUNBUFFERED: "1"` in the step's env, which LAB_LIVE_ENV pins), prints every thread's stack after 900 silent
+# seconds in one test (faulthandler_timeout), and at 2520 s of the step sends SIGABRT, which -X faulthandler turns into
+# a stack dump of every thread before GitHub's 45 minute cancel (the live step starts 26 to 31 s into the job on run
+# 47091893550), then kills 60 s later. The plain `python -m pytest -q -rs` form the lab jobs held before is refused.
+# No other option, value, order or place passes.
 LIVE_MODS = r"(?P<mods>(?: tests/[A-Za-z0-9_./-]+\.py)+)"
 LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v")
-                           + LIVE_MODS + r" --durations=\d+" + re.escape(" -o faulthandler_timeout=900"))
+                           + r"(?P<short> --tb=short)?" + LIVE_MODS + r" --durations=\d+" + re.escape(" -o faulthandler_timeout=900"))
+# Live modules whose step must print short tracebacks: pytest's long form prints each frame's
+# arguments, and the lab account test's frames hold the lab's seeded accounts.
+SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py",)
 # Steps that belong to lab alone, each with its reason; a lab-N job omits exactly these and holds every other step of
 # lab whole and in order.
 LAB_ONLY_STEPS = {
@@ -3005,16 +3031,20 @@ def _check_lab_steps_against_constant(errors: list[str], name: str, job: dict, i
 
 def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set) -> None:
     """The live step's run, which LAB_STEPS nulls, is exactly the hang dump form LIVE_RUN_DUMP: its fixed head, then
-    tracked tests/ module paths, then `--durations=N` and the dump option: no -k, --deselect, --ignore, --collect-only,
-    shell operator, comment or echo, so every listed module runs. Its env, `PYTHONUNBUFFERED` among it, is LAB_LIVE_ENV's."""
+    optionally `--tb=short`, then tracked tests/ module paths, then `--durations=N` and the dump option: no -k,
+    --deselect, --ignore, --collect-only, shell operator, comment or echo, so every listed module runs. Its env,
+    `PYTHONUNBUFFERED` among it, is LAB_LIVE_ENV's. A step that runs a module of SHORT_TRACEBACK_MODULES carries
+    `--tb=short`."""
     run = str(step.get("run", ""))
     m = LIVE_RUN_DUMP.fullmatch(run)
     if not m:
-        errors.append(f"{CI}: the {name} job's live step run is not the exact form `timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v <tests/ modules> --durations=N -o faulthandler_timeout=900` (LIVE_RUN_DUMP, the hang dump form), so an option, operator or comment could ride along: {run!r}")
+        errors.append(f"{CI}: the {name} job's live step run is not the exact form `timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v [--tb=short] <tests/ modules> --durations=N -o faulthandler_timeout=900` (LIVE_RUN_DUMP, the hang dump form), so an option, operator or comment could ride along: {run!r}")
         return
     for mod in m.group("mods").split():
         if mod not in tracked:
             errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")
+        if mod in SHORT_TRACEBACK_MODULES and not m.group("short"):
+            errors.append(f"{CI}: the {name} job's live step runs {mod} without --tb=short; pytest's long traceback prints each frame's arguments, which hold the lab's seeded accounts there")
 
 
 def _check_lab_restart_pair(errors: list[str], jobs: dict) -> None:
@@ -5162,6 +5192,9 @@ IMPORT_PATH_UNCHECKED = {
            " the name of another module",
     "/opt/knight": "a folder inside the built zap image, outside the checkout; zap/Dockerfile copies only baseline.py"
                    " and harden.py into it, by name",
+    "/opt/knight/pyyaml": "a folder inside the built zap-active image, outside the checkout; zap-active/Dockerfile copies"
+                          " only the 16 pinned PyYAML files into its yaml/ folder, and a build step fails unless it holds"
+                          " yaml/ alone and those files match their SHA-256 pins",
 }
 # In those folders, no module, package or link takes the name of a standard library module or of a top-level module a
 # hash-locked requirement installs, since Python searches them first.
@@ -6738,11 +6771,18 @@ LAB_INHERITS = {"extends": "another service's capabilities and host mounts",
 # capability and keeps no-new-privileges with AppArmor's and seccomp's defaults. Its volumes may be named volumes only.
 LAB_SERVICE_KEYS = frozenset({"image", "build", "pull_policy", "command", "profiles", "networks", "depends_on", "sysctls",
                               "read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "healthcheck",
-                              "volumes"})
+                              "volumes", "logging"})
 LAB_SERVICE_FIXED: dict[str, object] = {"cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
 # The one network_mode a lab service may hold, with no networks key beside it: it joins no network at all, the default
 # one compose makes included (the https filler reads its input and writes a volume alone).
 LAB_OFFLINE = "none"
+# The one lab service that sets logging, and the one value it holds there. The account seeder
+# prints its two accounts once on its standard output, which Docker's default json-file driver would also keep in a
+# file on the Docker host until the container is removed. A sensor's logging is held by SENSOR_FIXED instead.
+LAB_LOGGING_SERVICE = "accounts"
+LAB_LOGGING: dict[str, object] = {"driver": "none"}
+LAB_LOGGING_RULE = ("only the accounts service holds logging, and only as {driver: none}, so the seeder's lines reach "
+                    "no log file on the Docker host")
 # The lab's one network, exactly as lab/compose.yaml declares it: internal, so no lab service has a route off the lab,
 # and named knight-lab, the network lane containers join. Every lab service names it and no other, so none joins the
 # host's network, a second network, or the default network compose makes for a service that names none.
@@ -7054,7 +7094,7 @@ def check_sensors(errors: list[str]) -> None:
     """catalog/sensors.yaml holds one top-level key, `sensors`, a list of rows of SENSOR_KEYS within the load test's
     ceiling; each row's lab service, Dockerfile, config and rule match it; the config loads no plugin; and no other
     lab service holds a key past LAB_SERVICE_KEYS (a capability, privileged, the host's namespaces, a device, extends
-    or volumes_from among them), loosens LAB_SERVICE_FIXED, mounts a host path, joins a network the file does not
+    or volumes_from among them), loosens LAB_SERVICE_FIXED, sets logging past LAB_LOGGING_RULE, mounts a host path, joins a network the file does not
     declare or none, or builds from anything but a folder under lab/; the compose file includes no other, declares
     exactly the one internal lab network and binds no host path through a top level volume, secret or config; and its
     IPv6 override, which compose merges over it, gives the lab's services addresses and the lab network its IPv6
@@ -7130,9 +7170,9 @@ def _check_lab_build(errors: list[str], at: str, build: object) -> None:
 
 
 def _check_lab_service(errors: list[str], name: str, service: dict[str, object], ctext: str, declared: set[str]) -> None:
-    """A lab service that is no sensor's holds only LAB_SERVICE_KEYS, the fixed values of LAB_SERVICE_FIXED, no host
-    mount, and networks the top level declares, at least one, or else network_mode LAB_OFFLINE and no networks key;
-    its build names a folder under lab/."""
+    """A lab service that is no sensor's holds only LAB_SERVICE_KEYS, the fixed values of LAB_SERVICE_FIXED, logging
+    only as LAB_LOGGING_RULE allows, no host mount, and networks the top level declares, at least one, or else
+    network_mode LAB_OFFLINE and no networks key; its build names a folder under lab/."""
     where = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name)}: service {name}"
     offline = service.get("network_mode") == LAB_OFFLINE and "networks" not in service
     for key in map(str, service):
@@ -7151,6 +7191,9 @@ def _check_lab_service(errors: list[str], name: str, service: dict[str, object],
     for key, want in LAB_SERVICE_FIXED.items():
         if service.get(key) != want:
             errors.append(f"{where} {key} is {service.get(key)!r}; a lab service holds exactly {want!r}")
+    if "logging" in service and (name != LAB_LOGGING_SERVICE or service["logging"] != LAB_LOGGING):
+        at = f"{LAB_COMPOSE}:{_node_line(ctext, 'services', name, 'logging')}: service {name}"
+        errors.append(f"{at} holds logging {service['logging']!r}; {LAB_LOGGING_RULE}")
     volumes = service.get("volumes") or []
     for entry in volumes if isinstance(volumes, list) else [volumes]:
         source = _host_mount(entry)

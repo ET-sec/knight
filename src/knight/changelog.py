@@ -45,6 +45,8 @@ EFFECT = "data_change"
 KINDS = {
     ("replay", "send"): "replay",
     ("zap", "active"): "scan",
+    # A web API scan is a scan: its requests are the definition's, read back from the evidence.
+    ("zap", "api"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
     # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the
@@ -67,6 +69,10 @@ BODY_REFUSED = "the body slot of this replay is not the prefix and standard base
 # The replay source the change names: the finding, the tool and profile that recorded it, and the request's hash.
 SOURCE_KEYS = ("finding", "tool", "profile", "request_sha256")
 NO_SOURCE = "this send names no recorded request for its change log entry to name, so the call is refused"
+API_REFUSED = ("this API scan's change log entry cannot name the definition it reads and the words it may send, from "
+               "the scope entry the harness named and the call's typed inputs, so the call is refused")
+# A web API scan's api key: the scope entry's id, the definition's hash, and the slots and words of the call.
+API_SLOT_KEYS = {"kind": "api.kind", "format": "api.format", "base_path": "api.base_path"}
 METHOD_REFUSED = ("this send's method is not one the change log has an undo word for (POST, PUT, PATCH or DELETE), so "
                   "the call is refused")
 
@@ -102,6 +108,16 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
         seeds = values.get("seeds")
         if kind == "scan" and isinstance(seeds, list) and seeds:
             entry["seeds"] = sorted(str(seed) for seed in seeds)
+        # A web API scan names what it read and what it may send, written only for zap/api, so every other scan's entry
+        # keeps its bytes. The words are the harness's fields, which must agree with the typed inputs the argument hash
+        # binds; the kind, format and base path are the slots the harness filled from the same scope entry.
+        if (call["tool"], call.get("profile")) == ("zap", "api"):
+            api = {"entry": call.get("api_definition"), "definition_sha256": values.get("definition"),
+                   **{k: slots.get(slot) for k, slot in API_SLOT_KEYS.items()}, "methods": call.get("api_methods"), "values": call.get("api_values")}
+            if (not all(isinstance(v, str) and v for v in api.values()) or api["methods"] != values.get("methods")
+                    or api["values"] != values.get("values")):
+                return None, API_REFUSED
+            entry["api"] = api
         return entry, None
     path = slots.get("replay.path")
     if not isinstance(path, str) or len(path) > web.MAX_PATH or web.ORIGIN_FORM.fullmatch(path) is None:

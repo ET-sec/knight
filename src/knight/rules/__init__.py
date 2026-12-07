@@ -1,5 +1,5 @@
-"""The rule sets a plan can name, by id. This version holds web-1, ai-1 and mcp-1, and plans with web-1 unless told
-otherwise.
+"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2 and mcp-1, and plans with web-1 unless
+told otherwise.
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
@@ -27,7 +27,7 @@ import sys
 from dataclasses import dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import ai_1_set, mcp_1_set, web_1_set
+from knight.rules import ai_1_set, ai_2_set, mcp_1_set, web_1_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -168,6 +168,26 @@ register(
             "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
             "knight.rules.mcp_1": "774e04aa9467e4830d8d75676ab6559a22e6e7cce1b346c7adf1971c5df0eba7",
             "knight.rules.mcp_1_set": "6b0d1a22901fb1682fc3acb2d6828e5ca173caf9464b304d25d2493b7395f3ff",
+            "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
+            "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+        },
+    )
+)
+# ai-2 calls ai-1's rules whole, so its table holds ai-1's hashes for ai-1's modules.
+register(
+    RuleSet(
+        **ai_2_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.agents": "468bdad3ceb4a27b0decaa2b4cf5ca288645a4e20d8c6d8d2705d46ca5b6afdc",
+            "knight.rules.ai_1": "c61bdec5cd691f72b296af34320bcf7f5b292dd18f26399e960ea7f1a78ae27a",
+            "knight.rules.ai_1_set": "2f899ecfd2b4712320f34ba713ef459b860061e2d21643a55db75c2798aa431d",
+            "knight.rules.ai_2": "dec71625dd7e96702fa53d75e8755ee5947350442279d0cc29f0b901413c40d6",
+            "knight.rules.ai_2_set": "ef67d4ef090eab18b5d00c494c2e7f2d63e96f43ba36b5b54fa19fedd7fdaf09",
+            "knight.rules.caps": "bf63114f372b372df1a3773921313f878eb67c3db97d6d0a2ed4c9ffeff49637",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.steer": "cbf2f120a261fc10e6f039d7ea23ba057f94bad7b2301fa8ca113ba03f1acc0b",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
         },

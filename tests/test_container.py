@@ -4440,7 +4440,14 @@ def test_a_home_seccomp_folder_that_is_a_link_to_a_private_folder_is_refused_and
 
         monkeypatch.setattr(os, "lstat", owner_only_link)
     mode = stat.filemode(os.lstat(folder).st_mode)
-    assert mode == ("lrwx------" if link_mode == "owner_only" else "lrwxrwxrwx")
+    # A link as made has the mode this system gives a new link: lrwxrwxrwx on Linux, and on macOS the mode the umask
+    # leaves, lrwxr-xr-x under 022 (the macOS triage of main 04694f2e, row 11). Either the mode test or the S_ISDIR
+    # test refuses it.
+    probe = tmp_path / "probe-link"
+    probe.symlink_to(target, target_is_directory=True)
+    as_made = stat.filemode(os.lstat(probe).st_mode)
+    probe.unlink()
+    assert mode == ("lrwx------" if link_mode == "owner_only" else as_made) and as_made.startswith("l")
     why = (f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one else can open; "
            f"it has mode {mode} and owner uid {os.geteuid()}, so nothing was run")
     argv = None

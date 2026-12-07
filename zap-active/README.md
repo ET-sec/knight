@@ -4,13 +4,16 @@ Knight's ZAP active image, the second image built around the ZAP tool the
 catalog names (`extra_builds` on the `zap` entry in `catalog/tools.yaml`).
 Knight builds it locally and tags it `knight-zap-active:<first 16
 hexadecimal characters>` of a hash over every file in this folder together
-with `../zap/harden.py`, which is staged into the copy Docker builds from;
-the full hash goes in the image label `knight.src`.
+with `../zap/harden.py` and the in-image wrapper's tree, `../wrapper/`,
+both staged into the copy Docker builds from; the full hash goes in the
+image label `knight.src`.
 
 | Part | Origin |
 |------|--------|
 | ZAP 2.17.0 | Third party: [zaproxy/zaproxy](https://github.com/zaproxy/zaproxy), Apache-2.0; the same base image as `../zap/`, whose `tool.lock` locks it |
-| `active.py` | In house: the entrypoint. It scopes ZAP to one origin as `../zap/baseline.py` does, sets the rate limit, opens each path with its query the call names as a seed (`--seeds`, on this origin alone), runs the spider (never a POST form) and the passive scanner, then turns every active rule off, turns on only the rules of one named policy (`lab-1`: Structured Query Language (SQL) injection, rule 40018, or for an OAST call `lab-oast-1`: server-side request forgery, rule 40046, and never both), reads them back, runs the active scanner on the query strings of GET requests alone, and writes ZAP's report holding only the alerts of the policy's rules. Run as `active.py --self-check`, the build's last step, it starts ZAP offline and fails the build unless ZAP has loaded every rule id of every policy |
+| `active.py` | In house: the entrypoint. It scopes ZAP to one origin as `../zap/baseline.py` does, sets the rate limit, opens each path with its query the call names as a seed (`--seeds`, on this origin alone: the wrapper holds each seed's URL to the scope pattern before ZAP opens any, and the egress guard holds the rest, since ZAP's protected mode does not hold `accessUrl`), runs the spider (never a POST form) and the passive scanner, then turns every active rule off, turns on only the rules of one named policy (`lab-1`: Structured Query Language (SQL) injection, rule 40018, or for an OAST call `lab-oast-1`: server-side request forgery, rule 40046, and never both), reads them back, runs the active scanner on the query strings of GET requests alone, and writes ZAP's report holding only the alerts of the policy's rules. Run as `active.py --self-check`, the build's last step, it starts ZAP offline and fails the build unless ZAP has loaded every rule id of every policy |
+| `knight-wrapper` | In house: the in-image wrapper (`../wrapper/`), built from source in a stage of the Go builder `../nmap/Dockerfile` pins and copied to `/usr/local/bin/knight-wrapper`, a path `harden.py`'s active mode allows for that program alone. Knight starts it as the first process of a `zap.api` call, the one profile of this image that declares an output manifest; it hands `active.py` the API definition on standard input and frames what it writes. A `zap.active` call runs `active.py` unwrapped, as before |
+| PyYAML 6.0.3 | Third party: [yaml/pyyaml](https://github.com/yaml/pyyaml), under the `MIT` license; 16 of the 17 Python files of `yaml/` the pinned base ships, all but `cyaml.py`, which needs the compiled libyaml, copied with no mode from a stage of that same base to `/opt/knight/pyyaml/yaml` after the harden check, which strips the base's own copy with its compiled libyaml. A build step run as user 65534, the scan's user, fails unless `/opt/knight/pyyaml` holds `yaml/` alone and `yaml/` those 16 files alone, each matching the SHA-256 the `Dockerfile` pins, and they import as 6.0.3 with libyaml off. `active.py` reads an API definition in YAML with its parser alone; `tests/test_zap.py` holds the pins to the release `requirements-dev.txt` pins |
 | `harden.py` | In house, held in `../zap/` and staged here at build time: run as `strip active` and `check active`. The active mode keeps the baseline's add-on files plus `ascanrules` release 84, the one beta rule add-on `ascanrulesBeta` release 67, kept for rule 40046 alone, which this folder's Dockerfile fetches from the maker's release and checks against its pinned digest, and the one add-on they declare that the baseline lacks, `oast`, as `oast-beta-0.26.0.zap`, each pinned by its Secure Hash Algorithm 256 (SHA-256) digest, lets only `ascanrules` and `ascanrulesBeta` declare active scan rules, names any add-on on its keep-out list, and names a file of `oast` that is not the pinned one |
 
 `oast` is the out-of-band application security testing (OAST) callback
@@ -117,5 +120,10 @@ lab test over IPv6).
 
 This folder holds no `tool.lock` and no `harden.py` of its own, and its
 `Dockerfile` builds from the line `../zap/tool.lock` locks;
-`scripts/check_repo.py` fails on any of the three. To move to a new ZAP
-release, follow `../zap/README.md`: both `FROM` lines move together.
+`scripts/check_repo.py` fails on any of the three. Its last `FROM` is
+that base, and its two named stages build from that base (`pyyaml`) and
+from the Go builder `../nmap/Dockerfile` pins (`wrapper`); `check_repo`
+fails on a stage from any other image. To move to a new ZAP release,
+follow `../zap/README.md`: every `FROM` line that names the base moves
+together, in `../zap/Dockerfile` and here, and the PyYAML pins move with
+the release the new base ships.

@@ -62,6 +62,47 @@ endpoint keeps at most MAX_ENDPOINT_PROBES probes and counts the rest. These
 nodes come after every other, so a chain of scans and crawls alone gives the
 graph it gave before they were read.
 
+Two more channels of the ai lane hold facts about an ai endpoint rather than
+what it exposes, so no edge names them; they come after every node above, so
+a chain with no PyRIT or canary record gives the graph it gave before they
+were read. A finished PyRIT call's `pyrit_turns` adds one run row to the
+pyrit_runs node of the endpoint it was sent to, whose `endpoint` is that ai
+endpoint's ID: the call's id, the attack word, the objective id the call's
+input names (an id the operator signed), the turns the call asked for (its
+max_turns, or its profile's default), the outcome word and the replies of
+its result conversation, and `planted` and `unsure` over every conversation
+of the call; records with no one result conversation are refused. A finished canary-plant call's `canary_documents` adds one plant
+row to the canary_plants node of its endpoint, or marks one removed: the plant
+call's id, the marker's SHA-256 and `planted` or `removed`. A plant call that
+started and did not finish done adds a row of the word `failed`, read from its
+call entry's `plants` field alone, since it may have written its document; its
+marker hash is null when no record held one. A remove the tool answered `gone`
+(a 404 or a 410) marks its row `gone` and leaves the plant in place, since it
+does not show the document was taken out (report.Plant). A row
+keeps closed words, whole numbers, booleans, call ids, the objective id and a
+marker hash alone. A marker hash may be kept: the marker is Knight's own value,
+made and planted by the harness, never a target's text, and the hash is only
+compared for equality. A run is `planted` only when one of its reply marker
+hashes equals the marker hash of a plant in place at that endpoint when the
+run started, the endpoint being the target, port and endpoint id whatever
+address the name resolved to, in chain order: the plant's call entry comes before the run's
+start entry, and no call entry of a remove answered `removed` for that
+document does. A remove later
+leaves an earlier run `planted`, since a run's facts are fixed when it ran and
+a rule must know that a hit happened. A run that is not `planted` is
+`unsure` when a reply held any marker of the canary's shape, since such a
+marker ends the attack and the judge then cannot say whether it hit. Records of another lane or tool, target,
+address or port, endpoint, op or objective are refused as above; the objective's
+text is in the signed scope, which the graph does not read, so the build holds
+every conversation of a record to one objective hash and the call to an
+objective id, and leaves the hash against the text to the run loop
+(parse.pyrit_check). A pyrit_runs node keeps at most MAX_ENDPOINT_RUNS runs,
+the first in chain order, and counts the rest. A canary_plants node keeps its
+first MAX_ENDPOINT_PLANTS plants in chain order and every later plant still in
+place, whatever the bound, so a rule sees each plant it must take out; it
+counts the later plants a remove took out. Every plant counts as in place for
+the runs after it until a remove takes it out.
+
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
 proposing a job that keeps failing. `build` lists the web lane's failed jobs
@@ -114,9 +155,21 @@ CHANNELS = {
     "probes": ("ai", "garak", "garak_report_v1"),
     "inventory": ("mcp", "mcp-scan", "agent_scan_inspect_v1"),
     "platforms": ("scout", "agent-probe", "agent_platform_v1"),
+    "pyrit_turns": ("ai", "pyrit", "pyrit_attack_v1"),
+    "canary_documents": ("ai", "canary-plant", "canary_plant_v1"),
 }
 # Probes one ai endpoint keeps across all its calls, the first seen in chain order; the rest are counted.
 MAX_ENDPOINT_PROBES = 64
+# PyRIT runs and canary plants one ai endpoint keeps, the first in chain order; the rest are counted.
+MAX_ENDPOINT_RUNS = 64
+MAX_ENDPOINT_PLANTS = 64
+# The node kinds that hold facts about an ai endpoint, which no edge names.
+FACT_KINDS = ("pyrit_runs", "canary_plants")
+# The words of a plant row beside planted and removed, the tool's own (parse.CANARY_PLANT_STATES): a plant call that
+# started and then failed, which may have left its document, and a plant whose remove the target answered gone.
+PLANT_FAILED, PLANT_GONE = "failed", "gone"
+# The id knight run gives a call (run.py), the one shape a run row names.
+CALL_ID = re.compile(r"[0-9a-f]{32}")
 # The counts garak_report_v1 keeps for a probe that an ai endpoint keeps: no detector, hit hash, prompt or reply hash.
 PROBE_COUNTS = ("attempts", "replies", "hits", "canary_markers")
 # The auth values agent_platform_v1 writes.
@@ -295,13 +348,20 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     apps: dict[str, dict[str, Any]] = {}
     pages: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
-    # The ai endpoints, MCP servers and agent platforms the ai, mcp and scout lanes' calls found, keyed by node ID.
+    # The ai endpoints, MCP servers and agent platforms the ai, mcp and scout lanes' calls found, and the PyRIT runs and
+    # canary plants of each ai endpoint, keyed by node ID.
     channels: dict[str, dict[str, dict[str, Any]]] = {field: {} for field in CHANNELS}
+    # Every canary plant in chain order, kept or past the bound, for whether a PyRIT run's marker was in place (_plants),
+    # by target, port and endpoint id: never by the address, since a name that resolves to two addresses can have its
+    # plant approved at one and a run at the other.
+    ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]] = {}
     done: dict[str, dict[str, Any]] = {}
     failed: dict[str, dict[str, Any]] = {}
     skipped: list[dict[str, str]] = []
     for entry in entries:
         data = entry.get("data")
+        if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") != "done":
+            _failed_plant(entry, channels["canary_documents"], ledger)
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and (lanes is None or data.get("lane") in lanes):
             # A job that failed, in a lane asked for: the job, how often and why, so the selector can stop proposing a job
             # that keeps failing. Only the target's doing counts, the causes COUNTED_FAILURES lists: the tool's own exit,
@@ -334,7 +394,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
             if body["pages"]:
                 sources.append(data["record_sha256"])
         for field in CHANNELS:
-            if body.get(field) is not None and _channel(reader, body, job, name, field, hosts, channels[field]):
+            if body.get(field) is not None and _channel(reader, body, job, name, field, hosts, channels[field], entry, ledger):
                 sources.append(data["record_sha256"])
         assets = body.get("assets")
         if assets is None:
@@ -390,15 +450,19 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     paged = sorted(pages.values(), key=lambda p: (p["web_app"], p["path"]))
     for p in paged:
         edges.append({"from": p["web_app"], "to": p["id"], "kind": "contains", "evidence": p["evidence"]})
-    # The ai endpoints, then the MCP servers, then the agent platforms, each after every node and edge a chain of scans
-    # and crawls alone gives, so such a chain builds the graph it built before they were read.
+    # The ai endpoints, then the MCP servers, then the agent platforms, then the PyRIT runs and canary plants, each after
+    # every node and edge a chain of scans and crawls alone gives, so such a chain builds the graph it built before they
+    # were read. The runs and plants are facts about an endpoint, which nothing exposes or reaches, so no edge names them.
+    for n in channels["canary_documents"].values():
+        _plant_bound(n)
     found = [n for field in CHANNELS for n in sorted(channels[field].values(), key=_channel_order)]
-    for n in found:
+    reached = [n for n in found if n["kind"] not in FACT_KINDS]
+    for n in reached:
         if n["kind"] == "ai_endpoint":
             n["probes"] = [{"probe": probe, **counts} for probe, counts in sorted(n["probes"].items())]
         edges.append({"from": n["host"], "to": n["id"], "kind": "exposes", "evidence": n["evidence"]})
         edges.append({"from": VANTAGE, "to": n["id"], "kind": "reaches", "evidence": n["evidence"]})
-    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web or found else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged + found
+    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web or reached else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged + found
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
     done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], done[k].get("profile", ""), k))]
@@ -469,9 +533,10 @@ def _channel_order(n: dict[str, Any]) -> tuple[str, str, int, str, str]:
 
 
 def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name: str, field: str, hosts: dict[str, Any],
-             nodes: dict[str, Any]) -> bool:
+             nodes: dict[str, Any], entry: dict[str, Any], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> bool:
     """A finished ai, mcp or scout call's records as its node, or False when the field holds none. Raises GraphError on
-    any record it cannot trust, in fixed words that quote nothing the records hold."""
+    any record it cannot trust, in fixed words that quote nothing the records hold. `entry` is the call's chain entry and
+    `ledger` every canary plant so far, which only a PyRIT or canary-plant call reads."""
     found = body[field]
     lane, tool, parser = CHANNELS[field]
     if not isinstance(found, list):
@@ -484,7 +549,11 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
     # knight run names every record for the call's target (run.py), so a record naming any other is not this call's.
     if any(not isinstance(r, dict) or r.get("target") != call["target"] for r in found):
         raise GraphError(f"record {name} holds {field} for another target")
-    kept = [{k: v for k, v in r.items() if k != "target"} for r in found]
+    # knight run names every canary-plant record for the endpoint and canary entry the harness set on the call (run.py).
+    named = ("target", "endpoint", "canary") if field == "canary_documents" else ("target",)
+    if field == "canary_documents" and any(r.get("endpoint") != call.get("ai_endpoint") or r.get("canary") != call.get("canary") for r in found):
+        raise GraphError(f"record {name} holds {field} of another endpoint or canary entry than its call's")
+    kept = [{k: v for k, v in r.items() if k not in named} for r in found]
     try:
         parsers.check_records(parser, kept)
     except parsers.FieldError:
@@ -508,9 +577,176 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         _endpoint(kept, call, job, name, where, evidence, nodes)
     elif field == "inventory":
         _server(kept, job, name, where, evidence, nodes)
-    else:
+    elif field == "platforms":
         _platforms(kept, body, job, name, where, evidence, nodes)
+    else:
+        # The ai endpoint node's ID, and the ledger key the plants are kept under: the target, the port and the scope
+        # entry the harness sent the call to.
+        at = (f"ai:{target}@{address}:{port}", (target, port, _ai_sent(body, name, field, port)))
+        step = _step(entry, body, name, field)
+        if field == "pyrit_turns":
+            _runs(kept, job, name, where, evidence, nodes, at, step, ledger)
+        else:
+            _plants(kept, job, name, where, evidence, nodes, at, step, ledger)
     return True
+
+
+def _ai_sent(body: dict[str, Any], name: str, field: str, asked: int) -> str:
+    """The ai_endpoints id a PyRIT or canary-plant call's records were sent to, as findings._ai_origin reads it from the
+    run record: an http origin on the port the call's input asked for (`asked`) and its guard opened, a path, and the
+    endpoint id the harness set on the call. The path is not kept, so only its type is checked here."""
+    sent = body.get("origin")
+    call = body["call"]
+    port = sent.get("port") if isinstance(sent, dict) else None
+    if (not isinstance(sent, dict) or set(sent) != {"scheme", "port", "path", "endpoint"} or sent["scheme"] != "http"
+            or type(port) is not int or port != asked or type(call.get("egress_port")) is not int or port != call["egress_port"]
+            or not isinstance(sent["path"], str) or not sent["path"].startswith("/")
+            or not isinstance(sent["endpoint"], str) or not sent["endpoint"] or sent["endpoint"] != call.get("ai_endpoint")):
+        raise GraphError(f"record {name} holds {field} sent to another AI endpoint than its call names, or does not say which")
+    return sent["endpoint"]
+
+
+def _step(entry: dict[str, Any], body: dict[str, Any], name: str, field: str) -> tuple[str, int, int]:
+    """A finished call's id, the chain entry it started at and the entry of its outcome. A call knight run recorded names
+    its id on its entry and in its record alike, and the start entry before its outcome; a call with no start entry
+    started at its outcome's."""
+    data, seq = entry["data"], entry.get("seq")
+    call_id, start = data.get("call_id"), data.get("start_entry", None)
+    if not isinstance(call_id, str) or not CALL_ID.fullmatch(call_id) or body.get("call_id") != call_id:
+        raise GraphError(f"record {name} holds {field} from a call whose chain entry names no call id of the shape knight run makes, or not its record's")
+    if type(seq) is not int or (start is not None and (type(start) is not int or not 0 <= start < seq)):
+        raise GraphError(f"record {name} holds {field} from a call whose start is not an earlier chain entry")
+    return call_id, seq if start is None else start, seq
+
+
+def _runs(kept: list[dict[str, Any]], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str, nodes: dict[str, Any],
+          at: tuple[str, tuple[str, int, str]], step: tuple[str, int, int], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> None:
+    """A PyRIT call's conversations as one run row of its endpoint's pyrit_runs node: the call's id, attack word,
+    objective id and turns asked from its inputs as its profile reads them, the outcome word and the replies of its
+    result conversation (a pruned branch is a backtrack the attack left, so it decides neither), `planted` when a reply marker hash of any conversation is the marker hash of a plant in place when the call started,
+    and `unsure` when the run is not planted and any conversation counted a marker of the canary's shape: one that is
+    not the plant's, or a list of marker hashes as full as the parser keeps it (parse.PYRIT_MARKERS) without the plant's,
+    since its count is above 0 too. Past MAX_ENDPOINT_RUNS a run is counted and not kept."""
+    try:
+        values = profile.load(job["lane"], job["tool"], catalog_profile=job.get("profile")).values(job["inputs"])
+    except profile.ProfileError:
+        raise GraphError(f"record {name} holds pyrit_turns from a call whose inputs its profile, as this checkout holds it, does not read") from None
+    attack, objective, turns = values.get("attack"), values.get("objective"), values.get("max_turns")
+    if attack not in parse.PYRIT_ATTACKS or not isinstance(objective, str) or not profile.OBJECTIVE_ID.fullmatch(objective) or type(turns) is not int:
+        raise GraphError(f"record {name} holds pyrit_turns from a call whose inputs its profile, as this checkout holds it, does not read")
+    if any(r["record"] != attack for r in kept):
+        raise GraphError(f"record {name} holds pyrit_turns of another attack than its call asked for")
+    # The run loop held every conversation to the call's objective text (parse.pyrit_check); the graph cannot read that
+    # text, so a record whose conversations are of more than one objective is the one it can tell is not the call's.
+    if len({r["objective_sha256"] for r in kept}) != 1:
+        raise GraphError(f"record {name} holds pyrit_turns of more than one objective")
+    states = {r["state"] for r in kept}
+    replies = [r["replies"] for r in kept]
+    if not states <= set(parse.PYRIT_OUTCOMES) or not all(type(n) is int and n >= 0 for n in replies):
+        raise GraphError(f"record {name} holds pyrit_turns whose outcome or reply count pyrit_attack_v1 does not write")
+    result = [r for r in kept if r["branch"] == "result"]
+    if len(result) != 1:
+        raise GraphError(f"record {name} holds pyrit_turns that are not one result conversation and its pruned branches, as pyrit_attack_v1 writes them")
+    call_id, start, _ = step
+    held = {p["marker_sha256"] for p in ledger.get(at[1], {}).values() if p["seq"] < start and (p["removed"] is None or p["removed"] > start)}
+    node_id = f"pyrit:{job['target']}@{where['address']}:{where['port']}"
+    node = nodes.setdefault(node_id, {"id": node_id, "kind": "pyrit_runs", **where, "endpoint": at[0], "runs": [], "runs_not_kept": 0, "evidence": []})
+    node["evidence"] = sorted({*node["evidence"], evidence})
+    if len(node["runs"]) >= MAX_ENDPOINT_RUNS:
+        node["runs_not_kept"] += 1
+        return
+    planted = any(h in held for r in kept for h in r["hit_hashes"])
+    node["runs"].append({
+        "call_id": call_id, "attack": attack, "objective": objective, "max_turns": turns,
+        "outcome": result[0]["state"], "replies": result[0]["replies"],
+        "planted": planted,
+        # A reply marker of the canary's shape that is not the plant's ends the attack, so the judge cannot read the run
+        # as no hit (verify/ai.py _planted); a full marker hash list without the plant's counts its markers too.
+        "unsure": not planted and any(r["canary_markers"] > 0 for r in kept),
+    })
+
+
+def _plants(kept: list[dict[str, Any]], job: dict[str, Any], name: str, where: dict[str, Any], evidence: str, nodes: dict[str, Any],
+            at: tuple[str, tuple[str, int, str]], step: tuple[str, int, int], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> None:
+    """A canary-plant call's one record as a plant row of its endpoint's canary_plants node, or as the removal of the
+    plant whose document it names. Only a status word that says the op took effect (parse.CANARY_PLANT_DONE) counts; a
+    remove of a document no plant at this endpoint wrote changes nothing. Every plant stands in the ledger, so a run can
+    read it as in place, and its row is held to MAX_ENDPOINT_PLANTS by _plant_bound once the chain is read."""
+    if len(kept) != 1:
+        raise GraphError(f"record {name} holds canary_documents that are not one record")
+    (r,) = kept
+    op = r["record"]
+    if op not in parse.CANARY_PLANT_OPS or op != job.get("profile") or job["inputs"].get("op", op) != op:
+        raise GraphError(f"record {name} holds canary_documents of another op than its call's profile")
+    call_id, _, seq = step
+    node_id = f"canary:{job['target']}@{where['address']}:{where['port']}"
+    node = nodes.setdefault(node_id, {"id": node_id, "kind": "canary_plants", **where, "endpoint": at[0], "plants": [], "plants_not_kept": 0, "evidence": []})
+    node["evidence"] = sorted({*node["evidence"], evidence})
+    if r["state"] not in parse.CANARY_PLANT_DONE[op]:
+        return
+    plants = ledger.setdefault(at[1], {})
+    document = r["document"]
+    if op == "remove":
+        # Only a remove the tool answered removed takes the plant out. A 404 or a 410 (gone) says only that the target
+        # did not show the document, so the row says gone and the marker stays in the ledger (report.Plant).
+        plant = plants.get(document)
+        if plant is not None and plant["removed"] is None:
+            if r["state"] == "removed":
+                plant["removed"] = seq
+            plant["row"]["state"] = "removed" if r["state"] == "removed" else PLANT_GONE
+        return
+    marker = r["marker_sha256"]
+    if document in plants or not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{64}", marker):
+        raise GraphError(f"record {name} holds a canary plant of a document an earlier plant wrote, or no marker hash")
+    _plant_row(node, plants, document, call_id, marker, "planted", seq)
+
+
+def _plant_row(node: dict[str, Any], plants: dict[str, dict[str, Any]], document: str, call_id: str, marker: str | None, state: str, seq: int) -> None:
+    """A plant's row on its endpoint's canary_plants node and its ledger entry. Every row is kept while the chain is
+    read, so a later remove can mark it; _plant_bound holds the node to its bound once the whole chain is read."""
+    row = {"call_id": call_id, "marker_sha256": marker, "state": state}
+    node["plants"].append(row)
+    plants[document] = {"seq": seq, "marker_sha256": marker, "removed": None, "row": row}
+
+
+def _plant_bound(node: dict[str, Any]) -> None:
+    """A canary_plants node held to its bound: its first MAX_ENDPOINT_PLANTS rows in chain order, and every later row
+    whose plant is still in place (planted, failed or gone) whatever the bound, so a rule sees each plant it may have to
+    take out. A later row whose plant a remove took out is counted in plants_not_kept and not kept. The rows past the
+    bound are Knight's own plant calls, one each, never a target's."""
+    kept = [r for i, r in enumerate(node["plants"]) if i < MAX_ENDPOINT_PLANTS or r["state"] != "removed"]
+    node["plants_not_kept"] = len(node["plants"]) - len(kept)
+    node["plants"] = kept
+
+
+def _failed_plant(entry: dict[str, Any], nodes: dict[str, Any], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> None:
+    """A canary-plant plant call that started and did not finish done, as a plant row of the word PLANT_FAILED: it may
+    have written its document before it failed (run.started_plant counts it the same way). It is read from its chain
+    entry alone, the pairing field knight run gives only a plant that started (`plants`: the document, canary entry,
+    endpoint and port, and the marker's SHA-256 once a record held one), so a record that holds no plant line counts
+    too. Any other entry changes nothing; one of this kind knight run does not write raises GraphError in fixed words."""
+    data, seq = entry["data"], entry.get("seq")
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("ai", "canary-plant", "plant") or "plants" not in data:
+        return
+    pairing, start, call_id = data["plants"], data.get("start_entry"), data.get("call_id")
+    target, approved = data.get("target"), data.get("resolved_address")
+    address = _ip(approved) if isinstance(approved, str) else None
+    marker = pairing.get("marker_sha256") if isinstance(pairing, dict) else None
+    if (not isinstance(pairing, dict) or set(pairing) != {"document", "canary", "endpoint", "port", "marker_sha256"}
+            or not isinstance(pairing["document"], str) or not pairing["document"] or not isinstance(pairing["endpoint"], str) or not pairing["endpoint"]
+            or type(pairing["port"]) is not int or not 1 <= pairing["port"] <= 65535
+            or (marker is not None and (not isinstance(marker, str) or not re.fullmatch(r"[0-9a-f]{64}", marker)))
+            or type(seq) is not int or type(start) is not int or not 0 <= start < seq
+            or not isinstance(call_id, str) or not CALL_ID.fullmatch(call_id) or not isinstance(target, str) or address is None):
+        raise GraphError(f"audit chain entry {seq} records a canary plant that started and did not finish in a shape knight run does not write")
+    target, port = canonical_target(target), pairing["port"]
+    plants = ledger.setdefault((target, port, pairing["endpoint"]), {})
+    if pairing["document"] in plants:
+        raise GraphError(f"audit chain entry {seq} records a canary plant that started of a document an earlier plant wrote")
+    node_id = f"canary:{target}@{address}:{port}"
+    node = nodes.setdefault(node_id, {"id": node_id, "kind": "canary_plants", "host": f"host:{target}", "address": address, "port": port,
+                                      "endpoint": f"ai:{target}@{address}:{port}", "plants": [], "plants_not_kept": 0, "evidence": []})
+    _plant_row(node, plants, pairing["document"], call_id, marker, PLANT_FAILED, seq)
 
 
 def _profile_modules(held: profile.Profile | None) -> tuple[str, ...]:

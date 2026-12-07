@@ -36,6 +36,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
+import fdlist
 from knight import audit, cli, commit, container, daemons, decision, failure, guard, profile, reconcile, records, run, scope
 from knight.anchor import AnchorError
 
@@ -2161,7 +2162,7 @@ def _once_between_the_open_and_the_lock(monkeypatch, step):
 def _open_files():
     """The descriptors this process holds open. The listing's own descriptor is closed by the time each is asked."""
     found = set()
-    for name in os.listdir("/proc/self/fd"):
+    for name in fdlist.names():
         try:
             os.fstat(int(name))
         except OSError:
@@ -2439,8 +2440,11 @@ def test_an_attempt_whose_lock_or_look_fails_raises_that_error_and_keeps_no_file
 
 
 # What stands at the lease path, and what refuses it: the ordinary-file check for what opens (a named pipe, a device),
-# the open itself for what does not (a folder, a socket).
-NOT_A_FILE = {"pipe": (reconcile.ReconcileError, None), "device": (reconcile.ReconcileError, None), "folder": (IsADirectoryError, errno.EISDIR), "socket": (OSError, errno.ENXIO)}
+# the open itself for what does not (a folder, a socket). The open of a socket fails with a number that differs by
+# platform, named here by its name: ENXIO on Linux, EOPNOTSUPP on macOS (the macOS check of e5f6d5d54). The refusal
+# is the same, and reconcile reads no number to decide it.
+SOCKET_OPEN_ERRNO = errno.ENXIO if sys.platform == "linux" else errno.EOPNOTSUPP
+NOT_A_FILE = {"pipe": (reconcile.ReconcileError, None), "device": (reconcile.ReconcileError, None), "folder": (IsADirectoryError, errno.EISDIR), "socket": (OSError, SOCKET_OPEN_ERRNO)}
 
 
 @pytest.mark.parametrize("how", ["lease", "try_lease"])

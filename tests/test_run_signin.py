@@ -1,0 +1,1028 @@
+"""The run loop's account route: a sign-in call hands a lab test account's sealed password to the sign-in tool.
+
+The signed scope lists the account, accounts.add seals `<user name>:<password>` for it, and the
+call names it in its top-level `account` alone. The harness fills the profile's account slots from the scope's entry,
+opens the password once the gate has allowed the call and its argument vector is built, and the container backend
+writes it as the tool's one standard input frame after the call's start entry is in the chain. The password is never
+spent. The tool runs on tests/fakebackend.py, and once as a real `signin.py --signin` process. Every password and
+session is a canary of the form lab-canary- and 16 random hexadecimal digits. Each test here failed before the fix:
+the token route refused the sign-in profile (run.STDIN_OUTSIDE_TABLE) and signin_v1 was not registered.
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import copy
+import hashlib
+import json
+import secrets
+import subprocess
+import sys
+import time
+import urllib.parse
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from opabin import needs_opa
+
+import childenv
+import fakebackend
+import sealed
+from knight import accounts, approval, audit, broker, container, daemons, failure, parse, parsers, profile, records, run, scope, tools
+from test_signin import NONCE, SCRIPT, WORD_RUNS, Account, Lab, argv, word_run
+from test_run import _token_places, _tools, _zeroed, home  # noqa: F401 (home is a fixture)
+from test_scope import ACCOUNT_SIGNIN as BARE_SIGNIN, ADMIN, CUSTOMER as BARE_CUSTOMER, accounts_doc
+
+# The lab shop signs in over http, which its scope writes, so these tests' step names http. A step
+# that names no scheme signs in over https (BARE_SIGNIN), which the scheme tests below take.
+ACCOUNT_SIGNIN = dict(BARE_SIGNIN, scheme="http")
+CUSTOMER = dict(BARE_CUSTOMER, signin=ACCOUNT_SIGNIN)
+
+ENGAGEMENT = "lab-001"
+USER = b"customer@example.test"
+SIGNIN = {"engagement": ENGAGEMENT, "run_id": "s1", "lane": "web", "tool": "signin", "profile": "account",
+          "target": "juice-shop.lab.test", "account": "customer", "inputs": {"scheme": "http", "port": 3000}}
+# What the profile's command line is once the harness filled the account slots from CUSTOMER's sign-in step.
+SIGNIN_ARGV = ["signin", "--signin", "--address", "172.18.0.2", "--host-header", "juice-shop.lab.test:3000", "--target",
+               "juice-shop.lab.test", "--scheme", "http", "--port", "3000", "--kind", "json", "--path", "/rest/user/login",
+               "--username-field", "email", "--password-field", "password", "--session-kind", "bearer", "--session-name",
+               "token", "--check-path", "/rest/user/whoami", "--session-send", "header"]
+CHECK_BODY = b'{"user":{"id":1}}'
+# The nonce the stand-in tool's line ends with: the real tool makes a new one each run.
+LINE_NONCE = hashlib.sha256(b"stand-in nonce").hexdigest()
+# The gate's own ask, taken before any fixture stands in for it.
+REAL_ASK = run.gate.ask
+
+
+def canary() -> bytes:
+    return b"lab-canary-" + secrets.token_hex(8).encode("ascii")
+
+
+def forms(secret: bytes) -> list[bytes]:
+    """`secret` as a writer could leak it: raw, percent-encoded, and base64 in both alphabets, padded and not."""
+    return [secret, urllib.parse.quote_from_bytes(secret, safe="").encode("ascii"), base64.b64encode(secret),
+            base64.urlsafe_b64encode(secret), base64.b64encode(secret).rstrip(b"=")]
+
+
+def frame(data: bytes) -> bytes:
+    return len(data).to_bytes(4, "big") + data
+
+
+def signin_line(session: bytes, error: str | None = None) -> bytes:
+    """The one line the sign-in tool prints for a session that signed in and a check that read CHECK_BODY."""
+    return json.dumps({"signin_status": 200, "check_status": 200, "session_sha256": hashlib.sha256(session).hexdigest(),
+                       "check_body_sha256": hashlib.sha256(CHECK_BODY).hexdigest(), "check_body_bytes": len(CHECK_BODY),
+                       "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
+
+
+def signed_scope(tmp_path, *entries, name="signin"):
+    """The example scope with these accounts, signed with a throwaway key: the verified scope and its public key."""
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(*entries)))
+    private, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+@pytest.fixture
+def world(tmp_path, home, monkeypatch):  # noqa: F811 (the fixture test_run defines)
+    """The customer and admin accounts signed, the customer's `<user name>:<password>` sealed, the gate allowing, the
+    stand-in backend answering with the tool's line, and spies on what the harness opens, feeds, zeroes and stores."""
+    return make_world(tmp_path, monkeypatch)
+
+
+def make_world(tmp_path, monkeypatch):
+    """The `world` fixture's body, for a test home already in place: tests/test_run.py REFUSAL_ARMS reaches the sign-in
+    error word's exit through it."""
+    signed, public = signed_scope(tmp_path, CUSTOMER, ADMIN)
+    password, session = canary(), canary()
+    secret = USER + b":" + password
+    key_id = accounts.add(ENGAGEMENT, "customer", bytearray(secret), signed)
+    w = SimpleNamespace(signed=signed, public=public, password=password, session=session, secret=secret, key_id=key_id,
+                        events=[], opened=[], fed=[], zeroed=[], stored=[])
+
+    def ask(call, s, **k):
+        w.events.append("gate")
+        return run.gate.Decision(True, [])
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    w.fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    w.fake.answers["signin.account"] = lambda r: signin_line(session)
+    real_resolve, real_feed, real_zero, real_store = accounts.resolve, container.key_feed, run.zero_token, run.store_evidence
+
+    def resolve(*a, **k):
+        got = real_resolve(*a, **k)
+        w.events.append("resolve")
+        w.opened.append(got)
+        return got
+
+    def key_feed(credential):
+        feed = real_feed(credential)
+
+        def fed(pipe, ended):
+            # The chain's last entry at the moment the frame is written to the tool's standard input.
+            last = audit.read(ENGAGEMENT)[-1]
+            w.events.append("frame")
+            w.fed.append((last["kind"], last["seq"], bytes(credential.key) == secret))
+            feed(pipe, ended)
+
+        return fed
+
+    def zero(buffer):
+        w.zeroed.append(buffer)
+        real_zero(buffer)
+
+    def stored(engagement, data):
+        w.stored.append(bytes(data))
+        return real_store(engagement, data)
+
+    monkeypatch.setattr(accounts, "resolve", resolve)
+    monkeypatch.setattr(container, "key_feed", key_feed)
+    monkeypatch.setattr(run, "zero_token", zero)
+    monkeypatch.setattr(run, "store_evidence", stored)
+    w.call = lambda **change: {k: v for k, v in dict(copy.deepcopy(SIGNIN), **change).items() if v is not None}
+    w.run = lambda call=None, **kw: run.execute(call if call is not None else w.call(), w.signed, w.public, **kw)
+    return w
+
+
+def _entry(result):
+    (entry,) = [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"]["record"] == result.record.name]
+    return entry
+
+
+def _key_entries():
+    return [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == accounts.TOOL_KEY_ENTRY]
+
+
+def _never(what):
+    def stub(*a, **k):
+        raise AssertionError(f"{what} ran")
+    return stub
+
+
+# --- Rule 1: an account route beside the token table, and a password that is never spent ------------------------------
+
+
+def test_a_signin_call_is_done_and_its_tool_reads_the_sealed_frame(world):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool,) = [r for r in _tools(world.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(world.secret)
+    assert len(world.opened) == 1 and world.opened[0].key_id == world.key_id
+
+
+def test_the_password_is_reusable_no_call_spends_it_or_removes_its_file(world):
+    before = _key_entries()
+    source = accounts.sealed_source(ENGAGEMENT, "customer", world.signed)
+    for run_id in ("s1", "s2"):
+        result = world.run(world.call(run_id=run_id))
+        assert result.status == "done", (result.reasons, result.detail)
+    # No tool_key entry was written and the file still opens under the key id the chain names.
+    assert _key_entries() == before
+    assert records.open_tool_key(ENGAGEMENT, source) == (world.key_id, bytearray(world.secret))
+    assert [t.key_stdin for t in _tools(world.fake) if t.tool_box is not None] == [frame(world.secret)] * 2
+
+
+# --- Rule 2: the password is opened after the gate, and its frame reaches the tool after the start entry --------------
+
+
+def test_the_frame_reaches_the_tool_only_after_the_calls_start_entry_is_in_the_chain(world):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    start = sealed.body(result.record)["start_entry"]
+    # At the moment the frame was written, the chain's last entry was this call's own start, and the key was whole.
+    assert world.fed == [(audit.CALL_STARTED, start, True)]
+    assert type(start) is int and _entry(result)["start_entry"] == start
+    # Every gate answer (the call's, and the one for the address the lookup found) came before the password was opened,
+    # and the frame came after the open.
+    gates = world.events[:-2]
+    assert gates and set(gates) == {"gate"} and world.events[-2:] == ["resolve", "frame"]
+
+
+# --- Rule 3: the account comes from the call's top-level `account` alone ---------------------------------------------
+
+ELSEWHERE = {
+    "inputs account": lambda c: c["inputs"].update(account="customer"),
+    "account_ref input": lambda c: c["inputs"].update(account_ref="customer"),
+    "as_account_ref input": lambda c: c["inputs"].update(as_account_ref="customer"),
+    "Account": lambda c: c.update(Account="customer"),
+    "accounts": lambda c: c.update(accounts=["customer"]),
+    "account_id": lambda c: c.update(account_id="customer"),
+    "acct": lambda c: c.update(acct="customer"),
+}
+
+
+@pytest.mark.parametrize("spelling", list(ELSEWHERE))
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_call_that_names_its_account_any_other_way_is_refused_before_the_gate(world, monkeypatch, spelling, dry_run):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    call = world.call()
+    ELSEWHERE[spelling](call)
+    result = world.run(call, dry_run=dry_run)
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_ELSEWHERE])
+    assert "customer" not in run.ACCOUNT_ELSEWHERE and world.opened == [] and _tools(world.fake) == []
+
+
+def test_the_other_spellings_are_refused_for_a_call_to_another_tool_too(world, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    call = {"engagement": ENGAGEMENT, "run_id": "z1", "lane": "web", "tool": "zap", "profile": "baseline",
+            "target": "juice-shop.lab.test", "acct": "customer",
+            "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
+    result = world.run(call)
+    assert (result.status, result.reasons) == ("refused", [run.ACCOUNT_ELSEWHERE])
+
+
+# --- Rule 4: the sign-in profile requires an account -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("given", [None, "", 7, ["customer"]])
+def test_a_signin_call_with_no_top_level_account_is_refused_before_the_gate(world, monkeypatch, given):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = world.run(world.call(account=given))
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.NO_ACCOUNT])
+    assert world.opened == [] and _tools(world.fake) == []
+
+
+# --- Rule 5: the account slots come from the signed scope's entry, never from the call --------------------------------
+
+
+def test_the_account_slots_are_filled_from_the_scope_entry_the_call_names(world):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool,) = [r for r in _tools(world.fake) if r.tool_box is not None]
+    assert tool.argv == SIGNIN_ARGV == result.argv
+
+
+def test_another_scope_entry_gives_other_slots(world, tmp_path):
+    form = dict(CUSTOMER, target="Juice-Shop.lab.test.", signin={"kind": "form", "path": "/login", "username_field": "user",
+                                                                "password_field": "pass", "session": {"kind": "cookie", "name": "sid"},
+                                                                "check_path": "/me", "port": 3000, "scheme": "http"})
+    signed, public = signed_scope(tmp_path, form, name="form")
+    result = run.execute(world.call(), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    flags = dict(zip(result.argv[2::2], result.argv[3::2], strict=True))
+    assert {k: flags[k] for k in ("--host-header", "--kind", "--path", "--username-field", "--password-field",
+                                  "--session-kind", "--session-name", "--check-path")} == {
+        "--host-header": "juice-shop.lab.test:3000", "--kind": "form", "--path": "/login", "--username-field": "user",
+        "--password-field": "pass", "--session-kind": "cookie", "--session-name": "sid", "--check-path": "/me"}
+
+
+def test_slot_values_the_call_gives_never_reach_the_command_line(world):
+    # A slot named as an input is no input of the profile; a top-level key of the same name or a sign-in step of the
+    # call's own is passed over, and the slots still come from the scope.
+    given = world.call()
+    given["inputs"]["account.path"] = "/evil"
+    refused = world.run(given)
+    assert refused.status == "refused" and world.opened == []
+    planted = world.call(**{"account.path": "/evil", "signin": {"path": "/evil", "kind": "form"}, "host_header": "evil.test"})
+    result = world.run(planted)
+    assert result.status == "done", (result.reasons, result.detail)
+    assert result.argv == SIGNIN_ARGV and not any("evil" in arg for arg in result.argv)
+
+
+def test_an_account_with_no_signin_step_is_refused_before_the_gate(world, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = world.run(world.call(account="admin"))
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.NO_SIGNIN_STEP])
+    assert world.opened == []
+
+
+def test_an_account_the_scope_does_not_list_is_refused_before_the_gate(world, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = world.run(world.call(account="ghost"))
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_UNLISTED])
+    assert "ghost" not in run.ACCOUNT_UNLISTED and world.opened == []
+
+
+# --- Rule 6: the chain entry carries the account and the key id, and the sealed record alone the session's hash -------
+
+
+# A password's form, its handle and the account it belongs to: a session can be a function of the password, so its
+# hash is kept in the sealed run record alone and never in the plaintext chain. Failed before: the entry held it.
+def test_the_call_entry_carries_the_account_and_the_key_id_and_the_record_alone_the_session_hash(world):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    entry = _entry(result)
+    assert (entry["account"], entry["credential_key_id"]) == ("customer", world.key_id)
+    assert run.ACCOUNT_ENTRY == ("account", "credential_key_id")
+    digest = hashlib.sha256(world.session).hexdigest()
+    assert "session_sha256" not in entry and "check_body_sha256" not in entry
+    assert digest not in audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    body = sealed.body(result.record)
+    assert body["signins"][0]["session_sha256"] == digest
+    assert body["signins"] == [{"target": "juice-shop.lab.test", **parse.signin_v1(signin_line(world.session))[0]}]
+    assert body["call"]["account"] == "customer"
+    assert result.signins == body["signins"]
+
+
+# The chain holds the plaintext SHA-256 of a sign-in's evidence, the tool's line, and of its run record, and with a
+# line of statuses and hashes alone a chain holder could test guesses at a session against either. Two sign-ins of
+# the real tool against identical replies, each fed to the run loop, now give two evidence hashes and two record
+# hashes, since each line carries a nonce of its own; the sealed record's signins row keeps the nonce, and the chain
+# holds no byte of it. Failed before: the tool printed no nonce, so the two lines, and their evidence hashes in the
+# chain, were the same.
+def test_two_identical_signins_give_different_evidence_and_record_hashes_in_the_chain(world, tmp_path):
+    acct = Account()
+    results, outputs = [], []
+    for run_id in ("s1", "s2"):
+        with Lab(acct.replies()) as server:
+            proc = subprocess.run([sys.executable, "-B", str(SCRIPT), *argv(server.port)], input=acct.stdin(),
+                                  capture_output=True, timeout=90, check=False, env=childenv.child_env(tmp_path / "child"))
+        world.fake.answers["signin.account"] = lambda r, proc=proc: (proc.returncode, proc.stdout, proc.stderr)
+        result = world.run(world.call(run_id=run_id))
+        assert result.status == "done", (result.reasons, result.detail)
+        results.append(result)
+        outputs.append(proc.stdout)
+    first, second = (_entry(result) for result in results)
+    assert first["evidence_sha256"] != second["evidence_sha256"]
+    assert first["record_sha256"] != second["record_sha256"]
+    nonces = [json.loads(out)["nonce"] for out in outputs]
+    assert nonces[0] != nonces[1] and all(NONCE.fullmatch(n) for n in nonces)
+    for result, out, nonce in zip(results, outputs, nonces, strict=True):
+        # The run record's signins row is the parser's record whole, its nonce included.
+        row = sealed.body(result.record)["signins"]
+        assert row == [{"target": "juice-shop.lab.test", **parse.signin_v1(out)[0]}] and row[0]["nonce"] == nonce
+    chain = audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
+    assert not [n for n in nonces if n in chain]
+
+
+def test_a_call_with_no_account_carries_none_of_the_three_keys(world, monkeypatch):
+    # A refused sign-in with no account, and a sign-in the gate refused before any password was opened.
+    first = world.run(world.call(account=None))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(False, ["stand-in refusal"]))
+    second = world.run()
+    assert (first.status, second.status) == ("refused", "refused")
+    assert not {"account", "credential_key_id", "session_sha256"} & set(_entry(first))
+    # The gate's refusal names the account, as the call did, and holds no key id or session.
+    assert _entry(second)["account"] == "customer"
+    assert not {"credential_key_id", "session_sha256"} & set(_entry(second))
+
+
+# --- Rule 7: the output is searched for the password and withheld on a hit -------------------------------------------
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_output_that_holds_the_password_is_withheld(world, stream):
+    leak = signin_line(world.session) + world.password + b"\n"
+    world.fake.answers["signin.account"] = lambda r: (0, leak, b"") if stream == "stdout" else (0, signin_line(world.session), b"x" + world.password)
+    result = world.run()
+    # A password in the output is refused in its own words, never the token's.
+    assert (result.status, result.reasons) == ("failed", [run.PASSWORD_IN_OUTPUT])
+    assert "password" in run.PASSWORD_IN_OUTPUT and "token" not in run.PASSWORD_IN_OUTPUT
+    assert world.stored == [] and result.evidence_sha256 is None
+    assert all(form not in sealed.text(result.record).encode() for form in forms(world.password))
+
+
+def test_a_cut_output_that_ends_in_the_passwords_first_bytes_is_withheld_in_the_passwords_words(world):
+    # A non-zero exit cuts the stream (run.token_cut), so a stream ending in the password's first bytes is a tail hit.
+    world.fake.answers["signin.account"] = lambda r: (1, signin_line(world.session) + world.password[:6], b"")
+    result = world.run()
+    assert result.status == "failed" and result.reasons[-1] == run.PASSWORD_TAIL_IN_OUTPUT, result.reasons
+    assert run.KEY_TAIL_IN_OUTPUT not in result.reasons and run.KEY_IN_OUTPUT not in result.reasons
+    assert "password" in run.PASSWORD_TAIL_IN_OUTPUT and "token" not in run.PASSWORD_TAIL_IN_OUTPUT
+    assert world.stored == [] and result.evidence_sha256 is None
+
+
+# --- Rule 8: the parser ------------------------------------------------------------------------------------------------
+
+
+def test_signin_v1_is_registered_with_its_family_and_routed_record_field():
+    entry = parsers.REGISTRY["signin_v1"]
+    assert (entry.kind, entry.function, entry.record_field, entry.family) == ("tool", parse.signin_v1, "signins", "signin")
+    assert "signins" in run.ROUTED_FIELDS and "signins" not in run.REFUSED_FIELDS
+    assert profile.load("web", "signin", catalog_profile="account").data["parser"] == "signin_v1"
+
+
+# --- Rule 9: no proxy ---------------------------------------------------------------------------------------------------
+
+
+def test_a_signin_profile_behind_the_proxy_is_refused_before_the_gate(world, monkeypatch):
+    real = profile.read
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        if (lane, tool, catalog_profile) == ("web", "signin", "account"):
+            prof, relpath, _ = real(lane, tool, root, catalog_profile)
+            data = dict(copy.deepcopy(prof.data), proxy={"mode": "terminate", "max_exchanges": 8, "max_log_bytes": 1 << 20,
+                                                          "max_body": 0, "max_reply": 1 << 20})
+            return profile.Profile(data), relpath, yaml.safe_dump(data).encode()
+        return real(lane, tool, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    for dry_run in (True, False):
+        result = world.run(dry_run=dry_run)
+        assert (result.status, result.reasons) == ("refused", [run.TOKEN_BEHIND_PROXY])
+    assert world.opened == []
+
+
+# --- the canary appears nowhere --------------------------------------------------------------------------------------
+
+
+def test_the_password_and_the_session_appear_nowhere_the_harness_writes(world, tmp_path):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    chain = audit.chain_path(ENGAGEMENT).read_bytes()
+    evidence = sealed.evidence_bytes(ENGAGEMENT, result.evidence_sha256)
+    assert evidence == signin_line(world.session)
+    texts = [chain, json.dumps(audit.read(ENGAGEMENT)).encode(), sealed.text(result.record).encode(), evidence,
+             *world.stored, json.dumps(result.argv).encode()]
+    for secret in (world.password, world.session, world.secret):
+        for form in forms(secret):
+            assert not [n for n, text in enumerate(texts) if form in text], form
+            # The docker command, its environment, the test's own files (the Knight home among them), the record, the
+            # chain and the evidence, as the token tests search them.
+            assert _token_places(world, result, tmp_path, token=form) == [], form
+
+
+# --- the credential buffer is zeroed ---------------------------------------------------------------------------------
+
+
+def test_the_password_and_its_watch_are_zero_after_a_signin_call(world):
+    result = world.run()
+    assert result.status == "done", (result.reasons, result.detail)
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    _one_watch_zeroed(world)
+
+
+def _one_watch_zeroed(world):
+    # One watch, the password's length: zeroed once searched and again as the call ends, all zero both times.
+    assert world.zeroed and all(b is world.zeroed[0] for b in world.zeroed)
+    assert len(world.zeroed[0]) == len(world.password) and _zeroed(world.zeroed[0]) and world.zeroed[0] is not world.opened[0].key
+
+
+def test_the_password_and_its_watch_are_zero_after_a_call_refused_once_it_was_opened(world, idle_daemons):
+    # A halt lands once the tool's guard is up: the password is open, the commit refuses the start, and no frame is fed.
+    world.fake.on_guard_start = lambda r: None if r.resolving else audit.halt(ENGAGEMENT, "stand-in halt", "operator-1")
+    result = world.run()
+    assert result.status in ("refused", "halted"), (result.status, result.reasons)
+    assert world.fed == [] and [t.key_stdin for t in _tools(world.fake)] == [None] * len(_tools(world.fake))
+    (opened,) = world.opened
+    assert _zeroed(opened.key)
+    _one_watch_zeroed(world)
+
+
+# --- the real gate: no signed approval, no password ------------------------------------------------------------------
+
+
+@needs_opa
+def test_a_signin_call_with_no_signed_approval_is_refused_by_the_gate_and_never_opens_the_password(world, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    result = world.run()
+    assert result.status == "refused" and result.gate_refused, (result.status, result.reasons)
+    assert any("signs in as test account \"customer\"" in r and "needs a signed approval" in r for r in result.reasons), result.reasons
+    assert world.opened == [] and world.fed == [] and [t for t in _tools(world.fake) if t.tool_box is not None] == []
+
+
+# --- the tool's standard input ends right after the one frame --------------------------------------------------------
+
+
+def _signin_process(tmp_path, port, feed, timeout):
+    return daemons.bounded([sys.executable, "-B", str(SCRIPT), *argv(port, session_kind="cookie")], timeout,
+                           (1 << 20, 1 << 16), lambda proc: proc.kill(), childenv.child_env(tmp_path / "child"), feed=feed)
+
+
+def test_key_feed_closes_the_tools_standard_input_after_the_frame_so_the_real_tool_proceeds(tmp_path):
+    # The sign-in tool reads one byte past its frame to see that nothing follows, so it waits for the end of its input.
+    # container.key_feed, run through daemons' writer as Docker.run runs it, ends that input once the frame is written.
+    acct = Account()
+    secret = f"{acct.user}:{acct.password}".encode()
+    credential = broker.Credential("0123456789abcdef", bytearray(secret))
+    with Lab(acct.replies()) as server:
+        began = time.monotonic()
+        proc = _signin_process(tmp_path, server.port, container.key_feed(credential), timeout=60)
+        took = time.monotonic() - began
+    assert proc.returncode == 0 and proc.stderr == b"", proc.stderr[:300]
+    (record,) = parse.signin_v1(proc.stdout)
+    assert record["error"] is None and record["session_sha256"] == hashlib.sha256(acct.session.encode()).hexdigest()
+    assert took < 30 and _zeroed(credential.key)
+
+    # The control: the same frame with the pipe held open until the process ends, so the tool never sees the end of
+    # its input and is killed at a short timeout. The end of input is what lets the tool go on.
+    held = bytearray(secret)
+
+    def open_feed(pipe, ended):
+        broker.write_frame(pipe, held)
+        ended.wait()
+
+    with Lab(acct.replies()) as server, pytest.raises(subprocess.TimeoutExpired):
+        _signin_process(tmp_path, server.port, open_feed, timeout=3)
+
+
+# --- The account is held to the call's target, other profiles take none, a dry run opens nothing, and
+# an error word fails the call. Each test below failed before the fix, but the dry run's, which holds what 4b did. ---
+
+TWO_TARGETS = ["juice-shop.lab.test", "shop-two.lab.test"]
+
+
+def signed_targets(tmp_path, targets, *entries, name):
+    """signed_scope, with the scope's targets replaced by `targets`."""
+    path = tmp_path / f"{name}.yaml"
+    doc = accounts_doc(*entries)
+    doc["scope"]["targets"] = list(targets)
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_an_account_listed_for_another_target_of_the_scope_is_refused_before_the_gate(world, monkeypatch, tmp_path, dry_run):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    signed, public = signed_targets(tmp_path, TWO_TARGETS, dict(CUSTOMER, target="shop-two.lab.test"), name="other")
+    assert accounts.listed(signed, "customer", "shop-two.lab.test") and not accounts.listed(signed, "customer", "juice-shop.lab.test")
+    result = run.execute(world.call(), signed, public, dry_run=dry_run)
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_UNLISTED])
+    assert world.opened == [] and _tools(world.fake) == []
+
+
+def test_a_range_entry_gives_a_host_header_that_names_the_calls_address(world, tmp_path):
+    # The Host header is built from the call's own target, the one the gate approves and the guard opens, and never
+    # from the entry's text, which here is a range.
+    signed, public = signed_targets(tmp_path, ["juice-shop.lab.test", "172.18.0.0/24"],
+                                    dict(CUSTOMER, target="172.18.0.0/24"), name="range")
+    result = run.execute(world.call(target="172.18.0.2"), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    flags = dict(zip(result.argv[2::2], result.argv[3::2], strict=True))
+    assert (flags["--host-header"], flags["--target"]) == ("172.18.0.2:3000", "172.18.0.2")
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_another_tools_call_that_names_a_listed_account_is_refused_before_the_gate(world, monkeypatch, dry_run):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    call = {"engagement": ENGAGEMENT, "run_id": "z1", "lane": "web", "tool": "zap", "profile": "baseline",
+            "target": "juice-shop.lab.test", "account": "customer",
+            "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
+    result = world.run(call, dry_run=dry_run)
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_NOT_SIGNIN])
+    assert run.ACCOUNT_NOT_SIGNIN == ("this profile does not sign in, and no profile but the sign-in profile uses a test "
+                                      "account yet, so its call names no account")
+    assert world.opened == [] and _tools(world.fake) == []
+
+
+def test_a_dry_run_of_a_signin_call_never_opens_the_password_and_feeds_nothing(world, monkeypatch):
+    monkeypatch.setattr(accounts, "resolve", _never("accounts.resolve"))
+    result = world.run(dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    # The dry run's command line holds every slot but the address, which only the lookup gives.
+    assert result.argv[4:] == SIGNIN_ARGV[4:]
+    assert world.opened == [] and world.fed == [] and _tools(world.fake) == []
+
+
+# Each word of the sign-in tool's list, the fixed sentence it fails the call in, its failure word and its class. A word
+# the target or the network caused is the tool's own failed result, filed as the MCP call client's unsent or unread
+# call is (tool_exit, class tool); a word that is Knight's own (an argument, a proxy or a frame the harness built, or
+# the tool's own fault) is filed as Knight's (harness, class infra_fatal), which nothing counts against the target.
+SIGNIN_WORDS = {
+    "bad_argument": ("the sign-in tool refused an argument the harness gave it and made no connection", "harness", failure.INFRA_FATAL),
+    "proxy_refused": ("the sign-in tool refused a proxy, since it dials the approved address alone, and made no connection", "harness", failure.INFRA_FATAL),
+    "bad_frame": ("the sign-in tool refused the frame the harness wrote on its standard input and made no connection", "harness", failure.INFRA_FATAL),
+    "refused": ("the sign-in tool could not connect to the target", "tool_exit", failure.TOOL),
+    "tls_failed": ("the target's certificate did not check against the pinned bundle for the approved name, or its TLS "
+                   "handshake failed, so the sign-in tool sent nothing", "tool_exit", failure.TOOL),
+    "timeout": ("a send of the sign-in tool ran past its deadline", "tool_exit", failure.TOOL),
+    "bad_reply": ("the target sent a reply the sign-in tool does not read as one HTTP/1.x reply", "tool_exit", failure.TOOL),
+    "reply_too_large": ("the target sent a reply longer than the sign-in tool reads", "tool_exit", failure.TOOL),
+    "redirect": ("the target answered the sign-in or its check with a redirect, which the sign-in tool never follows", "tool_exit", failure.TOOL),
+    "check_refused": ("the target answered the sign-in's check with a status outside 2xx, so the session is not shown to work", "tool_exit", failure.TOOL),
+    "no_session": ("the target's sign-in reply carries no session by the account's rule", "tool_exit", failure.TOOL),
+    "second_cookie": ("the target's sign-in reply sets the session cookie more than once", "tool_exit", failure.TOOL),
+    "bad_session": ("the target's sign-in reply gives a session out of form, or names its field twice", "tool_exit", failure.TOOL),
+    "fault": ("the sign-in tool failed in its own code", "harness", failure.INFRA_FATAL),
+}
+
+
+def error_line(word):
+    """A line signin_v1 takes that carries `word`: a sign-in status where the word needs one, every other value null."""
+    if word == "check_refused":
+        # A session the check refused: the one word whose line carries a session, a check status and its body.
+        return json.dumps({"signin_status": 200, "check_status": 401, "session_sha256": hashlib.sha256(b"s").hexdigest(),
+                           "check_body_sha256": hashlib.sha256(b"").hexdigest(), "check_body_bytes": 0,
+                           "error": word, "nonce": LINE_NONCE}).encode() + b"\n"
+    status = 302 if word == "redirect" else 200 if word in parse.SIGNIN_SESSION_ERRORS else None
+    return json.dumps({"signin_status": status, "check_status": None, "session_sha256": None, "check_body_sha256": None,
+                       "check_body_bytes": None, "error": word, "nonce": LINE_NONCE}).encode() + b"\n"
+
+
+def _replay_words():
+    """signin/signin.py SIGNIN_ERRORS, read from its source, which is never imported here."""
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    (value,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["SIGNIN_ERRORS"]]
+    return ast.literal_eval(value)
+
+
+def test_the_error_words_are_one_closed_set_in_the_tool_the_parser_and_the_run_loop():
+    assert _replay_words() == parse.SIGNIN_ERRORS
+    assert tuple(run.SIGNIN_FAILURES) == parse.SIGNIN_ERRORS == tuple(SIGNIN_WORDS)
+    assert run.SIGNIN_FAILURES == SIGNIN_WORDS
+    assert {w for w, (_, _, cls) in SIGNIN_WORDS.items() if cls == failure.INFRA_FATAL} == {*parse.SIGNIN_BEFORE, "fault"}
+    assert {"tool_exit", "harness"} <= set(run.FAILURES)
+
+
+@pytest.mark.parametrize("word", list(SIGNIN_WORDS))
+def test_an_error_word_fails_the_call_once_in_its_fixed_sentence_and_class(world, word):
+    world.fake.answers["signin.account"] = lambda r: error_line(word)
+    result = world.run()
+    reason, failed, cls = SIGNIN_WORDS[word]
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [reason], cls)
+    body = sealed.body(result.record)
+    assert body["failure"] == failed and "signins" not in body and result.signins is None
+    entry = _entry(result)
+    assert (entry["status"], entry["failure_class"]) == ("failed", cls) and "session_sha256" not in entry
+    # Not retried: the tool ran once and the password was opened once.
+    assert len([t for t in _tools(world.fake) if t.tool_box is not None]) == 1 and len(world.opened) == 1
+    chain = audit.chain_path(ENGAGEMENT).read_bytes()
+    texts = [chain, json.dumps(audit.read(ENGAGEMENT)).encode(), sealed.text(result.record).encode()]
+    for secret in (world.password, world.secret):
+        for form in forms(secret):
+            assert not [n for n, text in enumerate(texts) if form in text], form
+
+
+# The real tool's line and exit code for each of Knight's own words, and for refused, a word the target
+# caused, fed to the run loop as the container gave them. Knight's own words fail the call as harness, class
+# infra_fatal, by the line. These failed before the commit that made the tool exit 0 whenever it printed its line: the
+# tool exited 2, or 1 for fault, and the run loop filed the non-zero exit as tool_exit, class tool, before it read the line.
+@pytest.mark.parametrize("word", list(WORD_RUNS))
+def test_the_real_tools_line_and_exit_code_fail_the_call_in_the_words_class(world, tmp_path, word):
+    proc = word_run(word, tmp_path / "child")
+    world.fake.answers["signin.account"] = lambda r: (proc.returncode, proc.stdout, proc.stderr)
+    result = world.run()
+    reason, failed, cls = SIGNIN_WORDS[word]
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [reason], cls)
+    assert sealed.body(result.record)["failure"] == failed and _entry(result)["failure_class"] == cls
+    assert (failed, cls) == (("tool_exit", failure.TOOL) if word == "refused" else ("harness", failure.INFRA_FATAL))
+    assert result.exit_code == proc.returncode == 0
+
+
+# --- A password's form, its handle and the account it belongs to ---------------------------------------------------------------
+
+
+# Finding 2: the real tool's line for a check the target refused fails the call once, as tool_exit, class tool, and
+# files no sign-in. Failed before: the tool printed no word for it and the call was done.
+def test_a_check_the_target_refused_fails_the_call_once_as_the_tools_result(world, tmp_path):
+    acct = Account()
+    refused = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    with Lab({**acct.replies(), ("GET", "/rest/user/whoami"): refused}) as server:
+        proc = subprocess.run([sys.executable, "-B", str(SCRIPT), *argv(server.port)], input=acct.stdin(),
+                              capture_output=True, timeout=90, check=False, env=childenv.child_env(tmp_path / "child"))
+    assert json.loads(proc.stdout)["error"] == "check_refused", proc.stdout[:300]
+    world.fake.answers["signin.account"] = lambda r: (proc.returncode, proc.stdout, proc.stderr)
+    result = world.run()
+    reason, failed, cls = SIGNIN_WORDS["check_refused"]
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [reason], cls)
+    assert (failed, cls) == ("tool_exit", failure.TOOL)
+    assert sealed.body(result.record)["failure"] == failed and result.signins is None
+    assert len([t for t in _tools(world.fake) if t.tool_box is not None]) == 1 and len(world.opened) == 1
+
+
+ACCOUNT_PORT_WORDS = ("the signed scope's sign-in step for this call's test account names another port than the call's, "
+                      "so nothing signs in")
+
+
+# The scope's sign-in step names the port the password may be sent to, and a call to another port is refused
+# before the gate, in fixed words that quote neither port. Failed before: the call ran on any port of the host.
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_signin_call_to_another_port_of_the_accounts_host_is_refused_before_the_gate(world, monkeypatch, dry_run):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = world.run(world.call(inputs={"scheme": "http", "port": 8081}), dry_run=dry_run)
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_PORT])
+    assert run.ACCOUNT_PORT == ACCOUNT_PORT_WORDS and "8081" not in run.ACCOUNT_PORT and "3000" not in run.ACCOUNT_PORT
+    assert world.opened == [] and _tools(world.fake) == []
+
+
+@pytest.mark.parametrize("port, allowed", [(3000, True), (3001, False)])
+def test_a_range_entry_takes_its_own_port_alone(world, monkeypatch, tmp_path, port, allowed):
+    signed, public = signed_targets(tmp_path, ["juice-shop.lab.test", "172.18.0.0/24"],
+                                    dict(CUSTOMER, target="172.18.0.0/24"), name="range")
+    if not allowed:
+        monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = run.execute(world.call(target="172.18.0.9", inputs={"scheme": "http", "port": port}), signed, public, dry_run=True)
+    if allowed:
+        assert result.status == "dry_run", result.reasons
+        assert "172.18.0.9:3000" in result.argv
+    else:
+        assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_PORT])
+    assert world.opened == []
+
+
+# Finding 7: a password removed or replaced between its opening and the commit is refused at the commit, under the
+# chain's lock, as a token is: no start entry is written and no frame reaches the tool. Failed before: the call
+# committed and signed in with the key the chain had just removed.
+@pytest.mark.parametrize("change", ["removed", "replaced"])
+def test_a_password_removed_or_replaced_after_it_was_opened_is_refused_at_the_commit(world, idle_daemons, change):
+    added = []
+
+    def move(r):
+        if r.resolving:
+            return
+        if change == "removed":
+            accounts.remove(ENGAGEMENT, "customer", world.signed)
+        else:
+            added.append(accounts.add(ENGAGEMENT, "customer", bytearray(USER + b":" + canary()), world.signed))
+
+    world.fake.on_guard_start = move
+    result = world.run()
+    want = (f"the audit chain no longer names key {world.key_id} live for engagement {ENGAGEMENT} account customer: it "
+            "was removed or replaced after the call opened it, so nothing signs in")
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [want])
+    assert not [e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    assert world.fed == [] and [t.key_stdin for t in _tools(world.fake)] == [None] * len(_tools(world.fake))
+    (opened,) = world.opened
+    assert opened.key_id == world.key_id and _zeroed(opened.key)
+    assert [e["op"] for e in _key_entries()] == ["added", "removed" if change == "removed" else "added"]
+
+
+# Guards no test reached before. Each of these passed against the code as it stood; each fails with its
+# guard taken out (the planted breaks are in the round's log).
+def test_a_target_that_gives_no_host_header_is_refused_before_the_gate(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    signed, public = signed_targets(tmp_path, ["shop_two.lab.test"], dict(CUSTOMER, target="shop_two.lab.test"), name="host")
+    assert accounts.listed(signed, "customer", "shop_two.lab.test")
+    result = run.execute(world.call(target="shop_two.lab.test"), signed, public, dry_run=True)
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_HOST])
+    assert world.opened == [] and _tools(world.fake) == []
+
+
+def test_two_entries_that_list_one_id_for_the_target_fill_no_slot():
+    # scope.verify refuses such a scope, so this reaches account_slots with the entries as given.
+    prof = profile.load("web", "signin", catalog_profile="account")
+    twice = {"accounts": [CUSTOMER, dict(CUSTOMER, credential_ref="juice-other", signin=dict(ACCOUNT_SIGNIN, path="/other"))]}
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(prof, copy.deepcopy(SIGNIN), 3000, twice)
+    assert str(refused.value) == run.ACCOUNT_UNLISTED
+    assert run.account_slots(prof, copy.deepcopy(SIGNIN), 3000, {"accounts": [CUSTOMER]})["account.path"] == "/rest/user/login"
+
+
+# The type half of account_slots' port guard. A
+# step with no port, or a port that is a bool (True is 1 to Python), is refused, and so is a call port that is a bool.
+# scope.verify refuses each such step at the schema, so this reaches account_slots directly. Failed when that half was
+# taken out: no port raised KeyError, and a bool equal to the other side as a number filled the slots.
+@pytest.mark.parametrize("step_port, call_port", [(None, 3000), (True, 1), (1, True)],
+                         ids=["no step port", "bool step port", "bool call port"])
+def test_a_step_or_a_call_whose_port_is_not_a_whole_number_fills_no_slot(step_port, call_port):
+    prof = profile.load("web", "signin", catalog_profile="account")
+    signin = {k: v for k, v in ACCOUNT_SIGNIN.items() if k != "port"} if step_port is None else dict(ACCOUNT_SIGNIN, port=step_port)
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(prof, copy.deepcopy(SIGNIN), call_port, {"accounts": [dict(CUSTOMER, signin=signin)]})
+    assert str(refused.value) == run.ACCOUNT_PORT
+    assert run.account_slots(prof, copy.deepcopy(SIGNIN), 3000, {"accounts": [CUSTOMER]})["account.path"] == "/rest/user/login"
+
+
+def test_the_second_proxy_stop_refuses_a_signin_call_before_its_password_is_opened(world, monkeypatch):
+    # The first stop reads the profile before the gate; a proxy map that shows only once the gate has been asked twice
+    # (the call's ask and the ask for the address the lookup found) reaches the second stop alone.
+    real, held, asks = profile.read, [], []
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        prof, relpath, raw = real(lane, tool, root, catalog_profile)
+        if (lane, tool, catalog_profile) == ("web", "signin", "account"):
+            prof = profile.Profile(copy.deepcopy(prof.data))
+            held.append(prof)
+        return prof, relpath, raw
+
+    def ask(call, s, **k):
+        asks.append(call)
+        if len(asks) == 2:
+            for prof in held:
+                prof.data["proxy"] = {"mode": "terminate", "max_exchanges": 8, "max_log_bytes": 1 << 20, "max_body": 0,
+                                      "max_reply": 1 << 20}
+        return run.gate.Decision(True, [])
+
+    monkeypatch.setattr(profile, "read", read)
+    monkeypatch.setattr(run.gate, "ask", ask)
+    result = world.run()
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.TOKEN_BEHIND_PROXY])
+    assert len(asks) == 2 and held
+    assert world.opened == [] and world.fed == [] and [t for t in _tools(world.fake) if t.tool_box is not None] == []
+
+
+@pytest.fixture
+def current_signin(tmp_path, monkeypatch):
+    """tests/live/test_accounts_live.py's fixture: every catalog read with no root of its own reads a copy of the
+    checkout's catalog with signin set to current."""
+    real = tools.catalog_path
+    doc = yaml.safe_load(real().read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["signin"]["status"] = "current"
+    path = tmp_path / "catalog" / "tools.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(tools, "catalog_path", lambda root=None: path if root is None else real(root))
+
+
+@needs_opa
+def test_the_real_gate_allows_a_signed_signin_and_refuses_one_whose_approval_names_another_account(
+        world, monkeypatch, tmp_path, current_signin):
+    # A black_box scope lists no test accounts (gate.rego), so the scope the gate reads here is gray_box.
+    path = tmp_path / "gate.yaml"
+    doc = accounts_doc(CUSTOMER, dict(ADMIN, signin=ACCOUNT_SIGNIN))
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    path.write_text(yaml.safe_dump(doc))
+    key, public = tmp_path / "gate.key", tmp_path / "gate.pub"
+    scope.generate_key(key, public)
+    scope.sign(path, key)
+    signed = scope.verify(path, public)
+
+    def approved(call):
+        dry = run.execute(dict(call), signed, public, dry_run=True)
+        assert dry.status == "dry_run", dry.reasons
+        return approval.sign(dry.call, signed["operator"], key)
+
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    other = approved(world.call(account="admin", run_id="s2"))
+    refused = run.execute(world.call(run_id="s2"), signed, public, approval_doc=other)
+    assert refused.status == "refused", (refused.status, refused.reasons)
+    assert world.opened == [] and world.fed == []
+    result = run.execute(world.call(), signed, public, approval_doc=approved(world.call()))
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    assert len(world.opened) == 1 and world.opened[0].key_id == world.key_id and len(world.fed) == 1
+
+
+def _accounts_live(monkeypatch):
+    """tests/live/test_accounts_live.py itself, loaded by path: its scope builder, call and approval helpers, so what
+    the real gate is asked below is what the live run asks, with no second copy. It sits in sys.modules for the test
+    alone, as its dataclass needs."""
+    import importlib.util
+
+    import livelab
+
+    name = "accounts_live_under_test"
+    spec = importlib.util.spec_from_file_location(name, livelab.ROOT / "tests" / "live" / "test_accounts_live.py")
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# The first live run with the seeder fixed was refused by the gate, since the live fixture signed a
+# black_box scope that lists test accounts. The gate was right; this holds the fixture's own scope to it with no lab.
+@needs_opa
+@pytest.mark.parametrize("level", ["the fixture's own", "black_box"])
+def test_the_real_gate_allows_the_live_modules_own_scope_and_refuses_it_at_black_box(home, tmp_path, monkeypatch,  # noqa: F811
+                                                                                      current_signin, level):
+    import livelab
+
+    live = _accounts_live(monkeypatch)
+    eng = livelab.engagement("acct")
+    changes = {"knowledge": {"level": "black_box"}} if level == "black_box" else {}
+    _, public, verified = live.signed_scope(tmp_path, eng, **changes)
+    assert verified["accounts"] == live.ACCOUNTS
+    assert verified["knowledge"] == (live.KNOWLEDGE if not changes else changes["knowledge"])
+    w = live.World(tmp_path, eng, public, verified, {})
+    call = live.signin_call(w, "customer", "signin-gate")
+    signed = live.approved(w, call)
+    # The real gate answers the call's first ask; the spy keeps that answer and stops the call there, so nothing after
+    # the gate runs: no password is opened and no container or daemon is reached.
+    answers = []
+
+    def ask(*args, **kwargs):
+        answers.append(REAL_ASK(*args, **kwargs))
+        return run.gate.Decision(False, ["stopped by the test after the gate's first answer"])
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    monkeypatch.setattr(accounts, "resolve", lambda *a, **k: pytest.fail("the password was opened"))
+    result = run.execute(dict(call), verified, public, approval_doc=signed)
+    assert result.status == "refused" and len(answers) == 1, (result.status, result.reasons)
+    if changes:
+        assert (answers[0].allow, answers[0].reasons) == (False, ["a black_box scope cannot also provide material or test accounts"])
+    else:
+        assert answers[0].allow and answers[0].reasons == [], answers[0].reasons
+
+
+# The lab shop's check page reads its session from a cookie named token alone, so the signed scope's
+# session says how the tool sends it at the check, and the slot account.session_send carries that to the tool's
+# --session-send: header for a session with no send or send header, cookie:<cookie_name> for send cookie. Failed
+# before: the profile had no such slot, account_slots built none, and the scope schema took no send.
+def _with_session(**session):
+    return dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session={"kind": "bearer", "name": "token", **session}))
+
+
+@pytest.mark.parametrize("session, slot", [
+    ({}, "header"),
+    ({"send": "header"}, "header"),
+    ({"send": "cookie", "cookie_name": "token"}, "cookie:token"),
+    ({"send": "cookie", "cookie_name": "a.b-c_" + "d" * 58}, "cookie:a.b-c_" + "d" * 58),
+])
+def test_the_session_send_slot_is_built_from_the_scope_entry(session, slot):
+    prof = profile.load("web", "signin", catalog_profile="account")
+    slots = run.account_slots(prof, copy.deepcopy(SIGNIN), 3000, {"accounts": [_with_session(**session)]})
+    assert slots["account.session_send"] == slot
+    assert set(slots) == profile.ACCOUNT_SLOTS and "account.session_send" in profile.ACCOUNT_SLOTS
+
+
+@pytest.mark.parametrize("session", [
+    {"send": "cookie"},
+    {"send": "cookie", "cookie_name": "a;b"},
+    {"send": "cookie", "cookie_name": "a b"},
+    {"send": "cookie", "cookie_name": "a=b"},
+    {"send": "cookie", "cookie_name": "token\n"},
+    {"send": "cookie", "cookie_name": "a" * 65},
+    {"send": "cookie", "cookie_name": ""},
+    {"send": "cookie", "cookie_name": 7},
+    {"send": "header", "cookie_name": "token"},
+    {"cookie_name": "token"},
+    {"send": "Cookie", "cookie_name": "token"},
+    {"send": None},
+    {"send": ""},
+    {"send": ["cookie"], "cookie_name": "token"},
+])
+def test_a_session_send_out_of_form_in_the_entry_fills_no_slot(session):
+    # scope.verify refuses such an entry at the schema, and scope.sign at account_problem; this reaches account_slots
+    # with the entry as given.
+    prof = profile.load("web", "signin", catalog_profile="account")
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(prof, copy.deepcopy(SIGNIN), 3000, {"accounts": [_with_session(**session)]})
+    assert str(refused.value) == run.NO_SIGNIN_STEP
+
+
+def test_a_call_that_names_a_session_send_of_its_own_does_not_change_the_slot(world, tmp_path):
+    planted = {"session_send": "header", "cookie_name": "evil", "account.session_send": "header",
+               "signin": {"session": {"send": "header", "cookie_name": "evil"}}}
+    # The entry sends its session as the cookie token; the call's own words for a header send are passed over.
+    signed, public = signed_scope(tmp_path, _with_session(send="cookie", cookie_name="token"), name="cookie")
+    result = run.execute(world.call(**planted), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.argv[-2:] == ["--session-send", "cookie:token"] and not any("evil" in arg for arg in result.argv)
+    # The entry sends it as a header; the call's own words for a cookie send are passed over.
+    cookie = {"session_send": "cookie:evil", "cookie_name": "evil", "account.session_send": "cookie:evil",
+              "signin": {"session": {"send": "cookie", "cookie_name": "evil"}}}
+    result = run.execute(world.call(**cookie), world.signed, world.public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.argv[4:] == SIGNIN_ARGV[4:] and not any("evil" in arg for arg in result.argv)
+    # Named as an input, it is no input of the profile, and the call is refused.
+    given = world.call()
+    given["inputs"]["session_send"] = "cookie:evil"
+    assert run.execute(given, world.signed, world.public, dry_run=True).status == "refused"
+    assert world.opened == []
+
+
+def test_the_live_scope_sends_its_session_as_the_cookie_token(monkeypatch):
+    live = _accounts_live(monkeypatch)
+    assert live.SIGNIN["session"] == {"kind": "bearer", "name": "authentication.token", "send": "cookie",
+                                      "cookie_name": "token"}
+    prof = profile.load("web", "signin", catalog_profile="account")
+    for entry in live.ACCOUNTS:
+        call = dict(copy.deepcopy(SIGNIN), target=live.TARGET, account=entry["id"])
+        slots = run.account_slots(prof, call, 3000, {"accounts": live.ACCOUNTS})
+        assert (slots["account.session_name"], slots["account.session_send"]) == ("authentication.token", "cookie:token")
+
+
+# The role test's meaning, written down: tests/live/test_accounts_live.py's role test holds that each role reads a page
+# of its own, so two roles whose check bodies hash alike fail it. Live run 2 saw exactly that: both accounts signed in,
+# and the shop's /rest/user/whoami answered each check, sent with an Authorization bearer header, with {"user":{}}, the
+# page of no user, whose SHA-256 is below. No new product rule: the helper is the role test's own last check.
+EMPTY_USER_SHA256 = "e436ef2b7de06788f8fc4b305c0a08d3ab7ee580ec3c1057cc9f3fdeac867081"
+
+
+def test_the_role_test_catches_two_roles_that_read_one_page(monkeypatch):
+    live = _accounts_live(monkeypatch)
+    assert hashlib.sha256(b'{"user":{}}').hexdigest() == EMPTY_USER_SHA256
+    assert live.roles_read_their_own_pages({"customer": EMPTY_USER_SHA256, "administrator": EMPTY_USER_SHA256}) is False
+    other = hashlib.sha256(b'{"user":{"id":2}}').hexdigest()
+    assert live.roles_read_their_own_pages({"customer": EMPTY_USER_SHA256, "administrator": other}) is True
+
+
+# The scope's sign-in step names the scheme its password goes over, https when it
+# names none, and the call's scheme input, which the profile gives no default, must be that one, or the call is
+# refused before the gate in fixed words that quote neither; the Host header names the port only when it is not the
+# scheme's own. Failed before: account_slots read no scheme, the profile took http alone, and every header was http's.
+ACCOUNT_SCHEME_WORDS = ("the signed scope's sign-in step for this call's test account names another scheme than the "
+                        "call's, so nothing signs in; a step that names none signs in over https")
+
+
+@pytest.mark.parametrize("step, scheme, allowed", [
+    (BARE_SIGNIN, "https", True), (BARE_SIGNIN, "http", False), (dict(BARE_SIGNIN, scheme="https"), "https", True),
+    (ACCOUNT_SIGNIN, "http", True), (ACCOUNT_SIGNIN, "https", False),
+])
+def test_a_signin_call_takes_the_scheme_its_step_names_and_https_when_it_names_none(world, monkeypatch, tmp_path, step,
+                                                                                     scheme, allowed):
+    signed, public = signed_scope(tmp_path, dict(BARE_CUSTOMER, signin=step), name="scheme")
+    if not allowed:
+        monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = run.execute(world.call(inputs={"scheme": scheme, "port": 3000}), signed, public, dry_run=True)
+    if not allowed:
+        assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [run.ACCOUNT_SCHEME])
+        assert run.ACCOUNT_SCHEME == ACCOUNT_SCHEME_WORDS and world.opened == [] and _tools(world.fake) == []
+        return
+    assert result.status == "dry_run", result.reasons
+    flags = dict(zip(result.argv[2::2], result.argv[3::2], strict=True))
+    assert flags["--scheme"] == scheme and flags["--host-header"] == "juice-shop.lab.test:3000"
+
+
+def test_an_https_step_on_the_schemes_own_port_sends_no_port_in_the_host_header(world, tmp_path):
+    signed, public = signed_scope(tmp_path, dict(BARE_CUSTOMER, signin=dict(BARE_SIGNIN, port=443)), name="own")
+    result = run.execute(world.call(inputs={"scheme": "https", "port": 443}), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    flags = dict(zip(result.argv[2::2], result.argv[3::2], strict=True))
+    assert (flags["--scheme"], flags["--port"], flags["--host-header"]) == ("https", "443", "juice-shop.lab.test")
+
+
+def test_a_signin_call_with_no_scheme_input_is_refused(world, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", _never("the gate"))
+    result = world.run(world.call(inputs={"port": 3000}), dry_run=True)
+    assert result.status == "refused" and world.opened == [] and _tools(world.fake) == []
+    assert profile.load("web", "signin", catalog_profile="account").data["inputs"]["scheme"] == {
+        "type": "enum", "values": ["http", "https"]}

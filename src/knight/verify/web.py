@@ -84,9 +84,14 @@ VALUE_MAX = 256  # schemas/finding.schema.json criteria value maxLength
 REASON_MAX = 512  # schemas/finding.schema.json verification.reason maxLength
 BASELINE = ("zap", "baseline")
 ACTIVE = ("zap", "active")
+API = ("zap", "api")
 # The work whose findings the table judges, each by its own section of verification.web. The baseline section is
-# required; the active one may be absent, as it was before ZAP's active scan.
-SOURCES = {BASELINE: "zap_baseline", ACTIVE: "zap_active"}
+# required; the active one may be absent, as it was before ZAP's active scan. ZAP's API scan runs the active scan's
+# policy, so its findings are judged by the active section.
+SOURCES = {BASELINE: "zap_baseline", ACTIVE: "zap_active", API: "zap_active"}
+# A source judged by another's rows: the table keeps one set of rows per section, under the source that owns it, so
+# the fixture check judges each row once.
+JUDGED_AS = {API: ACTIVE}
 METHODS = ("GET", "HEAD")
 # The methods that change state on the target. The judge never replays one (replayable); only the signed send profile
 # of the replay tool resends one, once (replay/replay.py STATE_METHODS, which tests/test_replay.py holds equal).
@@ -376,7 +381,8 @@ def table() -> Table:
     """The table under the repository root, loaded and checked on first use; VerifyError says what is wrong, and is not cached."""
     doc, kinds = load(_root())
     web = doc["verification"]["web"]
-    rows: dict[tuple[str, str], dict[int, dict[str, Any]]] = {source: web.get(section) or {} for source, section in SOURCES.items()}
+    rows: dict[tuple[str, str], dict[int, dict[str, Any]]] = {source: web.get(section) or {} for source, section in SOURCES.items()
+                                                               if source not in JUDGED_AS}
     every = [row for section in rows.values() for row in section.values()]
     headers = frozenset(c["name"] for row in every for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
     markers = tuple(sorted({m for row in every for m in row["markers"]}))
@@ -387,7 +393,8 @@ def table() -> Table:
 def _row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
     """The row of the finding's own source section for its rule, or None."""
     by, plugin = finding["found_by"], finding["standards"].get("zap_plugin_id")
-    section = table().rows.get((by.get("tool"), by.get("profile")))
+    source = (by.get("tool"), by.get("profile"))
+    section = table().rows.get(JUDGED_AS.get(source, source))
     return section.get(plugin) if section is not None and type(plugin) is int else None
 
 
@@ -463,7 +470,7 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
 
     by, loc, std = finding["found_by"], finding["location"], finding["standards"]
     if (by.get("tool"), by.get("profile")) not in SOURCES:
-        return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} judges only alerts from ZAP's baseline and ZAP's active scan"
+        return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} judges only alerts from ZAP's baseline, its active scan and its API scan"
     plugin, ref = std.get("zap_plugin_id"), std.get("zap_alert_ref")
     t = table()
     row = _row(finding)

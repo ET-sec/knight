@@ -612,6 +612,18 @@ ROWS: tuple[Row, ...] = (
         ),
     ),
     Row(
+        id='input-members',
+        cls='A',
+        where='H/inputs/<sha256>',
+        holds="files a call hands its tool by a sha256 input, such as a client's API definition or a replay body, named by their hash",
+        cap='profile.MAX_INPUT_BYTES per file',
+        lifetime='kept; nothing deletes them, and close does not reach them',
+        gap='LIMITATIONS: Input members are plaintext and outlive the engagement',
+        sites=(
+            ('src/knight/cli.py', '_input_add'),
+        ),
+    ),
+    Row(
         id='tool-artifacts',
         cls='D',
         where='H/tools/artifacts/<sha256>',
@@ -852,6 +864,7 @@ ROWS: tuple[Row, ...] = (
         sites=(
             ('src/knight/cli.py', '_quiet_stdout'),
             ('src/knight/modelpipe.py', 'decoded'),
+            ('src/knight/reader.py', 'decoded'),
             ('src/knight/sandbox.py', 'parse'),
         ),
     ),

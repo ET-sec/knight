@@ -1271,7 +1271,8 @@ def test_the_load_step_still_names_the_tar_and_cp_s_error_when_a_copy_fails_othe
 # the folder left, and under bash 5.3 on the exit code and on a SIGINT the load went on past; the Mac's bash 3.2
 # cleaned up already in run 3's one shape (mac-proof-2026-11-14/r3-472855e5/09-interrupted-load.txt), and runs it
 # where it is installed.
-# The stand-in for the step the load waits on: it writes its parent's process id, the load's subshell, then waits for
+# The stand-in for the step the load waits on: it writes its parent's process id, from which load_process finds the
+# load's subshell (on the Mac's bash 3.2 the parent of a command inside $(...) is a process below it), then waits for
 # the test's go before it does the step's work, so the signal reaches the load while it waits on that step. The
 # exit trap was set only once mktemp had returned, so a signal while mktemp ran left the
 # folder it had just made. The mktemp stand-in makes its folder first, then waits, then prints the folder's name. The
@@ -1320,6 +1321,20 @@ def wait_for(path: Path, proc: subprocess.Popen[str]) -> None:
     while not path.exists():
         assert proc.poll() is None and time.monotonic() < deadline, (proc.poll(), path)
         time.sleep(0.02)
+
+
+def load_process(pid: int, top: int) -> int:
+    """The load's own process, from `pid`, the stand-in's parent: `pid` or the ancestor of it whose parent is `top`,
+    the shell the test started, or `top` itself where the load runs in it. On the Mac's bash 3.2 a command inside
+    $(...), as mktemp is, runs in a process of its own below the load's, so the stand-in's parent is that process and
+    not the load (the macOS triage of main 04694f2e, row 7); elsewhere the two are one."""
+    while pid != top:
+        parent = int(subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, check=True).stdout)
+        if parent == top:
+            return pid
+        assert parent > 1, (pid, top)
+        pid = parent
+    return pid
 
 
 def _default_signals() -> None:
@@ -1379,7 +1394,7 @@ def test_a_signalled_load_ends_with_exit_130_and_leaves_no_private_folder(tmp_pa
         else:
             (work,) = private.iterdir()
             assert list(work.iterdir()) == [] if step == "mktemp" else (work / "manifest").is_file()
-        os.kill(int(pid.read_text()), sig)
+        os.kill(load_process(int(pid.read_text()), proc.pid), sig)
         go.touch()
         out, err = proc.communicate(timeout=60)
         # The stand-in outlives the load when its subshell exits first, so the folder is read once it is done too.

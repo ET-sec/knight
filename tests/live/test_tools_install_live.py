@@ -8,15 +8,17 @@ with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstatio
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
    nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Scrapling, garak,
-   PyRIT and mcp-scan (Snyk Agent Scan), each with its version, official source, license, what its upstream signs, its
-   build folder and the lock hash, which the test reads from the screen.
+   PyRIT, mcp-scan (Snyk Agent Scan) and invoke-atomic (Invoke-AtomicRedTeam), each with its version, official source,
+   license, what its upstream signs, its build folder and the lock hash, which the test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
    `tool_consent` entry with "how": "ci_marker", then one entry per tool in the tools chain. nmap (OpenPGP signature
    checked with gpgv against the pinned key) and naabu (Go checksum database) are fetched, verified, built and written
-   to the manifest with the id the Docker daemon gives each image. ZAP, Scrapling, garak, mcp-scan and PyRIT have no
-   pinned signer identity yet and install exempt by name (supply.NO_IDENTITY_EXEMPT): each lock is held to its build
-   folder's pins, the build pulls ZAP's base by digest and installs the wheels of Scrapling, garak, mcp-scan and PyRIT
-   by hash, and each `tool_installed` entry says "exempt". The command exits 0.
+   to the manifest with the id the Docker daemon gives each image. ZAP, Scrapling, garak, mcp-scan, PyRIT and
+   invoke-atomic have no pinned signer identity yet and install exempt by name (supply.NO_IDENTITY_EXEMPT;
+   invoke-atomic): each lock is held to its build folder's pins, the build pulls ZAP's base by digest, installs the
+   wheels of Scrapling, garak, mcp-scan and PyRIT by hash, and fetches invoke-atomic's PowerShell tarball, modules,
+   technique file and Ubuntu packages each by its SHA-256, and each `tool_installed` entry says "exempt". The command
+   exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -58,9 +60,10 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
-         ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"))
+         ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
+         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu"), ("zap", "scrapling", "garak", "mcp-scan", "pyrit")
+VERIFIED, EXEMPT = ("nmap", "naabu"), ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

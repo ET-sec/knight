@@ -734,6 +734,11 @@ def test_a_dependency_pinned_only_in_the_scripts_requirements_file_is_refused(tm
 def test_a_module_named_like_the_standard_library_or_a_dependency_in_a_folder_pytest_puts_first_is_refused(
         tmp_path, monkeypatch, files, name, module, stdlib):
     root = repo(tmp_path / "repo", {**ROOT_FILES, "requirements-dev.txt": LOCKED, **files})
+    # Each fixture file goes into git's index by its name as written too: on a disk that ignores case, as a Mac's,
+    # git add gave Tests/live/test_halt_live.py the case of tests/, which the tree already tracks, and Tests/ was never
+    # in the index (the macOS triage of main 04694f2e, row 8).
+    for path in files:
+        track(root, path)
     track(root, name)
     mod = checker(monkeypatch, root)
     errors = []

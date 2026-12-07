@@ -375,10 +375,13 @@ def test_the_shipped_scout_profiles_declare_a_member_the_call_cap_allows():
         assert prof.may_be_empty == (frozenset({name}) if empty else frozenset()), tool
         keep = binding.output_cap({"limits": {"max_output_mb": binding.max_output_mb(tool, catalog[tool])}})
         assert run.check_output_manifest(prof, keep) is None, tool
-    # No other shipped profile declares a member: no other image carries the wrapper.
+    # One other shipped profile declares a member: ZAP's API scan, whose definition reaches active.py as an
+    # input frame and whose report is the one member it fills. It builds from zap-active, the active scan's folder.
     declared = {path.relative_to(ROOT / "profiles").as_posix() for path in sorted((ROOT / "profiles").rglob("*.yaml"))
                 if "output" in (yaml.safe_load(path.read_text(encoding="utf-8")) or {})}
-    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml"}
+    assert declared == {"scout/nmap.yaml", "scout/naabu.yaml", "web/zap.api.yaml"}
+    api = profile.load("web", "zap", catalog_profile="api")
+    assert api.data["build"] == "zap-active" and list(api.output_manifest or {}) == ["report.json"] and api.may_be_empty == frozenset()
 
 
 # --- The isolation class ---------------------------------------------
@@ -919,7 +922,10 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # with its query on the call's own origin. A seed is text the caller writes into a request, so it is named here and
     # is not a constrained type; what it rests on is held below.
     active, seeds = "profiles/web/zap.active.yaml", {"profiles/web/zap.active.yaml:seeds": "seed_list"}
-    named = {**send_body, **seeds}
+    # The third: the API scan's definition, an operator's file pinned by its SHA-256,
+    # from which zap-active/active.py builds requests. What it rests on is held at the end of this test.
+    api_scan, definition = "profiles/web/zap.api.yaml", {"profiles/web/zap.api.yaml:definition": "sha256"}
+    named = {**send_body, **seeds, **definition}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -983,6 +989,24 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     assert scan["argv_when_set"]["seeds"] == ["--seeds", "{inputs.seeds}"]
     others = [*scan["argv_by_profile"].values(), *(v for k, v in scan["argv_when_set"].items() if k != "seeds")]
     assert not any("seeds" in str(a) for argv in others for a in argv), others
+    # The definition exception stands on four things, each held here. One: the API scan is exploit class with the
+    # never-auto effect data_change in the catalog's row, so the gate signs it call by call, and the definition's hash is
+    # inside the argument hash that signature binds.
+    api = yaml.safe_load((ROOT / api_scan).read_text(encoding="utf-8"))
+    assert api["class"] == "exploit" and row["profiles"]["api"] == "exploit" and row["profile_never_auto"]["api"] == ["data_change"], row
+    bound = binding.members("web", "zap", "api", {"definition": "a" * 64})["catalog"]
+    assert bound["class"] == "exploit" and "data_change" in [*bound["never_auto"], *bound["profile_never_auto"]], bound
+    # Two: the input is a SHA-256, not text; the file it names is checked against it by the harness and the wrapper, and
+    # the gate allows the call only when the signed scope lists that hash for the call's target, port and scheme
+    # (policy/gate_api_test.rego). Its cap is the reader's own.
+    assert api["inputs"]["definition"] == {"type": "sha256", "max_bytes": 4194304}
+    # Three: the hash reaches the command line in one place, as one argument, and the definition's bytes reach the tool
+    # only as an input frame on stdin, never as an argument.
+    for argv in api["argv_by_profile"].values():
+        assert [a for a in argv if "definition" in str(a)] == ["--definition-sha256", "{inputs.definition}"], argv
+    # Four: the requests the definition names are built on the call's own origin and the scope entry's base path, by the
+    # reader in the image (tests/test_zap.py holds its caps and refusals), never on a server the definition lists.
+    assert "--api-base-path" in api["argv_by_profile"]["http"] and "{api.base_path}" in api["argv_by_profile"]["http"]
 
 
 def test_one_call_may_name_seeds_and_turn_the_listener_on_and_both_reach_its_command_line():
@@ -1999,17 +2023,29 @@ def _shipped() -> list[tuple[str, dict]]:
 
 
 def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_the_table():
-    from knight import run, toolkey
+    from knight import accounts, run, toolkey
 
-    table = sorted(f"profiles/{r.lane}/{r.tool}.{r.profile}.yaml" for r in toolkey.PROFILES)
+    # The token table and the account route's table together are the repository check's allowlist.
+    table = sorted(f"profiles/{r.lane}/{r.tool}.{r.profile}.yaml" for r in toolkey.PROFILES + accounts.PROFILES)
     assert table == sorted(_check_repo().STDIN_KEY_PROFILES)
     shipped = _shipped()
     assert len(shipped) >= 16
     named = [(rel, data) for rel, data in shipped if "credential_delivery" in data]
-    # The two files of the table name it: the audience file since K3 and the call_token file since K4.
-    assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml"]
+    # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
+    # file
+    assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+                                         "profiles/web/signin.account.yaml"]
     for rel, data in named:
         assert rel in table, rel
+        if rel == "profiles/web/signin.account.yaml":
+            # The account route's row: no row of the token table, so the token route refuses it, and the run loop
+            # takes it on the account route instead (run.account_slots).
+            assert toolkey.row(data["lane"], data["tool"], data["catalog_profile"]) is None
+            loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
+            with pytest.raises(profile.ProfileError) as refused:
+                run.token_route(loaded, {"lane": data["lane"], "tool": data["tool"]}, {})
+            assert str(refused.value) == run.STDIN_OUTSIDE_TABLE
+            continue
         row = toolkey.row(data["lane"], data["tool"], data["catalog_profile"])
         assert row is not None and f"profiles/{row.lane}/{row.tool}.{row.profile}.yaml" == rel, rel
         loaded = profile.load(data["lane"], data["tool"], catalog_profile=data["catalog_profile"])
@@ -2039,6 +2075,88 @@ def test_every_other_profile_that_names_credential_delivery_stdin_is_refused_by_
     assert {(r.lane, r.tool, r.profile) for r in toolkey.PROFILES} == {("mcp", "mcp-fuzz", "audience"), ("mcp", "mcp-call", "call_token")}
     for r in toolkey.PROFILES:
         assert (ROOT / "profiles" / r.lane / f"{r.tool}.{r.profile}.yaml").is_file(), r
+
+
+# --- The sign-in profile file ------------------------------------------------------------------
+# The proposed signin tool's one profile takes a lab test account's sealed password once on its standard input, the
+# route the two token profiles take: it names credential_delivery: stdin and reads_key_once, and no proxy, no output,
+# no broker and no capability, so validate's refusals of a key beside any of them never fire. Its row is the account
+# route's table, accounts.PROFILES. Failed before the fix: no profile file and no accounts.PROFILES existed.
+
+
+def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_no_proxy_output_broker_or_capability():
+    from knight import accounts, toolkey
+
+    path = ROOT / "profiles" / "web" / "signin.account.yaml"
+    assert path.is_file()
+    loaded = profile.load("web", "signin", catalog_profile="account")
+    data = loaded.data
+    assert (data["id"], data["tool"], data["lane"], data["catalog_profile"], data["class"]) == (
+        "signin.account", "signin", "web", "account", "verify")
+    assert (data["build"], loaded.binary) == ("signin", "/opt/knight/signin.py")
+    assert loaded.credential_delivery == "stdin" and data["reads_key_once"] is True
+    for absent in ("proxy", "output", "broker", "seccomp"):
+        assert absent not in data, absent
+    assert loaded.proxy is None and loaded.broker is None and data["capabilities"] == []
+    assert data["egress_port"] == "port" and data["mode_input"] == "scheme"
+    # https and http, the call naming one (no default), and the account's typed
+    # sign-in step in harness-filled slots; the two command lines differ in the scheme word alone.
+    assert set(data["argv_by_profile"]) == {"http", "https"} and data["inputs"]["scheme"] == {"type": "enum", "values": ["http", "https"]}
+    assert [w if w != "https" else "http" for w in data["argv_by_profile"]["https"]] == data["argv_by_profile"]["http"]
+    assert data["argv_by_profile"]["http"] == [
+        "signin", "--signin", "--address", "{resolved_ip}", "--host-header", "{account.host_header}", "--target",
+        "{target}", "--scheme", "http", "--port", "{inputs.port}", "--kind", "{account.kind}", "--path",
+        "{account.path}", "--username-field", "{account.username_field}", "--password-field", "{account.pass_field}",
+        "--session-kind", "{account.session_kind}", "--session-name", "{account.session_name}", "--check-path",
+        "{account.check_path}", "--session-send", "{account.session_send}"]
+    # No slot names a key: the password field's slot names the form field the password goes in, and its flag is a
+    # fixed word, so the one argument that holds the word is that flag.
+    argv = data["argv_by_profile"]["http"]
+    slots = [profile.SLOT.match(arg).group(1) for arg in argv if profile.SLOT.match(arg)]
+    assert not [s for s in slots if re.search(r"key|token|password|passwd|credential|secret", s, re.IGNORECASE)]
+    assert [arg for arg in argv if re.search(r"key|token|password|credential|secret", arg, re.IGNORECASE)] == [
+        "--password-field"]
+    # Commit 4b registers the tool's parser and names it here.
+    assert (data["evidence"], data["parser"]) == (["stdout_jsonl"], "signin_v1")
+    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"),)
+
+
+# --- The account slots ------------------------------------------------------------------------
+# The typed sign-in step of the signed scope's accounts entry reaches the sign-in tool in slots only the harness fills.
+# Failed before the fix: profile.ACCOUNT_SLOTS did not exist and validate refused each slot as unknown.
+
+
+def test_the_account_slots_are_known_and_only_a_web_profile_taking_its_key_on_standard_input_may_name_one():
+    assert profile.ACCOUNT_SLOTS == frozenset({
+        "account.kind", "account.path", "account.username_field", "account.pass_field", "account.session_kind",
+        "account.session_name", "account.check_path", "account.host_header", "account.session_send"})
+    assert profile.ACCOUNT_SLOTS <= profile.KNOWN_SLOTS
+    signin = yaml.safe_load((ROOT / "profiles" / "web" / "signin.account.yaml").read_text(encoding="utf-8"))
+    # The shipped profile names every one of them, and loads.
+    named = {profile.SLOT.match(a).group(1) for a in signin["argv_by_profile"]["http"] if profile.SLOT.match(a)}
+    assert profile.ACCOUNT_SLOTS <= named
+    profile.validate(signin, "web", "signin")
+    # A web profile that does not take its key on standard input may not name one.
+    replay = yaml.safe_load((ROOT / "profiles" / "web" / "replay.active.yaml").read_text(encoding="utf-8"))
+    for slot in sorted(profile.ACCOUNT_SLOTS):
+        bad = {**replay, "argv_by_profile": {k: [*v, "{" + slot + "}"] for k, v in replay["argv_by_profile"].items()}}
+        with pytest.raises(profile.ProfileError, match=r"^slot \{account\.[a-z_]+\} is filled only for a web lane "
+                                                       r"profile that takes its key on standard input$"):
+            profile.validate(bad, "web", "replay")
+    # Nor may a profile of another lane that does: the mcp-call token profile.
+    token = yaml.safe_load((ROOT / "profiles" / "mcp" / "mcp-call.call_token.yaml").read_text(encoding="utf-8"))
+    profile.validate(token, "mcp", "mcp-call")
+    token["argv_by_profile"] = {k: [*v, "{account.path}"] for k, v in token["argv_by_profile"].items()}
+    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.path\} is filled only for a web lane profile"):
+        profile.validate(token, "mcp", "mcp-call")
+    # The sign-in profile with its key delivery taken away is refused too.
+    bare = {k: v for k, v in signin.items() if k not in ("credential_delivery", "reads_key_once")}
+    with pytest.raises(profile.ProfileError, match=r"^slot \{account\.host_header\} is filled only for a web lane"):
+        profile.validate(bare, "web", "signin")
+    # A slot of that prefix outside the set stays unknown.
+    other = {**signin, "argv_by_profile": {"http": [*signin["argv_by_profile"]["http"], "{account.password}"]}}
+    with pytest.raises(profile.ProfileError, match=r"^unknown slot \{account\.password\}$"):
+        profile.validate(other, "web", "signin")
 
 
 # --- Commit 1b.4: a profile may opt in to the egress proxy ----------------------------------------------
@@ -2594,8 +2712,12 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     "replay": ("replay/active has a default 'http'", "replay/active shares the value 'http' with request",
                "replay/active shares the value 'https' with request", "replay/send has a default 'http'",
                "replay/send shares the value 'http' with request", "replay/send shares the value 'https' with request"),
+    # ZAP's API scan has the same scheme input. It is
+    # exploit class and never auto (data_change), so off the menu, runs only on its own signed approval, and its done
+    # job carries its own profile (graph._entry_profile), so it is never read as a baseline or active job.
     "zap": ("zap/active has a default 'http'", "zap/active shares the value 'http' with baseline",
-            "zap/active shares the value 'https' with baseline"),
+            "zap/active shares the value 'https' with baseline", "zap/api has a default 'http'",
+            "zap/api shares the value 'http' with baseline", "zap/api shares the value 'https' with baseline"),
 }
 
 

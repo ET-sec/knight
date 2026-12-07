@@ -19,6 +19,7 @@ import yaml
 
 import dockerargv
 import fakebackend
+import fdlist
 from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, observe, paths, profile, supply, tools
 
 REPO = Path(__file__).resolve().parents[1]
@@ -264,7 +265,9 @@ def _hash_before_the_wrapper(path):
 
 @pytest.mark.parametrize("folder", ["nmap", "naabu"])
 def test_a_wrapper_change_changes_the_tag_of_an_opted_in_folder(tmp_path, folder):
-    assert set(images.WRAPPED) == {"nmap", "naabu"}
+    # zap-active joined for ZAP's API scan; test_zap_active_hashes_with_zaps_harden_py_staged
+    # holds it to both the wrapper tree and its staged harden.py.
+    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active"}
     _wrapped_repo(tmp_path, folder)
     before, tag = images.source_sha256(folder, tmp_path), images.tag(folder, tmp_path)
     # The wrapper's files hash as paths under wrapper/ in the folder's own encoding: the bytes of a folder that held
@@ -424,7 +427,11 @@ def test_a_folder_that_holds_its_own_wrapper_folder_is_refused(tmp_path):
 
 
 def _zap_repo(root):
-    """A checkout holding zap/ with its harden.py, and zap-active/, whose Dockerfile copies a harden.py it does not hold."""
+    """A checkout holding zap/ with its harden.py, zap-active/, whose Dockerfile copies a harden.py it does not hold, and
+    the wrapper tree zap-active carries (images.WRAPPED)."""
+    for rel, body in WRAPPER_FILES.items():
+        (root / "wrapper" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / "wrapper" / rel).write_bytes(body)
     (root / "zap").mkdir(parents=True)
     (root / "zap" / "Dockerfile").write_bytes(b"FROM scratch\nCOPY harden.py /opt/knight/\n")
     (root / "zap" / "harden.py").write_bytes(b"ADDONS = {}\n")
@@ -442,7 +449,13 @@ def test_zap_active_hashes_with_zaps_harden_py_staged(tmp_path, monkeypatch):
     flat = tmp_path / "flat"
     shutil.copytree(tmp_path / "zap-active", flat / "box")
     shutil.copy(tmp_path / "zap" / "harden.py", flat / "box" / "harden.py")
+    shutil.copytree(tmp_path / "wrapper", flat / "box" / "wrapper")
     assert full == images.source_sha256("box", flat) != _hash_before_the_wrapper(tmp_path / "zap-active")
+    # zap-active carries the in-image wrapper too, so a wrapper edit moves its tag and leaves zap's as it was.
+    zap = images.source_sha256("zap", tmp_path)
+    (tmp_path / "wrapper" / "main.go").write_bytes(b"package main\n// edited\n")
+    assert images.source_sha256("zap-active", tmp_path) != full and images.source_sha256("zap", tmp_path) == zap
+    (tmp_path / "wrapper" / "main.go").write_bytes(WRAPPER_FILES["main.go"])
     # An edit to harden.py moves both folders' tags, the baseline image's and the active image's.
     zap, tag = images.source_sha256("zap", tmp_path), images.tag("zap-active", tmp_path)
     (tmp_path / "zap" / "harden.py").write_bytes(b"ADDONS = {'x': 'y'}\n")
@@ -456,7 +469,7 @@ def test_zap_active_hashes_with_zaps_harden_py_staged(tmp_path, monkeypatch):
     assert got == f"knight-zap-active:{full[:16]}"
     [(context, label)] = builds
     assert context == {"Dockerfile": b"FROM scratch\nCOPY active.py harden.py /opt/knight/\n", "active.py": b"POLICIES = {}\n",
-                       "harden.py": b"ADDONS = {'x': 'y'}\n"}
+                       "harden.py": b"ADDONS = {'x': 'y'}\n", **{f"wrapper/{rel}": body for rel, body in WRAPPER_FILES.items()}}
     assert label == f"knight.src={full}"
     assert sorted(p.name for p in (tmp_path / "zap-active").iterdir()) == ["Dockerfile", "active.py"]
     # The shared helper stages it whichever caller builds, and stages nothing into a folder that does not take it.
@@ -464,6 +477,7 @@ def test_zap_active_hashes_with_zaps_harden_py_staged(tmp_path, monkeypatch):
     shutil.copytree(tmp_path / "zap-active", copy)
     images.stage_wrapper("zap-active", tmp_path, copy)
     assert (copy / "harden.py").read_bytes() == b"ADDONS = {'x': 'y'}\n"
+    assert {str(f.relative_to(copy / "wrapper")): f.read_bytes() for f in (copy / "wrapper").rglob("*") if f.is_file()} == WRAPPER_FILES
     assert images.stages("zap-active") and images.stages("nmap") and not images.stages("zap") and not images.stages("lab/counter")
 
 
@@ -2313,12 +2327,14 @@ def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise
     stage, base = _wrapper_stage_and_base(probe)
     for folder in ("nmap", "naabu"):
         assert (stage, base) == _wrapper_stage_and_base(REPO / folder / "Dockerfile"), f"the wrapper probe's builder or base differs from {folder}/Dockerfile's"
+    # zap-active carries the wrapper for ZAP's API scan: the same stage on its own ZAP base.
+    assert _wrapper_stage_and_base(REPO / "zap-active" / "Dockerfile")[0] == stage
     scout = (REPO / "docs" / "tools" / "scout.md").read_text()
     builder = next(line for line in scout.splitlines() if line.startswith("- **The wrapper's Go builder.**"))
     alpine = next(line for line in scout.splitlines() if line.startswith("- **Alpine packages.**"))
     for bullet in (builder, alpine):
         assert "`tests/live/images/wrapper-probe/Dockerfile`" in bullet, f"the raise step {bullet[:40]!r} does not name the wrapper probe's Dockerfile"
-    assert "the four `FROM` lines name one image" in builder
+    assert "the five `FROM` lines name one image" in builder and "`zap-active/Dockerfile`" in builder
 
 
 # --- The docker build and the third-party image id inspect are named in flight -----------
@@ -3075,9 +3091,9 @@ def test_export_refuses_an_image_the_daemon_loses_after_it_is_ready(tmp_path, mo
 def test_export_closes_the_temp_file_descriptor(tmp_path, monkeypatch):
     # 843: the mkstemp file descriptor is closed; a successful export leaks none.
     _export_one(monkeypatch, tmp_path, _save_ok)
-    before = len(os.listdir("/proc/self/fd"))
+    before = fdlist.count()
     images.export_net(tmp_path / "out", daemon=daemons.lanes())
-    after = len(os.listdir("/proc/self/fd"))
+    after = fdlist.count()
     assert after <= before
 
 

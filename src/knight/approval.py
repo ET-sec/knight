@@ -2,11 +2,17 @@
 
 An exploit or capture class call needs the operator's approval for that exact
 call. `knight approve` signs the call's engagement, run, lane, tool, profile,
-target, argument hash and exec hash (`BOUND`), with an expiry, the operator's
-name and a one-time nonce, so an edit to any of them after signing leaves the
-approval for another call. The argument hash covers the command line the
-profile builds. The exec hash, `exec_sha256` (binding.py, decision 0021),
-covers the rest of what the call runs: the profile file's exact bytes, the
+target, argument hash, exec hash and test account (`BOUND`), with an expiry,
+the operator's name and a one-time nonce, so an edit to any of them after
+signing leaves the approval for another call. A call that names no test
+account signs none, and its approval covers only a call that names none: an
+absent account binds as absent, so an approval signed before the account was
+bound still covers the same call with no account. An account that is not an
+id of the scope's id pattern (ACCOUNT_ID) is refused before anything is
+signed, in a fixed sentence that quotes nothing of it, so the summary a signer
+is shown can name no other account. The argument hash covers
+the command line the profile builds. The exec hash, `exec_sha256` (binding.py,
+decision 0021), covers the rest of what the call runs: the profile file's exact bytes, the
 catalog entry as it bears on the call, the tool's and the guard's images, the
 isolation class, the network mode, the limits and the capabilities. Only the
 harness sets it (run._execute), and `knight approve --call` takes it from a
@@ -53,6 +59,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import secrets
 import sqlite3
 from collections.abc import Iterator
@@ -63,8 +70,9 @@ from typing import Any, Literal
 from knight import anchor, passkey, paths, signer
 from knight.scope import PasskeySigner, private_pair, public_pair
 
-# Fields copied from the call and checked against it again on verify.
-BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+# Fields copied from the call and checked against it again on verify. A field the call does not hold is not copied,
+# and verify then holds the call to the same absence: an approval with no account covers only a call with none.
+BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "exec_sha256")
 # An approval only has to bridge the operator's signature and the job claim,
 # so it lives minutes. Verify enforces the cap too, so a longer expiry signed
@@ -72,6 +80,18 @@ REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "ex
 TTL_DEFAULT_MINUTES = 10
 TTL_MAX_MINUTES = 30
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
+# The id a scope's test account is named by and a call names it by: the pattern of schemas/scope.schema.json's accounts
+# `id` and of policy/gate.rego `account_id`, which tests/test_approval.py holds equal to this text. Kept here, where
+# batch.py reads it too: accounts.py imports records, which imports this module, and naming.py is frozen in rule set
+# web-1. Use ACCOUNT_ID.fullmatch, since a search or a match would let a trailing newline pass `$`.
+ACCOUNT_ID_PATTERN = "^[a-z0-9_-]{1,64}$"
+ACCOUNT_ID = re.compile(ACCOUNT_ID_PATTERN)
+# The refusal of a call whose account is not an account id; batch.sign gives it too. It quotes nothing of the value.
+ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ and -, "
+                   "so nothing is signed")
+# The refusal verify and batch.expand give such a call before they read the approval. It quotes nothing of the value.
+ACCOUNT_NOT_COVERED = ("the call names an account that is not an account id of 1 to 64 characters from a-z, 0-9, _ "
+                       "and -, so no approval covers it")
 
 
 class ApprovalError(Exception):
@@ -119,11 +139,21 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
     return doc
 
 
+def account_refused(call: dict[str, Any]) -> bool:
+    """Whether `call` holds an `account` key whose value is not text that fully matches ACCOUNT_ID. A call with
+    no `account` key holds none to refuse."""
+    if "account" not in call:
+        return False
+    account = call["account"]
+    return not isinstance(account, str) or ACCOUNT_ID.fullmatch(account) is None
+
+
 def summary(approval: dict[str, Any]) -> str:
-    """What a person sees before touching an authenticator for one call."""
+    """What a person sees before touching an authenticator for one call, the test account it signs in as included."""
     profile = f"/{approval['profile']}" if approval.get("profile") else ""
+    account = f" as account {approval['account']}" if "account" in approval else ""
     return (
-        f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']} "
+        f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']}{account} "
         f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, "
         f"exec {approval['exec_sha256'][:12]}, until {approval['expires']}"
     )
@@ -141,6 +171,8 @@ def sign(
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise ApprovalError(f"call is missing {', '.join(missing)}")
+    if account_refused(call):
+        raise ApprovalError(ACCOUNT_REFUSED)
     if not 1 <= ttl_minutes <= TTL_MAX_MINUTES:
         raise ApprovalError(f"ttl must be 1 to {TTL_MAX_MINUTES} minutes")
     approval = {f: call[f] for f in BOUND if f in call}
@@ -163,7 +195,10 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     `verified_scope` brings the scope's passkey approvers. The harness and
     `knight gate check` always pass it; without it the approval is checked as
     one for a scope with no approvers. `pinned` is the anchor as the caller read it (passkey.settings).
+    A call whose account is not an account id is refused first, in ACCOUNT_NOT_COVERED.
     """
+    if account_refused(call):
+        raise ApprovalError(ACCOUNT_NOT_COVERED)
     if not approval.get("signature"):
         raise ApprovalError("approval has no signature")
     document = canonical_bytes(approval)

@@ -1,0 +1,35 @@
+# The answer key for the bundled lab's api profile (`knight lab up --api`): what the practice API apishop holds, the
+# definitions that describe it, and which of its operations a ZAP API scan (profiles/web/zap.api.yaml) must report and
+# which it must leave alone. Version 1, every value tied by tests/test_lab.py to the one place it comes from: the host
+# from the network alias in lab/compose.yaml, the port from its healthcheck and lab/apishop/server.py, each operation's
+# weakness from the server's ROUTES and GRAPHQL_FIELDS, and each request from what zap-active/active.py's reader builds
+# from the definitions in lab/definitions.
+#
+# A weak operation joins its input into its SQL text and answers a broken statement with status 500 and SQLite's error
+# text, which ZAP's SQL injection rule 40018 and the verify row web.zap_active read; a clean one binds its input. The
+# scan injects into query strings and body values, JSON or form, so every input below is one of those. `methods` is the
+# least methods word that sends the operation. The redirect at /api/go is in no definition: it is there for the live
+# test, which names it in a hostile definition and checks the scan never follows it off the origin.
+#
+# It is a regression key for this lab. apishop is a script with planted weaknesses; the key makes no claim about any
+# real API.
+version: 1
+host: apishop.lab.test
+port: 8080
+scheme: http
+definitions:
+  - {file: lab/definitions/apishop.openapi.json, kind: openapi, format: json, base_path: /api}
+  - {file: lab/definitions/apishop.openapi.yaml, kind: openapi, format: yaml, base_path: /api}
+  - {file: lab/definitions/apishop.graphql.json, kind: graphql, format: json, base_path: /graphql}
+operations:
+  - {method: GET, path: /api/items, input: name, in: query, methods: read, weak: true}
+  - {method: GET, path: /api/items/count, input: min, in: query, methods: read, weak: false}
+  - {method: POST, path: /api/items, input: name, in: json, methods: write, weak: true}
+  - {method: PATCH, path: /api/items/count, input: min, in: json, methods: write, weak: false}
+  - {method: DELETE, path: /api/items, input: name, in: query, methods: destructive, weak: true}
+  - {method: DELETE, path: /api/carts, input: id, in: query, methods: destructive, weak: false}
+graphql:
+  - {field: item, input: name, methods: read, weak: true}
+  - {field: itemCount, input: min, methods: read, weak: false}
+  - {field: addItem, input: name, methods: write, weak: true}
+redirect: {path: /api/go, location: http://offscope.lab.test/}

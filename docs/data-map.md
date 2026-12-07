@@ -137,6 +137,15 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Lifetime: nothing kept
 - Written by: `src/knight/sandbox.py` `_Child.feed`, `src/knight/osint.py` `_write_all`
 
+### input-members
+
+- Where: `H/inputs/<sha256>`
+- Holds: files a call hands its tool by a sha256 input, such as a client's API definition or a replay body, named by their hash
+- Cap: profile.MAX_INPUT_BYTES per file
+- Lifetime: kept; nothing deletes them, and close does not reach them
+- Gap: LIMITATIONS: Input members are plaintext and outlive the engagement
+- Written by: `src/knight/cli.py` `_input_add`
+
 ## B. Proof record
 
 ### audit-chain
@@ -599,7 +608,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 - Holds: nothing kept
 - Cap: nothing kept
 - Lifetime: nothing kept
-- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/sandbox.py` `parse`
+- Written by: `src/knight/cli.py` `_quiet_stdout`, `src/knight/modelpipe.py` `decoded`, `src/knight/reader.py` `decoded`, `src/knight/sandbox.py` `parse`
 
 ### bundle-witness-temp
 

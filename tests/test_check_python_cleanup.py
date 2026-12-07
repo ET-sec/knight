@@ -207,8 +207,9 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "lab/agents", "lab/assistant", "lab/counter",
-                 "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit", "replay")
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call",
+                 "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -236,6 +237,7 @@ BEFORE = {
     "canary": BUNDLE_CHECK,
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
+    "signin": BUNDLE_CHECK,
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
@@ -268,7 +270,7 @@ BETWEEN = {
              f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
-            "replay"}
+            "replay", "signin"}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)

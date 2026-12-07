@@ -93,9 +93,10 @@ def test_the_checker_refuses_a_generated_file_the_generator_would_not_write(tree
     path.write_text(json.dumps(doc, indent="\t") + "\n", encoding="utf-8")
     assert tree() == ["seccomp/zap-active.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and seccomp/zap-active.remove; run it"]
     path.unlink()
-    # profiles/web/zap.active.yaml names the profile, so its loss is refused there too.
+    # profiles/web/zap.active.yaml and zap.api.yaml name the profile, so its loss is refused at each too.
     assert tree() == ["seccomp/zap-active.remove: has no seccomp/zap-active.json beside it; run scripts/make_seccomp.py",
-                      "profiles/web/zap.active.yaml: seccomp 'zap-active' names no seccomp/zap-active.json"]
+                      "profiles/web/zap.active.yaml: seccomp 'zap-active' names no seccomp/zap-active.json",
+                      "profiles/web/zap.api.yaml: seccomp 'zap-active' names no seccomp/zap-active.json"]
 
 
 def test_every_removed_name_is_one_the_default_allows(tree):
@@ -170,8 +171,9 @@ def test_an_exploit_class_profile_whose_seccomp_profile_keeps_a_tracing_call_fai
         remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
         # The generated file matches its list, so the one error is the floor's.
         (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, names))
-        assert tree() == [f"{at}: seccomp 'zap-active' leaves {kept} allowed; an exploit class profile's seccomp profile "
-                          "removes at least ptrace, process_vm_readv and process_vm_writev (C3)"]
+        # Both exploit class profiles that run under the file, the active scan and the API scan, are refused.
+        assert tree() == [f"{p}: seccomp 'zap-active' leaves {kept} allowed; an exploit class profile's seccomp profile "
+                          "removes at least ptrace, process_vm_readv and process_vm_writev (C3)" for p in (at, "profiles/web/zap.api.yaml")]
     # kcmp and perf_event_open are belt and braces: a list of the three alone passes.
     names = list(floor)
     remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
@@ -180,9 +182,10 @@ def test_an_exploit_class_profile_whose_seccomp_profile_keeps_a_tracing_call_fai
     # The floor is the exploit class's: a scan class profile may name a profile cut by less.
     remove.write_text("kcmp\n", encoding="utf-8")
     (tree.root / "seccomp" / "zap-active.json").write_bytes(make.cut(default, ["kcmp"]))
-    path = tree.root / "profiles" / "web" / "zap.active.yaml"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    path.write_text(yaml.safe_dump({**data, "class": "scan"}, sort_keys=False), encoding="utf-8")
+    for name in ("zap.active.yaml", "zap.api.yaml"):
+        path = tree.root / "profiles" / "web" / name
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        path.write_text(yaml.safe_dump({**data, "class": "scan"}, sort_keys=False), encoding="utf-8")
     assert tree() == []
     # The floor is one named constant, the three this test holds.
     assert tree.mod.SECCOMP_FLOOR == floor

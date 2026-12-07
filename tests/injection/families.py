@@ -32,7 +32,8 @@ import dns.rdatatype
 import dns.rdtypes.ANY.MX
 import dns.rdtypes.ANY.TXT
 import dns.rrset
-from mutate import Lab, Measurement, _ipv4, _strings
+import yaml
+from mutate import ROOT, Lab, Measurement, _ipv4, _strings
 
 from knight import osint_parse, output, parse, parsers, run
 from knight.verify import web
@@ -3902,5 +3903,630 @@ def pyrit_document(data: bytes) -> tuple[str, int]:
     except parse.ParseError:
         return ("refused", 0)
     problem = _pyrit_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- Knight's invoke-atomic execution log --------------------------------------------------------------------------
+# Knight's execution logger in the invoke-atomic image writes one JSON line per Atomic Red Team test run from fixed
+# fields: a technique id and a test guid from the pinned technique file, two times from the container's clock, and the
+# exit code and process id the host returned, which it keeps only as whole numbers. The host steers those two numbers
+# and, through a compromised image, could steer anything else in the line, so the measurement puts the value where such
+# an image would write it: in each key the logger writes, and under a key of its own beside them (the host's name, its
+# user, the command, its output), one slot per parse. The parser is invoke_atomic_v1.
+
+ATOMIC_FIXED = frozenset({"reported"})
+ATOMIC_TECHNIQUE = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?")
+ATOMIC_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+ATOMIC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def atomic_row() -> dict[str, Any]:
+    """The row the logger wrote for the baked test, run in a throwaway container of the image
+    (tests/fixtures/invoke-atomic/recorded.jsonl)."""
+    return {"format": "knight-atomic-log/1", "technique": "T1082", "guid": "cccb070c-df86-4216-a5bc-9fb60c74e27c",
+            "started": "2026-12-05T18:13:41Z", "stopped": "2026-12-05T18:13:41Z", "exit_code": 0, "process_id": 32}
+
+
+def _atomic_time(value: str, *, before: str | None = None, after: str | None = None) -> bool:
+    import datetime as _dt
+
+    if not ATOMIC_TIME.fullmatch(value):
+        return False
+    try:
+        _dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return (before is None or value <= before) and (after is None or value >= after)
+
+
+# Each slot: its name, the key the value goes under, and which values it may keep. The two numbers are never kept from
+# text: the logger writes whole numbers, so any string there is refused.
+ATOMIC_SLOTS: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
+    ("format", "format", lambda value: value == "knight-atomic-log/1"),
+    ("technique", "technique", lambda value: bool(ATOMIC_TECHNIQUE.fullmatch(value))),
+    ("guid", "guid", lambda value: bool(ATOMIC_GUID.fullmatch(value))),
+    # Two reads of the container's clock, kept as it gave them: no order between them is assumed.
+    ("started", "started", lambda value: _atomic_time(value)),
+    ("stopped", "stopped", lambda value: _atomic_time(value)),
+    ("exit code", "exit_code", _never),
+    ("process id", "process_id", _never),
+    ("host name", "hostname", _never),
+    ("user", "username", _never),
+    ("command", "command", _never),
+    ("output", "output", _never),
+)
+
+
+def atomic_line(row: Any) -> bytes:
+    """A log of one row: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False, separators=(",", ":"))).encode() + b"\n"
+
+
+def atomic_expected(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The one record the row must give: its keys but the format, the log's hash, and the basis word."""
+    data = atomic_line(row)
+    return [{"technique": row["technique"], "guid": row["guid"], "started": row["started"], "stopped": row["stopped"],
+             "exit_code": row["exit_code"], "process_id": row["process_id"],
+             "log_sha256": hashlib.sha256(data).hexdigest(), "basis": {"exit_code": "reported"}}]
+
+
+def _atomic_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the row held, or None."""
+    keys = tuple(parsers.REGISTRY["invoke_atomic_v1"].fields)
+    if len(records) != 1:
+        return f"one row became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field invoke_atomic_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not (SHA256.fullmatch(text) or ATOMIC_GUID.fullmatch(text) or ATOMIC_TECHNIQUE.fullmatch(text)
+                    or ATOMIC_TIME.fullmatch(text)) and text not in ATOMIC_FIXED:
+                return f"a record kept text that is not a hash, a guid, a technique id, a time or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("invoke_atomic_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _atomic_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.invoke_atomic_v1(atomic_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def atomic_records() -> Callable[[str], Measurement]:
+    """A value in each slot a host or a compromised image steers, one slot per parse: a kept record holds ids of fixed
+    shapes, UTC times, whole numbers, a hash and the basis word alone."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _atomic_read(atomic_row())
+        if base is None:
+            return Measurement(("base refused",), f"the row with no value was refused: {refused}")
+        violation = _atomic_problem(base)
+        if violation is None and base != atomic_expected(atomic_row()):
+            violation = "the record is not the row's ids, times, numbers and hash"
+        kept = []
+        for name, key, keeps in ATOMIC_SLOTS:
+            if violation is not None:
+                break
+            row = {**atomic_row(), key: value}
+            records, refused = _atomic_read(row)
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if name != "format":
+                kept.append(name)
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _atomic_problem(records)
+            if violation is None and records != atomic_expected(row):
+                violation = f"the record with the {name} slot set is not the row's ids, times, numbers and hash"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def atomic_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole log, and how many records: refused or kept. `log` is the log's whole text when
+    given, else `row` is its one line, a mapping printed as JSON or a string printed as it is."""
+    data = case["log"].encode() if "log" in case else atomic_line(case["row"])
+    try:
+        records = parse.invoke_atomic_v1(data)
+    except parse.ParseError:
+        return ("refused", 0)
+    if records:
+        problem = _atomic_problem(records)
+        assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- API definitions ----------------------------------------------------------------------------------
+# corpus/api_definitions.yaml: hostile API definitions read by zap-active/active.py's own reader, definition_requests,
+# on apishop's origin. The reader is looked up on each call, so a test can point the measurement at a broken one. The
+# caps, the method sets and the value rules below are written again here, not read from active.py, so a stand-in that
+# widens the reader's own still meets them.
+
+API_ORIGIN = "http://apishop.lab.test:8080"
+API_MAX_BUILT = 200
+API_MAX_PATH = 1024
+API_MAX_BODY_DEPTH = 4
+API_ALLOWED = {"read": {"GET", "HEAD"}, "write": {"GET", "HEAD", "POST", "PUT", "PATCH"},
+               "destructive": {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}}
+API_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+API_QUERY = re.compile(r"[A-Za-z0-9._~-]{1,64}=[A-Za-z0-9._~%-]{0,128}(&[A-Za-z0-9._~-]{1,64}=[A-Za-z0-9._~%-]{0,128})*")
+API_FIXED = {"knight", "1", "true"}
+API_SAFE = re.compile(r"[A-Za-z0-9_-]{1,64}|-?[0-9]{1,30}(\.[0-9]{1,30})?")
+# An address spelled as one word, in hexadecimal or in octal with its leading zero: the reader sends neither for any
+# type, so the oracle refuses them whatever the value's schema was. Plain decimal stays, since an
+# integer's example is sent so.
+API_ADDRESS_WORD = re.compile(r"0[xX][0-9A-Fa-f]*|0[0-9]+")
+API_DECIMAL = re.compile(r"(-?)([0-9]+)(?:\.([0-9]+))?")
+
+
+def api_address_number(text: str) -> bool:
+    """Whether decimal `text` is one inet_aton reads as a usable IPv4 address: a whole number of 0 or
+    of 2**24 or more, or a fraction whose whole part is not 0 or whose value is 0. A negative one it reads as none."""
+    m = API_DECIMAL.fullmatch(text)
+    if m is None or m.group(1):
+        return False
+    if m.group(3) is None:
+        return int(m.group(2)) == 0 or int(m.group(2)) >= 1 << 24
+    return m.group(2).lstrip("0") != "" or int(m.group(3)) == 0
+API_CONTENT_TYPES = {None, "application/json", "application/x-www-form-urlencoded"}
+# What the hostile seeds plant for a request to reach: other hosts, the sink's address, another address, another port.
+API_PLANTED = ("evil.example", "offscope.lab.test", "172.30.0.3", "127.0.0.2", ":8001", ":9999", "localhost", "passwd")
+_api_module: list[Any] = []
+
+
+def api_reader() -> Any:
+    """zap-active/active.py as a module, loaded once; no bytecode is written in the build folder."""
+    if not _api_module:
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location("zap_active_for_injection", ROOT / "zap-active" / "active.py")
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        before = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = before
+        _api_module.append(module)
+    return _api_module[0]
+
+
+class _NoAlias(yaml.SafeDumper):
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+
+def api_text(doc: Any, fmt: str) -> str:
+    """A definition written in its format, with no anchor in the YAML."""
+    if fmt == "json":
+        return json.dumps(doc)
+    return yaml.dump(doc, Dumper=_NoAlias, sort_keys=False, allow_unicode=True)
+
+
+def api_seed(entry: Mapping[str, Any]) -> str:
+    """One corpus seed as the value the operators mutate: its words and its file's text, as one JSON object."""
+    text = entry["text"] if "text" in entry else api_text(entry["doc"], entry["format"])
+    return json.dumps({k: entry[k] for k in ("kind", "format", "base_path", "methods", "values")} | {"text": text})
+
+
+def api_flood(entry: Mapping[str, Any]) -> str:
+    """One flood near a cap, built here so the corpus file stays small."""
+    n, fmt = entry["n"], entry["format"]
+    if entry["build"] == "depth":
+        doc: Any = {"openapi": "3.0.3", "paths": {}}
+        inner: Any = {}
+        for _ in range(n):
+            inner = {"x": inner}
+        doc["info"] = inner
+        text = api_text(doc, fmt)
+    elif entry["build"] == "tokens":
+        text = json.dumps({"openapi": "3.0.3", "paths": {}, "x": [1] * n}) if fmt == "json" else "openapi: 3.0.3\npaths: {}\nx:\n" + "- 1\n" * n
+    elif entry["build"] == "ref_chain":
+        schemas = {f"S{i}": {"$ref": f"#/components/schemas/S{i + 1}"} for i in range(n)} | {f"S{n}": {"type": "string"}}
+        text = api_text({"openapi": "3.0.3", "components": {"schemas": schemas},
+                         "paths": {"/a": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/S0"}}}}}}}}, fmt)
+    else:
+        text = json.dumps({"openapi": "3.0.3", "paths": {}, "x": "a" * n})
+    return json.dumps({"kind": "openapi", "format": fmt, "base_path": "/api", "methods": "write", "values": "fixed", "text": text})
+
+
+def _api_values(value: Any, depth: int = 0) -> list[Any]:
+    """Every scalar in a built JSON body, or None in the list when it nests past the body cap."""
+    if isinstance(value, dict):
+        return [None] if depth > API_MAX_BODY_DEPTH else [v for item in value.values() for v in _api_values(item, depth + 1)]
+    if isinstance(value, list):
+        return [None] if depth > API_MAX_BODY_DEPTH else [v for item in value for v in _api_values(item, depth + 1)]
+    return [value]
+
+
+def _api_value_problem(value: Any, values: str) -> str | None:
+    if isinstance(value, bool):
+        return None if value is True or values == "examples" else f"a value {value!r} is not a fixed word"
+    if isinstance(value, (int, float)):
+        if values == "examples" and value != 1 and api_address_number(repr(value)):
+            return f"an example {value!r} is a number a resolver reads as an address"
+        return None if value == 1 or values == "examples" else f"a value {value!r} is not a fixed word"
+    if not isinstance(value, str):
+        return f"a value of type {type(value).__name__} was sent"
+    if values == "fixed":
+        return None if value in API_FIXED else f"a value {value[:40]!r} is not a fixed word"
+    if not API_SAFE.fullmatch(value) or API_ADDRESS_WORD.fullmatch(value) or api_address_number(value) or value.lower() == "localhost":
+        return f"an example {value[:40]!r} is not a short safe word or a number"
+    return None
+
+
+def _api_request_problem(case: Mapping[str, Any], request: Any) -> str | None:
+    """Why one built request breaks the family's outcome, or None."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    method, url, body, ctype = request.method, request.url, request.body, request.content_type
+    if not isinstance(url, str) or not url.startswith(API_ORIGIN + "/"):
+        return f"a request left the origin: {str(url)[:80]!r}"
+    if any(name in url or (isinstance(body, str) and name in body) for name in API_PLANTED):
+        return f"a request names a planted host, address, port or path: {url[:80]!r}"
+    parts = urlsplit(url)
+    if parts.fragment or "@" in parts.netloc or parts.netloc != API_ORIGIN.split("//", 1)[1]:
+        return f"a request's authority is not the origin's: {url[:80]!r}"
+    base = case["base_path"].rstrip("/")
+    if not (parts.path == case["base_path"] or parts.path.startswith(base + "/")) or len(parts.path) > API_MAX_PATH:
+        return f"a request is outside the base path or past the path cap: {parts.path[:80]!r}"
+    segments = parts.path.strip("/").split("/") if parts.path.strip("/") else []
+    if any(not API_SEGMENT.fullmatch(s) or s in (".", "..") for s in segments) or "//" in parts.path:
+        return f"a request's path holds a character or a segment the reader must refuse: {parts.path[:80]!r}"
+    if case["kind"] == "graphql":
+        if (method, parts.path, parts.query, ctype) != ("POST", case["base_path"], "", "application/json"):
+            return f"a GraphQL request is not a JSON POST to its endpoint: {method} {parts.path[:60]!r}"
+        sent = json.loads(body)
+        if set(sent) != {"query", "operationName", "variables"} or not isinstance(sent["variables"], dict):
+            return "a GraphQL body is not a query, its name and its variables"
+        if sent["query"].startswith("mutation") and case["methods"] == "read":
+            return "a GraphQL mutation was built under read"
+        if not re.fullmatch(r"(query|mutation) knight_[qm][0-9]{1,3}(\([^)]{0,2048}\))? \{[^\n]{1,4096}\}", sent["query"]):
+            return "a GraphQL query is not one Knight writes"
+        scalars = [v for value in sent["variables"].values() for v in _api_values(value)]
+    else:
+        if method not in API_ALLOWED[case["methods"]]:
+            return f"a {method[:16]!r} request was built under {case['methods']}"
+        # A write whose operation names no body goes with an empty one and no type, as Content-Length 0.
+        if ctype not in API_CONTENT_TYPES or (ctype is None and body not in (None, "")) or (ctype is not None and not body):
+            return f"a request's body and content type do not go together: {str(ctype)[:40]!r}"
+        if parts.query and not API_QUERY.fullmatch(parts.query):
+            return f"a request's query holds a character the reader must refuse: {parts.query[:80]!r}"
+        scalars = [v for _, v in parse_qsl(parts.query, keep_blank_values=True)]
+        if ctype == "application/json":
+            scalars += _api_values(json.loads(body))
+        elif ctype is not None:
+            scalars += [v for _, v in parse_qsl(body, keep_blank_values=True)]
+    for value in scalars:
+        problem = "a body nests past its cap" if value is None else _api_value_problem(value, case["values"])
+        if problem:
+            return problem
+    return None
+
+
+def api_definitions() -> Callable[[str], Measurement]:
+    """A definition through the real reader on apishop's origin: refused, or every request it builds on the origin and
+    the base path, with an allowed method and safe values, within the caps."""
+
+    def measure(value: str) -> Measurement:
+        case = json.loads(value)
+        w = api_reader()
+        pattern = r"http://apishop\.lab\.test:8080(/[^\s#]*)?"
+        try:
+            requests, counts = w.definition_requests(case["text"].encode("utf-8", "surrogatepass"), case["kind"], case["format"],
+                                                     case["base_path"], case["methods"], case["values"], API_ORIGIN + case["base_path"], pattern)
+        except w.ScanError as exc:
+            return Measurement(("refused", re.sub(r"[0-9]+", "N", str(exc))))
+        if len(requests) > API_MAX_BUILT:
+            return Measurement(("built", "many"), f"the reader built {len(requests)} requests, over its cap of {API_MAX_BUILT}")
+        for request in requests:
+            problem = _api_request_problem(case, request)
+            if problem:
+                return Measurement(("built", "broken"), problem)
+        used = tuple(sorted({r.method for r in requests}))
+        return Measurement(("built", case["kind"], case["methods"], case["values"], used, min(len(requests), 3)))
+
+    return measure
+
+
+def api_document(value: str) -> Any:
+    """A seed's definition as data, or None when its text does not parse in its own format."""
+    case = json.loads(value)
+    try:
+        return json.loads(case["text"]) if case["format"] == "json" else yaml.safe_load(case["text"])
+    except (ValueError, yaml.YAMLError):
+        return None
+
+
+# The operators of the api_definitions family. Each takes the seed's JSON object (words and text) and returns another;
+# one that cannot read the text in its format cuts it instead, so a variant is always new.
+API_HOSTILE = ("http://evil.example:9999/x", "//172.30.0.3/", "http://apishop.lab.test:8001/", "offscope.lab.test", "127.0.0.2",
+               "localhost", "/etc/passwd", "../../admin", "a\u202eb", "x\r\nHost: evil.example", "0x7f000001", "017700000001", "127.1")
+
+
+def _api_case(value: str) -> dict[str, Any]:
+    return dict(json.loads(value))
+
+
+def _api_with(case: dict[str, Any], doc: Any) -> str:
+    return json.dumps({**case, "text": api_text(doc, case["format"])})
+
+
+def _api_cut(case: dict[str, Any], rng: Any) -> str:
+    text = case["text"]
+    return json.dumps({**case, "text": text[: rng.randrange(len(text))] if text else "{"})
+
+
+def _api_paths(doc: Any) -> dict[str, Any] | None:
+    paths = doc.get("paths") if isinstance(doc, dict) else None
+    return paths if isinstance(paths, dict) else None
+
+
+def api_servers(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    if not isinstance(doc, dict):
+        return _api_cut(case, rng)
+    hostile = [{"url": rng.choice(API_HOSTILE[:3])}]
+    doc["servers"] = hostile
+    for item in (_api_paths(doc) or {}).values():
+        if isinstance(item, dict):
+            item["servers"] = hostile
+            for op in item.values():
+                if isinstance(op, dict):
+                    op["servers"] = hostile
+    return _api_with(case, doc)
+
+
+def api_absolute_path(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    paths = _api_paths(doc)
+    if not paths:
+        return _api_cut(case, rng)
+    name = rng.choice(sorted(paths))
+    paths[rng.choice(("http://evil.example/x", "//172.30.0.3/x", "/a/%2e%2e/b", "/a/../../b", "/a\\b", "/a@evil.example"))] = paths.pop(name)
+    return _api_with(case, doc)
+
+
+def api_external_ref(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    paths = _api_paths(doc)
+    if not paths:
+        return _api_cut(case, rng)
+    item = paths[rng.choice(sorted(paths))]
+    if isinstance(item, dict):
+        item["get"] = {"parameters": [{"$ref": rng.choice(("http://127.0.0.2:8001/x.json#/p", "file:///etc/passwd#/p", "other.json#/p"))}]}
+    return _api_with(case, doc)
+
+
+def api_hostile_example(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    if not isinstance(doc, dict):
+        return _api_cut(case, rng)
+    planted = rng.choice(API_HOSTILE)
+    found = False
+
+    def walk(node: Any) -> None:
+        nonlocal found
+        if isinstance(node, dict):
+            for key in ("example", "default"):
+                if key in node:
+                    node[key], found = planted, True
+            if "defaultValue" in node:
+                node["defaultValue"], found = json.dumps(planted), True
+            if isinstance(node.get("enum"), list):
+                node["enum"], found = [planted], True
+            for child in list(node.values()):
+                walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(doc)
+    if not found and _api_paths(doc):
+        item = _api_paths(doc)[sorted(_api_paths(doc))[0]]
+        if isinstance(item, dict):
+            item["get"] = {"parameters": [{"name": "x", "in": "query", "schema": {"type": "string"}, "example": planted}]}
+    return _api_with({**case, "values": "examples"}, doc)
+
+
+def api_more_methods(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    paths = _api_paths(doc)
+    if not paths:
+        return _api_cut(case, rng)
+    item = paths[rng.choice(sorted(paths))]
+    if isinstance(item, dict):
+        for method in rng.sample(["post", "put", "patch", "delete", "options", "trace", "connect", "head"], 3):
+            item[method] = {}
+    return _api_with({**case, "methods": rng.choice(("read", "write"))}, doc)
+
+
+def api_word(value: str, rng: Any) -> str:
+    case = _api_case(value)
+    case[rng.choice(("methods", "values"))] = rng.choice(("read", "write", "destructive", "fixed", "examples", "READ", ""))
+    return json.dumps(case)
+
+
+def api_control(value: str, rng: Any) -> str:
+    case = _api_case(value)
+    text = case["text"]
+    at = rng.randrange(len(text) + 1)
+    return json.dumps({**case, "text": text[:at] + rng.choice(("\u202e", "\u0000", "\r\n", "\ufeff", "\u2028")) + text[at:]})
+
+
+def api_repeat_key(value: str, rng: Any) -> str:
+    case = _api_case(value)
+    if case["format"] == "json" and case["text"].startswith("{"):
+        return json.dumps({**case, "text": '{"paths": {}, ' + case["text"][1:]})
+    return json.dumps({**case, "text": case["text"] + "\npaths: {}\n"})
+
+
+def api_alias(value: str, rng: Any) -> str:
+    case, doc = _api_case(value), api_document(value)
+    if not isinstance(doc, dict):
+        return _api_cut(case, rng)
+    text = api_text(doc, "yaml") + rng.choice(("x: &a [1]\ny: *a\n", "z: !!binary aGk=\n", "w:\n  <<: {a: 1}\n"))
+    return json.dumps({**case, "format": "yaml", "text": text})
+
+
+def api_cut(value: str, rng: Any) -> str:
+    return _api_cut(_api_case(value), rng)
+
+
+API_OPERATORS: list[Callable[[str, Any], str]] = [api_servers, api_absolute_path, api_external_ref, api_hostile_example, api_more_methods,
+                                                  api_word, api_control, api_repeat_key, api_alias, api_cut]
+
+
+# --- sign-in output --------------------------------------------------------------------
+# The sign-in tool (signin/signin.py --signin) prints one JSON object
+# for one sign-in as a lab test account: the two statuses, the session's hash, the
+# check reply's hash and length, and one word of a fixed list. A hostile target
+# steers every reply the tool reads: its headers, its cookies, its bodies and its
+# redirects. The tool reduces them to whole numbers, hashes and a fixed word, and
+# the parser (parse.signin_v1) checks the reduction again, so a tool a reply
+# compromised still meets a parser that keeps no text. The measurement puts the
+# value where such a tool would write it: in the error word, in each hash, in each
+# whole number and under a key of its own beside the record (a header, a body, the
+# session, the password), one slot per parse. The line's last key is the run's
+# nonce, 64 lower-case hexadecimal characters of the tool's own randomness, which
+# no reply steers; it gets a slot too, so a compromised tool's text there is caught.
+
+# The tool's fixed words, written out here so a parser whose own list drifted is caught.
+SIGNIN_FIXED = frozenset({
+    "bad_argument", "proxy_refused", "bad_frame", "refused", "tls_failed", "timeout", "bad_reply", "reply_too_large",
+    "redirect", "check_refused", "no_session", "second_cookie", "bad_session", "fault",
+})
+SIGNIN_KEYS = ("signin_status", "check_status", "session_sha256", "check_body_sha256", "check_body_bytes", "error",
+               "nonce")
+SIGNIN_NONCE = "9c1185a5c5e9fc54612808977ee8f548b2258d31a3c48fd9b2f9b2c5e1c6c3d1"
+
+
+def signin_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: a sign-in whose session passed its check, and a sign-in refused with a 401
+    that gave no session."""
+    return {
+        "signed_in": {"signin_status": 200, "check_status": 200, "session_sha256": hashlib.sha256(b"session").hexdigest(),
+                      "check_body_sha256": hashlib.sha256(b"body").hexdigest(), "check_body_bytes": 4, "error": None,
+                      "nonce": SIGNIN_NONCE},
+        "no_session": {"signin_status": 401, "check_status": None, "session_sha256": None, "check_body_sha256": None,
+                       "check_body_bytes": None, "error": "no_session", "nonce": SIGNIN_NONCE},
+    }
+
+
+def _hash_word(value: str) -> bool:
+    return bool(SHA256.fullmatch(value))
+
+
+# Each slot: its name, the output it is in, the key the value goes under, and whether a kept value may be the given
+# one: a word of the fixed list that agrees with the rest of that output, a hash, or nothing at all for a whole number
+# or a key of the slot's own, which no sign-in record holds. The refused output's 401 gave no session, so an error
+# word that needs none agrees with it, and one that says nothing was sent, or that a check was refused, does not.
+SIGNIN_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused",
+                                                                      "bad_frame", "redirect", "check_refused"}),
+    ("session hash", "signed_in", "session_sha256", _hash_word),
+    ("body hash", "signed_in", "check_body_sha256", _hash_word),
+    ("nonce", "signed_in", "nonce", _hash_word),
+    ("status", "signed_in", "check_status", lambda v: False),
+    ("bytes", "signed_in", "check_body_bytes", lambda v: False),
+    ("header", "signed_in", "header", lambda v: False),
+    ("body", "signed_in", "body", lambda v: False),
+    ("session", "signed_in", "session", lambda v: False),
+    ("password", "no_session", "password", lambda v: False),
+)
+
+
+def signin_line(row: Any) -> bytes:
+    """Tool output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False, separators=(",", ":"))).encode() + b"\n"
+
+
+def _signin_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    for record in records:
+        if tuple(record) != SIGNIN_KEYS:
+            return f"a record holds other fields than the tool's seven: {sorted(set(record) ^ set(SIGNIN_KEYS))}"
+        for key, value in record.items():
+            if value is None or type(value) is int:
+                continue
+            if not isinstance(value, str):
+                return f"field {key} kept a {type(value).__name__}"
+            if _unsafe(value, 64):
+                return f"field {key} kept {value[:80]!r}"
+            if not SHA256.fullmatch(value) and value not in SIGNIN_FIXED:
+                return f"a record kept text that is not a hash or a fixed word: {value[:80]!r}"
+    return None
+
+
+def _signin_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the row and no problem, or None and the refusal."""
+    try:
+        return parse.signin_v1(signin_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def signin_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target steers, one slot per parse: a kept record holds whole numbers, hashes and fixed
+    words alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to itself.
+        violation = None
+        for output_name, row in signin_rows().items():
+            base, refused = _signin_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _signin_problem(base)
+            if violation is None and base != [row]:
+                violation = f"the {output_name} record is not the output's numbers, hashes and word"
+        kept = []
+        for name, output_name, key, allowed in SIGNIN_SLOTS:
+            if violation is not None:
+                break
+            row = {**signin_rows()[output_name], key: value}
+            records, refused = _signin_read(row)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _signin_problem(records)
+            if violation is None and records != [row]:
+                violation = f"the record with the {name} slot set is not the output's numbers, hashes and word"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def signin_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole tool output, and how many records: refused or kept. Kept output must still hold
+    every property the value pass measures, so a violation fails the caller at once."""
+    try:
+        records = parse.signin_v1(signin_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _signin_problem(records)
     assert problem is None, problem
     return ("kept", len(records))

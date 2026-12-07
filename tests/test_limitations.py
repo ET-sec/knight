@@ -243,7 +243,8 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
     # The in-image wrapper is built into nmap's and naabu's images only: their tools stop with
     # the harness, and every other tool still outlives one.
     gap, effect, closed = _row_with(rows, "keeps running and keeps its one approved address")
-    assert gap == "A tool other than nmap or naabu outlives a harness that died"
+    # ZAP's API scan runs under the wrapper too.
+    assert gap == "A tool other than nmap, naabu or ZAP's API scan outlives a harness that died"
     for phrase in ("`wire.LOSS_WINDOW_SECONDS`", "`container.WRAPPER_GRACE_SECONDS`", "nmap's lab name lookup"):
         assert phrase in effect, f"the harness that died row does not say {phrase!r}"
     assert "no image carries it" not in effect and "no control stream" not in effect and "pull request 3" not in closed
@@ -263,15 +264,25 @@ def test_limitations_says_what_frames_and_the_bake_leave_open() -> None:
                    "up to that long after the hard deadline and the window end"):
         assert phrase in release[0], f"docs/architecture.md's slot release paragraph does not say {phrase!r}"
     assert "tools itself at their deadline," not in release[0], "docs/architecture.md says the wrapper stops the tools at the hard deadline"
-    # Only nmap and naabu run under the wrapper, which holds while only their profiles declare an output manifest.
-    gap, effect, closed = _row_with(rows, "Only nmap and naabu run under the in-image wrapper")
+    # Only nmap, naabu and ZAP's API scan run under the wrapper, which holds while only their profiles declare an output
+    # manifest.
+    gap, effect, closed = _row_with(rows, "Only nmap, naabu and ZAP's API scan run under the in-image wrapper")
     for phrase in ("`output`", "`unwrapped`", "`image:`", "ZAP", "lab name lookup"):
         assert phrase in effect, f"the wrapped tools row does not say {phrase!r}"
     assert "until the wrapper lands" not in gap and "pull request" not in closed
     declaring = sorted(
         str(path.relative_to(ROOT)) for path in (ROOT / "profiles").rglob("*.yaml") if "output" in (yaml.safe_load(path.read_text()) or {})
     )
-    assert declaring == ["profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml"], f"{declaring} declare output, so the row that says only nmap and naabu run under the wrapper is stale"
+    assert declaring == ["profiles/scout/naabu.yaml", "profiles/scout/nmap.yaml", "profiles/web/zap.api.yaml"], f"{declaring} declare output, so the row that says only nmap, naabu and ZAP's API scan run under the wrapper is stale"
+    # ZAP's API scan runs under the wrapper since the zap-active image carries it; its
+    # active scan, which builds from the same image and declares no manifest, still runs unwrapped, and the row says so.
+    from knight import images
+
+    assert set(images.WRAPPED) == {"nmap", "naabu", "zap-active"}
+    for phrase in ("`zap.api`", "`zap.active`", "`zap-active`", "unwrapped"):
+        assert phrase in effect, f"the wrapped tools row does not say {phrase!r}"
+    assert "fails when its container starts" not in effect, effect
+    assert "fails when its container starts" not in " ".join((ROOT / "docs" / "tools" / "web.md").read_text().split())
 
 
 def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
@@ -321,8 +332,11 @@ def test_limitations_says_what_the_in_image_wrapper_leaves_open() -> None:
     # A record holds member_caps only when a cap was cut, and the docs say what its absence means.
     assert "with no `member_caps` ran each member under the cap its profile declares" in effect
     assert closed.startswith("By design: the wrapper's kill frame names a kill"), closed
-    gap, effect, closed = _row_with(rows, "A change to the wrapper means installing and scanning nmap and naabu again")
-    for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers"):
+    gap, effect, closed = _row_with(rows, "A change to the wrapper means building and scanning nmap, naabu and `zap-active` again")
+    for phrase in ("`wrapper/`", "`exec_sha256`", "`tool_not_installed`", "`knight tools install`", "`knight tools scan`", "waivers",
+                   "`knight tools build` builds `zap-active`",
+                   # zap.api runs on knight-net, which loads its image and builds none.
+                   "`knight net images export`", "`vm/knight-net.sh build`", "image builds on knight-net are refused"):
         assert phrase in effect, f"the reinstall row does not say {phrase!r}"
     assert closed.startswith("By design")
     # The lab job shows a child the tool leaves behind is gone by the final frame.
@@ -1130,7 +1144,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "ZAP" in gap and "crawler" in gap
     # The row names every tool the list exempts, garak with why and its PyTorch
     # wheel, so a tool added to the list without a row here fails.
-    names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT"}
+    names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
+             "invoke-atomic": "invoke-atomic"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         assert names[tool] in gap, tool
@@ -1222,9 +1237,9 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     scan = next(part for part in (ROOT / "docs" / "tool-freshness.md").read_text(encoding="utf-8").split("\n\n")
                 if "The next step has no token in its environment." in part)
     readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "garak": "garak", "mcp-scan": "Snyk Agent Scan (mcp-scan)",
-                    "pyrit": "PyRIT (pyrit)"}
+                    "pyrit": "PyRIT (pyrit)", "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)"}
     scan_names = {"zap": "ZAP", "scrapling": "the crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan",
-                  "pyrit": "PyRIT"}
+                  "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
     listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
@@ -1236,6 +1251,19 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
     assert "garak, Snyk Agent Scan and PyRIT because PyPI publishes no attestation for their releases" in scan
     version = supply.read_lock("pyrit")["version"]
     assert f"PyPI publishes no attestation for PyRIT {version} (checked 2026-11-29)." in install
+    # invoke-atomic's reason is its own, never the PyPI sentence.
+    assert "None of invoke-atomic's upstreams publishes a signature Knight can check (checked 2026-12-05)" in install
+    assert "invoke-atomic because none of its upstreams publishes a signature Knight can check" in scan
+
+
+def test_limitations_says_invoke_atomic_builds_for_amd64_only_and_rests_on_file_hashes() -> None:
+    """The image's own row, with option B as the open item for M6's
+    closing review."""
+    gap, effect, closed = _row_with(_gap_rows(), "builds for amd64 only and rests on file hashes")
+    for named in ("`invoke-atomic/tool.lock`", "`ADD --checksum`", "nothing checks who published them",
+                  "serves no arm64 packages", "Microsoft's apt repository", "`proposed`"):
+        assert named in effect, named
+    assert "M6's closing review" in closed and "a supply kind for a signed apt repository" in closed
 
 
 def test_limitations_says_how_late_a_batch_may_see_a_pause_and_that_no_start_waits_on_it() -> None:
@@ -3014,14 +3042,19 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     """A tool handed its key on standard input writes its standard
     output and standard error past no scrub, and decision 0043 says so. Since M5-key-route K3 mcp-fuzz's audience, and
     since K4 mcp-call's call_token, take their key on standard input, and the row says their output is searched for
-    the token."""
+    the token. The proposed sign-in profile takes a lab test account's password the same way, and the
+    row says its run loop route is a later commit."""
     gap, effect, closed = _row_with(_gap_rows(), "A tool handed its key on standard input writes past the scrub")
     for phrase in ("`credential_delivery: stdin`", "item 11", "standard output and standard error", "no scrub",
                    "Every keyed OSINT source speaks HTTP and runs behind the broker",
                    # M5-key-route K3 and K4: the two token profiles are the catalog profiles that take a key this way.
                    "Since M5-key-route two catalog profiles take their key on standard input, mcp-fuzz's `audience` "
                    "and mcp-call's `call_token`",
-                   "searches each one's output for the token's raw bytes and withholds both streams on a hit"):
+                   "searches each one's output for the token's raw bytes and withholds both streams on a hit",
+                   # The proposed sign-in profile takes a test account's password this way, on the account route.
+                   "Since M3b part 5 the proposed sign-in profile takes a lab test account's sealed password the same "
+                   "way, and the run loop hands it on the account route beside the token table, searching the tool's "
+                   "output for the password's raw bytes and withholding both streams on a hit"):
         assert phrase in effect, phrase
     assert "No catalog tool takes its key on standard input" not in effect
     assert "so that the tool never writes its key" in closed and "Accepted" in closed and "`credential_delivery: stdin`" in closed, closed
@@ -3029,7 +3062,8 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     assert len(profiles) > 1
     stdin = [path.relative_to(ROOT).as_posix() for path in profiles
              if isinstance(data := yaml.safe_load(path.read_text()), dict) and "credential_delivery" in data]
-    assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml"]
+    assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+                     "profiles/web/signin.account.yaml"]
     adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
     assert "writes its standard output and standard error past no scrub" in adr
     osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
@@ -3601,9 +3635,9 @@ def test_the_k_of_n_row_says_the_ai_lane_is_built_for_the_lab_assistant() -> Non
     # PyRIT's red_teaming is built and knight verify --ai judges its finding, so
     # the status line says so and keeps only PyRIT's other attacks as design.
     for phrase in ("the PyRIT `red_teaming`, `crescendo`, `pair` and `suggest` attacks built with the `pyrit_attack_v1` parser", "`knight verify --ai`",
-                   "`finding_sessions_judged`", "Still design: PyRIT's `crescendo` and `tap` attacks"):
+                   "`finding_sessions_judged`", "Still design: Playwright and garak's `adaptive` profile"):
         assert phrase in status, f"the ai lane page's status line does not say {phrase!r}"
-    for stale in ("`knight findings` and `knight verify` handle no ai finding yet", "Still design: PyRIT,"):
+    for stale in ("`knight findings` and `knight verify` handle no ai finding yet", "Still design: PyRIT", "`tap`"):
         assert stale not in status, f"the ai lane page's status line still says {stale!r}"
     # The PyRIT verify needs no signed approval where the scope leaves the call to a standing entry or the autonomous
     # level, so the page says the gate judges each call. No plant is made unless the gate would let all
@@ -3627,8 +3661,10 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms` (0016 note 7.6), the six-tool-parsers slice, M5 PR5 and PR6
     # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
-    # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six.
-    assert len(corpus) == 26 and "garak" in corpus and families <= set(corpus), corpus
+    # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
+    # added `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
+    # twenty-nine.
+    assert len(corpus) == 29 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4127,8 +4163,9 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # `tool_descriptions` (2026-11-13), then `exploits` and `content_discovery` (2026-11-17) on the six-tool-parsers
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
     # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
-    # and 2.6), so twenty six.
-    assert len(corpus) == 26, corpus
+    # and 2.6), so twenty six, and `atomic_runs` on M6 PR1 (1.4) and `api_definitions` on M3b part 3 (2026-12-02), so
+    # twenty eight, and `signin` on M3b part 5, so twenty nine.
+    assert len(corpus) == 29, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4275,8 +4312,10 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-four since M5 part 7 (7.3) added `platforms`, the tool-parser slices added `exploits`,
     # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
-    # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six.
-    assert len(corpus) == 26 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
+    # `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
+    # twenty-nine.
+    assert len(corpus) == 29 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4505,9 +4544,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
-    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant` and `pyrit`, so
-    # twenty six now.
-    assert len(corpus) == 26 and "falco" in corpus, corpus
+    # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
+    # `atomic_runs`, `api_definitions` and `signin`, so twenty nine now.
+    assert len(corpus) == 29 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4541,7 +4580,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 26 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 29 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5054,7 +5093,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 26 and "platforms" in corpus, corpus
+    assert len(corpus) == 29 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5238,7 +5277,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 26 and "channels" in corpus, corpus
+    assert len(corpus) == 29 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5290,7 +5329,7 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`; the dated
     # note keeps the twenty-four it counted.
-    assert len(corpus) == 26 and "callback" in corpus, corpus
+    assert len(corpus) == 29 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6227,7 +6266,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 26 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 29 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6250,7 +6289,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 26 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 29 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6274,7 +6313,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 26 and "pyrit" in corpus, corpus
+    assert len(corpus) == 29 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6341,11 +6380,15 @@ def test_the_mcp_call_canary_count_is_named_the_servers_word_until_its_hashes_me
     assert 'hashlib.sha256("".join(union).encode("ascii")).hexdigest() == reach["canary_ids_sha256"]' in live
     # No module of the harness reads the MCP call client's hit hashes, so none compares them with a planted set. Since
     # M5 PR2 2.6 the ai judge reads PyRIT's, once, and only from one run of the finding's PyRIT attack.
+    # The graph reads PyRIT's too, once, from the records of a PyRIT call's `pyrit_turns` alone (graph._runs).
     src = ROOT / "src" / "knight"
     assert [p.relative_to(src).as_posix() for p in sorted(src.rglob("*.py")) if "hit_hashes" in p.read_text(encoding="utf-8")
-            and p.name not in ("parse.py", "parsers.py")] == ["verify/ai.py"]
+            and p.name not in ("parse.py", "parsers.py")] == ["graph.py", "verify/ai.py"]
     judge = (src / "verify" / "ai.py").read_text(encoding="utf-8")
     assert judge.count("hit_hashes") == 1 and "run = pyrit_run(session, attack)" in judge
+    graph = (src / "graph.py").read_text(encoding="utf-8")
+    assert graph.count("hit_hashes") == 1 and '"pyrit_turns": ("ai", "pyrit", "pyrit_attack_v1"),' in graph
+    assert re.search(r'(?s)\ndef _runs\(.*?for h in r\["hit_hashes"\].*?\ndef _plants\(', graph), "the graph reads hit hashes outside _runs"
 
 
 def test_the_roadmap_and_the_threat_page_put_the_replay_client_after_m5_key_route() -> None:
@@ -6368,7 +6411,7 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
     M5-key-route K4 off planned_profiles with its file, and the replay client is not built."""
     from knight import approval
 
-    assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+    assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[0])
     for phrase in ("binds the engagement, run, lane, tool, profile, target, the hash of the filled argument list and "
@@ -6803,7 +6846,7 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since `callback`; the dated note keeps the twenty-five it counted.
-    assert len(corpus) == 26 and "pyrit" in corpus, corpus
+    assert len(corpus) == 29 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -7414,6 +7457,11 @@ HTTPS_ROWS = {
     "Knight's https clients check no revocation": [
         ("tests/test_mcp_call_tool.py", "test_the_context_never_loads_the_default_store"),
         ("tests/test_mcp_fuzz.py", "test_the_context_never_loads_the_default_store"),
+        ("tests/test_signin.py", "test_the_tool_builds_its_https_context_from_the_bundle_alone_with_the_checks_on"),
+    ],
+    "A sign-in's https handshake facts are not recorded": [
+        ("tests/test_signin.py",
+         "test_https_with_a_certificate_the_bundle_does_not_hold_ends_tls_failed_and_sends_no_credential"),
     ],
     "mcp-scan's https handshake facts are not recorded": [
         ("tests/test_agent_scan_image.py", "test_the_patched_client_checks_the_certificate_against_the_pinned_bundle_alone"),
@@ -7465,6 +7513,18 @@ def test_limitations_says_what_https_leaves_open() -> None:
     assert "subfolders included" in rows["The sign-in tool is not built, and its browser rule waits for it"]
     assert "excludes every IP address" in rows["On the lab network a tool trusts the lab authority beside the pinned bundle"]
     assert "agent-scan prints none" in rows["Knight's https clients check no revocation"]
+    # The revocation row names the sign-in tool and its one fault word,
+    # and the sign-in's facts row says what its record lacks. Failed before: signin was left out and no row existed.
+    assert "canary-plant, garak, pyrit, signin and" in rows["Knight's https clients check no revocation"]
+    assert "`tls_failed` in signin" in rows["Knight's https clients check no revocation"]
+    for phrase in ("`signin_v1`", "TLS version", "leaf hash", "the one word `tls_failed`", "ends `timeout`"):
+        assert phrase in rows["A sign-in's https handshake facts are not recorded"], phrase
+    # The read's unconfirmed point: a crash dump piped to a collector is not held to the tool's core
+    # limit of 0, and the row says it was not tested. Failed before: no row named the sign-in tool's core.
+    crash = rows["A crash of the sign-in tool can leave its password in a core a collector keeps"]
+    for phrase in ("`--ulimit core=0`", "`core_pattern`", "apport", "`PR_SET_DUMPABLE`", "Not tested",
+                   "one throwaway container that crashes itself"):
+        assert phrase in crash, phrase
     # The tool pages say the facts are on every record and agree across one run's records.
     assert "every record of one run names the same facts" in (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
     assert "or whose records name different facts" in mcp
@@ -7599,3 +7659,112 @@ def test_the_mcp_fuzz_client_names_itself_and_a_known_gaps_row_says_so() -> None
     for phrase in (f'`{{"name": "{name.group(1)}"', f"`User-Agent: {agent.group(1)}`", "three fresh definitions runs",
                    "Changing the name is the owner's call"):
         assert phrase in row, phrase
+
+
+def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
+    """M6 PR1 1.4: decision 0016 carries a dated note that invoke_atomic_v1 brings the atomic_runs family, read with the
+    parser alone, and the LIMITATIONS row on the injection suite names the parser and its family."""
+    from knight import parsers
+
+    assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
+    corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
+    assert len(corpus) == 29 and "atomic_runs" in corpus, corpus
+    notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
+    [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
+    for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
+                   "`families.atomic_records`", "`families.atomic_document`", "with the parser alone", "`parse.atomic_check`"):
+        assert phrase in note, phrase
+    limitations = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    assert "`invoke_atomic_v1` for the execution log Knight's own logger writes in the invoke-atomic image (`atomic_runs`)" in limitations
+
+
+def _active_constant(name: str) -> int:
+    """One whole-number constant of zap-active/active.py, read from its text, so no test imports the wrapper."""
+    text = (ROOT / "zap-active" / "active.py").read_text()
+    (value,) = re.findall(rf"^{name} = ([0-9_ *]+?)(?:  #.*)?$", text, re.MULTILINE)
+    product = 1
+    for factor in value.replace("_", "").split("*"):
+        product *= int(factor)
+    return product
+
+
+def test_the_api_scan_section_of_the_web_page_states_the_readers_caps():
+    # docs/tools/web.md states each cap the definition reader holds a file to, at its value in active.py,
+    # and the profile's own definition cap, so a cap moved in one place fails here.
+    page = (ROOT / "docs" / "tools" / "web.md").read_text()
+    section = page.split("**What runs on knight-net: the `api` profile.**", 1)[1].split("\n### ", 1)[0]
+    caps = {
+        "MAX_DEFINITION_BYTES": "At most {:,} bytes", "DEFINITION_DEPTH": "nesting at most {} deep",
+        "DEFINITION_TOKENS": "at most {:,} values", "REF_DEPTH": "a chain deeper than {}", "REF_NODES": "more than {:,} values looked at",
+        # The caps that skip are listed apart from those that refuse, with the body cap.
+        "MAX_OPERATIONS_READ": "operation past {} read", "MAX_OPERATIONS_BUILT": "operations past {} built",
+        "MAX_PARAMETERS": "more than {} parameters", "MAX_PROPERTIES": "properties past {} in one body object",
+        "BODY_DEPTH": "A body nests {} deep", "MAX_PATH_CHARS": "a path over {:,} characters", "GRAPHQL_TYPES": "more than {:,} types",
+        "GRAPHQL_FIELDS": "{:,} fields", "GRAPHQL_ARGUMENTS": "more than {} arguments", "MAX_BODY_VALUES": "a body past {:,} values in all",
+        # The body's work cap.
+        "MAX_BODY_WORK": "past {:,} steps of reading",
+    }
+    for name, words in caps.items():
+        assert words.format(_active_constant(name)) in section, (name, words)
+    refused, rest = section.split("- Refused: for GraphQL", 1)[1].split("- Ended and counted once:", 1)
+    ended, skipped = rest.split("- Skipped and counted:", 1)
+    assert "types" in refused and "fields" in refused and "refuses the whole file" in section and "skips what is past it" in section
+    # The built cap and GraphQL's read cap end the read and are counted once.
+    assert all(words in ended.split("\n", 1)[0] for words in ("built", "GraphQL operations past", "neither read nor counted"))
+    assert all(words in skipped.split("\n", 1)[0] for words in ("OpenAPI operation past", "parameters", "a path over", "a body past", "steps of reading", "arguments"))
+    assert _active_constant("DEFINITION_EVENTS") == _active_constant("DEFINITION_TOKENS")
+    profile = yaml.safe_load((ROOT / "profiles" / "web" / "zap.api.yaml").read_text())
+    assert profile["inputs"]["definition"]["max_bytes"] == _active_constant("MAX_DEFINITION_BYTES")
+    assert f"at most {_active_constant('MAX_DEFINITION_BYTES'):,} bytes |" in section
+
+
+def test_the_api_scan_row_says_what_it_leaves_out():
+    # One Known gaps row names what ZAP's API scan does not do, each tied to the code that holds it.
+    gap, effect, closed = _row_with(_gap_rows(), "ZAP's API scan reads no Swagger 2.0")
+    active = (ROOT / "zap-active" / "active.py").read_text()
+    assert "Swagger 2.0 is not read" in active and "Swagger 2.0 is not read" in effect
+    # No credential: the profile has no input that could carry one, and its argument templates name none.
+    profile = yaml.safe_load((ROOT / "profiles" / "web" / "zap.api.yaml").read_text())
+    assert set(profile["inputs"]) == {"scheme", "port", "scan_minutes", "definition", "methods", "values"}
+    assert not any(re.search(r"auth|token|cookie|header|credential", " ".join(argv), re.IGNORECASE)
+                   for argv in profile["argv_by_profile"].values())
+    assert "sends no credential" in effect
+    # Only a GET or HEAD finding is replayed; the rest stay candidates.
+    from knight import findings
+    assert findings.REPLAY_METHODS == ("GET", "HEAD") and ("zap", "api") in findings.REPLAY_ACTIVE_SOURCES
+    # The rule is by method, in the title too.
+    assert gap.endswith("verifies its `GET` and `HEAD` findings alone") and "a finding on any other method" in effect
+    for phrase in ("`GET` or `HEAD`", "stays a candidate", "`replay.active`", "every GraphQL finding"):
+        assert phrase in effect, phrase
+    assert closed
+
+
+def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed_record_holds() -> None:
+    """One row says the sign-in profile sends the user name, the password and the session in clear to the approved
+    address, and that holding a sign-in to the lab is the owner's open choice, and one says what the sealed run
+    record still holds: the hashes of the session and of the check body, and the chain entry the account id and the
+    key id alone. Failed before: no row said either."""
+    rows = _gap_rows()
+    # The row says a password goes in clear only where a signed step
+    # writes http, which the signing summary names, and that https checks the pinned bundle alone. Failed before: the
+    # row said the sign-in speaks http alone.
+    gap, effect, closed = _row_with(rows, "A sign-in step that writes http sends its test account's password in clear")
+    for phrase in ("`scheme: http`", "names none signs in over https", "user name", "the password", "the session",
+                   "in clear", "approved address", "practice lab", "reads before signing",
+                   "crosses the network unencrypted", "pinned bundle alone", "port or scheme"):
+        assert phrase in effect, phrase
+    assert "http alone" not in effect
+    assert "owner" in closed and "settled" in closed and "https is the default" in closed
+    gap, effect, closed = _row_with(rows, "A sign-in's sealed run record holds hashes")
+    for phrase in ("`session_sha256`", "`check_body_sha256`", "sealed run record", "offline", "account id", "key id",
+                   "never the session's hash"):
+        assert phrase in effect, phrase
+    assert "finding 3" in closed
+    # The chain's evidence and record hashes of a sign-in each cover a random nonce the sealed files
+    # alone keep. Failed before: the row said the chain offered no test while those two hashes did.
+    for phrase in ("SHA-256 of the call's evidence and of its run record", "nonce of 32 random bytes",
+                   "kept only in the sealed record and evidence", "sealed evidence"):
+        assert phrase in effect, phrase
+    assert "by design" in closed
+    for row in [r for r in rows if "A sign-in" in r[0]]:
+        assert ";" not in " ".join(row) and "\u2014" not in " ".join(row) and "\u2013" not in " ".join(row)

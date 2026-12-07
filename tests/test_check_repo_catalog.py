@@ -35,6 +35,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "zap-active").mkdir()
     (tmp_path / "osint").mkdir()
     (tmp_path / "replay").mkdir()
+    (tmp_path / "signin").mkdir()
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
     (tmp_path / "garak").mkdir()
@@ -44,6 +45,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "mcp-call").mkdir()
     (tmp_path / "agent-probe").mkdir()
     (tmp_path / "canary").mkdir()
+    (tmp_path / "invoke-atomic").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -498,6 +500,7 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
     assert tools["zap"]["wrapper"] == "zap/" and tools["zap"]["extra_builds"] == ["zap-active"]
     root = check.root
     shutil.copy(REPO / "zap" / "tool.lock", root / "zap" / "tool.lock")
+    shutil.copy(REPO / "nmap" / "Dockerfile", root / "nmap" / "Dockerfile")
     real = (REPO / "zap-active" / "Dockerfile").read_text()
     (root / "zap-active" / "Dockerfile").write_text(real)
 
@@ -513,10 +516,23 @@ def test_zap_active_base_must_equal_zaps_locked_base(check):
     assert f"FROM {locked}\n" in real
     # A base bumped in zap-active/Dockerfile alone, or in zap/tool.lock alone, fails: both FROM lines move together.
     other = locked.split("@")[0] + "@sha256:" + "0" * 64
-    (root / "zap-active" / "Dockerfile").write_text(real.replace(locked, other))
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {other}\n"))
     assert run() == [f"zap-active/Dockerfile: its base {other} is not {locked}, the base zap/tool.lock locks; zap's images move to a new base together"]
     (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked}\nFROM {locked}\n"))
-    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line, the base zap/tool.lock locks"]
+    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
+    # Since the API scan, the image takes two named stages before it: the PyYAML files of that same base,
+    # and the in-image wrapper built by the Go builder nmap/Dockerfile pins. A stage from any other image fails.
+    go = next(line for line in (REPO / "nmap" / "Dockerfile").read_text().splitlines() if line.startswith("FROM golang:")).split()[1]
+    assert f"FROM {locked} AS pyyaml\n" in real and f"FROM {go} AS wrapper\n" in real
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked} AS pyyaml\n", f"FROM {other} AS pyyaml\n"))
+    assert run() == [f"zap-active/Dockerfile: its stage pyyaml builds from {other}, which is neither the base zap/tool.lock locks nor the Go builder nmap/Dockerfile pins"]
+    elsewhere = go.split("@")[0] + "@sha256:" + "1" * 64
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {elsewhere} AS wrapper\n"))
+    assert run() == [f"zap-active/Dockerfile: its stage wrapper builds from {elsewhere}, which is neither the base zap/tool.lock locks nor the Go builder nmap/Dockerfile pins"]
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {go} AS wrapper\n", f"FROM {go}\n"))
+    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
+    (root / "zap-active" / "Dockerfile").write_text(real.replace(f"FROM {locked}\n", f"FROM {locked} AS final\n"))
+    assert run() == ["zap-active/Dockerfile: needs exactly one FROM line with no stage name, last, the base zap/tool.lock locks"]
     (root / "zap-active" / "Dockerfile").write_text(real)
     # The folder holds no lock of its own and no harden.py of its own: zap's lock and zap's harden.py are the ones.
     (root / "zap-active" / "tool.lock").write_text("{}")
@@ -1514,8 +1530,10 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
 # credential_delivery: stdin, decision 0043 item 11's fallback for a tool that does
 # not speak HTTP, is allowed on exactly two profiles of tools that do, mcp-fuzz's audience profile and mcp-call's token
 # profile, and refused on every other profile of an HTTP lane. Failed before 5.4: check_key_delivery
-# read no credential_delivery, so every edited profile below passed.
-STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml")
+# read no credential_delivery, so every edited profile below passed. A third is the sign-in profile, which
+# takes a lab test account's sealed password the same way.
+STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
+                      "profiles/web/signin.account.yaml")
 
 
 def _stdin_key(data):
@@ -1523,13 +1541,14 @@ def _stdin_key(data):
     data["reads_key_once"] = True
 
 
-def test_credential_delivery_stdin_is_allowed_on_exactly_the_two_named_profiles_and_refused_on_every_other_http_profile(check):
+def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_refused_on_every_other_http_profile(check):
     mod = check.mod
     assert mod.STDIN_KEY_PROFILES == STDIN_KEY_PROFILES
     assert mod.HTTP_LANES == ("ai", "mcp", "osint", "web")
     shipped = sorted(p.relative_to(check.root).as_posix() for p in (check.root / "profiles").glob("*/*.yaml"))
     http = [rel for rel in shipped if rel.split("/")[1] in mod.HTTP_LANES]
-    # Both named profiles ship, naming stdin delivery: the audience profile since M5-key-route K3, call_token since K4.
+    # The named profiles ship, naming stdin delivery: the audience profile since M5-key-route K3, call_token since K4
+    # and the sign-in profile
     assert len(http) >= 10 and set(http) & set(STDIN_KEY_PROFILES) == set(STDIN_KEY_PROFILES)
     assert _key_errors(check) == []
     words = "names credential_delivery, which among the profiles of a tool that speaks HTTP only {} may name (decision 0043, note of 2026-11-23)".format(
@@ -1543,13 +1562,18 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_two_named_profiles_
     for rel in [rel for rel in shipped if rel.startswith("profiles/scout/")]:
         _edit_profile(check, rel, _stdin_key)
     assert _key_errors(check) == []
-    # The two named profiles may, and a file that names another lane's lane inside a scout folder may not.
-    for rel, lane in ((STDIN_KEY_PROFILES[0], "mcp"), (STDIN_KEY_PROFILES[1], "mcp"), ("profiles/scout/hidden.yaml", "web")):
+    # The named profiles may, and a file that names another lane's lane inside a scout folder may not.
+    for rel, lane in ((STDIN_KEY_PROFILES[0], "mcp"), (STDIN_KEY_PROFILES[1], "mcp"), (STDIN_KEY_PROFILES[2], "web"),
+                      ("profiles/scout/hidden.yaml", "web")):
         (check.root / rel).write_text(yaml.safe_dump({"lane": lane, "credential_delivery": "stdin", "reads_key_once": True}))
         gitrepo.stage(check.root, rel)
     assert _key_errors(check) == [f"catalog: profiles/scout/hidden.yaml {words}"]
     # Another spelling of a named profile, or its name in another HTTP lane, is not on the list.
     for rel in ("profiles/web/mcp-fuzz.audience.yaml", "profiles/mcp/mcp-fuzz.audience.yml.yaml", "profiles/mcp/MCP-fuzz.audience.yaml"):
+        # The last spelling differs from a named profile by case alone. A disk that ignores case, as a Mac's, finds the
+        # named profile under it, so writing it would rewrite that profile (the macOS triage of main 04694f2e, row 8).
+        if rel == "profiles/mcp/MCP-fuzz.audience.yaml" and (check.root / rel).exists():
+            pytest.skip("this disk ignores case, so profiles/mcp/MCP-fuzz.audience.yaml names the profile mcp-fuzz.audience.yaml itself")
         (check.root / rel).write_text(yaml.safe_dump({"credential_delivery": "stdin", "reads_key_once": True}))
         gitrepo.stage(check.root, rel)
         assert f"catalog: {rel} {words}" in _key_errors(check), rel
@@ -1600,6 +1624,21 @@ def test_canary_plant_is_in_house_with_a_code_folder_and_its_profile_files_match
     gitrepo.stage(check.root, "profiles/ai/canary-plant.remove.yaml")
     assert ("catalog: canary-plant profile remove has no file profiles/ai/canary-plant.remove.yaml; add it, or remove the "
             "profile from the catalog") in check()
+
+
+# The signin tool enters the catalog as proposed, which the gate refuses, with its one profile,
+# account, reaching one port of the target and carrying credential_use, so a call that signs in never runs as an
+# automatic step. Failed before the fix: the catalog had no signin entry.
+def test_the_signin_entry_is_proposed_and_names_its_account_profile_one_port_and_credential_use(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["signin"]
+    assert entry["status"] == "proposed"
+    assert (entry["lanes"], entry["class"], entry["origin"], entry["code"]) == (["web"], "verify", "in_house", "signin/")
+    assert entry["profiles"] == {"account": "verify"}
+    assert entry["single_port"] == ["account"]
+    assert entry["profile_never_auto"] == {"account": ["credential_use"]}
+    assert "never_auto" not in entry
+    assert (REPO / "profiles" / "web" / "signin.account.yaml").is_file()
+    assert check() == []
 
 
 # The gate's decision D9 rule (policy/gate.rego d9_signed_only) holds exploit class web work to

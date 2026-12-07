@@ -23,7 +23,7 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   is hashed as the machine lock in the Knight home replaces it, when that
   holds a row for the folder's tool (supply.effective_lock), so the hash
   names the version installed on this machine. A folder whose image carries
-  the in-image wrapper (images.WRAPPED: nmap and naabu) hashes with the
+  the in-image wrapper (images.WRAPPED: nmap, naabu and zap-active) hashes with the
   wrapper/ tree under wrapper/, so a wrapper edit moves the hash of every
   call built from it and of every call whose resolver is the nmap image. A
   machine lock or install record Knight cannot trust is a BindingError

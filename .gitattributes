@@ -11,6 +11,8 @@ seccomp/** -text
 # The frozen copy of that bundle and its report goldens, recorded before call entries carried source_address and
 # attack_ids; it holds no Joust entry.
 tests/fixtures/demo-v1/** -text
+# The Atomic Red Team technique file is held to the SHA-256 invoke-atomic/tool.lock pins, so no checkout may change it.
+tests/fixtures/invoke-atomic/** -text
 # METRICS.md is compared byte for byte with what scripts/make_metrics.py writes, so no checkout may change its line endings.
 METRICS.md text eol=lf
 # scripts/make_metrics.py holds the golden's answer key digest to these bytes, so no checkout may change their line endings.

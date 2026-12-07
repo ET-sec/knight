@@ -26,6 +26,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, NamedTuple
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -3186,6 +3187,88 @@ def callback_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+# --- The sign-in tool (signin/signin.py, the replay tool's sign-in mode at first) and its parser -------------
+# The sign-in tool prints one line: two statuses, the SHA-256 of the session and of the check reply's body, that body's
+# length, one word of a closed list and last the run's nonce, 32 random bytes in lower-case hexadecimal. The parser
+# keeps that line as it is, after checking every value and that the values agree with each other, so no header, body
+# or secret a target sent can ride in a record. Its records go to their own field, signins, which the run loop routes
+# (run.ROUTED_FIELDS), so the sealed run record keeps the nonce and the audit chain holds no byte of it. The nonce makes
+# the line, the call's evidence, and so its SHA-256 in the chain, one no guess at the session can rebuild.
+SIGNIN = "signin output"
+SIGNIN_KEYS = ("signin_status", "check_status", "session_sha256", "check_body_sha256", "check_body_bytes", "error",
+               "nonce")
+SIGNIN_NONCE = re.compile(r"[0-9a-f]{64}")  # signin.py NONCE_BYTES, 32, in lower-case hexadecimal
+# signin.py SIGNIN_ERRORS, in its order; that file's comment says what each word means.
+SIGNIN_ERRORS = ("bad_argument", "proxy_refused", "bad_frame", "refused", "tls_failed", "timeout", "bad_reply",
+                 "reply_too_large", "redirect", "check_refused", "no_session", "second_cookie", "bad_session", "fault")
+SIGNIN_BEFORE = ("bad_argument", "proxy_refused", "bad_frame")  # ended before any connection
+SIGNIN_SESSION_ERRORS = ("no_session", "second_cookie", "bad_session")  # a sign-in reply read whole that gave no session
+SIGNIN_BODY_MAX = 1024 * 1024  # signin.py MAX_REPLY: no body the tool reads is longer
+
+
+def signin_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object the sign-in tool prints, its seven keys kept in the tool's order.
+
+    The output must be exactly one object and one final line feed, holding exactly SIGNIN_KEYS in order: signin_status,
+    check_status, session_sha256, check_body_sha256, check_body_bytes, error and nonce, the nonce last. Each status is a
+    whole number from 100 to 599 or null, each hash 64 lowercase hexadecimal characters or null, the byte count a whole
+    number from 0 to SIGNIN_BODY_MAX or null, the error a word of SIGNIN_ERRORS or null, and the nonce, never null, a
+    full match of 64 lowercase hexadecimal characters, kept in the record. The values must agree: a
+    body hash comes with its byte count and a check status, a check with a session, a session with a 2xx sign-in, no
+    error only with a 2xx check read whole, a refusal before any connection with nothing else, a session word with a
+    sign-in status and no session, a redirect with a 3xx, and check_refused with a check outside 2xx and 3xx. Anything else refuses the whole output, and a refusal
+    names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{SIGNIN} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{SIGNIN} starts with a byte order mark")
+    text = utf8(data, SIGNIN)
+    if not text.endswith("\n"):
+        raise ParseError(f"{SIGNIN} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{SIGNIN} is not one line, or starts or ends with white space")
+    line = loads(raw, SIGNIN, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{SIGNIN} is not an object")
+    if tuple(line) != SIGNIN_KEYS:
+        raise ParseError(f"{SIGNIN} does not hold exactly the keys the tool writes, in its order")
+    at = f"{SIGNIN}:"
+    signin = _fuzz_int(line["signin_status"], 100, 599, True, f"{at} signin_status")
+    check = _fuzz_int(line["check_status"], 100, 599, True, f"{at} check_status")
+    session = _fuzz_hash(line["session_sha256"], True, f"{at} session_sha256")
+    body = _fuzz_hash(line["check_body_sha256"], True, f"{at} check_body_sha256")
+    size = _fuzz_int(line["check_body_bytes"], 0, SIGNIN_BODY_MAX, True, f"{at} check_body_bytes")
+    error = _fuzz_word(line["error"], SIGNIN_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not SIGNIN_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    if (body is None) != (size is None):
+        raise ParseError(f"{at} check_body_sha256 does not agree with check_body_bytes")
+    if body is not None and check is None:
+        raise ParseError(f"{at} check_body_sha256 does not agree with check_status")
+    if check is not None and session is None:
+        raise ParseError(f"{at} check_status does not agree with session_sha256")
+    if session is not None and (signin is None or not 200 <= signin <= 299):
+        raise ParseError(f"{at} session_sha256 does not agree with signin_status")
+    if error is None and body is None:
+        raise ParseError(f"{at} error does not agree with check_body_sha256")
+    if error is None and (check is None or not 200 <= check <= 299):
+        raise ParseError(f"{at} error does not agree with check_status")
+    if error == "check_refused" and (check is None or 200 <= check <= 399):
+        raise ParseError(f"{at} error does not agree with check_status")
+    if error in SIGNIN_BEFORE and any(v is not None for v in (signin, check, session, body, size)):
+        raise ParseError(f"{at} error does not agree with the other keys")
+    if error in SIGNIN_SESSION_ERRORS and (signin is None or session is not None):
+        raise ParseError(f"{at} error does not agree with signin_status and session_sha256")
+    if error == "redirect" and not ((signin is not None and 300 <= signin <= 399 and session is None)
+                                    or (check is not None and 300 <= check <= 399)):
+        raise ParseError(f"{at} error does not agree with signin_status and check_status")
+    return [{"signin_status": signin, "check_status": check, "session_sha256": session, "check_body_sha256": body,
+             "check_body_bytes": size, "error": error, "nonce": nonce}]
+
+
 # --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
 # AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
 # known by, each with its role, its markers and its version key, from Knight's own table of platforms.
@@ -3799,6 +3882,126 @@ def pyrit_check(records: list[dict[str, Any]], objective: Any, bound: Any, attac
         raise ParseError(f"{PYRIT}: more conversations than the call's profile allows")
 
 
+
+# --- Knight's execution logger in the invoke-atomic image (invoke-atomic/Knight-ExecutionLogger.psm1) and its parser --
+# The logger writes one JSON line for one Atomic Red Team test run, from fixed fields, and run.ps1 makes the log file
+# new and empty before it reaches a host. So a log holds one row, or none when the test did not get as far as the
+# logger: the module skipped it, the session dropped, or the container was stopped. No row is not "did not run": the
+# command may have run on the host. The exit code and the process id are the host's word,
+# kept as whole numbers; nothing else in a row came from the host. A compromised image could still write anything, so
+# the line is read as strictly as canary_plant_v1 reads its tool's: exactly the logger's keys in its order, each of its
+# type and shape, and a refusal that names a key and never a value.
+INVOKE_ATOMIC = "invoke-atomic execution log"
+INVOKE_ATOMIC_FORMAT = "knight-atomic-log/1"
+# The logger's keys, in the order it writes them.
+INVOKE_ATOMIC_KEYS_IN = ("format", "technique", "guid", "started", "stopped", "exit_code", "process_id")
+# Every key an invoke-atomic record holds, in the registry's order.
+INVOKE_ATOMIC_KEYS = ("technique", "guid", "started", "stopped", "exit_code", "process_id", "log_sha256", "basis")
+ATOMIC_TECHNIQUE = re.compile(r"T[0-9]{4}(?:\.[0-9]{3})?")
+ATOMIC_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+ATOMIC_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+# The logger keeps a code the host returned only as a 32 bit whole number (ConvertTo-WholeOrNull).
+ATOMIC_INT_MIN, ATOMIC_INT_MAX = -(2**31), 2**31 - 1
+# A row is one short line: its fixed keys, a technique, a guid, two times and two numbers fit well under this.
+ATOMIC_MAX_INPUT = 1024
+
+
+def _atomic_time(value: Any, key: str) -> str:
+    if type(value) is not str or not ATOMIC_TIME.fullmatch(value):
+        raise ParseError(f"{INVOKE_ATOMIC}: {key} is not a UTC time of the logger's form")
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise ParseError(f"{INVOKE_ATOMIC}: {key} is not a UTC time of the logger's form") from exc
+    return value
+
+
+def _atomic_whole(value: Any, key: str, least: int) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not least <= value <= ATOMIC_INT_MAX:
+        raise ParseError(f"{INVOKE_ATOMIC}: {key} is not a whole number in the logger's range, or null")
+    return value
+
+
+def invoke_atomic_v1(data: bytes) -> list[dict[str, Any]]:
+    """The record of the one row Knight's execution logger writes for an Atomic Red Team test run, or none for an empty
+    log: the technique, the test guid, the start and stop times in UTC, the exit code and process id the host returned
+    (each a whole number or None), and the log's SHA-256.
+
+    An empty log is no record: the logger never wrote, which says nothing about whether the command ran on the host.
+    Anything else must be exactly one object and one final line feed, holding exactly the logger's keys in its order:
+    another format, a technique or guid off its shape, a time that is not a real UTC time of the logger's form, a
+    number written as a float, a bool or out of its range, a key repeated, added or missing, a
+    second row or a byte order mark refuses the whole log. A refusal names a key, never a value. The times are the
+    container's clock as the logger read it, so no order between them is assumed.
+    """
+    if not data:
+        return []
+    if len(data) > ATOMIC_MAX_INPUT:
+        raise ParseError(f"{INVOKE_ATOMIC} is larger than {ATOMIC_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{INVOKE_ATOMIC} starts with a byte order mark")
+    text = utf8(data, INVOKE_ATOMIC)
+    if not text.endswith("\n"):
+        raise ParseError(f"{INVOKE_ATOMIC} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{INVOKE_ATOMIC} is not one row, or a row starts or ends with white space")
+    row = loads(raw, INVOKE_ATOMIC, unique_keys=True)
+    if type(row) is not dict:
+        raise ParseError(f"{INVOKE_ATOMIC} is not an object")
+    if tuple(row) != INVOKE_ATOMIC_KEYS_IN:
+        raise ParseError(f"{INVOKE_ATOMIC} does not hold exactly the keys the logger writes, in its order")
+    if type(row["format"]) is not str or row["format"] != INVOKE_ATOMIC_FORMAT:
+        raise ParseError(f"{INVOKE_ATOMIC}: format is not {INVOKE_ATOMIC_FORMAT}")
+    if type(row["technique"]) is not str or not ATOMIC_TECHNIQUE.fullmatch(row["technique"]):
+        raise ParseError(f"{INVOKE_ATOMIC}: technique is not an ATT&CK technique id")
+    if type(row["guid"]) is not str or not ATOMIC_GUID.fullmatch(row["guid"]):
+        raise ParseError(f"{INVOKE_ATOMIC}: guid is not a lowercase test guid")
+    # Two reads of the container's wall clock, kept as it gave them: a clock stepped back between them (a time sync, a
+    # local time shift) is no sign of a forged row, so no order is assumed.
+    started = _atomic_time(row["started"], "started")
+    stopped = _atomic_time(row["stopped"], "stopped")
+    return [{
+        "technique": row["technique"],
+        "guid": row["guid"],
+        "started": started,
+        "stopped": stopped,
+        "exit_code": _atomic_whole(row["exit_code"], "exit_code", ATOMIC_INT_MIN),
+        # The logger keeps any 32-bit whole number the host returned for either, a negative one too.
+        "process_id": _atomic_whole(row["process_id"], "process_id", ATOMIC_INT_MIN),
+        "log_sha256": hashlib.sha256(data).hexdigest(),
+        "basis": {"exit_code": "reported"},
+    }]
+
+
+# The slots the invoke-atomic profile fills from the signed scope and the profile's pinned allowlist: the
+# technique and the test guid the call asked for. atomic_check holds the log's row to them.
+ATOMIC_TECHNIQUE_SLOT = "atomic.technique"
+ATOMIC_GUID_SLOT = "atomic.guid"
+
+
+def atomic_check(records: list[dict[str, Any]], technique: Any, guid: Any) -> None:
+    """Refuse an invoke-atomic log whose row is not the one run the call asked for, ended with exit code 0, as the
+    parser's: no row, more than one, another technique or test guid, or an exit code that is not 0.
+
+    The run loop calls this after invoke_atomic_v1, on a container that exited 0, which run.ps1 does only for exactly
+    one row of its own test with exit code 0. That check runs in the image, which a compromised image controls, so the
+    harness checks it again against the call's own slots; a call that names neither is refused too, as pyrit_check
+    refuses a call that names no objective. The words quote nothing.
+    """
+    if not isinstance(technique, str) or not isinstance(guid, str) or not technique or not guid:
+        raise ParseError(f"{INVOKE_ATOMIC}: the call names no test")
+    if len(records) != 1:
+        raise ParseError(f"{INVOKE_ATOMIC}: the log does not hold exactly one row")
+    [record] = records
+    if record.get("technique") != technique or record.get("guid") != guid:
+        raise ParseError(f"{INVOKE_ATOMIC}: the row is not the test the call named")
+    exit_code = record.get("exit_code")
+    if type(exit_code) is not int or exit_code != 0:
+        raise ParseError(f"{INVOKE_ATOMIC}: the row's exit code is not 0")
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -3818,6 +4021,8 @@ PARSERS = {
     "callback_v1": callback_v1,
     "canary_plant_v1": canary_plant_v1,
     "pyrit_attack_v1": pyrit_attack_v1,
+    "invoke_atomic_v1": invoke_atomic_v1,
+    "signin_v1": signin_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -3831,7 +4036,10 @@ PARSERS = {
 # found, and platforms hold the agent platforms the agent probe identified, with no text of any reply.
 # canary_documents hold what Knight's own canary-plant tool planted or removed: an op, a status word, the harness's
 # document id and a marker's SHA-256, never a marker. pyrit_turns hold PyRIT's exported conversations: the attack,
-# PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply.
+# PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply. atomic_runs hold the
+# one row Knight's execution logger wrote for an Atomic Red Team test run: technique, guid, times, the host's exit code
+# and process id as whole numbers, and the log's hash, never the command, its output or the host's name.
+# signins hold what the sign-in tool got back, two statuses, two hashes, a length and a word.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -3851,6 +4059,8 @@ RECORD_FIELD = {
     "callback_v1": "callbacks",
     "canary_plant_v1": "canary_documents",
     "pyrit_attack_v1": "pyrit_turns",
+    "invoke_atomic_v1": "atomic_runs",
+    "signin_v1": "signins",
 }
 
 

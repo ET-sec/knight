@@ -1482,14 +1482,22 @@ def uses_of(tree: ast.AST, name: str) -> list[ast.AST]:
             or isinstance(node, ast.alias) and name in (node.name, node.asname)]
 
 
-def test_report_lint_is_the_only_caller_of_evidence_bytes_in_src_knight():
-    # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear, and report lint's
-    # rule 10 is its one caller. A second caller is a second place hostile output is read: it fails here first.
+def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_src_knight():
+    # Reader.evidence_bytes is the one place a tool call's evidence is handed back in the clear. Report lint's rule 10
+    # is one caller, and the quarantined reader (reader.py), which decodes a PyRIT call's report frame for the
+    # local model, is the other. A third caller is a third place hostile output is read: it fails here first.
     files = shipped_python()
     assert "src/knight/records.py" in files and len(files) > 50
-    # No shipped file but records.py and report.py spells the method's name, in code, a comment or a string.
+    # No shipped file but records.py, report.py and reader.py spells the method's name, in code, a comment or a string.
     named = {path for path, text in files.items() if USE.search(text)}
-    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py"}, sorted(named)
+    assert "src/knight/records.py" in named and named <= {"src/knight/records.py", "src/knight/report.py", "src/knight/reader.py"}, sorted(named)
+    # reader.py calls it once, in the one function that opens a call's evidence, which the read alone calls, and holds
+    # no string of the name for a getattr to take it by.
+    reader_tree = ast.parse(files["src/knight/reader.py"])
+    reader_functions = [node for node in ast.walk(reader_tree) if isinstance(node, ast.FunctionDef)]
+    assert [f.name for f in reader_functions if uses_of(f, "evidence_bytes")] == ["_replies"] and len(uses_of(reader_tree, "evidence_bytes")) == 1
+    assert [f.name for f in reader_functions if uses_of(f, "_replies")] == ["read"] and len(uses_of(reader_tree, "_replies")) == 1
+    assert not [node for node in ast.walk(reader_tree) if isinstance(node, ast.Constant) and node.value == "evidence_bytes"]
     # records.py defines it once, as a method of Reader, and no code there reads the name: no call and no second name
     # for it, so evidence_digest and every other reader stay as they were.
     tree = ast.parse(files["src/knight/records.py"])

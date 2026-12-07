@@ -34,7 +34,9 @@ any server the definition names). Protected mode does not stop them. A
 baseline needs the spider, the passive scanner and what they depend on, and
 nothing else; the active image adds the released active scan rules and the
 one add-on they declare that the baseline lacks, oast, held inert by the
-active image's wrapper, and nothing else.
+active image's wrapper, and nothing else. The active image also keeps one
+program the baseline does not: Knight's in-image wrapper at ACTIVE_WRAPPER,
+which ZAP's API scan runs under, at that one path alone.
 """
 
 from __future__ import annotations
@@ -140,8 +142,14 @@ SKIP = ("/proc", "/sys", "/dev", "/tmp", "/usr/share")
 # program) and this script. Shared libraries and Python's own modules stay; every other file that is a program
 # (machine code or a script with an interpreter line) is removed, wherever it sits: systemd helpers, GnuPG's
 # dirmngr, package scripts.
+# The in-image wrapper (wrapper/), which Knight starts as process 1 of a call whose profile declares output, at the one
+# path src/knight/container.py WRAPPER names in every wrapped image. ZAP's API scan runs under it,
+# so the active image allows a program at this path and nowhere else, a regular file and not a link; the
+# baseline image allows none. Any other program either image gains still fails its check.
+ACTIVE_WRAPPER = "/usr/local/bin/knight-wrapper"
 ALLOWED_PROGRAMS = {
-    mode: re.compile(rf"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/({mode}|harden)\.py)$")
+    mode: re.compile(rf"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/({mode}|harden)\.py"
+                     + (f"|{re.escape(ACTIVE_WRAPPER)}" if mode == "active" else "") + ")$")
     for mode in MODES
 }
 KEEP_TREES = ("/usr/lib/python3", "/usr/lib/python3.11/")
@@ -260,9 +268,14 @@ def bin_dirs() -> list[str]:
     return out
 
 
-def extra_executables(dirs: list[str] | None = None) -> list[str]:
-    """Everything in the command folders that is not on ALLOWED_BIN, sorted."""
-    return sorted(os.path.join(d, f) for d in (bin_dirs() if dirs is None else dirs) for f in os.listdir(d) if f not in ALLOWED_BIN)
+def extra_executables(dirs: list[str] | None = None, mode: str = "baseline") -> list[str]:
+    """Everything in the command folders that is not on ALLOWED_BIN, sorted; in the active mode, the wrapper at
+    ACTIVE_WRAPPER is let through too when it is a regular file and not a link."""
+    def wrapper(path: str) -> bool:
+        return mode == "active" and path == ACTIVE_WRAPPER and os.path.isfile(path) and not os.path.islink(path)
+
+    return sorted(p for d in (bin_dirs() if dirs is None else dirs) for f in os.listdir(d)
+                  if f not in ALLOWED_BIN and not wrapper(p := os.path.join(d, f)))
 
 
 def is_program(path: str) -> bool:
@@ -313,7 +326,7 @@ def strip(mode: str = "baseline") -> None:
     for f in os.listdir(PLUGINS):
         if f.endswith(".zap") and f not in addons:
             os.remove(os.path.join(PLUGINS, f))
-    for p in extra_executables():
+    for p in extra_executables(mode=mode):
         if os.path.isdir(p) and not os.path.islink(p):
             shutil.rmtree(p)
         else:
@@ -360,7 +373,7 @@ def check(mode: str = "baseline") -> list[str]:
     problems += dependency_problems()
     missing = sorted(set(addons) - set(os.listdir(PLUGINS)))
     problems += [f"pinned add-on {f} is missing" for f in missing]
-    problems += [f"{p} is not on the allow list of executables" for p in extra_executables()]
+    problems += [f"{p} is not on the allow list of executables" for p in extra_executables(mode=mode)]
     problems += [f"{p} is still in the image" for p in walk() if forbidden(p)]
     problems += [f"{p} is a program outside the allow list" for p in stray_programs(mode=mode)]
     problems += [f"{t} is still in the image" for t in REMOVE_TREES + REMOVE_FILES if os.path.lexists(t)]

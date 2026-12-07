@@ -36,7 +36,7 @@ def home(tmp_path, monkeypatch, real_opa_path):
     return home
 
 
-def script(version="1.22.0", log=None):
+def script(version="1.23.0", log=None):
     """A stand-in binary: it answers `version` as OPA does, and with `log` notes each run in that file."""
     note = f"echo run >> '{log}'\n" if log else ""
     return f"#!/bin/sh\n{note}if [ \"$1\" = version ]; then echo 'Version: {version}'; echo 'Go Version: go1.25'; fi\n".encode()
@@ -94,7 +94,7 @@ def test_a_binary_that_reports_another_version_is_refused(home, monkeypatch):
     data = script(version="1.20.0")
     pin(monkeypatch, data)
     installed(home, data)
-    with pytest.raises(opa.OpaError, match="Version: 1.22.0"):
+    with pytest.raises(opa.OpaError, match="Version: 1.23.0"):
         opa.verified()
 
 
@@ -269,7 +269,7 @@ def test_every_version_run_has_an_empty_environment_and_a_timeout(home, monkeypa
 
     def run(argv, **kwargs):
         seen.append(kwargs)
-        return subprocess.CompletedProcess(argv, 0, "Version: 1.22.0\n", "")
+        return subprocess.CompletedProcess(argv, 0, "Version: 1.23.0\n", "")
 
     monkeypatch.setattr(opa.subprocess, "run", run)
     opa.verified()
@@ -321,7 +321,7 @@ def test_install_replaces_an_older_install(home, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize(("data", "pinned", "why"), [
     (script(), b"the real release", "SHA-256"),
-    (script(version="1.20.0"), None, "Version: 1.22.0"),
+    (script(version="1.20.0"), None, "Version: 1.23.0"),
 ])
 def test_install_refuses_a_binary_that_fails_the_hash_or_the_version(home, monkeypatch, tmp_path, data, pinned, why):
     pin(monkeypatch, pinned if pinned is not None else data)
@@ -382,7 +382,7 @@ def test_the_download_verifies_tls_and_has_a_timeout(monkeypatch):
         return Reply()
 
     monkeypatch.setattr(opa.urllib.request, "urlopen", urlopen)
-    assert opa._fetch("https://github.com/open-policy-agent/opa/releases/download/v1.22.0/opa_linux_amd64") == b"bytes"
+    assert opa._fetch("https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_amd64") == b"bytes"
     assert seen["timeout"] and seen["timeout"] > 0
     assert seen["context"].verify_mode == opa.ssl.CERT_REQUIRED and seen["context"].check_hostname is True
 

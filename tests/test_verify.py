@@ -224,8 +224,10 @@ def active_finding(plugin=40018, evidence=LAB_EVIDENCE, param="q", **kw):
 
 def test_an_active_finding_with_a_row_is_replayable_and_one_without_is_not():
     # ZAP's active scan is a source of its own, judged by its own section of the table: rule 40018 has a row there.
-    assert web.SOURCES == {("zap", "baseline"): "zap_baseline", ("zap", "active"): "zap_active"}
-    assert set(web.table().rows) == set(web.SOURCES)
+    # ZAP's API scan is judged by the active section's rows, which the table keeps once, under zap/active.
+    assert web.SOURCES == {("zap", "baseline"): "zap_baseline", ("zap", "active"): "zap_active", ("zap", "api"): "zap_active"}
+    assert web.JUDGED_AS == {("zap", "api"): ("zap", "active")}
+    assert set(web.table().rows) == set(web.SOURCES) - set(web.JUDGED_AS)
     assert set(web.table().rows[("zap", "active")]) == ACTIVE_ROWS
     assert web.replayable(active_finding()) is None
     # A rule the active section does not list says why in the words a baseline rule with no row says it.

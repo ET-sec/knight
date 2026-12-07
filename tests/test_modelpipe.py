@@ -504,6 +504,39 @@ def test_the_harness_reads_a_fixed_header_and_never_decodes_a_body_itself(home, 
     assert modelpipe.REQUEST_PARSER.name not in parsers.REGISTRY and modelpipe.REQUEST_PARSER.function is modelpipe.decode_request
 
 
+# Prints, as JSON, the names of the modules a fresh interpreter holds once it has imported the module argv[1] names.
+LOADED = "import importlib,json,sys;importlib.import_module(sys.argv[1]);print(json.dumps(sorted(sys.modules)))"
+
+
+def loaded_by(module: str, tmp_path: Path) -> set[str]:
+    done = subprocess.run([sys.executable, "-c", LOADED, module], capture_output=True, text=True, timeout=120, check=True,
+                          env=childenv.child_env(tmp_path / "home"), cwd=tmp_path)
+    return set(json.loads(done.stdout))
+
+
+def test_the_sandbox_child_that_decodes_a_request_imports_only_knight_parse_never_ctypes(tmp_path):
+    # The macOS triage of main 04694f2e, row 1: the parser sandbox's child imports the module that holds the parser
+    # it runs (sandbox.spec). That was all of knight.modelpipe, which pulls in ctypes through daemons and confine, and
+    # ctypes asks for os.uname, which the macOS sandbox profile denies, so the child answered denied and every model
+    # pipe request was refused. The decode lives in a module whose imports are knight.parse's alone.
+    module = modelpipe.REQUEST_PARSER.function.__module__
+    held = loaded_by(module, tmp_path)
+    assert "ctypes" not in held
+    assert sandbox_spec_module(module) and module != "knight.modelpipe"
+    knight_held = {name for name in held if name == "knight" or name.startswith("knight.")}
+    assert knight_held - {module} <= {name for name in loaded_by("knight.parse", tmp_path) if name == "knight" or name.startswith("knight.")}
+    # The decode holds every message to the bounds the shim holds a request to before it writes a frame.
+    decode = sys.modules[module]
+    assert (decode.ROLES, decode.MAX_MESSAGES, decode.MAX_CONTENT) == (modelshim.ROLES, modelshim.MAX_MESSAGES, modelshim.MAX_CONTENT)
+
+
+def sandbox_spec_module(module: str) -> bool:
+    """Whether the parser sandbox would start its child on `module`, as sandbox.spec names it."""
+    from knight import sandbox
+
+    return sandbox.spec(modelpipe.REQUEST_PARSER) == f"{module}:decode_request"
+
+
 HOSTILE_BODIES = {
     "not UTF-8": b'{"messages": [{"role": "user", "content": "\xff"}]}',
     "a NUL": b'{"messages": [{"role": "user", "content": "a\x00b"}]}',

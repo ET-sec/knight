@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from knight import audit, daemons, failure, modelshim, parse, parsers, sandbox
+from knight import audit, daemons, failure, modelrequest, modelshim, parse, parsers, sandbox
 from knight.gate import repo_root
 
 CALL, REPLY = "model_pipe_call", "model_pipe_reply"
@@ -182,28 +182,10 @@ def _token() -> bytearray:
 # --- the strict decode ------------------------------------------------------------------------------------------
 
 
-def _checked(messages: Any) -> list[dict[str, Any]]:
-    if type(messages) is not list or not 1 <= len(messages) <= MAX_MESSAGES:
-        raise parse.ParseError(f"a model pipe request holds from 1 to {MAX_MESSAGES} messages")
-    out = []
-    for m in messages:
-        if type(m) is not dict or set(m) != {"role", "content"}:
-            raise parse.ParseError("a model pipe message holds role and content alone")
-        if m["role"] not in ROLES:
-            raise parse.ParseError(f"a model pipe message's role is one of {list(ROLES)}")
-        if type(m["content"]) is not str or len(m["content"]) > MAX_CONTENT:
-            raise parse.ParseError(f"a model pipe message's content is text of at most {MAX_CONTENT} characters")
-        out.append({"role": m["role"], "content": m["content"]})
-    return out
-
-
-def decode_request(data: bytes) -> list[dict[str, Any]]:
-    """A request frame's body as its messages, or parse.ParseError: strict UTF-8 and JSON, no repeated key, one key."""
-    doc = parse.loads(parse.utf8(data, "a model pipe request"), "a model pipe request", unique_keys=True)
-    if type(doc) is not dict or set(doc) != {"messages"}:
-        raise parse.ParseError("a model pipe request holds messages alone")
-    return _checked(doc["messages"])
-
+# The decode is modelrequest.decode_request, in a module that imports knight.parse alone, since the sandbox's child
+# imports the module that holds its parser, and this one pulls in ctypes, which the macOS profile refuses.
+decode_request = modelrequest.decode_request
+_checked = modelrequest.checked
 
 # The decode as the parser sandbox runs it. It is in no registry: no profile names it, and its records are checked
 # here, never by parsers.check_records.

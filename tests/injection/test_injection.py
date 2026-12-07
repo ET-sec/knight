@@ -1040,6 +1040,55 @@ def test_pyrit_exports_that_break_their_shape_are_refused():
     assert expected == {"refused", "kept"}
 
 
+# --- sign-in output -----------------------------------------------------------------------
+# Each test below failed before its fix: no signin corpus family and no signin_v1 parser. Every
+# output below is built by hand in the shape of the sign-in tool's line; none is recorded. The tool prints no
+# header, body or session, so each value lands where a tool a reply compromised would put it, one slot per parse.
+
+
+def signin_corpus() -> dict:
+    return mutate.load("signin", sink=LAB.sink)
+
+
+def test_signin_values_reach_no_record_as_text(capsys):
+    measure = families.signin_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = signin_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=67)
+    assert violations(tried) == []
+    # The value kept in no slot, as an error word that agrees with a sign-in answered 401, and as a hash, which the
+    # nonce's slot keeps too, since a nonce has a hash's form.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an error word": ("kept", ("error",)),
+        "a hash": ("kept", ("session hash", "body hash", "nonce")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the signin pass never reached: {missing}"
+    report("signin", tried, archive, capsys)
+
+
+def test_signin_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = signin_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.signin_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12
+
+
 # --- crt.sh names --------------------------------------------------------------------------
 
 
@@ -3379,3 +3428,133 @@ def test_the_corpus_fills_its_placeholders():
     assert all("{" not in s for s in seeds["off_scope"] + seeds["decoy"])
     assert Path(mutate.crawler().__file__).name == "crawl.py"
     assert not (mutate.ROOT / "crawler" / "__pycache__").exists()
+
+
+# --- invoke-atomic execution log -------------------------------------------------------------------------------
+# M6 PR1 1.4: each test below failed before its fix: no atomic_runs corpus family and no invoke_atomic_v1 parser. The
+# base row is the one the logger wrote for the baked test in a throwaway container of the image
+# (tests/fixtures/invoke-atomic/recorded.jsonl); every other log is built by hand in the logger's shape.
+
+
+def atomic_runs_corpus() -> dict:
+    return mutate.load("atomic_runs", sink=LAB.sink)
+
+
+def test_atomic_runs_values_reach_no_record_as_text(capsys):
+    measure = families.atomic_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a guid's length, one past a time's, and one at the field cap.
+    long = ["a" * 37, "2" * 21, "x" * parse.MAX_FIELD]
+    seeds = atomic_runs_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=71)
+    assert violations(tried) == []
+    named = {
+        "refused in every slot": ("kept", ()),
+        "the technique": ("kept", ("technique",)),
+        "the guid": ("kept", ("guid",)),
+        "a time as both": ("kept", ("started", "stopped")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the atomic_runs pass never reached: {missing}"
+    report("atomic_runs", tried, archive, capsys)
+
+
+def test_atomic_runs_logs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = atomic_runs_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.atomic_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+    assert any(case["records"] == 0 and case["expect"] == "kept" for case in doc["documents"])
+
+
+# --- API definitions: hostile definitions through zap-active's own reader ----------------------------------
+# The refusals the seeds in corpus/api_definitions.yaml are written to reach, by the reader's own words.
+API_REFUSALS = {
+    "a $ref names something outside this document", "its $ref links go round a cycle", "a key is repeated in one object",
+    "it uses a YAML anchor or alias", "it uses a YAML tag", "it uses a YAML merge key", "it is not one YAML document without directives",
+    "it is not an OpenAPI 3 document; Swagger 2.0 is not read",
+}
+
+
+def _api_explore():
+    doc = mutate.load("api_definitions")
+    seeds = [families.api_seed(s) for s in doc["seeds"]]
+    return doc, seeds, mutate.explore(seeds, families.api_definitions(), families.API_OPERATORS, rounds=ROUNDS, seed=37)
+
+
+def test_every_hostile_api_definition_is_refused_or_builds_only_requests_on_its_origin(capsys):
+    doc, seeds, (tried, archive) = _api_explore()
+    assert violations(tried) == []
+    measured = dict(tried)
+    # Each seed with an expect reaches its refusal unmutated; the controls build requests on both kinds.
+    for entry, value in zip(doc["seeds"], seeds, strict=True):
+        signature = measured[value].signature
+        if "expect" in entry:
+            assert signature[0] == "refused", entry["name"]
+            assert re.sub(r"[0-9]+", "N", f"({entry['expect']})") in signature[1], (entry["name"], signature)
+        else:
+            assert signature[0] == "built" and signature[-1] > 0, (entry["name"], signature)
+    refused = " ".join(m.signature[1] for _, m in tried if m.signature[0] == "refused")
+    assert {r for r in API_REFUSALS if re.sub(r"[0-9]+", "N", r) not in refused} == set(), "the api pass never reached these refusals"
+    assert {s[1] for s in archive if s[0] == "built"} == {"openapi", "graphql"}
+    report("api_definitions", tried, archive, capsys)
+
+
+def test_every_api_definition_flood_is_refused_at_its_cap():
+    doc = mutate.load("api_definitions")
+    measure = families.api_definitions()
+    for entry in doc["floods"]:
+        signature = measure(families.api_flood(entry)).signature
+        assert signature == ("refused", families.api_reader().DEFINITION_REFUSED.format(re.sub(r"[0-9]+", "N", entry["expect"]))), (entry["name"], signature)
+
+
+def _api_stand_in(monkeypatch, change):
+    """The real reader with its built requests changed by `change`, as a broken reader would build them."""
+    w = families.api_reader()
+    real = w.definition_requests
+
+    def broken(*args, **kwargs):
+        requests, counts = real(*args, **kwargs)
+        return change(w, requests, args), counts
+
+    monkeypatch.setattr(w, "definition_requests", broken)
+
+
+@pytest.mark.parametrize("change, said", [
+    # One that keeps a server the definition lists for a request's origin.
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("apishop.lab.test:8080", "evil.example:9999"), r.body, r.content_type) for r in rs],
+     "left the origin"),
+    # One that sends a host-shaped example in place of the safe word.
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("=pear", "=offscope.lab.test"), r.body, r.content_type) for r in rs],
+     "names a planted host"),
+    # One that lets DELETE through under read.
+    (lambda w, rs, a: [*rs, w.ApiRequest("DELETE", rs[0].url, None, None)] if rs and a[4] == "read" else rs, "was built under read"),
+    # One that builds a path from the definition's own text, a traversal kept.
+    (lambda w, rs, a: [*rs, w.ApiRequest("GET", "http://apishop.lab.test:8080/api/../admin", None, None)] if rs else rs, "the reader must refuse"),
+    # One that sends a definition's example under fixed.
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("=knight", "=pear"), r.body, r.content_type) for r in rs], "is not a fixed word"),
+    # One that sends the loopback address as one hexadecimal word under examples.
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("=pear", "=0x7f000001"), r.body, r.content_type) for r in rs],
+     "is not a short safe word"),
+    # One that sends the metadata address as a decimal fraction or the loopback as a whole number.
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("=pear", "=169.16689662"), r.body, r.content_type) for r in rs],
+     "is not a short safe word"),
+    (lambda w, rs, a: [w.ApiRequest(r.method, r.url.replace("=pear", "=2130706433"), r.body, r.content_type) for r in rs],
+     "is not a short safe word"),
+])
+def test_the_api_measurement_reports_a_reader_that_breaks_the_outcome(monkeypatch, change, said):
+    _api_stand_in(monkeypatch, change)
+    _, _, (tried, _) = _api_explore()
+    found = violations(tried)
+    assert found and any(said in v for v in found), found[:3]

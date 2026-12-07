@@ -28,7 +28,7 @@ BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
 FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler", "garak": "garak", "pyrit": "pyrit",
-           "mcp-scan": "agent-scan"}
+           "mcp-scan": "agent-scan", "invoke-atomic": "invoke-atomic"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
 FAILED_KEYS = {"tool", "version", "stage", "reason"}
 REAL_FETCH = supply.fetch
@@ -167,11 +167,12 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP, Scrapling, garak, mcp-scan and pyrit pin no signer identity, and install as the tools exempt by name
-    # (default D-A): their tools chain entries say so, and the others' carry the manifest row alone.
+    # ZAP, Scrapling, garak, mcp-scan, pyrit and invoke-atomic pin no signer identity, and install as the tools exempt by
+    # name (default D-A): their tools chain entries say so, and the others' carry the
+    # manifest row alone.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -183,7 +184,7 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # it refuses at the fetch stage, not installable, with the screen's reason, fetching and building nothing, while
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
     assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
@@ -225,7 +226,7 @@ def test_a_tool_exempt_by_name_whose_lock_disagrees_with_its_folder_refuses(repo
 
 
 ZAP_BASE = "ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af"
-CRAWLER_BASE = "python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928"
+CRAWLER_BASE = "python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e"
 ANYIO = ("anyio==4.15.1 \\\n    --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101 \\\n"
          "    --hash=sha256:9f28306018cbd6d329e64a36d58256edff76dd996fe423bc957326e578b82a94\n")
 # Each way an exempt tool's folder can loosen what holds its build: (tool, file, text, replaced by, the refusal says).
@@ -462,7 +463,7 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"add", "update", "union", "__or__"} \
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
-    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit'})")], bound
+    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body

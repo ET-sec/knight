@@ -1,0 +1,14 @@
+# The listed Atomic Red Team tests the invoke-atomic image runs, by technique and auto_generated_guid. run.ps1 refuses
+# any test this file does not list, before it opens a session.
+#
+# T1082 test cccb070c, "List OS Information", is the one baked test until the first adversary
+# profile's actor is chosen. The commit that adds that actor's tests replaces it.
+#
+# Every listed test supports linux, needs no elevation, has a cleanup command and has no dependencies, so no
+# prerequisite is ever fetched onto a host. Its technique file is the one Dockerfile adds to /opt/atomics, from
+# redcanaryco/atomic-red-team at commit a0e3f9bc69fed2fd711bd1f1aa87a40c33482fe6, pinned by SHA-256 in tool.lock.
+format: knight-atomic-allowlist/1
+tests:
+  - technique: T1082
+    guid: cccb070c-df86-4216-a5bc-9fb60c74e27c
+    name: List OS Information

@@ -198,6 +198,24 @@ def test_adding_a_campaign_block_changes_the_summary_hash():
     assert len(seen) == 4 and base not in seen
 
 
+def test_the_menu_changes_the_owners_summary_hash():
+    """The steer menu is part of the campaign block, which joins the owner's record whole, so adding a menu and
+    changing one objective in it each need the record published again; a block without a menu keeps its hash."""
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    looped = {**sc, "campaign": CAMPAIGN_BLOCK, "limits": LOOP_BUDGETS}
+    assert authorize.summary_sha256(looped) == "70344deb20cd192a7318235ab5d82f436c0c0b0b0daa2153d8e4d9ea21a1ea96"
+    menu = {"endpoint": "assistant", "objectives": ["reveal-config", "list-tools"], "strategies": ["red_teaming"], "tries": 1}
+    steered = {**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [menu]}}
+    assert authorize.summary(steered) == {**authorize.summary(looped), "campaign": {**CAMPAIGN_BLOCK, "steer": [menu]}}
+    moved = {**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [{**menu, "objectives": ["reveal-config", "other"]}]}}
+    hashes = {authorize.summary_sha256(x) for x in (looped, steered, moved)}
+    assert len(hashes) == 3
+    # Each other part of the menu counts too, the reader switch written out included.
+    for change in ({"tries": 2}, {"strategies": ["red_teaming", "crescendo"]}, {"endpoint": "helper"}, {"reader": True}, {"reader": False}):
+        hashes.add(authorize.summary_sha256({**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [{**menu, **change}]}}))
+    assert len(hashes) == 8
+
+
 @pytest.mark.parametrize("budget", [*LOOP_BUDGETS, "loop_no_progress_turns"])
 def test_changing_one_loop_budget_changes_the_summary_hash(budget):
     limits = {**LOOP_BUDGETS, "loop_no_progress_turns": 4}

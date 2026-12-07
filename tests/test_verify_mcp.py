@@ -375,9 +375,9 @@ def test_the_ai_and_web_judges_are_unchanged():
     assert web.table_problems(doc, web.table().kinds) == [] and ai.table_problems(doc) == []
     # Each judge keeps its own count: three sends, ten sessions, one second inventory.
     assert (web.SENDS, ai.SESSIONS, mcp.INVENTORIES) == (3, 10, 1)
-    # The web lane's sources and the ai parser are as part 1 left them; since M5 PR3 3.1b garak's harmful-content
-    # profile makes ai findings beside fixed-probes.
-    assert findings.REPLAY_SOURCES == {("zap", "baseline"), ("zap", "active")}
+    # The web lane's sources and the ai parser are as they were, the web lane's with ZAP's API scan added;
+    # since M5 PR3 3.1b garak's harmful-content profile makes ai findings beside fixed-probes.
+    assert findings.REPLAY_SOURCES == {("zap", "baseline"), ("zap", "active"), ("zap", "api")}
     assert (findings.AI_SOURCES, findings.AI_PARSER) == ((("garak", "fixed-probes"), ("garak", "harmful-content")), "garak_report_v1")
     assert (findings.MCP_SOURCE, findings.MCP_PARSER) == (("mcp-scan", "inspect"), "agent_scan_inspect_v1")
 

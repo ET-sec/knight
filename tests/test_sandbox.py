@@ -1315,6 +1315,8 @@ def _hostile():
     # which the parser hashes; and in the outcome word, which it refuses unless the value is a word of its closed set.
     # The conversation id is one of the shape PyRIT makes, the only one the parser keeps.
     pyrit = [json.loads(line) for line in (FIXTURES / "pyrit" / "hostile.jsonl").read_text(encoding="utf-8").split("\n") if line]
+    atomic = json.loads((FIXTURES / "invoke-atomic" / "recorded.jsonl").read_text(encoding="utf-8"))
+    atomic_docs = [json.dumps({**atomic, key: value}).encode() + b"\n" for value in fields for key in ("technique", "guid")]
     pyrit_docs = []
     for value in fields:
         rows = json.loads(json.dumps(pyrit))
@@ -1326,6 +1328,10 @@ def _hostile():
                 turn["value"] = value
         pyrit_docs.append("".join(json.dumps(row) + "\n" for row in rows).encode())
         pyrit_docs.append(json.dumps({**rows[0], "outcome": value}).encode() + b"\n")
+    # The sign-in parser keeps no text either: each value goes in the error word and in the nonce of a line that signed
+    # in and read its check, and the parser refuses every one, as no value is a word of its closed set or a nonce.
+    signin = json.loads(_signin_lines()[0])
+    signin_docs = [json.dumps({**signin, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1350,21 +1356,41 @@ def _hostile():
         "callback_v1": callback_docs,
         "canary_plant_v1": plant_docs,
         "pyrit_attack_v1": pyrit_docs,
+        "invoke_atomic_v1": atomic_docs,
+        "signin_v1": signin_docs,
     }
 
 
+def _signin_lines():
+    """Lines the sign-in tool prints, built as tests/test_run_signin.py builds them, as tests/fixtures holds no recording
+    of it: one that signed in and read its check, one whose check was refused and one whose sign-in gave no session,
+    each ending with a nonce of 64 lower-case hexadecimal characters."""
+    nonce, session, body = (hashlib.sha256(word).hexdigest() for word in (b"sandbox nonce", b"session", b"check body"))
+    rows = [
+        {"signin_status": 200, "check_status": 200, "session_sha256": session, "check_body_sha256": body, "check_body_bytes": 10,
+         "error": None},
+        {"signin_status": 200, "check_status": 401, "session_sha256": session, "check_body_sha256": body, "check_body_bytes": 0,
+         "error": "check_refused"},
+        {"signin_status": 401, "check_status": None, "session_sha256": None, "check_body_sha256": None, "check_body_bytes": None,
+         "error": "no_session"},
+    ]
+    return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
+
+
 def _samples():
-    """Each parser's recorded tool output in tests/fixtures, its hostile output, and one input each parser refuses."""
+    """Each parser's recorded tool output in tests/fixtures (the sign-in tool's built lines, as it has none there), its
+    hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
              "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
              "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
-             "pyrit_attack_v1": "pyrit/*.jsonl"}
+             "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl"}
     hostile = _hostile()
-    samples = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] + hostile[name] + [b"\xff\xfe not this"]
-               for name, pattern in globs.items()}
+    recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
+    recorded["signin_v1"] = _signin_lines()
+    samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
 
@@ -1410,10 +1436,12 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
         # keeps no text from the output, only names of garak's ASCII shape, hashes and counts, so it has none, an
         # inspect record keeps a tool's name only when it is ASCII, a fuzz record and a call record keep hashes, counts
         # and closed words alone, an agent platform record keeps only closed words, a hash, counts and a version of
-        # digits and dots, a canary-plant record closed words, a document id, a status code and a hash, and a PyRIT record
-        # closed words, hashes and counts.
+        # digits and dots, a callback record fixed words and hashes (parse.py, callback_v1; it was missing here, the
+        # macOS triage of main 04694f2e, row 9), a canary-plant record closed words, a document id, a status code and a
+        # hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
+        # whole numbers and a hash, and a sign-in record statuses, hashes, a byte count, a closed word and a nonce.
         assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
-                                        "canary_plant_v1", "pyrit_attack_v1"), name
+                                        "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 

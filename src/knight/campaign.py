@@ -54,7 +54,8 @@ shell, writes each state change as a loop entry before the step it allows, and r
 estimate child's and the verify dry run's numbers and the goal child's ids and entry numbers, which it looks up in
 the chain. The module imports the chain, the failure classes, the scope verifier, the home folder and
 the standard library. It must load no parser, plan, findings, verifier, dispatch, run, evidence or model module, since
-the supervisor reads no text a target wrote. The constants it needs from such modules are copied below, and tests/test_campaign_ledger.py,
+the supervisor reads no text a target wrote. The constants it needs from such modules are copied below (the model
+call kinds of consult and the canary words of the steering rule among them), and tests/test_campaign_ledger.py,
 tests/test_campaign_goal.py, tests/test_campaign_turn.py, tests/test_campaign_stops.py and tests/test_campaign_verify.py hold
 each copy equal to its source.
 """
@@ -128,6 +129,21 @@ GUARD_GRACE_SECONDS = 120
 # A copy of records.OSINT_FACTS: the entry a lookup writes for the record of what it found, after its closing
 # `osint_query` entries, which name no record. A lookup writes it only once it asked its source.
 OSINT_FACTS = "osint_facts"
+# A copy of consult.CALLS: the entry kinds of a model call, the advisor's, a tool's model pipe's and the quarantined
+# reader's, which the scope's model_calls_max bounds together. The loop counts them by kind (model_calls) and reserves
+# a run step's model calls at most, as the estimate child gives them, beside its calls, seconds and requests.
+MODEL_CALLS = ("advisor_call", "model_pipe_call", "reader_call")
+# The one of them a turn's reserve holds: its run step's model pipe (model_calls_spent).
+PIPE_CALL = MODEL_CALLS[1]
+# Copies of rules/steer.py's CANARY_LANE, CANARY_TOOL, PLANT_PROFILE, REMOVE_PROFILE and CALL_ID, and of the words
+# parse.CANARY_PLANT_DONE gives a remove that did what it was asked: what plants_in_place and plants_unconfirmed read
+# of a canary plant and its remove in a call entry. Only REMOVED takes a plant out; GONE, a 404 or a 410, removes no
+# plant (report.Plant), so the plant stays in place and is counted as unconfirmed too.
+CANARY_LANE, CANARY_TOOL = "ai", "canary-plant"
+PLANT_PROFILE, REMOVE_PROFILE = "plant", "remove"
+REMOVED_WORDS = ("removed", "gone")
+REMOVED, GONE = REMOVED_WORDS
+PLANT_CALL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class CampaignError(Exception):
@@ -400,7 +416,30 @@ def spent(entries: list[dict[str, Any]]) -> Spent:
     return Spent(len(every), calls, seconds, requests, floor)
 
 
-def budget_problem(entries: list[dict[str, Any]], limits: Mapping[str, int], *, turns: int = 0, calls: int = 0, seconds: float = 0, requests: int = 0) -> str | None:
+def model_calls_spent(entries: list[dict[str, Any]]) -> int:
+    """The model calls this chain counts against limits.model_calls_max: every entry of a kind in MODEL_CALLS, as
+    consult counts them, and for each turn not counted again (Turn.counted_again) the model calls its reserves hold
+    that its own calls have not made yet, so two turns cannot both reserve the last ones.
+
+    A turn's own model calls are the PIPE_CALL entries after its `loop_turn` whose `call_id` is the call id of a
+    `call_started` entry after it under one of the turn's run ids: a reserve holds what the turn's model pipe may make,
+    and a reader_call under the same call id is knight read's, which the total counts once and the reserve never held.
+    A reserve with no `model_calls` reserved none; one
+    whose figure is no whole number of 0 or more is CampaignError, as spent reads the other figures."""
+    total = sum(1 for e in entries if e.get("kind") in MODEL_CALLS)
+    for turn in turns(entries):
+        reserved = sum(_figure(r, "model_calls") for r in turn.reserves if "model_calls" in _data(r))
+        if turn.counted_again or not reserved:
+            continue
+        after = turn.entry["seq"]
+        ids = {_data(e).get("call_id") for e in entries if e["seq"] > after and e.get("kind") == audit.CALL_STARTED and _under(e, turn.run_ids)}
+        made = sum(1 for e in entries if e["seq"] > after and e.get("kind") == PIPE_CALL and isinstance(_data(e).get("call_id"), str) and _data(e)["call_id"] in ids)
+        total += max(0, reserved - made)
+    return total
+
+
+def budget_problem(entries: list[dict[str, Any]], limits: Mapping[str, int], *, turns: int = 0, calls: int = 0, seconds: float = 0, requests: int = 0,
+                   model_calls: int = 0) -> str | None:
     """Why spending this much more would pass a signed loop limit, or None when every limit holds it.
 
     `limits` is what scope.loop_limits gives for the verified scope. Given to audit.append as the `check` of a
@@ -410,10 +449,13 @@ def budget_problem(entries: list[dict[str, Any]], limits: Mapping[str, int], *, 
     Limits that cannot be read hold nothing, so they raise CampaignError, the refusal a caller of this check must
     catch in any case since spent raises it, before the chain is counted: `limits` that is no mapping, as scope.loop_limits gives None for a scope
     with no campaign block, and a budget that is missing or no whole number.
+
+    `model_calls_max`, when `limits` holds it, bounds the chain's model calls (model_calls_spent) and the `model_calls`
+    more, after the four loop budgets; with none, model calls hold nothing here, as consult reads the same limits.
     """
     if not isinstance(limits, Mapping):
         raise CampaignError("the budget check was handed no mapping of the loop limits, so nothing more may be spent on its word")
-    for name in LIMITS.values():
+    for name in (*LIMITS.values(), *(("model_calls_max",) if "model_calls_max" in limits else ())):
         if type(limits.get(name)) is not int:
             raise CampaignError(f"the budget check was handed no whole number under {name}, so nothing more may be spent on its word")
     had = spent(entries)
@@ -421,7 +463,57 @@ def budget_problem(entries: list[dict[str, Any]], limits: Mapping[str, int], *, 
         limit = limits[LIMITS[word]]
         if used + more > limit:
             return f"limits.{LIMITS[word]} is {limit}: {used} spent and {more} more would pass it"
+    if "model_calls_max" in limits:
+        limit, used = limits["model_calls_max"], model_calls_spent(entries)
+        if used + model_calls > limit:
+            return f"limits.model_calls_max is {limit}: {used} spent and {model_calls} more would pass it"
     return None
+
+
+def _plants(entries: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The canary plants of this chain no remove took out (in place), by plant call id with its endpoint id in the
+    chain's order, and those of them a remove the target answered GONE named (unconfirmed), in the order of those
+    removes.
+
+    A plant is a `call` entry of lane CANARY_LANE, tool CANARY_TOOL and profile PLANT_PROFILE with a `plants` mapping,
+    a whole number `start_entry` and a call id of 32 lower hex digits, whatever its status: knight run gives a call
+    entry its pairing field only once the plant started, and a plant that wrote its document and then failed, cut by
+    its deadline or refused by the parser, may have left the document (run.started_plant counts it the same way). A
+    later `call` entry with status done of the remove profile whose `removes` names that call id takes it out only when
+    its status is REMOVED. One whose status is GONE leaves it in place and marks it unconfirmed too: a 404 or a 410 says
+    only that the target did not show the document. Nothing but these entries of the chain is read."""
+    def canary(e: dict[str, Any], profile: str, key: str) -> dict[str, Any] | None:
+        data = _data(e)
+        same = (e.get("kind") == "call" and data.get("lane") == CANARY_LANE and data.get("tool") == CANARY_TOOL
+                and data.get("profile") == profile and isinstance(data.get(key), dict))
+        return data if same else None
+
+    found: dict[str, Any] = {}
+    gone: dict[str, Any] = {}
+    for e in entries:
+        plant, remove = canary(e, PLANT_PROFILE, "plants"), canary(e, REMOVE_PROFILE, "removes")
+        if plant is not None and type(plant.get("start_entry")) is int and isinstance(plant.get("call_id"), str) and PLANT_CALL_ID.fullmatch(plant["call_id"]):
+            found.setdefault(plant["call_id"], plant["plants"].get("endpoint"))
+        elif remove is not None and remove.get("status") == "done" and isinstance(remove["removes"].get("call_id"), str):
+            named, word = remove["removes"]["call_id"], remove["removes"].get("status")
+            if word == REMOVED:
+                found.pop(named, None)
+                gone.pop(named, None)
+            elif word == GONE and named in found:
+                gone.setdefault(named, found[named])
+    return found, gone
+
+
+def plants_in_place(entries: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    """The canary plants still on a target in this chain, as (plant call id, endpoint id) in the chain's order: every
+    started plant no remove answered REMOVED (_plants)."""
+    return list(_plants(entries)[0].items())
+
+
+def plants_unconfirmed(entries: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    """The plants in place a remove the target answered GONE (a 404 or a 410) named, as (plant call id, endpoint id)
+    in the order of those removes: a subset of plants_in_place, whose document may still be there (_plants)."""
+    return list(_plants(entries)[1].items())
 
 
 def answered(entries: list[dict[str, Any]], public_key: Path | None) -> dict[int, list[dict[str, Any]]]:
@@ -1194,9 +1286,10 @@ def _plan_file(home: Path, engagement: str, name: Any) -> Path | None:
     return home / ENGAGEMENTS / f"{engagement}{ENGAGEMENT_SUFFIX}" / PLANS / name
 
 
-def estimate_jobs(out: bytes | None, plan_sha256: str, ranks: list[int]) -> dict[int, tuple[int, bool, int]] | None:
+def estimate_jobs(out: bytes | None, plan_sha256: str, ranks: list[int]) -> dict[int, tuple[int, bool, int, int]] | None:
     """What the estimate child printed for these ranks, by rank: the requests its profile declares, whether that is a
-    cap, and its timeout in seconds; or None when its object is not for this plan, holds a job it cannot read by its
+    cap, its timeout in seconds, and its model calls at most (`model_pipe.model_calls_at_most`, 0 for a job with no
+    `model_pipe`, as only a profile that declares a model pipe gives one); or None when its object is not for this plan, holds a job it cannot read by its
     whole numbers or with a timeout below TIMEOUT_FLOOR_SECONDS, names a rank twice, or holds no job for one of these ranks. `knight plan --estimate` prints a job
     for every candidate of the plan, the ranks that wait for a signature among them, so the jobs of other ranks are
     read and left out. Only those numbers are read: no text of the estimate is."""
@@ -1206,14 +1299,18 @@ def estimate_jobs(out: bytes | None, plan_sha256: str, ranks: list[int]) -> dict
         return None
     if not isinstance(est, dict) or est.get("plan_sha256") != plan_sha256 or not isinstance(est.get("jobs"), list):
         return None
-    found: dict[int, tuple[int, bool, int]] = {}
+    found: dict[int, tuple[int, bool, int, int]] = {}
     for job in est["jobs"]:
         if not isinstance(job, dict):
             return None
         rank, requests, bound, timeout = (job.get(k) for k in ("rank", "requests", "requests_bound", "timeout_seconds"))
         if type(rank) is not int or rank in found or type(requests) is not int or requests < 0 or bound not in ("at_most", "at_least") or type(timeout) is not int or timeout < TIMEOUT_FLOOR_SECONDS:
             return None
-        found[rank] = (requests, bound == "at_most", timeout)
+        pipe = job.get("model_pipe", {"model_calls_at_most": 0})
+        most = pipe.get("model_calls_at_most") if isinstance(pipe, dict) else None
+        if type(most) is not int or most < 0:
+            return None
+        found[rank] = (requests, bound == "at_most", timeout, most)
     if any(rank not in found for rank in ranks):
         return None
     return {rank: found[rank] for rank in ranks}
@@ -1305,6 +1402,10 @@ class Supervisor:
         limits = scope.loop_limits(verified)
         assert limits is not None  # a scope with the block verified, so campaign_problem passed it
         self.limits, self.verified = limits, verified
+        # What budget_problem holds the loop to: its own limits, and the scope's model_calls_max when it sets one,
+        # which bounds the model calls a run step reserves (run_step) as consult bounds the advisor's.
+        signed = verified.get("limits")
+        self.budgets = {**limits, **({"model_calls_max": signed["model_calls_max"]} if isinstance(signed, dict) and "model_calls_max" in signed else {})}
         # The hash the supervisor's own verify gives (decision.scope_sha256), never one a child or a file names.
         self.scope_sha256 = hashlib.sha256(scope.canonical_bytes(verified)).hexdigest()
         problem = custody_problem(self.entries(), self.home)
@@ -1430,8 +1531,12 @@ class Supervisor:
 
     def stopped(self, reason: str, also: list[str]) -> None:
         """`loop_stopped`, last: the reason, what else stood (`also`), the totals counted again from the chain, the rule
-        sets still open (rules_open), the times a person was needed (people_needed), and the proof of the first goal
-        word among the reason and `also` (`goal`, with `gaps` for exhausted_with_gaps), all read under the lock.
+        sets still open (rules_open), the times a person was needed (people_needed), the proof of the first goal
+        word among the reason and `also` (`goal`, with `gaps` for exhausted_with_gaps), the number of canary plants
+        still on a target (plants_in_place) and how many of those a remove the target answered gone named
+        (plants_unconfirmed), all read under the lock. Once it is written, one line for each plant still on a target
+        says how the operator removes it with today's commands, and one more line for each unconfirmed plant says why
+        it still counts.
 
         A goal word, as the reason or under `also`, stands only with its proof read under the lock (goal_proof): one
         the chain no longer proves, as after a signed rejection or a new fact landed since the last check, is left
@@ -1452,12 +1557,17 @@ class Supervisor:
             had = spent(entries)
             data.update(totals={"turns": had.turns, "calls": had.calls, "seconds": had.seconds, "requests": had.requests, "requests_floor": had.floor},
                         rules_open=self.rules_open(entries), people_needed=self.people_needed(entries, final))
+            placed[:] = plants_in_place(entries)
+            unconfirmed[:] = plants_unconfirmed(entries)
+            data.update(plants_in_place=len(placed), plants_unconfirmed=len(unconfirmed))
             goal = next((proofs[word] for word in kept if proofs.get(word) is not None), None)
             if goal is not None:
                 data.update(goal=list(goal.entries), **({"gaps": goal.gaps} if goal.gaps else {}))
             return None
 
         data: dict[str, Any] = {"loop": self.loop_id, "reason": reason, "also": also}
+        placed: list[tuple[str, Any]] = []
+        unconfirmed: list[tuple[str, Any]] = []
         try:
             self.append(STOPPED, data, check=check)
         except Refused as exc:
@@ -1471,6 +1581,15 @@ class Supervisor:
                  + (f" (withdrawn {', '.join(data['withdrawn'])}: the chain no longer shows it)" if data.get("withdrawn") else ""))
         if reason == STOP_WAITING:
             self.approve_lines()
+        # The supervisor builds no call, so it never removes a plant itself: the operator signs and makes each remove.
+        for call_id, endpoint in placed:
+            self.say(f"campaign loop {self.loop_id}: a canary is still on the target: plant call {call_id} at endpoint {json.dumps(endpoint)}; to remove it, "
+                     f"write a call of lane ai, tool canary-plant, profile remove at that endpoint, with the endpoint's port and plant {call_id}, sign it "
+                     "with knight approve --call and make it with knight run --call and that approval")
+        for call_id, endpoint in unconfirmed:
+            self.say(f"campaign loop {self.loop_id}: a canary may still be on the target: the remove of plant call {call_id} at endpoint {json.dumps(endpoint)} "
+                     "was answered gone (404 or 410), which does not show the document was taken out, so it still counts as on the target; check "
+                     "the target, and if the document is there remove it as above")
 
     def goal_proof(self, entries: list[dict[str, Any]], word: str) -> Goal | None:
         """What proves a goal word in this chain, or None: for FOUND the signed goal reached (goal), for EXHAUSTED and
@@ -1539,7 +1658,7 @@ class Supervisor:
         if current is not None and any(e["seq"] > current.since and (e.get("kind") == LANE_STOPPED or (e.get("kind") in CALL_KINDS and _data(e).get("decoy") is True))
                                        for e in entries):
             found.append(STOP_DECOY)
-        if budget_problem(entries, self.limits, **more) is not None:
+        if budget_problem(entries, self.budgets, **more) is not None:
             found.append(STOP_BUDGET)
         closed = [t for t in mine.turns if t.entry["seq"] > mine.since and t.end is not None] if mine is not None else []
         ended = closed[-2:]
@@ -1739,11 +1858,15 @@ class Supervisor:
         def worst(k: int) -> dict[str, int]:
             chosen = eligible[:k]
             # Seconds from the timeout by the supervisor's own most_seconds, and one call for each rank, as it counts
-            # the calls it hands the run child itself: no figure of a child's is a count of seconds or calls.
-            return {"calls": k, "seconds": sum(most_seconds(jobs[r][2]) for r in chosen), "requests": sum(jobs[r][0] for r in chosen)}
+            # the calls it hands the run child itself: no figure of a child's is a count of seconds or calls. The model
+            # calls at most each job's model pipe may make, kept only when some job has one, so a plan with no model
+            # pipe job reserves as before.
+            model = sum(jobs[r][3] for r in chosen)
+            return {"calls": k, "seconds": sum(most_seconds(jobs[r][2]) for r in chosen), "requests": sum(jobs[r][0] for r in chosen),
+                    **({"model_calls": model} if model else {})}
 
         entries = self.entries()
-        k = next((k for k in range(len(eligible), 0, -1) if budget_problem(entries, self.limits, **worst(k)) is None), 0)
+        k = next((k for k in range(len(eligible), 0, -1) if budget_problem(entries, self.budgets, **worst(k)) is None), 0)
         if k == 0:
             self.turn_end(number, turn, "done", {"plan_entry": entry["seq"], "left": eligible, "waiting": waiting})
             return STOP_BUDGET
@@ -1840,7 +1963,7 @@ class Supervisor:
             return {"calls": sum(g[1] for g in kept[:k]), "seconds": sum(most_seconds(t) for g in kept[:k] for t in g[2]),
                     "requests": sum(g[1] + 1 for g in kept[:k])}
 
-        k = next((k for k in range(len(kept), 0, -1) if budget_problem(entries, self.limits, **worst(k)) is None), 0)
+        k = next((k for k in range(len(kept), 0, -1) if budget_problem(entries, self.budgets, **worst(k)) is None), 0)
         ids, left = [f for g in kept[:k] for f in g[0]], [f for g in kept[k:] for f in g[0]]
         if not kept or k == 0:
             more["verify"] = {"findings": [], "left": left, **note}

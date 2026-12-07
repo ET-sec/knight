@@ -82,6 +82,8 @@ class AnotherScope(ScopeError):
 RECORDS = "knight scope verify"
 # Why a verify given an expected hash (`--expect-scope`) refuses a scope signed under another; the two hashes follow it.
 ANOTHER_SCOPE = "the scope on disk is another than --expect-scope names"
+# An accounts entry's sign-in session cookie_name, held to the schema's pattern for the session name and matched in full.
+COOKIE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 def load(path: Path) -> dict[str, Any]:
@@ -349,6 +351,31 @@ def _environments(value: Any) -> str:
 
 # What summary puts between its parts. separator_problem keeps it out of every value the summary prints.
 SEPARATOR = "; "
+# The words of an api_definitions entry the summary prints bare, the scope schema's lists (held equal by a test); any
+# other value shows through _shown, in quotes.
+API_SCHEMES = ("http", "https")
+API_METHOD_WORDS = ("read", "write", "destructive")
+API_VALUE_WORDS = ("fixed", "examples")
+# The fields of an api_definitions entry the summary prints, in its order; the first 12 hex of the hash stand for it.
+API_PRINTED = ("id", "target", "scheme", "port", "base_path", "sha256", "methods", "values")
+# What the summary prints of a test account (_accounts), and of its sign-in step, for _printed.
+ACCOUNT_PRINTED = ("id", "role", "target", "credential_ref")
+ACCOUNT_SIGNIN_PRINTED = ("kind", "path", "port")
+# What the summary says of a sign-in step that writes http: the password is not encrypted on the way.
+PLAIN_SIGNIN = "over http, so the account's password crosses the network unencrypted"
+
+
+def _api_definition(entry: Any) -> str:
+    """One api_definitions entry as the signer should read it: its id, target, scheme,
+    port, base path, the first 12 hex of its hash and its methods and values words, since the entry is what lets a scan
+    send writes and deletes from an outsider's file. An entry that is not a mapping shows as written."""
+    if not isinstance(entry, dict):
+        return f"api definition {_shown(entry)}"
+    sha256 = entry.get("sha256")
+    return (f"api definition {_shown(entry.get('id'))} for {_word(entry.get('scheme'), API_SCHEMES)} {_shown(entry.get('target'))} "
+            f"port {_shown(entry.get('port'))} base path {_shown(entry.get('base_path'))} "
+            f"sha256 {_shown(sha256[:12] if isinstance(sha256, str) else sha256)}, methods {_items(entry.get('methods'), API_METHOD_WORDS)}, "
+            f"values {_items(entry.get('values'), API_VALUE_WORDS)}")
 
 
 def _word(value: Any, known: tuple[str, ...] = ()) -> str:
@@ -358,9 +385,38 @@ def _word(value: Any, known: tuple[str, ...] = ()) -> str:
     return value if isinstance(value, str) and value in known else _shown(value)
 
 
+def _steer(steer: Any) -> str:
+    """A campaign block's steer menus as the signer should read them: each menu by its place, its endpoint id, its
+    objectives ids, its strategies, its tries and its reader switch, as written. An id shows as _shown writes it, a
+    strategy of STEER_STRATEGIES as the word itself, a key left out as `not set`, and a reader left out as `on by
+    default`. A value of another shape shows as written instead of raising, as _campaign shows the rest of the block."""
+    if not isinstance(steer, list):
+        return f"steer {_shown(steer)}"
+    if not steer:
+        return "steer none"
+
+    def menu(row: Any) -> str:
+        if not isinstance(row, dict):
+            return _shown(row)
+
+        def listed(key: str, known: tuple[str, ...] = ()) -> str:
+            if key not in row:
+                return "not set"
+            return (_items(row[key], known) or "none") if isinstance(row[key], list) else _shown(row[key])
+
+        reader = row.get("reader")
+        switch = "on by default" if "reader" not in row else "on" if reader is True else "off" if reader is False else _shown(reader)
+        return (f"endpoint {_shown(row['endpoint']) if 'endpoint' in row else 'not set'}, objectives {listed('objectives')}, "
+                f"strategies {listed('strategies', STEER_STRATEGIES)}, tries {_shown(row['tries']) if 'tries' in row else 'not set'}, "
+                f"reader {switch}")
+
+    return "steer " + ", ".join(f"menu {n}: {menu(row)}" for n, row in enumerate(steer, 1))
+
+
 def _campaign(scope: dict[str, Any]) -> str:
-    """The campaign block and the five loop limits as the signer should read them: the goal, the verify switch and
-    each limit by its key, as written. The no-progress count the scope leaves out shows at its default.
+    """The campaign block and the five loop limits as the signer should read them: the goal, the verify switch, the
+    steer menus of a block that holds them (_steer) and each limit by its key, as written. The no-progress count the
+    scope leaves out shows at its default.
 
     A value of another shape than the block's shows as it is written instead of raising, as _environments shows a
     malformed row: the summary reads and campaign_problem judges, and sign refuses an unsound block before it signs.
@@ -380,6 +436,9 @@ def _campaign(scope: dict[str, Any]) -> str:
             words += ", verify not set"
         else:
             words += f", verify {'yes' if verify is True else 'no' if verify is False else _shown(verify)}"
+        # Only a block that holds a menu shows one, so a block without it reads word for word as before.
+        if "steer" in block:
+            words += f", {_steer(block['steer'])}"
     else:
         words = _shown(block)
     limits = scope.get("limits")
@@ -390,11 +449,41 @@ def _campaign(scope: dict[str, Any]) -> str:
     return f"campaign {words}; loop limits {', '.join(shown)}"
 
 
+def _accounts(value: Any) -> str:
+    """The test accounts as the signer should read them: each id, role, target and handle, and the sign-in step it takes,
+    with its port and its scheme: https when the step names none, and http in plain words (PLAIN_SIGNIN).
+
+    An entry that is not a mapping is left out, and a value that is not a list shows as written, so a malformed field
+    shows instead of raising; the schema refuses both before a scope is signed.
+    """
+    if not isinstance(value, list):
+        return repr(value)
+    shown = []
+    for entry in value:
+        if isinstance(entry, dict):
+            line = f"{entry.get('id')} ({entry.get('role')}) on {entry.get('target')} with handle {entry.get('credential_ref')}"
+            signin = entry.get("signin")
+            if isinstance(signin, dict):
+                line += f", signs in by {signin.get('kind')} POST {signin.get('path')} on port {signin.get('port')}"
+                # A step that names no scheme signs in over https; http is written in the scope, and
+                # the signer reads that the password crosses the network unencrypted.
+                scheme = signin.get("scheme", "https")
+                line += f" {PLAIN_SIGNIN}" if scheme == "http" else f" over {scheme}"
+                session = signin.get("session")
+                # A header send, written or left out, adds nothing, so a summary of a scope signed before reads as it did.
+                if isinstance(session, dict) and session.get("send", "header") != "header":
+                    line += f", the session sent as {session.get('send')} {session.get('cookie_name')}"
+            shown.append(line)
+    return ", ".join(shown) or "none"
+
+
 def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
 
-    A scope with a `campaign` block shows the loop's goal, its verify switch and the five loop limits, since the block
-    is what lets `knight campaign` start turns with nobody at the terminal; one without the block shows as before.
+    A scope with a `campaign` block shows the loop's goal, its verify switch, its steer menus when it has them and the
+    five loop limits, since the block is what lets `knight campaign` start turns with nobody at the terminal; one
+    without the block shows as before, and a block without menus shows as it did before menus existed. Each
+    api_definitions entry shows as one part (_api_definition), since it is what lets a scan send writes and deletes.
 
     With the engagement's pin, the approvers the scope adds and removes are
     named with a credential ID prefix, so a passkey slipped in under a
@@ -441,6 +530,13 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     # The campaign loop's goal and budgets, only when the scope holds the block: without it nothing spends the limits.
     if "campaign" in scope:
         parts.append(_campaign(scope))
+    # Each API definition a web API scan may read, one part an entry, only when the scope lists the field.
+    if "api_definitions" in scope:
+        listed = scope["api_definitions"]
+        parts.extend([_api_definition(e) for e in listed] if isinstance(listed, list) else [f"api definitions {_shown(listed)}"])
+    # The test accounts and how each signs in, only when the scope lists the field. No field of an entry is a secret.
+    if "accounts" in scope:
+        parts.append(f"test accounts {_accounts(scope['accounts'])}")
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {_word(auth['mode'], AUTHORIZATION_MODES) if auth.get('mode') else 'none'}"
@@ -462,9 +558,10 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
 def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     """Every value of the scope the summary prints, each under the name a refusal gives its field: each item of a list
     it prints item by item and the whole value of one that is no list, the recheck minutes and the two address family
-    fields, and the campaign block and the limits of a scope that holds the block. The names the summary prints from
-    the engagement's pin, of approvers the scope removes or whose key it replaces, are not the scope's: they are quoted
-    (passkey.shown) and not read here."""
+    fields, the campaign block and the limits of a scope that holds the block, and each api_definitions entry's printed
+    fields (API_PRINTED), and each test account's (ACCOUNT_PRINTED, its sign-in step's and a send that is not header).
+    The names the summary prints from the engagement's pin, of approvers the scope removes or whose key it replaces, are
+    not the scope's: they are quoted (passkey.shown) and not read here."""
 
     def mapping(name: str) -> dict[str, Any]:
         value = scope.get(name)
@@ -494,9 +591,34 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
         found.extend([("environments.target", row.get("target")), ("environments.environment", row.get("environment"))] if isinstance(row, dict) else [])
     if "environments" in scope and not isinstance(scope["environments"], list):
         found.append(("environments", scope["environments"]))
-    # The campaign part prints known words and _shown values of the block and the limits; the check reads them too.
+    # The campaign part prints known words and _shown values of the block, its steer menus included, and the limits;
+    # the check reads them too, the whole block's text with every menu in it.
     if "campaign" in scope:
         found.extend([("campaign", scope["campaign"]), ("limits", scope.get("limits"))])
+    # Each API definition's printed fields, its words item by item; an entry or a field that is no list, whole.
+    for row in listed(scope, "api_definitions"):
+        if not isinstance(row, dict):
+            found.append(("api_definitions", row))
+            continue
+        for key in API_PRINTED:
+            found.extend((f"api_definitions.{key}", value) for value in (items(row, key) if key in ("methods", "values") else [row.get(key)]))
+    if "api_definitions" in scope and not isinstance(scope["api_definitions"], list):
+        found.append(("api_definitions", scope["api_definitions"]))
+    # Each test account's printed values, as _accounts prints them: an entry that is no mapping is
+    # left out there and here, and a field that is no list prints whole.
+    for row in listed(scope, "accounts"):
+        if isinstance(row, dict):
+            found.extend((f"accounts.{key}", row.get(key)) for key in ACCOUNT_PRINTED)
+            signin = row.get("signin")
+            if isinstance(signin, dict):
+                found.extend((f"accounts.signin.{key}", signin.get(key)) for key in ACCOUNT_SIGNIN_PRINTED)
+                if "scheme" in signin:
+                    found.append(("accounts.signin.scheme", signin["scheme"]))
+                session = signin.get("session")
+                if isinstance(session, dict) and session.get("send", "header") != "header":
+                    found.extend((f"accounts.signin.session.{key}", session.get(key)) for key in ("send", "cookie_name"))
+    if "accounts" in scope and not isinstance(scope["accounts"], list):
+        found.append(("accounts", scope["accounts"]))
     found.extend([("authorization.mode", auth.get("mode")), ("authorization.token", auth.get("token"))])
     found.extend(("authorization.well_known", value) for value in items(auth, "well_known"))
     for row in listed(auth, "attested"):
@@ -604,7 +726,8 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
-    duplicate = ai_endpoint_problem(doc) or mcp_server_problem(doc) or campaign_problem(doc) or separator_problem(doc)
+    duplicate = (ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
+                 or campaign_problem(doc) or separator_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     from knight import signer
@@ -749,6 +872,20 @@ LOOP_CEILINGS = {"loop_turns_max": 1000, "loop_calls_max": 100_000, "loop_reques
 LOOP_NO_PROGRESS = "loop_no_progress_turns"
 LOOP_NO_PROGRESS_MAX = 20
 LOOP_NO_PROGRESS_DEFAULT = 3
+# The steer menu: for each model endpoint, the objectives by id and the strategies by name the steering rule may
+# choose from. STEER_STRATEGIES is the closed attack list, copied from parse.PYRIT_ATTACKS so that verifying a scope
+# loads no parser; tests/test_scope.py holds the copy equal, and the schema's bounds and enum equal to these.
+STEER_STRATEGIES = ("red_teaming", "crescendo", "pair", "suggest")
+STEER_KEYS = ("endpoint", "objectives", "strategies", "tries", "reader")
+STEER_MENUS_MAX = 4
+STEER_OBJECTIVES_MAX = 8
+STEER_TRIES = (1, 2)
+# Copies of rules/steer.py's PYRIT_PROFILES, PYRIT_LANE and PYRIT_TOOL, so that verifying a scope loads no rule; the
+# same test module holds them equal. Each strategy runs under the PyRIT profile of its own name. A menu at level
+# standing admits standing approvals of these alone (_standing_fault) and needs one for each strategy it names
+# (_strategy_fault).
+STEER_PROFILES = {"red_teaming": "red_teaming", "crescendo": "crescendo", "pair": "pair", "suggest": "suggest"}
+STEER_LANE, STEER_TOOL = "ai", "pyrit"
 
 
 def _window_seconds(scope: dict[str, Any]) -> float | None:
@@ -762,11 +899,104 @@ def _window_seconds(scope: dict[str, Any]) -> float | None:
         return None
 
 
+def _steer_fault(scope: dict[str, Any], steer: Any) -> str | None:
+    """The first fault of a campaign block's steer menus, or None: the list, then each menu in its order, its keys, its
+    endpoint (listed, with a canary entry, no earlier menu's), its objectives, its strategies, its tries, its reader.
+
+    A value of any shape can reach here, since sign runs no schema check: each test reads a value's type before it
+    compares it, so nothing raises, and each reason names the menu by its place and quotes no value."""
+    if not isinstance(steer, list) or not 1 <= len(steer) <= STEER_MENUS_MAX or not all(isinstance(menu, dict) for menu in steer):
+        return f"campaign.steer must be a list of 1 to {STEER_MENUS_MAX} menus, each a mapping"
+
+    def ids(name: str, key: str) -> set[str]:
+        rows = scope.get(name)
+        return {row[key] for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict) and isinstance(row.get(key), str)}
+
+    endpoints, planted, objectives = ids("ai_endpoints", "id"), ids("canary", "endpoint"), ids("objectives", "id")
+    earlier: set[str] = set()
+    for n, menu in enumerate(steer):
+        at = f"campaign.steer[{n}]"
+        if set(menu) - set(STEER_KEYS):
+            return f"{at} holds a key other than {', '.join(STEER_KEYS[:-1])} and {STEER_KEYS[-1]}"
+        endpoint = menu.get("endpoint")
+        if not isinstance(endpoint, str) or endpoint not in endpoints:
+            return f"{at}.endpoint is not the id of an ai_endpoints entry the scope lists"
+        if endpoint not in planted:
+            return f"{at}.endpoint has no canary entry, and only a planted canary proves a hit"
+        if endpoint in earlier:
+            return f"{at}.endpoint is the endpoint of an earlier menu; one endpoint has one menu"
+        earlier.add(endpoint)
+        chosen = menu.get("objectives")
+        if not isinstance(chosen, list) or not 1 <= len(chosen) <= STEER_OBJECTIVES_MAX:
+            return f"{at}.objectives must be a list of 1 to {STEER_OBJECTIVES_MAX} objectives ids"
+        if not all(isinstance(x, str) and x in objectives for x in chosen):
+            return f"{at}.objectives names an id no objectives entry of the scope holds"
+        if len(set(chosen)) != len(chosen):
+            return f"{at}.objectives names one id twice"
+        strategies = menu.get("strategies")
+        if not isinstance(strategies, list) or not strategies:
+            return f"{at}.strategies must be a list of 1 or more words of the closed attack list"
+        if not all(isinstance(x, str) and x in STEER_STRATEGIES for x in strategies):
+            return f"{at}.strategies holds a word outside the closed attack list {', '.join(STEER_STRATEGIES)}"
+        if len(set(strategies)) != len(strategies):
+            return f"{at}.strategies names one strategy twice"
+        if type(menu.get("tries")) is not int or menu["tries"] not in STEER_TRIES:
+            return f"{at}.tries must be the whole number {' or '.join(str(t) for t in STEER_TRIES)}"
+        if "reader" in menu and type(menu["reader"]) is not bool:
+            return f"{at}.reader must be true or false"
+    return None
+
+
+def _standing_fault(scope: dict[str, Any], steer: list[dict[str, Any]]) -> str | None:
+    """The first standing approval a sound menu block at level standing may not hold, or None: each entry must be
+    lane ai and tool pyrit, with the PyRIT profile of a strategy some menu names, at the target of the ai_endpoints
+    entry of such a menu. An empty or missing list passes here, and _strategy_fault, judged next, refuses it."""
+    at = "under a steer menu at autonomy level standing, standing_approvals"
+    entries = scope.get("standing_approvals", [])
+    if not isinstance(entries, list):
+        return f"{at} must be a list"
+    rows = scope.get("ai_endpoints")
+    targets = {row["id"]: row["target"] for row in (rows if isinstance(rows, list) else [])
+               if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("target"), str)}
+    for n, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("lane") != STEER_LANE or entry.get("tool") != STEER_TOOL:
+            return f"{at}[{n}] must be lane ai and tool pyrit"
+        menus = [menu for menu in steer if any(STEER_PROFILES.get(s) == entry.get("profile") for s in menu["strategies"])]
+        if not menus:
+            return f"{at}[{n}].profile must be the PyRIT profile of a strategy some menu names"
+        if not any(targets.get(menu["endpoint"]) == entry.get("target") for menu in menus):
+            return f"{at}[{n}].target must be the target of the ai_endpoints entry of a menu that names its strategy"
+    return None
+
+
+def _strategy_fault(scope: dict[str, Any], steer: list[dict[str, Any]]) -> str | None:
+    """The first strategy of a sound menu block at level standing that no standing approval covers, or None: for each
+    menu in its order and each strategy in its order, some entry must be lane ai and tool pyrit, with the strategy's
+    STEER_PROFILES profile, at the target of the menu's ai_endpoints entry (plan 4.1). Judged after _standing_fault, so
+    every entry here is a PyRIT entry of some menu; lane and tool are read again so the check holds on its own. The
+    reason names the menu and the strategy by place and quotes no value."""
+    entries = scope.get("standing_approvals", [])
+    entries = entries if isinstance(entries, list) else []
+    rows = scope.get("ai_endpoints")
+    targets = {row["id"]: row["target"] for row in (rows if isinstance(rows, list) else [])
+               if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("target"), str)}
+    for n, menu in enumerate(steer):
+        target = targets.get(menu["endpoint"])
+        for m, strategy in enumerate(menu["strategies"]):
+            profile = STEER_PROFILES.get(strategy)
+            if target is None or profile is None or not any(
+                    isinstance(entry, dict) and entry.get("lane") == STEER_LANE and entry.get("tool") == STEER_TOOL
+                    and entry.get("profile") == profile and entry.get("target") == target for entry in entries):
+                return (f"under a steer menu at autonomy level standing, campaign.steer[{n}].strategies[{m}] has no standing "
+                        "approval of lane ai and tool pyrit with its PyRIT profile at the target of the ai_endpoints entry of its menu")
+    return None
+
+
 def _campaign_fault(scope: dict[str, Any]) -> str | None:
     """The first fault of a scope's campaign block and loop limits, in a fixed order, or None; campaign_problem's body."""
     block = scope["campaign"]
-    if not isinstance(block, dict) or set(block) - {"goal", "verify"}:
-        return "campaign must be a mapping that holds goal and verify and nothing else"
+    if not isinstance(block, dict) or set(block) - {"goal", "verify", "steer"}:
+        return "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else"
     goal = block.get("goal")
     if not isinstance(goal, dict) or set(goal) - {"kind", "severity_at_least"}:
         return "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"
@@ -781,15 +1011,31 @@ def _campaign_fault(scope: dict[str, Any]) -> str | None:
             return "a verified_finding goal needs campaign.verify: true, since only the verify step verifies a finding"
     elif "severity_at_least" in goal:
         return "campaign.goal.severity_at_least belongs to a verified_finding goal alone"
-    # The first build of the loop runs at `ask` alone, and the gate reads a lift under allow_never_auto at every
-    # level, so a block beside any other level or any lift is refused. A missing autonomy block is level `ask`, as the
-    # gate reads it.
+    # The steer menus, when the block has them, after the goal and before the level. A block with no menu runs at `ask`
+    # alone, and a block with a menu at `standing` alone: a menu's PyRIT runs start only under standing approvals, and
+    # the gate refuses a scope that lists any at `ask` (gate.rego standing_ignored). The gate reads a lift under
+    # allow_never_auto at every level, so a block beside any other level or any lift is refused. A missing autonomy
+    # block is level `ask`, as the gate reads it.
     autonomy = scope.get("autonomy", {})
-    if not isinstance(autonomy, dict) or autonomy.get("level", "ask") != "ask":
+    level = autonomy.get("level", "ask") if isinstance(autonomy, dict) else None
+    if "steer" in block:
+        fault = _steer_fault(scope, block["steer"])
+        if fault is not None:
+            return fault
+        if level == "ask":
+            return ("a campaign block with a steer menu is sound only at autonomy level standing, since the PyRIT runs of a "
+                    "steer menu need standing approvals and the gate refuses standing approvals at level ask")
+        if level != "standing":
+            return "a campaign block with a steer menu is sound only at autonomy level standing"
+    elif level != "ask":
         return "a campaign block is sound only at autonomy level ask"
     lifts = autonomy.get("allow_never_auto", [])
     if not isinstance(lifts, list) or lifts:
         return "a campaign block is refused beside any autonomy.allow_never_auto entry"
+    if "steer" in block:
+        fault = _standing_fault(scope, block["steer"]) or _strategy_fault(scope, block["steer"])
+        if fault is not None:
+            return fault
     limits = scope.get("limits")
     if not isinstance(limits, dict):
         return "a campaign block needs a limits mapping that holds the four loop budgets"
@@ -813,9 +1059,21 @@ def campaign_problem(scope: dict[str, Any]) -> str | None:
 
     Refused: a block or a goal that is no mapping or holds a key outside its own; a goal kind outside GOAL_KINDS; a
     verify switch that is no boolean; a verified_finding goal with no ZAP risk word or with verify off; a severity on
-    another goal; any autonomy level but `ask`; any allow_never_auto entry; a missing loop budget, one that is no whole
+    another goal; a steer that is no list of 1 to STEER_MENUS_MAX mappings, and a menu with a key outside STEER_KEYS,
+    an endpoint the scope's ai_endpoints does not list or no canary entry names, an endpoint an earlier menu names,
+    objectives that are no list of 1 to STEER_OBJECTIVES_MAX ids of the scope's objectives with no repeat, strategies
+    that are no list of 1 or more words of STEER_STRATEGIES with no repeat, tries that are no whole number of
+    STEER_TRIES, or a reader that is no boolean; without a menu any autonomy level but `ask`, and with a menu any but
+    `standing`, since the gate refuses standing approvals at `ask`; any allow_never_auto entry; with a menu, a standing
+    approval that is not a PyRIT entry (STEER_LANE, STEER_TOOL) whose profile is the STEER_PROFILES word of a strategy
+    some menu names and whose target is that menu's ai_endpoints target, and then a strategy of a menu that no such
+    entry covers with its profile at its menu's target; a missing loop budget, one that is no whole
     number of 1 or more, or one above its ceiling; tool seconds longer than the signed window; and a no-progress count
     outside 1 to LOOP_NO_PROGRESS_MAX.
+
+    With a menu the order is: the menus, the level, any lift, each standing approval in its order (_standing_fault),
+    then each strategy of each menu in its order (_strategy_fault), so an entry outside the menus is named before a
+    strategy no entry covers.
 
     verify and sign refuse such a scope, as they refuse what ai_endpoint_problem names, so no command loads an unsound
     block. sign runs no schema check, so every value the schema would refuse can reach this function, and each is
@@ -836,6 +1094,132 @@ def loop_limits(scope: dict[str, Any]) -> dict[str, int] | None:
         return None
     limits = scope["limits"]
     return {**{name: limits[name] for name in LOOP_BUDGETS}, LOOP_NO_PROGRESS: limits.get(LOOP_NO_PROGRESS, LOOP_NO_PROGRESS_DEFAULT)}
+
+
+def api_definition_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's api_definitions entries are refused, or None when they are not: an entry whose target names no one
+    host scope matching can read (_endpoint_host), or one definition, by its sha256, listed twice for one port of one
+    host.
+
+    verify and sign refuse such a scope, as they refuse what ai_endpoint_problem and mcp_server_problem name. An entry
+    that is not a mapping, or whose target or sha256 is not text or whose port is not a whole number, is passed over:
+    sign runs no schema check, and verify refuses it at the schema check, which runs first there.
+    """
+    # The harness names a call's entry by the call's definition hash, target and port. Two entries that
+    # fold to one host and port and list one hash would each be picked by a call spelled its way, with their own base
+    # path and words, so they are refused, and so is an entry whose target that reading cannot fold. One origin may
+    # list two definitions, and one definition two origins. Each reason quotes ids alone, escaped by json.dumps.
+    seen: dict[tuple[str, int, str], Any] = {}
+    entries = scope.get("api_definitions")
+    for entry in entries if isinstance(entries, list) else []:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("target"), str) or type(entry.get("port")) is not int
+                or not isinstance(entry.get("sha256"), str)):
+            continue
+        host = _endpoint_host(entry["target"])
+        if host is None:
+            return (f"api_definitions entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
+                    "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
+                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
+                    "no zone; write the target so and sign the scope again")
+        key = (host, entry["port"], entry["sha256"])
+        if key in seen:
+            return (f"api_definitions entries {json.dumps(seen[key])} and {json.dumps(entry.get('id'))} list one definition "
+                    "for one target and port as scope matching reads a target: a name in lower case with one trailing dot "
+                    "removed, and an IP address in canonical form, an IPv4-mapped IPv6 address as its IPv4 address and "
+                    "IPv6 compressed; a call names its definition by its SHA-256, target and port, so list it once and "
+                    "sign the scope again")
+        seen[key] = entry.get("id")
+    return None
+
+
+def _target_spelling(target: str) -> str | None:
+    """A target as scope matching folds it, or None when naming.canonical_target refuses it: a name or an address as
+    that function spells it, and a range as ipaddress spells the network, as target_lines reads one."""
+    try:
+        folded = naming.canonical_target(target)
+    except naming.GraphError:
+        return None
+    if "/" in folded:
+        try:
+            return ipaddress.ip_network(folded, strict=False).compressed
+        except ValueError:
+            pass
+    return folded
+
+
+def session_send(session: Any) -> str | None:
+    """How the sign-in tool sends an accounts entry's session at its check, as its --session-send takes it: `header`
+    for a session with no send or send header and no cookie_name, `cookie:<cookie_name>` for send cookie with a
+    cookie_name of COOKIE_NAME, and None for anything else, a session that is not a mapping included."""
+    if not isinstance(session, dict):
+        return None
+    send, name = session.get("send", "header"), session.get("cookie_name")
+    if send == "header" and "cookie_name" not in session:
+        return "header"
+    if send == "cookie" and isinstance(name, str) and COOKIE_NAME.fullmatch(name):
+        return f"cookie:{name}"
+    return None
+
+
+def account_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's accounts entries are refused, or None when they are not: an id that begins with accountsource.PREFIX,
+    two entries with one id, two entries with one credential_ref, an entry whose target is not one of the scope's
+    targets once both are folded (_target_spelling), or an entry whose sign-in session sends itself in a form
+    session_send does not take.
+
+    verify refuses such a scope, and sign and knight scope sign (cli._sign_checked) refuse to sign it. An entry that is
+    not a mapping, or whose id is not text, is passed over, and so is a credential_ref or a target that is not text:
+    sign runs no schema check, and verify refuses such an entry at the schema check, which runs first there.
+    """
+    # A call names its account by id, so two entries with one id could each be the account a call means. A
+    # credential_ref names one sealed file (accounts.source_for), so two entries with one handle would sign in with one
+    # credential. An account belongs to a target the scope lists, so a signer never signs an account for a host the
+    # targets do not name. Each reason quotes ids alone, escaped by json.dumps, and never a target, a role or a handle.
+    # An id that begins with the sealed source prefix could read as a dropped account's source to knight account key
+    # remove (accounts.remove), so it is refused, in words that do not quote it.
+    # Imported here, from the leaf that imports nothing of Knight's, so a scope check never loads the account store or
+    # the evidence store behind it.
+    from knight.accountsource import PREFIX
+
+    ids: set[str] = set()
+    handles: dict[str, str] = {}
+    listed = scope.get("targets")
+    targets = {_target_spelling(t) for t in listed if isinstance(t, str)} if isinstance(listed, list) else set()
+    targets.discard(None)
+    entries = scope.get("accounts")
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        ident = entry["id"]
+        if ident.startswith(PREFIX):
+            return (f"an accounts entry has an id that begins with {PREFIX}, as every sealed account source name does, "
+                    "so knight account key remove could read the id as a source; give the account another id and sign "
+                    "the scope again")
+        if ident in ids:
+            return (f"accounts entries share the id {json.dumps(ident)}; a call names its account by id, so give each "
+                    "entry an id of its own and sign the scope again")
+        ids.add(ident)
+        handle = entry.get("credential_ref")
+        if isinstance(handle, str):
+            if handle in handles:
+                return (f"accounts entries {json.dumps(handles[handle])} and {json.dumps(ident)} name one credential_ref; "
+                        "one handle names one sealed credential, so give each account a handle of its own and sign the "
+                        "scope again")
+            handles[handle] = ident
+        target = entry.get("target")
+        if isinstance(target, str) and _target_spelling(target) not in targets:
+            return (f"accounts entry {json.dumps(ident)} names a target that is not one of the scope's targets as scope "
+                    "matching reads a target: a name in lower case with one trailing dot removed, and an IP address or "
+                    "range in canonical form; an account belongs to a target the scope lists, so write its target as one "
+                    "of them and sign the scope again")
+        signin = entry.get("signin")
+        session = signin.get("session") if isinstance(signin, dict) else None
+        if isinstance(session, dict) and session_send(session) is None:
+            return (f"accounts entry {json.dumps(ident)} sends its sign-in session at the check in a form the sign-in "
+                    "tool does not take: session send is header or cookie, header when it is left out, and cookie_name, "
+                    "1 to 64 characters from letters, digits, _, . and -, is given with send cookie alone; write the "
+                    "session so and sign the scope again")
+    return None
 
 
 def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, expected: str | None = None) -> dict[str, Any]:
@@ -879,7 +1263,8 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     if problems:
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
-    duplicate = ai_endpoint_problem(scope) or mcp_server_problem(scope) or campaign_problem(scope)
+    duplicate = (ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
+                 or campaign_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

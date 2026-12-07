@@ -1,0 +1,146 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "apishop",
+    "version": "1",
+    "description": "The api lab profile's practice API (lab/apishop/server.py)."
+  },
+  "paths": {
+    "/items": {
+      "get": {
+        "operationId": "itemsByName",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "pear"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      },
+      "post": {
+        "operationId": "addItem",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "example": "fig"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteItems",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "plum"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      }
+    },
+    "/items/count": {
+      "get": {
+        "operationId": "itemCount",
+        "parameters": [
+          {
+            "name": "min",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "setCount",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "min"
+                ],
+                "properties": {
+                  "min": {
+                    "type": "integer",
+                    "example": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      }
+    },
+    "/carts": {
+      "delete": {
+        "operationId": "deleteCart",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "example": 1
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      }
+    }
+  }
+}

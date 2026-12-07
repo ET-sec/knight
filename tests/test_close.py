@@ -5,7 +5,9 @@ engagement keeps file custody (tests/conftest.py), so its wrapped root is a file
 beside it shows that closing one leaves the other whole.
 """
 
+import base64
 import contextlib
+import dataclasses
 import errno
 import json
 import os
@@ -14,6 +16,7 @@ import shutil
 import stat
 import threading
 import time
+import urllib.parse
 import warnings
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,9 +27,10 @@ import yaml
 
 import knightd_fixtures as kf
 import queue_rows
-from knight import (approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
+from knight import (accounts, approval, audit, cli, close, commit, commitsvc, credential, decision, dispatch, eventlog, graph, keystore,
                     knightd, parse, paths, queuestore, records, run, scope, signer)
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
+from test_scope import ADMIN, CUSTOMER, accounts_doc
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT, OTHER = "lab-001", "lab-002"
@@ -1540,3 +1544,45 @@ def test_a_close_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passkey_i
         close.close(ENGAGEMENT, verified["operator"], private, keys[1], verified_scope=verified, passkey_signer=sign)
     assert asked == [] and checked == []
     assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before and before[1]
+
+
+# --- a test account's sealed password -------------------------------------------------------------------
+
+
+def secret_forms(secret: bytes) -> list[bytes]:
+    """`secret` as a writer could leak it: raw; percent-encoded as quote writes it and with every byte escaped, in upper
+    and in lower case; and base64 in both alphabets as the stable core at each of the three offsets a prefix can leave
+    it at, which a padded, an unpadded and an embedded copy each hold (broker/serve.py base64_cores)."""
+    forms = [secret, urllib.parse.quote_from_bytes(secret, safe="").encode("ascii"),
+             "".join(f"%{b:02X}" for b in secret).encode("ascii"), "".join(f"%{b:02x}" for b in secret).encode("ascii")]
+    for offset in (0, 1, 2):
+        start, end = (8 * offset + 5) // 6, 8 * (offset + len(secret)) // 6
+        core = base64.b64encode(bytes(offset) + secret)[start:end]
+        forms += [core, core.translate(bytes.maketrans(b"+/", b"-_"))]
+    return forms
+
+
+def test_the_close_record_does_not_name_an_account_secret(home, tmp_path, keys, idle_daemons):
+    # Close shreds the tool key store that holds a scope's test account passwords, so what it writes is searched for
+    # one: its engagement_closed entry, the outcome it returns, its marker, every file left under the Knight home and
+    # the chain's bytes. It passed when written, since close names no key's bytes; a scratch copy of close.py that put
+    # the password in its entry's data, raw, percent-encoded or in base64 behind a two byte prefix, failed it.
+    path = tmp_path / "accounts.yaml"
+    path.write_text(yaml.safe_dump(accounts_doc(CUSTOMER, ADMIN)))
+    scope.sign(path, keys[0])
+    verified = scope.verify(path, keys[1])
+    password = b"lab-canary-" + secrets.token_hex(16).encode("ascii")
+    secret = b"customer@example.test:" + password
+    accounts.add(ENGAGEMENT, "customer", bytearray(secret), verified)
+    assert records.toolkeys_dir(ENGAGEMENT).exists()
+    sealed.key(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    outcome = closed(ENGAGEMENT, keys, verified)
+    (entry,) = [e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CLOSED]
+    assert outcome.entry["kind"] == audit.CLOSED and not records.toolkeys_dir(ENGAGEMENT).exists()
+    texts = {"the entry": json.dumps(entry).encode(), "the outcome": repr(dataclasses.asdict(outcome)).encode(),
+             "the marker": audit.closed_path(ENGAGEMENT).read_bytes(), "the chain": audit.chain_path(ENGAGEMENT).read_bytes()}
+    texts |= {str(p): p.read_bytes() for p in files_under(records.home())}
+    for value in (password, secret):
+        found = [where for where, text in texts.items() for form in secret_forms(value) if form in text]
+        assert found == [], found

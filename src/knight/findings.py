@@ -199,9 +199,10 @@ SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
 STATUSES = ("candidate", "verified", "dropped")
 # Which record field holds scanner alerts, and the tool and parser each came from.
 ALERT_PARSERS = {"zap": "zap_json_v1"}
-# The work a finding may come from to be replayed: ZAP's passive baseline, scan class, and ZAP's active scan, exploit
-# class. The gate allows a replay of exploit class work only with its own signed approval (policy/gate.rego, replay_ok).
-REPLAY_SOURCES = {("zap", "baseline"), ("zap", "active")}
+# The work a finding may come from to be replayed: ZAP's passive baseline, scan class, and ZAP's active scan and its API
+# scan, exploit class. The gate allows a replay of exploit class work only with its own signed approval
+# (policy/gate.rego, replay_ok).
+REPLAY_SOURCES = {("zap", "baseline"), ("zap", "active"), ("zap", "api")}
 # What a finding takes from the alert of a later source that takes its found_by (_read): the work and what it reported.
 MOVED_FIELDS = ("found_by", "title", "severity", "evidence_excerpt", "attack")
 REPLAY_METHODS = ("GET", "HEAD")
@@ -263,13 +264,15 @@ GOAL_ID = re.compile(r"F-[0-9a-f]{24}")
 # requests the proxy's one-request pin cannot hold, and knight-net's per-engagement isolation confines it instead.
 REPLAY_CALL = ("web", "replay", "request")
 REPLAY_ACTIVE_CALL = ("web", "replay", "active")
-REPLAY_ACTIVE_SOURCE = ("zap", "active")
+# The work replay.active replays: ZAP's active scan, and its API scan, whose GET findings carry an attack in the query
+# as the active scan's do.
+REPLAY_ACTIVE_SOURCES = frozenset({("zap", "active"), ("zap", "api")})
 
 
 def web_replay_call(tool: str | None, profile: str | None) -> tuple[str, str, str]:
     """The lane, tool and profile of the replay call for a web finding found by `tool`/`profile`: the non-proxied
-    replay.active for ZAP's active scan, replay.request for every other work a replay may come from."""
-    return REPLAY_ACTIVE_CALL if (tool, profile) == REPLAY_ACTIVE_SOURCE else REPLAY_CALL
+    replay.active for ZAP's active scan and its API scan, replay.request for every other work a replay may come from."""
+    return REPLAY_ACTIVE_CALL if (tool, profile) in REPLAY_ACTIVE_SOURCES else REPLAY_CALL
 
 
 REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")

@@ -45,6 +45,9 @@ from knight import egress, tools
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
 ROOT = Path(__file__).resolve().parents[1]
+# The reason a test of code that only ever runs inside a Linux container (its image is Linux) is skipped elsewhere,
+# as on macOS, where it fails for want of what only Linux has (the macOS triage of main 04694f2e, rows 3, 4 and 6).
+CONTAINER_ONLY = "container-only code, runs on Linux"
 HOST = "tls.lab.test"
 OTHER = "juice.lab.test"
 ADDRESS = "192.0.2.10"
@@ -87,6 +90,9 @@ def load_serve():
 
 @pytest.fixture
 def serve(monkeypatch):
+    # Every test that takes this fixture runs the proxy's code, which runs only in its Linux container.
+    if sys.platform != "linux":
+        pytest.skip(CONTAINER_ONLY)
     mod = load_serve()
     monkeypatch.setattr(mod, "harden", lambda: None)
     return mod
@@ -1610,6 +1616,7 @@ def test_the_proxy_hardens_itself_before_it_makes_a_buffer_for_the_leaf_key(serv
     assert order == ["harden", "buffer", "buffer", "buffer"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 def test_harden_leaves_its_process_with_no_core_dump_and_not_dumpable(tmp_path):
     # In a child, since harden cannot be undone in the test's own process.
     child = (

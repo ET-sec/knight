@@ -97,7 +97,17 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # is the hash-locked pyrit/requirements.txt, which pip --require-hashes checks the same way. The exemption is looked at
 # again at each PyRIT version bump: that commit repeats the provenance check, and pyrit leaves this set in it once
 # the release has provenance.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
+# invoke-atomic joined on 2026-12-05 because none of its four upstreams
+# publishes a signature Knight can check, as checked that day: the PowerShell 7.7.0 release carries hashes.sha256 and no
+# .asc or .sig; Invoke-AtomicRedTeam 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's package hash
+# (no signature block in any script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has
+# no releases at all and is pinned by commit; the Ubuntu packages behind its ssh client are pinned from the snapshot
+# archive. Its control is invoke-atomic/tool.lock, which pins every artifact by SHA-256, and invoke-atomic/Dockerfile,
+# which fetches each one by an ADD --checksum line the Docker build checks (`_checked_adds`), fetches nothing else at
+# build and nothing at run time. invoke-atomic leaves this set in the commit that pins a release whose upstream signs
+# it in a form Knight checks; PowerShell from Microsoft's signed apt repository, which needs a supply kind Knight does
+# not have, is still open.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -105,8 +115,10 @@ EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # spike P3.
 _NO_ATTESTATION = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
 _UNTIL_P3 = "installs without one, since nobody has yet confirmed what its upstream signs"
+# invoke-atomic's upstreams are not on PyPI, so the PyPI sentence would be false for it.
+_NO_SIGNATURE = "installs by pinned hash only: its upstreams publish no signature Knight can check"
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
-                "pyrit": _NO_ATTESTATION}
+                "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE}
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -659,7 +671,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
     is the one the folder builds today: for openpgp a file the Dockerfile copies from the verified artifacts, with no
     ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
-    Dockerfile's base; and for pypi_hash a hash requirements.txt pins for the same version. A folder whose kind pins
+    Dockerfile's base; for pypi_hash a hash requirements.txt pins for the same version; and for none, an upstream that
+    signs nothing, an ADD line that fetches the artifact's url checked against its SHA-256 (`_checked_adds`), with no
+    RUN that fetches (`_fetches`) and every base pinned by digest (`_digest_bases`). A folder whose kind pins
     no signer identity is held by its pins alone, so for registry_digest and pypi_hash every base the Dockerfile builds
     from is pinned by digest (`_digest_bases`), the build fetches nothing of its own and runs no here-document
     (`_fetches`), and for pypi_hash the whole dependency tree installs through pip --require-hashes from a
@@ -692,6 +706,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
             found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
         elif row.kind == "pypi_hash":
             found.extend(_wheels(path, shown, entry) + _hashed_tree(path, row.hosts) + _digest_bases(path) + _fetches(path))
+        elif row.kind == "none":
+            found.extend(_checked_adds(path, shown, entry) + _sealed_runs(path) + _digest_bases(path)
+                         + _fetches(path, adds_checked=True))
     except (OSError, UnicodeDecodeError) as exc:
         found.append(f"{shown}: cannot read the pins in {path.name}: {exc}")
     return found
@@ -846,15 +863,16 @@ def _exec_form(line: str) -> list[str] | None:
     return argv if isinstance(argv, list) and all(isinstance(a, str) for a in argv) else None
 
 
-def _fetches(path: Path) -> list[str]:
+def _fetches(path: Path, *, adds_checked: bool = False) -> list[str]:
     """A build of a tool with no signer identity fetches nothing of its own: no RUN or ADD line of the Dockerfile at
     `path` names an address or curl, wget, apt-get or apk, no ADD takes a git address, and no RUN takes a
     here-document, whose lines are not RUN lines and so would go unread. Its pinned base and its hashed requirements
-    are all it pulls."""
+    are all it pulls. With `adds_checked`, for an upstream that signs nothing (kind none), the ADD lines are
+    `_checked_adds`'s to judge, and this reads the RUN lines alone."""
     found = []
     for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
         words = line.split(" ")
-        if words[0].upper() not in ("RUN", "ADD"):
+        if words[0].upper() not in (("RUN",) if adds_checked else ("RUN", "ADD")):
             continue
         if words[0].upper() == "RUN" and "<<" in line:
             # A here-document's body follows on lines of its own, which this check reads as other
@@ -868,6 +886,72 @@ def _fetches(path: Path) -> list[str]:
         if what is not None:
             found.append(f"{path.name}/Dockerfile: {words[0]} fetches during the build ({what}); a tool with no signer "
                          f"identity is held by its pins alone, so its build fetches nothing: {line}")
+    return found
+
+
+# The one ADD form a build folder whose upstream signs nothing (kind none) may hold: one HTTPS file, the SHA-256 the
+# Docker build checks it against before it writes a byte into the image, and an absolute destination. BuildKit does
+# not unpack a file it fetches by address, so the line fetches exactly the bytes the lock pins and nothing else.
+CHECKED_ADD = re.compile(r"ADD --checksum=sha256:(?P<sha256>[0-9a-f]{64}) (?P<url>https://\S+) (?P<dest>/\S*)")
+
+
+# A parser directive on a Dockerfile's first lines: `syntax` makes the build pull a frontend image by its own name, and
+# `escape` moves the line continuation, so the lines this check reads would no longer be the instructions Docker runs.
+PARSER_DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
+# The one RUN form a build folder whose upstream signs nothing may hold: the step has no network, so it can fetch
+# nothing whatever its command names. The ADD lines are the only way a byte reaches the build.
+SEALED_RUN = re.compile(r"RUN --network=none (?!--)\S.*")
+
+
+def _sealed_runs(path: Path) -> list[str]:
+    """A build of a tool whose upstream signs nothing cannot fetch from a RUN step at all, rather than by a list of
+    programs it must not name: every RUN line of the Dockerfile at `path` starts `RUN --network=none` and takes no other
+    flag. No line is a parser directive, and no line ends in a backslash, since Docker drops a comment or an empty line
+    inside a continued instruction and runs the next line as part of it, which `_logical_lines` would read as a new
+    one."""
+    found = []
+    raw = (path / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    for number, line in enumerate(raw, start=1):
+        if PARSER_DIRECTIVE.match(line.strip()):
+            found.append(f"{path.name}/Dockerfile:{number}: a parser directive changes what the build pulls or how its "
+                         "lines are read; a tool whose upstream signs nothing takes none")
+        if line.rstrip().endswith("\\"):
+            found.append(f"{path.name}/Dockerfile:{number}: a continued line; a tool whose upstream signs nothing writes "
+                         "each instruction on one line, so the check reads what Docker runs")
+    for line in _logical_lines("\n".join(raw)):
+        if line.split(" ")[0].upper() == "RUN" and not SEALED_RUN.fullmatch(line):
+            found.append(f"{path.name}/Dockerfile: a RUN without --network=none as its one flag; a tool whose upstream "
+                         f"signs nothing fetches only by its checked ADD lines: {line}")
+    return found
+
+
+def _checked_adds(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
+    """A build of a tool whose upstream signs nothing fetches each lock artifact once, by an ADD line of
+    `CHECKED_ADD`'s form naming that artifact's url and SHA-256, and fetches nothing else: every ADD line is of that
+    form and names an artifact of the lock, and every artifact has exactly one such line. With `_fetches` over the RUN
+    lines and `_digest_bases`, the lock's hashes and the base digests are then all the build pulls, and the Docker build
+    itself refuses a file whose bytes differ from the hash on its line."""
+    pinned = {(a["url"], a["sha256"]): a["name"] for a in entry["artifacts"] if "url" in a and "sha256" in a}
+    seen: dict[tuple[str, str], int] = {}
+    found = []
+    for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
+        if line.split(" ")[0].upper() != "ADD":
+            continue
+        match = CHECKED_ADD.fullmatch(line)
+        if match is None:
+            found.append(f"{path.name}/Dockerfile: an ADD that is not one HTTPS file with --checksum=sha256 and an "
+                         f"absolute destination; a tool whose upstream signs nothing fetches only that way: {line}")
+            continue
+        key = (match["url"], match["sha256"])
+        if key not in pinned:
+            found.append(f"{path.name}/Dockerfile: ADD fetches {match['url']} with a SHA-256 no artifact of {shown} "
+                         "pins for that address")
+            continue
+        seen[key] = seen.get(key, 0) + 1
+    for key, name in sorted(pinned.items(), key=lambda item: item[1]):
+        if seen.get(key, 0) != 1:
+            found.append(f"{shown}: artifact {name} is fetched by {seen.get(key, 0)} ADD lines of {path.name}/Dockerfile "
+                         "naming its url and SHA-256, and must be by exactly one")
     return found
 
 

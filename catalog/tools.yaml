@@ -144,12 +144,14 @@ catalog:
       profiles:
         baseline: scan
         active: exploit
+        api: exploit
       profile_never_auto:
         active: [data_change]
-      single_port: [baseline, active]
+        api: [data_change]
+      single_port: [baseline, active, api]
       oast: [active]
       last_reviewed: 2026-10-16
-      notes: Knight runs ZAP 2.17.0 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's
+      notes: Knight runs ZAP 2.17.0 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's. The api profile, from the same image, reads one API definition the signed scope pins by its SHA-256, builds the requests it names on the one origin and runs the same scanner on each, under the in-image wrapper; it is exploit class too
     playwright:
       lanes: [web, ai, identity]
       class: scan
@@ -380,6 +382,21 @@ catalog:
       single_port: [request, active, send]
       last_reviewed: 2026-10-29
       notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net
+    signin:
+      lanes: [web]
+      class: verify
+      status: proposed
+      origin: in_house
+      code: signin/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        account: verify
+      single_port: [account]
+      profile_never_auto:
+        account: [credential_use]
+      last_reviewed: 2026-12-01
+      notes: Knight's own sign-in step, built from signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account of the practice lab that the signed scope lists, takes that account's sealed password once on its standard input and records only digests
     schemathesis:
       lanes: [web]
       class: scan
@@ -542,6 +559,7 @@ catalog:
       status: proposed
       origin: third_party
       never_auto: [privilege_escalation, persistence, data_change]
+      wrapper: invoke-atomic/
       license: MIT
       upstream: https://github.com/redcanaryco/invoke-atomicredteam
       last_reviewed: 2026-10-13

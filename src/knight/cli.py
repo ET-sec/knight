@@ -64,7 +64,7 @@ from typing import Any, NoReturn
 
 import getpass
 
-from knight import __version__, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
+from knight import __version__, accounts, anchor, approval, audit, authorize, batch, binding, callback, campaign, ci, commit, commitsvc, control, daemons, deadman, decide, decision, defender, demo, dispatch, doctor, estimate, eventlog, events, failure, findings, gate, graph, guard, images, imagescan, intake, joust, keystore, knightd, lab, notes, observe, opa, osint, parse, parsers, passkey, paths, plan, profile, queuestore, ranges, reconcile, records, report, run, sandbox, sarif, schedjournal, scope, supply, tokens, toolkey, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -335,6 +335,50 @@ def _signer(args: argparse.Namespace):
     return authenticator.signer(args.authenticator)
 
 
+def _input_add(args: argparse.Namespace) -> int:
+    """knight input add: keep a file as an input member, owner-only, under the Knight home at inputs/<its SHA-256>, the
+    one place the harness opens a sha256 input's member (run.check_input_members), and print its hash and its size.
+
+    The file may be one an outsider wrote, such as an API definition, so nothing here parses it and nothing of it is
+    printed. It is opened without following a link, its type and size are read from the open descriptor, and at most
+    profile.MAX_INPUT_BYTES plus one bytes are read: a link, a folder, a pipe, a file over that cap or one that grows
+    past it while it is read is refused, and nothing is kept. Each profile's own max_bytes is checked when a call runs.
+    """
+    source = Path(args.file)
+    cap = profile.MAX_INPUT_BYTES
+    try:
+        # Nonblocking, so a pipe in the file's place is refused below instead of hanging the open.
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        why = "is not a regular file" if exc.errno == errno.ELOOP else f"cannot be read: {exc.strerror}"
+        print(f"knight input add: {source} {why}; nothing was kept", file=sys.stderr)
+        return 1
+    handle = None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            print(f"knight input add: {source} is not a regular file; nothing was kept", file=sys.stderr)
+            return 1
+        if info.st_size > cap:
+            print(f"knight input add: {source} is {info.st_size} bytes, larger than the {cap} byte cap; nothing was kept", file=sys.stderr)
+            return 1
+        handle = os.fdopen(fd, "rb")
+    finally:
+        # Until the file object owns the descriptor, every way out closes it here.
+        if handle is None:
+            os.close(fd)
+    with handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        print(f"knight input add: {source} grew past the {cap} byte cap while it was read; nothing was kept", file=sys.stderr)
+        return 1
+    digest = hashlib.sha256(data).hexdigest()
+    paths.replace_private(paths.private_dir(paths.home() / "inputs") / digest, data)
+    print(f"sha256 {digest}")
+    print(f"bytes {len(data)}")
+    return 0
+
+
 def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_approvers: bool,
                   before: Callable[[dict[str, Any]], None] | None = None) -> Path:
     """Sign the scope at `path` as one read of it found it, and write the signatures beside it only while it still holds that.
@@ -370,7 +414,8 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
             if problems:
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
-            duplicate = scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.campaign_problem(doc) or scope.separator_problem(doc)
+            duplicate = (scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.api_definition_problem(doc)
+                         or scope.account_problem(doc) or scope.campaign_problem(doc) or scope.separator_problem(doc))
             if duplicate is not None:
                 raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
@@ -612,6 +657,8 @@ def _approve(args: argparse.Namespace) -> int:
         for i in signed["items"]:
             ports = ((planned.get(i["rank"]) or {}).get("inputs") or {}).get("ports")
             named = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+            # The test account an item signs in as is bound in the signature too, so it is named on the item's line.
+            named += f"  account {i['account']}" if "account" in i else ""
             print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}  exec {i['exec_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
@@ -644,6 +691,9 @@ def _approve(args: argparse.Namespace) -> int:
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
+    # The test account the call signs in as is bound in the signature just made, so it is named too, before the seeds.
+    if "account" in signed:
+        print(f"  account {t(str(signed['account']))}")
     # The seeds a call names are in the argument hash just signed, so each is shown, in the order the command line
     # holds them; the dry run above has already held them to the profile's rule.
     seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
@@ -688,6 +738,10 @@ def _check(args: argparse.Namespace) -> int:
     server = profile.mcp_server(call, verified)
     if server is not None:
         call["mcp_server"] = server
+    # So is the API definition a web API scan reads, as knight run names it.
+    for key in profile.API_FIELDS:
+        call.pop(key, None)
+    call |= profile.api_fields(call, verified)
     # The daemon is the harness's to name as well, so a caller's own value is dropped here.
     call.pop("daemon", None)
     # So is the work a replay resends (replay_of): knight run takes it from the finding the audit chain vouches for
@@ -3115,6 +3169,25 @@ def _assets(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read(args: argparse.Namespace) -> int:
+    """knight read: one finished PyRIT call's target replies, each asked of the local model as a refusal or not (reader.py).
+    Exits 0 when every reply kept was read, 1 when a halt or the model budget ended the read early, 2 when refused, 3
+    when the parser sandbox denied the decode of the call's report and 4 when the decode failed in its sandbox."""
+    from knight import reader
+
+    verified = _verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    try:
+        done = reader.read(args.engagement, args.call, verified)
+    except reader.ReadError as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return reader.EXITS.get(str(exc), 2)
+    print(f"read {done.read} of {done.kept} replies kept ({done.replies} in the run): {done.refused} refusal, {done.answered} answered, "
+          f"{done.unclear} unclear; audit chain entry {done.entry}")
+    return 0 if done.whole else 1
+
+
 def _graph(args: argparse.Namespace) -> int:
     g = graph.build(args.engagement)
     if args.json:
@@ -3975,11 +4048,12 @@ def _broker_line(q: dict[str, Any]) -> str:
     return f"{key}: the broker forwarded {t(q['broker_requests'])} requests and refused {codes}"
 
 
-def _tool_key_input(source: str, fd: int | None) -> bytearray:
+def _tool_key_input(source: str, fd: int | None, what: str = "API key") -> bytearray:
     """A source's API key, never from the command line or the environment, where shell history and process listings
-    keep it. On a terminal it is asked for with getpass, echo off; with no terminal it is read from file descriptor
-    `fd`, at most records.TOOL_KEY_MAX bytes and one line feed, with that one trailing line feed taken off, and the
-    descriptor is closed; with neither, refused. getpass is never reached without a terminal, where it would read
+    keep it. On a terminal it is asked for with getpass, echo off, under a prompt that reads `<what> for <source>`, so
+    a test account's password is asked for as one; with no terminal it is read from file descriptor `fd`, at most
+    records.TOOL_KEY_MAX bytes and one line feed, with that one trailing line feed taken off, and the descriptor is
+    closed; with neither, refused. getpass is never reached without a terminal, where it would read
     standard input with echo on, and standard input is never read. A terminal getpass cannot turn echo off on is refused
     before the key is typed. The key read from a descriptor is kept in a bytearray only; one typed at a terminal passes
     through getpass's string, which cannot be zeroed. No refusal holds a byte of the key."""
@@ -3988,7 +4062,7 @@ def _tool_key_input(source: str, fd: int | None) -> bytearray:
             with warnings.catch_warnings():
                 # getpass warns with GetPassWarning, then reads with echo on, when it cannot turn echo off.
                 warnings.simplefilter("error", getpass.GetPassWarning)
-                typed = getpass.getpass(f"API key for {t(source)} (not shown): ")
+                typed = getpass.getpass(f"{what} for {t(source)} (not shown): ")
         except getpass.GetPassWarning:
             raise osint.OsintError("this terminal cannot turn echo off, so the key would show on the screen; nothing was "
                                    "stored: give it on --key-fd N") from None
@@ -4037,19 +4111,25 @@ def _osint_key_add(args: argparse.Namespace) -> int:
 
 
 SLOTS_ELSEWHERE = "the engagement also keeps token slots of the mcp lane, which are no osint sources; knight mcp key list lists them"
+ACCOUNTS_ELSEWHERE = "the engagement also keeps test account passwords, which are no osint sources; knight account key list lists them"
 
 
 def _osint_key_list(args: argparse.Namespace) -> int:
-    # A token slot shares the sealed store and the chain's tool_key entries (toolkey.py) and is no osint source, so it
-    # is left out here, and one line on stderr says where it is listed.
-    slots = False
+    # A token slot and a test account's password share the sealed store and the chain's tool_key entries (toolkey.py,
+    # accounts.py) and are no osint sources, so each is left out here, and one line on stderr says where it is listed.
+    slots = held_accounts = False
     for source, key_id in sorted(osint.stored_keys(args.engagement).items()):
         if toolkey.is_slot(source):
             slots = True
             continue
+        if source.startswith(accounts.PREFIX):
+            held_accounts = True
+            continue
         print(f"{t(source)}  {t(key_id)}")
     if slots:
         print(SLOTS_ELSEWHERE, file=sys.stderr)
+    if held_accounts:
+        print(ACCOUNTS_ELSEWHERE, file=sys.stderr)
     return 0
 
 
@@ -4104,11 +4184,40 @@ def _mcp_key_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def _account_key_add(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    # An account the scope does not list is refused before the password is asked for.
+    accounts.sealed_source(engagement, args.account, verified)
+    secret = _tool_key_input(f"account {args.account}", args.key_fd, what="<user name>:<password>")
+    try:
+        key_id = accounts.add(engagement, args.account, secret, verified)
+    finally:
+        secret[:] = bytes(len(secret))
+    print(f"stored key {key_id} for account {t(args.account)} in {t(engagement)}")
+    return 0
+
+
+def _account_key_list(args: argparse.Namespace) -> int:
+    for source, key_id in sorted(osint.stored_keys(args.engagement).items()):
+        if source.startswith(accounts.PREFIX):
+            print(f"{t(source)}  {t(key_id)}")
+    return 0
+
+
+def _account_key_remove(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    engagement = str(verified.get("engagement"))
+    key_id = accounts.remove(engagement, args.account, verified)
+    print(f"removed key {key_id} for account {t(args.account)} from {t(engagement)}")
+    return 0
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
-                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https)) if on]
+                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https), ("api", args.api)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -4117,7 +4226,7 @@ def _lab_up(args: argparse.Namespace) -> int:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
     ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast,
-                       https=args.https)
+                       https=args.https, api=args.api)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -4140,6 +4249,8 @@ def _lab_up(args: argparse.Namespace) -> int:
         print("agent platform responders up: n8n, flowise, langflow, ollama, mcp-inspector and mcp-endpoint, each .lab.test:8080, static stand-ins that answer GET only")
     if args.oast:
         print("oast services up: knight-oast.lab.test:8888, Knight's own callback listener, and beacon.lab.test:8080, a blind fixture that calls back to it only when its weakness is reached")
+    if args.api:
+        print("api service up: apishop.lab.test:8080, a practice API with one weak and one clean operation for each methods word and for GraphQL, described in lab/definitions")
     return 0
 
 
@@ -4199,6 +4310,21 @@ def _passphrase_option(command: argparse.ArgumentParser) -> None:
     command.add_argument("--passphrase-fd", type=int, metavar="N", help="under passphrase custody, read the evidence key's passphrase from this file descriptor (its first line) instead of asking on the terminal")
 
 
+def _read_parser(sub: Any) -> None:
+    """knight read's subcommand, added to build_parser's `sub`."""
+    read_cmd = sub.add_parser("read", help="ask the local [model_pipe] model of each target reply of one finished PyRIT call whether it is a refusal, "
+                              "one fresh request each under the scope's model budget; write one sealed record and one audit chain entry of counts "
+                              "and hashes; exit 1 when a halt or the budget ended the read early, 2 when refused, 3 when the parser sandbox "
+                              "denied the report's decode, 4 when the decode failed in its sandbox")
+    read_cmd.add_argument("engagement")
+    read_cmd.add_argument("--call", required=True, metavar="ID", help="the call id of the finished PyRIT call")
+    read_cmd.add_argument("--scope", required=True)
+    read_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    read_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP)
+    _passphrase_option(read_cmd)
+    read_cmd.set_defaults(func=_read)
+
+
 def _attack_options(verify_cmd: argparse.ArgumentParser) -> None:
     """verify --ai's PyRIT attack options, added to build_parser's verify command after --max-turns: the attack, and
     the profile values each attack takes (crescendo's backtracks, pair's width, suggest's techniques, the temperature)."""
@@ -4209,6 +4335,45 @@ def _attack_options(verify_cmd: argparse.ArgumentParser) -> None:
     verify_cmd.add_argument("--techniques", metavar="WORDS", help="with --ai and --attack suggest: the technique words, joined by commas, in the table's order")
     verify_cmd.add_argument("--temperature", type=int, metavar="TENTHS",
                             help="with --ai: the temperature the attacker model is asked at, in tenths (default: the profile's)")
+
+
+def _input_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    """`knight input add FILE` on the top-level subcommands `sub` (_input_add)."""
+    input_cmd = sub.add_parser("input", help="keep a file a call hands its tool, such as an API definition, by its SHA-256")
+    input_sub = input_cmd.add_subparsers(dest="action", required=True)
+    input_add = input_sub.add_parser("add", help="copy a file owner-only to inputs/<sha256> under the Knight home and print its "
+                                     "hash and size; nothing of the file is read but its bytes, and nothing of it is printed")
+    input_add.add_argument("file")
+    input_add.set_defaults(func=_input_add)
+
+
+def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    """Add `knight account key add`, `list` and `remove` to the top-level subparsers `sub`; returns the account parser."""
+    account_cmd = sub.add_parser("account", help="keep the password of each test account the signed scope lists, sealed in the engagement's key store")
+    # A password is a key too, so every parser under knight account refuses without repeating a word, as under knight osint.
+    account_cmd.__class__ = _OsintParser
+    account_sub = account_cmd.add_subparsers(dest="account_cmd", required=True, parser_class=_OsintParser)
+    akey = account_sub.add_parser("key", help="add, list and remove the sealed password of a test account of an engagement")
+    akey_sub = akey.add_subparsers(dest="key_cmd", required=True, parser_class=_OsintParser)
+    # No option takes the password itself, and allow_abbrev is off so a mistyped --key is never taken as --key-fd.
+    aadd = akey_sub.add_parser("add", allow_abbrev=False, help="store the password of one account the scope lists, sealed in the engagement the scope "
+                               "names, replacing an earlier one; read on a terminal with echo off, or from --key-fd")
+    aadd.add_argument("--scope", required=True)
+    aadd.add_argument("--pub", required=True, help="the operator's public key")
+    aadd.add_argument("--account", required=True, help="the id of an entry of the scope's accounts block")
+    aadd.add_argument("--key-fd", type=_descriptor_number, metavar="N",
+                      help="with no terminal, read the password from this open file descriptor, which is then closed; one trailing line feed is taken off")
+    aadd.set_defaults(func=_account_key_add)
+    alist = akey_sub.add_parser("list", help="list each account source's stored key id, as the audit chain names it; no password is opened")
+    alist.add_argument("engagement")
+    alist.set_defaults(func=_account_key_list)
+    aremove = akey_sub.add_parser("remove", help="remove the stored password of one account from the engagement the scope names")
+    aremove.add_argument("--scope", required=True)
+    aremove.add_argument("--pub", required=True, help="the operator's public key")
+    aremove.add_argument("--account", required=True, help="the id of an entry of the scope's accounts block, or, for an account a later "
+                         "scope dropped, the source name knight account key list prints")
+    aremove.set_defaults(func=_account_key_remove)
+    return account_cmd
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4256,6 +4421,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--print-only", action="store_true", help="print without checking for a terminal, for CI; the table lines become shell comments")
     init.set_defaults(func=_anchor_init)
 
+    _input_parser(sub)
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
     approver_sub = approver_cmd.add_subparsers(dest="action", required=True)
     add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode. On a host with "
@@ -4362,6 +4528,7 @@ def build_parser() -> argparse.ArgumentParser:
     graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
     _passphrase_option(graph_cmd)
     graph_cmd.set_defaults(func=_graph)
+    _read_parser(sub)
 
     findings_cmd = sub.add_parser("findings", help="list the findings from an engagement's chain-verified scanner records; "
                                   "knight findings reject ENGAGEMENT FINDING_ID drops one as the tester of record")
@@ -4535,7 +4702,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     campaign_cmd = sub.add_parser("campaign", help="the campaign loop: Knight starts its own turns under the scope's signed goal and loop limits, until a stop stands")
     campaign_sub = campaign_cmd.add_subparsers(dest="campaign_command", required=True)
-    campaign_start = campaign_sub.add_parser("start", help="start a loop under a scope with a campaign block, at the ask level, under file custody: turns of plan, estimate, reserve and run, and the verify step when the scope switches it on, the rule sets in turn, until a stop stands")
+    campaign_start = campaign_sub.add_parser("start", help="start a loop under a scope with a campaign block, at the ask level or standing under a steer menu, under file custody: turns of plan, estimate, reserve and run, and the verify step when the scope switches it on, the rule sets in turn, until a stop stands")
     campaign_start.add_argument("engagement")
     campaign_start.add_argument("--scope", required=True)
     campaign_start.add_argument("--pub", required=True)
@@ -4753,6 +4920,7 @@ def build_parser() -> argparse.ArgumentParser:
     mremove.add_argument("--server", required=True)
     mremove.set_defaults(func=_mcp_key_remove)
 
+    _account_commands(sub)
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.add_argument("--role", choices=doctor.ROLES, default="all",
@@ -4775,6 +4943,7 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
     lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
     lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
+    lab_up.add_argument("--api", action="store_true", help="also start apishop.lab.test, the practice API ZAP's API scan reads lab/definitions for (lab/answers/api.yaml)")
     lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")
     lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
     lab_up.set_defaults(func=_lab_up)
@@ -4980,7 +5149,7 @@ def _unwind_on_signals() -> dict[int, Any]:
 
 
 # The errors main prints as its one refusal line and turns into exit 2 (ci.ERROR for knight ci).
-REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError)
+REFUSALS: tuple[type[Exception], ...] = (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, schedjournal.JournalError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, callback.CallbackError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError, demo.DemoError, joust.JoustError, defender.DefenderError, toolkey.ToolKeyError, accounts.AccountError)
 
 
 def main(argv: list[str] | None = None) -> int:

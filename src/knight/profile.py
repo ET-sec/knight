@@ -93,6 +93,12 @@ KNOWN_SLOTS |= AI_SLOTS
 # never the call, and only for an mcp lane profile.
 MCP_SLOTS = frozenset({"mcp.path", "mcp.scheme", "mcp.server_name"})
 KNOWN_SLOTS |= MCP_SLOTS
+# A web API scan's slots (run.api_slots): the base path, the kind and the format of the api_definitions entry
+# of the signed scope that api_fields named for the call, never a caller's.
+API_SLOTS = frozenset({"api.base_path", "api.kind", "api.format"})
+KNOWN_SLOTS |= API_SLOTS
+# The fields api_fields sets on a web API scan, each harness-only (run.HARNESS_ONLY), so a caller's value is discarded.
+API_FIELDS = ("api_definition", "api_methods", "api_values", "api_sha256", "api_scheme")
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
 # and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like
@@ -111,6 +117,16 @@ KNOWN_SLOTS |= OBJECTIVE_SLOTS | CANARY_SLOTS
 # approval for one remove covers no other. Only the harness fills it, never the call, and only for an ai lane profile.
 CANARY_DOC_SLOT = "ai.canary_doc"
 KNOWN_SLOTS |= {CANARY_DOC_SLOT}
+# The account slots: the typed sign-in step of the accounts entry of the signed scope that the call's top-level
+# `account` names, and the Host header built for that entry's target. Only the harness fills them, from the signed
+# scope and never from the call, and only for a web lane profile that takes its key on standard input
+# (credential_delivery: stdin). The run loop fills them (run.account_slots). The password field's slot is named
+# pass_field, since a slot whose name holds a key word reads as a key passed in argv (scripts/check_repo.py
+# check_key_delivery); it carries the name of the form field, never the password.
+ACCOUNT_SLOTS = frozenset({"account.kind", "account.path", "account.username_field", "account.pass_field",
+                           "account.session_kind", "account.session_name", "account.check_path",
+                           "account.session_send", "account.host_header"})
+KNOWN_SLOTS |= ACCOUNT_SLOTS
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -587,6 +603,36 @@ def mcp_server(call: dict[str, Any], verified_scope: dict[str, Any]) -> str | No
     return None
 
 
+def api_fields(call: dict[str, Any], verified_scope: dict[str, Any], values: dict[str, Any] | None = None) -> dict[str, Any]:
+    """For a web API scan (web, zap, profile api), the id of the one api_definitions entry of the signed scope that lists
+    the call's pinned definition for its target, egress_port and scheme, with the call's methods and values words and its
+    pin and scheme, which the gate holds to the entry again; {}
+    for any other call and when zero entries or several fit.
+
+    Set where mcp_server is set, once the call's egress_port is known: the run loop, the planner's preflight and
+    `knight gate check`. `values` is the profile's reading of the call's inputs, defaults applied; when it is not given
+    the zap.api profile reads the call's inputs here, and a call it refuses gets {}. The gate refuses a web API scan
+    without the fields. The target is compared as written, as the gate compares it, and a port matches only as a whole
+    number on both sides.
+    """
+    port = call.get("egress_port")
+    entries = verified_scope.get("api_definitions")
+    if (call.get("lane"), call.get("tool"), call.get("profile")) != ("web", "zap", "api") or not isinstance(entries, list) or type(port) is not int:
+        return {}
+    if values is None:
+        try:
+            values = load("web", "zap", catalog_profile="api").values(call.get("inputs") if isinstance(call.get("inputs"), dict) else {})
+        except (ProfileError, TypeError):
+            return {}
+    pin, scheme = values.get("definition"), values.get("scheme")
+    ids = [e.get("id") for e in entries if isinstance(e, dict) and e.get("target") == call.get("target") and type(e.get("port")) is int
+           and e.get("port") == port and e.get("sha256") == pin and e.get("scheme") == scheme]
+    if len(ids) != 1 or not isinstance(ids[0], str) or not ids[0]:
+        return {}
+    return {"api_definition": ids[0], "api_methods": values.get("methods"), "api_values": values.get("values"), "api_sha256": pin,
+            "api_scheme": scheme}
+
+
 def _osint_port(tool: Any, root: Path | None) -> dict[str, Any]:
     # Imported here: knight.tools imports this module. The port is the gate's input, so the catalog is read as the
     # gate reads it, and a catalog tools.parse_catalog refuses (a CatalogError, a TypeError) gives no port.
@@ -750,7 +796,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
         # `SETUID` or `SETGID` would let the tool become the proxy's user, whose sockets alone its guard lets out.
         raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
     slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
-                | (PROXY_SLOTS if "proxy" in data else set()))
+                | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -760,7 +806,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
             name = arg.split("=", 1)[0].lstrip("-")
             if arg.startswith("-") and name in forbidden:
                 raise ProfileError(f"argument {arg} is a forbidden flag")
-            m = SLOT.match(arg)
+            m = _account_slot(SLOT.match(arg), arg, slots_ok)
             if m and m.group(1) == BROKER_SLOT and BROKER_SLOT not in slots_ok:
                 raise ProfileError(f"slot {arg} is filled only for a profile with a broker map, and this profile names none")
             if m and m.group(1) in PROXY_SLOTS and m.group(1) not in slots_ok:
@@ -861,6 +907,24 @@ def validate(data: Any, lane: str, tool: str) -> None:
     timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _refused_account_slots(data: dict[str, Any], lane: str) -> frozenset[str]:
+    """The account slots a profile may not name: none for a web lane profile that takes its key on standard input
+    (credential_delivery: stdin), every one of ACCOUNT_SLOTS for any other. validate takes them out of the slots it
+    allows."""
+    account_ok = lane == "web" and data.get("credential_delivery") == "stdin"
+    return frozenset() if account_ok else ACCOUNT_SLOTS
+
+
+def _account_slot(m: re.Match[str] | None, arg: str, slots_ok: set[str]) -> re.Match[str] | None:
+    """`m`, the slot match of the template argument `arg`, returned unchanged, after refusing an account slot that
+    `slots_ok` left out (_refused_account_slots): it is filled only for a web lane profile that takes its key on
+    standard input. Since ACCOUNT_SLOTS is in KNOWN_SLOTS, a slot of it is out of `slots_ok` exactly when the profile
+    is not such a profile."""
+    if m and m.group(1) in ACCOUNT_SLOTS - slots_ok:
+        raise ProfileError(f"slot {arg} is filled only for a web lane profile that takes its key on standard input")
+    return m
 
 
 def _validate_attack(ids: Any) -> None:

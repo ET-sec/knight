@@ -129,6 +129,33 @@ rows:
     second_source:
       - the matching release tag in the upstream repository, github.com/microsoft/PyRIT
     cooldown_days: 7
+  # Checked 2026-12-05: no upstream of invoke-atomic publishes a signature
+  # Knight can check. The PowerShell 7.7.0 release carries hashes.sha256 and no .asc or .sig file; Invoke-AtomicRedTeam
+  # 2.3.0 and powershell-yaml 0.4.12 carry only the PowerShell Gallery's SHA-512 package hash (no signature block in any
+  # script or manifest, no .signature.p7s, no release files on GitHub); atomic-red-team has no releases and is pinned by
+  # commit; the ssh client's Ubuntu packages come from the snapshot archive of 2026-12-01. invoke-atomic/tool.lock pins
+  # every file by SHA-256, the Dockerfile fetches each by an ADD --checksum line the build checks, and nothing else is
+  # fetched at build or at run time. A second place to compare a hash: the release's hashes.sha256 for the PowerShell
+  # tarball, the gallery's package hash for each module (fetched from the gallery's blob store, where its package
+  # address redirects), and the snapshot's Packages index for each Ubuntu package. The Atomic Red Team test file has
+  # none beyond its commit. Every pin was published at least 7 days before it was taken. A build's redirects (GitHub
+  # sends release files to release-assets.githubusercontent.com) are the Docker build's own; the hash on each ADD line
+  # holds the bytes wherever they come from.
+  - tool: invoke-atomic
+    kind: none
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://github.com
+      - https://devopsgallerystorage.blob.core.windows.net
+      - https://raw.githubusercontent.com
+      - https://snapshot.ubuntu.com
+    second_source:
+      - the release's hashes.sha256 for the PowerShell tarball, github.com/PowerShell/PowerShell
+      - the PowerShell Gallery's package hash for Invoke-AtomicRedTeam and powershell-yaml
+      - the Packages index of snapshot.ubuntu.com 20261201T000000Z for each Ubuntu package
+    cooldown_days: 7
   # Unconfirmed: nobody has yet checked whether Playwright publishes any hash or signature for its
   # Chromium downloads, or which hosts serve them. Playwright with Chromium installs with GA-306c's build folder
   # (GA-305a PR2); until then no fetch for it is allowed, so it lists no host.

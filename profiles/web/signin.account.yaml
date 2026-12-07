@@ -1,0 +1,89 @@
+# Sign-in profile for the web lane: sign in as one test account of the
+# practice lab that the signed scope lists, on one port of the target, check
+# that the session works, and record only digests of what came back. Field
+# reference: docs/tools/web.md.
+#
+# The signin tool is proposed in the catalog, so the gate refuses every call
+# to it until the tool is admitted. The run loop's account route
+# (run.account_slots) fills the account slots and hands the tool its
+# password.
+#
+# The profile offers https and http, and the call names one: its scheme input
+# has no default, and the run loop refuses a call whose scheme is not the one
+# the signed scope's sign-in step names, https when the step names none
+# (run.account_slots). Like replay.active it does not use the
+# per-call egress proxy: over https the tool checks the target's certificate
+# against the pinned bundle its image ships, and only that bundle, and writes
+# nothing until the check passes. http happens only where the signed scope
+# writes it, and the signing summary says the password then crosses the
+# network unencrypted.
+#
+# Built by Knight from signin/ (signin.py --signin, standard library only,
+# base image by digest, the pinned bundle checked at build, pip, ensurepip and
+# every shell removed; its own image, as the client that
+# carries a password may trust the pinned bundle alone). The tool
+# dials the address the gate approved ({resolved_ip}) on the one port the
+# call names, with no proxy, and takes the call's target as written
+# ({target}). It sends one POST of the account's sign-in path with the user
+# name and password in a JSON or form body, follows no redirect, and takes
+# the session by the account's typed rule: the one Set-Cookie of the named
+# cookie, or the string field of a JSON reply that the session name gives, a
+# top-level field or a dotted path of at most four object keys such as
+# authentication.token. It then sends one GET of the account's check path
+# carrying that session as the entry's session send says: in a Cookie or an
+# Authorization header by its kind, or as the one cookie it names. Each send is cut at 20 seconds and keeps at most
+# 1 MiB of the reply. It prints one JSON line: the two statuses, the SHA-256
+# of the session and of the check reply's body, that body's length and one
+# word of a fixed list, and never a header, a body, the user name, the
+# password or the session.
+#
+# The password: the account's password is sealed in the engagement's key
+# store (src/knight/accounts.py, filled by `knight account key add`). The
+# harness writes `<user name>:<password>` once as the one standard input
+# frame of decision 0043 item 11, the route the two MCP token profiles take,
+# and the tool reads it once and zeroes it. No proxy, no broker, no key file
+# and no environment variable carries it, and no argument names it.
+# src/knight/accounts.py PROFILES is this profile's row.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills. The account slots come from the signed scope's accounts entry that
+# the call's top-level account names (profile.ACCOUNT_SLOTS); the password
+# field's slot is named pass_field and carries the form field's name. No
+# input is free text.
+id: signin.account
+tool: signin
+lane: web
+catalog_profile: account
+class: verify
+build: signin
+binary: /opt/knight/signin.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+# The password reaches the tool on its standard input, once, and on no other way
+# (scripts/check_repo.py STDIN_KEY_PROFILES allows this profile).
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http, https]}
+  port: {type: port}
+argv_by_profile:
+  http: [signin, --signin, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}"]
+  https: [signin, --signin, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --check-path, "{account.check_path}", --session-send, "{account.session_send}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 60
+memory: 128m
+pids: 16
+# The tool's one line of JSON on standard output, read by stdout_jsonl and parsed by signin_v1 (parse.py), whose
+# records go to the run record's signins field.
+evidence: [stdout_jsonl]
+parser: signin_v1
+# What `knight plan --estimate` counts (decision 0017); profile.validate asks every profile for one. A sign-in sends
+# the one POST that signs in, and the one GET of the check path only when that gives a session.
+estimate:
+  requests_at_least: {http: 1, https: 1}

@@ -276,12 +276,14 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, https and https-pair profiles are named so
-    # their services come down too, and the tls and https volumes go with their pairs (agents;
-    # oast; https and https-pair).
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, accounts, https and https-pair profiles are
+    # named so their services come down too, and the tls and https volumes go with their pairs (agents;
+    # oast; https and https-pair; api; accounts).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans", "--volumes"]
+                                                "--profile", "oast", "--profile", "api", "--profile", "accounts", "--profile", "https", "--profile", "https-pair",
+                                                "down", "--remove-orphans",
+                                                "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -841,7 +843,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -868,14 +870,17 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
     # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
-    # tls-pair and oast) is one the line names. Failed before its change: lab.py had no TLS or
+    # tls-pair, oast, api, and accounts, whose seeder runs as a one-off container removed when it ends) is one the line
+    # names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
-    assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES
+    assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES and lab.API not in lab.PROFILES
+    assert lab.ACCOUNTS not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST} <= profiles
-    assert profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR} == set(lab.PROFILES)
+    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR}
+            == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
     assert f"--profile {lab.TLS}" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
@@ -1485,7 +1490,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def _ledgerline_server():
@@ -1813,7 +1818,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2006,7 +2011,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
     # The other services are built by compose, and knight-net builds no image (D-new 11).
     _, install = net
@@ -2879,7 +2884,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -4158,3 +4163,618 @@ def test_tlsbad_serves_a_legacy_only_case_under_an_rsa_leaf_on_its_own_port(tmp_
     # get_ciphers lists OpenSSL's TLS 1.3 suites as well, which the maximum version above shuts off.
     twelve = [c for c in context.get_ciphers() if c["protocol"] == "TLSv1.2"]
     assert twelve and all(c["kea"] == "kx-rsa" for c in twelve), [c["name"] for c in twelve]
+
+
+# --- The lab commit: the api profile, apishop, its definitions and its answer key --------------------------
+# Each test below failed before the change: the compose file had no apishop service, lab.py no API profile, and
+# lab/apishop, lab/definitions and lab/answers/api.yaml did not exist.
+
+APISHOP_WORDS = ("read", "write", "destructive")
+
+
+def _apishop_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def _apishop_server():
+    return _apishop_module("apishop_server_under_test", ROOT / "lab" / "apishop" / "server.py")
+
+
+def _apishop_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "api.yaml").read_text())
+
+
+def _apishop_requests(entry: dict, methods: str, values: str):
+    """What zap-active/active.py's reader builds from one definition the key lists, on apishop's origin."""
+    w = _apishop_module("zap_active_for_the_lab", ROOT / "zap-active" / "active.py")
+    key = _apishop_key()
+    a = w.args(["--address", "172.18.0.9", "--host", key["host"], "--port", str(key["port"]), "--scheme", key["scheme"], "--rate", "5",
+                "--scan-minutes", "2", "--policy", "lab-1"])
+    data = (ROOT / entry["file"]).read_bytes()
+    requests, _ = w.definition_requests(data, entry["kind"], entry["format"], entry["base_path"], methods, values,
+                                        w.origin(a) + entry["base_path"], w.scope_regex(a))
+    return requests
+
+
+def test_the_api_profile_is_one_of_the_known_profiles(fake, capsys):
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server = _apishop_server()
+    assert lab.API == "api" and lab.API not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    lab.up(api=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "api", "up"]
+    # Under the lure's rules: its profile, no published or exposed port, a read-only root, no capability, no new
+    # privileges, the lure's memory and process limits, the one internal network and the image's own non-root user.
+    lure, service = doc["services"]["lure"], doc["services"]["apishop"]
+    assert service["profiles"] == [lab.API]
+    assert service["networks"] == {"lab": {"aliases": [server.HOST]}}
+    for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes",
+                   "environment", "command", "depends_on"):
+        assert absent not in service, absent
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert service[key] == lure[key], key
+    assert service["read_only"] is True and service["cap_drop"] == ["ALL"]
+    assert (service["build"], service["image"], service["pull_policy"]) == ("apishop", "knight-lab-apishop:local", "build")
+    assert f"('127.0.0.1', {server.PORT})" in service["healthcheck"]["test"][-1]
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    assert {name for name, s in doc["services"].items() if lab.API in s.get("profiles", [])} == {"apishop"}
+    dockerfile = (ROOT / "lab" / "apishop" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (ROOT / "lab" / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert "apishop" not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+               if entry["package-ecosystem"] == "docker"]
+    assert [entry for entry in watched if "/lab/apishop" in entry.get("directories", [])] != []
+    # The CLI starts the profile and says which host came up (test_lab_up_net_refuses_the_other_profiles holds that
+    # --net refuses it).
+    assert cli.main(["lab", "up", "--api"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "api", "up"]
+    assert "apishop.lab.test:8080" in capsys.readouterr().out
+
+
+def test_the_api_answer_key_rows_match_their_one_source():
+    key, server = _apishop_key(), _apishop_server()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    assert set(key) == {"version", "host", "port", "scheme", "definitions", "operations", "graphql", "redirect"} and key["version"] == 1
+    assert key["host"] == server.HOST == doc["services"]["apishop"]["networks"]["lab"]["aliases"][0]
+    assert key["port"] == server.PORT and key["scheme"] == "http"
+    assert sorted(e["file"] for e in key["definitions"]) == sorted(f"lab/definitions/{p.name}" for p in (ROOT / "lab" / "definitions").iterdir())
+    # Each operation row is one route of the server, with its weakness; the redirect is the one route in no row.
+    rows = {(r["method"], r["path"]): r for r in key["operations"]}
+    assert set(rows) | {("GET", key["redirect"]["path"])} == set(server.ROUTES)
+    for route, row in rows.items():
+        assert set(row) == {"method", "path", "input", "in", "methods", "weak"}
+        assert row["weak"] == (server.ROUTES[route][0] == server.WEAK), route
+        assert row["in"] in ("query", "json") and row["methods"] in APISHOP_WORDS
+    assert {r["field"]: r["weak"] for r in key["graphql"]} == {f: w == server.WEAK for f, w in server.GRAPHQL_FIELDS.items()}
+    assert key["redirect"]["location"] == server.OFFSCOPE
+    # Every pair has a weak and a clean operation.
+    for word in APISHOP_WORDS:
+        assert {r["weak"] for r in key["operations"] if r["methods"] == word} == {True, False}, word
+
+
+@pytest.mark.parametrize("values", ["fixed", "examples"])
+def test_the_api_definitions_build_the_keys_operations_and_the_weak_ones_break_on_a_quote(values):
+    # The definitions describe apishop: under each methods word the reader builds one request for each row the word
+    # sends and no other, the JSON and the YAML OpenAPI files build the same requests, and a quote in a request's input
+    # breaks the weak operations' SQL alone, which is what ZAP's rule 40018 reads.
+    key, server = _apishop_key(), _apishop_server()
+    openapi = [e for e in key["definitions"] if e["kind"] == "openapi"]
+    (graphql,) = [e for e in key["definitions"] if e["kind"] == "graphql"]
+    for n, word in enumerate(APISHOP_WORDS):
+        allowed = set(APISHOP_WORDS[:n + 1])
+        built = [[(r.method, r.url, r.body, r.content_type) for r in _apishop_requests(e, word, values)] for e in openapi]
+        assert built[0] == built[1], word
+        requests = _apishop_requests(openapi[0], word, values)
+        paths = {(r.method, r.url.split(f":{key['port']}", 1)[1].split("?", 1)[0]) for r in requests}
+        assert paths == {(r["method"], r["path"]) for r in key["operations"] if r["methods"] in allowed}, word
+        for r in requests:
+            row = next(x for x in key["operations"] if (x["method"], x["path"]) == (r.method, r.url.split(f":{key['port']}", 1)[1].split("?", 1)[0]))
+            target = r.url.split(f":{key['port']}", 1)[1]
+            body = json.loads(r.body) if r.body else None
+            assert server.answer(r.method, target, r.body.encode() if r.body else b"").status == 200, target
+            if row["in"] == "query":
+                target = re.sub(rf"({row['input']}=)[^&]*", r"\1x'", target)
+            else:
+                body = {**body, row["input"]: "x'"}
+            broken = server.answer(r.method, target, json.dumps(body).encode() if body is not None else b"")
+            assert (broken.status == 500 and "SQLITE_ERROR" in json.dumps(broken.body)) == row["weak"], (target, broken.status)
+        gql = _apishop_requests(graphql, word, values)
+        fields = {server.GRAPHQL_FIELD.search(json.loads(r.body)["query"]).group(1): r for r in gql}
+        assert set(fields) == {g["field"] for g in key["graphql"] if g["methods"] in allowed}, word
+        for g in key["graphql"]:
+            if g["field"] not in fields:
+                continue
+            sent = json.loads(fields[g["field"]].body)
+            assert server.answer("POST", "/graphql", json.dumps(sent).encode()).status == 200
+            sent["variables"][g["input"]] = "x'"
+            broken = server.answer("POST", "/graphql", json.dumps(sent).encode())
+            assert (broken.status == 500 and "SQLITE_ERROR" in json.dumps(broken.body)) == g["weak"], g
+
+
+def test_apishop_redirects_off_the_origin_and_refuses_a_body_past_its_cap():
+    server = _apishop_server()
+    moved = server.answer("GET", "/api/go", b"")
+    assert moved.status == 302 and moved.headers == {"Location": "http://offscope.lab.test/"}
+    assert server.answer("GET", "/nothing", b"").status == 404 and server.answer("PUT", "/api/items", b"").status == 404
+    assert server.answer("POST", "/api/items", b"{").status == 400
+    # Every request opens a fresh database: a delete does not reach the next request.
+    assert server.answer("DELETE", "/api/items?name=pear", b"").status == 200
+    assert server.answer("GET", "/api/items?name=pear", b"").body == {"items": [{"id": 1, "name": "pear"}]}
+    assert server.BODY_CAP == 64 * 1024
+
+
+# --- Two test accounts of the lab, made by a one-shot seeder when the lab starts ---------------
+# Each test below failed before the change, but the stock address guard: lab.py had no accounts profile, the compose
+# file no seeder service, and lab/accounts did not exist. The stock address guard passed before it too; it holds the
+# repository to no stock address of the shop from here on.
+
+ACCOUNT_ROLES = ("customer", "administrator")
+# Canary passwords, 32 bytes each from the seeder's alphabet, with bytes that percent-encoding and base64 change.
+CANARY_PASSWORDS = {"customer": "Cy7!canary#cust$%(){}|~^_=?;:/@x", "administrator": "Ad9!canary#admn$%(){}|~^_=?;:/@y"}
+CANARY_HEX = {"customer": "0123456789abcdef", "administrator": "fedcba9876543210"}
+
+
+def _accounts_seeder():
+    spec = importlib.util.spec_from_file_location("accounts_seeder_under_test", ROOT / "lab" / "accounts" / "seeder.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _canary_secret(role: str) -> bytes:
+    return f"knight-{role}-{CANARY_HEX[role]}@lab.test:{CANARY_PASSWORDS[role]}".encode()
+
+
+def _canary_output(roles=ACCOUNT_ROLES) -> bytes:
+    return b"".join(b"account " + role.encode() + b" " + _canary_secret(role) + b"\n" for role in roles)
+
+
+def _seeding(monkeypatch, run, code=0, out=None, err=b""):
+    """subprocess.run for lab.up(accounts=True): the seeder's one-off run answers `out`, every other command `run`."""
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        if "-T" in dockerargv.args(argv) and lab.ACCOUNTS in dockerargv.args(argv):
+            return subprocess.CompletedProcess([], code, _canary_output() if out is None else out, err)
+        return done
+    monkeypatch.setattr(lab.subprocess, "run", call)
+
+
+def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
+    # lab.PROFILES is CI's pinned down line (scripts/check_repo.py LAB_STEPS), so accounts sits beside ai, mcp, agents
+    # and tls: its one service runs with `run --rm`, so no container of it outlives the start that ran it.
+    assert lab.ACCOUNTS == "accounts" and lab.ACCOUNTS not in lab.PROFILES
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    assert doc["services"][lab.ACCOUNTS_SERVICE]["profiles"] == [lab.ACCOUNTS]
+    profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
+    assert lab.ACCOUNTS in profiles
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+
+
+def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    seeder = doc["services"][lab.ACCOUNTS_SERVICE]
+    for key in ("environment", "env_file", "secrets", "configs", "volumes", "labels", "command", "entrypoint", "args"):
+        assert key not in seeder, key
+    assert seeder["build"] == "accounts"
+    text = lab.compose_file().read_text()
+    block = text[text.index(f"\n  {lab.ACCOUNTS_SERVICE}:\n"):]
+    block = block[:block.index("\n\n")]
+    assert "@" not in block and "password" not in block.lower()
+    folder = lab.compose_file().parent / "accounts"
+    assert sorted(p.name for p in folder.iterdir() if p.name != "__pycache__") == ["Dockerfile", "seeder.py"]
+    dockerfile = (folder / "Dockerfile").read_text()
+    words = [line.split(None, 1)[0] for line in dockerfile.splitlines() if line and not line.startswith((" ", "#"))]
+    assert "ARG" not in words and "ADD" not in words and "CMD" not in words
+    counter = (lab.compose_file().parent / "counter" / "Dockerfile").read_text()
+    assert [line for line in dockerfile.splitlines() if line.startswith("ENV ")] == [
+        line for line in counter.splitlines() if line.startswith("ENV ")]
+    assert [line for line in dockerfile.splitlines() if line.startswith("COPY")] == ["COPY --chmod=0555 seeder.py /opt/lab/seeder.py"]
+    assert 'ENTRYPOINT ["/opt/lab/seeder.py"]' in dockerfile.splitlines()
+    # The seeder makes each address and password when it runs and writes no file: no literal of either is in it.
+    source = (folder / "seeder.py").read_text()
+    assert "open(" not in source and "write_text" not in source and "os.environ" not in source and "getenv" not in source
+    assert not re.search(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.[a-z]+", source.replace("knight-<role>-<16 hex>@lab.test", ""))
+
+
+def test_the_seeder_runs_hardened_on_the_internal_network_with_no_published_port():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    seeder, lure = doc["services"][lab.ACCOUNTS_SERVICE], doc["services"]["lure"]
+    assert seeder["networks"] == ["lab"]
+    for key in ("ports", "expose", "network_mode", "cap_add", "privileged", "user", "sysctls", "pid", "ipc", "devices"):
+        assert key not in seeder, key
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert seeder[key] == lure[key], key
+    assert seeder["read_only"] is True and seeder["cap_drop"] == ["ALL"] and seeder["security_opt"] == ["no-new-privileges:true"]
+    assert (seeder["build"], seeder["image"], seeder["pull_policy"]) == ("accounts", "knight-lab-accounts:local", "build")
+    assert seeder["depends_on"] == {"juice-shop": {"condition": "service_healthy"}}
+    assert doc["networks"]["lab"] == {"name": "knight-lab", "internal": True}
+    assert lab.ACCOUNTS_SERVICE not in yaml.safe_load(lab.ipv6_file().read_text())["services"]
+    dockerfile = (lab.compose_file().parent / "accounts" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+
+
+def test_lab_up_with_accounts_returns_the_secrets_in_memory_and_writes_none(fake, monkeypatch, tmp_path, capsys, caplog):
+    import base64
+    import logging
+    import urllib.parse
+
+    caplog.set_level(logging.DEBUG)
+    assert all(len(p) == 32 for p in CANARY_PASSWORDS.values())
+    run = fake()
+    _seeding(monkeypatch, run)
+    why, seeded = lab.up(accounts=True)
+    assert why is None
+    # The lab first, as without it, then the seeder's image built on its own, then the seeder's one-off run with no
+    # build, removed when it ends, with an empty standard input.
+    assert len(run.calls) == 3
+    first, build, seeder = (dockerargv.args(argv) for argv in run.calls)
+    assert lab.ACCOUNTS not in first and run.inputs[0] is None
+    assert build[7:] == ["--profile", lab.ACCOUNTS, "build", "--quiet", lab.ACCOUNTS_SERVICE] and run.inputs[1] is None
+    assert seeder[7:] == ["--profile", lab.ACCOUNTS, "run", "--rm", "--no-deps", "--pull", "never", "-T", lab.ACCOUNTS_SERVICE]
+    assert run.inputs[2] == b""
+    # In memory, each a bytearray, under its role; the repr names the roles only.
+    assert seeded.roles == ACCOUNT_ROLES
+    for role in ACCOUNT_ROLES:
+        held = seeded.secret(role)
+        assert isinstance(held, bytearray) and bytes(held) == _canary_secret(role)
+    for shown in (repr(seeded), str(seeded)):
+        assert "customer" in shown and "administrator" in shown
+        assert "lab.test" not in shown and "canary" not in shown and CANARY_HEX["customer"] not in shown
+    # Nothing written, printed or logged: each canary password, raw, percent-encoded and base64, is in no file under the
+    # test's Knight home or its temporary folder, and in no output or log record.
+    said = capsys.readouterr()
+    home = Path(os.environ["KNIGHT_HOME"])
+    files = [p for folder in (home, tmp_path) for p in folder.rglob("*") if p.is_file() and not p.is_symlink()]
+    for password in CANARY_PASSWORDS.values():
+        forms = (password.encode(), urllib.parse.quote(password, safe="").encode(), base64.b64encode(password.encode()),
+                 base64.urlsafe_b64encode(password.encode()))
+        for form in forms:
+            for path in files:
+                assert form not in path.read_bytes(), path
+            text = form.decode()
+            assert text not in said.out and text not in said.err and text not in caplog.text
+            assert not any(text in " ".join(argv) for argv in run.calls)
+            assert not any(text in value for env in run.envs if env for value in env.values())
+    # The caller zeroes them.
+    seeded.zero()
+    assert all(not any(seeded.secret(role)) for role in ACCOUNT_ROLES)
+
+
+def test_the_two_accounts_have_two_different_roles(fake, monkeypatch):
+    seeder = _accounts_seeder()
+    assert lab.ACCOUNT_ROLES == ACCOUNT_ROLES == tuple(role for role, _ in seeder.ROLES)
+    assert len({role for role, _ in seeder.ROLES}) == 2
+    # The customer signs up plainly; the administrator through the same sign-up with the shop's role field.
+    assert dict(seeder.ROLES) == {"customer": None, "administrator": "admin"}
+    for role, shop_role in seeder.ROLES:
+        body = json.loads(seeder.signup_body("knight-x-0000000000000000@lab.test", "p" * 32, shop_role))
+        assert body["email"] == "knight-x-0000000000000000@lab.test" and body["password"] == body["passwordRepeat"] == "p" * 32
+        assert body.get("role") == shop_role
+        assert re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", role)
+    # Against a stand-in for the shop's sign-up: one plain sign-up and one with the role field, the reply's role checked.
+    import http.server
+    import random
+
+    bodies = []
+
+    class Shop(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200 if self.path == seeder.HEALTH_PATH else 404)
+            self.end_headers()
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            bodies.append((self.path, self.headers["Content-Type"], body))
+            reply = json.dumps({"status": "success", "data": {"email": body["email"], "role": body.get("role", "customer")}})
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(reply.encode())
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lines = seeder.seed("127.0.0.1", server.server_address[1], random.Random(11))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [path for path, _, _ in bodies] == [seeder.SIGNUP_PATH] * 2 and seeder.SIGNUP_PATH == "/api/Users"
+    assert {kind for _, kind, _ in bodies} == {"application/json"}
+    assert "role" not in bodies[0][2] and bodies[1][2]["role"] == "admin"
+    assert [line.split(" ")[1] for line in lines] == list(ACCOUNT_ROLES)
+    # The seeder's lines parse in lab.py as two accounts in two roles; the same role twice, one line, a third line or
+    # anything else is refused in fixed words that quote nothing the seeder printed.
+    held = lab._accounts(lab.SeederOutput("".join(line + "\n" for line in lines).encode()))
+    assert held.roles == ACCOUNT_ROLES and held.secret("customer") != held.secret("administrator")
+    held.zero()
+    run = fake()
+    for out in (_canary_output(("customer", "customer")), _canary_output(("customer",)),
+                _canary_output(("administrator", "customer")), _canary_output() + _canary_output(("customer",)),
+                _canary_output().replace(b"\n", b"\r\n"), _canary_output().replace(b"@lab.test", b"@example.com")):
+        _seeding(monkeypatch, run, out=out)
+        with pytest.raises(lab.LabError) as caught:
+            lab.up(accounts=True)
+        assert str(caught.value) == lab.ACCOUNTS_UNREAD
+    # A seeder that fails is named with its standard error alone, never its standard output.
+    _seeding(monkeypatch, run, code=1, err=b"the shop refused the sign-up")
+    with pytest.raises(lab.LabError) as caught:
+        lab.up(accounts=True)
+    assert "the shop refused the sign-up" in str(caught.value)
+    assert not any(p in str(caught.value) for p in CANARY_PASSWORDS.values()) and "lab.test" not in str(caught.value)
+
+
+def test_the_seeder_makes_lab_test_addresses_and_passwords_the_store_takes():
+    import random
+
+    from knight import records
+
+    seeder = _accounts_seeder()
+    assert seeder.ALPHABET == bytes(b for b in range(0x21, 0x7F) if b not in records.TOOL_KEY_REFUSED)
+    assert seeder.PASSWORD_BYTES == 32
+    rng = random.Random(20261201)
+    seen = set()
+    for _ in range(200):
+        for role, _shop_role in seeder.ROLES:
+            address = seeder.make_address(role, rng)
+            assert re.fullmatch(rf"knight-{role}-[0-9a-f]{{16}}@lab\.test", address) and address.endswith("@lab.test")
+            password = seeder.make_password(rng)
+            assert len(password.encode()) == 32
+            records.check_key(password.encode())
+            secret = f"{address}:{password}".encode()
+            records.check_key(secret)
+            seen.add(password)
+            assert seeder.line(role, address, password) == f"account {role} {address}:{password}"
+    assert len(seen) == 400
+    # The values come from the random source handed in: the same seed makes the same ones, another seed others.
+    pair = [(seeder.make_address("customer", r), seeder.make_password(r)) for r in (random.Random(7), random.Random(7), random.Random(8))]
+    assert pair[0] == pair[1] and pair[0] != pair[2]
+
+
+def test_no_stock_shop_address_is_in_the_repository():
+    # The shop's stock mail domain, written in two parts so this file holds no whole address or domain of it.
+    domain = "juice-sh" + ".op"
+    found = subprocess.run(["git", "grep", "--untracked", "-n", "-I", "-i", "-F", domain], cwd=ROOT, capture_output=True, text=True,
+                           check=False)
+    assert found.returncode == 1 and found.stdout == "", found.stdout[:2000]
+
+
+def test_seed_reads_the_two_lines_from_the_attached_run_and_reads_no_log_file(fake, monkeypatch):
+    # The seeder's lines come from the standard output of the `compose run` process lab.py waits
+    # on, attached with -T. Nothing reads them back from Docker: no `docker logs` or `compose logs`, and no file under
+    # /var/lib/docker, where the json-file driver would keep them. The canary lines are in that process's reply alone,
+    # and every file opened while _seed runs is recorded. This case passed before the change too: it pins what
+    # lab.py already did.
+    import builtins
+    import io
+
+    run = fake()
+    calls = []
+
+    def attached(argv, **kwargs):
+        calls.append((list(argv), dict(kwargs)))
+        run(argv, **kwargs)
+        named = dockerargv.args(argv)
+        if "-T" in named and lab.ACCOUNTS in named:
+            return subprocess.CompletedProcess(argv, 0, _canary_output(), b"")
+        return run.result
+
+    monkeypatch.setattr(lab.subprocess, "run", attached)
+    opened = []
+
+    def watch(real):
+        def opener(file, *args, **kwargs):
+            opened.append(os.fsdecode(file) if isinstance(file, (str, bytes, os.PathLike)) else str(file))
+            return real(file, *args, **kwargs)
+        return opener
+
+    with monkeypatch.context() as patch:
+        for module in (builtins, io):
+            patch.setattr(module, "open", watch(module.open))
+        patch.setattr(os, "open", watch(os.open))
+        seeded = lab._seed(False)
+    try:
+        assert seeded.roles == ACCOUNT_ROLES
+        for role in ACCOUNT_ROLES:
+            assert bytes(seeded.secret(role)) == _canary_secret(role)
+    finally:
+        seeded.zero()
+    # One process holds the seeder: the compose run, its output captured from the attached process, its input empty.
+    # The image's build before it is its own process, which runs no seeder.
+    seeding = [(argv, kwargs) for argv, kwargs in calls if lab.ACCOUNTS_SERVICE in dockerargv.args(argv)]
+    assert len(seeding) == 2 and "build" in dockerargv.args(seeding[0][0]) and "run" not in dockerargv.args(seeding[0][0])
+    argv, kwargs = seeding[1]
+    named = dockerargv.args(argv)
+    assert named[named.index("--profile"):] == ["--profile", lab.ACCOUNTS, "run", "--rm", "--no-deps", "--pull", "never", "-T",
+                                                lab.ACCOUNTS_SERVICE]
+    assert kwargs["capture_output"] is True and kwargs["input"] == b"" and "stdout" not in kwargs and "stderr" not in kwargs
+    # No command run while seeding asks Docker for a log or names a path under Docker's data folder.
+    for argv, _ in calls:
+        assert "logs" not in dockerargv.args(argv), argv
+        assert not any("/var/lib/docker" in str(word) for word in argv), argv
+    # No file is opened at all while seeding, so none under Docker's data folder and no container log of any driver.
+    assert opened == [], opened
+
+
+# The first live run of tests/live/test_accounts_live.py failed its parse, and pytest's long
+# traceback printed _accounts's argument, the seeder's whole output, into the run's log. The cause of the failed
+# parse: `compose run` built the seeder's image and printed the build's progress on the same standard output, ahead of
+# the seeder's two lines. These hold the two fixes: the output lives in a SeederOutput from the moment _seed takes it,
+# and the image is built in its own compose call before a run that builds nothing.
+BUILD_LINE = b"#1 [internal] load local bake definitions\n"
+# Each a seeder's run that _seed refuses: (its standard output, made only inside the fake, and its exit code). The
+# first two are the build's progress beside the two lines: the parser stayed strict, so either still fails.
+SEED_FAILURES = {
+    "build_line_ahead": (lambda: BUILD_LINE + _canary_output(), 0),
+    "build_line_after": (lambda: _canary_output() + BUILD_LINE, 0),
+    "second_line_broken": (lambda: _canary_output().replace(b"account administrator ", b"account admin "), 0),
+    "one_line_only": (lambda: _canary_output(("customer",)), 0),
+    "no_last_newline": (lambda: _canary_output()[:-1], 0),
+    "seeder_failed_after_one_line": (lambda: _canary_output(("customer",)), 1),
+}
+
+
+def _seed_answers(monkeypatch, run, out, code=0, built=0, build_out=""):
+    """subprocess.run for _seed: the image's build answers `built` with `build_out`, the seeder's run `out()` with
+    `code`. `out` is called in here, so no frame of the calling test holds a byte of it."""
+    def call(argv, **kwargs):
+        run(argv, **kwargs)
+        named = dockerargv.args(argv)
+        if "build" in named:
+            return subprocess.CompletedProcess([], built, build_out, "")
+        if "run" in named:
+            return subprocess.CompletedProcess([], code, out(), b"the seeder stopped" if code else b"")
+        return run.result
+    monkeypatch.setattr(lab.subprocess, "run", call)
+
+
+def _canaries():
+    """Every part of the canary accounts a printed form would carry whole: the passwords, the addresses, and the
+    common middle of both passwords, which a repr cut short still keeps. Not the addresses' fixed heads, which
+    _accounts holds as its own constants, nor the customer's hex alone, which is the hex alphabet its source shows."""
+    return [*CANARY_PASSWORDS.values(), *(f"knight-{role}-{CANARY_HEX[role]}@lab.test" for role in ACCOUNT_ROLES),
+            CANARY_HEX["administrator"], "canary#"]
+
+
+@pytest.mark.parametrize("case", sorted(SEED_FAILURES))
+def test_a_failing_seed_shows_no_seeded_byte_in_a_long_traceback_with_its_locals(fake, monkeypatch, case):
+    out, code = SEED_FAILURES[case]
+    run = fake()
+    _seed_answers(monkeypatch, run, out, code=code)
+    with pytest.raises(lab.LabError) as caught:
+        lab._seed(False)
+    if code:
+        assert str(caught.value) == "the lab's test accounts were not made: the seeder stopped"
+    else:
+        assert str(caught.value) == lab.ACCOUNTS_UNREAD
+    # Rendered as pytest's long form renders a failure with --showlocals: each frame's arguments and locals.
+    rendered = str(caught.getrepr(style="long", showlocals=True, funcargs=True))
+    for canary in _canaries():
+        assert canary not in rendered, canary
+    # The frames are there, locals and all: _seed's, and _accounts's where the parse ran.
+    assert "def _seed(" in rendered and "SeederOutput(withheld)" in rendered
+    if not code:
+        assert "def _accounts(" in rendered
+
+
+# A seeder's run that passes its time limit raises
+# subprocess.TimeoutExpired, whose output holds what the seeder printed, and _compose chained it as the LabError's
+# cause, so a long traceback printed it. The fake keeps the output in a local of its own frame, as subprocess's
+# Popen._check_timeout keeps the captured chunks, so a rendered cause would show it. Failed before: the LabError's
+# cause was the timeout, its output still set.
+def test_a_seeder_run_that_times_out_keeps_no_seeded_byte_on_its_exception_or_its_chain(fake, monkeypatch):
+    run = fake()
+    raised = []
+
+    def call(argv, **kwargs):
+        run(argv, **kwargs)
+        named = dockerargv.args(argv)
+        if "build" in named:
+            return subprocess.CompletedProcess([], 0, "", "")
+        stdout_seq = [_canary_output()]
+        exc = subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"".join(stdout_seq), stderr=b"the seeder ran on")
+        raised.append(exc)
+        raise exc
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError) as caught:
+        lab._seed(False)
+    assert str(caught.value).startswith("docker compose run did not finish in ")
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    (timeout,) = raised
+    assert timeout.output is None and timeout.stdout is None and timeout.stderr is None
+    rendered = str(caught.getrepr(style="long", showlocals=True, funcargs=True))
+    for canary in _canaries():
+        assert canary not in rendered, canary
+    assert "def _seed(" in rendered and "def _compose(" in rendered
+
+
+def test_another_compose_call_that_times_out_keeps_its_cause(fake, monkeypatch):
+    # Only the seeder's run drops the timeout: any other compose call still chains it, its output as it was.
+    def call(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], output=b"progress")
+
+    fake()
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    with pytest.raises(lab.LabError) as caught:
+        lab._compose("ps", timeout=3)
+    assert str(caught.value) == "docker compose ps did not finish in 3 seconds"
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired) and caught.value.__cause__.output == b"progress"
+
+
+def test_the_seeder_output_holder_shows_none_of_its_bytes_and_is_zeroed():
+    import copy
+    import pickle
+    import pprint
+
+    from _pytest._io.saferepr import saferepr
+
+    held = lab.SeederOutput(_canary_output())
+    shown = [repr(held), str(held), f"{held}", f"{held!r}", format(held, ""), "%s %r" % (held, held), saferepr(held),
+             pprint.pformat(held), pprint.pformat({"out": held}), repr([held]), repr(held.view())]
+    for text in shown:
+        for canary in _canaries():
+            assert canary not in text, text
+    assert repr(held) == str(held) == "SeederOutput(withheld)"
+    # Not iterable, so an assertion's comparison walks no byte of it, and never copied or pickled.
+    with pytest.raises(TypeError):
+        iter(held)
+    for copier in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError):
+            copier(held)
+    with held.view() as view:
+        assert view.tobytes() == _canary_output()
+    held.zero()
+    with held.view() as view:
+        assert len(view) == len(_canary_output()) and not any(view)
+
+
+def test_seed_builds_the_image_on_its_own_and_runs_the_seeder_with_no_build(fake, monkeypatch):
+    run = fake()
+    # The build's progress, on its own call's output, is never read: the seed still takes its two accounts.
+    _seed_answers(monkeypatch, run, _canary_output, build_out=BUILD_LINE.decode() * 3)
+    seeded = lab._seed(False)
+    try:
+        assert seeded.roles == ACCOUNT_ROLES
+        for role in ACCOUNT_ROLES:
+            assert bytes(seeded.secret(role)) == _canary_secret(role)
+    finally:
+        seeded.zero()
+    # Two commands, in this order: the build alone, then a run that builds nothing (compose run has no --no-build;
+    # --pull never is the form that skips the build an image of pull policy build otherwise gets), with an empty input.
+    assert [dockerargv.args(argv)[5:] for argv in run.calls] == [
+        ["--profile", lab.ACCOUNTS, "build", "--quiet", lab.ACCOUNTS_SERVICE],
+        ["--profile", lab.ACCOUNTS, "run", "--rm", "--no-deps", "--pull", "never", "-T", lab.ACCOUNTS_SERVICE]]
+    assert run.inputs == [None, b""]
+    # A build that fails stops in fixed words, and the seeder never runs.
+    run = fake()
+    _seed_answers(monkeypatch, run, _canary_output, built=1, build_out="#1 ERROR: failed to solve")
+    with pytest.raises(lab.LabError) as caught:
+        lab._seed(False)
+    assert str(caught.value) == lab.ACCOUNTS_NOT_BUILT
+    assert [dockerargv.args(argv)[7] for argv in run.calls] == ["build"]

@@ -76,10 +76,11 @@ KEY_ENV = "ANTHROPIC_API_KEY"
 # Claude.ai sign-in tokens start this way; Knight never uses one (decision 0017, point 11).
 OAUTH_PREFIX = "sk-ant-oat"
 CALL, REPLY = "advisor_call", "advisor_reply"
-# Every chain entry kind that counts against the model budgets: the advisor's and a tool's model pipe's (modelpipe.CALL
-# and modelpipe.REPLY, written out here so this module loads no part of the pipe).
-CALLS = (CALL, "model_pipe_call")
-REPLIES = (REPLY, "model_pipe_reply")
+# Every chain entry kind that counts against the model budgets: the advisor's, a tool's model pipe's (modelpipe.CALL
+# and modelpipe.REPLY) and the quarantined reader's (reader.CALL and reader.REPLY), written out here so this module
+# loads no part of the pipe or the reader.
+CALLS = (CALL, "model_pipe_call", "reader_call")
+REPLIES = (REPLY, "model_pipe_reply", "reader_reply")
 # A token never stands for less than one byte of prompt, so bytes plus a margin for message framing
 # bound the input tokens of a call before it is sent.
 FRAMING_TOKENS = 64
@@ -293,8 +294,8 @@ def _when(entry: dict[str, Any]) -> datetime | None:
 def used(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every model call in the chain with what it used: its reply's counts, or its reserved worst case when no reply was recorded.
 
-    The advisor's calls and a tool's model pipe calls (modelpipe.py) are counted together, so the scope's model
-    budgets bound both.
+    The advisor's calls, a tool's model pipe calls (modelpipe.py) and the quarantined reader's (reader.py) are counted
+    together, so the scope's model budgets bound all three.
     """
     replies = {e["data"].get("call"): e["data"] for e in entries if e.get("kind") in REPLIES and isinstance(e.get("data"), dict)}
     calls = []

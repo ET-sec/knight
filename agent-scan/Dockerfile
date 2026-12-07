@@ -15,7 +15,7 @@
 # must already be there (test -f), so a base or package layout that moved fails the build instead of writing a file
 # nothing imports. Each replaced file's old bytecode is removed, and the compile that follows writes the new file's.
 # pip, ensurepip and every shell are removed after install, and the build fails if pip or ensurepip is left.
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ENV HOME=/tmp USER=nobody LOGNAME=nobody PYTHONDONTWRITEBYTECODE=1 OPENSSL_CONF=/opt/knight/openssl.cnf
 COPY requirements.txt /opt/knight/requirements.txt
 # The trust list an https server's certificate is checked against, Mozilla's bundle (config/authorization/cacert.pem

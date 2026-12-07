@@ -402,7 +402,8 @@ def _unguard(*rule: str) -> Patch:
 
 OSINT_GUARD_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "an OSINT lookup carrying resolved_address": (
-        drop_between(['\tnot "target" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"]),
+        drop_between(['\tnot "target" in object.keys(input)', '\tnot "account" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'],
+                     ["\tscope_targets_ascii"]),
         ("osint_allow_means_no_resolved_address", "allow_means_no_reason"),
     ),
     "an OSINT lookup beside a scope target that is not ASCII": (
@@ -879,7 +880,8 @@ def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path) -> None
 # A gate that lost one class's check, and the class that must then disagree with CORRECTED.
 LOST_CLASS_CHECKS: dict[str, tuple[Patch, str]] = {
     "resolved_address read on a lookup": (
-        drop_between(['\tnot "target" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"]),
+        drop_between(['\tnot "target" in object.keys(input)', '\tnot "account" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'],
+                     ["\tscope_targets_ascii"]),
         "R6",
     ),
     "a non-ASCII scope target passes a lookup": (

@@ -607,3 +607,45 @@ def test_a_falco_whose_pid_1_could_be_other_than_falco_fails(tree, key, value):
     # change too: they pin what was already refused.
     tree.service("falco", lambda s: s.__setitem__(key, value))
     one(tree.errors(), f"{COMPOSE}:", "service falco ", key)
+
+
+# --- The account seeder's two lines reach no log file on the Docker host
+# The seeder prints each account once on its standard output, which Docker's default json-file driver also keeps in a
+# file on the Docker host until the container is removed. The accounts service alone sets logging, and only as
+# {driver: none}. The shipped case failed before the change, since the shipped service set no logging.
+# The planted cases failed before it too: check_sensors refused logging on every lab service in words that named no
+# rule for it, so each case below fails on the missing rule's words alone.
+
+ACCOUNTS = "accounts"
+_SHIPPED = yaml.safe_load((REPO / COMPOSE).read_text(encoding="utf-8"))
+_SENSOR_SERVICES = {row["service"] for row in yaml.safe_load((REPO / SENSORS).read_text(encoding="utf-8"))["sensors"]}
+OTHER_LAB_SERVICES = sorted(set(_SHIPPED["services"]) - _SENSOR_SERVICES - {ACCOUNTS})
+LOGGING_RULE = "only the accounts service holds logging, and only as {driver: none}"
+
+
+def test_the_shipped_accounts_service_logs_through_no_driver_and_the_check_passes(tree):
+    assert _SHIPPED["services"][ACCOUNTS]["logging"] == {"driver": "none"}
+    assert tree.errors() == []
+    assert tree.mod.LAB_LOGGING == {"driver": "none"} and tree.mod.LAB_LOGGING_SERVICE == ACCOUNTS
+
+
+@pytest.mark.parametrize("logging", [
+    {"driver": "json-file"},
+    {"driver": "none", "options": {}},
+    "none",
+    {},
+], ids=["json-file", "none-with-options", "string", "empty"])
+def test_an_accounts_logging_other_than_driver_none_fails(tree, logging):
+    tree.service(ACCOUNTS, lambda s: s.__setitem__("logging", logging))
+    one(tree.errors(), f"{COMPOSE}:", f"service {ACCOUNTS} ", "logging", LOGGING_RULE)
+
+
+@pytest.mark.parametrize("name", OTHER_LAB_SERVICES)
+def test_logging_driver_none_on_a_lab_service_other_than_accounts_fails(tree, name):
+    tree.service(name, lambda s: s.__setitem__("logging", {"driver": "none"}))
+    one(tree.errors(), f"{COMPOSE}:", f"service {name} ", "logging", LOGGING_RULE)
+
+
+def test_there_are_other_lab_services_to_hold_to_the_logging_rule():
+    # So the case above runs on each of them, Juice Shop among them, and never on an empty list.
+    assert "juice-shop" in OTHER_LAB_SERVICES and len(OTHER_LAB_SERVICES) > 3

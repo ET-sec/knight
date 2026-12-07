@@ -548,7 +548,7 @@ def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], pub
         # container (run.replay_request). Such a group can never be emitted; record its finding inconclusive
         # with that fixed reason, where knight verify's report reader sees it, and emit no call for it, rather than
         # failing emit_calls for the whole engagement. Every other group's calls are still written.
-        if g.source == findings.REPLAY_ACTIVE_SOURCE and g.key[0] == "https":
+        if g.source in findings.REPLAY_ACTIVE_SOURCES and g.key[0] == "https":
             unverifiable.append(g)
             continue
         built = _built(g, engagement, run_id)

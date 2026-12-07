@@ -353,10 +353,18 @@ LISTED = {
     "shodan_host_v1": "an OSINT parser: its facts reach the report only in an OSINT facts record, which the canary plants with every fact marked",
     "canary_plant_v1": ("its records go to the field canary_documents, which no module under src/knight but parse, run, verifier and findings "
                         "names, findings only to judge knight verify --ai's entry again, so no section reads it"),
+    # An emulate step is Jousted, not turned into a finding, so no report section reads
+    # the invoke-atomic row. parsers.py names the field to declare its corpus family, as it declares every field.
+    "invoke_atomic_v1": ("its records go to the field atomic_runs, which no module under src/knight but parse, parsers and run "
+                         "names, so no section reads it"),
     # The PyRIT field is written by run and declared by parse alone, as the canary-plant field is. The
     # verifier reads both to judge the ai lane's sessions. Findings reads both too, to judge the verdict
     # entry again, and the report reads that entry's kind for section 6; the canary's own failing output named both
     # moves (report_kinds() now holds finding_sessions_judged), so this reason and its check below changed with them.
+    # Part 5's sign-in parser. Its record holds no byte the target wrote, and no line of report.py names its field, so a
+    # canary record of it would plant nothing the report reads. The check below fails once report.py names the field.
+    "signin_v1": "the sign-in tool's parser: its records go to the field signins, which the report never reads, and hold "
+                 "two statuses, two digests, a byte count, a word from a closed set and a random nonce",
 }
 
 
@@ -391,11 +399,19 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # The canary-plant field is written by run and declared by parse; a report module that read it
             # would name it, and would need a canary record of it. The verifier reads it for the ai lane's verdict
             # entry (verifier.AI_VERDICT). Findings reads it to judge that entry again, and the report
-            # reads the entry's kind (findings.AI_VERDICT) and none of the field, which the check below holds.
+            # reads the entry's kind (findings.AI_VERDICT) and none of the field, which the check below holds. The
+            # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
+            # section reads either.
+            # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
+            # declared in parsers.py's corpus families as well.
+            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
-                       if entry.record_field in p.read_text(encoding="utf-8") and p.name not in ("parse.py", "run.py", "verifier.py", "findings.py")]
+                       if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
             assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser
             assert entry.kind == "tool" and not readers, (parser, readers)
+        elif "the report never reads" in why:
+            assert entry.kind == "tool" and entry.record_field in run.ROUTED_FIELDS, parser
+            assert entry.record_field not in report_kinds(), f"report.py reads {entry.record_field}; plant a canary record of {parser}"
         else:
             assert entry.kind == "osint", parser
 
@@ -431,6 +447,9 @@ UNREAD_KIND_SITES = {
     ("audit.py", "kind"): (),
     # Supervisor.append, the campaign loop's one write: its kind is one of campaign.KINDS, none of which the report reads.
     ("campaign.py", "kind"): campaign.KINDS,
+    # accounts.TOOL_KEY_ENTRY is toolkey.TOOL_KEY_ENTRY, a name and not a string, so the test cannot read it: the
+    # accounts module's tool_key added and removed entries, the kind the toolkey module writes.
+    ("accounts.py", "TOOL_KEY_ENTRY"): ("tool_key",),
     ("credential.py", "f'credential_{kind}'"): ("credential_issue", "credential_renew"),
     ("osint.py", "FACTS"): ("osint_facts",),
     ("passkey.py", "*needed"): ("passkey_policy", "passkey_policy_changed"),

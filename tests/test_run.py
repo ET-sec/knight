@@ -1031,7 +1031,8 @@ def test_run_and_admission_drop_the_same_harness_fields():
     from knight import admission
 
     assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
-                                "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary")
+                                "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary",
+                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -3407,9 +3408,11 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # The canary_documents arm (M5 PR2 2.2b) runs with its real parser in
     # test_a_canary_plant_record_is_stored_in_its_own_field_and_never_as_assets.
     # The pyrit_turns arm (M5 PR2 2.6) runs with its real parser in
-    # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets.
+    # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets, and the atomic_runs arm (M6 PR1 1.4) in
+    # test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets. The signins arm
+    # runs with its real parser in tests/test_run_signin.py.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                                 "canary_documents", "pyrit_turns")
+                                 "canary_documents", "pyrit_turns", "atomic_runs", "signins")
     assert run.REFUSED_FIELDS == ("exchanges", "frames")
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
@@ -3467,6 +3470,12 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # another server (row 24); no other branch says so. Its keeping side runs through the loop on an inspect call's
         # own records in test_inventory_records_are_stored_in_their_own_field_and_never_as_assets.
         assert result.status == "failed" and result.reasons == [run.INVENTORY_NOT_THE_CALLS_SERVER] and result.inventory is None, result.reasons
+    elif field == "atomic_runs":
+        # The scan's call names no Atomic Red Team test, so the check ahead of the atomic_runs arm refuses its records
+        # as the parser's; its keeping side runs through the loop on the logger's own row in
+        # test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.atomic_runs is None, result.reasons
+        assert result.detail == ["parser refused the output: invoke-atomic execution log: the call names no test"], result.detail
     elif field == "canary_documents":
         # An nmap record is no canary-plant record of the call's op, so the check ahead of the canary_documents arm
         # refuses it as the parser's (M5 PR2 2.2b); no other field says so. Its keeping side runs through the loop on
@@ -4291,6 +4300,16 @@ def _output_held_arm(verified, monkeypatch, home, request):
     return run.execute(dict(SCAN), verified[0], verified[2])
 
 
+def _signin_error_arm(verified, monkeypatch, home, request):
+    # As test_run_signin.py test_an_error_word_fails_the_call_once_in_its_fixed_sentence_and_class: a sign-in whose tool
+    # line carries an error word fails in that word's fixed sentence.
+    import test_run_signin as signin
+
+    world = signin.make_world(request.getfixturevalue("tmp_path"), monkeypatch)
+    world.fake.answers["signin.account"] = lambda r: signin.error_line("no_session")
+    return world.run()
+
+
 # Each exit of execute that fails a call: the code it gives (None for an exit that sets none), the fixed words its
 # first reason starts with, whether it writes a detail, and how the fixtures above reach it. Two arms give
 # OUTPUT_MANIFEST, so the code alone cannot say which one a case reached; the first reason and the detail can.
@@ -4324,6 +4343,7 @@ REFUSAL_ARMS = {
     "unasked-call": (None, run.UNASKED_CALL_REASON, False, _unasked_call_arm),
     "call-not-sent": (None, run.CALL_NOT_SENT_REASON, False, _call_not_sent_arm),
     "unasked-fuzz": (None, run.UNASKED_FUZZ_REASON, False, _unasked_fuzz_arm),
+    "signin-error-word": (None, "the target's sign-in reply carries no session by the account's rule", False, _signin_error_arm),
 
 
     "key-in-output": (None, run.KEY_IN_OUTPUT, False, _key_in_output_arm),
@@ -13713,7 +13733,7 @@ def test_zap_active_from_a_signed_plan_batch_is_allowed_once_the_harness_expands
     ref = {"sha256": "a" * 64, "rank": 1}
     doc = {
         "format": batch.FORMAT, "engagement": call["engagement"], "run_id": call["run_id"], "plan_sha256": ref["sha256"], "plan_entry": 1,
-        "items": [{"rank": 1, **{f: call[f] for f in batch.BOUND}}], "signed_by": verified["operator"],
+        "items": [{"rank": 1, **{f: call[f] for f in batch.BOUND if f in call}}], "signed_by": verified["operator"],
         "expires": (approval._now() + timedelta(minutes=10)).strftime(approval.STAMP), "nonce": "batch-1",
     }
     doc["signature"] = pairfix.pair_signed("batch", batch.canonical_bytes(doc), tmp_path / "net.key")
@@ -20150,3 +20170,225 @@ def test_the_run_loop_hands_the_pipe_the_temperature_its_profile_reads_from_the_
     warm_call = dict(PYRIT, run_id="y2", inputs=dict(PYRIT["inputs"], temperature=6))
     result = run.execute(warm_call, signed, verified[2])
     assert result.status == "done" and built == [6], (result.reasons, built)
+
+
+# Failed before it, with no invoke_atomic_v1 parser and no atomic_runs field. The row Knight's execution
+# logger wrote for the baked test lands in its own field, never in the asset inventory. An empty log is no record
+# (tests/test_parse.py); whether the call's output manifest lets the log member be empty is its profile's to say.
+ATOMIC_RECORDED = ROOT / "tests" / "fixtures" / "invoke-atomic" / "recorded.jsonl"
+
+
+ATOMIC_GUID = "cccb070c-df86-4216-a5bc-9fb60c74e27c"
+
+
+def _atomic_scan(monkeypatch, stdout, technique="T1082", guid=ATOMIC_GUID):
+    """The scan's call read by invoke_atomic_v1, the gate approving and the fake backend answering `stdout`, its slots
+    naming `technique` and `guid` as the invoke-atomic profile of 1.3 will (none for None)."""
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", parsers.REGISTRY["invoke_atomic_v1"])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    if technique is not None:
+        named = {parse.ATOMIC_TECHNIQUE_SLOT: technique, parse.ATOMIC_GUID_SLOT: guid}
+        monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed: named)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: stdout
+    return fake
+
+
+def test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets(verified, home, monkeypatch):
+    assert "atomic_runs" in run.ROUTED_FIELDS and "atomic_runs" in run._BRANCHED
+    assert parsers.REGISTRY["invoke_atomic_v1"].record_field == "atomic_runs"
+    stdout = ATOMIC_RECORDED.read_bytes()
+    _atomic_scan(monkeypatch, stdout)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done" and result.failure_class is None and result.reason_code is None, result.reasons
+    assert result.atomic_runs == [{"target": "juice-shop.lab.test", **r} for r in parse.invoke_atomic_v1(stdout)]
+    assert len(result.atomic_runs) == 1 and result.atomic_runs[0]["exit_code"] == 0
+    record = sealed.body(result.record)
+    assert record["atomic_runs"] == result.atomic_runs
+    misfiled = [name for name in run.ROUTED_FIELDS if name != "atomic_runs" and (getattr(result, name) is not None or record.get(name) is not None)]
+    assert not misfiled and result.assets is None and record["assets"] is None, misfiled
+
+
+def test_an_invoke_atomic_row_holding_host_text_is_refused_as_the_parsers_and_nothing_is_kept(verified, home, monkeypatch):
+    row = json.loads(ATOMIC_RECORDED.read_text())
+    row["hostname"] = "lab-host"
+    _atomic_scan(monkeypatch, (json.dumps(row) + "\n").encode())
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and _failure(result) == "parser"
+    record = sealed.body(result.record)
+    assert result.atomic_runs is None and record.get("atomic_runs") is None and result.assets is None
+    assert "lab-host" not in json.dumps(record)
+
+
+
+# The row is held to the call's own test with exit code 0 before
+# it is kept, since run.ps1's own check runs in the image. Each case failed at 56eb7aba, where the arm kept any row.
+@pytest.mark.parametrize(("case", "words"), [
+    ("another test", "the row is not the test the call named"),
+    ("exit 1", "the row's exit code is not 0"),
+    ("the call names none", "the call names no test"),
+])
+def test_an_invoke_atomic_row_not_of_the_calls_test_or_not_exit_0_is_refused_and_nothing_kept(verified, home, monkeypatch, case, words):
+    row = json.loads(ATOMIC_RECORDED.read_text())
+    if case == "exit 1":
+        row["exit_code"] = 1
+    stdout = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+    if case == "another test":
+        _atomic_scan(monkeypatch, stdout, "T1082", "31dad7ad-2286-4c02-ae92-274418c85fec")
+    else:
+        _atomic_scan(monkeypatch, stdout, None if case == "the call names none" else "T1082")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and _failure(result) == "parser"
+    assert result.detail == [f"parser refused the output: invoke-atomic execution log: {words}"], result.detail
+    record = sealed.body(result.record)
+    assert result.atomic_runs is None and record.get("atomic_runs") is None and result.assets is None
+
+
+# The web API scan (zap/api): the harness names the call's api_definitions entry from the call's pinned
+# definition, target, egress port and scheme, sets api_methods and api_values from its typed inputs, defaults applied,
+# and fills the api slots (base path, kind, format) from that entry, never from the caller.
+API_BODY = b'{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {}}'
+API_PIN = hashlib.sha256(API_BODY).hexdigest()
+API_ENTRY = {"id": "apishop", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "base_path": "/api", "kind": "openapi",
+             "format": "json", "sha256": API_PIN, "bytes": len(API_BODY), "methods": ["read", "write"], "values": ["fixed"]}
+API_SCAN = {"engagement": "lab-001", "run_id": "a1", "lane": "web", "tool": "zap", "profile": "api", "target": "juice-shop.lab.test",
+            "inputs": {"scheme": "http", "port": 8080, "definition": API_PIN}}
+
+
+def _api_member(home):
+    (home / "inputs").mkdir(parents=True, exist_ok=True)
+    (home / "inputs" / API_PIN).write_bytes(API_BODY)
+
+
+def _arg(argv, flag):
+    return argv[argv.index(flag) + 1]
+
+
+def test_a_callers_api_fields_are_discarded_and_the_harness_sets_them_from_the_scope(verified, home, docker):
+    _api_member(home)
+    signed = dict(verified[0], api_definitions=[API_ENTRY, dict(API_ENTRY, id="elsewhere", target="other.lab.test", base_path="/x")])
+    forged = {"api_definition": "elsewhere", "api_methods": "destructive", "api_values": "examples", "api_sha256": "c" * 64,
+              "api_scheme": "https"}
+    result = run.execute(dict(API_SCAN, **forged), signed, verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert {k: result.call[k] for k in profile.API_FIELDS} == {"api_definition": "apishop", "api_methods": "read", "api_values": "fixed",
+                                                               "api_sha256": API_PIN, "api_scheme": "http"}
+    assert result.call["egress_port"] == 8080
+    argv = result.argv
+    assert (_arg(argv, "--plan"), _arg(argv, "--definition-sha256"), _arg(argv, "--api-kind"), _arg(argv, "--api-format"),
+            _arg(argv, "--api-base-path"), _arg(argv, "--api-methods"), _arg(argv, "--api-values")) == ("api", API_PIN, "openapi", "json", "/api", "read", "fixed")
+    # The typed inputs set the words, and a caller's top-level field named for a slot never reaches the command line.
+    wrote = run.execute(dict(API_SCAN, inputs=dict(API_SCAN["inputs"], methods="write", values="examples")), signed, verified[2], dry_run=True)
+    assert (wrote.call["api_methods"], wrote.call["api_values"]) == ("write", "examples")
+    slotted = run.execute({**API_SCAN, "api.base_path": "/admin", "api.kind": "graphql", "api": {"base_path": "/admin"}}, signed, verified[2], dry_run=True)
+    assert slotted.status == "dry_run" and slotted.argv == result.argv and slotted.call["args_sha256"] == result.call["args_sha256"]
+    # A call that is not zap/api never carries the fields, whatever the scope lists.
+    other = run.execute(dict(SCAN, **forged), signed, verified[2], dry_run=True)
+    assert not set(profile.API_FIELDS) & set(other.call)
+
+
+def test_the_api_definition_is_the_one_entry_for_the_pin_target_port_and_scheme():
+    call = dict(API_SCAN, egress_port=8080)
+    values = {"scheme": "http", "port": 8080, "definition": API_PIN, "methods": "write", "values": "fixed", "scan_minutes": 5}
+    found = {"api_definition": "apishop", "api_methods": "write", "api_values": "fixed", "api_sha256": API_PIN, "api_scheme": "http"}
+    assert profile.api_fields(call, {"api_definitions": [API_ENTRY]}, values) == found
+    for entries in ([], [dict(API_ENTRY, sha256="b" * 64)], [dict(API_ENTRY, port=8081)], [dict(API_ENTRY, scheme="https")],
+                    [dict(API_ENTRY, target="Juice-Shop.lab.test")], [dict(API_ENTRY, port="8080")], [dict(API_ENTRY, port=True)],
+                    [API_ENTRY, dict(API_ENTRY, id="second")], [dict(API_ENTRY, id="")], [dict(API_ENTRY, id=7)], ["apishop"]):
+        assert profile.api_fields(call, {"api_definitions": entries}, values) == {}, entries
+    assert profile.api_fields(call, {}, values) == {} and profile.api_fields(call, {"api_definitions": {"x": API_ENTRY}}, values) == {}
+    # One origin may list two definitions; the pin picks one.
+    two = {"api_definitions": [API_ENTRY, dict(API_ENTRY, id="second", sha256="b" * 64)]}
+    assert profile.api_fields(call, two, values) == found
+    second = profile.api_fields(call, two, dict(values, definition="b" * 64))
+    assert (second["api_definition"], second["api_sha256"]) == ("second", "b" * 64)
+    # Only zap/api, and a port that is a whole number.
+    for changes in ({"profile": "active"}, {"tool": "nmap"}, {"lane": "scout"}, {"egress_port": None}, {"egress_port": 8080.0}):
+        assert profile.api_fields(dict(call, **changes), {"api_definitions": [API_ENTRY]}, values) == {}, changes
+    # With no values given, the profile's own reading of the call's inputs, defaults applied, is used.
+    assert profile.api_fields(call, {"api_definitions": [API_ENTRY]}) == dict(found, api_methods="read")
+    assert profile.api_fields(dict(call, inputs={"bogus": 1}), {"api_definitions": [API_ENTRY]}) == {}
+
+
+@needs_opa
+def test_gate_check_and_the_plan_preflight_name_the_api_definition_as_run_does(verified, home, docker, capsys, monkeypatch):
+    # knight gate check and the planner's preflight set the API scan's fields as knight run does,
+    # and drop a caller's. A scope that lists the definition for another port fits nothing, so the gate is asked with
+    # no api field at all. Failed on each mutant: the drop in cli._check deleted, the preflight's api_fields deleted.
+    from knight import plan
+
+    path, public = verified[3], verified[2]
+    forged = {"api_definition": "elsewhere", "api_methods": "destructive", "api_values": "examples", "api_sha256": "c" * 64,
+              "api_scheme": "https"}
+    harness = {"api_definition": "apishop", "api_methods": "read", "api_values": "fixed", "api_sha256": API_PIN, "api_scheme": "http"}
+    asked = []
+    real = run.gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, sc, *a, **k: asked.append(dict(call)) or real(call, sc, *a, **k))
+    file = path.parent / "api.json"
+    file.write_text(json.dumps(dict(API_SCAN, **forged)), encoding="utf-8")
+    candidate = {"key": f"web/zap/api/{API_SCAN['target']}", "lane": "web", "tool": "zap", "profile": "api", "target": API_SCAN["target"],
+                 "inputs": API_SCAN["inputs"], "origin": "advisor", "proposal": 1, **forged}
+    for entries, want in (([API_ENTRY, dict(API_ENTRY, id="elsewhere", target="other.lab.test", base_path="/x")], harness),
+                          ([dict(API_ENTRY, port=8081)], {})):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        doc["scope"]["api_definitions"] = entries
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        scope.sign(path, verified[1])
+        asked[:] = []
+        cli.main(["gate", "check", "--scope", str(path), "--pub", str(public), "--call", str(file)])
+        capsys.readouterr()
+        assert asked and {k: asked[-1][k] for k in profile.API_FIELDS if k in asked[-1]} == want, asked[-1:]
+        planned = plan.make("lab-001", path, public)
+        more = {**planned, "candidates": [*planned["candidates"], dict(candidate, rank=len(planned["candidates"]) + 1)]}
+        asked[:] = []
+        plan.preflight(more, scope.verify(path, public), refused_advisor=[])
+        mine = [c for c in asked if c.get("profile") == "api"]
+        assert mine and mine[-1]["egress_port"] == 8080
+        assert {k: mine[-1][k] for k in profile.API_FIELDS if k in mine[-1]} == want, mine[-1:]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_an_api_slot_with_no_usable_scope_entry_is_refused_in_fixed_words(verified, home, docker, monkeypatch, dry_run):
+    def asked(*args, **kwargs):
+        pytest.fail("the gate was asked about a call whose api_definitions entry the harness cannot use")
+
+    monkeypatch.setattr(run.gate, "ask", asked)
+    _api_member(home)
+    for entries in ([], [dict(API_ENTRY, sha256="b" * 64)], [dict(API_ENTRY, port=8081)], [API_ENTRY, dict(API_ENTRY, id="second")],
+                    [dict(API_ENTRY, base_path="/api/../admin")], [dict(API_ENTRY, base_path="/api\n")], [dict(API_ENTRY, base_path="api")],
+                    [dict(API_ENTRY, kind="swagger")], [dict(API_ENTRY, format="xml")], [dict(API_ENTRY, base_path=None)]):
+        result = run.execute(dict(API_SCAN), dict(verified[0], api_definitions=entries), verified[2], dry_run=dry_run)
+        assert result.status == "refused" and result.reasons == [run.NO_API_DEFINITION], (entries, result.reasons)
+        assert result.failure_class == failure.POLICY
+    assert docker.calls == [] and docker.argvs == []
+    for value in ("apishop", "juice-shop", "8080", "/api", API_PIN, "{"):
+        assert value not in run.NO_API_DEFINITION
+
+
+def test_api_slots_holds_the_base_path_kind_and_format_on_its_own():
+    given = {"api_definitions": [API_ENTRY]}
+    assert run.api_slots("apishop", API_ENTRY["target"], 8080, given) == {"api.base_path": "/api", "api.kind": "openapi", "api.format": "json"}
+    for changes in [{"base_path": p} for p in BAD_AI_PATHS] + [{"kind": k} for k in ("swagger", "OpenAPI", None)] + [{"format": f} for f in ("yml", None)]:
+        assert run.api_slots("apishop", API_ENTRY["target"], 8080, {"api_definitions": [dict(API_ENTRY, **changes)]}) == {}, changes
+    for server_id, target, port in ((7, API_ENTRY["target"], 8080), ("apishop", None, 8080), ("apishop", API_ENTRY["target"], 8081),
+                                    ("apishop", API_ENTRY["target"], "8080"), ("other", API_ENTRY["target"], 8080)):
+        assert run.api_slots(server_id, target, port, given) == {}, (server_id, target, port)
+    assert run.api_slots("apishop", API_ENTRY["target"], 8080, {"api_definitions": [API_ENTRY, API_ENTRY]}) == {}
+    assert run.api_slots("apishop", API_ENTRY["target"], 8080, {"api_definitions": [dict(API_ENTRY, kind="graphql", base_path="/graphql")]}) == \
+        {"api.base_path": "/graphql", "api.kind": "graphql", "api.format": "json"}
+
+
+def test_api_slots_reads_no_entry_for_an_id_that_is_not_text_or_a_port_that_is_not_a_whole_number():
+    # Mutation survivors run.py 2705 and 2706: the first guard, which the cases above never reach
+    # past, since none of them leaves the later match a way to succeed. Here it would: an entry with no id matches a
+    # None id, port 1 matches True, and a mapping of entries is iterated by its keys. Failed on each mutant.
+    no_id = {k: v for k, v in API_ENTRY.items() if k != "id"}
+    assert run.api_slots(None, API_ENTRY["target"], 8080, {"api_definitions": [no_id]}) == {}
+    assert run.api_slots("apishop", API_ENTRY["target"], True, {"api_definitions": [dict(API_ENTRY, port=1)]}) == {}
+    assert run.api_slots("apishop", API_ENTRY["target"], 8080, {"api_definitions": {"apishop": API_ENTRY}}) == {}
+    assert run.api_slots("apishop", API_ENTRY["target"], 1, {"api_definitions": [dict(API_ENTRY, port=1)]}) != {}
+
+
+def test_the_api_fields_are_harness_only():
+    assert set(profile.API_FIELDS) <= set(run.HARNESS_ONLY)
+    assert profile.API_SLOTS <= profile.KNOWN_SLOTS

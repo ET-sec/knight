@@ -27,17 +27,15 @@ in:
   test_ref: atomic#T1003.001-2    # resolves to a pinned auto_generated_guid from the scope's allowlist
   session: ssh                    # enum: ssh, winrm
   credential_ref: vault://run/emulation-account
-out:
-  technique: T1003.001
-  test_guid: 0c1b...
-  step_marker: knight-run-r1-step-14   # kept in Knight's audit log only; the Joust matches on host, time window and process lineage
-  started_at: 2026-10-15T14:02:11Z
-  ended_at: 2026-10-15T14:02:19Z
-  exit_code: 0
-  cleanup_ran: true
-  cleanup_exit_code: 0
-  execution_log_sha256: 3c9a...
-  basis: observed                 # the command ran; whether it was detected is the Joust's job
+out:                              # one record of invoke_atomic_v1 (built, M6 pull request 1, commit 1.4); the call's profile is 1.3's
+  technique: T1082
+  guid: cccb070c-df86-4216-a5bc-9fb60c74e27c
+  started: 2026-12-05T18:13:41Z   # the container's clock, read twice; no order between the two is assumed
+  stopped: 2026-12-05T18:13:41Z
+  exit_code: 0                    # the host's word, a 32-bit whole number or null
+  process_id: 32
+  log_sha256: ad2c...             # of the knight-atomic-log/1 row Knight's own logger wrote in the image
+  basis: {exit_code: reported}    # the command ran and said so; whether it was detected is the Joust's job
 ```
 
 ### Apache Caldera results import (proposed)
@@ -95,8 +93,8 @@ allowed_tactics: [TA0002, TA0003, TA0004, TA0005, TA0006, TA0007, TA0009]
 denied_tactics: [TA0011, TA0040, TA0112]     # also denied when a technique lists one of these among its tactics
 denied_techniques: [T1685, T1686, T1688, T1689, T1690, T1070, T1485, T1486, T1489, T1490, T1491, T1496, T1498, T1499, T1529, T1531, T1561, T1565, T1657]
 timeout: 10m
-parser: atomic_attire_v1
-evidence: [attire_json, stdout]
+parser: invoke_atomic_v1         # built in commit 1.4: reads the knight-atomic-log/1 row of invoke-atomic/Knight-ExecutionLogger.psm1
+evidence: [knight_atomic_log, stdout]
 ```
 
 To add or replace a tool:

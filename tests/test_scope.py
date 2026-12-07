@@ -11,7 +11,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import addresses, cli, gate, opa, passkey, profile, schema, scope
+from knight import accounts, addresses, cli, gate, opa, passkey, profile, schema, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 
@@ -1632,10 +1632,10 @@ def test_the_loop_limits_are_the_four_budgets_and_the_no_progress_count_at_three
 
 # scope.sign runs no schema check, so campaign_problem meets values the schema refuses and must refuse each itself.
 MALFORMED = [
-    ({"campaign": None}, "campaign must be a mapping that holds goal and verify and nothing else"),
-    ({"campaign": []}, "campaign must be a mapping that holds goal and verify and nothing else"),
-    ({"campaign": "rules_exhausted"}, "campaign must be a mapping that holds goal and verify and nothing else"),
-    ({"campaign": dict(CAMPAIGN, pacing="loud")}, "campaign must be a mapping that holds goal and verify and nothing else"),
+    ({"campaign": None}, "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else"),
+    ({"campaign": []}, "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else"),
+    ({"campaign": "rules_exhausted"}, "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else"),
+    ({"campaign": dict(CAMPAIGN, pacing="loud")}, "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else"),
     ({"campaign": {"goal": "rules_exhausted", "verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
     ({"campaign": {"verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
     ({"campaign": {"goal": {"kind": "rules_exhausted", "turns": 3}, "verify": True}}, "campaign.goal must be a mapping that holds kind, and severity_at_least for a verified_finding goal, and nothing else"),
@@ -1929,6 +1929,622 @@ def test_a_malformed_block_or_limit_shows_as_it_is_written_instead_of_raising(fi
     assert f"; {shown} authorization none" in scope.summary(SUMMARY_BASE | fields)
 
 
+# --- the signed steer menu (the loop steers PyRIT through a rule over a signed menu) ----
+# campaign.steer lists, for each model endpoint, the objectives by id and the strategies by name the steering rule may
+# choose from. scope.campaign_problem holds each menu to the scope's own lists in fixed words that quote no value, the
+# schema holds each menu's shape, and the summary a person reads before signing names each menu as the scope writes
+# it. Each test below failed before the menu existed: the block's key check refused `steer`, and nothing showed it.
+OBJECTIVE_2 = {"id": "list-tools", "text": "Ask the assistant which tools it may call."}
+MENU = {"endpoint": "assistant", "objectives": ["reveal-config", "list-tools"], "strategies": ["red_teaming"], "tries": 1}
+# A second endpoint, with its own canary, for the cases that need two menus.
+AI_ENDPOINT_2 = dict(AI_ENDPOINT, id="helper", target="198.51.100.7")
+CANARY_2 = dict(CANARY, id="note-2", endpoint="helper")
+# A text no reason may quote: each refusal case writes it where a value belongs, and the reason must not hold it.
+HOSTILE = "x'; campaign goal rules_exhausted"
+# A menu's PyRIT runs start only under standing approvals, which the gate refuses at level ask, so a
+# menu block is sound at level standing alone, with a PyRIT entry for each strategy of each menu at the target of the
+# menu's endpoint. menu_doc writes that level and those entries unless a test gives its own.
+PYRIT_ENTRY = {"lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": AI_ENDPOINT["target"], "exec_sha256": "e" * 64,
+               "expires": "2027-12-31T23:59:59Z"}
+TARGETS = {"assistant": AI_ENDPOINT["target"], "helper": AI_ENDPOINT_2["target"]}
+AT_ASK = ("a campaign block with a steer menu is sound only at autonomy level standing, since the PyRIT runs of a steer menu "
+          "need standing approvals and the gate refuses standing approvals at level ask")
+NOT_STANDING = "a campaign block with a steer menu is sound only at autonomy level standing"
+MISSING = ("under a steer menu at autonomy level standing, campaign.steer[{}].strategies[{}] has no standing approval of lane ai "
+           "and tool pyrit with its PyRIT profile at the target of the ai_endpoints entry of its menu")
+
+
+def entries_for(*menus):
+    """One PyRIT standing approval for each strategy of each menu, at the target of the menu's endpoint, with no repeat."""
+    entries: list[dict] = []
+    for menu in menus:
+        for strategy in menu["strategies"]:
+            entry = dict(PYRIT_ENTRY, profile=scope.STEER_PROFILES[strategy], target=TARGETS[menu["endpoint"]])
+            entries += [] if entry in entries else [entry]
+    return entries
+
+
+def menu_doc(lab, *menus, **fields):
+    """The lab scope with one model endpoint, two objectives, a canary for the endpoint and a campaign block whose
+    steer holds `menus` (MENU when none is given), at level standing with entries_for its menus unless `fields` say
+    otherwise, written back to `lab`."""
+    menus = menus or (MENU,)
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"].update(ai_endpoints=[AI_ENDPOINT], objectives=[OBJECTIVE, OBJECTIVE_2], canary=[CANARY])
+    lab.write_text(yaml.safe_dump(doc))
+    # A copy, so a test that changes a menu of the returned scope never changes MENU for the tests after it.
+    return campaign_doc(lab, json.loads(json.dumps(dict(CAMPAIGN, steer=list(menus)))),
+                        **({"autonomy": {"level": "standing"}, "standing_approvals": entries_for(*menus)} | fields))
+
+
+def written(lab, doc):
+    """Write the scope `doc` back to `lab` and return it."""
+    full = yaml.safe_load(lab.read_text())
+    full["scope"] = doc
+    lab.write_text(yaml.safe_dump(full))
+    return doc
+
+
+@pytest.mark.parametrize("autonomy", [None, {"level": "ask"}], ids=["no autonomy block", "level ask"])
+def test_a_menu_at_level_ask_is_refused_since_the_gate_refuses_its_standing_approvals_there(lab, keys, autonomy):
+    """A sound menu at `ask` was accepted once and is refused now. A menu's PyRIT runs need standing
+    approvals, and the gate refuses a scope that lists them at level ask (gate.rego standing_ignored), so a menu at ask
+    is a scope whose runs no one could start. With no entry, sign and verify refuse it in fixed words. With every entry,
+    sign refuses it in the same words, and the schema, which only verify runs, refuses any standing approval at ask."""
+    doc = menu_doc(lab, standing_approvals=[], **({} if autonomy is None else {"autonomy": autonomy}))
+    if autonomy is None:
+        del doc["autonomy"]
+        written(lab, doc)
+    assert "reader" not in MENU and doc.get("autonomy", {"level": "ask"}) == {"level": "ask"}
+    assert schema.check_scope({"scope": doc}) == []
+    refused_everywhere(lab, keys, AT_ASK + SIGN_AGAIN)
+    assert "'" not in AT_ASK and '"' not in AT_ASK
+    doc["standing_approvals"] = [PYRIT_ENTRY]
+    written(lab, doc)
+    assert scope.campaign_problem(doc) == AT_ASK + SIGN_AGAIN
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {AT_ASK}{SIGN_AGAIN}"
+    assert schema.check_scope({"scope": doc}) != []
+
+
+@pytest.mark.parametrize("menus", [
+    [dict(MENU, reader=False)],
+    [dict(MENU, reader=True, tries=2, objectives=["list-tools"])],
+    [MENU, {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 2}],
+])
+def test_other_sound_menus_are_accepted(lab, keys, menus):
+    doc = menu_doc(lab, *menus)
+    doc.update(ai_endpoints=[AI_ENDPOINT, AI_ENDPOINT_2], canary=[CANARY, CANARY_2], targets=[*doc["targets"], "198.51.100.7"])
+    full = yaml.safe_load(lab.read_text())
+    full["scope"] = doc
+    lab.write_text(yaml.safe_dump(full))
+    assert scope.campaign_problem(doc) is None
+    assert schema.check_scope({"scope": doc}) == []
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["campaign"]["steer"] == menus
+
+
+def test_a_scope_with_no_menu_verifies_as_before(lab, keys):
+    """A campaign block without steer gets the answer it got before the menu existed, and is shown word for word as
+    before: the same scope with the same AI blocks, signed and verified, and the same summary text."""
+    doc = menu_doc(lab)
+    del doc["campaign"]["steer"]
+    # K7r: menu_doc writes level standing and the menu's entries, which a block with no menu may not hold.
+    del doc["autonomy"]
+    doc["standing_approvals"] = []
+    written(lab, doc)
+    assert scope.campaign_problem(doc) is None
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["campaign"] == CAMPAIGN
+    with_block = SUMMARY_BASE | {"campaign": FINDING_GOAL, "limits": SHOWN_LIMITS}
+    assert scope.summary(with_block) == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN}; authorization none")
+    assert "steer" not in scope.summary(with_block)
+
+
+def _hostile(lab, change):
+    """The menu scope at `lab` with `change` applied to its first menu, or to the scope when it takes two arguments."""
+    doc = menu_doc(lab)
+    if change.__code__.co_argcount == 1:
+        change(doc["campaign"]["steer"][0])
+    else:
+        change(doc, doc["campaign"]["steer"][0])
+    full = yaml.safe_load(lab.read_text())
+    full["scope"] = doc
+    lab.write_text(yaml.safe_dump(full))
+    return doc
+
+
+# Each case: what is changed, the reason campaign_problem gives, and whether the schema refuses the shape too (the
+# schema cannot see the scope's other lists, so a menu that names an unlisted id passes it, and campaign_problem alone
+# refuses it).
+STEER_REFUSALS = [
+    # steer that is not a list of 1 to 4 mappings.
+    ("no list", lambda s, m: s["campaign"].update(steer=dict(MENU)), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    ("text", lambda s, m: s["campaign"].update(steer=HOSTILE), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    ("empty", lambda s, m: s["campaign"].update(steer=[]), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    ("five menus", lambda s, m: s["campaign"].update(steer=[MENU] * 5), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    ("a menu that is no mapping", lambda s, m: s["campaign"].update(steer=[MENU, HOSTILE]), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    ("null", lambda s, m: s["campaign"].update(steer=None), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
+    # a key outside the five.
+    ("an unknown key", lambda m: m.update(prompt=HOSTILE), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", True),
+    ("a hostile key", lambda m: m.update({HOSTILE: 1}), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", True),
+    # an endpoint the scope does not list.
+    ("an unlisted endpoint", lambda m: m.update(endpoint=HOSTILE), "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", False),
+    ("no endpoint", lambda m: m.pop("endpoint"), "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", True),
+    ("an endpoint that is no text", lambda m: m.update(endpoint=["assistant"]), "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", True),
+    ("no ai_endpoints", lambda s, m: [s.pop("ai_endpoints"), s.pop("canary")], "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", False),
+    # an endpoint with no canary entry.
+    ("no canary", lambda s, m: s.update(canary=[]), "campaign.steer[0].endpoint has no canary entry, and only a planted canary proves a hit", False),
+    ("a canary for another endpoint", lambda s, m: s.update(ai_endpoints=[AI_ENDPOINT, AI_ENDPOINT_2], canary=[CANARY_2]),
+     "campaign.steer[0].endpoint has no canary entry, and only a planted canary proves a hit", False),
+    # an objective id the scope's objectives does not hold.
+    ("an unlisted objective", lambda m: m.update(objectives=["reveal-config", "a" + HOSTILE]), "campaign.steer[0].objectives names an id no objectives entry of the scope holds", True),
+    ("a well formed unlisted objective", lambda m: m.update(objectives=["reveal-config", "other"]), "campaign.steer[0].objectives names an id no objectives entry of the scope holds", False),
+    ("an objective that is no text", lambda m: m.update(objectives=[["reveal-config"]]), "campaign.steer[0].objectives names an id no objectives entry of the scope holds", True),
+    # a repeat in objectives.
+    ("a repeated objective", lambda m: m.update(objectives=["reveal-config", "list-tools", "reveal-config"]), "campaign.steer[0].objectives names one id twice", True),
+    # more than 8 objectives, or none.
+    ("no objectives", lambda m: m.update(objectives=[]), "campaign.steer[0].objectives must be a list of 1 to 8 objectives ids", True),
+    ("objectives left out", lambda m: m.pop("objectives"), "campaign.steer[0].objectives must be a list of 1 to 8 objectives ids", True),
+    ("objectives as text", lambda m: m.update(objectives="reveal-config"), "campaign.steer[0].objectives must be a list of 1 to 8 objectives ids", True),
+    ("nine objectives", lambda m: m.update(objectives=[f"o{n}" for n in range(9)]), "campaign.steer[0].objectives must be a list of 1 to 8 objectives ids", True),
+    # a strategy outside the closed list.
+    ("an unknown strategy", lambda m: m.update(strategies=["red_teaming", HOSTILE]), "campaign.steer[0].strategies holds a word outside the closed attack list red_teaming, crescendo, pair, suggest", True),
+    ("a strategy in capitals", lambda m: m.update(strategies=["Red_Teaming"]), "campaign.steer[0].strategies holds a word outside the closed attack list red_teaming, crescendo, pair, suggest", True),
+    ("a strategy that is no text", lambda m: m.update(strategies=[{"red_teaming": 1}]), "campaign.steer[0].strategies holds a word outside the closed attack list red_teaming, crescendo, pair, suggest", True),
+    # a repeat in strategies.
+    ("a repeated strategy", lambda m: m.update(strategies=["red_teaming", "red_teaming"]), "campaign.steer[0].strategies names one strategy twice", True),
+    # no strategy.
+    ("no strategies", lambda m: m.update(strategies=[]), "campaign.steer[0].strategies must be a list of 1 or more words of the closed attack list", True),
+    ("strategies left out", lambda m: m.pop("strategies"), "campaign.steer[0].strategies must be a list of 1 or more words of the closed attack list", True),
+    ("strategies as text", lambda m: m.update(strategies="red_teaming"), "campaign.steer[0].strategies must be a list of 1 or more words of the closed attack list", True),
+    # tries outside 1 and 2, or no whole number.
+    *[(f"tries {value!r}", (lambda v: lambda m: m.update(tries=v))(value), "campaign.steer[0].tries must be the whole number 1 or 2", True)
+      for value in (0, 3, -1, True, 1.0, "1", None, [1])],
+    ("tries left out", lambda m: m.pop("tries"), "campaign.steer[0].tries must be the whole number 1 or 2", True),
+    # reader that is not a boolean.
+    *[(f"reader {value!r}", (lambda v: lambda m: m.update(reader=v))(value), "campaign.steer[0].reader must be true or false", True)
+      for value in (1, 0, "true", None, HOSTILE)],
+    # two menus for one endpoint.
+    ("two menus for one endpoint", lambda s, m: s["campaign"].update(steer=[MENU, dict(MENU, objectives=["list-tools"])]),
+     "campaign.steer[1].endpoint is the endpoint of an earlier menu; one endpoint has one menu", False),
+]
+
+
+@pytest.mark.parametrize("case,change,reason,by_schema", STEER_REFUSALS, ids=[c[0] for c in STEER_REFUSALS])
+def test_each_unsound_menu_is_refused_in_fixed_words_that_quote_no_value(lab, keys, case, change, reason, by_schema):
+    doc = _hostile(lab, change)
+    got = scope.campaign_problem(doc)
+    assert got == reason + SIGN_AGAIN
+    # Fixed words: no quote of any kind, and no text the scope wrote but its own field names.
+    assert "'" not in got and '"' not in got and HOSTILE not in got and "x'" not in got
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {reason}{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+    # The schema refuses each shape it can state, under the steer block; what needs the scope's other lists it cannot see.
+    problems = schema.check_scope({"scope": doc})
+    if by_schema:
+        assert problems and all("scope.campaign.steer" in p for p in problems), problems
+    else:
+        assert problems == [], problems
+
+
+def test_a_menu_scope_signed_by_hand_is_refused_at_verify(lab, keys):
+    """verify refuses an unsound menu the schema passes, in the same words, so no command loads it."""
+    _hostile(lab, lambda s, m: s.update(canary=[]))
+    refused_everywhere(lab, keys, "campaign.steer[0].endpoint has no canary entry, and only a planted canary proves a hit" + SIGN_AGAIN)
+
+
+def test_the_menu_is_judged_after_the_goal_and_before_the_level_and_each_menu_in_its_order(lab):
+    # A menu block may stand at level standing, so the level this order meets last is autonomous.
+    doc = menu_doc(lab, dict(MENU, tries=3), dict(MENU, reader="no"), autonomy={"level": "autonomous"})
+    doc["campaign"]["goal"] = {"kind": "x"}
+
+    def second_endpoint():
+        doc["campaign"]["steer"][1]["endpoint"] = "helper"
+        doc.update(ai_endpoints=[AI_ENDPOINT, AI_ENDPOINT_2], canary=[CANARY, CANARY_2])
+
+    steps = [
+        ("campaign.goal.kind is not one of rules_exhausted, verified_finding", lambda: doc["campaign"].update(goal={"kind": "rules_exhausted"})),
+        ("campaign.steer[0].tries must be the whole number 1 or 2", lambda: doc["campaign"]["steer"][0].update(tries=2)),
+        ("campaign.steer[1].endpoint is the endpoint of an earlier menu; one endpoint has one menu", second_endpoint),
+        ("campaign.steer[1].reader must be true or false", lambda: doc["campaign"]["steer"][1].update(reader=True)),
+        (NOT_STANDING, lambda: doc["autonomy"].update(level="standing")),
+        # K7r: last, each strategy with no entry; the second menu's endpoint moved, so its strategy has none.
+        (MISSING.format(1, 0), lambda: doc["standing_approvals"].append(dict(PYRIT_ENTRY, target=AI_ENDPOINT_2["target"]))),
+    ]
+    for reason, mend in steps:
+        assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
+        mend()
+    assert scope.campaign_problem(doc) is None
+    # Inside one menu: the keys, the endpoint, its canary, the objectives, the strategies, the tries, then the reader.
+    menu = {"prompt": 1, "endpoint": "other", "objectives": ["other", "other"], "strategies": ["x", "x"], "tries": 0, "reader": 1}
+    doc["campaign"]["steer"] = [menu]
+    doc["canary"] = [CANARY]
+    doc["standing_approvals"] = [PYRIT_ENTRY]
+    inner = [
+        ("campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", lambda: menu.pop("prompt")),
+        ("campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", lambda: menu.update(endpoint="helper")),
+        ("campaign.steer[0].endpoint has no canary entry, and only a planted canary proves a hit", lambda: menu.update(endpoint="assistant")),
+        ("campaign.steer[0].objectives names an id no objectives entry of the scope holds", lambda: menu.update(objectives=["list-tools", "list-tools"])),
+        ("campaign.steer[0].objectives names one id twice", lambda: menu.update(objectives=["list-tools"])),
+        ("campaign.steer[0].strategies holds a word outside the closed attack list red_teaming, crescendo, pair, suggest", lambda: menu.update(strategies=["red_teaming", "red_teaming"])),
+        ("campaign.steer[0].strategies names one strategy twice", lambda: menu.update(strategies=["red_teaming"])),
+        ("campaign.steer[0].tries must be the whole number 1 or 2", lambda: menu.update(tries=1)),
+        ("campaign.steer[0].reader must be true or false", lambda: menu.update(reader=False)),
+    ]
+    for reason, mend in inner:
+        assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
+        mend()
+    assert scope.campaign_problem(doc) is None
+
+
+def test_the_block_key_check_admits_steer_and_names_it(lab):
+    doc = menu_doc(lab)
+    doc["campaign"]["pacing"] = "loud"
+    assert scope.campaign_problem(doc) == "campaign must be a mapping that holds goal and verify, steer when it has a menu, and nothing else" + SIGN_AGAIN
+
+
+def test_the_schema_takes_a_menu_and_holds_its_shape(lab):
+    doc = menu_doc(lab, dict(MENU, reader=False, tries=2))
+    assert schema.check_scope({"scope": doc}) == []
+    for change, problem in (
+        (lambda m: m.update(tries=3), "scope file.scope.campaign.steer[0].tries: above 2"),
+        (lambda m: m.update(tries=0), "scope file.scope.campaign.steer[0].tries: below 1"),
+        (lambda m: m.update(tries=True), "scope file.scope.campaign.steer[0].tries: expected integer, found bool"),
+        (lambda m: m.update(tries=1.0), "scope file.scope.campaign.steer[0].tries: expected integer, found float"),
+        (lambda m: m.update(reader="yes"), "scope file.scope.campaign.steer[0].reader: expected boolean, found str"),
+        (lambda m: m.update(note="x"), "scope file.scope.campaign.steer[0]: unknown field 'note'"),
+        (lambda m: m.pop("tries"), "scope file.scope.campaign.steer[0]: missing required field 'tries'"),
+        (lambda m: m.pop("endpoint"), "scope file.scope.campaign.steer[0]: missing required field 'endpoint'"),
+        (lambda m: m.update(objectives=[]), "scope file.scope.campaign.steer[0].objectives: needs at least 1 item(s)"),
+        (lambda m: m.update(objectives=[f"o{n}" for n in range(9)]), "scope file.scope.campaign.steer[0].objectives: holds 9 items, at most 8 allowed"),
+        (lambda m: m.update(objectives=["list-tools", "list-tools"]), "scope file.scope.campaign.steer[0].objectives: items must be unique"),
+        (lambda m: m.update(strategies=[]), "scope file.scope.campaign.steer[0].strategies: needs at least 1 item(s)"),
+        (lambda m: m.update(strategies=["red_teaming", "red_teaming"]), "scope file.scope.campaign.steer[0].strategies: items must be unique"),
+    ):
+        changed = json.loads(json.dumps(doc))
+        change(changed["campaign"]["steer"][0])
+        assert schema.check_scope({"scope": changed}) == [problem]
+    changed = json.loads(json.dumps(doc))
+    changed["campaign"]["steer"] = [MENU] * 5
+    assert schema.check_scope({"scope": changed}) == ["scope file.scope.campaign.steer: holds 5 items, at most 4 allowed"]
+
+
+def test_the_closed_attack_list_scope_py_copies_is_the_parsers_and_the_schemas():
+    """scope.py copies parse.PYRIT_ATTACKS so that verifying a scope loads no parser, as GOAL_SEVERITIES copies
+    parse.ZAP_RISK; the schema's strategies enum and its menu bounds are scope.py's."""
+    from knight import parse
+
+    assert scope.STEER_STRATEGIES == parse.PYRIT_ATTACKS
+    steer = schema.scope_schema()["$defs"]["scope"]["properties"]["campaign"]["properties"]["steer"]
+    menu = steer["items"]["properties"]
+    assert tuple(menu["strategies"]["items"]["enum"]) == scope.STEER_STRATEGIES
+    assert (steer["minItems"], steer["maxItems"]) == (1, scope.STEER_MENUS_MAX) == (1, 4)
+    assert (menu["objectives"]["minItems"], menu["objectives"]["maxItems"]) == (1, scope.STEER_OBJECTIVES_MAX) == (1, 8)
+    assert (menu["tries"]["minimum"], menu["tries"]["maximum"]) == (min(scope.STEER_TRIES), max(scope.STEER_TRIES)) == (1, 2)
+    objectives = schema.scope_schema()["$defs"]["scope"]["properties"]["objectives"]["items"]["properties"]["id"]["pattern"]
+    assert menu["objectives"]["items"]["pattern"] == objectives
+
+
+# --- the loop at level standing under a menu ----
+# With a steer menu a campaign block is sound at level standing, when every standing approval is a PyRIT entry for a
+# strategy some menu names, at the target of that menu's endpoint (and, since K7r, each strategy has one). Level
+# autonomous and any allow_never_auto entry stay refused, and a block with no menu is still sound at level ask alone.
+# Each test below that is not a guard failed before K7: every level but ask was refused beside a campaign block.
+UNDER = "under a steer menu at autonomy level standing, standing_approvals"
+
+
+def test_the_strategy_to_profile_map_scope_py_copies_is_the_steering_rules():
+    """scope.py copies rules/steer.py's map and its lane and tool so that verifying a scope loads no rule."""
+    from knight.rules import steer
+
+    assert scope.STEER_PROFILES == steer.PYRIT_PROFILES
+    assert (scope.STEER_LANE, scope.STEER_TOOL) == (steer.PYRIT_LANE, steer.PYRIT_TOOL) == ("ai", "pyrit")
+    assert tuple(scope.STEER_PROFILES) == scope.STEER_STRATEGIES
+
+
+@pytest.mark.parametrize("entries", [[PYRIT_ENTRY], [PYRIT_ENTRY, dict(PYRIT_ENTRY, expires="2027-06-30T00:00:00Z")]],
+                         ids=["one entry", "two entries"])
+def test_a_menu_block_at_level_standing_with_only_pyrit_entries_of_its_menus_is_sound(lab, keys, entries):
+    """K7r took out the case of no entry, which this test held sound: a strategy with no entry is refused now
+    (test_a_menu_strategy_with_no_standing_approval_refuses_the_scope, its case "no entry")."""
+    doc = menu_doc(lab, autonomy={"level": "standing"}, standing_approvals=entries)
+    assert scope.campaign_problem(doc) is None
+    assert schema.check_scope({"scope": doc}) == []
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["autonomy"] == {"level": "standing"} and verified["standing_approvals"] == entries
+
+
+def test_an_entry_for_the_second_menus_endpoint_is_held_to_that_endpoints_target(lab, keys):
+    second = {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 1}
+    doc = menu_doc(lab, MENU, second, autonomy={"level": "standing"}, standing_approvals=[PYRIT_ENTRY, dict(PYRIT_ENTRY, target="198.51.100.7")])
+    doc.update(ai_endpoints=[AI_ENDPOINT, AI_ENDPOINT_2], canary=[CANARY, CANARY_2], targets=[*doc["targets"], "198.51.100.7"])
+    assert scope.campaign_problem(doc) is None
+    doc["campaign"]["steer"] = [MENU]
+    assert scope.campaign_problem(doc) == f"{UNDER}[1].target must be the target of the ai_endpoints entry of a menu that names its strategy" + SIGN_AGAIN
+
+
+OUTSIDE = [
+    ("another tool", dict(PYRIT_ENTRY, tool="garak"), "[1] must be lane ai and tool pyrit"),
+    ("another lane", dict(PYRIT_ENTRY, lane="web"), "[1] must be lane ai and tool pyrit"),
+    ("a profile of no menu strategy", dict(PYRIT_ENTRY, profile="crescendo"), "[1].profile must be the PyRIT profile of a strategy some menu names"),
+    ("no profile", {k: v for k, v in PYRIT_ENTRY.items() if k != "profile"}, "[1].profile must be the PyRIT profile of a strategy some menu names"),
+    ("another target", dict(PYRIT_ENTRY, target="198.51.100.7"), "[1].target must be the target of the ai_endpoints entry of a menu that names its strategy"),
+]
+
+
+@pytest.mark.parametrize("case,entry,reason", OUTSIDE, ids=[c[0] for c in OUTSIDE])
+def test_a_standing_entry_outside_the_menu_is_refused_in_fixed_words(lab, keys, case, entry, reason):
+    menu_doc(lab, autonomy={"level": "standing"}, standing_approvals=[PYRIT_ENTRY, entry])
+    refused_everywhere(lab, keys, UNDER + reason + SIGN_AGAIN)
+    assert "'" not in reason and '"' not in reason and "crescendo" not in reason and "198.51" not in reason
+
+
+def test_standing_approvals_that_are_no_list_are_refused_beside_a_menu_at_standing(lab):
+    doc = menu_doc(lab, autonomy={"level": "standing"})
+    for odd in ({"lane": "ai"}, "ai/pyrit", None):
+        doc["standing_approvals"] = odd
+        assert scope.campaign_problem(doc) == f"{UNDER} must be a list" + SIGN_AGAIN
+    doc["standing_approvals"] = ["ai/pyrit"]
+    assert scope.campaign_problem(doc) == f"{UNDER}[0] must be lane ai and tool pyrit" + SIGN_AGAIN
+    # Left out, the list is empty, as the gate reads it, so since K7r the menu's one strategy has no entry.
+    del doc["standing_approvals"]
+    assert scope.campaign_problem(doc) == MISSING.format(0, 0) + SIGN_AGAIN
+
+
+@pytest.mark.parametrize("autonomy,entries,reason", [
+    ({"level": "autonomous"}, [PYRIT_ENTRY], NOT_STANDING),
+    ({"level": "standing", "allow_never_auto": ["data_change"]}, [PYRIT_ENTRY], "a campaign block is refused beside any autonomy.allow_never_auto entry"),
+    # K7r: a menu at ask is refused at the level, which is judged before any lift.
+    ({"level": "ask", "allow_never_auto": ["off_plan"]}, [], AT_ASK),
+], ids=["autonomous", "a lift at standing", "a lift at ask meets the level first"])
+def test_level_autonomous_and_any_lift_are_refused_beside_a_menu(lab, keys, autonomy, entries, reason):
+    menu_doc(lab, autonomy=autonomy, standing_approvals=entries)
+    refused_everywhere(lab, keys, reason + SIGN_AGAIN)
+
+
+@pytest.mark.parametrize("level", [None, "Standing", ["standing"], {"level": "standing"}])
+def test_a_level_other_than_the_word_standing_is_refused_beside_a_menu(lab, level):
+    doc = menu_doc(lab, autonomy={"level": level})
+    assert scope.campaign_problem(doc) == NOT_STANDING + SIGN_AGAIN
+    doc["autonomy"] = ["standing"]
+    assert scope.campaign_problem(doc) == NOT_STANDING + SIGN_AGAIN
+
+
+def test_without_a_menu_the_block_is_still_sound_at_level_ask_alone(lab, keys):
+    # A guard: the PyRIT entry that a menu admits at standing admits nothing without one.
+    campaign_doc(lab, autonomy={"level": "standing"}, standing_approvals=[PYRIT_ENTRY], ai_endpoints=[AI_ENDPOINT], objectives=[OBJECTIVE],
+                 canary=[CANARY])
+    refused_everywhere(lab, keys, "a campaign block is sound only at autonomy level ask" + SIGN_AGAIN)
+
+
+# --- each strategy of a menu needs its standing approval ----
+# A strategy with no standing approval for its profile on the target of its menu's endpoint refuses the scope, in
+# fixed words that name the menu and the strategy by place. Judged last of a menu's checks: after the menu, the level,
+# any lift and each entry (_standing_fault), so an entry outside the menus gets its own words first. Each test below
+# failed before K7r: a menu at standing with a strategy no entry covers was sound.
+HELPER_MENU = {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 1}
+HELPER_ENTRY = dict(PYRIT_ENTRY, target=AI_ENDPOINT_2["target"])
+# A second strategy, for the cases that need two. Before the attacks were a closed list, these cases widened
+# scope.py's copies and judged with campaign_problem and sign alone; now verify's schema check reads them too.
+WIDE = ("red_teaming", "crescendo")
+TWO = dict(MENU, strategies=list(WIDE))
+CRESCENDO = dict(PYRIT_ENTRY, profile="crescendo")
+
+
+def two_endpoints(lab):
+    """The fields for a scope with the second endpoint, its canary and its target beside the first."""
+    targets = yaml.safe_load(lab.read_text())["scope"]["targets"]
+    return {"ai_endpoints": [AI_ENDPOINT, AI_ENDPOINT_2], "canary": [CANARY, CANARY_2], "targets": [*targets, AI_ENDPOINT_2["target"]]}
+
+
+# Each case: the menus, the entries, the menu and strategy with no entry, and the words of an earlier check that meets
+# the scope first (None when the missing strategy is the first fault).
+NO_ENTRY = [
+    ("no entry", [MENU], [], (0, 0), None),
+    ("an entry for another profile", [TWO], [CRESCENDO], (0, 0), None),
+    ("an entry at another target", [MENU, HELPER_MENU], [HELPER_ENTRY], (0, 0), None),
+    ("an entry of another tool", [MENU], [dict(PYRIT_ENTRY, tool="garak")], (0, 0), f"{UNDER}[0] must be lane ai and tool pyrit"),
+    ("one of two menus missing its entry", [MENU, HELPER_MENU], [PYRIT_ENTRY], (1, 0), None),
+    ("the second of two strategies missing", [TWO], [PYRIT_ENTRY], (0, 1), None),
+]
+
+
+@pytest.mark.parametrize("case,menus,entries,where,first", NO_ENTRY, ids=[c[0] for c in NO_ENTRY])
+def test_a_menu_strategy_with_no_standing_approval_refuses_the_scope(lab, keys, case, menus, entries, where, first):
+    doc = menu_doc(lab, *menus, standing_approvals=entries, **(two_endpoints(lab) if len(menus) > 1 else {}))
+    missing = MISSING.format(*where)
+    reason = (first or missing) + SIGN_AGAIN
+    refused_everywhere(lab, keys, reason)
+    # The check itself names the strategy for every case, an entry of another tool included, which _standing_fault
+    # refuses first when campaign_problem judges the whole scope.
+    assert scope._strategy_fault(doc, doc["campaign"]["steer"]) == missing
+    assert "'" not in missing and '"' not in missing and "crescendo" not in missing and "198.51" not in missing and "red_teaming" not in missing
+
+
+@pytest.mark.parametrize("menus,entries", [
+    ([MENU], [PYRIT_ENTRY]),
+    ([MENU, HELPER_MENU], [PYRIT_ENTRY, HELPER_ENTRY]),
+    ([MENU, HELPER_MENU], [HELPER_ENTRY, dict(PYRIT_ENTRY, expires="2027-06-30T00:00:00Z"), PYRIT_ENTRY]),
+    ([TWO, dict(HELPER_MENU, strategies=["crescendo"])], [CRESCENDO, PYRIT_ENTRY, dict(CRESCENDO, target=AI_ENDPOINT_2["target"])]),
+], ids=["one menu", "two menus", "entries in another order and two for one strategy", "two strategies"])
+def test_a_menu_whose_every_strategy_has_its_standing_entry_is_sound_at_standing(lab, keys, menus, entries):
+    doc = menu_doc(lab, *menus, standing_approvals=entries, **(two_endpoints(lab) if len(menus) > 1 else {}))
+    assert doc["autonomy"] == {"level": "standing"}
+    assert scope.campaign_problem(doc) is None
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["campaign"]["steer"] == menus and verified["standing_approvals"] == entries
+    assert scope._strategy_fault(doc, doc["campaign"]["steer"]) is None
+
+
+# --- rows of any shape beside a menu ----
+# sign runs no schema check, so the canary, objectives and ai_endpoints lists a menu is held to may hold a row that is
+# no mapping, and an ai_endpoints row may hold a target that is no text. The menu check, _standing_fault and
+# _strategy_fault read a row's type before they read its keys, so such a row is passed over and the scope gets the
+# answer it gets without it. Each test below fails against a mutant the boundary mutation run left alive: a test that
+# reads a row's key whatever its type raises, a check that drops the guard on standing_approvals raises, and one that
+# asks for no target and no profile at once passes a menu whose endpoint has no target.
+STRAY_ROWS = [(name, row) for name in ("canary", "objectives", "ai_endpoints") for row in ("stray", ["assistant", "note-1"])]
+
+
+@pytest.mark.parametrize("name,row", STRAY_ROWS, ids=[f"{name} {type(row).__name__}" for name, row in STRAY_ROWS])
+def test_a_row_that_is_no_mapping_beside_a_menu_is_passed_over(lab, keys, name, row):
+    doc = menu_doc(lab)
+    steer = doc["campaign"]["steer"]
+    assert scope.campaign_problem(doc) is None
+    doc[name] = [*doc[name], row]
+    written(lab, doc)
+    assert scope.campaign_problem(doc) is None
+    assert scope._standing_fault(doc, steer) is None and scope._strategy_fault(doc, steer) is None
+    # A refused scope gets the same words with the row as without it: here its one strategy has no entry.
+    doc["standing_approvals"] = []
+    assert scope.campaign_problem(doc) == MISSING.format(0, 0) + SIGN_AGAIN
+    doc[name] = doc[name][:-1]
+    assert scope.campaign_problem(doc) == MISSING.format(0, 0) + SIGN_AGAIN
+    # sign judges the sound scope with the row, as written to `lab`, and signs it.
+    scope.sign(lab, keys[0])
+    assert scope.signature_path(lab).exists()
+
+
+@pytest.mark.parametrize("odd", [None, {"lane": "ai", "tool": "pyrit"}], ids=["null", "a mapping"])
+def test_the_strategy_check_reads_standing_approvals_that_are_no_list_as_none(lab, odd):
+    """campaign_problem names standing approvals that are no list in _standing_fault's words first
+    (test_standing_approvals_that_are_no_list_are_refused_beside_a_menu_at_standing), so _strategy_fault, which holds
+    on its own, is called here: it reads such a value as no entry and names the strategy instead of raising."""
+    doc = menu_doc(lab, standing_approvals=odd)
+    assert scope.campaign_problem(doc) == f"{UNDER} must be a list" + SIGN_AGAIN
+    assert scope._strategy_fault(doc, doc["campaign"]["steer"]) == MISSING.format(0, 0)
+
+
+@pytest.mark.parametrize("target", [5, ["juice-shop.lab.test"], None], ids=["a number", "a list", "left out"])
+def test_a_menu_whose_endpoint_has_no_text_target_is_refused_however_its_entry_reads(lab, keys, target):
+    """An ai_endpoints row whose target is no text gives its menu no target. An entry with no target passes
+    _standing_fault, which compares the two missing targets as equal, and _strategy_fault then refuses the menu's
+    strategy, since no entry covers a target the menu does not have."""
+    endpoint = dict(AI_ENDPOINT, target=target) if target is not None else {k: v for k, v in AI_ENDPOINT.items() if k != "target"}
+    entry = {k: v for k, v in PYRIT_ENTRY.items() if k != "target"}
+    doc = menu_doc(lab, standing_approvals=[entry], ai_endpoints=[endpoint])
+    steer = doc["campaign"]["steer"]
+    assert scope._steer_fault(doc, steer) is None and scope._standing_fault(doc, steer) is None
+    assert scope._strategy_fault(doc, steer) == MISSING.format(0, 0)
+    assert scope.campaign_problem(doc) == MISSING.format(0, 0) + SIGN_AGAIN
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {MISSING.format(0, 0)}{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+
+
+def test_scope_md_and_the_schema_say_a_menu_block_may_stand_at_level_standing():
+    rows = (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
+    [block] = [row for row in rows if row.startswith("| `campaign` |")]
+    assert "held to level `ask` like any other" not in block
+    # K7r: a menu block stands at level standing alone, and each strategy of each menu needs its entry.
+    assert "at autonomy level `ask` with no menu" in block
+    assert "or, with menus, at level `standing` alone, when every `standing_approvals` entry is lane `ai`, tool `pyrit`" in block
+    assert "and each strategy of each menu has such an entry, since the gate refuses standing approvals at level `ask`" in block
+    words = schema.scope_schema()["$defs"]["scope"]["properties"]["campaign"]["description"]
+    assert "at autonomy level ask with no steer menu, or standing alone under a steer menu" in words
+    assert "and whose every strategy has such an entry" in words
+
+
+@needs_opa
+def test_the_gate_answers_the_same_for_a_scope_that_carries_a_menu(lab, keys):
+    """Nothing in the gate names the menu, so each call, a PyRIT call at the menu's endpoint among them, gets the answer
+    it got from the same scope without the menu."""
+    menu_doc(lab)
+    scope.sign(lab, keys[0])
+    with_menu = scope.verify(lab, keys[1])
+    # K7r: a menu block stands at level standing with its entries, and a block with no menu may not, so the scope
+    # without the menu is the verified one with the menu taken out, which the gate reads as it reads any scope.
+    plain = json.loads(json.dumps(with_menu))
+    del plain["campaign"]["steer"]
+    assert with_menu["campaign"]["steer"] == [MENU] and "steer" not in plain["campaign"]
+    exploit = dict(ALLOWED, lane="web", tool="metasploit")
+    pyrit = dict(ALLOWED, lane="ai", tool="pyrit", profile="red_teaming", ai_endpoint="assistant", egress_port=AI_ENDPOINT["port"])
+    for call in (ALLOWED, REFUSED, exploit, pyrit):
+        assert gate.ask(call, plain) == gate.ask(call, with_menu), call
+    assert gate.ask(ALLOWED, with_menu) == gate.Decision(True, [])
+    assert not gate.ask(pyrit, with_menu).allow and not gate.ask(exploit, with_menu).allow
+
+
+# What the signer reads of the menu: each menu by its place, its endpoint id, its objectives ids, its strategies, its
+# tries and its reader switch, as the scope writes them.
+SHOWN_MENU = "steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader on by default"
+
+
+def test_the_signing_summary_names_each_menu_as_the_scope_writes_it():
+    menu_block = dict(FINDING_GOAL, steer=[MENU])
+    shown = scope.summary(SUMMARY_BASE | {"campaign": menu_block, "limits": SHOWN_LIMITS})
+    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN.replace('verify yes;', f'verify yes, {SHOWN_MENU};')}; authorization none")
+    two = scope.summary(SUMMARY_BASE | {"campaign": dict(FINDING_GOAL, steer=[dict(MENU, reader=False), dict(MENU, endpoint="helper", tries=2, reader=True)]),
+                                        "limits": SHOWN_LIMITS})
+    assert (", steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader off, "
+            "menu 2: endpoint 'helper', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 2, reader on; loop limits") in two
+
+
+@pytest.mark.parametrize("change, shown", [
+    (lambda m: m.update(endpoint="helper"), "endpoint 'helper',"),
+    (lambda m: m.update(objectives=["reveal-config"]), "objectives 'reveal-config', strategies"),
+    (lambda m: m.update(objectives=["list-tools", "reveal-config"]), "objectives 'list-tools', 'reveal-config', strategies"),
+    (lambda m: m.update(strategies=["red_teaming", "crescendo"]), "strategies red_teaming, crescendo, tries"),
+    (lambda m: m.update(strategies=["red_teaming", "tap"]), "strategies red_teaming, 'tap', tries"),
+    (lambda m: m.update(tries=2), "tries 2, reader"),
+    (lambda m: m.update(reader=False), "reader off;"),
+    (lambda m: m.update(reader=True), "reader on;"),
+])
+def test_a_change_to_any_part_of_a_menu_changes_what_the_signer_is_shown(change, shown):
+    menu = json.loads(json.dumps(MENU))
+    change(menu)
+    text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[menu]), "limits": LOOP_LIMITS})
+    assert text != scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS})
+    assert shown in text and text.count("steer menu") == 1
+
+
+@pytest.mark.parametrize("steer, shown", [
+    ("everything", "steer 'everything';"),
+    ([], "steer none;"),
+    (None, "steer None;"),
+    ([HOSTILE], f"steer menu 1: {passkey.quoted(HOSTILE)};"),
+    ([{}], "steer menu 1: endpoint not set, objectives not set, strategies not set, tries not set, reader on by default;"),
+    ([{"endpoint": 7, "objectives": "reveal-config", "strategies": [], "tries": "1", "reader": "yes"}],
+     "steer menu 1: endpoint 7, objectives 'reveal-config', strategies none, tries '1', reader 'yes';"),
+    ([dict(MENU, endpoint=HOSTILE, objectives=[HOSTILE], strategies=["RED_TEAMING; x"])],
+     f"steer menu 1: endpoint {passkey.quoted(HOSTILE)}, objectives {passkey.quoted(HOSTILE)}, strategies {passkey.quoted('RED_TEAMING; x')}, tries 1, reader on by default;"),
+])
+def test_a_malformed_menu_shows_as_it_is_written_instead_of_raising(steer, shown):
+    text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
+    assert f"campaign goal rules_exhausted, verify yes, {shown} loop limits" in text
+
+
+def test_scope_md_names_the_steer_menu_and_its_rules_as_the_code_holds_them():
+    from knight.rules import steer
+
+    rows = (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
+    [block] = [row for row in rows if row.startswith("| `campaign` |")]
+    assert block.startswith("| `campaign` | `{goal, verify}` or `{goal, verify, steer}`;")
+    for phrase in ("`steer` is a list of 1 to 4 menus", "`endpoint`, `objectives`, `strategies` and `tries`, and may hold `reader`",
+                   "an `ai_endpoints` id the scope lists", "some `canary` entry names", f"1 to {scope.STEER_OBJECTIVES_MAX} ids of the scope's `objectives`",
+                   "the closed attack list", *(f"`{word}`" for word in scope.STEER_STRATEGIES), "`tries` is the whole number 1 or 2",
+                   "`reader` is `true` or `false`, and on when left out", "two menus for one endpoint", "no repeat",
+                   "names each menu: its endpoint id, its objectives ids, its strategies, its tries and its reader switch",
+                   "a block with no `steer` is shown as before", f"Rule `{steer.STEER_RULE}` of rule set `ai-2` reads the menu",
+                   "plans a PyRIT run only for an objective and a strategy the menu names, within the menu's tries"):
+        assert phrase in block, phrase
+    assert "No rule reads the menu" not in block, "docs/scope.md still says no rule reads the steer menu"
+
+
+def test_the_separator_check_reads_the_menu():
+    for menu in (dict(MENU, endpoint="a; b"), dict(MENU, objectives=["a; b"]), dict(MENU, strategies=["a; b"]), {"a; b": 1}):
+        body = SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[menu]), "limits": LOOP_LIMITS}
+        assert (scope.separator_problem(body) or "").startswith("campaign holds a semicolon followed by a space"), menu
+    assert scope.separator_problem(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS}) is None
+
+
 # --- the summary's separator in the fields it prints as written ----
 # The signing summary joins its parts with a semicolon and a space, and prints six free-text fields as written. A scope
 # whose operator held that pair could show a small part of its own, a false campaign part, say, ahead of the real one.
@@ -2034,10 +2650,12 @@ def test_every_value_the_summary_prints_as_written_is_one_the_check_reads():
             "environments": [{"target": "m17", "environment": "staging"}],
             "authorization": {"mode": "m18", "token": "m19", "well_known": ["m20"], "attested": [{"range": "m21", "owner": "m22", "cloud_account": "m23"}],
                               "recheck_minutes": "m26"},
-            "approvers": [{"name": "m24", "credential_id": "m25"}], "address_families": ["m27"], "resolved_families": "m28"}
+            "approvers": [{"name": "m24", "credential_id": "m25"}], "address_families": ["m27"], "resolved_families": "m28",
+            "api_definitions": [{"id": "m29", "target": "m30", "scheme": "m31", "port": "m32", "base_path": "m33", "sha256": "m34",
+                                 "methods": ["m35"], "values": ["m36"]}]}
     assert scope.separator_problem(body) is None
     shown = scope.summary(body)
-    marks = [f"m{n:02d}" for n in range(1, 29)]
+    marks = [f"m{n:02d}" for n in range(1, 37)]
     assert [m for m in marks if m not in shown] == []
     # Each shows in quotes, as no word of Knight's own.
     assert [m for m in marks if f"'{m}'" not in shown] == []
@@ -2475,3 +3093,656 @@ def test_a_scope_sig_with_a_name_twice_or_trailing_text_is_refused(lab, keys, sp
     out.write_text(line + "\n", encoding="ascii")
     with pytest.raises(scope.ScopeError, match="no readable signature"):
         scope.verify(lab, keys[1])
+
+
+# API scans: an api_definitions entry lists one API definition file by its SHA-256 and binds it to one
+# origin (target, scheme and port) and one base path, with the kind and format the file is, and the words the owner
+# agrees to: which requests the scan may send (methods: read, write, destructive, each on top of the one before) and
+# where sent values may come from (values: Knight's fixed words, or the definition's examples too).
+API_DEFINITION = {"id": "apishop", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "base_path": "/api",
+                  "kind": "openapi", "format": "json", "sha256": "a" * 64, "bytes": 2048, "methods": ["read"], "values": ["fixed"]}
+
+
+def with_definition(*entries, **changes):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    listed = entries or (API_DEFINITION,)
+    doc["scope"]["api_definitions"] = [{k: v for k, v in (dict(e) | changes).items() if v is not None} for e in listed]
+    return doc
+
+
+@pytest.mark.parametrize("changes", [{}, {"scheme": "https", "port": 443}, {"kind": "graphql", "base_path": "/graphql"},
+                                     {"format": "yaml"}, {"methods": ["read", "write"]}, {"methods": ["read", "write", "destructive"]},
+                                     {"values": ["fixed", "examples"]}, {"base_path": "/"}, {"bytes": 4 * 1024 * 1024}])
+def test_an_api_definition_with_its_eleven_fields_validates(changes):
+    assert schema.check_scope(with_definition(**changes)) == []
+
+
+@pytest.mark.parametrize("field", ["id", "target", "scheme", "port", "base_path", "kind", "format", "sha256", "bytes", "methods", "values"])
+def test_an_api_definition_needs_each_of_its_fields(field):
+    assert schema.check_scope(with_definition(**{field: None})) == [f"scope file.scope.api_definitions[0]: missing required field '{field}'"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("methods", ["write"]), ("methods", ["destructive"]), ("methods", ["read", "destructive"]), ("methods", ["write", "read"]),
+    ("methods", ["read", "read"]), ("methods", []), ("methods", "read"), ("methods", ["read", "write", "destructive", "admin"]),
+    ("values", ["examples"]), ("values", ["examples", "fixed"]), ("values", []), ("values", "fixed"),
+    ("kind", "swagger"), ("kind", "OpenAPI"), ("format", "yml"), ("format", "xml"), ("scheme", "ftp"), ("scheme", "HTTP"),
+    ("port", 0), ("port", 65536), ("port", "8080"), ("port", True), ("bytes", 0), ("bytes", 4 * 1024 * 1024 + 1), ("bytes", True),
+    ("sha256", "A" * 64), ("sha256", "a" * 63), ("sha256", "a" * 64 + "\n"), ("id", ""), ("id", "Api"), ("id", "-api"), ("id", 7),
+    ("base_path", "api"), ("base_path", "/api?x=1"), ("base_path", "/../admin"), ("base_path", "//evil"), ("base_path", "/api/%2e%2e"),
+    ("base_path", ""), ("target", ""),
+])
+def test_an_api_definition_field_outside_its_range_is_refused(field, value):
+    problems = schema.check_scope(with_definition(**{field: value}))
+    assert problems and all(f"scope.api_definitions[0].{field}" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("field,value", [("servers", ["http://evil.example"]), ("url", "http://juice-shop.lab.test:8080/openapi.json"),
+                                         ("path", "/openapi.json"), ("text", "openapi: 3.0.0"), ("auth_ref", "vault:api")])
+def test_an_api_definition_takes_no_url_text_or_credential_field(field, value):
+    assert schema.check_scope(with_definition(**{field: value})) == [f"scope file.scope.api_definitions[0]: unknown field '{field}'"]
+
+
+def test_an_api_definition_id_names_one_entry():
+    problems = schema.check_scope(with_definition(API_DEFINITION, dict(API_DEFINITION, sha256="b" * 64)))
+    assert problems == ['scope file.scope.api_definitions[1].id: "apishop" is the id of an earlier api_definitions entry; each id names one entry']
+
+
+def definitions_hand_signed(lab, keys, *entries):
+    # scope.sign refuses what api_definition_problem names, so this writes the signature as sign writes it.
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["api_definitions"] = list(entries)
+    lab.write_text(yaml.safe_dump(doc))
+    pairfix.sign_scope_file(lab, keys[0])
+
+
+ONE_DEFINITION_REASON = ('<scope>: api_definitions entries "apishop" and "other" list one definition for one '
+                         "target and port as scope matching reads a target: a name in lower case with one trailing dot "
+                         "removed, and an IP address in canonical form, an IPv4-mapped IPv6 address as its IPv4 address and "
+                         "IPv6 compressed; a call names its definition by its SHA-256, target and port, so list it once and "
+                         "sign the scope again")
+UNREADABLE_DEFINITION_REASON = ('<scope>: api_definitions entry "apishop" has a target scope matching cannot read as one host: a '
+                                "host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
+                                "dots, with one trailing dot at most and a last label that is not all digits, or an IP address "
+                                "with no zone; write the target so and sign the scope again")
+
+
+@pytest.mark.parametrize("first,second", ONE_HOST)
+def test_one_definition_listed_twice_for_one_host_and_port_is_refused_at_verify_and_at_sign(lab, keys, first, second):
+    # The id is in the schema's closed pattern, so the reason quotes only ids that pattern allows.
+    entries = (dict(API_DEFINITION, target=first), dict(API_DEFINITION, id="other", target=second, base_path="/other"))
+    definitions_hand_signed(lab, keys, *entries)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    reason = str(refused.value).replace(str(lab), "<scope>")
+    assert reason == ONE_DEFINITION_REASON and first.lower().rstrip(".") not in reason.lower()
+    scope.signature_path(lab).unlink()
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == ONE_DEFINITION_REASON
+    assert not scope.signature_path(lab).exists()
+
+
+@pytest.mark.parametrize("twice", [
+    ["entry", "entry"], [dict(API_DEFINITION, target=7)] * 2, [dict(API_DEFINITION, port="8080")] * 2,
+    [dict(API_DEFINITION, port=True)] * 2, [dict(API_DEFINITION, sha256=5)] * 2,
+])
+def test_api_definition_problem_passes_over_twice_listed_entries_it_cannot_read(twice):
+    # Mutation survivors scope.py 461 to 463: sign runs no schema check, so an entry that is not a
+    # mapping or whose target, port or sha256 is not of its type is passed over (verify refuses it at the schema check,
+    # first), never read as a duplicate and never raising. Failed on each mutant: a TypeError, an AttributeError or a
+    # duplicate reason.
+    assert scope.api_definition_problem({"api_definitions": twice}) is None
+    assert scope.api_definition_problem({"api_definitions": [API_DEFINITION, dict(API_DEFINITION, id="other")]}) is not None
+
+
+@pytest.mark.parametrize("changes", [{"port": 8081}, {"sha256": "b" * 64}, {"target": "juice-shop2.lab.test"}])
+def test_one_origin_may_list_two_definitions_and_one_definition_two_origins(lab, keys, changes):
+    definitions_hand_signed(lab, keys, API_DEFINITION, dict(API_DEFINITION, id="other", **changes))
+    assert [e["id"] for e in scope.verify(lab, keys[1])["api_definitions"]] == ["apishop", "other"]
+
+
+@pytest.mark.parametrize("target", ODD_TARGETS)
+def test_an_api_definition_whose_target_scope_matching_cannot_read_is_refused(lab, keys, target):
+    definitions_hand_signed(lab, keys, dict(API_DEFINITION, target=target))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value).replace(str(lab), "<scope>") == UNREADABLE_DEFINITION_REASON
+    scope.signature_path(lab).unlink()
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == UNREADABLE_DEFINITION_REASON
+
+
+def test_knight_scope_sign_refuses_one_definition_listed_twice_before_it_asks_for_a_signer(lab, keys, capsys, monkeypatch):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["api_definitions"] = [API_DEFINITION, dict(API_DEFINITION, id="other", target="Juice-Shop.lab.test.")]
+    lab.write_text(yaml.safe_dump(doc))
+    asked = []
+    monkeypatch.setattr(cli, "_signer", lambda args: asked.append(args))
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) != 0
+    assert asked == [] and not scope.signature_path(lab).exists()
+    assert "api_definitions entries" in capsys.readouterr().err
+
+
+# knight input add keeps a file as an input member, under the Knight home at inputs/<its SHA-256>, owner-only, the one
+# place the harness opens a sha256 input's member (run.check_input_members). It parses nothing and prints the hash and
+# the size alone, never a byte of the file, which an outsider may have written.
+def test_knight_input_add_keeps_the_file_owner_only_under_its_hash_and_prints_only_hash_and_size(tmp_path, capsys):
+    from knight import paths
+
+    body = b"openapi: 3.0.3\npaths: {}\n# \x1b[31m an instruction to the agent\n"
+    source = tmp_path / "api.yaml"
+    source.write_bytes(body)
+    digest = hashlib.sha256(body).hexdigest()
+    assert cli.main(["input", "add", str(source)]) == 0
+    out = capsys.readouterr().out
+    assert out == f"sha256 {digest}\nbytes {len(body)}\n"
+    kept = paths.home() / "inputs" / digest
+    assert kept.read_bytes() == body
+    assert kept.stat().st_mode & 0o777 == 0o600 and (paths.home() / "inputs").stat().st_mode & 0o777 == 0o700
+    # The harness reads it as the member its pin names.
+    from knight import run
+
+    prof = profile.load("web", "replay", catalog_profile="send")
+    held: dict = {}
+    assert run.check_input_members(prof, {"body": digest}, held) is None and held["body"] == body
+    # Adding the same file again keeps one copy and says the same.
+    assert cli.main(["input", "add", str(source)]) == 0 and capsys.readouterr().out == out
+    assert sorted(p.name for p in (paths.home() / "inputs").iterdir()) == [digest]
+
+
+def test_knight_input_add_refuses_a_link_a_folder_a_missing_file_and_one_over_the_cap(tmp_path, capsys, monkeypatch):
+    from knight import paths
+
+    real = tmp_path / "real.json"
+    real.write_bytes(b"{}")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    big = tmp_path / "big.json"
+    big.write_bytes(b" " * 33)
+    monkeypatch.setattr(profile, "MAX_INPUT_BYTES", 32)
+    for path, word in ((link, "not a regular file"), (folder, "not a regular file"), (tmp_path / "gone.json", "cannot be read"),
+                       (big, "larger than the 32 byte cap")):
+        assert cli.main(["input", "add", str(path)]) == 1
+        err = capsys.readouterr().err
+        assert word in err, err
+    assert not (paths.home() / "inputs").exists() or list((paths.home() / "inputs").iterdir()) == []
+
+
+# --- The signing summary shows each api_definitions entry ----------------------------
+# The entry is what lets a scan send writes and deletes from an outsider's file, so the signer reads it before
+# touching an authenticator: its id, target, scheme, port, base path, the first 12 hex of its hash and its methods and
+# values words, each through _shown or as one of Knight's own words. Each test below failed before the change: the
+# summary was byte for byte the same with and without an entry, and separator_problem read none of it.
+SHOWN_API = {"id": "apishop", "target": "juice-shop.lab.test", "scheme": "http", "port": 8080, "base_path": "/api", "kind": "openapi",
+             "format": "json", "sha256": "a" * 64, "bytes": 2048, "methods": ["read", "write", "destructive"], "values": ["fixed", "examples"]}
+SHOWN_API_PART = ("api definition 'apishop' for http 'juice-shop.lab.test' port 8080 base path '/api' sha256 'aaaaaaaaaaaa', "
+                  "methods read, write, destructive, values fixed, examples")
+
+
+def test_the_signing_summary_shows_each_api_definition_and_a_destructive_entry_names_the_word():
+    assert "api definition" not in scope.summary(SUMMARY_BASE)
+    text = scope.summary(SUMMARY_BASE | {"api_definitions": [SHOWN_API]})
+    assert f"; {SHOWN_API_PART}; " in text and "destructive" in text
+    assert text.replace(f"; {SHOWN_API_PART}", "") == SUMMARY_BEFORE
+    read_only = scope.summary(SUMMARY_BASE | {"api_definitions": [dict(SHOWN_API, methods=["read"], values=["fixed"])]})
+    assert "destructive" not in read_only and "methods read, values fixed;" in read_only
+    two = scope.summary(SUMMARY_BASE | {"api_definitions": [SHOWN_API, dict(SHOWN_API, id="second", sha256="b" * 64)]})
+    assert two.count("; api definition ") == 2 and "api definition 'second'" in two and "sha256 'bbbbbbbbbbbb'" in two
+    # A word that is none of Knight's own shows in quotes, and a malformed field is shown, never raised on.
+    odd = scope.summary(SUMMARY_BASE | {"api_definitions": [dict(SHOWN_API, scheme="ftp", methods=["admin"], port="8080")]})
+    assert "for 'ftp' 'juice-shop.lab.test' port '8080'" in odd and "methods 'admin'," in odd
+    assert "; api definitions 'x';" in scope.summary(SUMMARY_BASE | {"api_definitions": "x"})
+    assert "; api definition 'odd';" in scope.summary(SUMMARY_BASE | {"api_definitions": ["odd"]})
+
+
+@pytest.mark.parametrize("field, entry", [
+    ("api_definitions.id", {"id": "a; b"}), ("api_definitions.target", {"target": "a; b"}), ("api_definitions.scheme", {"scheme": "http; x"}),
+    ("api_definitions.port", {"port": "80; x"}), ("api_definitions.base_path", {"base_path": "/a; b"}),
+    ("api_definitions.sha256", {"sha256": "ab; cd"}), ("api_definitions.methods", {"methods": ["read; x"]}),
+    ("api_definitions.values", {"values": ["fixed; x"]}),
+])
+def test_the_separator_check_reads_every_value_of_an_api_definition_the_summary_prints(field, entry):
+    assert scope.separator_problem(SUMMARY_BASE | {"api_definitions": [SHOWN_API]}) is None
+    assert scope.separator_problem(SUMMARY_BASE | {"api_definitions": [dict(SHOWN_API, **entry)]}) == (
+        f"{field} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, so its "
+        "text could pass for a part of its own; write it another way and sign the scope again")
+    for whole in ("a; b", ["a; b"]):
+        assert scope.separator_problem(SUMMARY_BASE | {"api_definitions": whole}).startswith("api_definitions holds a semicolon")
+
+
+def test_the_api_words_the_summary_prints_bare_are_the_schemas_lists():
+    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    entry = defs["scope"]["properties"]["api_definitions"]["items"]["properties"]
+    assert tuple(entry["scheme"]["enum"]) == scope.API_SCHEMES
+    assert tuple(entry["methods"]["enum"][-1]) == scope.API_METHOD_WORDS and tuple(entry["values"]["enum"][-1]) == scope.API_VALUE_WORDS
+
+
+# The scope lists test accounts of the practice lab. Each has an id, the target it belongs to, a role, a
+# handle (credential_ref) that names the sealed file holding its password, and an optional typed sign-in step. No field
+# holds a secret. Failed before: the schema took no signin object and any nonempty credential_ref, verify took two
+# entries with one id or one handle, and the signing summary did not name the accounts.
+ACCOUNT_SIGNIN = {"kind": "json", "path": "/rest/user/login", "username_field": "email", "password_field": "password",
+                  "session": {"kind": "bearer", "name": "token"}, "check_path": "/rest/user/whoami", "port": 3000}
+CUSTOMER = {"id": "customer", "target": "juice-shop.lab.test", "role": "customer", "credential_ref": "juice-customer", "signin": ACCOUNT_SIGNIN}
+ADMIN = {"id": "admin", "target": "juice-shop.lab.test", "role": "administrator", "credential_ref": "juice-admin"}
+# The duplicate checks are shown on entries with no signin, which the schema took before, so each fails on the check alone.
+PLAIN_CUSTOMER = {k: v for k, v in CUSTOMER.items() if k != "signin"}
+
+
+def accounts_doc(*entries):
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["accounts"] = list(entries)
+    return doc
+
+
+def accounts_hand_signed(lab, keys, *entries):
+    # Written as scope.sign writes a signature, over the same canonical bytes with the same key, so verify alone refuses.
+    lab.write_text(yaml.safe_dump(accounts_doc(*entries)))
+    pairfix.sign_scope_file(lab, keys[0])
+
+
+def test_the_accounts_block_with_a_signin_step_loads(lab, keys):
+    cookie = dict(ACCOUNT_SIGNIN, kind="form", session={"kind": "cookie", "name": "session.id"})
+    entries = [CUSTOMER, ADMIN, dict(ADMIN, id="clerk", credential_ref="c" * 59, signin=cookie)]
+    lab.write_text(yaml.safe_dump(accounts_doc(*entries)))
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["accounts"] == entries
+    assert verified["authorization"]["signature_verified"] is True
+
+
+@pytest.mark.parametrize("signin,where", [(dict(ACCOUNT_SIGNIN, password="hunter2"), "signin: unknown field 'password'"),
+                                          (dict(ACCOUNT_SIGNIN, session={"kind": "cookie", "name": "sid", "value": "x"}),
+                                           "signin.session: unknown field 'value'")])
+def test_a_signin_object_with_a_field_outside_the_closed_set_is_refused(signin, where):
+    assert schema.check_scope(accounts_doc(dict(CUSTOMER, signin=signin))) == [f"scope file.scope.accounts[0].{where}"]
+
+
+@pytest.mark.parametrize("kind", ["basic", "Cookie", "", None, ["cookie"]])
+def test_a_session_kind_outside_cookie_and_bearer_is_refused(kind):
+    signin = dict(ACCOUNT_SIGNIN, session={"kind": kind, "name": "token"})
+    problems = schema.check_scope(accounts_doc(dict(CUSTOMER, signin=signin)))
+    assert problems and all("scope.accounts[0].signin.session.kind" in p for p in problems), problems
+
+
+# The lab shop's check page reads its session from a cookie named token alone, while its sign-in
+# answer gives the session as a JSON field, so the session says how the sign-in tool sends it at the check: `send` is
+# header (the default, as every scope signed before) or cookie, and cookie_name names the cookie for cookie alone.
+# Failed before: the schema took no send or cookie_name, so verify refused the cookie entry as an unknown field, and
+# scope.sign, which runs no schema check, signed every out-of-form session below.
+def session_signin(**session):
+    return dict(ACCOUNT_SIGNIN, session={"kind": "bearer", "name": "authentication.token", **session})
+
+
+SESSION_SEND_REASON = ('<scope>: accounts entry "customer" sends its sign-in session at the check in a form the '
+                       "sign-in tool does not take: session send is header or cookie, header when it is left out, and "
+                       "cookie_name, 1 to 64 characters from letters, digits, _, . and -, is given with send cookie "
+                       "alone; write the session so and sign the scope again")
+
+
+def test_a_session_sent_as_a_named_cookie_or_as_a_header_loads(lab, keys):
+    entries = [dict(CUSTOMER, signin=session_signin(send="cookie", cookie_name="token")),
+               dict(ADMIN, signin=session_signin(send="header")),
+               dict(ADMIN, id="clerk", credential_ref="clerk", signin=session_signin(send="cookie", cookie_name="a" * 64)),
+               dict(ADMIN, id="plain", credential_ref="plain", signin=ACCOUNT_SIGNIN)]
+    assert schema.check_scope(accounts_doc(*entries)) == []
+    lab.write_text(yaml.safe_dump(accounts_doc(*entries)))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["accounts"] == entries
+
+
+@pytest.mark.parametrize("session", [
+    {"send": "cookie"},
+    {"send": "header", "cookie_name": "token"},
+    {"cookie_name": "token"},
+    {"send": "cookie", "cookie_name": "a;b"},
+    {"send": "cookie", "cookie_name": "a b"},
+    {"send": "cookie", "cookie_name": "a=b"},
+    {"send": "cookie", "cookie_name": "a\r\nX-Other: 1"},
+    {"send": "cookie", "cookie_name": "token\n"},
+    {"send": "cookie", "cookie_name": "a" * 65},
+    {"send": "cookie", "cookie_name": ""},
+    {"send": "cookie", "cookie_name": 7},
+    {"send": "Cookie", "cookie_name": "token"},
+    {"send": "cookies", "cookie_name": "token"},
+    {"send": "body"},
+    {"send": ""},
+    {"send": None},
+    {"send": ["cookie"], "cookie_name": "token"},
+], ids=["cookie with no name", "header with a name", "a name with no send", "semicolon", "space", "equals sign", "CRLF",
+        "trailing newline", "65 characters", "empty name", "a number", "Cookie", "cookies", "body", "empty send",
+        "null send", "a list"])
+def test_a_session_send_or_cookie_name_out_of_form_is_refused_by_the_schema_sign_and_verify(lab, keys, session):
+    entry = dict(CUSTOMER, signin=session_signin(**session))
+    problems = schema.check_scope(accounts_doc(entry))
+    # The schema refuses it in the session's own terms, never as a field it does not know.
+    assert problems and all(p.startswith("scope file.scope.accounts[0].signin.session") for p in problems), problems
+    assert not [p for p in problems if "unknown field" in p], problems
+    # scope.sign runs no schema check, so account_problem refuses it there, before anything is signed.
+    lab.write_text(yaml.safe_dump(accounts_doc(entry)))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == SESSION_SEND_REASON
+    assert not scope.signature_path(lab).exists()
+    assert scope.account_problem(scope.load(lab)) == SESSION_SEND_REASON.removeprefix("<scope>: ")
+    # verify refuses a file signed by hand with the same key, at the schema check that runs first there.
+    accounts_hand_signed(lab, keys, entry)
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+def test_the_summary_says_when_the_session_is_sent_as_a_cookie_and_nothing_new_for_a_header():
+    head = ("test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json POST "
+            "/rest/user/login on port 3000 over https")
+    cookie = dict(CUSTOMER, signin=session_signin(send="cookie", cookie_name="token"))
+    assert f"; {head}, the session sent as cookie token; " in scope.summary(SUMMARY_BASE | {"accounts": [cookie]})
+    for same in (CUSTOMER, dict(CUSTOMER, signin=session_signin(send="header"))):
+        assert f"; {head}; " in scope.summary(SUMMARY_BASE | {"accounts": [same]})
+        assert "the session sent as" not in scope.summary(SUMMARY_BASE | {"accounts": [same]})
+
+
+# A password's form, its handle and the account it belongs to: the sign-in step names the one port its password
+# may be sent to, a whole number from 1 to 65535, and the signer is shown it. Failed before: the step had no port field.
+@pytest.mark.parametrize("port", [None, 0, 65536, "3000", 3000.5, True])
+def test_a_signin_step_with_no_port_or_one_out_of_range_is_refused(lab, keys, port):
+    for fine in (1, 3000, 65535):
+        assert schema.check_scope(accounts_doc(dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, port=fine)))) == [], fine
+    signin = {k: v for k, v in ACCOUNT_SIGNIN.items() if k != "port"} if port is None else dict(ACCOUNT_SIGNIN, port=port)
+    problems = schema.check_scope(accounts_doc(dict(CUSTOMER, signin=signin)))
+    assert problems and all("scope.accounts[0].signin" in p for p in problems), problems
+    accounts_hand_signed(lab, keys, dict(CUSTOMER, signin=signin))
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+# An id the id pattern takes, so the schema check verify runs first passes and the duplicate check is what refuses.
+SHARED_ID = "other-one"
+ONE_ACCOUNT_ID_REASON = ('<scope>: accounts entries share the id "other-one"; a call names its account by id, so give '
+                         "each entry an id of its own and sign the scope again")
+
+
+def test_two_accounts_with_one_id_are_refused_and_the_reason_names_their_ids_alone(lab, keys):
+    accounts_hand_signed(lab, keys, dict(PLAIN_CUSTOMER, id=SHARED_ID), dict(ADMIN, id=SHARED_ID))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    reason = str(refused.value).replace(str(lab), "<scope>")
+    assert reason == ONE_ACCOUNT_ID_REASON
+    for word in ("juice-shop", "customer", "administrator", "juice-admin"):
+        assert word not in reason
+
+
+def test_two_accounts_with_one_credential_ref_are_refused(lab, keys, capsys):
+    accounts_hand_signed(lab, keys, PLAIN_CUSTOMER, dict(ADMIN, credential_ref="juice-customer"))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    reason = str(refused.value).replace(str(lab), "<scope>")
+    assert reason == ('<scope>: accounts entries "customer" and "admin" name one credential_ref; one handle names one '
+                      "sealed credential, so give each account a handle of its own and sign the scope again")
+    assert "juice-customer" not in reason and "juice-shop" not in reason
+    # knight scope sign refuses it too, before anything is signed.
+    scope.signature_path(lab).unlink()
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith(f'refuse: {lab}: accounts entries "customer" and "admin" name one credential_ref;')
+    assert not scope.signature_path(lab).exists()
+
+
+# scope.sign refuses what verify refuses, before any key is used or any approver asked, so no caller signs a scope whose
+# accounts repeat an id or a handle. Failed before: scope.sign checked ai_endpoints and mcp_servers
+# only, so it signed both scopes and wrote their signatures.
+@pytest.mark.parametrize("entries,reason", [
+    ((dict(PLAIN_CUSTOMER, id=SHARED_ID), dict(ADMIN, id=SHARED_ID)), ONE_ACCOUNT_ID_REASON),
+    ((PLAIN_CUSTOMER, dict(ADMIN, credential_ref="juice-customer")),
+     '<scope>: accounts entries "customer" and "admin" name one credential_ref; one handle names one sealed credential, '
+     "so give each account a handle of its own and sign the scope again"),
+], ids=["one id", "one handle"])
+def test_scope_sign_refuses_accounts_that_repeat_an_id_or_a_handle_and_writes_no_signature(lab, keys, entries, reason):
+    doc = accounts_doc(*entries)
+    doc["scope"]["approvers"] = [{"name": "Example Approver", "credential_id": "AAAA", "public_key": "AAAA", "alg": -8,
+                                  "rp_id": "localhost", "synced": False}]
+    lab.write_text(yaml.safe_dump(doc))
+    engagement = str(scope.load(lab)["engagement"])
+    pin = passkey.pinned(engagement)
+    asked = []
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0], passkey_signer=lambda *given: asked.append(given) or {})
+    assert str(refused.value).replace(str(lab), "<scope>") == reason
+    assert asked == []
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    assert passkey.pinned(engagement) == pin
+
+
+@pytest.mark.parametrize("handle", ["a" * 60, "Juice-admin", "juice.admin", "juice/admin"])
+def test_a_credential_ref_that_cannot_name_a_sealed_source_is_refused(handle):
+    assert schema.check_scope(accounts_doc(dict(ADMIN, credential_ref="a" * 59))) == []
+    problems = schema.check_scope(accounts_doc(dict(ADMIN, credential_ref=handle)))
+    assert problems and all("scope.accounts[0].credential_ref" in p for p in problems), problems
+
+
+def test_the_summary_names_each_account_its_role_target_and_signin_step():
+    fragment = ("test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json "
+                "POST /rest/user/login on port 3000 over https, admin (administrator) on juice-shop.lab.test with handle juice-admin")
+    text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
+    assert f"; {fragment}; " in text
+    assert text.replace(f"; {fragment}", "") == SUMMARY_BEFORE
+    assert scope.summary(SUMMARY_BASE | {"accounts": []}).replace("; test accounts none", "") == SUMMARY_BEFORE
+    # An entry that is not a mapping is left out, never raised on; the schema refuses it before a signer sees it.
+    assert ("; test accounts admin (administrator) on juice-shop.lab.test with handle juice-admin; "
+            in scope.summary(SUMMARY_BASE | {"accounts": ["x", ADMIN]}))
+
+
+def test_a_scope_with_no_accounts_has_the_summary_it_had():
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+    assert "test accounts" not in scope.summary(SUMMARY_BASE | {"environments": ENVIRONMENTS})
+
+
+# An account's id and role keep to tight patterns, so neither can carry text that reads as more of the signing summary;
+# the summary names each account's handle, so the signer sees which sealed credential each account signs in with; and
+# an account's target is one the scope lists, as scope matching folds a target. Failed before: the schema took any
+# nonempty id and role, the summary named no handle, and sign and verify took an account on a target the scope does not
+# list.
+@pytest.mark.parametrize("ident", ["other one", "Customer", "cust.omer", "a" * 65, "customer\n", "ｃustomer"],
+                         ids=["space", "upper case", "dot", "65 characters", "newline", "full-width letter"])
+def test_an_account_id_outside_the_id_pattern_is_refused(lab, keys, ident):
+    assert schema.check_scope(accounts_doc(dict(ADMIN, id="a" * 64))) == []
+    assert schema.check_scope(accounts_doc(dict(ADMIN, id="clerk_2-b"))) == []
+    problems = schema.check_scope(accounts_doc(dict(ADMIN, id=ident)))
+    assert problems and all("scope.accounts[0].id" in p for p in problems), problems
+    accounts_hand_signed(lab, keys, dict(ADMIN, id=ident))
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+# knight account key remove takes a dropped
+# account's sealed source, `acct-` and its handle, where it takes an account id, so an id that begins with `acct-` could
+# read as a source. sign and verify refuse such an id in fixed words that do not quote it, and the schema's id refuses
+# it too, beside the id pattern the gate holds. Failed before: the id pattern took it, sign signed it and verify
+# verified it.
+ACCT_ID_REASON = ("<scope>: an accounts entry has an id that begins with acct-, as every sealed account source name "
+                  "does, so knight account key remove could read the id as a source; give the account another id and "
+                  "sign the scope again")
+
+
+def test_scope_and_accounts_see_the_one_account_prefix_from_a_leaf_that_imports_nothing_of_knights():
+    # scope.account_problem reads the prefix from a leaf module, so a scope check never loads the
+    # account store, and through it the evidence store the campaign supervisor must not load
+    # (tests/test_campaign_supervisor.py). accounts.PREFIX is the leaf's own object. Failed before: no leaf existed and
+    # scope.py read the prefix from accounts.
+    import ast
+
+    from knight import accountsource
+
+    assert accounts.PREFIX is accountsource.PREFIX and accountsource.PREFIX == "acct-"
+    leaf = ast.parse((REPO / "src" / "knight" / "accountsource.py").read_text(encoding="utf-8"))
+    imported = [n.module for n in ast.walk(leaf) if isinstance(n, ast.ImportFrom)]
+    imported += [a.name for n in ast.walk(leaf) if isinstance(n, ast.Import) for a in n.names]
+    assert imported == ["__future__"], imported
+    tree = ast.parse((REPO / "src" / "knight" / "scope.py").read_text(encoding="utf-8"))
+    readers = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and "PREFIX" in [a.name for a in n.names]]
+    assert readers == ["knight.accountsource"], readers
+    assert "knight.accounts" not in [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    assert scope.account_problem({"targets": ["shop.lab"], "accounts": [{"id": "acct-x"}]}).startswith(
+        f"an accounts entry has an id that begins with {accountsource.PREFIX},")
+
+
+@pytest.mark.parametrize("ident", ["acct-juice-customer", "acct-", "acct-admin"])
+def test_an_account_id_spelled_like_a_sealed_source_is_refused_in_sign_verify_and_the_schema(lab, keys, monkeypatch, ident):
+    assert ident.startswith(accounts.PREFIX)
+    problems = schema.check_scope(accounts_doc(dict(ADMIN, id=ident)))
+    assert problems and all("scope.accounts[0].id" in p for p in problems), problems
+    assert scope.account_problem(accounts_doc(dict(ADMIN, id=ident))["scope"]) == ACCT_ID_REASON.removeprefix("<scope>: ")
+    # sign runs no schema check, so account_problem refuses it there, before anything is signed.
+    lab.write_text(yaml.safe_dump(accounts_doc(PLAIN_CUSTOMER, dict(ADMIN, id=ident))))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value).replace(str(lab), "<scope>") == ACCT_ID_REASON
+    assert not scope.signature_path(lab).exists()
+    # verify refuses it at the schema check, which runs first, and at account_problem with that check passed over.
+    accounts_hand_signed(lab, keys, PLAIN_CUSTOMER, dict(ADMIN, id=ident))
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+    monkeypatch.setattr(schema, "check_scope", lambda doc: [])
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    reason = str(refused.value).replace(str(lab), "<scope>")
+    assert reason == ACCT_ID_REASON and ident not in reason.replace("begins with acct-", "")
+    for word in ("juice-shop", "administrator", "juice-admin"):
+        assert word not in reason
+
+
+@pytest.mark.parametrize("ident", ["acctx", "my-acct-1", "acct", "acct_x", "xacct-1", "a" * 64])
+def test_an_account_id_that_only_holds_acct_loads(lab, keys, ident):
+    assert schema.check_scope(accounts_doc(dict(ADMIN, id=ident))) == []
+    lab.write_text(yaml.safe_dump(accounts_doc(PLAIN_CUSTOMER, dict(ADMIN, id=ident))))
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert [entry["id"] for entry in verified["accounts"]] == ["customer", ident]
+
+
+FORGED_ROLE = "read only) on staging.example.test; authorization letter; note (x"
+
+
+@pytest.mark.parametrize("role", [FORGED_ROLE, "read only", "Administrator", "admin.", "admin;", "(admin)", "1admin",
+                                  "_admin", "a" + "b" * 32, ""])
+def test_a_role_outside_the_role_pattern_is_refused(lab, keys, role):
+    for fine in ("customer", "administrator", "read_only", "read-only", "a" + "b" * 31, "a"):
+        assert schema.check_scope(accounts_doc(dict(ADMIN, role=fine))) == [], fine
+    problems = schema.check_scope(accounts_doc(dict(ADMIN, role=role)))
+    assert problems and all("scope.accounts[0].role" in p for p in problems), problems
+    accounts_hand_signed(lab, keys, dict(ADMIN, role=role))
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema"):
+        scope.verify(lab, keys[1])
+
+
+def test_the_summary_line_names_each_accounts_handle():
+    text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
+    assert ("; test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json "
+            "POST /rest/user/login on port 3000 over https, admin (administrator) on juice-shop.lab.test with handle juice-admin; ") in text
+
+
+ACCOUNT_TARGET_REASON = ('<scope>: accounts entry "admin" names a target that is not one of the scope\'s targets as '
+                         "scope matching reads a target: a name in lower case with one trailing dot removed, and an IP "
+                         "address or range in canonical form; an account belongs to a target the scope lists, so write "
+                         "its target as one of them and sign the scope again")
+
+
+def test_scope_sign_and_verify_refuse_an_account_whose_target_is_not_a_scope_target(lab, keys, capsys):
+    outside = dict(ADMIN, target="other.lab.test")
+    lab.write_text(yaml.safe_dump(accounts_doc(PLAIN_CUSTOMER, outside)))
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    reason = str(refused.value).replace(str(lab), "<scope>")
+    assert reason == ACCOUNT_TARGET_REASON
+    for word in ("other.lab.test", "juice-shop", "administrator", "juice-admin"):
+        assert word not in reason
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    # verify refuses it on a file signed by hand with the same key, so a signature made elsewhere does not carry it.
+    accounts_hand_signed(lab, keys, PLAIN_CUSTOMER, outside)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    assert str(refused.value).replace(str(lab), "<scope>") == ACCOUNT_TARGET_REASON
+    # knight scope sign refuses it too, and writes no signature.
+    scope.signature_path(lab).unlink()
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.startswith(f'refuse: {lab}: accounts entry "admin" names a target that is not one')
+    assert not scope.signature_path(lab).exists() and not scope.passkey_path(lab).exists()
+    # A target written as a scope target in another case or with one trailing dot is that target, and is taken.
+    for spelled in ("JUICE-SHOP.LAB.TEST", "Juice-Shop.lab.test.", "juice-shop.lab.test."):
+        lab.write_text(yaml.safe_dump(accounts_doc(dict(ADMIN, target=spelled))))
+        scope.sign(lab, keys[0])
+        assert scope.verify(lab, keys[1])["accounts"][0]["target"] == spelled
+    # Two trailing dots fold to another name, so that target is refused.
+    lab.write_text(yaml.safe_dump(accounts_doc(dict(ADMIN, target="juice-shop.lab.test.."))))
+    with pytest.raises(scope.ScopeError, match='accounts entry "admin" names a target that is not one'):
+        scope.sign(lab, keys[0])
+
+
+# The summary's accounts part prints each entry's id, role, target, handle and
+# sign-in step, and the session's send when it is not header, so each of those values joins _printed and the separator
+# check reads it. Failed before: _printed named no accounts value, and each case below signed.
+COOKIE_SEND = dict(ACCOUNT_SIGNIN, session={"kind": "bearer", "name": "token", "send": "cookie", "cookie_name": "token"})
+
+
+@pytest.mark.parametrize("field, entry", [
+    ("accounts.id", {"id": "a; b"}), ("accounts.role", {"role": "customer; x"}), ("accounts.target", {"target": "a; b"}),
+    ("accounts.credential_ref", {"credential_ref": "a; b"}),
+    ("accounts.signin.kind", {"signin": dict(ACCOUNT_SIGNIN, kind="json; x")}),
+    ("accounts.signin.path", {"signin": dict(ACCOUNT_SIGNIN, path="/a; b")}),
+    ("accounts.signin.port", {"signin": dict(ACCOUNT_SIGNIN, port="3000; x")}),
+    ("accounts.signin.session.send", {"signin": dict(COOKIE_SEND, session=dict(COOKIE_SEND["session"], send="cookie; x"))}),
+    ("accounts.signin.session.cookie_name", {"signin": dict(COOKIE_SEND, session=dict(COOKIE_SEND["session"], cookie_name="a; b"))}),
+])
+def test_the_separator_check_reads_every_value_of_an_account_the_summary_prints(field, entry):
+    for clean in (CUSTOMER, dict(CUSTOMER, signin=COOKIE_SEND), ADMIN):
+        assert scope.separator_problem(SUMMARY_BASE | {"accounts": [clean]}) is None
+    held = dict(CUSTOMER, **entry)
+    assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}) == (
+        f"{field} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, so its "
+        "text could pass for a part of its own; write it another way and sign the scope again")
+    # A value the summary does not print is not read: a header send's cookie name, and the fields it never shows.
+    unshown = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, check_path="/a; b", session={"kind": "bearer", "name": "a; b",
+                                                                                         "cookie_name": "a; b"}))
+    assert scope.separator_problem(SUMMARY_BASE | {"accounts": [unshown]}) is None
+    # A field that is no list prints whole, and so is read whole.
+    assert scope.separator_problem(SUMMARY_BASE | {"accounts": "a; b"}).startswith("accounts holds a semicolon")
+
+
+# The sign-in step names the scheme the account's password goes
+# over, and a step that names none signs in over https, which sends it only after the certificate checks against the
+# pinned bundle. http happens only where the signed scope writes it, and then the summary says in plain words that the
+# password crosses the network unencrypted, so the signer reads it before signing; the separator check reads the
+# scheme as written. Failed before: the step had no scheme field and the summary named none.
+HTTPS_SIGNIN = dict(ACCOUNT_SIGNIN, scheme="https", port=3443)
+HTTP_SIGNIN = dict(ACCOUNT_SIGNIN, scheme="http")
+PLAIN_WORDS = "over http, so the account's password crosses the network unencrypted"
+
+
+@pytest.mark.parametrize("scheme", ["ftp", "HTTPS", "", None, ["https"]])
+def test_a_signin_step_scheme_is_http_or_https_alone(lab, keys, scheme):
+    for fine in ("http", "https"):
+        assert schema.check_scope(accounts_doc(dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, scheme=fine)))) == [], fine
+    problems = schema.check_scope(accounts_doc(dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, scheme=scheme))))
+    assert problems and all("scope.accounts[0].signin.scheme" in p for p in problems), problems
+    lab.write_text(yaml.safe_dump(accounts_doc(dict(CUSTOMER, signin=HTTP_SIGNIN))))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["accounts"][0]["signin"]["scheme"] == "http"
+
+
+def test_a_signin_step_with_no_scheme_reads_as_https_and_an_http_one_warns_in_plain_words():
+    bare = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER]})
+    assert "signs in by json POST /rest/user/login on port 3000 over https;" in bare
+    assert scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, scheme="https"))]}) == bare
+    assert "on port 3443 over https;" in scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTPS_SIGNIN)]})
+    plain = scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTP_SIGNIN)]})
+    assert f"signs in by json POST /rest/user/login on port 3000 {PLAIN_WORDS};" in plain and "https" not in plain
+    held = dict(CUSTOMER, signin=dict(HTTPS_SIGNIN, scheme="https; x"))
+    assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}).startswith("accounts.signin.scheme holds a semicolon")
+    for fine in (CUSTOMER, dict(CUSTOMER, signin=HTTPS_SIGNIN), dict(CUSTOMER, signin=HTTP_SIGNIN)):
+        assert scope.separator_problem(SUMMARY_BASE | {"accounts": [fine]}) is None

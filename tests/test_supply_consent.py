@@ -36,7 +36,8 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
-         ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"))
+         ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
+         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
 SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
 
@@ -161,7 +162,7 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit"):
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"):
         found = block(text, tool)
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
         assert f"Exempt by name: no signer identity, pinned hash only. {tool} {supply.EXEMPT_WORDS[tool]}; the install " \
@@ -191,7 +192,10 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
     pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
     p3 = "installs without one, since nobody has yet confirmed what its upstream signs"
-    assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit"}
+    # invoke-atomic's upstreams are not on PyPI, so it has words of its own.
+    unsigned = "installs by pinned hash only: its upstreams publish no signature Knight can check"
+    assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
+                                                                       "invoke-atomic"}
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
         at = lines.index(f"  - tool: {tool}")
@@ -202,14 +206,28 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         unattested = "PyPI publishes no attestation for" in comment
         assert unattested == (tool in ("garak", "mcp-scan", "pyrit")), tool
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not unattested)
-        words = pypi if unattested else p3
+        no_signature = "no upstream of invoke-atomic publishes a signature Knight can check" in comment
+        assert no_signature == (tool == "invoke-atomic"), tool
+        words = pypi if unattested else unsigned if no_signature else p3
         assert supply.EXEMPT_WORDS[tool] == words
         found = block(text, tool)
         assert f"Exempt by name: no signer identity, pinned hash only. {tool} {words}; the install checks this lock " \
                "against the pins its build folder builds from" in found
-        assert (pypi if words == p3 else p3) not in found
+        for other in {pypi, p3, unsigned} - {words}:
+            assert other not in found
     # Playwright is on no list: it has no build folder, and the screen names it only as not installed.
     assert "playwright" not in supply.NO_IDENTITY_EXEMPT and "playwright" not in supply.EXEMPT_WORDS
+
+
+def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install):
+    # The garak sentence names PyPI and would be false for invoke-atomic, whose upstreams are
+    # a GitHub release, the PowerShell Gallery, a git commit and the Ubuntu archive.
+    found = block(supply.screen().text, "invoke-atomic")
+    assert "invoke-atomic installs by pinned hash only: its upstreams publish no signature Knight can check; the " \
+           "install checks this lock against the pins its build folder builds from" in found
+    assert "PyPI" not in found and "nobody has yet confirmed" not in found
+    assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
+    assert supply.EXEMPT_WORDS["invoke-atomic"] != supply.EXEMPT_WORDS["garak"]
 
 
 def test_the_screen_refuses_a_lock_that_breaks_its_pins(repo, no_install):

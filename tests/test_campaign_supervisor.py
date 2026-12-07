@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import childenv
+import fdlist
 
 from knight import campaign, cli, dispatch, paths, run
 from test_decision import home, keys, signed  # noqa: F401 - fixtures
@@ -34,6 +35,10 @@ def test_importing_campaign_loads_no_parser_evidence_reader_or_model_module(tmp_
     shim, added = out.stdout.splitlines()
     assert shim == str(["knight", "knight.anchor", "knight.mode", "knight.passkey", "knight.paths"])
     assert added == str(["knight.addresses", "knight.audit", "knight.campaign", "knight.failure", "knight.naming", "knight.scope"])
+    # The model reserve and the plants in place are read by copied kinds and words, so neither the model
+    # modules, the steering rules nor the graph they come from is loaded.
+    loaded = ast.literal_eval(added)
+    assert not [m for m in loaded if m in ("knight.consult", "knight.modelpipe", "knight.graph") or m == "knight.rules" or m.startswith("knight.rules.")]
 
 
 FORBIDDEN = {"approval", "batch", "approvals", "decide", "keystore", "records", "evidence", "plan", "run", "dispatch", "verifier", "findings", "parse", "parsers"}
@@ -102,9 +107,10 @@ def test_no_evidence_key_is_unwrapped_and_no_evidence_reader_loaded_after_a_whol
     # verifier checks the `.sig` with both halves of the signer pair, so it loads the signer and the allowance
     # register the signer reads.
     assert not {m.split(".")[1] for m in eval(loaded) if m.count(".") == 1} & (FORBIDDEN - {"approval"}), loaded
-    assert eval(loaded) == ["knight", "knight.addresses", "knight.allowances", "knight.anchor", "knight.approval", "knight.audit", "knight.campaign",
-                            "knight.failure", "knight.gate", "knight.mode", "knight.naming", "knight.observe", "knight.opa", "knight.output",
-                            "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
+    # Scope reads the account prefix from the leaf accountsource, never from accounts.
+    assert eval(loaded) == ["knight", "knight.accountsource", "knight.addresses", "knight.allowances", "knight.anchor", "knight.approval",
+                            "knight.audit", "knight.campaign", "knight.failure", "knight.gate", "knight.mode", "knight.naming", "knight.observe",
+                            "knight.opa", "knight.output", "knight.passkey", "knight.paths", "knight.schema", "knight.scope", "knight.signer"]
 
 
 WHOLE_LOOP = """
@@ -522,10 +528,10 @@ def test_the_loop_lock_before_it_is_taken_while_held_and_after_it_is_released(tm
     assert lock.path.read_text() == f"pid {os.getpid()} loop L2\n"
     # A second start refused while the lock is held leaves no descriptor open.
     second = campaign.LoopLock("lab-001", tmp_path)
-    before = len(os.listdir("/proc/self/fd"))
+    before = fdlist.count()
     with pytest.raises(campaign.StartError, match="another campaign loop holds"):
         second.take("L3")
-    assert len(os.listdir("/proc/self/fd")) == before and second.fd is None
+    assert fdlist.count() == before and second.fd is None
     # A link put where the file was names another file than the one held; no file there names none.
     os.rename(lock.path, lock.path.with_name("loop.real"))
     os.symlink(lock.path.with_name("loop.real"), lock.path)

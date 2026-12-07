@@ -76,6 +76,15 @@ which the daemon refuses while the folder is missing, so every start of
 an ai or mcp profile, https or not, first runs the filler, on no
 network, with its https-slots command, which makes each slot's empty
 folder and writes no pair.
+
+The profile `accounts` holds the one-shot seeder of
+lab/accounts/seeder.py, which registers two test users of Juice Shop, a
+customer and an administrator, through the shop's own sign-up, at addresses
+and with passwords it makes when it runs. `up(accounts=True)` brings the lab
+up as before, runs the seeder once as a one-off container removed when it
+ends, reads its two lines from its standard output, and returns them in
+memory as LabAccounts. No address or password is in the repository, an image,
+an environment value or a command line, and Knight writes and logs none.
 """
 
 from __future__ import annotations
@@ -95,7 +104,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NoReturn, overload
 
 import yaml
 
@@ -115,6 +124,10 @@ AGENTS = "agents"
 # both on the one lab network (Path A, lab/oast/README.md). Out of PROFILES, as ai and mcp are: no CI step starts it,
 # and the pinned down line does not name it. down and status name it beside, so `knight lab up --oast` has a teardown.
 OAST = "oast"
+# The api profile: apishop, the practice API ZAP's API scan reads its definitions for (lab/answers/api.yaml).
+# Out of PROFILES, as oast is: no CI step starts it, and the pinned down line does not name it. down and status name it
+# beside, so `knight lab up --api` has a teardown.
+API = "api"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
 # test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
@@ -180,7 +193,22 @@ AUTHORITY_CERT = "authority.pem"
 HTTPS_PAIRS_MAX = 65536
 # The images that ship the pinned bundle at /opt/knight/cacert.pem (scripts/check_repo.py TOOL_TRUST_FOLDERS, held equal
 # by tests/test_lab.py). On the lab network alone a call of one reads bundle() in that file's place.
-BUNDLE_BUILDS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit")
+BUNDLE_BUILDS = ("agent-scan", "canary", "garak", "mcp-call", "mcpfuzz", "pyrit", "signin")
+# The lab's two test accounts: the seeder's profile and its one service. Out of PROFILES, as tls-pair is:
+# no CI step starts it, the seeder runs as a one-off container removed when it ends, and down and status name it beside.
+ACCOUNTS = "accounts"
+ACCOUNTS_SERVICE = "accounts"
+# The roles the seeder prints, in its order (lab/accounts/seeder.py ROLES), as a scope's accounts entries name them.
+ACCOUNT_ROLES = ("customer", "administrator")
+# Each line the seeder prints: `account <role> knight-<role>-<16 hex>@lab.test:<32 password bytes>`.
+ACCOUNT_PREFIX = b"account "
+ACCOUNT_ADDRESS_HEAD = b"knight-"
+ACCOUNT_ADDRESS_TAIL = b"@lab.test"
+ACCOUNT_HEX = 16
+ACCOUNT_PASSWORD_BYTES = 32
+ACCOUNTS_UNREAD = ("the lab's account seeder did not print its two lines, a customer's and then an administrator's, in "
+                   "their fixed format, so no account was taken")
+ACCOUNTS_NOT_BUILT = "the lab's account seeder image was not built, so the seeder did not run and no account was made"
 # The Joust's sensor: its compose service, and the alert file its config writes (lab/falco/falco.yaml).
 FALCO = "falco"
 ALERT_FILE = "/var/lib/knight/alerts.json"
@@ -211,7 +239,9 @@ def ipv6_file(root: Path | None = None) -> Path:
 
 
 def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, ...] = (), ipv6: bool = False,
-             given: str | None = None) -> subprocess.CompletedProcess[str]:
+             given: str | bytes | None = None, text: bool = True, seeding: bool = False) -> subprocess.CompletedProcess[Any]:
+    """One docker compose call against the lab's files, its output captured. A call past `timeout` is LabError in fixed
+    words, chained to the timeout, except the seeder's run (`seeding`, from _seed), whose timeout is dropped whole."""
     try:
         daemon = daemons.lanes()
         named = [word for name in profiles for word in ("--profile", name)]
@@ -220,9 +250,16 @@ def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profiles: tuple[str, 
     except daemons.DaemonError as exc:
         raise LabError(str(exc)) from exc
     try:
-        return subprocess.run(argv, input=given, capture_output=True, text=True, timeout=timeout, check=False, env=daemon.env())
+        return subprocess.run(argv, input=given, capture_output=True, text=text, timeout=timeout, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
-        raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc
+        if not seeding:
+            raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc
+        # The seeder's run: what it printed before the limit, which may hold a test account's password, is on the
+        # exception, and in the frames of its traceback. Python bytes cannot be zeroed, so the exception's three
+        # references are dropped here, and the LabError below is raised outside this block with no cause, so neither
+        # its cause nor its context holds the exception or its frames.
+        exc.output = exc.stdout = exc.stderr = None
+    raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from None
 
 
 def _refuse_rootless() -> None:
@@ -250,15 +287,97 @@ def _refuse_rootless() -> None:
         raise LabError(JOUST_ROOTLESS)
 
 
+class LabAccounts:
+    """The lab's two test accounts the seeder made at this start, held in memory only: for each role of ACCOUNT_ROLES,
+    `<address>:<password>` as a bytearray, the frame a sign-in call is handed. Its repr names the roles alone, and it is
+    never pickled or copied. The caller seals each with accounts.add and then zeroes them all with zero(); nothing here
+    writes or logs them."""
+
+    __slots__ = ("_held",)
+
+    def __init__(self, held: dict[str, bytearray]) -> None:
+        self._held = held
+
+    @property
+    def roles(self) -> tuple[str, ...]:
+        return tuple(self._held)
+
+    def secret(self, role: str) -> bytearray:
+        """The account of `role`, `<address>:<password>`; the caller zeroes it, through zero(), once it is sealed."""
+        return self._held[role]
+
+    def zero(self) -> None:
+        for held in self._held.values():
+            held[:] = bytes(len(held))
+
+    def __repr__(self) -> str:
+        return f"LabAccounts({', '.join(self.roles)}; withheld)"
+
+    __str__ = __repr__
+
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError(f"{self!r} is never pickled or copied")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError(f"{self!r} is never pickled or copied")
+
+
+class SeederOutput:
+    """The account seeder's standard output, held in a bytearray of its own from the moment _seed takes it: two
+    `<address>:<password>` lines. Its repr and str name no byte of it, so a traceback that shows arguments and locals
+    (pytest's long form, `--showlocals`), an assertion message or a log line that formats it shows none. It is neither a
+    sequence nor iterable, so nothing that walks a sequence item by item can print its bytes, it is never pickled or
+    copied, and view() hands a memoryview, whose repr shows no bytes either. zero() overwrites it in place."""
+
+    __slots__ = ("_bytes",)
+
+    def __init__(self, given: bytes) -> None:
+        self._bytes = bytearray(given)
+
+    def view(self) -> memoryview:
+        return memoryview(self._bytes)
+
+    def zero(self) -> None:
+        self._bytes[:] = bytes(len(self._bytes))
+
+    def __repr__(self) -> str:
+        return "SeederOutput(withheld)"
+
+    __str__ = __repr__
+
+    def __reduce_ex__(self, protocol: object) -> NoReturn:
+        raise TypeError(f"{self!r} is never pickled or copied")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError(f"{self!r} is never pickled or copied")
+
+
+@overload
+def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
+       oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
+       accounts: Literal[False] = ...) -> str | None: ...
+
+
+@overload
+def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
+       oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
+       accounts: Literal[True]) -> tuple[str | None, LabAccounts]: ...
+
+
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
-       oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False) -> str | None:
+       oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False, api: bool = False,
+       accounts: bool = False) -> str | None | tuple[str | None, LabAccounts]:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
     server ledgerline, with `agents`, the six static agent platform responders, with `oast`, Knight's callback
-    listener and the blind fixture that calls back to it, with `tls`, the egress proxy's TLS responder under a fresh
+    listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `tls`, the egress proxy's TLS responder under a fresh
     lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp or ai service started, under
     leaves of a lab authority made at this start (_start_https), and with `joust`, Falco, after the lanes daemon says
     it runs rootful.
+
+    With `accounts`, once all of that is up, the seeder runs once (_seed), and up returns a pair: the value below, and
+    the two test accounts the seeder made, as LabAccounts, read from its standard output into memory and written
+    nowhere. The caller seals each account with accounts.add and then zeroes them with LabAccounts.zero.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
     comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
@@ -271,7 +390,7 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     """
     if joust:
         _refuse_rootless()
-    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast))
+    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast), (API, api))
     if any(on for name, on in asked if name in HTTPS_SERVICES):
         _make_https_slots()
     why = _up_lab(tuple(name for name, on in asked if on))
@@ -281,7 +400,88 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
         _start_https(tuple(name for name, on in ((MCP, mcp), (AI, ai)) if on), ipv6=why is None)
     if joust:
         _attach_falco(ipv6=why is None)
+    if accounts:
+        return why, _seed(ipv6=why is None)
     return why
+
+
+def _seed(ipv6: bool) -> LabAccounts:
+    """Build the account seeder's image, then run the seeder once, from the files the lab came up on, as a one-off
+    container removed when it ends, with an empty standard input, and read its two lines (_accounts).
+
+    The build is its own compose call, and its output is never read: compose prints a build's progress on standard
+    output, so a run that builds puts those lines ahead of the seeder's. The run then names `--pull never`, the one form
+    that keeps compose from building again for an image whose pull policy is build (compose run has no --no-build), so
+    its standard output holds the seeder's lines alone, which _accounts reads strictly.
+
+    The run's standard output goes into a SeederOutput at once and the process's own field is cleared, so no local or
+    argument of this frame a traceback can show holds it. A seeder that fails is named with its standard error alone:
+    its standard output is never quoted. The reply's own bytes are a Python bytes object, which cannot be zeroed, so
+    they are dropped as soon as they are copied. A run that passes its time limit leaves no reply: _compose drops the
+    timeout's output, standard output and standard error and raises its LabError with no cause or context, so what the
+    seeder printed before the limit is neither on that LabError nor in a frame its traceback shows. Those bytes, too,
+    cannot be zeroed; they are left to the garbage collector.
+    """
+    built = _compose("build", "--quiet", ACCOUNTS_SERVICE, profiles=(ACCOUNTS,), ipv6=ipv6)
+    if built.returncode != 0:
+        raise LabError(ACCOUNTS_NOT_BUILT)
+    command = ("run", "--rm", "--no-deps", "--pull", "never", "-T", ACCOUNTS_SERVICE)
+    proc = _compose(*command, profiles=(ACCOUNTS,), ipv6=ipv6, given=b"", text=False, seeding=True)
+    out = SeederOutput(proc.stdout if isinstance(proc.stdout, bytes) else b"")
+    proc.stdout = None
+    try:
+        if proc.returncode != 0:
+            said = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
+            raise LabError(f"the lab's test accounts were not made: {parse.clean(said.strip()) or 'the seeder failed'}")
+        return _accounts(out)
+    finally:
+        out.zero()
+
+
+def _newline(raw: memoryview, start: int) -> int:
+    """The index of the first newline at or after `start`, or -1: memoryview has no find, and no copy is made."""
+    return next((i for i in range(start, len(raw)) if raw[i] == 0x0A), -1)
+
+
+def _accounts(out: SeederOutput) -> LabAccounts:
+    """The seeder's two lines as LabAccounts, or LabError(ACCOUNTS_UNREAD), which quotes none of them.
+
+    Each line must be `account <role> knight-<role>-<16 hex>@lab.test:<password>`, the roles in ACCOUNT_ROLES order,
+    each password ACCOUNT_PASSWORD_BYTES bytes that records.check_key takes, and nothing may follow the second line.
+    The lines are read in place through a memoryview, byte by byte, and each account is copied out into a bytearray of
+    its own; `out` is zeroed on every path, as is every account taken before a refusal or any other exception.
+    """
+    from knight import records
+
+    held: dict[str, bytearray] = {}
+    try:
+        with out.view() as raw:
+            start = 0
+            for role in ACCOUNT_ROLES:
+                end = _newline(raw, start)
+                word = role.encode("ascii")
+                head = ACCOUNT_PREFIX + word + b" "
+                local = ACCOUNT_ADDRESS_HEAD + word + b"-"
+                first = start + len(head)
+                hexed = first + len(local)
+                colon = hexed + ACCOUNT_HEX + len(ACCOUNT_ADDRESS_TAIL)
+                if (end < 0 or end != colon + 1 + ACCOUNT_PASSWORD_BYTES or raw[start:first] != head
+                        or raw[first:hexed] != local or raw[hexed + ACCOUNT_HEX:colon] != ACCOUNT_ADDRESS_TAIL
+                        or any(raw[i] not in b"0123456789abcdef" for i in range(hexed, hexed + ACCOUNT_HEX))
+                        or raw[colon] != ord(":")
+                        or any(raw[i] < 0x21 or raw[i] > 0x7E or raw[i] in records.TOOL_KEY_REFUSED for i in range(colon + 1, end))):
+                    raise LabError(ACCOUNTS_UNREAD)
+                with raw[first:end] as secret:
+                    held[role] = bytearray(secret)
+                start = end + 1
+            if start != len(raw):
+                raise LabError(ACCOUNTS_UNREAD)
+    except BaseException:
+        LabAccounts(held).zero()
+        raise
+    finally:
+        out.zero()
+    return LabAccounts(held)
 
 
 def make_pair() -> tuple[bytes, bytes]:
@@ -675,7 +875,7 @@ def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, HTTPS, HTTPS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -690,7 +890,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, HTTPS, HTTPS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

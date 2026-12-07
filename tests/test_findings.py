@@ -214,7 +214,7 @@ def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha2
     named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **({"control_sha256": control_sha256} if controlled else {}), **replay_of}
     # The verifier runs an active-scan finding's replay through the non-proxied replay.active; call_profile
     # overrides it so a test can forge the mismatch _judged_again refuses.
-    profile = call_profile or ("active" if (named["tool"], named["profile"]) == findings.REPLAY_ACTIVE_SOURCE else "request")
+    profile = call_profile or ("active" if (named["tool"], named["profile"]) in findings.REPLAY_ACTIVE_SOURCES else "request")
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": profile, "target": SCAN["target"],
             "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], **({"controls": 1} if controlled else {}), **(inputs or {})},
             "resolved_address": APPROVED, "replay_of": named}
@@ -7824,3 +7824,36 @@ def test_a_verdict_never_cites_a_call_whose_target_does_not_read_as_one(home):
     later = {"kind": "call", "seq": 12, "data": {"status": "done", "lane": "scout", "tool": "agent-probe", "profile": "fingerprint",
                                                  "target": written}}
     assert findings._scout_reported_after(f, 9, [later]) == 12
+
+
+# A finding from ZAP's API scan. A GET with its attack in the query is replayed as an active-scan finding
+# is, through replay.active, and judged by the zap_active section; a finding on any other method stays a candidate with
+# the reason the table gives. Failing-first: zap/api was no replay source, so its findings were never replayed.
+API_SQL_REPORT = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "http://juice-shop.lab.test:3000/api/items?name=%27%28", "method": "GET", "param": "name", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"},
+                   {"uri": "http://juice-shop.lab.test:3000/api/items", "method": "POST", "param": "name", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+def test_a_get_finding_from_the_api_scan_is_replayed_through_replay_active(home):
+    assert ("zap", "api") in findings.REPLAY_SOURCES and findings.REPLAY_ACTIVE_SOURCES == {("zap", "active"), ("zap", "api")}
+    assert web.SOURCES[("zap", "api")] == "zap_active"
+    assert findings.web_replay_call("zap", "api") == findings.REPLAY_ACTIVE_CALL
+    scan_by("api", "zapi", json.dumps(API_SQL_REPORT).encode())
+    got = {g["location"]["method"]: g for g in findings.collect(ENGAGEMENT)}
+    assert set(got) == {"GET", "POST"} and {g["found_by"]["profile"] for g in got.values()} == {"api"}
+    f = got["GET"]
+    assert web.replayable(f) is None
+    rep = replay(f, "40018-positive.jsonl", profile="api")
+    assert rep["data"]["profile"] == "active"
+    verdict("finding_replayed", f, rep)
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT)}[f["id"]] == "verified"
+
+
+def test_a_body_finding_from_the_api_scan_stays_a_candidate_with_its_reason(home):
+    scan_by("api", "zapi", json.dumps(API_SQL_REPORT).encode())
+    (posted,) = [g for g in findings.collect(ENGAGEMENT) if g["location"]["method"] == "POST"]
+    assert posted["status"] == "candidate"
+    assert web.replayable(posted) == "it was seen with method POST, and only GET and HEAD are replayed"

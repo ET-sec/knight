@@ -66,7 +66,9 @@ def _set_live_modules(job, modules):
 def _live_run(modules, durations):
     """The live step's run over `modules` in the hang dump form, the one form check_lab_list takes,
     built from constants."""
-    return DUMP_OPEN + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
+    # A step that runs the lab account test carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
+    short = "--tb=short " if "tests/live/test_accounts_live.py" in modules else ""
+    return DUMP_OPEN + short + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
 
 def _put_form(doc):
@@ -302,6 +304,48 @@ def test_each_lab_job_runs_the_capture_around_the_live_tests():
 def test_a_live_step_run_that_is_not_exactly_pytest_is_refused(lab_list, mutate):
     errors = lab_list(mutate)
     assert any("exact form" in e for e in errors), errors
+
+
+# One traceback option may ride along, --tb=short, in one place, and nothing else.
+@pytest.mark.parametrize("mutate", [
+    lambda r: r.replace("-q -rs ", "-q -rs --tb=long "),
+    lambda r: r.replace("-q -rs ", "-q -rs --tb=no "),
+    lambda r: r.replace("-q -rs ", "-q -rs --tb=short --showlocals "),
+    lambda r: r.replace(" --durations=", " --tb=short --durations="),
+    lambda r: r.replace("-q -rs ", "-q -rs --tb=short -k not_a_test "),
+], ids=["long", "no", "showlocals", "after_modules", "with_dash_k"])
+def test_a_live_step_run_with_any_traceback_option_but_short_before_its_modules_is_refused(lab_list, mutate):
+    errors = lab_list(mutate)
+    assert any("exact form" in e for e in errors), errors
+
+
+def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_without_them_is_refused(lab_list):
+    doc = yaml.safe_load((REPO / CI).read_text())
+    steps = [(n, _live_step(j["steps"])) for n, j in _lab_jobs(doc).items()]
+    holding = [(n, str(s["run"])) for n, s in steps if "tests/live/test_accounts_live.py" in str(s["run"]).split()]
+    # The live step's form is main's hang dump form (check_repo.py LIVE_RUN_DUMP), with --tb=short after -v.
+    assert len(holding) == 1 and " -m pytest -q -rs -v --tb=short tests/" in holding[0][1], holding
+    # The lab account test first ran in the lab job, which then had the room under the advisory line; it moved to
+    # lab-3, where the move of the API scan left lab
+    # past the line with it and lab-3 under it. Failed before: lab-3 ran it, and then, after 1146, the lab job did.
+    assert holding[0][0] == "lab-3", holding
+    assert lab_list() == []
+    # --tb=short alone is allowed on a step that runs no such module: the lab job's, since the account test left it.
+    def short_elsewhere(d):
+        step = _live_step(d["jobs"]["lab"]["steps"])
+        assert "-q -rs -v tests/" in str(step["run"])
+        step["run"] = str(step["run"]).replace("-q -rs -v tests/", "-q -rs -v --tb=short tests/")
+
+    assert lab_list.edit(short_elsewhere) == []
+    job = holding[0][0]
+
+    def drop(d):
+        step = _live_step(d["jobs"][job]["steps"])
+        step["run"] = str(step["run"]).replace(" --tb=short", "")
+
+    errors = lab_list.edit(drop)
+    assert errors == [f"{CI}: the {job} job's live step runs tests/live/test_accounts_live.py without --tb=short; pytest's long"
+                      " traceback prints each frame's arguments, which hold the lab's seeded accounts there"], errors
 
 
 def test_a_live_step_that_names_a_module_not_tracked_is_refused(lab_list):
@@ -641,10 +685,12 @@ def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 660 puts lab at ~2203 s, inside the 2160 to 2400 band (lab's measured base after tests/test_run.py moved to lab-3
-    # is 1829 s). It is chosen close to 2160 so that dropping setup_seconds (79) or install_seconds
-    # (445.6) from the total would fall below 2160: both are load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 660.0'))
+    # 372 puts lab at ~2200 s, inside the 2160 to 2400 band (lab's recorded base is 2114 s as check_lab_minutes totals
+    # it, since U3 moved tests/live/test_crash_points_live.py into lab and an earlier decision tests/live/test_zap_api_live.py;
+    # it was 1829 s after tests/test_run.py moved to lab-3, when this value was 660). It is chosen close
+    # to 2160 so that dropping setup_seconds (79) or install_seconds (445.6) from the total would fall below 2160: both
+    # are load-bearing in the check.
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 372.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 

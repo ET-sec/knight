@@ -632,8 +632,8 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes.
-WRAPPER_MOVES = {"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request", "web/replay/send",
-                 "web/scrapling/fetch", "web/zap/active", "web/zap/baseline"}
+WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/request", "web/replay/send",
+                 "web/scrapling/fetch", "web/signin/account", "web/zap/active", "web/zap/api", "web/zap/baseline"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -770,18 +770,19 @@ def test_profiles_with_no_broker_keep_their_hashes(whole_root):
 def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root):
     root = whole_root
     # ZAP's active profile, the replay profile, mcp-call's call and
-    # call_token, canary-plant's plant and remove, PyRIT's red_teaming and
-    # garak's harmful-content (M5 part 3 merged with part 2) are the shipped profiles that name one, each its own file,
-    # so an edit to ZAP's seccomp file moves its golden row and no other.
+    # call_token, canary-plant's plant and remove, PyRIT's red_teaming,
+    # garak's harmful-content (M5 part 3 merged with part 2) and ZAP's API scan are the shipped profiles
+    # that name one. The API scan runs the active scan's image under its file, so an edit to ZAP's seccomp file moves
+    # those two golden rows and no other.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
-                     "web/replay/request", "web/replay/active", "web/replay/send", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest",
-                     "ai/garak/harmful-content"}
+                     "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
+                     "ai/pyrit/suggest", "ai/garak/harmful-content"}
     assert every_hash(root) == recorded
     append(root / "seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
-    assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active"}
+    assert {key for key in recorded if recorded[key] != edited[key]} == {"web/zap/active", "web/zap/api"}
     plain = binding.members("web", "zap", "baseline", {}, root=root)
     assert "seccomp_sha256" not in plain
     profile_key(root, "seccomp", "zap-active")

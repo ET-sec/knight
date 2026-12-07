@@ -212,6 +212,25 @@ def _scope_lists(sc: Any) -> dict[str, Any]:
     return {"kind": SCOPE_LISTS, "ai_endpoints": copy.deepcopy(sc.get("ai_endpoints", [])), "mcp_servers": copy.deepcopy(sc.get("mcp_servers", []))}
 
 
+# The node `compute` hands every job rule after scope_lists when the signed scope's campaign block holds a steer menu:
+# a copy of campaign.steer and nothing else, each menu's reader filled in as true where the menu leaves it out,
+# so a rule never derives that default itself. A scope with no menu gets no node, so every plan made from
+# one keeps its nodes and its hash; web-1, ai-1 and mcp-1 read no node of this kind.
+STEER_MENU = "steer_menu"
+
+
+def _steer_menu(sc: Any) -> dict[str, Any] | None:
+    """The steer_menu node for a recorded scope, or None when its campaign block holds no steer menu."""
+    block = sc.get("campaign") if isinstance(sc, dict) else None
+    if not isinstance(block, dict) or "steer" not in block:
+        return None
+    steer = copy.deepcopy(block["steer"])
+    for menu in steer if isinstance(steer, list) else []:
+        if isinstance(menu, dict) and "reader" not in menu:
+            menu["reader"] = True
+    return {"kind": STEER_MENU, "steer": steer}
+
+
 def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network.
 
@@ -231,6 +250,10 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             # The job rule sees the graph's nodes and one more, the signed scope's two lists, since a rule cannot see the
             # scope (rules/agents.py reads it). A copy, so no rule can change the recorded scope or graph.
             nodes = [*(nodes if isinstance(nodes, list) else []), _scope_lists(recorded["scope"])]
+            # Then the signed steer menu, a copy too, when the scope's campaign block holds one; otherwise nothing.
+            menu = _steer_menu(recorded["scope"])
+            if menu is not None:
+                nodes.append(menu)
             ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
             # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
             return rule_set.advisor_filter(ranked, failed)
@@ -588,6 +611,8 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
         server = profile.mcp_server(call, verified)
         if server is not None:
             call["mcp_server"] = server
+        # So is the API definition a web API scan reads, from its pin, target, egress_port and scheme.
+        call |= profile.api_fields(call, verified)
         if c.get("exec_sha256"):
             # The hash the plan records for the job, as the harness sets it on the call: a standing entry that names it covers the candidate.
             call["exec_sha256"] = c["exec_sha256"]

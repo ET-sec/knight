@@ -5,6 +5,7 @@ import copy
 import hashlib
 import http.client
 import importlib.util
+import inspect
 import io
 import ipaddress
 import json
@@ -39,6 +40,9 @@ import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 
 ROOT = Path(__file__).resolve().parents[1]
+# The reason a test of code that only ever runs inside a Linux container (its image is Linux) is skipped elsewhere,
+# as on macOS, where it fails for want of what only Linux has (the macOS triage of main 04694f2e, rows 3, 4 and 6).
+CONTAINER_ONLY = "container-only code, runs on Linux"
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 # A synthetic report whose session values are canaries (LOOT-01); no value in it is a real secret.
 SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
@@ -897,11 +901,11 @@ class FakeZap:
             ("core", "numberOfMessages"): {"numberOfMessages": "12"},
         }
 
-    def action(self, component, name, **params):
+    def action(self, component, name, /, **params):
         self.calls.append((component, name, params))
         return {("context", "newContext"): {"contextId": "1"}, ("spider", "scan"): {"scan": "0"}, ("ascan", "scan"): {"scan": "0"}}.get((component, name), {"Result": "OK"})
 
-    def view(self, component, name, **params):
+    def view(self, component, name, /, **params):
         self.calls.append((component, name, params))
         return self.views[(component, name)]
 
@@ -1014,7 +1018,10 @@ def test_the_active_wrapper_never_submits_a_post_form_and_injects_only_the_query
     assert started["method"] == "GET" and "postData" not in started
     # The wrapper writes no payload of its own: what is sent is the pinned rule's, and the script names no attack text.
     text = (ROOT / "zap-active" / "active.py").read_text()
-    assert "postData" not in text and "' OR " not in text.upper() and "UNION" not in text.upper() and "<script" not in text.lower()
+    assert "' OR " not in text.upper() and "UNION" not in text.upper() and "<script" not in text.lower()
+    # POST data is sent by the api plan alone, as the body of a request the definition names, never by scan.
+    assert text.count("postData") == 1 and "postData" not in inspect.getsource(w.scan)
+    assert '"postData": body' in inspect.getsource(w.scan_api)
 
 
 def test_the_active_report_holds_only_the_alerts_of_the_policys_rules(tmp_path, monkeypatch, capsys):
@@ -2073,6 +2080,7 @@ def self_check_stub(policies, says, code=0, leaves=None, runs=None):
             + f"    sys.exit({code})\n")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_folder_left(tmp_path):
     w = load_active()
     # The positive line names every rule of every policy, sorted: the SQL injection rule and the callback server-side
@@ -2086,6 +2094,7 @@ def test_the_active_load_check_step_passes_on_its_positive_line_exit_0_and_no_fo
     assert line in ran.stderr.splitlines()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 @pytest.mark.parametrize("case", ["entrypoint-does-nothing", "lower-rule-count", "no-rule-named", "leaves-its-folder", "exits-1",
                                   "a-policy-names-no-rule", "one-of-two-policies-names-no-rule", "no-policy"])
 def test_the_active_load_check_step_fails_without_its_positive_line_exit_0_or_with_its_folder_left(tmp_path, case):
@@ -2118,6 +2127,7 @@ def test_the_active_load_check_step_fails_without_its_positive_line_exit_0_or_wi
 # The step reads /tmp once, as the child returns. A ZAP still running then, as with active.py's wait after its
 # shutdown call deleted (survivor 14, mutant 541), can write its folder back after that read, so a process whose
 # command line names a zap-check folder, left running by the child, fails the step though no folder is there yet.
+@pytest.mark.skipif(sys.platform != "linux", reason=CONTAINER_ONLY)
 def test_the_active_load_check_step_fails_while_a_process_of_its_folder_still_runs(tmp_path):
     w = load_active()
     pid_file = tmp_path / "left.pid"
@@ -2230,6 +2240,12 @@ def test_every_argument_of_a_scan_is_required(capsys, flag):
              "max-depth": "5", "rate": "5", "scan-minutes": "4", "policy": "lab-1"}
     del given[flag]
     argv = [x for k, v in given.items() for x in (f"--{k}", v)]
+    if flag in ("spider-minutes", "max-depth"):
+        # The api plan runs no spider, so the parser takes these as optional and check holds a full scan to
+        # them; main still exits 2 before anything starts, in the wrapper's words.
+        assert w.main(argv) == 2
+        assert capsys.readouterr().err == "a full scan names --spider-minutes and --max-depth\n"
+        return
     for run_it in (w.args, w.main):
         with pytest.raises(SystemExit) as stopped:
             run_it(argv)
@@ -3548,12 +3564,18 @@ def test_the_active_image_builds_and_its_check_passes():
     assert KEPT["active"][1] == len(load_harden().pinned("active")) == 14
     probe = livelab.docker(
         "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
-        "import glob, json, os; print(json.dumps([sorted(os.listdir('/usr/bin')), sorted(os.listdir('/opt/knight')), sorted(os.path.basename(p) for p in glob.glob('/zap/plugin/*.zap')),"
-        " sorted(os.listdir('/tmp')), sorted(os.listdir('/var/tmp'))]))",
+        "import glob, hashlib, json, os; print(json.dumps([sorted(os.listdir('/usr/bin')), sorted(os.listdir('/opt/knight')), sorted(os.path.basename(p) for p in glob.glob('/zap/plugin/*.zap')),"
+        " sorted(os.listdir('/tmp')), sorted(os.listdir('/var/tmp')), sorted(os.listdir('/usr/local/bin')),"
+        " {f: hashlib.sha256(open('/opt/knight/pyyaml/yaml/' + f, 'rb').read()).hexdigest() for f in os.listdir('/opt/knight/pyyaml/yaml')},"
+        " sorted(os.listdir('/opt/knight/pyyaml'))]))",
     )
     assert probe.returncode == 0, probe.stderr
-    usr_bin, knight, shipped, tmp, var_tmp = json.loads(probe.stdout.strip().splitlines()[-1])
-    assert usr_bin == ["java", "python3", "python3.11"] and knight == ["active.py", "harden.py"]
+    usr_bin, knight, shipped, tmp, var_tmp, local_bin, pyyaml, pyyaml_top = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert usr_bin == ["java", "python3", "python3.11"] and knight == ["active.py", "harden.py", "pyyaml"]
+    # The in-image wrapper at the one wrapper path the active check allows, and the 16 pinned PyYAML files alone,
+    # the bytes the Dockerfile pins, with no compiled cache beside them.
+    assert local_bin == ["knight-wrapper"]
+    assert pyyaml_top == ["yaml"] and pyyaml == _pyyaml_pins()
     # The build's load check left nothing where it could write: /tmp holds the base image's own folder alone.
     assert tmp == ["hsperfdata_root"] and var_tmp == []
     # The image ships exactly the files the allow list pins, ascanrulesBeta's among them, and no other.
@@ -3676,6 +3698,82 @@ def test_the_active_image_refuses_an_ipv6_literal_origin_and_the_target_sees_no_
     assert IPV6_LITERAL_REASON in probe.stderr, probe.stderr[-2000:]
     assert result["summary"] is None and result["sends"] == []
 
+
+
+# The plan's live test, its first half, checked here without the image: tests/live/zap_api_target.py's
+# cases, which tests/live/test_zap_api_live.py runs in the built active image, are what the reader builds from them.
+# The live cases sit in that module, not here, so this module, which runs in lab-2, stays within that job's time.
+
+def _load_api_target(name="zap_api_target"):
+    """tests/live/<name>.py read from its file with no bytecode written, for its constants."""
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", ROOT / "tests" / "live" / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module
+
+
+STUB_ACTIVE = """import hashlib, json, sys
+def main(argv):
+    data = sys.stdin.buffer.read()
+    assert argv[argv.index("--definition-sha256") + 1] == hashlib.sha256(data).hexdigest()
+    report = {"site": [{"alerts": [{"pluginid": "40018", "instances": [{"method": "GET", "uri": "http://api.lab.test:8000/api/a"}]}]}]}
+    sys.stdout.buffer.write(json.dumps(report).encode())
+    sys.stdout.flush()
+    print(json.dumps({"kind": "zap_api_summary", "requests_built": 1}), file=sys.stderr)
+    return 0
+"""
+
+
+def test_the_live_api_runner_reads_the_report_before_its_stdout_wrapper_goes(tmp_path, monkeypatch, capsys):
+    # tests/live/zap_api_run.py wrapped its report buffer in a TextIOWrapper that it dropped
+    # when it put the real stdout back, and dropping the wrapper closed the buffer, so reading the report raised
+    # "I/O operation on closed file" in lab-3 after every scan that exited 0. Run here with a stand-in for active.py
+    # that writes a report as active.py does. Failed before: ValueError.
+    runner = _load_api_target("zap_api_run")
+    stub = tmp_path / "active.py"
+    stub.write_text(STUB_ACTIVE)
+    monkeypatch.setattr(runner, "ACTIVE", str(stub))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b'{"openapi": "3.0.3"}')))
+    runner.main("api.lab.test", "127.0.0.1", "8000", "openapi", "json", "/api", "read", "fixed", "1")
+    line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert line["rc"] == 0 and line["summary"] == {"kind": "zap_api_summary", "requests_built": 1}
+    assert line["alerts"] == [["40018", "GET", "http://api.lab.test:8000/api/a"]]
+
+
+def test_the_api_targets_cases_are_what_the_reader_builds_from_them():
+    import yaml
+
+    api_reader = load_active()
+    # The live test's expectations, checked here without the image: the reader refuses D1 in both forms with the
+    # words the live test reads, and builds D2's requests on the origin with the methods and examples the live test
+    # asserts. So a live failure is the scan's, not a wrong expectation.
+    target = _load_api_target()
+    pattern = api_reader.scope_regex(api_reader.args(["--address", "127.0.0.1", "--host", target.HOST, "--port", "8000", "--scheme", "http",
+                                                      "--rate", "10", "--scan-minutes", "1", "--policy", "lab-1"]))
+    base = f"http://{target.HOST}:8000/api"
+    assert set(target.CASES) == set(target.REFUSALS) | set(target.METHODS)
+    for case, (text, fmt, methods, values) in target.CASES.items():
+        if case in target.REFUSALS:
+            with pytest.raises(api_reader.ScanError, match=re.escape(target.REFUSALS[case])):
+                api_reader.definition_requests(text.encode(), "openapi", fmt, "/api", methods, values, base, pattern)
+            continue
+        built, counts = api_reader.definition_requests(text.encode(), "openapi", fmt, "/api", methods, values, base, pattern)
+        allowed, wanted = target.METHODS[case]
+        assert {r.method for r in built} <= allowed and wanted <= {r.method for r in built}, case
+        assert all(r.url.startswith(base + "/") for r in built), case
+        assert counts["servers_named"] == 3 and counts["skipped"].get("path") == 2, (case, counts)
+        wire = [r.url + " " + (r.body or "") for r in built]
+        assert not [w for w in wire if any(name in w for name in target.PLANTED)], case
+        assert {e for e in target.SAFE if any(e in w for w in wire)} == (set(target.SAFE) if values == "examples" else set()), case
+    yaml_case = yaml.safe_load(target.CASES["read-fixed-yaml"][0])
+    assert yaml_case == target.D2
 
 # active.py loopback: the unit tests load the wrapper into the test's own Python, and
 # the image runs it on its Python 3.11, whose ipaddress answers is_loopback False for ::ffff:127.0.0.1 where 3.13 and
@@ -4040,6 +4138,61 @@ def test_each_image_allows_its_own_wrapper_and_no_other(tmp_path, monkeypatch):
     assert "/opt/knight/active.py is a program outside the allow list" not in h.check("active")
 
 
+def test_the_active_image_allows_the_in_image_wrapper_at_its_one_path_and_nothing_wider(tmp_path, monkeypatch):
+    # ZAP's API scan runs under the in-image wrapper, which
+    # container.py starts at one fixed path in every wrapped image. The active image's check allows a program there and
+    # nowhere else; the baseline image allows none, and any other program the active image gains still fails its check,
+    # in the command folders and anywhere else, a link at the wrapper's path among them.
+    from knight import container
+
+    h = load_harden()
+    assert h.ACTIVE_WRAPPER == container.WRAPPER == "/usr/local/bin/knight-wrapper"
+    tree = tmp_path / "image"
+    elf = b"\x7fELF...."
+    for rel in ("usr/local/bin/knight-wrapper", "usr/local/bin/knight-wrapper2", "opt/knight/knight-wrapper", "usr/bin/tool"):
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_bytes(elf)
+    real = load_harden().stray_programs
+    assert real(str(tree), "active") == ["/opt/knight/knight-wrapper", "/usr/bin/tool", "/usr/local/bin/knight-wrapper2"]
+    assert real(str(tree), "baseline") == ["/opt/knight/knight-wrapper", "/usr/bin/tool", "/usr/local/bin/knight-wrapper", "/usr/local/bin/knight-wrapper2"]
+    # The command folders: the wrapper's own name in its own folder, a regular file, passes in the active mode alone.
+    local = tree / "usr" / "local" / "bin"
+    monkeypatch.setattr(h, "ACTIVE_WRAPPER", str(local / "knight-wrapper"))
+    assert h.extra_executables([str(local)], "active") == [str(local / "knight-wrapper2")]
+    assert h.extra_executables([str(local)], "baseline") == h.extra_executables([str(local)]) == [str(local / "knight-wrapper"), str(local / "knight-wrapper2")]
+    assert h.extra_executables([str(tree / "usr" / "bin")], "active") == [str(tree / "usr" / "bin" / "tool")]
+    # A link at the wrapper's path is not the wrapper: it fails in both modes.
+    (local / "knight-wrapper").unlink()
+    (local / "knight-wrapper").symlink_to(local / "knight-wrapper2")
+    assert str(local / "knight-wrapper") in h.extra_executables([str(local)], "active")
+    # The check names each in its mode: the wrapper passes the active check and fails the baseline one, and the other
+    # added programs fail both.
+    (local / "knight-wrapper").unlink()
+    (local / "knight-wrapper").write_bytes(elf)
+    (tmp_path / "plugins").mkdir()
+    checked = planted(tmp_path / "plugins", monkeypatch, {})
+    monkeypatch.setattr(checked, "ACTIVE_WRAPPER", str(local / "knight-wrapper"))
+    monkeypatch.setattr(checked, "bin_dirs", lambda: [str(local)])
+    monkeypatch.setattr(checked, "stray_programs", lambda root="/", mode="baseline": real(str(tree), mode))
+    active, baseline = checked.check("active"), checked.check("baseline")
+    assert f"{local / 'knight-wrapper'} is not on the allow list of executables" not in active
+    assert f"{local / 'knight-wrapper'} is not on the allow list of executables" in baseline
+    assert "/usr/local/bin/knight-wrapper is a program outside the allow list" not in active
+    assert "/usr/local/bin/knight-wrapper is a program outside the allow list" in baseline
+    for mode_problems in (active, baseline):
+        assert f"{local / 'knight-wrapper2'} is not on the allow list of executables" in mode_problems
+        assert "/usr/local/bin/knight-wrapper2 is a program outside the allow list" in mode_problems
+        assert "/opt/knight/knight-wrapper is a program outside the allow list" in mode_problems
+        assert "/usr/bin/tool is a program outside the allow list" in mode_problems
+    # strip keeps the wrapper in the active mode and removes it in the baseline one.
+    monkeypatch.setattr(checked, "walk", lambda: iter(()))
+    monkeypatch.setattr(checked, "stray_programs", lambda root="/", mode="baseline": [])
+    checked.strip("active")
+    assert (local / "knight-wrapper").exists() and not (local / "knight-wrapper2").exists()
+    checked.strip(mode="baseline")
+    assert not (local / "knight-wrapper").exists()
+
+
 @needs_opa
 def test_the_records_reader_counts_done_calls_as_the_graph_does(verified, home, docker, monkeypatch):
     from knight import graph, records
@@ -4091,3 +4244,1179 @@ def test_sent_types_were_measured_under_exactly_the_add_ons_the_baseline_image_k
     assert not set(NEW_HISTORY_TYPES) & kept
     assert wrapper.SENT_TYPES == {"TYPE_SPIDER": 2}
     assert "TYPE_PROXIED" not in wrapper.SENT_TYPES and "TYPE_PROXY_CONNECT" not in wrapper.SENT_TYPES
+
+
+# The API definition reader (zap-active/active.py definition_requests). A zap.api call hands the wrapper
+# one definition the owner listed by its SHA-256; it may have been written by an outsider, so every request is built on
+# the call's origin and the scope entry's base path alone, held to the seed characters and the scope pattern, and any
+# $ref, anchor, alias or tag that could reach elsewhere refuses the whole file before anything is sent.
+API_ORIGIN = "http://apishop.lab.test:8080"
+
+
+def api_read(w, doc, kind="openapi", fmt="json", base_path="/api", methods="read", values="fixed", base=None):
+    import yaml
+
+    a = aargs(w, host="apishop.lab.test", port="8080")
+    if isinstance(doc, bytes):
+        data = doc
+    else:
+        data = json.dumps(doc).encode() if fmt == "json" else yaml.safe_dump(doc, sort_keys=False).encode()
+    return w.definition_requests(data, kind, fmt, base_path, methods, values, base or (w.origin(a) + base_path), w.scope_regex(a))
+
+
+def openapi_doc(paths, **top):
+    return {"openapi": "3.0.3", "info": {"title": "shop", "version": "1"}, "paths": paths, **top}
+
+
+def shown(requests):
+    return [(r.method, r.url, r.body, r.content_type) for r in requests]
+
+
+ITEM_GET = {"get": {"parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                                   {"name": "q", "in": "query", "schema": {"type": "string"}}]}}
+
+
+def test_every_request_is_built_on_the_call_origin_and_base_path_whatever_the_servers_say():
+    w = load_active()
+    evil = [{"url": "http://evil.example:9999/x"}]
+    item = dict(ITEM_GET, servers=evil)
+    item["get"] = dict(item["get"], servers=evil)
+    requests, counts = api_read(w, openapi_doc({"/items/{id}": item}, servers=evil))
+    assert shown(requests) == [("GET", f"{API_ORIGIN}/api/items/1?q=knight", None, None)]
+    assert counts["servers_named"] == 3 and counts["operations_read"] == 1 and counts["operations_built"] == 1
+    assert counts["sent_by_method"] == {"GET": 1}
+    # The base path "/" puts the path on the origin itself, with no doubled slash.
+    requests, _ = api_read(w, openapi_doc({"/items/{id}": ITEM_GET}), base_path="/")
+    assert shown(requests) == [("GET", f"{API_ORIGIN}/items/1?q=knight", None, None)]
+
+
+@pytest.mark.parametrize("path", ["http://evil.example/x", "//evil.example/x", "/a/../b", "/a/./b", "/..", "/a/%2e%2e/b", "/a%2fb",
+                                  "/a\\b", "/a@evil.example", "/a#x", "/a?x=1", "/a//b", "/item-{id}", "/{bad name}", "/a b",
+                                  "/caf\u00e9", "/a\x00", "/a\n", "/\u202eb", "items", "", "/" + "a" * 1024])
+def test_a_path_outside_the_seed_characters_is_skipped_and_counted_and_sends_nothing(path):
+    w = load_active()
+    requests, counts = api_read(w, openapi_doc({path: {"get": {}}, "/ok": {"get": {}}}))
+    assert shown(requests) == [("GET", f"{API_ORIGIN}/api/ok", None, None)]
+    assert counts["skipped"] == {"path": 1}
+
+
+def test_a_built_url_that_leaves_the_scope_pattern_refuses_the_whole_definition():
+    # The URL is held to the scope pattern after it is built, so a wrong base (a server from the definition, say)
+    # never reaches ZAP even if the building were wrong.
+    w = load_active()
+    with pytest.raises(w.ScanError, match="does not stay on the scanned origin"):
+        api_read(w, openapi_doc({"/ok": {"get": {}}}), base="http://evil.example:8080/api")
+
+
+@pytest.mark.parametrize("ref", ["http://evil.example/s.json#/x", "https://evil.example/s.yaml", "other.json#/components/schemas/A",
+                                 "./a.yaml", "file:///etc/passwd", "#x", "", "#/components/%2e%2e", 7, None, ["#/a"]])
+@pytest.mark.parametrize("where", ["used", "unused"])
+def test_a_ref_to_anything_but_this_document_refuses_the_whole_definition_and_quotes_nothing(ref, where):
+    w = load_active()
+    if where == "used":
+        doc = openapi_doc({"/items": {"get": {"parameters": [{"$ref": ref}]}}})
+    else:
+        doc = openapi_doc({"/items": {"get": {}}}, info={"title": "t", "version": "1", "x-note": {"$ref": ref}})
+    with pytest.raises(w.ScanError) as refused:
+        api_read(w, doc)
+    assert str(refused.value) == w.DEFINITION_REFUSED.format("a $ref names something outside this document")
+
+
+def test_refs_inside_the_document_are_followed_and_counted():
+    w = load_active()
+    doc = openapi_doc({"/items": {"get": {"parameters": [{"$ref": "#/components/parameters/Q"}]}}},
+                      components={"parameters": {"Q": {"$ref": "#/components/parameters/Q2"},
+                                                 "Q2": {"name": "q", "in": "query", "schema": {"$ref": "#/components/schemas/S"}}},
+                                  "schemas": {"S": {"type": "integer"}}})
+    requests, counts = api_read(w, doc)
+    assert shown(requests) == [("GET", f"{API_ORIGIN}/api/items?q=1", None, None)]
+    assert counts["refs_resolved"] == 3
+
+
+def test_a_ref_cycle_a_ref_chain_too_deep_and_a_ref_fan_out_are_refused(monkeypatch):
+    w = load_active()
+    cycle = openapi_doc({"/items": {"get": {"parameters": [{"$ref": "#/components/parameters/A"}]}}},
+                        components={"parameters": {"A": {"$ref": "#/components/parameters/B"}, "B": {"$ref": "#/components/parameters/A"}}})
+    with pytest.raises(w.ScanError, match="go round a cycle"):
+        api_read(w, cycle)
+    chain = {f"P{i}": {"$ref": f"#/components/parameters/P{i + 1}"} for i in range(w.REF_DEPTH + 1)}
+    chain[f"P{w.REF_DEPTH + 1}"] = {"name": "q", "in": "query"}
+    deep = openapi_doc({"/items": {"get": {"parameters": [{"$ref": "#/components/parameters/P0"}]}}}, components={"parameters": chain})
+    with pytest.raises(w.ScanError, match=f"go deeper than {w.REF_DEPTH}"):
+        api_read(w, deep)
+    # One step shorter is read.
+    chain = {f"P{i}": {"$ref": f"#/components/parameters/P{i + 1}"} for i in range(w.REF_DEPTH - 1)}
+    chain[f"P{w.REF_DEPTH - 1}"] = {"name": "q", "in": "query"}
+    ok = openapi_doc({"/items": {"get": {"parameters": [{"$ref": "#/components/parameters/P0"}]}}}, components={"parameters": chain})
+    assert shown(api_read(w, ok)[0]) == [("GET", f"{API_ORIGIN}/api/items?q=knight", None, None)]
+    # Each level of a body names its 32 properties by one $ref to the next level: a million values from a small file.
+    levels = {f"L{i}": {"type": "object", "properties": {f"p{j}": {"$ref": f"#/components/schemas/L{i + 1}"} for j in range(32)}}
+              for i in range(6)}
+    levels["L6"] = {"type": "string"}
+    fan = openapi_doc({"/items": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/L0"}}}}}}},
+                      components={"schemas": levels})
+    # The body's own budget stops it first, and the $ref count still refuses the file when a body
+    # may hold more.
+    requests, counts = api_read(w, fan, methods="write")
+    assert requests == [] and counts["skipped"] == {"over_body_cap": 1}
+    monkeypatch.setattr(w, "MAX_BODY_VALUES", 10**9)
+    monkeypatch.setattr(w, "MAX_BODY_WORK", 10**9)
+    with pytest.raises(w.ScanError, match=f"more than {w.REF_NODES} values"):
+        api_read(w, fan, methods="write")
+
+
+@pytest.mark.parametrize("data,why", [
+    (b"[" * 100_000 + b"]" * 100_000, "nests deeper than 64"),
+    (b"[" * 65 + b"]" * 65, "nests deeper than 64"),
+    (b"[" + b"0," * 200_000 + b"0]", "more than 200000 values"),
+    (b'{"openapi": "3.0.3", "openapi": "3.1.0", "paths": {}}', "a key is repeated in one object"),
+    (b'{"openapi": "3.0.3", "paths": {}, "x": NaN}', "NaN or Infinity"),
+    (b'{"openapi": "3.0.3", "paths": {}, "x": -Infinity}', "NaN or Infinity"),
+    (b'{"openapi": "3.0.3", "paths": {}, "x": "\xff"}', "not UTF-8"),
+    (b'{"openapi": "3.0.3", "paths": {}', "not one JSON document"),
+    (b'{"openapi": "3.0.3", "paths": {}} {}', "not one JSON document"),
+])
+def test_json_past_its_limits_is_refused_in_fixed_words(data, why):
+    w = load_active()
+    with pytest.raises(w.ScanError) as refused:
+        api_read(w, data)
+    assert why in str(refused.value) and str(refused.value).startswith("the API definition is refused (")
+
+
+def test_json_at_its_depth_limit_and_brackets_inside_strings_are_read():
+    w = load_active()
+    assert w.read_json(b"[" * 64 + b"]" * 64) is not None
+    assert w.read_json(json.dumps({"s": "[" * 500 + "\\\"" + "{" * 500}).encode())["s"].startswith("[[")
+
+
+def test_a_definition_over_four_mib_is_refused_before_it_is_parsed():
+    w = load_active()
+    with pytest.raises(w.ScanError, match="larger than 4194304 bytes"):
+        api_read(w, b" " * (4 * 1024 * 1024 + 1))
+
+
+@pytest.mark.parametrize("text,why", [
+    ("a: &x 1\nb: *x\n", "anchor or alias"),
+    ("a: &x 1\n", "anchor or alias"),
+    ("a: !!python/object/apply:os.system [id]\n", "YAML tag"),
+    ("a: !custom x\n", "YAML tag"),
+    ("a: !!str 1\n", "YAML tag"),
+    ("base: {x: 1}\nother:\n  <<: {x: 2}\n", "merge key"),
+    ("a: 1\na: 2\n", "a key is repeated"),
+    ("200: a\n'200': b\n", "a key is repeated"),
+    ("%TAG ! tag:evil.example,2026:\n---\na: 1\n", "one YAML document without directives"),
+    ("a: 1\n---\nb: 2\n", "one YAML document without directives"),
+    ("? [a, b]\n: 1\n", "a key is not text"),
+    ("? {a: 1}\n: 1\n", "a key is not text"),
+    ("a: \x07\n", "not one YAML document"),
+    ("a: [1, 2\n", "not one YAML document"),
+    ("[" * 65 + "]" * 65, "nests deeper than 64"),
+    ("- x\n" * 200_001, "more than 200000 values"),
+])
+def test_yaml_with_anything_but_plain_json_shapes_is_refused_as_it_is_read(text, why):
+    w = load_active()
+    with pytest.raises(w.ScanError) as refused:
+        w.read_yaml(text.encode())
+    assert why in str(refused.value), str(refused.value)
+
+
+def test_yaml_builds_json_types_alone_and_keeps_yaml_1_1_words_as_text():
+    w = load_active()
+    text = ("date: 2026-12-02\nyes_word: yes\nno_word: no\non_word: on\nhex: 0x1F\noctal: 0o17\nsep: 1_000\ninf: .inf\nnan: .nan\n"
+            "t: true\nf: False\nn: ~\nempty:\nint: -12\nfloat: 1.5e3\nquoted: '1'\nblock: |\n  x\n200:\n  description: ok\n")
+    doc = w.read_yaml(text.encode())
+    assert doc == {"date": "2026-12-02", "yes_word": "yes", "no_word": "no", "on_word": "on", "hex": "0x1F", "octal": "0o17",
+                   "sep": "1_000", "inf": ".inf", "nan": ".nan", "t": True, "f": False, "n": None, "empty": None, "int": -12,
+                   "float": 1500.0, "quoted": "1", "block": "x\n", "200": {"description": "ok"}}
+    assert {type(v) for v in doc.values()} <= {str, bool, type(None), int, float, dict}
+
+
+def test_a_yaml_definition_and_its_json_twin_build_the_same_requests():
+    w = load_active()
+    doc = openapi_doc({"/items/{id}": ITEM_GET, "/items": {"post": {"requestBody": {"content": {"application/json": {
+        "schema": {"type": "object", "properties": {"name": {"type": "string", "example": "pear"}, "n": {"type": "integer"}}}}}}}}})
+    from_json = api_read(w, doc, methods="write", values="examples")
+    from_yaml = api_read(w, doc, fmt="yaml", methods="write", values="examples")
+    assert shown(from_json[0]) == shown(from_yaml[0]) and len(from_json[0]) == 2
+    assert from_json[1] == from_yaml[1]
+
+
+ALL_VERBS = {v: {} for v in ("get", "head", "post", "put", "patch", "delete", "options", "trace")}
+
+
+@pytest.mark.parametrize("methods,sent", [("read", ["GET", "HEAD"]), ("write", ["GET", "HEAD", "POST", "PUT", "PATCH"]),
+                                          ("destructive", ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])])
+def test_each_methods_word_adds_to_the_one_before_and_options_and_trace_are_never_built(methods, sent):
+    w = load_active()
+    requests, counts = api_read(w, openapi_doc({"/items": ALL_VERBS}), methods=methods)
+    assert [r.method for r in requests] == sent
+    assert counts["skipped"].get("method_never_sent") == 2
+    assert counts["skipped"].get("method_not_allowed", 0) == 6 - len(sent)
+
+
+SAFE_PARAM = {"name": "q", "in": "query", "example": "apple", "schema": {"type": "string", "default": "pear", "enum": ["plum"]}}
+
+
+def test_values_fixed_never_sends_an_example_a_default_or_an_enum_value():
+    w = load_active()
+    requests, counts = api_read(w, openapi_doc({"/items": {"get": {"parameters": [SAFE_PARAM]}}}))
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?q=knight"]
+    assert counts["examples_used"] == 0 and counts["examples_refused"] == 0
+
+
+@pytest.mark.parametrize("param,sent", [
+    (SAFE_PARAM, "apple"),
+    ({"name": "q", "in": "query", "schema": {"type": "string", "default": "pear", "enum": ["plum"]}}, "pear"),
+    ({"name": "q", "in": "query", "schema": {"type": "string", "enum": ["plum", "fig"]}}, "plum"),
+    ({"name": "q", "in": "query", "schema": {"type": "integer", "example": -42}}, "-42"),
+    # A number of whole part 0 (inet_aton reads 2.5 as an address, so it is now the fixed word).
+    ({"name": "q", "in": "query", "schema": {"type": "number", "example": 0.5}}, "0.5"),
+    ({"name": "q", "in": "query", "schema": {"type": "boolean", "example": False}}, "false"),
+])
+def test_values_examples_sends_a_safe_example_default_or_first_enum_value(param, sent):
+    w = load_active()
+    requests, counts = api_read(w, openapi_doc({"/items": {"get": {"parameters": [param]}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?q={sent}"]
+    assert counts["examples_used"] == 1
+
+
+@pytest.mark.parametrize("example", ["http://x", "x.example.com", "10.0.0.1", "/etc", ".x", "a@b", "localhost", "LocalHost", "::1",
+                                     "a b", "..", "x" * 65, "1.2.3", "a%2fb", "a?b", "a#b", "\u202ex", "", 1e300, 1.5e-7,
+                                     {"url": "x"}, ["x"], None,
+                                     # An address in a spelling a resolver reads, as a word or
+                                     # a number, for a string value. Failed before: each was sent.
+                                     "127.1", "10.1", "0x7f000001", "0X7F000001", "2130706433", "017700000001", "0", 2130706433, 127.1,
+                                     # The bare prefix, which inet_aton reads as 0.0.0.0.
+                                     "0x", "0X"])
+def test_values_examples_falls_back_to_the_fixed_word_for_anything_url_host_or_path_like(example):
+    w = load_active()
+    param = {"name": "q", "in": "query", "example": example, "schema": {"type": "string"}}
+    requests, counts = api_read(w, openapi_doc({"/items/{id}": {"get": {"parameters": [
+        param, dict(param, name="id", **{"in": "path"})]}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items/knight?q=knight"]
+    assert counts["examples_used"] == 0
+
+
+@pytest.mark.parametrize("kind,example,sent", [
+    ("integer", "-7", "-7"), ("integer", 2.5, "1"), ("integer", "0x10", "1"), ("integer", "010", "1"),
+    ("number", "1e5", "1"), ("boolean", True, "true"), ("boolean", "yes", "true"),
+    ("string", "pear-2_b", "pear-2_b"), ("string", "x0x1", "x0x1"),
+    # The definition picks the type, so a number is sent only when no resolver reads
+    # it as a usable address: a whole number from 1 to 2**24 - 1, a fraction of a whole part 0, or a negative one.
+    # Failed before: 2130706433 (127.0.0.1), 127.1 and 169.16689662 (169.254.169.254) and 0 (0.0.0.0) were sent.
+    ("integer", 2130706433, "1"), ("integer", 0, "1"), ("integer", 16777215, "16777215"), ("integer", 16777216, "1"),
+    ("number", 127.1, "1"), ("number", "169.16689662", "1"), ("number", "0.5", "0.5"), ("number", "0.0", "1"), ("number", "2.5", "1"),
+    ("integer", "-2130706433", "-2130706433"),
+    # T2-2, T2-3: the digit bounds at their edges, the number's leading zero and its minus.
+    ("integer", "-1" + "0" * 17, "-1" + "0" * 17), ("integer", "-1" + "0" * 18, "1"),
+    ("number", "-0." + "1" * 17, "-0." + "1" * 17), ("number", "-0." + "1" * 18, "1"), ("number", "010", "1"), ("number", "-2.5", "-2.5"),
+    # C2-2: a string of digits alone is held to the number rule, so an id is sent and an address number is not.
+    ("string", "12345", "12345"), ("string", "2130706433", "knight"), ("string", "0", "knight"), ("string", "012", "knight"),
+])
+def test_values_examples_hold_each_example_to_the_form_of_its_schemas_type(kind, example, sent):
+    # A number is sent for an integer or number schema alone, in its plain decimal form, and a
+    # string must be a word that is not all digits and not a hexadecimal number, so no address spelling a resolver reads
+    # goes out as a string. A word of one label (metadata, redis) cannot be told from a host name; docs/tools/web.md
+    # says so.
+    w = load_active()
+    param = {"name": "q", "in": "query", "example": example, "schema": {"type": kind}}
+    requests, _ = api_read(w, openapi_doc({"/items": {"get": {"parameters": [param]}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?q={sent}"]
+
+
+def test_values_examples_counts_each_example_used_and_passes_over_one_that_is_not_text():
+    # Two examples used in one read count two, and a candidate that is not text is passed over
+    # without being counted refused. Failed on the mutants: = 1 for += 1, break for continue.
+    w = load_active()
+    params = [{"name": "a", "in": "query", "example": "pear", "schema": {"type": "string"}},
+              {"name": "b", "in": "query", "example": None, "schema": {"type": "string", "default": "fig"}}]
+    requests, counts = api_read(w, openapi_doc({"/items": {"get": {"parameters": params}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?a=pear&b=fig"]
+    assert counts["examples_used"] == 2 and counts["examples_refused"] == 0
+
+
+def test_values_examples_passes_over_an_unsafe_candidate_to_a_later_safe_one():
+    # An unsafe example no longer stops the search; the enum's safe first value is sent. Failed
+    # before: the fixed word.
+    w = load_active()
+    param = {"name": "q", "in": "query", "example": "http://x", "schema": {"type": "string", "default": "/etc", "enum": ["red", "blue"]}}
+    requests, counts = api_read(w, openapi_doc({"/items": {"get": {"parameters": [param]}}}), values="examples")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items?q=red"]
+    assert counts["examples_used"] == 1 and counts["examples_refused"] == 2
+
+
+def test_a_body_past_its_value_budget_skips_its_operation_and_builds_nothing_of_it(monkeypatch):
+    # A $ref fan-out built 32 to the 4th values for one body, about 11 MB, so 200 such operations
+    # held about 2 gigabytes before ZAP started. Each body is held to MAX_BODY_VALUES values, every object, list and scalar
+    # counted; past it the operation is skipped. Failed before: the whole body was built.
+    w = load_active()
+    assert w.MAX_BODY_VALUES == 1024
+    leaf = {"type": "object", "properties": {f"a{i}": {"type": "integer"} for i in range(32)}}
+    doc = openapi_doc({"/fan": {"post": {"requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/S0"}}}}}},
+                       "/small": {"post": {"requestBody": {"content": {"application/json": {"schema": leaf}}}}}},
+                      components={"schemas": {"S0": {"type": "object", "properties": {f"d{i}": {"$ref": "#/components/schemas/S1"} for i in range(32)}},
+                                              "S1": {"type": "object", "properties": {f"c{i}": leaf for i in range(32)}}}})
+    requests, counts = api_read(w, doc, methods="write")
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/small"] and counts["skipped"] == {"over_body_cap": 1}
+    # The edge: an object of four scalars is five values. At a budget of five it is built; at four it is skipped, in
+    # a JSON body and in a form body alike.
+    small = {"type": "object", "properties": {k: {"type": "string"} for k in "abcd"}}
+    for media in ("application/json", "application/x-www-form-urlencoded"):
+        one = openapi_doc({"/s": {"put": {"requestBody": {"content": {media: {"schema": small}}}}}})
+        monkeypatch.setattr(w, "MAX_BODY_VALUES", 5)
+        assert len(api_read(w, one, methods="write")[0]) == 1
+        monkeypatch.setattr(w, "MAX_BODY_VALUES", 4)
+        built, counts = api_read(w, one, methods="write")
+        assert built == [] and counts["skipped"] == {"over_body_cap": 1}
+
+
+def test_a_ref_list_index_of_two_digits_is_read():
+    # Every index read before was 0 or 1.
+    w = load_active()
+    doc = {"openapi": "3.0.0", "x": [{"name": f"q{i}", "in": "query"} for i in range(11)],
+           "paths": {"/a": {"get": {"parameters": [{"$ref": "#/x/10"}]}}}}
+    assert [r.url for r in api_read(w, doc)[0]] == [f"{API_ORIGIN}/api/a?q10=knight"]
+
+
+def test_a_body_counts_its_nulls_and_the_work_of_its_objects(monkeypatch):
+    # A property whose schema is not a mapping is built as null, and nulls cost nothing, so
+    # 30,720 of them fit under 1,024. An object of four such properties is five values: built at five, skipped at four.
+    w = load_active()
+    nulls = openapi_doc({"/s": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+        "type": "object", "properties": {k: True for k in "abcd"}}}}}}}})
+    monkeypatch.setattr(w, "MAX_BODY_VALUES", 5)
+    requests, _ = api_read(w, nulls, methods="write")
+    assert json.loads(requests[0].body) == {k: None for k in "abcd"}
+    monkeypatch.setattr(w, "MAX_BODY_VALUES", 4)
+    assert api_read(w, nulls, methods="write")[1]["skipped"] == {"over_body_cap": 1}
+    monkeypatch.setattr(w, "MAX_BODY_VALUES", 1024)
+    # S2-2, C2-3: each schema's own part, each allOf part and each property entry looked at, of a valid name or not, is
+    # work. An object of three properties, one of a name Knight does not send, is its part and three entries, and two
+    # scalars of one part each: six, so built at six and skipped at five.
+    three = openapi_doc({"/s": {"post": {"requestBody": {"content": {"application/json": {"schema": {
+        "type": "object", "properties": {"a": {"type": "string"}, "b c": {"type": "string"}, "d": {"type": "string"}}}}}}}}})
+    monkeypatch.setattr(w, "MAX_BODY_WORK", 6)
+    assert len(api_read(w, three, methods="write")[0]) == 1
+    monkeypatch.setattr(w, "MAX_BODY_WORK", 5)
+    assert api_read(w, three, methods="write")[1]["skipped"] == {"over_body_cap": 1, "property_name": 1}
+    monkeypatch.setattr(w, "MAX_BODY_WORK", 16_384)
+    # One schema of 20,000 properties named by 5,000 allOf parts took 3.5 s before.
+    # Failed before: built after every part was copied whole.
+    doc = openapi_doc({"/b": {"post": {"requestBody": {"content": {"application/json": {"schema": {"allOf": [{"$ref": "#/P"}] * 5000}}}}}}},
+                      P={"properties": {f"a{i}": 0 for i in range(20_000)}})
+    started = time.monotonic()
+    requests, counts = api_read(w, doc, methods="write")
+    assert requests == [] and counts["skipped"] == {"over_body_cap": 1} and time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize("index", ["\u00b2", "1" * 5000, "01", "-1", "+1", " 1", "1 "])
+def test_a_ref_list_index_that_is_not_a_plain_pointer_index_is_refused_in_fixed_words(index):
+    # str.isdigit takes a superscript two and int() then raised ValueError, uncaught by main, so
+    # the wrapper died with a traceback quoting the file; 5,000 digits passed Python's integer digit limit the same way.
+    w = load_active()
+    doc = {"openapi": "3.0.0", "x": [{"name": "q", "in": "query"}, {"name": "r", "in": "query"}],
+           "paths": {"/a": {"get": {"parameters": [{"$ref": f"#/x/{index}"}]}}}}
+    with pytest.raises(w.ScanError, match=r"a \$ref names nothing in this document"):
+        api_read(w, doc)
+    doc["paths"]["/a"]["get"]["parameters"] = [{"$ref": "#/x/1"}]
+    assert [r.url for r in api_read(w, doc)[0]] == [f"{API_ORIGIN}/api/a?r=knight"]
+
+
+@pytest.mark.parametrize("fields", [7, 1.5, "abc", {}])
+@pytest.mark.parametrize("where", ["root", "returned"])
+def test_a_graphql_type_whose_fields_is_not_a_list_is_refused_in_fixed_words(where, fields):
+    # A root type's or a returned object type's fields of 7 raised TypeError, uncaught by main.
+    w = load_active()
+    types = [{"name": "Query", "kind": "OBJECT", "fields": [{"name": "item", "args": [], "type": {"kind": "OBJECT", "name": "Item"}}]},
+             {"name": "Item", "kind": "OBJECT", "fields": [{"name": "id", "args": [], "type": {"kind": "SCALAR", "name": "ID"}}]}]
+    types[0 if where == "root" else 1]["fields"] = fields  # Not an integer alone
+    doc = {"__schema": {"queryType": {"name": "Query"}, "types": types}}
+    with pytest.raises(w.ScanError, match=r"a type's fields is not a list"):
+        api_read(w, doc, kind="graphql", base_path="/graphql")
+
+
+def test_a_trailing_slash_the_definition_names_is_kept():
+    # /items/ was sent as /items, which a framework that routes the slashed path answers with a
+    # redirect, so the redirect was scanned in place of the operation.
+    w = load_active()
+    requests, counts = api_read(w, openapi_doc({"/items/": {"get": {}}, "/items/{id}/": {"get": {"parameters": [{"name": "id", "in": "path"}]}},
+                                           "/": {"get": {}}, "/a//": {"get": {}}, "//": {"get": {}}}))
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/items/", f"{API_ORIGIN}/api/items/knight/", f"{API_ORIGIN}/api/"]
+    # // is an empty segment, skipped as a path, never a second root. Failed before: built.
+    assert counts["skipped"] == {"path": 2}
+
+
+def test_bodies_are_built_from_the_schema_under_write_with_names_held_and_depth_capped():
+    w = load_active()
+    schema = {"type": "object", "properties": {
+        "name": {"type": "string", "example": "pear"}, "count": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}},
+        "bad name": {"type": "string"}, "http://evil.example": {"type": "string"},
+        "deep": {"type": "object", "properties": {"a": {"type": "object", "properties": {"b": {"type": "object", "properties": {
+            "c": {"type": "object", "properties": {"d": {"type": "string"}}}}}}}}}}}
+    doc = openapi_doc({"/items": {"post": {"requestBody": {"content": {"application/json": {"schema": schema}}}},
+                                  "put": {"requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": schema}}}},
+                                  "patch": {"requestBody": {"content": {"application/xml": {"schema": schema}}}}}})
+    requests, counts = api_read(w, doc, methods="write")
+    post, put = shown(requests)
+    assert post[:2] == ("POST", f"{API_ORIGIN}/api/items") and post[3] == "application/json"
+    assert json.loads(post[2]) == {"name": "knight", "count": 1, "tags": ["knight"], "deep": {"a": {"b": {"c": None}}}}
+    assert put == ("PUT", f"{API_ORIGIN}/api/items", "name=knight&count=1", "application/x-www-form-urlencoded")
+    assert counts["skipped"] == {"body_type": 1, "property_name": 4}
+    assert json.loads(shown(api_read(w, doc, methods="write", values="examples")[0])[0][2])["name"] == "pear"
+
+
+def test_header_and_cookie_parameters_are_never_sent_and_an_unfillable_path_parameter_skips_the_operation():
+    w = load_active()
+    doc = openapi_doc({"/items/{id}": {"get": {"parameters": [{"name": "X-Token", "in": "header"}, {"name": "sid", "in": "cookie"},
+                                                              {"name": "q", "in": "query"}]}},
+                       "/carts/{id}": {"get": {"parameters": [{"name": "id", "in": "path"}]}}})
+    requests, counts = api_read(w, doc)
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/carts/knight"]
+    assert counts["skipped"] == {"header_or_cookie_parameter": 2, "path_parameter_missing": 1}
+
+
+def test_the_read_built_and_parameter_caps_hold():
+    w = load_active()
+    many = openapi_doc({f"/items{i}": {"get": {}} for i in range(w.MAX_OPERATIONS_READ + 10)})
+    requests, counts = api_read(w, many)
+    assert len(requests) == w.MAX_OPERATIONS_BUILT and counts["operations_built"] == w.MAX_OPERATIONS_BUILT
+    assert counts["skipped"] == {"over_built_cap": 1}
+    wide = openapi_doc({"/items": {"get": {"parameters": [{"name": f"p{i}", "in": "query"} for i in range(w.MAX_PARAMETERS + 1)]}}})
+    requests, counts = api_read(w, wide)
+    assert requests == [] and counts["skipped"] == {"over_parameter_cap": 1}
+
+
+def test_each_cap_is_reached_and_holds_at_its_edge():
+    # The read cap was never reached (the built cap ended the read first), the property
+    # cap was met but never passed, and the path length and parameter caps were tested on one side alone.
+    w = load_active()
+    # Operations that are read but never built: an options operation is never sent, so the read cap is what stops them.
+    options = openapi_doc({f"/o{i}": {"options": {}} for i in range(w.MAX_OPERATIONS_READ + 1)})
+    requests, counts = api_read(w, options)
+    assert requests == [] and counts["operations_read"] == w.MAX_OPERATIONS_READ
+    assert counts["skipped"] == {"method_never_sent": w.MAX_OPERATIONS_READ, "over_read_cap": 1}
+    # A body of 33 properties keeps 32 and counts one skip.
+    body = {"type": "object", "properties": {f"p{i}": {"type": "string"} for i in range(w.MAX_PROPERTIES + 1)}}
+    requests, counts = api_read(w, openapi_doc({"/b": {"post": {"requestBody": {"content": {"application/json": {"schema": body}}}}}}), methods="write")
+    assert len(json.loads(requests[0].body)) == w.MAX_PROPERTIES and counts["skipped"] == {"over_property_cap": 1}
+    # 64 parameters are read; 65 skip the operation (tested above).
+    wide = openapi_doc({"/items": {"get": {"parameters": [{"name": f"p{i}", "in": "query"} for i in range(w.MAX_PARAMETERS)]}}})
+    assert len(api_read(w, wide)[0]) == 1
+    # A path of 1,024 characters in segments of 127 is read, and one of 1,025 is skipped by its length alone.
+    exact = "/" + "/".join(["a" * 127] * 8)
+    assert len(exact) == w.MAX_PATH_CHARS
+    requests, counts = api_read(w, openapi_doc({exact: {"get": {}}, exact + "b": {"get": {}}}))
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api{exact}"] and counts["skipped"] == {"path": 1}
+
+
+def test_the_graphql_field_and_argument_caps_hold_at_their_edges(monkeypatch):
+    # Neither was reached. The field count is lowered here so the test stays small.
+    w = load_active()
+    monkeypatch.setattr(w, "GRAPHQL_FIELDS", 4)
+    scalar = {"kind": "SCALAR", "name": "String", "ofType": None}
+    fields = [{"name": f"f{i}", "args": [], "type": scalar} for i in range(4)]
+    doc = {"__schema": {"queryType": {"name": "Query"}, "types": [{"name": "Query", "kind": "OBJECT", "fields": fields}]}}
+    assert len(api_read(w, doc, kind="graphql", base_path="/graphql")[0]) == 4
+    doc["__schema"]["types"].append({"name": "Other", "kind": "OBJECT", "fields": fields[:1]})
+    with pytest.raises(w.ScanError, match="more than 4 fields"):
+        api_read(w, doc, kind="graphql", base_path="/graphql")
+    args = [{"name": f"a{i}", "type": scalar} for i in range(w.GRAPHQL_ARGUMENTS + 1)]
+    for n, built in ((w.GRAPHQL_ARGUMENTS, 1), (w.GRAPHQL_ARGUMENTS + 1, 0)):
+        one = {"__schema": {"queryType": {"name": "Query"}, "types": [
+            {"name": "Query", "kind": "OBJECT", "fields": [{"name": "item", "args": args[:n], "type": scalar}]}]}}
+        requests, counts = api_read(w, one, kind="graphql", base_path="/graphql")
+        assert len(requests) == built and counts["skipped"] == ({} if built else {"over_argument_cap": 1})
+
+
+def test_a_ref_chain_one_past_its_depth_is_refused():
+    # 32 links read and 34 refused were tested; 33 is the edge.
+    w = load_active()
+    chain = {f"P{i}": {"$ref": f"#/components/parameters/P{i + 1}"} for i in range(w.REF_DEPTH)}
+    chain[f"P{w.REF_DEPTH}"] = {"name": "q", "in": "query"}
+    doc = openapi_doc({"/items": {"get": {"parameters": [{"$ref": "#/components/parameters/P0"}]}}}, components={"parameters": chain})
+    with pytest.raises(w.ScanError, match=f"go deeper than {w.REF_DEPTH}"):
+        api_read(w, doc)
+
+
+def test_yaml_at_its_depth_limit_is_read():
+    # YAML had a refusal past 64 and no case at 64.
+    w = load_active()
+    assert w.read_yaml(("[" * 64 + "]" * 64).encode()) is not None
+    assert w.read_yaml("".join("  " * i + "a:\n" for i in range(63)).encode() + b"  " * 63 + b"a: 1\n") is not None
+
+
+def test_the_reader_branches_no_case_reached():
+    # OneOf, anyOf and allOf; a form body that is not an object; a path parameter of a name
+    # Knight does not send; a parameter in no place it reads; a $ref to nothing; a list index and the ~1 escape.
+    w = load_active()
+    def body(schema, media="application/json"):
+        doc = openapi_doc({"/b": {"post": {"requestBody": {"content": {media: {"schema": schema}}}}}})
+        return api_read(w, doc, methods="write")
+    one = {"type": "object", "properties": {"a": {"type": "string"}}}
+    two = {"type": "object", "properties": {"b": {"type": "integer"}}}
+    for key in ("oneOf", "anyOf"):
+        assert json.loads(body({key: [one, two]})[0][0].body) == {"a": "knight"}
+    assert json.loads(body({"allOf": [one, two]})[0][0].body) == {"a": "knight", "b": 1}
+    requests, counts = body({"type": "string"}, "application/x-www-form-urlencoded")
+    assert requests == [] and counts["skipped"] == {"form_body": 1}
+    requests, counts = api_read(w, openapi_doc({"/i/{bad name}": {"get": {"parameters": [{"name": "bad name", "in": "path"}]}},
+                                                "/j/{id}": {"get": {"parameters": [{"name": "id", "in": "path"}, {"name": "x", "in": "body"}]}}}))
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/j/knight"]
+    assert counts["skipped"] == {"path": 1, "parameter_place": 1}
+    named = api_read(w, openapi_doc({"/i/{id}": {"get": {"parameters": [{"name": "id-x", "in": "path"}, {"name": "b d", "in": "path"}]}}}))
+    assert named[0] == [] and named[1]["skipped"] == {"path_parameter_name": 1}
+    with pytest.raises(w.ScanError, match=r"a \$ref names nothing in this document"):
+        api_read(w, openapi_doc({"/a": {"get": {"parameters": [{"$ref": "#/components/parameters/none"}]}}}, components={"parameters": {}}))
+    escaped = openapi_doc({"/a": {"get": {"parameters": [{"$ref": "#/x~1y/0"}]}}}, **{"x/y": [{"name": "q", "in": "query"}]})
+    assert [r.url for r in api_read(w, escaped)[0]] == [f"{API_ORIGIN}/api/a?q=knight"]
+    with pytest.raises(w.ScanError, match=r"a \$ref names nothing in this document"):
+        api_read(w, openapi_doc({"/a": {"get": {"parameters": [{"$ref": "#/x~1y/1"}]}}}, **{"x/y": [{"name": "q", "in": "query"}]}))
+
+
+@pytest.mark.parametrize("doc", [{"swagger": "2.0", "paths": {}}, {"openapi": "2.0", "paths": {}}, {"openapi": 3, "paths": {}},
+                                 {"openapi": "3.0.3"}, [], "openapi"])
+def test_swagger_2_and_anything_not_openapi_3_is_refused(doc):
+    w = load_active()
+    with pytest.raises(w.ScanError, match="the API definition is refused"):
+        api_read(w, doc)
+
+
+def gql_type(kind, name=None, of=None):
+    return {"kind": kind, "name": name, "ofType": of}
+
+
+GRAPHQL_DOC = {"data": {"__schema": {
+    "queryType": {"name": "Query"}, "mutationType": {"name": "Mutation"},
+    "types": [
+        {"kind": "OBJECT", "name": "Query", "fields": [
+            {"name": "item", "args": [{"name": "name", "type": gql_type("NON_NULL", of=gql_type("SCALAR", "String")), "defaultValue": '"pear"'}],
+             "type": gql_type("OBJECT", "Item")},
+            {"name": "itemCount", "args": [{"name": "min", "type": gql_type("SCALAR", "Int")}], "type": gql_type("SCALAR", "Int")},
+            {"name": "byKind", "args": [{"name": "kind", "type": gql_type("NON_NULL", of=gql_type("ENUM", "Kind"))}],
+             "type": gql_type("LIST", of=gql_type("OBJECT", "Item"))},
+            {"name": "bad name", "args": [], "type": gql_type("SCALAR", "Int")},
+            {"name": "search", "args": [{"name": "filter", "type": gql_type("NON_NULL", of=gql_type("INPUT_OBJECT", "Filter"))}],
+             "type": gql_type("SCALAR", "Int")}]},
+        {"kind": "OBJECT", "name": "Mutation", "fields": [
+            {"name": "addItem", "args": [{"name": "name", "type": gql_type("NON_NULL", of=gql_type("SCALAR", "String"))}],
+             "type": gql_type("OBJECT", "Item")}]},
+        {"kind": "OBJECT", "name": "Item", "fields": [
+            {"name": "id", "args": [], "type": gql_type("SCALAR", "ID")}, {"name": "name", "args": [], "type": gql_type("SCALAR", "String")},
+            {"name": "owner", "args": [], "type": gql_type("OBJECT", "Item")}]},
+        {"kind": "ENUM", "name": "Kind", "enumValues": [{"name": "FRUIT"}, {"name": "NUT"}]},
+        {"kind": "SCALAR", "name": "String"}, {"kind": "SCALAR", "name": "Int"}, {"kind": "SCALAR", "name": "ID"}]}}}
+
+
+def gql_bodies(requests):
+    assert {(r.method, r.url, r.content_type) for r in requests} == {("POST", f"{API_ORIGIN}/graphql", "application/json")}
+    return [json.loads(r.body) for r in requests]
+
+
+def test_graphql_queries_go_as_post_to_the_scope_endpoint_with_every_argument_a_variable():
+    w = load_active()
+    requests, counts = api_read(w, GRAPHQL_DOC, kind="graphql", base_path="/graphql")
+    assert gql_bodies(requests) == [
+        {"query": "query knight_q0($name: String!) { item(name: $name) { id name } }", "operationName": "knight_q0", "variables": {"name": "knight"}},
+        {"query": "query knight_q1($min: Int) { itemCount(min: $min) }", "operationName": "knight_q1", "variables": {"min": 1}},
+    ]
+    # Under read no mutation is built; the enum argument has no fixed word; a bad name and an input object are skipped.
+    assert counts["skipped"] == {"argument": 2, "field_name": 1, "mutation_not_allowed": 1}
+
+
+def test_graphql_mutations_need_write_and_examples_fill_defaults_and_enums():
+    w = load_active()
+    requests, _ = api_read(w, GRAPHQL_DOC, kind="graphql", base_path="/graphql", methods="write", values="examples")
+    bodies = gql_bodies(requests)
+    assert [b["operationName"] for b in bodies] == ["knight_q0", "knight_q1", "knight_q2", "knight_m3"]
+    assert bodies[0]["variables"] == {"name": "pear"}
+    assert bodies[2] == {"query": "query knight_q2($kind: Kind!) { byKind(kind: $kind) { id name } }", "operationName": "knight_q2",
+                         "variables": {"kind": "FRUIT"}}
+    assert bodies[3]["query"] == "mutation knight_m3($name: String!) { addItem(name: $name) { id name } }"
+
+
+def gql_query_doc(fields, *types, mutation=False):
+    """An introspection result whose Query type holds `fields`, with `types` beside it."""
+    schema = {"queryType": {"name": "Query"}, "types": [{"kind": "OBJECT", "name": "Query", "fields": fields}, *types]}
+    if mutation:
+        schema["mutationType"] = {"name": "Mutation"}
+    return {"data": {"__schema": schema}}
+
+
+# The reader's lines no test held. Each test names the mutants it kills.
+
+def test_graphql_scalars_go_as_their_json_types_fixed_and_from_examples():
+    # Kills 970 to 974: an Int goes as 1 and a Float as 1.0, a Boolean as true; a default goes as its type too.
+    w = load_active()
+    args = [{"name": "i", "type": gql_type("SCALAR", "Int")}, {"name": "f", "type": gql_type("SCALAR", "Float")},
+            {"name": "b", "type": gql_type("SCALAR", "Boolean")}]
+    doc = gql_query_doc([{"name": "pick", "args": args, "type": gql_type("SCALAR", "Int")}])
+    requests, _ = api_read(w, doc, kind="graphql", base_path="/graphql")
+    assert requests[0].body.endswith('"variables":{"i":1,"f":1.0,"b":true}}')
+    for arg, default in zip(args, ('"7"', '"0.5"', '"false"'), strict=True):
+        arg["defaultValue"] = default
+    requests, _ = api_read(w, doc, kind="graphql", base_path="/graphql", values="examples")
+    assert requests[0].body.endswith('"variables":{"i":7,"f":0.5,"b":false}}')
+
+
+def test_graphql_leaves_out_an_optional_argument_it_cannot_fill_and_selects_typename_on_a_union():
+    # Kills 928 (the optional argument kept as null) and 944 (no selection on a union).
+    w = load_active()
+    doc = gql_query_doc([{"name": "pick", "args": [{"name": "where", "type": gql_type("INPUT_OBJECT", "Where")},
+                                                   {"name": "n", "type": gql_type("SCALAR", "Int")}],
+                          "type": gql_type("UNION", "Thing")}])
+    requests, counts = api_read(w, doc, kind="graphql", base_path="/graphql")
+    assert gql_bodies(requests) == [{"query": "query knight_q0($n: Int) { pick(n: $n) { __typename } }", "operationName": "knight_q0",
+                                     "variables": {"n": 1}}]
+    assert counts["skipped"] == {"argument": 1}
+
+
+def test_graphql_fields_types_and_enum_values_it_cannot_read_are_skipped_and_counted():
+    # Kills 859 and 862 (a wrapper round a type with no kind), 905 (a field name that is not text), 934 (field_type
+    # counted), 963 (an enum value that is not text taken as the first), and 891 (write with no mutation type).
+    w = load_active()
+    fields = [{"name": 5, "args": [], "type": gql_type("SCALAR", "Int")},
+              {"name": "a", "args": [], "type": gql_type("NON_NULL", of={"name": "X"})},
+              {"name": "b", "args": [], "type": {"name": "X"}},
+              {"name": "c", "args": [{"name": "k", "type": gql_type("ENUM", "Kind")}], "type": gql_type("SCALAR", "Int")}]
+    doc = gql_query_doc(fields, {"kind": "ENUM", "name": "Kind", "enumValues": [{"name": 7}, {"name": "NUT"}]})
+    requests, counts = api_read(w, doc, kind="graphql", base_path="/graphql", methods="write", values="examples")
+    assert [b["variables"] for b in gql_bodies(requests)] == [{"k": "NUT"}]
+    assert counts["skipped"] == {"field_name": 1, "field_type": 2}
+    assert counts["operations_read"] == 4
+
+
+def test_graphql_read_and_built_caps_end_the_read_and_count_once(monkeypatch):
+    # Kills 896, 897, 898 (the read cap's count, its return and the operations counter) and 901 (the built cap's return).
+    w = load_active()
+    doc = gql_query_doc([{"name": f"f{i}", "args": [], "type": gql_type("SCALAR", "Int")} for i in range(4)])
+    monkeypatch.setattr(w, "MAX_OPERATIONS_READ", 2)
+    requests, counts = api_read(w, doc, kind="graphql", base_path="/graphql")
+    assert len(requests) == 2 and counts["operations_read"] == 2 and counts["skipped"] == {"over_read_cap": 1}
+    monkeypatch.setattr(w, "MAX_OPERATIONS_READ", 500)
+    monkeypatch.setattr(w, "MAX_OPERATIONS_BUILT", 1)
+    requests, counts = api_read(w, doc, kind="graphql", base_path="/graphql")
+    assert len(requests) == 1 and counts["operations_read"] == 2 and counts["skipped"] == {"over_built_cap": 1}
+
+
+def test_openapi_path_items_operations_and_parameters_it_cannot_read_are_skipped_and_counted():
+    # Kills 751 (a path item given by $ref), 753 and 778 (path_item and operation counted), 791 (a parameter whose
+    # name is not text) and 806 (parameter_name counted).
+    w = load_active()
+    params = [{"name": 5, "in": "query"}, {"name": "a b", "in": "query"}, {"name": "q", "in": "query"}]
+    doc = openapi_doc({"/a": {"$ref": "#/x"}, "/b": 7, "/c": {"get": 7}}, x={"get": {"parameters": params}})
+    requests, counts = api_read(w, doc)
+    assert [r.url for r in requests] == [f"{API_ORIGIN}/api/a?q=knight"]
+    assert counts["skipped"] == {"path_item": 1, "operation": 1, "parameter_name": 1}
+
+
+def test_a_body_follows_a_ref_and_keeps_each_value_in_its_schemas_type():
+    # Kills 677 (a $ref property read unresolved: an array taken for a string), 708 (a string of digits sent as a number), 711 (a boolean as text)
+    # and 656 (OpenAPI 3.1's type list read past its null).
+    w = load_active()
+    schema = {"type": "object", "properties": {"obj": {"$ref": "#/O"}, "list": {"$ref": "#/L"}, "id": {"type": "string", "example": "12345"},
+                                               "ok": {"type": "boolean"}, "n": {"type": ["null", "integer"], "example": 7}}}
+    doc = openapi_doc({"/s": {"post": {"requestBody": {"content": {"application/json": {"schema": schema}}}}}},
+                      O={"type": "object", "properties": {"x": {"type": "string"}}}, L={"type": "array", "items": {"type": "integer"}})
+    requests, _ = api_read(w, doc, methods="write", values="examples")
+    assert requests[0].body == '{"obj":{"x":"knight"},"list":[1],"id":"12345","ok":true,"n":7}'
+
+
+def test_the_json_count_closes_a_string_after_an_escaped_backslash_and_counts_values_not_characters():
+    # Kills 365 (an escape never cleared, so the rest reads as one string and its depth goes uncounted) and 379
+    # (every character counted as a value).
+    w = load_active()
+    deep = b'{"openapi": "3.0.3", "a": "\\\\", "b": ' + b"[" * 65 + b"]" * 65 + b', "paths": {}}'
+    with pytest.raises(w.ScanError, match=f"nests deeper than {w.DEFINITION_DEPTH}"):
+        api_read(w, deep)
+    spaced = json.dumps(openapi_doc({"/a": {"get": {}}})).encode() + b" " * 300_000
+    assert [r.url for r in api_read(w, spaced)[0]] == [f"{API_ORIGIN}/api/a"]
+
+
+def test_yaml_reads_an_integer_refuses_bytes_not_utf8_and_refuses_text_after_its_document():
+    # Kills 401 (a YAML integer read as a float, so its example is not sent), 416 (bytes that are not UTF-8) and 493
+    # (a parse error after a whole first document swallowed).
+    w = load_active()
+    doc = b"openapi: 3.0.3\npaths:\n  /a:\n    get:\n      parameters:\n        - {name: n, in: query, example: 7, schema: {type: integer}}\n"
+    assert [r.url for r in api_read(w, doc, fmt="yaml", values="examples")[0]] == [f"{API_ORIGIN}/api/a?n=7"]
+    with pytest.raises(w.ScanError, match="it is not UTF-8"):
+        api_read(w, b"openapi: \xff\n", fmt="yaml")
+    with pytest.raises(w.ScanError, match="it is not one YAML document"):
+        api_read(w, b'{openapi: 3.0.3, paths: {}} }', fmt="yaml")
+
+
+@pytest.mark.parametrize("word", ["kind", "fmt", "methods", "values"])
+def test_the_reader_refuses_any_one_word_it_does_not_know(word):
+    # Kills 984 (or to and: a call with one unknown word alone was read).
+    w = load_active()
+    words = {"kind": "openapi", "fmt": "json", "methods": "read", "values": "fixed", word: "soap"}
+    with pytest.raises(w.ScanError, match="does not know"):
+        api_read(w, openapi_doc({"/a": {"get": {}}}), **words)
+
+
+@pytest.mark.parametrize("doc", [{"data": {}}, {"__schema": {"types": "x"}}, {"data": {"__schema": {"types": [{}] * 2001}}}, []])
+def test_a_graphql_definition_that_is_not_an_introspection_result_or_too_big_is_refused(doc):
+    w = load_active()
+    with pytest.raises(w.ScanError, match="the API definition is refused"):
+        api_read(w, doc, kind="graphql", base_path="/graphql")
+
+
+def test_the_yaml_reader_is_tested_on_the_pyyaml_release_the_dev_lock_pins():
+    # Tests read YAML with the dev lock's PyYAML, which must be the release whose pure Python files the
+    # image carries. This half holds the tests to the lock; the image commit holds the image's pins to it too.
+    import yaml
+
+    pinned = re.findall(r"^pyyaml==([0-9.]+) ", (ROOT / "requirements-dev.txt").read_text(encoding="utf-8"), re.M)
+    assert pinned == [yaml.__version__] == ["6.0.3"]
+
+
+# The image half: the zap-active image carries 16 of the 17 Python files of the
+# PyYAML release the pinned base ships, at /opt/knight/pyyaml/yaml, each pinned by SHA-256 in its Dockerfile, and the
+# in-image wrapper at /usr/local/bin/knight-wrapper.
+PYYAML_FILES = ("__init__.py", "composer.py", "constructor.py", "dumper.py", "emitter.py", "error.py", "events.py", "loader.py",
+                "nodes.py", "parser.py", "reader.py", "representer.py", "resolver.py", "scanner.py", "serializer.py", "tokens.py")
+
+
+def _active_dockerfile():
+    return (ROOT / "zap-active" / "Dockerfile").read_text(encoding="utf-8")
+
+
+def _pyyaml_check_script():
+    """The fixed script of the build step that checks the copied PyYAML files, as the Dockerfile runs it."""
+    steps = [json.loads(line[len("RUN --network=none "):]) for line in _active_dockerfile().splitlines()
+             if line.startswith("RUN --network=none [") and "/opt/knight/pyyaml" in line]
+    assert len(steps) == 1, "zap-active/Dockerfile holds no one build step that checks the PyYAML files"
+    argv = steps[0]
+    assert argv[:4] == ["/usr/bin/python3", "-B", "-I", "-c"] and len(argv) == 5
+    return argv[4]
+
+
+def _pyyaml_pins():
+    """The 16 pins of the build step's script, file name to SHA-256: two word lists the script zips, names then sums."""
+    script = _pyyaml_check_script()
+    names = re.findall(r"names = '([^']*)'\.split\(\)", script)
+    sums = re.findall(r"sums = '([^']*)'\.split\(\)", script)
+    assert len(names) == len(sums) == 1
+    assert all(re.fullmatch(r"[0-9a-f]{64}", one) for one in sums[0].split())
+    return {f"{name}.py": one for name, one in zip(names[0].split(), sums[0].split(), strict=True)}
+
+
+def test_the_images_pyyaml_pins_are_the_files_of_the_release_the_dev_lock_pins():
+    # The image half: the Dockerfile's 16 pins must be the files of the PyYAML the tests read YAML with,
+    # so a dev lock that moves to another release, or a pin that names other bytes, fails here.
+    import yaml
+
+    pins = _pyyaml_pins()
+    assert sorted(pins) == sorted(PYYAML_FILES)
+    here = Path(yaml.__file__).parent
+    assert {name: hashlib.sha256((here / name).read_bytes()).hexdigest() for name in PYYAML_FILES} == pins
+    pinned = re.findall(r"^pyyaml==([0-9.]+) ", (ROOT / "requirements-dev.txt").read_text(encoding="utf-8"), re.M)
+    assert pinned == [yaml.__version__] and f"yaml.__version__ == '{yaml.__version__}'" in _pyyaml_check_script()
+
+
+def test_the_active_image_copies_the_pinned_pyyaml_files_after_the_harden_check_and_checks_them():
+    text = _active_dockerfile()
+    froms = [line.split()[1:] for line in text.splitlines() if line.startswith("FROM ")]
+    locked = json.loads((ROOT / "zap" / "tool.lock").read_text())["artifacts"][0]["ref"]
+    assert [locked, "AS", "pyyaml"] in froms and froms[-1] == [locked]
+    copies = [line for line in text.splitlines() if line.startswith("COPY --from=pyyaml ")]
+    assert len(copies) == 1
+    words = copies[0].split()
+    # No --chmod, since a COPY --chmod gives the folders it makes that mode too and user
+    # 65534 cannot enter a folder of mode 0444 (tests/test_check_python_cleanup.py states the house rule). Failed
+    # before: --chmod=0444.
+    assert words[:2] == ["COPY", "--from=pyyaml"] and words[-1] == "/opt/knight/pyyaml/yaml/"
+    assert words[2:-1] == [f"/usr/local/lib/python3.11/dist-packages/yaml/{name}" for name in PYYAML_FILES]
+    # After the harden check, which removes the base's own copy, and before the step that checks them, which runs as
+    # the scan's user, so the build fails when that user cannot read and import them. Failed before: it ran as root.
+    assert text.index("'check', 'active'") < text.index(copies[0]) < text.index("\nUSER 65534:65534\n") < text.index(_pyyaml_check_script()[:40])
+    assert text.count("\nUSER ") == 2
+    assert "cyaml" not in copies[0] and ".so" not in copies[0]
+
+
+def test_the_pyyaml_build_check_passes_the_pinned_files_alone(tmp_path):
+    # The step's own script, run on a copy of the dev lock's files at a stand-in for /opt/knight/pyyaml: it passes the
+    # 16 pinned files, and fails a changed byte, a file more, a file fewer and a compiled reader beside them.
+    import yaml
+
+    script = _pyyaml_check_script().replace("/opt/knight/pyyaml", str(tmp_path / "pyyaml"))
+
+    def run():
+        # The image runs it under -I; here the child takes the house test environment, and the script puts the stand-in
+        # folder first on its import path either way.
+        return subprocess.run([sys.executable, "-B", "-c", script], cwd=tmp_path, env=childenv.child_env(tmp_path / "home"),
+                              capture_output=True, text=True, check=False, timeout=60)
+
+    def fresh():
+        shutil.rmtree(tmp_path / "pyyaml", ignore_errors=True)
+        (tmp_path / "pyyaml" / "yaml").mkdir(parents=True)
+        for name in PYYAML_FILES:
+            shutil.copyfile(Path(yaml.__file__).parent / name, tmp_path / "pyyaml" / "yaml" / name)
+        return tmp_path / "pyyaml" / "yaml"
+
+    fresh()
+    done = run()
+    assert done.returncode == 0, done.stderr
+    assert not list((tmp_path / "pyyaml").rglob("__pycache__"))
+    here = fresh()
+    (here / "scanner.py").write_bytes((here / "scanner.py").read_bytes() + b"\n")
+    assert run().returncode != 0
+    here = fresh()
+    (here / "cyaml.py").write_bytes((Path(yaml.__file__).parent / "cyaml.py").read_bytes())
+    assert run().returncode != 0
+    here = fresh()
+    (here / "tokens.py").unlink()
+    assert run().returncode != 0
+    here = fresh()
+    (here / "_yaml.so").write_bytes(b"\x7fELF")
+    assert "_yaml.so" in run().stderr
+    # The folder active.py puts first on the import path holds yaml/ alone, so nothing else
+    # there can take a module's name. Failed before: a json.py beside yaml/ passed.
+    fresh()
+    (tmp_path / "pyyaml" / "json.py").write_text("")
+    assert "'json.py'" in run().stderr
+
+
+def test_the_reader_imports_pyyaml_from_the_images_pinned_folder_when_it_is_there(tmp_path, monkeypatch):
+    active = load_active()
+    assert active.PYYAML == "/opt/knight/pyyaml"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(active, "PYYAML", str(tmp_path / "absent"))
+    active.read_yaml(b"a: 1\n")
+    assert str(tmp_path / "absent") not in sys.path
+    monkeypatch.setattr(active, "PYYAML", str(tmp_path))
+    assert active.read_yaml(b"a: 1\n") == {"a": 1}
+    assert sys.path[0] == str(tmp_path)
+    active.read_yaml(b"a: 1\n")
+    assert sys.path.count(str(tmp_path)) == 1
+
+
+def test_the_active_image_builds_the_in_image_wrapper_as_nmaps_does_and_copies_it_before_the_strip():
+    text = _active_dockerfile()
+    nmap = (ROOT / "nmap" / "Dockerfile").read_text(encoding="utf-8")
+    go = [line for line in nmap.splitlines() if line.startswith("FROM golang:")]
+    assert len(go) == 1 and go[0] in text.splitlines()
+    stage = text.split(go[0] + "\n", 1)[1].split("\nFROM ", 1)[0]
+    built = [line for line in nmap.split(go[0] + "\n", 1)[1].split("\nFROM ", 1)[0].splitlines() if line and not line.startswith("#")]
+    assert [line for line in stage.splitlines() if line and not line.startswith("#")] == built
+    copy = "COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapper"
+    assert copy in text.splitlines()
+    from knight import container
+
+    h = load_harden()
+    assert copy.split()[-1] == container.WRAPPER == h.ACTIVE_WRAPPER
+    # Copied before the strip and the check, so the build's own check passes with the wrapper in place.
+    assert text.index(copy) < text.index('"strip", "active"') < text.index("'check', 'active'")
+
+
+# The api plan of zap-active/active.py: --plan api reads the definition on stdin, checks it against its pin
+# a third time, builds the requests, puts each into ZAP through sendRequest alone, scans one node at a time, and reads
+# ZAP's whole history after the scan, failing closed on anything the call did not allow.
+API_DEF = openapi_doc({"/items": {"get": {"parameters": [{"name": "q", "in": "query"}]},
+                                  "post": {"requestBody": {"content": {"application/json": {"schema": {
+                                      "type": "object", "properties": {"name": {"type": "string"}}}}}}},
+                                  "delete": {}}})
+API_DEF_BYTES = json.dumps(API_DEF).encode()
+
+
+def api_args(w, data=API_DEF_BYTES, **changes):
+    a = {"address": "172.18.0.9", "host": "apishop.lab.test", "port": "8080", "scheme": "http", "rate": "5", "scan-minutes": "4",
+         "policy": "lab-1", "plan": "api", "definition-sha256": hashlib.sha256(data).hexdigest(), "api-kind": "openapi",
+         "api-format": "json", "api-base-path": "/api", "api-methods": "write", "api-values": "fixed", **changes}
+    return w.args([x for k, v in a.items() if v is not None for x in (f"--{k}", v)])
+
+
+def test_an_api_call_with_its_arguments_in_range_passes_the_check():
+    w = load_active()
+    for changes in ({}, {"api-kind": "graphql", "api-base-path": "/graphql"}, {"api-format": "yaml"}, {"api-methods": "read"},
+                    {"api-methods": "destructive"}, {"api-values": "examples"}, {"api-base-path": "/"}, {"scheme": "https", "port": "443"}):
+        w.check(api_args(w, **changes))
+
+
+@pytest.mark.parametrize("changes,why", [
+    ({"api-base-path": "api"}, "base path"), ({"api-base-path": "/../admin"}, "base path"), ({"api-base-path": "//evil.example"}, "base path"),
+    ({"api-base-path": "/api?x=1"}, "base path"), ({"api-base-path": None}, "base path"),
+    ({"definition-sha256": "A" * 64}, "SHA-256"), ({"definition-sha256": None}, "SHA-256"),
+    ({"api-kind": None}, "kind"), ({"api-methods": None}, "methods"), ({"api-values": None}, "values"), ({"api-format": None}, "format"),
+    # The policy and OAST cases match check_api's own words, which check() would not say later.
+    ({"policy": "lab-oast-1"}, "never the callback policy"), ({"seeds": "/x?a=b"}, "seed"),
+    ({"oast-listener": "127.0.0.1", "oast-port": "9"}, "an api scan is not an OAST call"), ({"oast-port": "9"}, "an api scan is not an OAST call"),
+    ({"oast-listener": "127.0.0.1"}, "an api scan is not an OAST call"), ({"api-base-path": "/" + "/".join(["a" * 100] * 3)}, "base path"),
+    ({"spider-minutes": "2"}, "spider"), ({"max-depth": "3"}, "spider"),
+])
+def test_an_api_call_outside_its_one_form_is_refused_before_anything_starts(changes, why):
+    w = load_active()
+    with pytest.raises(w.ScanError) as refused:
+        w.check(api_args(w, **changes))
+    assert why in str(refused.value), str(refused.value)
+
+
+@pytest.mark.parametrize("word", ["api-kind", "api-format", "api-methods", "api-values", "plan"])
+def test_an_api_word_outside_its_closed_set_is_refused_by_the_parser(word):
+    w = load_active()
+    with pytest.raises(SystemExit):
+        api_args(w, **{word: "other"})
+
+
+def test_a_full_call_names_its_spider_and_takes_no_api_argument():
+    w = load_active()
+    for changes in ({"spider-minutes": None}, {"max-depth": None}):
+        a = {"address": "172.18.0.2", "host": "juice-shop.lab.test", "port": "3000", "scheme": "http", "spider-minutes": "2",
+             "max-depth": "5", "rate": "5", "scan-minutes": "4", "policy": "lab-1", **changes}
+        with pytest.raises(w.ScanError, match="spider"):
+            w.check(w.args([x for k, v in a.items() if v is not None for x in (f"--{k}", v)]))
+    for name, value in (("definition-sha256", "a" * 64), ("api-kind", "openapi"), ("api-base-path", "/api")):
+        with pytest.raises(w.ScanError, match="api"):
+            w.check(aargs(w, **{name: value}))
+
+
+def test_the_definition_on_stdin_must_be_the_pinned_file_within_the_cap():
+    w = load_active()
+    requests, counts = w.read_definition(api_args(w), io.BytesIO(API_DEF_BYTES))
+    assert [r.method for r in requests] == ["GET", "POST"] and counts["skipped"] == {"method_not_allowed": 1}
+    with pytest.raises(w.ScanError, match="not the one the call pins"):
+        w.read_definition(api_args(w), io.BytesIO(API_DEF_BYTES + b" "))
+    big = b" " * (w.MAX_DEFINITION_BYTES + 1)
+    with pytest.raises(w.ScanError, match="larger than"):
+        w.read_definition(api_args(w, data=big), io.BytesIO(big))
+
+
+def api_history(*lines):
+    return [{"id": str(i + 1), "requestHeader": f"{line} HTTP/1.1\r\nHost: apishop.lab.test:8080\r\n\r\n", "requestBody": ""}
+            for i, line in enumerate(lines)]
+
+
+class FakeApiZap(FakeZap):
+    """FakeZap with what the api plan reads: the rate rule for apishop, the excluded parameters as ZAP lists them after
+    an add, and ZAP's whole history."""
+
+    def __init__(self, messages=None, keep_excluded=True, **kw):
+        super().__init__(**kw)
+        self.views[("network", "getRateLimitRules")] = {"getRateLimitRules": [{"matchString": "apishop.lab.test", "requestsPerSecond": 5, "enabled": True}]}
+        self.messages = api_history("GET http://apishop.lab.test:8080/api/items?q=knight", "POST http://apishop.lab.test:8080/api/items",
+                                "GET http://apishop.lab.test:8080/api/4821") if messages is None else messages
+        self.keep_excluded = keep_excluded
+
+    def view(self, component, name, /, **params):
+        self.calls.append((component, name, params))
+        if (component, name) == ("core", "numberOfMessages"):
+            return {"numberOfMessages": str(len(self.messages))}
+        if (component, name) == ("core", "messages"):
+            start = int(params["start"]) - 1
+            return {"messages": self.messages[start:start + int(params["count"])]}
+        if (component, name) == ("ascan", "excludedParams"):
+            # True keeps every name added, False none, and a tuple of names those alone.
+            added = [p for p in self.named("ascan", "addExcludedParam")
+                     if self.keep_excluded is True or (isinstance(self.keep_excluded, tuple) and p["name"] in self.keep_excluded)]
+            return {"excludedParams": [{"parameter": "(?i)PHPSESSID", "url": "*", "type": {"name": "Any", "id": "-1"}}] +
+                    [{"parameter": p["name"], "url": "*", "type": {"name": "JSON", "id": str(p["type"])}} for p in added]}
+        return self.views[(component, name)]
+
+
+def test_the_api_plan_sends_each_built_request_once_through_send_request_and_scans_one_node_at_a_time():
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap()
+    summary = w.scan_api(a, zap, requests, counts)
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert ("spider", "scan") not in names and ("core", "accessUrl") not in names
+    assert zap.calls[0] == ("core", "setMode", {"mode": "protect"})
+    assert zap.named("core", "sendRequest") == [
+        {"request": "GET http://apishop.lab.test:8080/api/items?q=knight HTTP/1.1\r\nHost: apishop.lab.test:8080\r\n"
+                    "User-Agent: knight-zap (authorized security test)\r\n\r\n", "followRedirects": "false"},
+        {"request": "POST http://apishop.lab.test:8080/api/items HTTP/1.1\r\nHost: apishop.lab.test:8080\r\n"
+                    "User-Agent: knight-zap (authorized security test)\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n"
+                    '{"name":"knight"}', "followRedirects": "false"}]
+    assert zap.named("ascan", "setOptionTargetParamsInjectable") == [{"Integer": 3}]
+    assert zap.named("ascan", "setOptionTargetParamsEnabledRPC") == [{"Integer": 4}]
+    assert zap.named("ascan", "addExcludedParam") == []  # OpenAPI keeps no field whole
+    assert zap.named("ascan", "scan") == [
+        {"url": "http://apishop.lab.test:8080/api/items?q=knight", "recurse": "false", "contextId": "1", "scanPolicyName": "knight", "method": "GET"},
+        {"url": "http://apishop.lab.test:8080/api/items", "recurse": "false", "contextId": "1", "scanPolicyName": "knight", "method": "POST",
+         "postData": '{"name":"knight"}'}]
+    # Every request is in ZAP before the first scan; the history is read after the last.
+    assert max(i for i, n in enumerate(names) if n == ("core", "sendRequest")) < names.index(("ascan", "scan"))
+    assert names.index(("core", "messages")) > max(i for i, n in enumerate(names) if n == ("ascan", "scan"))
+    assert summary["kind"] == "zap_api_summary" and summary["nodes"] == 2 and summary["nodes_scanned"] == 2 and summary["messages"] == 3
+    assert summary["sent_by_method"] == {"GET": 1, "POST": 1} and summary["methods"] == "write"
+
+
+def test_a_graphql_scan_keeps_the_query_and_operation_name_whole_and_reads_them_back():
+    w = load_active()
+    data = json.dumps(GRAPHQL_DOC).encode()
+    a = api_args(w, data=data, **{"api-kind": "graphql", "api-base-path": "/graphql", "api-methods": "read"})
+    requests, counts = w.read_definition(a, io.BytesIO(data))
+    zap = FakeApiZap(messages=api_history("POST http://apishop.lab.test:8080/graphql", "GET http://apishop.lab.test:8080/"))
+    w.scan_api(a, zap, requests, counts)
+    assert zap.named("ascan", "addExcludedParam") == [{"name": "^query$", "type": "37", "url": ""}, {"name": "^operationName$", "type": "37", "url": ""}]
+    names = [(c, n) for c, n, _ in zap.calls]
+    assert names.index(("ascan", "excludedParams")) < names.index(("ascan", "scan"))
+    # ZAP not keeping them attacks nothing, nor keeping one of the two (failed before on all to any).
+    for kept in (False, ("^query$",), ("^operationName$",)):
+        zap = FakeApiZap(keep_excluded=kept)
+        with pytest.raises(w.ScanError, match="query and operation name"):
+            w.scan_api(a, zap, requests, counts)
+        assert zap.named("ascan", "scan") == []
+
+
+@pytest.mark.parametrize("methods,line,why", [
+    ("write", "DELETE http://apishop.lab.test:8080/api/items", "does not allow"),
+    ("read", "POST http://apishop.lab.test:8080/api/items", "does not allow"),
+    ("read", "PUT http://apishop.lab.test:8080/api/items", "does not allow"),
+    # POST to the base path is GraphQL's alone; an OpenAPI read call never sends it.
+    ("read", "POST http://apishop.lab.test:8080/api", "does not allow"),
+    ("destructive", "OPTIONS http://apishop.lab.test:8080/api/items", "does not allow"),
+    ("destructive", "GET http://apishop.lab.test:8081/api/items", "not to the scanned origin"),
+    ("destructive", "GET http://evil.example:8080/api/items", "not to the scanned origin"),
+    ("destructive", "GET https://apishop.lab.test:8080/api/items", "not to the scanned origin"),
+    ("destructive", "GET /api/items", "not to the scanned origin"),
+    ("destructive", "garbage", "not to the scanned origin"),
+])
+def test_a_history_holding_anything_the_call_did_not_allow_withholds_the_report(methods, line, why):
+    w = load_active()
+    a = api_args(w, **{"api-methods": methods})
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap(messages=api_history("GET http://apishop.lab.test:8080/api/items?q=knight", line))
+    with pytest.raises(w.ScanError, match=why):
+        w.scan_api(a, zap, requests, counts)
+
+
+def test_graphql_read_allows_post_to_its_endpoint_alone():
+    w = load_active()
+    data = json.dumps(GRAPHQL_DOC).encode()
+    a = api_args(w, data=data, **{"api-kind": "graphql", "api-base-path": "/graphql", "api-methods": "read"})
+    requests, counts = w.read_definition(a, io.BytesIO(data))
+    zap = FakeApiZap(messages=api_history("POST http://apishop.lab.test:8080/graphql", "POST http://apishop.lab.test:8080/graphql/x"))
+    with pytest.raises(w.ScanError, match="does not allow"):
+        w.scan_api(a, zap, requests, counts)
+
+
+def test_a_history_past_its_caps_or_not_in_zaps_shape_withholds_the_report():
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    for messages, why in ((api_history("GET http://apishop.lab.test:8080/") * (w.HISTORY_MAX_MESSAGES + 1), "more than"),
+                          ([{"id": "1"}], "no request to read"), ([], "never answered")):
+        with pytest.raises(w.ScanError, match=why):
+            w.scan_api(a, FakeApiZap(messages=messages), requests, counts)
+
+
+@pytest.mark.parametrize("at", [2, 3, 4])
+def test_the_history_check_reads_every_page_of_zaps_history_unfiltered(monkeypatch, at):
+    # No history here passed one page, so a pager that read page 1 alone, or one that asked
+    # ZAP for this origin's messages only (callback_probes' baseurl), passed. Pages of two: a forbidden line on page 2
+    # or 3 withholds the report, and a clean history of five is read whole, each view asked for nothing but its page.
+    w = load_active()
+    monkeypatch.setattr(w, "HISTORY_PAGE", 2)
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    lines = ["GET http://apishop.lab.test:8080/api/items?q=knight"] * 5
+    lines[at] = "DELETE http://apishop.lab.test:8080/api/items"
+    with pytest.raises(w.ScanError, match="does not allow"):
+        w.scan_api(a, FakeApiZap(messages=api_history(*lines)), requests, counts)
+    zap = FakeApiZap(messages=api_history(*["GET http://apishop.lab.test:8080/api/items?q=knight"] * 4, "POST http://apishop.lab.test:8080/api/items"))
+    assert w.scan_api(a, zap, requests, counts)["messages"] == 5
+    assert [p for c, n, p in zap.calls if (c, n) == ("core", "numberOfMessages")] == [{}]
+    assert [p for c, n, p in zap.calls if (c, n) == ("core", "messages")] == [
+        {"start": 1, "count": 2, "timeout": 120}, {"start": 3, "count": 2, "timeout": 120}, {"start": 5, "count": 2, "timeout": 120}]
+
+
+class ShortPageZap(FakeApiZap):
+    """FakeApiZap whose page of ZAP's history at `short_at` holds one message fewer than it should, or whose count of
+    its messages is `count` when given, so the pager meets a history it cannot read whole."""
+
+    def __init__(self, messages, short_at=None, count=None, **kw):
+        super().__init__(messages=messages, **kw)
+        self.short_at, self.count = short_at, count
+
+    def view(self, component, name, /, **params):
+        if (component, name) == ("core", "numberOfMessages") and self.count is not None:
+            self.calls.append((component, name, params))
+            return {"numberOfMessages": str(self.count)}
+        got = super().view(component, name, **params)
+        if (component, name) == ("core", "messages") and int(params["start"]) == self.short_at:
+            return {"messages": got["messages"][:-1]}
+        return got
+
+
+@pytest.mark.parametrize("zap_of", [
+    # A short page in the middle: page 2 of three holds one message, so the pager stopped there and never read page 3.
+    lambda lines: ShortPageZap(api_history(*lines), short_at=3),
+    # ZAP counts more messages than its pages hold.
+    lambda lines: ShortPageZap(api_history(*lines), count=len(lines) + 1),
+])
+def test_a_history_the_pager_cannot_read_whole_withholds_the_report(monkeypatch, zap_of):
+    # The pager stopped at the first short page and released the report, so messages past
+    # it were never held to the origin or the methods word. Every line here is clean, so only the count tells. Failed
+    # before the change: the scan returned its summary.
+    w = load_active()
+    monkeypatch.setattr(w, "HISTORY_PAGE", 2)
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    lines = ["GET http://apishop.lab.test:8080/api/items?q=knight"] * 5
+    with pytest.raises(w.ScanError, match="^ZAP's history was not read whole; the report is withheld$"):
+        w.scan_api(a, zap_of(lines), requests, counts)
+    # The same history read whole, its last page short as ZAP's last page is, releases the report.
+    assert w.scan_api(a, FakeApiZap(messages=api_history(*lines)), requests, counts)["messages"] == 5
+
+
+def test_a_history_past_its_byte_cap_withholds_the_report(monkeypatch):
+    # HISTORY_MAX_BYTES had no case.
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    history = api_history("GET http://apishop.lab.test:8080/api/items?q=knight", "GET http://apishop.lab.test:8080/api/items?q=knight")
+    size = sum(len(v) for v in history[0].values() if isinstance(v, str))
+    monkeypatch.setattr(w, "HISTORY_MAX_BYTES", 2 * size)
+    assert w.scan_api(a, FakeApiZap(messages=history), requests, counts)["messages"] == 2
+    monkeypatch.setattr(w, "HISTORY_MAX_BYTES", 2 * size - 1)
+    with pytest.raises(w.ScanError, match="larger than"):
+        w.scan_api(a, FakeApiZap(messages=history), requests, counts)
+
+
+def test_the_api_scan_sets_each_active_scan_option_it_names():
+    # anti-CSRF tokens off (ZAP would fetch pages the definition never named), one thread per
+    # host, and the scan's and each rule's duration held to scan_minutes; only two of them were asserted.
+    w = load_active()
+    a = api_args(w)
+    requests, counts = w.read_definition(a, io.BytesIO(API_DEF_BYTES))
+    zap = FakeApiZap()
+    w.scan_api(a, zap, requests, counts)
+    options = {n: p for c, n, p in zap.calls if c == "ascan" and n.startswith("setOption")}
+    assert options == {
+        "setOptionTargetParamsInjectable": {"Integer": 3}, "setOptionTargetParamsEnabledRPC": {"Integer": 4},
+        "setOptionAddQueryParam": {"Boolean": "false"}, "setOptionScanHeadersAllRequests": {"Boolean": "false"},
+        "setOptionHandleAntiCSRFTokens": {"Boolean": "false"}, "setOptionInjectPluginIdInHeader": {"Boolean": "false"},
+        "setOptionThreadPerHost": {"Integer": 1}, "setOptionMaxScanDurationInMins": {"Integer": a.scan_minutes},
+        "setOptionMaxRuleDurationInMins": {"Integer": a.scan_minutes}}
+
+
+def test_zap_call_passes_a_zap_parameter_called_name(monkeypatch):
+    # P3: addExcludedParam takes a parameter called name, which the call's own argument used to take the slot of.
+    w = load_active()
+    seen = []
+
+    class Opener:
+        def open(self, req, timeout):
+            seen.append(req.full_url)
+            return io.BytesIO(b'{"Result": "OK"}')
+
+    monkeypatch.setattr(w.urllib.request, "build_opener", lambda *a: Opener())
+    w.Zap(1, "k").action("ascan", "addExcludedParam", name="^query$", type="37", url="")
+    assert seen == ["http://127.0.0.1:1/JSON/ascan/action/addExcludedParam/?name=%5Equery%24&type=37&url="]
+
+
+def test_main_reads_the_definition_before_zap_starts_and_a_refused_one_exits_2_with_nothing_started(monkeypatch, capsys):
+    w = load_active()
+    started = []
+    monkeypatch.setattr(w.subprocess, "Popen", lambda *a, **k: started.append(a) or pytest.fail("ZAP started"))
+    monkeypatch.setattr(w.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b'{"swagger": "2.0", "paths": {}}')))
+    argv = [x for k, v in vars(api_args(w)).items() if v is not None for x in (f"--{k.replace('_', '-')}", str(v))]
+    assert w.main(argv) == 2 and started == []
+    assert "not the one the call pins" in capsys.readouterr().err
+    data = b'{"swagger": "2.0", "paths": {}}'
+    monkeypatch.setattr(w.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))
+    argv = [x for k, v in vars(api_args(w, data=data)).items() if v is not None for x in (f"--{k.replace('_', '-')}", str(v))]
+    assert w.main(argv) == 2 and started == []
+    err = capsys.readouterr().err
+    assert "Swagger 2.0 is not read" in err and "swagger" not in err.replace("Swagger 2.0", "")

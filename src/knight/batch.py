@@ -2,9 +2,9 @@
 
 `knight approve --plan` signs a batch: the plan's hash and the plan record
 it was checked against, the run it is for, and for each chosen rank the
-lane, tool, profile, target, argument hash and exec hash of that planned
-call, with an expiry, the operator's name and a nonce. The exec hash,
-`exec_sha256`, is the one a dry run of the call sets (binding.py): it covers
+lane, tool, profile, target, argument hash, exec hash and test account of
+that planned call, with an expiry, the operator's name and a nonce. The exec
+hash, `exec_sha256`, is the one a dry run of the call sets (binding.py): it covers
 the profile file, the catalog entry, the images, the isolation class, the
 network mode, the limits and the capabilities, so an edit to any of them
 after signing, a comment in the profile file included, refuses the call
@@ -27,8 +27,12 @@ it.
 
 At run time the harness expands the batch for one call. The call must name
 the batch's plan and a rank the batch lists, and match that rank's item in
-every bound field. The expansion is an ordinary per-call approval with the
-flag `signature_verified` set and a nonce of its own (the batch nonce and
+every bound field. An item with no test account matches only a call that
+names none, so a batch signed before items bound the account still covers its
+calls that name none. An item's account that is not an id of the scope's id
+pattern (approval.ACCOUNT_ID) is refused before anything is signed, as
+approval.sign refuses it. The expansion is an ordinary per-call approval with
+the flag `signature_verified` set and a nonce of its own (the batch nonce and
 the rank), so the gate checks it exactly like a single approval and the
 ledger spends it once. The claim then refuses the call unless the plan
 record the batch was signed against is still the newest record of its plan.
@@ -57,8 +61,9 @@ from knight import anchor, approval, audit, decision, passkey, plan, signer
 from knight.scope import PasskeySigner, private_pair, public_pair
 
 FORMAT = "knight-batch-approval/2"
-ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
-BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+# An item holds a bound field only when the call does; expand holds the call to the same absence.
+ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
+BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
 
 
 class BatchError(Exception):
@@ -142,6 +147,7 @@ def sign(
         raise BatchError(f"{problem}; nothing was signed")
     items = []
     for c in _ranks(doc, ranks):
+        # A planned call names no account: the call built here holds none, so an item binds one only if the dry run adds it.
         call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c)
         try:
             dry = run.execute(call, verified_scope, pub, dry_run=True)
@@ -149,6 +155,8 @@ def sign(
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if dry.status != "dry_run":
             raise BatchError(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
+        if approval.account_refused(dry.call):
+            raise BatchError(f"rank {c['rank']}: {approval.ACCOUNT_REFUSED}")
         # The plan reproduces from its recorded hashes, but what the call runs is read now: an item over a hash the
         # candidate never held could only be refused at claim, so it is never offered for a signature.
         now, recorded = dry.call.get("exec_sha256"), c.get("exec_sha256")
@@ -183,9 +191,11 @@ def sign(
 
 
 def summary(batch: dict[str, Any]) -> str:
-    """What a person sees before touching an authenticator for a batch: every job it covers."""
+    """What a person sees before touching an authenticator for a batch: every job it covers, with its test account."""
     jobs = "; ".join(
-        f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}" for i in batch["items"]
+        f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}"
+        f"{' as account ' + str(i['account']) if 'account' in i else ''}"
+        for i in batch["items"]
     )
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"
 
@@ -195,8 +205,11 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise.
 
     `verified_scope` brings the scope's passkey approvers; the harness always passes it. `pinned` is the anchor as
-    the caller read it (passkey.settings).
+    the caller read it (passkey.settings). A call whose account is not an account id is refused first, in
+    approval.ACCOUNT_NOT_COVERED.
     """
+    if approval.account_refused(call):
+        raise BatchError(approval.ACCOUNT_NOT_COVERED)
     if ref is None:
         raise BatchError("a batch approval covers only calls from its plan; run the calls file knight plan --calls-out wrote")
     if batch.get("format") != FORMAT:

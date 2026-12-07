@@ -63,7 +63,7 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "playwright"]
+                                                               "pyrit", "invoke-atomic", "playwright"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
@@ -76,7 +76,7 @@ def test_every_third_party_build_folder_has_a_trust_row():
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "playwright": "none"}
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "playwright": "none"}
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
@@ -119,8 +119,34 @@ def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
 
 def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak,
-    # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit"})
+    # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions,
+    # and invoke-atomic, whose upstreams publish no signature Knight can check.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
+
+
+def test_an_invoke_atomic_trust_row_is_kind_none_with_its_dated_comment_and_exemption():
+    # The row names the date and what was checked at each of the four
+    # upstreams, which pins have a second place to compare a hash and which has none, and the comment above
+    # NO_IDENTITY_EXEMPT says the same with the control and when invoke-atomic leaves the set.
+    [row] = [row for row in supply.trust_rows() if row.tool == "invoke-atomic"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("none", "", "", "", 7)
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    raw = text[text.index("# Checked 2026-12-05 (M6 pull request 1"):text.index("  - tool: invoke-atomic")]
+    block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
+    for named in ("hashes.sha256 and no .asc or .sig", "only the PowerShell Gallery's SHA-512 package hash",
+                  "no releases and is pinned by commit", "The Atomic Red Team test file has none beyond its commit",
+                  "Every pin was published at least 7 days before it was taken"):
+        assert named in block, named
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("invoke-atomic joined on 2026-12-05", "hashes.sha256", "PowerShell Gallery's package hash",
+                  "pinned by commit", "pins every artifact by SHA-256", "nothing at run time",
+                  "invoke-atomic leaves this set in the commit", "Microsoft's signed apt repository"):
+        assert named in comment, named
 
 
 def test_the_trust_table_has_no_opa_row(table):

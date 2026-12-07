@@ -85,7 +85,10 @@ updates:
       - /garak
       - /guard
       - /holder
+      - /invoke-atomic
+      - /lab/accounts
       - /lab/agents
+      - /lab/apishop
       - /lab/assistant
       - /lab/counter
       - /lab/falco
@@ -102,6 +105,7 @@ updates:
       - /osint
       - /pyrit
       - /replay
+      - /signin
       - /zap
       - /zap-active
     schedule: { interval: weekly }

@@ -35,7 +35,7 @@ STUB_TARGET = "mcp/client/stdio/__init__.py"
 CLIENT_TARGET = "agent_scan/mcp_client.py"
 # The stub's bytes, pinned here so a change to it shows in this file too.
 STUB_SHA256 = "4ef33be35013c64d12b834119adf08a8e8843fab54b6d715e978f4ac94c2e7c6"
-BASE = "python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159"
+BASE = "python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 TARGET = [
     "--scheme",
     "http",

@@ -38,7 +38,7 @@ from knight import binding, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan", "pyrit": "pyrit"}
+          "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -2074,7 +2074,8 @@ def test_the_garak_profile_hands_the_scopes_rate_to_garak_run_on_every_arm():
 
 def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # tests/livelab.py installs every tool the screen lists, once, before the live tests.
-    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "scrapling", "garak", "pyrit", "mcp-scan"]
+    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "scrapling", "garak", "pyrit", "mcp-scan",
+                                                                 "invoke-atomic"]
 
 
 AGENT_SCAN = REPO / "agent-scan"
