@@ -10,7 +10,12 @@ Under the chain's lock, where those checks are made again and the head the state
 chain's head, `engagement_closed` is appended: a fact, so every plan
 made before it is stale. It records the head, the purge rows, and the shred status: `complete`, or `partial` with
 the span an `evidence_migrated` entry names, since plaintext written then may survive in copies (map 2.1, question
-14). Then the `closed/<engagement>` marker is written (audit.closed_path), and the rows of PURGES run in order. A
+14). Just ahead of it, in the same write, `notebook_closed` records how many notebook slots close removed once those
+checks held (records.remove_notes), 0 included; a slot that cannot be removed refuses the close with nothing written.
+The slots go before that write, so the chain never names a notebook closed while a note of it is left; the cost is
+that a chain write that fails after the removal leaves the engagement open with its notebook gone, and the next close
+writes `notebook_closed` with slots 0. A note's bytes stay inside the sealed stdout evidence of the call that wrote it, like every prompt, until the store row
+removes it. Then the `closed/<engagement>` marker is written (audit.closed_path), and the rows of PURGES run in order. A
 close cut short after its entry is finished by running it again, which signs nothing and skips the checks a closed
 engagement can no longer pass. The chain is kept, so what was tested stays named after the shred.
 
@@ -491,6 +496,8 @@ def close(
                             "purges": [name for name, _purge_row in PURGES], "unreached": list(UNREACHED),
                             "statement": statement.decode(), "signature": document, "signer": signer}
 
+    lead: list[tuple[str, dict[str, Any]]] = []
+
     def still(locked: list[dict[str, Any]]) -> str | None:
         # Under the chain's write lock: what was checked before the signature holds still, or nothing is written.
         shut = audit.closed_entry(locked)
@@ -507,9 +514,18 @@ def close(
                     f"{head['seq'] if head else None}, and the statement names entry {seen['seq'] if seen else None}; "
                     "run the close again")
         data["shred"] = _shred(locked)
+        # The close is decided. Every notebook slot goes now, while the card and the root it is sealed under still stand,
+        # and `notebook_closed` says how many went, chained just ahead of the entry in the same write. A slot that cannot
+        # be removed refuses the close as the checks above do, with nothing written.
+        try:
+            slots = records.remove_notes(engagement)
+        except records.RecordError as exc:
+            return f"{exc}; close wrote nothing: put that folder right by hand, then run the close again"
+        lead.append((audit.NOTEBOOK_CLOSED, {"slots": slots}))
         return None
 
-    # The chain's signer_pair entry goes ahead of the close when the chain holds none, after `still` holds.
-    entry = audit.append_signed(engagement, audit.CLOSED, data, operator, private_key, public_key, check=still)
+    # The chain's signer_pair entry goes ahead of the close when the chain holds none, after `still` holds, and the
+    # notebook_closed entry `still` puts in `lead` goes after it, just ahead of the close.
+    entry = audit.append_signed(engagement, audit.CLOSED, data, operator, private_key, public_key, check=still, lead=lead)
     _mark(engagement)
     return _purge(engagement, Outcome(entry))

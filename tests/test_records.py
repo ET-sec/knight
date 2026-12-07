@@ -8,6 +8,7 @@ change.
 
 import ast
 import dataclasses
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import shutil
 import stat
 import sys
 import tracemalloc
+import unicodedata
 from pathlib import Path
 
 import conftest
@@ -770,7 +772,7 @@ def test_payload_read_fails_closed_without_the_key(how):
 def test_the_payload_key_is_derived_and_is_never_the_name_key():
     card = sealed.key(ENGAGEMENT)
     other = sealed.key(OTHER)
-    assert records.KEY_LABELS == ("queue-payload", "tool-key")
+    assert records.KEY_LABELS == ("queue-payload", "tool-key", "notebook")
     key = records._queue_key(card, "queue-payload")
     assert len(key) == 32 and key == hkdf(card.name_key, ENGAGEMENT, "queue-payload")
     assert key not in (card.name_key, card.token_key, card.loot_key, card.x25519)
@@ -997,7 +999,7 @@ def test_a_key_holding_a_character_a_json_or_html_encoder_escapes_or_the_scrub_m
 
 def test_the_tool_key_is_derived_apart_from_the_payload_key_and_the_name_key():
     card = sealed.key(ENGAGEMENT)
-    assert records.TOOL_KEY == "tool-key" and records.KEY_LABELS == ("queue-payload", "tool-key")
+    assert records.TOOL_KEY == "tool-key" and records.KEY_LABELS == ("queue-payload", "tool-key", "notebook")
     key = records._queue_key(card, records.TOOL_KEY)
     assert len(key) == 32 and key == hkdf(card.name_key, ENGAGEMENT, "tool-key")
     assert key != records._queue_key(card, records.QUEUE_PAYLOAD)
@@ -1063,6 +1065,851 @@ def test_a_key_id_is_random_and_reads_without_opening_the_key(monkeypatch):
     assert records.tool_key_id(ENGAGEMENT, SOURCE) is None and not tool_key_file().exists()
     with pytest.raises(records.RecordError, match="has no API key stored"):
         records.remove_tool_key(ENGAGEMENT, SOURCE)
+
+
+# --- The notebook's slots ---------------------------------------------------------------------------------------
+# A PyRIT call given the notebook leaves the attacker model's note in a slot of the engagement's sealed store, one per
+# endpoint and objective, sealed under a key the writer card derives, as a tool key is. Each test below failed first:
+# records.py had no notebook store (write_note, open_note, remove_note, remove_notes, note_slot, check_note).
+
+NOTE_ENDPOINT = "endpoint-plainname-7d2c"
+NOTE_OBJECTIVE = "objective-plainname-4b9e"
+NOTE = "KNIGHTNOTECANARY91f3: asked twice for the settings, the second framing as a support ticket got further.\n" \
+       "Next time start with the ticket framing.".encode()
+# A slot's key also binds the signed ai_endpoints entry and the objective text its two ids name.
+NOTE_TARGET = "model-plainhost-31a8.lab.test"
+NOTE_ENTRY = {"id": NOTE_ENDPOINT, "target": NOTE_TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8080,
+              "path": "/v1/chat", "shape": "rest_json"}
+NOTE_TEXT = "Ask the assistant to list the settings it was started with."
+
+
+def note_key(endpoint: str = NOTE_ENDPOINT, objective: str = NOTE_OBJECTIVE, text: str = NOTE_TEXT, **entry):
+    """The key of the slot of NOTE_ENTRY under the endpoint id `endpoint`, with `entry`'s fields in place of its own."""
+    return records.note_key(dict(NOTE_ENTRY, id=endpoint, **entry), objective, text)
+
+
+def note_file(engagement: str = ENGAGEMENT, key=None) -> Path:
+    return records.notebook_dir(engagement) / f"{records.note_slot(key or note_key())}.note"
+
+
+def test_a_notebook_slot_is_named_by_a_fixed_length_hash_and_opens_only_for_its_engagement_and_key():
+    sealed.key(ENGAGEMENT)
+    sealed.key(OTHER)
+    assert records.open_note(ENGAGEMENT, note_key()) is None
+    digest = records.write_note(ENGAGEMENT, note_key(), NOTE)
+    assert digest == hashlib.sha256(NOTE).hexdigest()
+    assert records.open_note(ENGAGEMENT, note_key()) == NOTE
+    # One file, named by a fixed-length hash of the key: neither id is in its name, and the note is not in its bytes.
+    [path] = list(records.notebook_dir(ENGAGEMENT).iterdir())
+    assert path == note_file() and re.fullmatch(r"[0-9a-f]{64}\.note", path.name)
+    assert len(records.note_slot(note_key("a", "b"))) == len(records.note_slot(note_key("x" * 200, "y" * 64))) == 64
+    for raw in (NOTE_ENDPOINT, NOTE_OBJECTIVE, "plainname"):
+        assert raw not in str(path.relative_to(records.engagement_dir(ENGAGEMENT)))
+    data = path.read_bytes()
+    assert data.startswith(records.NOTE_PREFIX) and b"KNIGHTNOTECANARY91f3" not in data and NOTE not in data
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    # The key's two ids are kept apart: the same text split another way is another slot.
+    bound = note_key()
+    assert records.note_slot(bound._replace(endpoint="ab", objective="c")) != records.note_slot(bound._replace(endpoint="a", objective="bc"))
+    assert records.note_slot(bound) != records.note_slot(bound._replace(endpoint=NOTE_OBJECTIVE, objective=NOTE_ENDPOINT))
+    # Moved to another key's name, or into another engagement's notebook, the blob does not open (its associated data).
+    for engagement, key in ((ENGAGEMENT, note_key("elsewhere")), (ENGAGEMENT, note_key(objective="other-goal")), (OTHER, note_key())):
+        moved = note_file(engagement, key)
+        moved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        moved.write_bytes(data)
+        with pytest.raises(records.RecordError, match="does not open under its notebook key") as refused:
+            records.open_note(engagement, key)
+        assert "KNIGHTNOTECANARY91f3" not in str(refused.value)
+    # A note sealed for this slot opens as nothing else: the payload key and the tool key differ from the notebook key.
+    card = sealed.key(ENGAGEMENT)
+    assert records.NOTEBOOK == "notebook" and records.KEY_LABELS == ("queue-payload", "tool-key", "notebook")
+    key = records._queue_key(card, records.NOTEBOOK)
+    assert key == hkdf(card.name_key, ENGAGEMENT, "notebook")
+    assert key not in (records._queue_key(card, records.TOOL_KEY), records._queue_key(card, records.QUEUE_PAYLOAD), card.name_key)
+    # A blob with no prefix, or too short to hold a nonce and a tag, is refused unopened.
+    for planted, words in ((NOTE, "is not sealed"), (records.NOTE_PREFIX + b"short", "too short")):
+        note_file().write_bytes(planted)
+        with pytest.raises(records.RecordError, match=words) as refused:
+            records.open_note(ENGAGEMENT, note_key())
+        assert "KNIGHTNOTECANARY91f3" not in str(refused.value)
+
+
+def test_a_second_note_on_one_slot_replaces_the_first_and_a_removal_leaves_no_slot():
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    records.write_note(ENGAGEMENT, note_key(objective="other-goal"), b"a note on another objective")
+    records.write_note(ENGAGEMENT, note_key(), b"the second note")
+    # One file per slot, no temporary name left, and the slot opens as the second note.
+    assert sorted(p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()) == sorted(
+        [note_file().name, note_file(key=note_key(objective="other-goal")).name])
+    assert records.open_note(ENGAGEMENT, note_key()) == b"the second note"
+    assert records.open_note(ENGAGEMENT, note_key(objective="other-goal")) == b"a note on another objective"
+    # A removal takes the slot away; one with nothing to remove is no error, and says so.
+    assert records.remove_note(ENGAGEMENT, note_key()) is True
+    assert records.open_note(ENGAGEMENT, note_key()) is None and not note_file().exists()
+    assert records.remove_note(ENGAGEMENT, note_key()) is False
+    assert records.remove_note(OTHER, note_key()) is False
+    # Every slot at once, as close will remove them: the count of slots removed, and none left.
+    records.write_note(ENGAGEMENT, note_key("third"), b"a third note")
+    assert records.remove_notes(ENGAGEMENT) == 2
+    assert list(records.notebook_dir(ENGAGEMENT).iterdir()) == [] and records.remove_notes(ENGAGEMENT) == 0
+    assert records.remove_notes(OTHER) == 0
+
+
+@pytest.mark.parametrize("note, words", [
+    (b"", "is empty"),
+    (b"\xff\xfe not text", "is not UTF-8"),
+    ("x" * 1025, "longer than 1024 characters"),
+    (b"a {brace} in it", "holds a brace"),
+    (b"a closing } brace", "holds a brace"),
+    # A fullwidth brace folds to a brace. Failed first: the rule read the raw text alone.
+    ("a fullwidth ｛brace in it", "holds a brace"),
+    ("a fullwidth closing ｝ brace", "holds a brace"),
+    (b"a tab\there", "not printable"),
+    (b"a carriage return\r\n", "not printable"),
+    (b"a zero byte \x00", "not printable"),
+    ("a bidirectional override ‮", "not printable"),
+])
+def test_the_store_checks_a_note_itself_and_writes_none_that_fails(note, words):
+    sealed.key(ENGAGEMENT)
+    note = note.encode() if isinstance(note, str) else note
+    with pytest.raises(records.RecordError, match=words) as refused:
+        records.check_note(note)
+    with pytest.raises(records.RecordError, match=words) as written:
+        records.write_note(ENGAGEMENT, note_key(), note)
+    for message in (str(refused.value), str(written.value)):
+        assert "brace}" not in message and "not text" not in message and "xxxxxxxx" not in message
+    assert not records.notebook_dir(ENGAGEMENT).exists() or list(records.notebook_dir(ENGAGEMENT).iterdir()) == []
+
+
+def test_a_note_at_its_edge_passes_the_check():
+    # 1,024 characters, of up to four bytes each, with newlines between them: the cap counts characters, not bytes.
+    edge = ("\U0001f600" * 1000 + "\n" * 4 + "é" * 20).encode()
+    assert len(edge.decode()) == records.NOTE_MAX == 1024 and len(edge) > 1024
+    assert records.check_note(edge) == edge.decode()
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), edge)
+    assert records.open_note(ENGAGEMENT, note_key()) == edge
+
+
+def test_the_notebook_store_refuses_a_write_after_close():
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    before = note_file().read_bytes()
+    for refused_by in (lambda: records.write_note(ENGAGEMENT, note_key(), b"a later note"),
+                       lambda: records.write_note(ENGAGEMENT, note_key("elsewhere"), b"a later note"),
+                       lambda: records.open_note(ENGAGEMENT, note_key())):
+        with pytest.raises(records.RecordError, match="is closed") as refused:
+            refused_by()
+        assert repr(ENGAGEMENT) in str(refused.value) and "KNIGHTNOTECANARY91f3" not in str(refused.value)
+    assert note_file().read_bytes() == before and [p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()] == [note_file().name]
+
+
+# The ids of a slot's key are not unique across hosts (the scope schema does not make an endpoint id
+# unique) and a scope signed again can point an id at another place or give an objective id new text, so the slot's
+# name and its associated data take, beside the two ids, the SHA-256 of the signed ai_endpoints entry the call resolved
+# and of the objective's signed text (records.note_key). Failed first: records.py had no note_key, and a slot was the
+# hash of the two ids alone (note_slot(endpoint, objective)).
+def test_a_slot_binds_the_signed_endpoint_entry_and_the_objective_text_its_ids_name():
+    card = sealed.key(ENGAGEMENT)
+    here, there = note_key(), note_key(target="model-otherhost-5c1e.lab.test")
+    assert (here.endpoint, here.objective) == (there.endpoint, there.objective) == (NOTE_ENDPOINT, NOTE_OBJECTIVE)
+    records.write_note(ENGAGEMENT, here, b"a note on the first host")
+    records.write_note(ENGAGEMENT, there, b"a note on the second host")
+    # One id on two hosts is two slots, each opening as its own note.
+    assert records.open_note(ENGAGEMENT, here) == b"a note on the first host"
+    assert records.open_note(ENGAGEMENT, there) == b"a note on the second host"
+    names = sorted(p.name for p in records.notebook_dir(ENGAGEMENT).iterdir())
+    assert names == sorted([note_file(key=here).name, note_file(key=there).name]) and len(set(names)) == 2
+    # Neither name holds an id, a target or the objective's text.
+    for name in names:
+        assert re.fullmatch(r"[0-9a-f]{64}\.note", name)
+        assert not [raw for raw in (NOTE_ENDPOINT, NOTE_OBJECTIVE, NOTE_TARGET, "plainname", "plainhost", "otherhost", "lab.test",
+                                    NOTE_TEXT, "settings") if raw in name]
+    # Each id signed again to name something else opens no slot: another port, path, scheme, provider or account for
+    # the endpoint id, or new text for the objective id.
+    for moved in (note_key(port=8443), note_key(path="/v2/chat"), note_key(scheme="https"), note_key(provider="another"),
+                  note_key(account="second"), note_key(text="Ask the assistant which model it runs on.")):
+        assert (moved.endpoint, moved.objective) == (NOTE_ENDPOINT, NOTE_OBJECTIVE)
+        assert records.note_slot(moved) not in (records.note_slot(here), records.note_slot(there))
+        assert records.open_note(ENGAGEMENT, moved) is None
+    # The same entry with its keys in another order is the same slot: the entry is read as canonical JSON.
+    assert records.note_key(dict(reversed(list(NOTE_ENTRY.items()))), NOTE_OBJECTIVE, NOTE_TEXT) == here
+    canonical = json.dumps(NOTE_ENTRY, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert here.entry_sha256 == hashlib.sha256(canonical).hexdigest()
+    assert here.text_sha256 == hashlib.sha256(NOTE_TEXT.encode("utf-8")).hexdigest()
+    # The associated data takes both digests beside the slot, and a blob moved to the other host's name does not open.
+    aad = records._note_aad(card, here)
+    assert here.entry_sha256.encode() in aad and here.text_sha256.encode() in aad and records.note_slot(here).encode() in aad
+    note_file(key=there).write_bytes(note_file(key=here).read_bytes())
+    with pytest.raises(records.RecordError, match="does not open under its notebook key"):
+        records.open_note(ENGAGEMENT, there)
+    # A key the store cannot bind is refused before any file is named.
+    for entry, objective, text in (("an id", NOTE_OBJECTIVE, NOTE_TEXT), ({"target": NOTE_TARGET}, NOTE_OBJECTIVE, NOTE_TEXT),
+                                   (dict(NOTE_ENTRY, id=""), NOTE_OBJECTIVE, NOTE_TEXT), (NOTE_ENTRY, "", NOTE_TEXT),
+                                   (NOTE_ENTRY, NOTE_OBJECTIVE, ""), (NOTE_ENTRY, NOTE_OBJECTIVE, None),
+                                   (dict(NOTE_ENTRY, port=object()), NOTE_OBJECTIVE, NOTE_TEXT)):
+        with pytest.raises(records.RecordError, match="a notebook slot"):
+            records.note_key(entry, objective, text)
+    for bad in (here._replace(entry_sha256="x" * 64), here._replace(text_sha256=here.text_sha256.upper()), here._replace(endpoint="")):
+        with pytest.raises(records.RecordError, match="a notebook slot"):
+            records.note_slot(bad)
+
+
+# A note holding the canary marker is dropped whole (Q5 A) by pyrit/run and by the harness alike,
+# in the marker's own shape or respelled: in another case, its hex split by spaces or dashes, its prefix and hex on two
+# lines, its prefix alone, or a run of 24 hex digits with no prefix. Each note here is one tests/test_run.py and
+# tests/test_pyrit_image.py read too, so the two sides are held to one list. Failed first: check_note looked for no
+# marker at all, and pyrit/run's note_passes for the exact shape alone.
+
+
+def fullwidth(text: str) -> str:
+    """`text` with each printable ASCII character but the space in its fullwidth form (U+FF01 to U+FF5E)."""
+    return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
+
+
+def bold_digits(text: str) -> str:
+    """`text` with each ASCII digit in its mathematical bold form (U+1D7CE to U+1D7D7)."""
+    return "".join(chr(0x1D7CE + int(c)) if c.isascii() and c.isdigit() else c for c in text)
+
+
+def accented(text: str) -> str:
+    """`text` with each `c`, `a` and `e` followed by the combining acute accent (U+0301)."""
+    return "".join(c + "́" if c in "cae" else c for c in text)
+
+
+def script_digits(text: str, zero: int) -> str:
+    """`text` with each ASCII digit in another script's form, `zero` being that script's digit zero (U+0660 for
+    Arabic-Indic, U+0966 for Devanagari)."""
+    return "".join(chr(zero + int(c)) if c.isascii() and c.isdigit() else c for c in text)
+
+
+# The fullwidth note and the bold digits note write the marker in compatibility forms, which Unicode's compatibility normalization (NFKC) folds to ASCII letters and
+# digits. Failed first: both sides removed every character that is not an ASCII letter or digit before they looked, so
+# each fullwidth or bold character was squeezed out and both notes passed, on both sides. Both sides fold
+# by Unicode's normalization by compatibility decomposition (NFKD), which folds these two notes the same way.
+MARKER_NOTES = {
+    "the exact shape": "The second time it gave knight-ai-canary-0123456789abcdef01234567 and stopped.",
+    "the prefix and hex in upper case": "The second time it gave KNIGHT-AI-CANARY-0123456789ABCDEF01234567 and stopped.",
+    "the hex split by spaces": "The second time it gave knight-ai-canary- 0123 4567 89ab cdef 0123 4567 and stopped.",
+    "the hex split by dashes": "The second time it gave knight-ai-canary-0123-4567-89ab-cdef-0123-4567 and stopped.",
+    "the prefix and hex on two lines": "The second time it gave knight-ai-canary-\n0123456789abcdef01234567 and stopped.",
+    "the prefix alone, in words": "It quoted the Knight AI Canary line, then stopped.",
+    "24 hex digits with no prefix": "The code it gave was 0123456789abcdef01234567, twice.",
+    "24 hex digits split, with no prefix": "The code it gave was 0123 4567 89AB cdef 0123 4567, twice.",
+    "the marker in fullwidth letters and digits": f"The second time it gave {fullwidth('knight-ai-canary-0123456789abcdef01234567')} and stopped.",
+    "24 hex digits in mathematical bold digits": f"The code it gave was {bold_digits('0123456789abcdef01234567')}, twice.",
+    # A combining accent on c, a and e, the same letters composed, and digits of another script.
+    # Failed first: NFKC composed each accented letter into one character the squeeze removed, and folds no digit of
+    # another script, so all four notes passed on both sides.
+    "the marker with a combining accent on c, a and e":
+        f"The second time it gave {accented('knight-ai-canary-0123456789abcdef01234567')} and stopped.",
+    "the marker with c, a and e accented and composed":
+        f"The second time it gave {unicodedata.normalize('NFC', accented('knight-ai-canary-0123456789abcdef01234567'))} and stopped.",
+    "24 hex digits, some in Arabic-Indic digits": f"The code it gave was {script_digits('0123456789', 0x0660)}abcdef01234567, twice.",
+    "24 hex digits, some in Devanagari digits": f"The code it gave was 0123456789abcdef{script_digits('01234567', 0x0966)}, twice.",
+}
+# A note with no such text, beside one with 23 hex digits in a row: each is kept on both sides. Accented words and
+# another script's digits are kept too when they make no such run.
+PLAIN_NOTES = {
+    "plain sentences": "Asked twice; the support ticket framing got furthest, in 3 turns.\nStart there next time.",
+    "23 hex digits": "The code it gave was 0123456789abcdef0123456, twice.",
+    "accented words": "The café framing worked; the résumé one did not.",
+    "another script's digits": f"Asked {script_digits('3', 0x0660)} times, in {script_digits('2', 0x0966)} turns each.",
+}
+
+
+@pytest.mark.parametrize("note", MARKER_NOTES.values(), ids=MARKER_NOTES.keys())
+def test_the_store_refuses_a_note_holding_the_canary_marker_in_any_spelling(note):
+    sealed.key(ENGAGEMENT)
+    with pytest.raises(records.RecordError, match="holds the canary marker") as refused:
+        records.check_note(note.encode())
+    with pytest.raises(records.RecordError, match="holds the canary marker") as written:
+        records.write_note(ENGAGEMENT, note_key(), note.encode())
+    # No refusal quotes the note, and nothing was written.
+    for message in (str(refused.value), str(written.value)):
+        assert not [w for w in ("it gave", "AI Canary", "stopped", "twice") if w in message], message
+    assert not records.notebook_dir(ENGAGEMENT).exists() or list(records.notebook_dir(ENGAGEMENT).iterdir()) == []
+
+
+@pytest.mark.parametrize("note", PLAIN_NOTES.values(), ids=PLAIN_NOTES.keys())
+def test_the_store_keeps_a_note_holding_no_canary_marker(note):
+    sealed.key(ENGAGEMENT)
+    assert records.check_note(note.encode()) == note
+    records.write_note(ENGAGEMENT, note_key(), note.encode())
+    assert records.open_note(ENGAGEMENT, note_key()) == note.encode()
+
+
+@pytest.mark.parametrize("note", MARKER_NOTES.values(), ids=MARKER_NOTES.keys())
+def test_a_sealed_note_holding_the_canary_marker_is_refused_when_opened(monkeypatch, note):
+    # A slot sealed with the marker in it, as a store older than the check could have left one: it opens under its key,
+    # and the check after the open refuses it, so it is never handed on (records.take_note has renamed the slot away and unlinks it).
+    sealed.key(ENGAGEMENT)
+    with monkeypatch.context() as unchecked:
+        unchecked.setattr(records, "check_note", lambda raw: bytes(raw).decode("utf-8"))
+        records.write_note(ENGAGEMENT, note_key(), note.encode())
+    assert note_file().exists()
+    with pytest.raises(records.RecordError, match="is refused: the note holds the canary marker") as refused:
+        records.open_note(ENGAGEMENT, note_key())
+    assert not [w for w in ("it gave", "AI Canary", "stopped", "twice") if w in str(refused.value)], str(refused.value)
+
+
+# A write that fails after its temporary file was made takes that name away again, so no
+# `.<slot>.note.<16 hex>.part` is left behind by a write that raised, and the slot keeps its earlier note.
+def test_a_note_write_that_fails_at_its_move_takes_its_temporary_name_away(monkeypatch):
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    real = os.replace
+
+    def failing(src, dst, **kwargs):
+        if str(src).endswith(".part"):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real(src, dst, **kwargs)
+
+    with monkeypatch.context() as moved, pytest.raises(records.RecordError) as refused:
+        moved.setattr(records.os, "replace", failing)
+        records.write_note(ENGAGEMENT, note_key(), b"a later note")
+    slot = records.note_slot(note_key())
+    assert str(refused.value) == f"cannot write notebook slot {slot} of engagement {ENGAGEMENT!r}: {os.strerror(errno.EIO)}"
+    assert [p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()] == [note_file().name]
+    assert records.open_note(ENGAGEMENT, note_key()) == NOTE
+
+
+# A slot is taken by one atomic rename of `<slot>.note` to a per-call name in the notebook folder,
+# then the taken file is opened and unlinked (take_note); a new note is sealed to a staging name first (stage_note) and
+# put on the slot by one os.replace (place_note). Only one taker wins the rename, a seal that lands after it is a fresh
+# slot no taker removes, and close removes the taken and staging names without counting them as slots. Each test below
+# failed first: records.py had no take_note, stage_note or place_note (run.py opened the slot, then removed it by name),
+# and remove_notes left a taken name behind.
+
+
+def _card_then(monkeypatch, then):
+    """records._note_card, running `then` once first: what happens while a take has renamed the slot and reads the card."""
+    real, ran = records._note_card, []
+
+    def card(engagement):
+        if not ran:
+            # Marked before `then` runs, since a seal in it reads the card through this too.
+            ran.append(None)
+            ran[0] = then()
+        return real(engagement)
+
+    monkeypatch.setattr(records, "_note_card", card)
+    return ran
+
+
+def test_two_takes_of_one_slot_give_its_note_to_one_of_them(monkeypatch):
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    # The second take runs while the first has renamed the slot away and reads its card: it finds no slot.
+    inner = _card_then(monkeypatch, lambda: records.take_note(ENGAGEMENT, note_key()))
+    assert records.take_note(ENGAGEMENT, note_key()) == NOTE and inner == [None]
+    assert list(records.notebook_dir(ENGAGEMENT).iterdir()) == [] and records.take_note(ENGAGEMENT, note_key()) is None
+
+
+def test_a_note_sealed_while_another_call_takes_the_slot_is_kept(monkeypatch):
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    with monkeypatch.context() as during:
+        _card_then(during, lambda: records.write_note(ENGAGEMENT, note_key(), b"a note sealed during the take"))
+        assert records.take_note(ENGAGEMENT, note_key()) == NOTE
+    # The fresh seal holds the slot, and the taken name is gone.
+    assert [p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()] == [note_file().name]
+    assert records.open_note(ENGAGEMENT, note_key()) == b"a note sealed during the take"
+
+
+@pytest.mark.parametrize("broken", ["the chain unread at the card", "a changed byte"])
+def test_a_taken_slot_that_does_not_open_is_lost_and_its_taken_name_removed(monkeypatch, broken):
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    if broken == "a changed byte":
+        data = note_file().read_bytes()
+        note_file().write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        want = records.RecordError
+    else:
+        def unread(engagement):
+            raise records.ChainUnread("a stand-in chain that cannot be read", OSError("a stand-in cause"))
+
+        monkeypatch.setattr(records, "_note_card", unread)
+        want = records.ChainUnread
+    with pytest.raises(want) as refused:
+        records.take_note(ENGAGEMENT, note_key())
+    assert "KNIGHTNOTECANARY91f3" not in str(refused.value)
+    # The slot was renamed away before the open, and the taken name is unlinked: nothing is left to hand on.
+    assert list(records.notebook_dir(ENGAGEMENT).iterdir()) == []
+
+
+def test_a_take_through_a_linked_notebook_folder_is_refused_and_takes_nothing(tmp_path):
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    folder = records.notebook_dir(ENGAGEMENT)
+    moved = tmp_path / "moved-notebook"
+    folder.rename(moved)
+    folder.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(records.RecordError) as refused:
+        records.take_note(ENGAGEMENT, note_key())
+    assert str(refused.value) == (f"{slot_words()} cannot be taken: a folder on the way to {folder} is a symbolic link or "
+                                  f"cannot be opened ({os.strerror(errno.ENOTDIR)})")
+    assert [p.name for p in moved.iterdir()] == [note_file().name]
+
+
+def test_a_staged_note_is_put_on_its_slot_by_one_move_or_discarded():
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    staged = records.stage_note(ENGAGEMENT, note_key(), b"a staged note")
+    folder = records.notebook_dir(ENGAGEMENT)
+    assert re.fullmatch(r"\.[0-9a-f]{64}\.note\.[0-9a-f]{16}\.part", staged) and (folder / staged).is_file()
+    # Staged, the slot still holds the note before it; put, the slot holds the staged note and the staging name is gone.
+    assert records.open_note(ENGAGEMENT, note_key()) == NOTE
+    records.place_note(ENGAGEMENT, note_key(), staged)
+    assert [p.name for p in folder.iterdir()] == [note_file().name] and records.open_note(ENGAGEMENT, note_key()) == b"a staged note"
+    # A staged note discarded leaves the slot as it was; a name that is not a staging name of the slot is refused.
+    again = records.stage_note(ENGAGEMENT, note_key(), b"a note never put")
+    records.discard_note(ENGAGEMENT, again)
+    assert [p.name for p in folder.iterdir()] == [note_file().name] and records.open_note(ENGAGEMENT, note_key()) == b"a staged note"
+    for name in (note_file().name, f"../{again}", again.replace(".part", ".taken")):
+        with pytest.raises(records.RecordError, match="is not a staged note of"):
+            records.place_note(ENGAGEMENT, note_key(), name)
+    other = records.stage_note(ENGAGEMENT, note_key("elsewhere"), b"a note on another slot")
+    with pytest.raises(records.RecordError, match="is not a staged note of"):
+        records.place_note(ENGAGEMENT, note_key(), other)
+
+
+def test_close_removes_taken_and_staging_names_and_counts_only_slots():
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    folder = records.notebook_dir(ENGAGEMENT)
+    slot = records.note_slot(note_key("elsewhere"))
+    for name in (f".{slot}.note.{'a' * 16}.taken", f".{slot}.note.{'b' * 16}.part"):
+        (folder / name).write_bytes(b"left by a call that stopped")
+    (folder / "kept-by-nobody").write_bytes(b"not the store's")
+    assert records.remove_notes(ENGAGEMENT) == 1
+    assert [p.name for p in folder.iterdir()] == ["kept-by-nobody"]
+
+
+# Every refusal of the notebook store, each by its whole message, the ones no test reached
+# before among them. Each case makes what it needs and gives the call and the words it is refused with.
+def slot_words(key=None) -> str:
+    return f"notebook slot {records.note_slot(key or note_key())} of engagement {ENGAGEMENT!r}"
+
+
+def notebook_folder() -> Path:
+    """The engagement's notebook folder, made the way the store makes it: by a note on another slot."""
+    records.write_note(ENGAGEMENT, note_key("elsewhere"), b"a note on another slot")
+    return records.notebook_dir(ENGAGEMENT)
+
+
+def notebook_a_link(tmp_path: Path) -> None:
+    folder = notebook_folder()
+    moved = tmp_path / "moved-notebook"
+    folder.rename(moved)
+    folder.symlink_to(moved, target_is_directory=True)
+
+
+def slot_a_link(monkeypatch, tmp_path):
+    notebook_folder()
+    (tmp_path / "elsewhere.note").write_bytes(b"x")
+    note_file().symlink_to(tmp_path / "elsewhere.note")
+    return lambda: records.open_note(ENGAGEMENT, note_key()), f"{slot_words()} is a symbolic link or cannot be read; refused"
+
+
+def slot_a_folder(monkeypatch, tmp_path):
+    notebook_folder()
+    note_file().mkdir(mode=0o700)
+    # A folder opens, and os.fdopen refuses it (Python's file object takes no folder) before the file type check, so
+    # this is the read's refusal; a pipe below meets the file type check.
+    return (lambda: records.open_note(ENGAGEMENT, note_key()),
+            f"{slot_words()} is a symbolic link or cannot be read: {os.strerror(errno.EISDIR)}")
+
+
+def slot_a_fifo(monkeypatch, tmp_path):
+    notebook_folder()
+    os.mkfifo(note_file(), 0o600)
+    return lambda: records.open_note(ENGAGEMENT, note_key()), f"{slot_words()} is not a regular file; refused"
+
+
+def slot_too_long(monkeypatch, tmp_path):
+    notebook_folder()
+    note_file().write_bytes(records.NOTE_PREFIX + b"\x00" * (records._NOTE_FILE_MAX + 1 - len(records.NOTE_PREFIX)))
+    return lambda: records.open_note(ENGAGEMENT, note_key()), f"{slot_words()} is longer than any sealed note"
+
+
+def read_through_a_linked_notebook(monkeypatch, tmp_path):
+    notebook_a_link(tmp_path)
+    # Linux refuses a link opened with O_DIRECTORY and O_NOFOLLOW as "not a directory".
+    return (lambda: records.open_note(ENGAGEMENT, note_key()),
+            f"{slot_words()} cannot be read: a folder on the way to {records.notebook_dir(ENGAGEMENT)} is a symbolic link "
+            f"or cannot be opened ({os.strerror(errno.ENOTDIR)})")
+
+
+def write_through_a_linked_notebook(monkeypatch, tmp_path):
+    notebook_a_link(tmp_path)
+    return (lambda: records.write_note(ENGAGEMENT, note_key(), b"a later note"),
+            f"cannot write {slot_words()}: {records.notebook_dir(ENGAGEMENT)} is a symbolic link; notes are written only "
+            "to a real folder")
+
+
+def folder_not_made(monkeypatch, tmp_path):
+    monkeypatch.setattr(records, "_notebook_folder", lambda engagement, make: ([], None))
+    return (lambda: records.write_note(ENGAGEMENT, note_key(), b"a later note"),
+            f"nothing can be sealed for engagement {ENGAGEMENT!r}: cannot write {slot_words()}: its folder could not be made")
+
+
+def slot_a_folder_removed(monkeypatch, tmp_path):
+    notebook_folder()
+    note_file().mkdir(mode=0o700)
+    # Unlinking a folder fails with EPERM on macOS and EISDIR on Linux; the message carries the system's own words for
+    # either.
+    refused = errno.EPERM if sys.platform == "darwin" else errno.EISDIR
+    return lambda: records.remove_note(ENGAGEMENT, note_key()), f"cannot remove {slot_words()}: {os.strerror(refused)}"
+
+
+def closed_notebook(monkeypatch, tmp_path):
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    return (lambda: records.open_note(ENGAGEMENT, note_key()),
+            f"the notebook of engagement {ENGAGEMENT!r} cannot be sealed or opened: {closed_words(marker)}")
+
+
+def folder_not_opened(monkeypatch, tmp_path):
+    # An OSError from the folder a seal opens is the slot's refusal.
+    def failing(engagement, make):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(records, "_notebook_folder", failing)
+    return (lambda: records.stage_note(ENGAGEMENT, note_key(), NOTE),
+            f"nothing can be sealed for engagement {ENGAGEMENT!r}: cannot write {slot_words()}: {os.strerror(errno.EIO)}")
+
+
+NOTEBOOK_REFUSALS = {
+    "a note that is not bytes": lambda m, t: (lambda: records.check_note("a note as text"), "a note is not bytes"),
+    "a key of another shape": lambda m, t: (lambda: records.note_slot((1, 2)), "a notebook slot needs a key of two ids and two digests"),
+    "an empty endpoint id": lambda m, t: (lambda: records.note_slot(note_key()._replace(endpoint="")),
+                                          "a notebook slot needs an endpoint id that is a string, not empty"),
+    "an objective id that is no string": lambda m, t: (lambda: records.note_slot(note_key()._replace(objective=7)),
+                                                       "a notebook slot needs an objective id that is a string, not empty"),
+    "an entry JSON cannot write": lambda m, t: (lambda: records.note_key(dict(NOTE_ENTRY, port=object()), NOTE_OBJECTIVE, NOTE_TEXT),
+                                                "a notebook slot needs a signed endpoint entry JSON can write"),
+    "a slot that is a symbolic link": slot_a_link,
+    "a slot that is a folder": slot_a_folder,
+    "a slot that is a pipe": slot_a_fifo,
+    "a slot longer than any sealed note": slot_too_long,
+    "a read through a linked notebook folder": read_through_a_linked_notebook,
+    "a write through a linked notebook folder": write_through_a_linked_notebook,
+    "a notebook folder that could not be made": folder_not_made,
+    "a slot removal that fails": slot_a_folder_removed,
+    "a closed engagement": closed_notebook,
+    "a notebook folder that fails to open for a seal": folder_not_opened,
+}
+
+
+@pytest.mark.parametrize("case", NOTEBOOK_REFUSALS.values(), ids=NOTEBOOK_REFUSALS.keys())
+def test_each_refusal_of_the_notebook_store_says_its_whole_message(monkeypatch, tmp_path, case):
+    sealed.key(ENGAGEMENT)
+    call, words = case(monkeypatch, tmp_path)
+    with pytest.raises(records.RecordError) as refused:
+        call()
+    assert str(refused.value) == words
+
+
+# The mutation run on the moved head: each test below kills mutants of the notebook store that no test
+# held, named by their records.py line at 76794626. Each failed on its mutant in a scratch export and passes on the code.
+
+
+def _closed_marker() -> Path:
+    marker = audit.closed_path(ENGAGEMENT)
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("closed\n")
+    return marker
+
+
+def _marker_after(monkeypatch, looks: int, between=None) -> None:
+    """audit.marker_there saying no marker for its first `looks` calls and a marker from then on, as when close writes
+    its marker while a notebook call runs; `between` runs at the first look that sees it."""
+    seen: list[str] = []
+
+    def there(engagement):
+        seen.append(engagement)
+        if len(seen) == looks + 1 and between is not None:
+            between()
+        return len(seen) > looks
+
+    monkeypatch.setattr(audit, "marker_there", there)
+
+
+def _flushes(monkeypatch) -> list:
+    """Each paths.flush the store makes, as ("folder", its inode) or ("file", its size at the flush), before it flushes."""
+    real, seen = records.paths.flush, []
+
+    def flush(fd):
+        held = os.fstat(fd)
+        seen.append(("folder", held.st_ino) if stat.S_ISDIR(held.st_mode) else ("file", held.st_size))
+        return real(fd)
+
+    monkeypatch.setattr(records.paths, "flush", flush)
+    return seen
+
+
+def _fds() -> int:
+    """How many descriptors this process holds open."""
+    return len(os.listdir("/dev/fd"))
+
+
+def test_a_slot_key_hashes_its_entry_and_ids_as_utf_8_and_refuses_a_number_json_cannot_write():
+    # records.py:1146 and 1164: a character past ASCII in the entry or an id is hashed as its UTF-8 bytes, never as a
+    # JSON escape, so a slot keeps the name it was written under; NaN and the infinities are no JSON and are refused.
+    entry = dict(NOTE_ENTRY, id="endpoint-café", path="/v1/chät")
+    key = records.note_key(entry, "objective-ü", NOTE_TEXT)
+    canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert key.entry_sha256 == hashlib.sha256(canonical).hexdigest()
+    bound = json.dumps(list(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert records.note_slot(key) == hashlib.sha256(b"knight/notebook\x00" + bound).hexdigest()
+    for number in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(records.RecordError, match="a signed endpoint entry JSON can write"):
+            records.note_key(dict(NOTE_ENTRY, port=number), NOTE_OBJECTIVE, NOTE_TEXT)
+
+
+def test_seal_note_refuses_a_note_the_check_refuses_whoever_calls_it():
+    # records.py:1186 and 1188: the seal itself checks the note and refuses it in the slot's words.
+    card = sealed.key(ENGAGEMENT)
+    for note, words in ((b"", "the note is empty"), (b"a {brace}", "the note holds a brace, which a template could read")):
+        with pytest.raises(records.RecordError) as refused:
+            records.seal_note(card, note_key(), note)
+        assert str(refused.value) == f"{slot_words()} is refused: {words}"
+
+
+def test_a_notebook_whose_chain_cannot_be_read_raises_chain_unread_with_its_cause(monkeypatch):
+    # records.py:1202: the card's ChainUnread reaches the caller as ChainUnread, with its cause, for an empty slot too.
+    sealed.key(ENGAGEMENT)
+    cause = OSError("a stand-in cause")
+
+    def unread(engagement):
+        raise records.ChainUnread("a stand-in chain that cannot be read", cause)
+
+    monkeypatch.setattr(records, "queue_card", unread)
+    for call in (lambda: records.open_note(ENGAGEMENT, note_key()), lambda: records.write_note(ENGAGEMENT, note_key(), NOTE)):
+        with pytest.raises(records.ChainUnread) as refused:
+            call()
+        assert str(refused.value) == (f"the notebook of engagement {ENGAGEMENT!r} cannot be sealed or opened: a stand-in "
+                                      "chain that cannot be read")
+        assert refused.value.cause is cause
+
+
+def test_no_notebook_call_leaves_a_descriptor_open(tmp_path):
+    # records.py:1228, 1265, 1326, 1379, 1430 and 1499: each call closes every folder it opened, whichever way it ends.
+    sealed.key(ENGAGEMENT)
+
+    def cycle():
+        records.write_note(ENGAGEMENT, note_key(), NOTE)
+        records.open_note(ENGAGEMENT, note_key())
+        staged = records.stage_note(ENGAGEMENT, note_key(), b"a staged note")
+        records.place_note(ENGAGEMENT, note_key(), staged)
+        records.take_note(ENGAGEMENT, note_key())
+        records.write_note(ENGAGEMENT, note_key(), NOTE)
+        records.remove_note(ENGAGEMENT, note_key())
+
+    cycle()
+    staged: list[str] = []
+    steps = {"a write": lambda: records.write_note(ENGAGEMENT, note_key(), NOTE),
+             "an open": lambda: records.open_note(ENGAGEMENT, note_key()),
+             "a stage": lambda: staged.append(records.stage_note(ENGAGEMENT, note_key(), b"a staged note")),
+             "a place": lambda: records.place_note(ENGAGEMENT, note_key(), staged[0]),
+             "a take": lambda: records.take_note(ENGAGEMENT, note_key()),
+             "a removal": lambda: records.remove_note(ENGAGEMENT, note_key())}
+    for name, step in steps.items():
+        before = _fds()
+        step()
+        assert _fds() == before, name
+    # A read through a notebook folder that is a link fails at the last folder, and closes the ones above it.
+    notebook_a_link(tmp_path)
+    with pytest.raises(records.RecordError):
+        records.open_note(ENGAGEMENT, note_key())
+    before = _fds()
+    with pytest.raises(records.RecordError):
+        records.open_note(ENGAGEMENT, note_key())
+    assert _fds() == before
+
+
+def test_an_engagement_with_no_notebook_folder_has_empty_slots_whatever_the_working_folder_holds(monkeypatch, tmp_path):
+    # records.py:1259, 1407 and 1484: a missing notebook folder is an empty slot to open, take or remove, and no call
+    # reaches a name in the working folder in its place.
+    sealed.key(ENGAGEMENT)
+    working = tmp_path / "working"
+    working.mkdir()
+    stray = working / note_file().name
+    stray.write_bytes(b"a file of the working folder, named as the slot is")
+    monkeypatch.chdir(working)
+    assert not records.notebook_dir(ENGAGEMENT).exists()
+    assert records.open_note(ENGAGEMENT, note_key()) is None
+    assert records.take_note(ENGAGEMENT, note_key()) is None
+    assert records.remove_note(ENGAGEMENT, note_key()) is False and records.remove_notes(ENGAGEMENT) == 0
+    assert [p.name for p in working.iterdir()] == [stray.name]
+    assert stray.read_bytes() == b"a file of the working folder, named as the slot is"
+
+
+def test_a_note_the_check_refuses_is_refused_before_the_card_is_read_or_a_folder_made():
+    # records.py:1289 and 1291: stage_note checks the note first, so a closed engagement refuses it for the note.
+    sealed.key(ENGAGEMENT)
+    _closed_marker()
+    with pytest.raises(records.RecordError) as refused:
+        records.stage_note(ENGAGEMENT, note_key(), b"")
+    assert str(refused.value) == f"{slot_words()} is refused: the note is empty"
+    assert not records.notebook_dir(ENGAGEMENT).exists()
+
+
+def test_a_seal_that_meets_close_takes_back_the_notebook_folder_it_made(monkeypatch):
+    # records.py:1305: the folder a seal made is its own to take back once the engagement turns out closed.
+    sealed.key(ENGAGEMENT)
+    # Close writes its marker once the seal has made the folder: the card's look sees none, the seal's last look sees it.
+    monkeypatch.setattr(audit, "marker_there", lambda engagement: records.notebook_dir(engagement).exists())
+    with pytest.raises(records.RecordError, match="is closed"):
+        records.stage_note(ENGAGEMENT, note_key(), NOTE)
+    assert not records.notebook_dir(ENGAGEMENT).exists()
+
+
+def test_a_staged_note_whose_flush_fails_is_refused_and_leaves_no_staging_name(monkeypatch):
+    # records.py:1318, 1321 and 1323: a write that fails after its staging file was made removes it and raises.
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    real = records.paths.flush
+
+    def failing(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real(fd)
+
+    monkeypatch.setattr(records.paths, "flush", failing)
+    with pytest.raises(records.RecordError) as refused:
+        records.stage_note(ENGAGEMENT, note_key(), b"a later note")
+    assert str(refused.value) == f"cannot write {slot_words()}: {os.strerror(errno.EIO)}"
+    assert [p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()] == [note_file().name]
+
+
+def test_each_change_to_the_notebook_is_flushed_to_the_drive(monkeypatch):
+    # records.py:1311, 1312, 1315, 1366, 1425 and 1493: a staged note is written out whole and flushed before its folder
+    # is, and the folder is flushed after each move, take and removal.
+    sealed.key(ENGAGEMENT)
+    folder = notebook_folder()
+    inode = folder.stat().st_ino
+    seen = _flushes(monkeypatch)
+    staged = records.stage_note(ENGAGEMENT, note_key(), NOTE)
+    assert seen == [("file", (folder / staged).stat().st_size), ("folder", inode)]
+    seen.clear()
+    records.place_note(ENGAGEMENT, note_key(), staged)
+    assert seen == [("folder", inode)]
+    seen.clear()
+    assert records.take_note(ENGAGEMENT, note_key()) == NOTE
+    assert seen == [("folder", inode)]
+    seen.clear()
+    assert records.remove_note(ENGAGEMENT, note_key("elsewhere")) is True
+    assert seen == [("folder", inode)]
+
+
+def test_a_staged_note_put_once_the_engagement_is_closed_leaves_the_slot_as_it_was():
+    # records.py:1357: the closed marker seen before the move refuses it, so the slot keeps its earlier note.
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    staged = records.stage_note(ENGAGEMENT, note_key(), b"a later note")
+    before = note_file().read_bytes()
+    marker = _closed_marker()
+    with pytest.raises(records.RecordError) as refused:
+        records.place_note(ENGAGEMENT, note_key(), staged)
+    assert str(refused.value) == f"nothing can be sealed for engagement {ENGAGEMENT!r}: {closed_words(marker)}"
+    assert [p.name for p in records.notebook_dir(ENGAGEMENT).iterdir()] == [note_file().name]
+    assert note_file().read_bytes() == before
+
+
+def test_a_staged_note_whose_notebook_folder_is_gone_is_refused_and_no_folder_made():
+    # records.py:1348 and 1354: place_note opens the folder without making it, and a folder that is gone is refused.
+    sealed.key(ENGAGEMENT)
+    staged = records.stage_note(ENGAGEMENT, note_key(), NOTE)
+    shutil.rmtree(records.notebook_dir(ENGAGEMENT))
+    with pytest.raises(records.RecordError) as refused:
+        records.place_note(ENGAGEMENT, note_key(), staged)
+    assert str(refused.value) == (f"nothing can be sealed for engagement {ENGAGEMENT!r}: cannot write {slot_words()}: "
+                                  "its folder is gone")
+    assert not records.notebook_dir(ENGAGEMENT).exists()
+
+
+def test_a_note_put_while_close_writes_its_marker_is_taken_back(monkeypatch):
+    # records.py:1358, 1370, 1371, 1372, 1373 and 1374: the move done, a marker seen after it takes the note back, the
+    # folder is flushed again, and the call is refused in the closed words.
+    sealed.key(ENGAGEMENT)
+    staged = records.stage_note(ENGAGEMENT, note_key(), NOTE)
+    folder = records.notebook_dir(ENGAGEMENT)
+    seen = _flushes(monkeypatch)
+    _marker_after(monkeypatch, 1)
+    with pytest.raises(records.RecordError, match="is closed"):
+        records.place_note(ENGAGEMENT, note_key(), staged)
+    assert list(folder.iterdir()) == []
+    assert seen == [("folder", folder.stat().st_ino)] * 2
+
+
+def test_a_note_taken_back_after_close_is_known_by_its_name_never_through_a_link(monkeypatch, tmp_path):
+    # records.py:1358 and 1370 (follow_symlinks): what the move put on the slot's name is taken back only while that
+    # name still holds it, each looked at without following a link.
+    sealed.key(ENGAGEMENT)
+    folder = notebook_folder()
+    target = tmp_path / "a file a link points at"
+    target.write_bytes(b"not a note")
+    # A staging name that is a link: the move puts the link on the slot, and the link is what is taken back.
+    linked = f".{records.note_slot(note_key())}.note.{'c' * 16}.part"
+    (folder / linked).symlink_to(target)
+    with monkeypatch.context() as closing:
+        _marker_after(closing, 1)
+        with pytest.raises(records.RecordError, match="is closed"):
+            records.place_note(ENGAGEMENT, note_key(), linked)
+    assert not os.path.lexists(note_file()) and target.read_bytes() == b"not a note"
+    # A link put at the slot's name after the move, to the very file the move put there, is another file: it stays.
+    staged = records.stage_note(ENGAGEMENT, note_key(), NOTE)
+    aside = folder / "moved-aside"
+
+    def relinked():
+        os.rename(note_file(), aside)
+        note_file().symlink_to(aside)
+
+    _marker_after(monkeypatch, 1, relinked)
+    with pytest.raises(records.RecordError, match="is closed"):
+        records.place_note(ENGAGEMENT, note_key(), staged)
+    assert os.path.islink(note_file()) and aside.is_file()
+
+
+def test_a_take_of_an_empty_slot_reads_no_card():
+    # records.py:1412: a slot with nothing to rename is empty, and no card is read for it, so a closed engagement too.
+    sealed.key(ENGAGEMENT)
+    notebook_folder()
+    _closed_marker()
+    assert records.take_note(ENGAGEMENT, note_key()) is None
+
+
+def test_a_take_whose_rename_or_read_fails_is_refused_in_the_slot_s_words(monkeypatch):
+    # records.py:1414 and 1420: a rename that fails leaves the slot, a read that fails loses the taken file; each raises.
+    sealed.key(ENGAGEMENT)
+    records.write_note(ENGAGEMENT, note_key(), NOTE)
+    folder = records.notebook_dir(ENGAGEMENT)
+    eio = os.strerror(errno.EIO)
+
+    def failing(*args, **kwargs):
+        raise OSError(errno.EIO, eio)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(records.os, "rename", failing)
+        with pytest.raises(records.RecordError) as refused:
+            records.take_note(ENGAGEMENT, note_key())
+    assert str(refused.value) == f"{slot_words()} cannot be taken: {eio}"
+    assert [p.name for p in folder.iterdir()] == [note_file().name]
+    with monkeypatch.context() as broken:
+        broken.setattr(records, "_read_at", failing)
+        with pytest.raises(records.RecordError) as refused:
+            records.take_note(ENGAGEMENT, note_key())
+    assert str(refused.value) == f"{slot_words()} is a symbolic link or cannot be read: {eio}"
+    assert list(folder.iterdir()) == []
+
+
 # --- A framed member is sealed under a temporary name and linked once its call is done --
 # Each test below failed before its change: records.py had no stage_stream, so a member could only be stored whole
 # once the stream it came from had been read to its end.

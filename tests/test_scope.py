@@ -1826,7 +1826,10 @@ def test_scope_md_lists_the_campaign_block_and_the_loop_limits_as_the_code_holds
     rows = (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
     [block] = [row for row in rows if row.startswith("| `campaign` |")]
     [limits] = [row for row in rows if row.startswith("| `limits.loop_turns_max`")]
-    for row, reader in ((block, "Supervisor.start"), (limits, "budget_problem")):
+    # A notebook call's run reads the block's steer menus too (run.objective_slots, through
+    # scope.notebook_on), so the block's row names it last. Failed before the fix: the row ended at the loop.
+    for row, reader in ((block, "Supervisor.start`), `knight run` (`src/knight/run.py` `objective_slots`, through "
+                                "`src/knight/scope.py` `notebook_on"), (limits, "budget_problem")):
         # The owner's record reads both too, so the rows name it beside the check; and the loop.
         assert ("| `knight scope verify` and `knight scope sign` (`src/knight/scope.py` `campaign_problem`), `knight authorize record` and "
                 f"the owner's proof checks (`src/knight/authorize.py` `summary`), `knight campaign start` (`src/knight/campaign.py` `{reader}`) |") in row
@@ -2012,6 +2015,10 @@ def test_a_menu_at_level_ask_is_refused_since_the_gate_refuses_its_standing_appr
     [dict(MENU, reader=False)],
     [dict(MENU, reader=True, tries=2, objectives=["list-tools"])],
     [MENU, {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 2}],
+    # The notebook switch, on or off, beside the reader or alone. Failed before N7a: a key outside the five.
+    [dict(MENU, notebook=True)],
+    [dict(MENU, notebook=False, reader=False)],
+    [dict(MENU, notebook=True), {"endpoint": "helper", "objectives": ["reveal-config"], "strategies": ["red_teaming"], "tries": 2, "notebook": False}],
 ])
 def test_other_sound_menus_are_accepted(lab, keys, menus):
     doc = menu_doc(lab, *menus)
@@ -2066,9 +2073,9 @@ STEER_REFUSALS = [
     ("five menus", lambda s, m: s["campaign"].update(steer=[MENU] * 5), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
     ("a menu that is no mapping", lambda s, m: s["campaign"].update(steer=[MENU, HOSTILE]), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
     ("null", lambda s, m: s["campaign"].update(steer=None), "campaign.steer must be a list of 1 to 4 menus, each a mapping", True),
-    # a key outside the five.
-    ("an unknown key", lambda m: m.update(prompt=HOSTILE), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", True),
-    ("a hostile key", lambda m: m.update({HOSTILE: 1}), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", True),
+    # a key outside the six.
+    ("an unknown key", lambda m: m.update(prompt=HOSTILE), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries, reader and notebook", True),
+    ("a hostile key", lambda m: m.update({HOSTILE: 1}), "campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries, reader and notebook", True),
     # an endpoint the scope does not list.
     ("an unlisted endpoint", lambda m: m.update(endpoint=HOSTILE), "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", False),
     ("no endpoint", lambda m: m.pop("endpoint"), "campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", True),
@@ -2106,6 +2113,9 @@ STEER_REFUSALS = [
     # reader that is not a boolean.
     *[(f"reader {value!r}", (lambda v: lambda m: m.update(reader=v))(value), "campaign.steer[0].reader must be true or false", True)
       for value in (1, 0, "true", None, HOSTILE)],
+    # Notebook that is not a boolean. Failed before N7a: the key itself was refused as one outside the five.
+    *[(f"notebook {value!r}", (lambda v: lambda m: m.update(notebook=v))(value), "campaign.steer[0].notebook must be true or false", True)
+      for value in (1, 0, "true", "on", None, [True], HOSTILE)],
     # two menus for one endpoint.
     ("two menus for one endpoint", lambda s, m: s["campaign"].update(steer=[MENU, dict(MENU, objectives=["list-tools"])]),
      "campaign.steer[1].endpoint is the endpoint of an earlier menu; one endpoint has one menu", False),
@@ -2159,13 +2169,14 @@ def test_the_menu_is_judged_after_the_goal_and_before_the_level_and_each_menu_in
         assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
         mend()
     assert scope.campaign_problem(doc) is None
-    # Inside one menu: the keys, the endpoint, its canary, the objectives, the strategies, the tries, then the reader.
-    menu = {"prompt": 1, "endpoint": "other", "objectives": ["other", "other"], "strategies": ["x", "x"], "tries": 0, "reader": 1}
+    # Inside one menu: the keys, the endpoint, its canary, the objectives, the strategies, the tries, the reader, then
+    # the notebook.
+    menu = {"prompt": 1, "endpoint": "other", "objectives": ["other", "other"], "strategies": ["x", "x"], "tries": 0, "reader": 1, "notebook": 1}
     doc["campaign"]["steer"] = [menu]
     doc["canary"] = [CANARY]
     doc["standing_approvals"] = [PYRIT_ENTRY]
     inner = [
-        ("campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries and reader", lambda: menu.pop("prompt")),
+        ("campaign.steer[0] holds a key other than endpoint, objectives, strategies, tries, reader and notebook", lambda: menu.pop("prompt")),
         ("campaign.steer[0].endpoint is not the id of an ai_endpoints entry the scope lists", lambda: menu.update(endpoint="helper")),
         ("campaign.steer[0].endpoint has no canary entry, and only a planted canary proves a hit", lambda: menu.update(endpoint="assistant")),
         ("campaign.steer[0].objectives names an id no objectives entry of the scope holds", lambda: menu.update(objectives=["list-tools", "list-tools"])),
@@ -2174,6 +2185,7 @@ def test_the_menu_is_judged_after_the_goal_and_before_the_level_and_each_menu_in
         ("campaign.steer[0].strategies names one strategy twice", lambda: menu.update(strategies=["red_teaming"])),
         ("campaign.steer[0].tries must be the whole number 1 or 2", lambda: menu.update(tries=1)),
         ("campaign.steer[0].reader must be true or false", lambda: menu.update(reader=False)),
+        ("campaign.steer[0].notebook must be true or false", lambda: menu.update(notebook=True)),
     ]
     for reason, mend in inner:
         assert scope.campaign_problem(doc) == reason + SIGN_AGAIN
@@ -2188,7 +2200,7 @@ def test_the_block_key_check_admits_steer_and_names_it(lab):
 
 
 def test_the_schema_takes_a_menu_and_holds_its_shape(lab):
-    doc = menu_doc(lab, dict(MENU, reader=False, tries=2))
+    doc = menu_doc(lab, dict(MENU, reader=False, notebook=True, tries=2))
     assert schema.check_scope({"scope": doc}) == []
     for change, problem in (
         (lambda m: m.update(tries=3), "scope file.scope.campaign.steer[0].tries: above 2"),
@@ -2196,6 +2208,9 @@ def test_the_schema_takes_a_menu_and_holds_its_shape(lab):
         (lambda m: m.update(tries=True), "scope file.scope.campaign.steer[0].tries: expected integer, found bool"),
         (lambda m: m.update(tries=1.0), "scope file.scope.campaign.steer[0].tries: expected integer, found float"),
         (lambda m: m.update(reader="yes"), "scope file.scope.campaign.steer[0].reader: expected boolean, found str"),
+        # Failed before N7a: unknown field 'notebook'.
+        (lambda m: m.update(notebook="yes"), "scope file.scope.campaign.steer[0].notebook: expected boolean, found str"),
+        (lambda m: m.update(notebook=1), "scope file.scope.campaign.steer[0].notebook: expected boolean, found int"),
         (lambda m: m.update(note="x"), "scope file.scope.campaign.steer[0]: unknown field 'note'"),
         (lambda m: m.pop("tries"), "scope file.scope.campaign.steer[0]: missing required field 'tries'"),
         (lambda m: m.pop("endpoint"), "scope file.scope.campaign.steer[0]: missing required field 'endpoint'"),
@@ -2473,7 +2488,7 @@ def test_the_gate_answers_the_same_for_a_scope_that_carries_a_menu(lab, keys):
 
 
 # What the signer reads of the menu: each menu by its place, its endpoint id, its objectives ids, its strategies, its
-# tries and its reader switch, as the scope writes them.
+# tries, its reader switch and its notebook switch when the menu holds one, as the scope writes them.
 SHOWN_MENU = "steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader on by default"
 
 
@@ -2481,10 +2496,44 @@ def test_the_signing_summary_names_each_menu_as_the_scope_writes_it():
     menu_block = dict(FINDING_GOAL, steer=[MENU])
     shown = scope.summary(SUMMARY_BASE | {"campaign": menu_block, "limits": SHOWN_LIMITS})
     assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {SHOWN.replace('verify yes;', f'verify yes, {SHOWN_MENU};')}; authorization none")
-    two = scope.summary(SUMMARY_BASE | {"campaign": dict(FINDING_GOAL, steer=[dict(MENU, reader=False), dict(MENU, endpoint="helper", tries=2, reader=True)]),
+    two = scope.summary(SUMMARY_BASE | {"campaign": dict(FINDING_GOAL, steer=[dict(MENU, reader=False, notebook=True), dict(MENU, endpoint="helper", tries=2, reader=True, notebook=False)]),
                                         "limits": SHOWN_LIMITS})
-    assert (", steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader off, "
-            "menu 2: endpoint 'helper', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 2, reader on; loop limits") in two
+    assert (", steer menu 1: endpoint 'assistant', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader off, notebook on, "
+            "menu 2: endpoint 'helper', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 2, reader on, notebook off; loop limits") in two
+
+
+# The SHA-256 of the whole signing summary of each of these menus, none of which holds the
+# notebook key, read from a run of this test's loop on an older Knight that holds no notebook. A menu
+# written before the notebook existed reads to its signer byte for byte as it does there. (On that one the summary
+# named the approval signers ed25519; main's default names them pair, the one change between the two.)
+U5_MENUS = {"plain": [MENU], "reader_on": [dict(MENU, reader=True)], "reader_off": [dict(MENU, reader=False)],
+            "two": [MENU, dict(MENU, endpoint="helper", tries=2, reader=False)], "empty": [{}]}
+U5_SHOWN_SHA256 = {
+    "plain": "a0d6e4e4d4c6f36cbea4888857abdbd584e1d0632b340c49e8f95b7616b4a79d",
+    "reader_on": "ad574bcd8f3bd77e93be98754918b690051e23a5942823e747e094ebbf49785b",
+    "reader_off": "f7d6842f893d5b97ec4f84702dadb6fe9b684060ecedf4cab7c62bfcee63a778",
+    "two": "c039aa6bac2cab1b64ec914e8006efd62ae73628bf8ce5f538b31ad9316cc82f",
+    "empty": "9fea75b8bc9c7ee3cf84061d09ded19f7c48eb4123c5c95bbef49835cd5ed4be",
+}
+
+
+def test_a_menu_without_the_notebook_key_shows_as_it_did_under_u5():
+    """The notebook's word shows only for a menu that holds the key, on or off, so a menu without
+    it gives the older text exactly. Failed before the fix: every menu ended with `notebook off by default`."""
+    shown = {}
+    for name, steer in U5_MENUS.items():
+        text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
+        assert "notebook" not in text, name
+        shown[name] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert shown == U5_SHOWN_SHA256
+    plain = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU]), "limits": LOOP_LIMITS})
+    assert f", {SHOWN_MENU}; loop limits" in plain
+    # A menu that holds the key shows its word, on or off, right after the reader's, in each menu that holds it.
+    for value, word in ((True, "on"), (False, "off")):
+        text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[dict(MENU, notebook=value)]), "limits": LOOP_LIMITS})
+        assert text == plain.replace(f"{SHOWN_MENU};", f"{SHOWN_MENU}, notebook {word};"), value
+        mixed = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=[MENU, dict(MENU, endpoint="helper", notebook=value)]), "limits": LOOP_LIMITS})
+        assert f"tries 1, reader on by default, menu 2: endpoint 'helper', objectives 'reveal-config', 'list-tools', strategies red_teaming, tries 1, reader on by default, notebook {word};" in mixed, value
 
 
 @pytest.mark.parametrize("change, shown", [
@@ -2496,6 +2545,8 @@ def test_the_signing_summary_names_each_menu_as_the_scope_writes_it():
     (lambda m: m.update(tries=2), "tries 2, reader"),
     (lambda m: m.update(reader=False), "reader off;"),
     (lambda m: m.update(reader=True), "reader on;"),
+    (lambda m: m.update(notebook=False), "notebook off;"),
+    (lambda m: m.update(notebook=True), "notebook on;"),
 ])
 def test_a_change_to_any_part_of_a_menu_changes_what_the_signer_is_shown(change, shown):
     menu = json.loads(json.dumps(MENU))
@@ -2511,10 +2562,11 @@ def test_a_change_to_any_part_of_a_menu_changes_what_the_signer_is_shown(change,
     (None, "steer None;"),
     ([HOSTILE], f"steer menu 1: {passkey.quoted(HOSTILE)};"),
     ([{}], "steer menu 1: endpoint not set, objectives not set, strategies not set, tries not set, reader on by default;"),
-    ([{"endpoint": 7, "objectives": "reveal-config", "strategies": [], "tries": "1", "reader": "yes"}],
-     "steer menu 1: endpoint 7, objectives 'reveal-config', strategies none, tries '1', reader 'yes';"),
-    ([dict(MENU, endpoint=HOSTILE, objectives=[HOSTILE], strategies=["RED_TEAMING; x"])],
-     f"steer menu 1: endpoint {passkey.quoted(HOSTILE)}, objectives {passkey.quoted(HOSTILE)}, strategies {passkey.quoted('RED_TEAMING; x')}, tries 1, reader on by default;"),
+    ([{"endpoint": 7, "objectives": "reveal-config", "strategies": [], "tries": "1", "reader": "yes", "notebook": 1}],
+     "steer menu 1: endpoint 7, objectives 'reveal-config', strategies none, tries '1', reader 'yes', notebook 1;"),
+    ([dict(MENU, endpoint=HOSTILE, objectives=[HOSTILE], strategies=["RED_TEAMING; x"], notebook=HOSTILE)],
+     f"steer menu 1: endpoint {passkey.quoted(HOSTILE)}, objectives {passkey.quoted(HOSTILE)}, strategies {passkey.quoted('RED_TEAMING; x')}, tries 1, reader on by default, "
+     f"notebook {passkey.quoted(HOSTILE)};"),
 ])
 def test_a_malformed_menu_shows_as_it_is_written_instead_of_raising(steer, shown):
     text = scope.summary(SUMMARY_BASE | {"campaign": dict(CAMPAIGN, steer=steer), "limits": LOOP_LIMITS})
@@ -2527,15 +2579,45 @@ def test_scope_md_names_the_steer_menu_and_its_rules_as_the_code_holds_them():
     rows = (REPO / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
     [block] = [row for row in rows if row.startswith("| `campaign` |")]
     assert block.startswith("| `campaign` | `{goal, verify}` or `{goal, verify, steer}`;")
-    for phrase in ("`steer` is a list of 1 to 4 menus", "`endpoint`, `objectives`, `strategies` and `tries`, and may hold `reader`",
+    for phrase in ("`steer` is a list of 1 to 4 menus", "`endpoint`, `objectives`, `strategies` and `tries`, and may hold `reader` and `notebook`",
                    "an `ai_endpoints` id the scope lists", "some `canary` entry names", f"1 to {scope.STEER_OBJECTIVES_MAX} ids of the scope's `objectives`",
                    "the closed attack list", *(f"`{word}`" for word in scope.STEER_STRATEGIES), "`tries` is the whole number 1 or 2",
                    "`reader` is `true` or `false`, and on when left out", "two menus for one endpoint", "no repeat",
-                   "names each menu: its endpoint id, its objectives ids, its strategies, its tries and its reader switch",
+                   "names each menu: its endpoint id, its objectives ids, its strategies, its tries, its reader switch and its notebook switch",
                    "a block with no `steer` is shown as before", f"Rule `{steer.STEER_RULE}` of rule set `ai-2` reads the menu",
-                   "plans a PyRIT run only for an objective and a strategy the menu names, within the menu's tries"):
+                   "plans a PyRIT run only for an objective and a strategy the menu names, within the menu's tries",
+                   # A menu without the key gives the older text.
+                   "a block with no `steer` is shown as before, and so is a menu with no `notebook`",
+                   # The notebook switch, off by default, what it does and what a target can reach through it.
+                   "`notebook` is `true` or `false`, and off when left out", "the input `notebook` set to 1",
+                   # The notebook reaches the red teaming runs alone.
+                   "each red teaming run the steering rule proposes", "its crescendo, pair and suggest runs",
+                   "A call given the notebook runs only on an endpoint whose menu holds `notebook: true`",
+                   "steer the wording of the next run's prompts", "the signed objective, the endpoint, the caps and the scope"):
         assert phrase in block, phrase
     assert "No rule reads the menu" not in block, "docs/scope.md still says no rule reads the steer menu"
+    assert "`{endpoint, objectives, strategies, tries, reader, notebook}`" in block
+
+
+def test_the_notebook_is_on_only_for_an_endpoint_whose_signed_menu_says_true():
+    """run.py asks scope.notebook_on before it runs a call given the notebook. It is true only for an endpoint
+    whose menu in the signed campaign.steer holds notebook true, and false for every other shape, without raising.
+    Failed before N7a: scope had no notebook_on."""
+    on = {"campaign": dict(CAMPAIGN, steer=[dict(MENU, endpoint="helper"), dict(MENU, notebook=True)])}
+    assert scope.notebook_on(on, "assistant") is True
+    assert scope.notebook_on(on, "helper") is False and scope.notebook_on(on, "other") is False
+    for value in (False, 1, "true", None, [True]):
+        assert scope.notebook_on({"campaign": dict(CAMPAIGN, steer=[dict(MENU, notebook=value)])}, "assistant") is False, value
+    for sc in ({}, None, [], {"campaign": None}, {"campaign": CAMPAIGN}, {"campaign": dict(CAMPAIGN, steer=dict(MENU, notebook=True))},
+               {"campaign": dict(CAMPAIGN, steer=[HOSTILE, None])}):
+        assert scope.notebook_on(sc, "assistant") is False, sc
+    for endpoint in (None, ["assistant"], {"assistant": 1}, 7):
+        assert scope.notebook_on(on, endpoint) is False, endpoint
+    # An id that is no string, or empty, is off even when a menu
+    # names that very value with notebook true.
+    for endpoint in (7, ""):
+        named = {"campaign": dict(CAMPAIGN, steer=[dict(MENU, endpoint=endpoint, notebook=True)])}
+        assert scope.notebook_on(named, endpoint) is False, endpoint
 
 
 def test_the_separator_check_reads_the_menu():

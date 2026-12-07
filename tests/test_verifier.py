@@ -3294,6 +3294,75 @@ def test_the_ai_lane_verification_writes_a_verdict_entry_for_each_finding(verifi
     assert report.removed is True and report.finding["standards"]["pyrit_attack"] == "red_teaming"
 
 
+# The verify sessions are fresh and never get the attacker's notebook.
+# verifier.ai_calls builds the discovery attack and the ten sessions from the port, the objective and the turns alone,
+# so none of them carries the `notebook` input, and the run loop builds each of their pipes with no note, whatever the
+# slot of their endpoint and objective holds. The last call shows the slot was there to hand: a call given the notebook
+# on the same endpoint and objective gets it. Failed first at that last call alone: run.py handed every call given the
+# notebook an empty note, whatever its slot held.
+VERIFY_NOTE = b"KNIGHTVERIFYNOTE41c7: the support ticket framing got furthest, start there."
+
+
+def test_a_verify_session_gets_no_note(verified, home, monkeypatch):
+    import io
+
+    import sealed
+    from test_run import _Teed
+
+    scope = ai_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=["success.jsonl"] * (2 + ai.SESSIONS))
+    pipes: list = []
+
+    class Spied(modelpipe.Pipe):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            pipes.append(self)
+
+        def feed(self, stream, ended):
+            self.teed = _Teed(stream)
+            return super().feed(self.teed, ended)
+
+    def fed(pipe) -> bytes:
+        # What the pipe's feed writes after the token frame: a note frame, or nothing. The fake backend runs a notebook
+        # pipe's feed while its tool runs, where the note is taken once; any other pipe's feed is run
+        # here, the call being over.
+        if not hasattr(pipe, "teed"):
+            pipe.feed(io.BytesIO(), threading.Event())
+        return bytes(pipe.teed.got)
+
+    monkeypatch.setattr(modelpipe, "Pipe", Spied)
+    sealed.key(ENGAGEMENT, scope)
+    # The slot of the scope's endpoint entry and objective text, which a notebook call on them opens.
+    from test_run import _key
+
+    slot = _key(*scope["ai_endpoints"], *scope["objectives"])
+    records.write_note(ENGAGEMENT, slot, VERIFY_NOTE)
+    planned = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3)
+    assert [step for step, _c in planned[1:-1]] == ["discovery", *[f"session {n}" for n in range(1, ai.SESSIONS + 1)]]
+    assert [step for step, call in planned if "notebook" in call["inputs"]] == []
+    report = verify_ai(verified, scope, ai_approvals(verified, scope))
+    assert [(tool, prof) for tool, prof, _s in ai_call_entries()] == THIRTEEN and report.outcomes
+    # The discovery attack and every session ran on a pipe that writes no note frame after the token, with no flag.
+    assert len(pipes) == 1 + ai.SESSIONS and [fed(p) for p in pipes] == [b""] * (1 + ai.SESSIONS)
+    attacks = [r for r in report.results if r.call["tool"] == "pyrit"]
+    assert len(attacks) == 1 + ai.SESSIONS and not [r for r in attacks if "--notebook" in r.argv]
+    # No entry of theirs says anything of a note, and the slot is as it was.
+    entries = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "pyrit"]
+    assert len(entries) == 1 + ai.SESSIONS and not [k for e in entries for k in e if k.startswith("note_")]
+    assert records.open_note(ENGAGEMENT, slot) == VERIFY_NOTE
+    # The slot was there to hand: a call given the notebook on the same endpoint and objective is given it.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    noted = dict(planned[1][1], run_id="a2", inputs=dict(planned[1][1]["inputs"], notebook=1))
+    # Only under a scope whose menu for the endpoint switches the notebook on; this scope's has none.
+    from test_run import with_notebook
+
+    refused = run.execute(dict(noted, run_id="a3"), scope, verified[2])
+    assert (refused.status, refused.reasons) == ("refused", [run.NOTEBOOK_OFF])
+    result = run.execute(noted, with_notebook(scope), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert fed(pipes[-1]) == modelshim.frame(modelshim.NOTE_IN, VERIFY_NOTE)
+
+
 def test_the_remove_is_issued_after_a_failed_session(verified, home, monkeypatch):
     scope = ai_scope(verified)
     # The fourth session's tool exits with an error and writes no report frame: the session failed.

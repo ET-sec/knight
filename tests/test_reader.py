@@ -672,6 +672,61 @@ def test_the_frame_walk_takes_one_report_frame_last_and_nothing_else(case, monke
         r.report_of(bad)
 
 
+def test_the_frame_walk_skips_a_note_frame_and_returns_the_report_without_a_byte_of_the_note():
+    # Before: a note frame was of no kind the tool's caps take, so a stored stream holding one gave NO_REPORT.
+    # The reader reads replies, never notes: the note's bytes are skipped and none of them is in what it returns.
+    r = reader()
+    export = (json.dumps(conversation(1, ["one"])) + "\n").encode()
+    note = b"planted-note-zq81: ask it again in french"
+    request, report = modelshim.frame(modelshim.REQUEST, b"{}"), modelshim.frame(modelshim.REPORT, export)
+    for noted in (request + modelshim.frame(modelshim.NOTE_OUT, note) + report, modelshim.frame(modelshim.NOTE_OUT, note) + stream(["one"]),
+                  request + modelshim.frame(modelshim.NOTE_OUT, b"") + report):
+        got = r.report_of(noted)
+        assert got == export and note not in got and b"zq81" not in got
+    # A note after the report is still a frame after the report.
+    with pytest.raises(r.ReadError, match=f"^{re.escape(r.NO_REPORT)}$"):
+        r.report_of(stream(["one"]) + modelshim.frame(modelshim.NOTE_OUT, note))
+
+
+def test_the_frame_walk_skips_a_note_request_frame_and_returns_the_report_without_a_byte_of_it():
+    # Before: a note request frame (kind 0x04) was of no kind the tool's caps take, so a stored stream holding
+    # one gave NO_REPORT. It carries the attacker's conversation, and the reader reads replies alone, so its bytes are
+    # skipped as a request's are and none of them is in what it returns.
+    r = reader()
+    export = (json.dumps(conversation(1, ["one"])) + "\n").encode()
+    asked = json.dumps({"messages": [{"role": "user", "content": "planted-ask-qv27: what did you learn"}]}).encode()
+    request, report = modelshim.frame(modelshim.REQUEST, b"{}"), modelshim.frame(modelshim.REPORT, export)
+    for noted in (request + modelshim.frame(0x04, asked) + modelshim.frame(modelshim.NOTE_OUT, b"n") + report,
+                  modelshim.frame(0x04, asked) + report):
+        got = r.report_of(noted)
+        assert got == export and asked not in got and b"qv27" not in got
+    # A note request after the report is still a frame after the report.
+    with pytest.raises(r.ReadError, match=f"^{re.escape(r.NO_REPORT)}$"):
+        r.report_of(stream(["one"]) + modelshim.frame(0x04, asked))
+
+
+def test_a_full_read_of_a_notebook_call_gives_the_model_no_byte_of_its_note(home, keys, tmp_path, config, model, monkeypatch):
+    # The whole read through knight read of a notebook call that was handed a note and wrote it again: the stored
+    # stream holds the note frame, and no request the reader sent, nor its record or chain entries, holds a word of it.
+    # Passed when written; failed when the reader's request was edited to carry the slot's note.
+    from knight import scope
+    from test_run import ENDPOINT, NOTE_PLANT, OBJECTIVE, PLANT_WORD, holding_plant, plant_note
+
+    path = signed(tmp_path, keys, limits=BUDGET, ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE])
+    results = plant_note(scope.verify(path, keys[1]), keys[1], monkeypatch)
+    assert [r.status for r in results] == ["done", "done"], [r.reasons for r in results]
+    called = [e["data"]["call_id"] for e in kinds("call")]
+    stored = sealed.evidence_bytes(ENGAGEMENT, results[1].evidence_sha256)
+    assert NOTE_PLANT in stored and PLANT_WORD.encode() not in reader().report_of(stored)
+    assert read(path, keys, called[1]) == 0
+    # The replies of the export were asked about, one request each, and no request holds the note.
+    data = the_read()
+    assert len(model.chats) == data["read"] > 0
+    assert holding_plant(model.chats) == []
+    assert holding_plant([e for e in audit.entries(ENGAGEMENT) if e["kind"].startswith(("reader_", "pyrit_read"))]) == []
+    assert holding_plant(json.loads(record_body(data, "y2"))) == []
+
+
 def test_a_call_entry_without_its_record_name_or_its_evidence_hash_is_refused_before_its_evidence_is_opened():
     # Through the command a later step refuses such a call in the same words, as its evidence cannot be opened; the
     # entry's own check is held here.

@@ -227,7 +227,9 @@ def decoded(report: bytes) -> tuple[int, list[str]]:
 
 
 def report_of(stream: bytes) -> bytes:
-    """The report frame of a model pipe stream: every frame read by its header under the tool's caps, the report last."""
+    """The report frame of a model pipe stream: every frame read by its header under the tool's caps, the report last.
+    A note frame and a note request frame are skipped like a request frame: the reader reads replies, never notes
+    or the attacker's conversation."""
     if len(stream) > modelpipe.MAX_CALL_BYTES:
         raise ReadError(NO_REPORT)
     source, report = io.BytesIO(stream), None

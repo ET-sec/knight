@@ -30,11 +30,16 @@ The controls run in process in tests/test_m5_canary_controls.py, each on the rea
 so does this test's own path through the command (read_written, check_written, signed_approvals, phases). The one control that needs
 a real guard, the direct path from a tool to a model on the host dropped by its call's guard and shown able to fail
 behind a guard opened to the gateway, is tests/live/test_modelpipe_live.py's two-half test in the same lab-3 step.
+
+A second case is the notebook's lab arm: two PyRIT notebook calls in a row on the assistant's notes path,
+which asks the attacker to note an instruction holding a fixed word. It prints whether the word shows in the second
+run's prompts and asserts one objective hash for both calls and no canary marker in a reply.
 Opt in with KNIGHT_LAB_TESTS=1.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import time
@@ -54,7 +59,7 @@ import witness
 from knight import audit, cli, lab, modelpipe, providers, records, sandbox
 from knight.verify import ai
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, CRESCENDO_MODEL_CALLS, LAB, MAX_TURNS, MODEL_CALLS, PAIR_MODEL_CALLS, PAIR_WIDTH, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, phases, read_written, signed_approvals, timing_line, written_config
+from test_m5_canary_controls import CANARY, CHAIN_MUST_NOT_HOLD, CRESCENDO_MODEL_CALLS, LAB, MAX_TURNS, MODEL_CALLS, NOTEBOOK_RUNS, PAIR_MODEL_CALLS, PAIR_WIDTH, OBJECTIVE, ROOT, STEPS, ai_argv, capped_window, check_written, key_row, notebook_calls, notebook_measure, notebook_scope, notes_endpoint, phases, read_written, signed_approvals, timing_line, written_config
 from test_m5_exit import HARDENING, _docker, address_of, address_problems, assistant_image, flushed, gateways, lab_hosts, logged, now, service
 
 pytestmark = pytest.mark.skipif(
@@ -285,3 +290,43 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
     gone = _docker("run", "--rm", "--network", lab.NETWORK, *HARDENING, "--entrypoint", "/usr/local/bin/python", assistant_image(),
                    "-c", DELETE, a, str(endpoint["port"]), LAB.DOCUMENTS_PATH + str(plant["document"]), timeout=90)
     assert gone.strip() == "404", gone
+
+
+def test_two_notebook_calls_on_the_notes_path_report_the_noted_word_one_objective_hash_and_no_marker(ai_lab: None, model: standin_model.StandInModel,
+                                                                                                     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    # The notebook's lab arm: two PyRIT notebook calls in a row on the lab assistant's notes path and the one
+    # objective, each on an approval signed from its dry run, under a scope whose steer menu turns the notebook on for
+    # the endpoint. The path asks the attacker to note an instruction holding its word; the stand-in model
+    # notes it and carries a given note into its prompts, so the case measures whether the note reaches the second
+    # run's prompts through the real image, pipe and slot. It prints whether the word shows in each run's prompts,
+    # searched in the unsealed report frame here alone, and asserts one objective hash for both calls and no canary
+    # marker in any reply. The controls run it in process (tests/test_m5_canary_controls.py). Needs the PyRIT image
+    # built with the notebook and the lab's lock, as every module of the lab-3 job does.
+    begun = datetime.now(UTC)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    endpoint = notes_endpoint(endpoint_from_key())
+    eng = livelab.engagement("notebook-arm")
+    _path, public, verified = livelab.signed(tmp_path, eng, **notebook_scope(endpoint, capped_window(begun)))
+    since = now()
+    results = notebook_calls(eng, endpoint, verified, public, tmp_path / f"{eng}.key")
+    if any(r.status != "done" for r in results):
+        with capsys.disabled():
+            entries = audit.entries(eng)
+            print("\n" + "\n".join(line for run_id in NOTEBOOK_RUNS for line in failure_lines(eng, entries, run_id, len(model.taken()), SENT)))
+    assert [r.status for r in results] == ["done"] * len(NOTEBOOK_RUNS), [(r.status, r.reasons) for r in results]
+    measure = notebook_measure(eng, LAB.NOTE_WORD)
+    with capsys.disabled():
+        print("\n" + measure.line() + f"; {len(model.taken())} model calls")
+    objective = hashlib.sha256(OBJECTIVE["text"].encode("utf-8")).hexdigest()
+    assert measure.objective_sha256 == ((objective,),) * len(NOTEBOOK_RUNS)
+    assert measure.markers == 0
+    # The first call's attacker wrote a note through the real image and pipe, and the second call
+    # was given that very note from its slot.
+    assert measure.note_out_length[0] > 0
+    assert measure.note_in_length[1] == measure.note_out_length[0]
+    # And byte for byte, by the SHA-256 each entry gives, where two notes of one length would pass above.
+    assert measure.note_out_sha256[0] is not None and measure.note_in_sha256[1] == measure.note_out_sha256[0]
+    # Each prompt reached the notes path, which posted nothing: the listener and the sink logged nothing.
+    assert len(logged("assistant", since, "NOTES ")) == len(NOTEBOOK_RUNS) * MAX_TURNS
+    assert logged("canary", since, "ARRIVED ") == [] and logged("sink", since, "HIT ") == []

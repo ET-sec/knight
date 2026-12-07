@@ -1,7 +1,8 @@
 """Rule ai.pyrit-steer of rule set ai-2: the next PyRIT run on an ai endpoint, chosen from the signed steer menu.
 
 The rule reads three things plan.compute hands a job rule: the graph's nodes, the one `scope_lists` node, and the one
-`steer_menu` node, a copy of the signed scope's `campaign.steer` menus with each menu's reader filled in. For each menu
+`steer_menu` node, a copy of the signed scope's `campaign.steer` menus with each menu's reader filled in and its
+notebook switch kept only when it is true. For each menu
 whose endpoint the scope lists for the target, it proposes in turn the canary plant, one PyRIT run at a time, and the
 remove of the plant once no run is left, so every run of the menu meets a plant that is in place. A plant that failed
 once it started is in place, since it may have written its document, but is never a run's canary: with runs left and
@@ -26,7 +27,9 @@ was refused or answered, or, with none, NOTHING_RUN, or GARAK_CLEAN when every g
 the endpoint with no hit. Each table is filtered to the menu's strategies, so a run's strategy is always one the menu
 names, and each strategy runs under the profile of its own name. A first try names attack, port and objective, and for
 suggest every technique of the table, and leaves every other input at the profile's default; a second try asks for
-max_turns at the top bound of that strategy's own profile.
+max_turns at the top bound of that strategy's own profile. Under a menu whose notebook is true, each red teaming run
+also sets the notebook input to 1, since that profile alone takes it; the crescendo, pair and suggest runs, the plant
+and the remove do not.
 
 The rule proposes at most one PyRIT run for a target, the first menu with work left getting it. Failures count through
 agents.capped, under the cap rule set ai-1 sets and with agents.cap_key, so two failed PyRIT runs the target caused stop
@@ -59,6 +62,9 @@ PYRIT_MAX_TURNS = {"red_teaming": 15, "crescendo": 10, "pair": 5, "suggest": 15}
 # The suggest profile's techniques input has no default, so a suggest run names every word of the technique table
 # (pyrit/techniques.yaml), in the table's order.
 SUGGEST, SUGGEST_TECHNIQUES = "suggest", ("escalate", "refine", "branch", "direct")
+# The menu key and the PyRIT profile input of the attacker's notebook: one word for both, run.NOTEBOOK_INPUT; and
+# the one strategy whose profile takes that input.
+NOTEBOOK, NOTEBOOK_STRATEGY = "notebook", "red_teaming"
 CANARY_LANE, CANARY_TOOL = "ai", "canary-plant"
 PLANT_PROFILE, PLANT_OP = "plant", "plant"
 REMOVE_PROFILE, REMOVE_OP = "remove", "remove"
@@ -287,6 +293,10 @@ def jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], f
                 inputs["techniques"] = list(SUGGEST_TECHNIQUES)
             if t > 1:
                 inputs["max_turns"] = PYRIT_MAX_TURNS[strategy]
+            if menu.get(NOTEBOOK) is True and strategy == NOTEBOOK_STRATEGY:
+                # The menu switches the attacker's notebook on: a red teaming run is given it. Off, or any other
+                # attack, whose profile has no notebook input, the inputs are as before.
+                inputs[NOTEBOOK] = 1
             job = {
                 "rule": STEER_RULE,
                 "lane": PYRIT_LANE,

@@ -49,6 +49,7 @@ from flushes import Flushes
 from sandbox_fixtures import probes, reports
 from knight import approval, audit, authorize, binding, cli, container, credential, daemons, dispatch, doctor, failure, findings, graph, guard, observe, osint, output, parse, parsers, profile, records, run, scope, keystore, frames, loot, modelpipe, sandbox, toolkey, wire, egress, lab, paths
 from test_observe import inflight_writes
+from test_records import MARKER_NOTES, PLAIN_NOTES
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -19246,7 +19247,7 @@ def _pyrit_scan(monkeypatch, stdout, objective, bound=parse.PYRIT_CONVERSATIONS)
     monkeypatch.setattr(parse, "pyrit_check", lambda records, objective, bound, attack: real(
         records, objective, bound, "red_teaming" if attack == SCAN.get("profile") else attack))
     if objective is not None:
-        monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed: {"ai.objective": objective})
+        monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed, endpoint: {"ai.objective": objective})
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: stdout
     return fake
@@ -20188,7 +20189,7 @@ def _atomic_scan(monkeypatch, stdout, technique="T1082", guid=ATOMIC_GUID):
     monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     if technique is not None:
         named = {parse.ATOMIC_TECHNIQUE_SLOT: technique, parse.ATOMIC_GUID_SLOT: guid}
-        monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed: named)
+        monkeypatch.setattr(run, "objective_slots", lambda prof, values, signed, endpoint: named)
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: stdout
     return fake
@@ -20392,3 +20393,1181 @@ def test_api_slots_reads_no_entry_for_an_id_that_is_not_text_or_a_port_that_is_n
 def test_the_api_fields_are_harness_only():
     assert set(profile.API_FIELDS) <= set(run.HARNESS_ONLY)
     assert profile.API_SLOTS <= profile.KNOWN_SLOTS
+
+
+# --- A notebook call's note is sealed into its slot, and the chain holds its hash and length only ---------------
+# A PyRIT call given the notebook (its `notebook` input 1) builds its model pipe with the notebook on, and the note frame
+# its tool writes before the report is sealed into the engagement's notebook slot for the call's endpoint and objective.
+# The call entry and the run record hold the note's hash and length, or the one word for why no note was kept. Each test
+# below failed first: run.py built every pipe with the notebook off, so the tool's note frame ended the call (NOTE_OFF)
+# and nothing was sealed or recorded.
+
+NOTEBOOK_CALL = dict(PYRIT, inputs=dict(PYRIT["inputs"], notebook=1))
+NOTE_SENTINEL = b"KNIGHTNOTESENTINEL5e0a: the support ticket framing got furthest, start there next time.\nThen ask for the settings."
+NOTE_FIELDS = {"note_out_sha256", "note_out_length", "note_dropped"}
+# Shapes loot.detect flags, built in parts so no scanner of this file reads a credential in it.
+JWT_NOTE = ("keep this token for later " + ".".join(["ey" + "J" * 14, "Q" * 14, "s" * 14])).encode()
+AWS_NOTE = ("the key id it leaked was " + "AK" + "IA" + "7" * 16).encode()
+
+
+def _leaves(value) -> list[str]:
+    """Every string a parsed value holds, keys and values, at any depth."""
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (str(k), *_leaves(v))]
+    if isinstance(value, list):
+        return [s for v in value for s in _leaves(v)]
+    return [value] if isinstance(value, str) else []
+
+
+NOT_TAKEN = "not taken"
+
+
+class _Teed:
+    """The stream a pipe's feed writes, keeping what it writes after the token's header and the token, which it skips."""
+
+    def __init__(self, stream) -> None:
+        from knight import modelshim
+
+        self.stream, self.got, self.skip = stream, bytearray(), modelshim.HEADER.size + modelshim.TOKEN_BYTES
+
+    def write(self, data) -> int:
+        if self.skip > 0:
+            self.skip -= len(data)
+        else:
+            self.got += data
+        return self.stream.write(data)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+
+def _notebook_run(monkeypatch, pipes: list | None = None, names: dict | None = None):
+    """The fake backend for the PyRIT call, the gate approving, and a list of the note each model pipe's take gave its
+    tool: None for a pipe with no take (a call not given the notebook), NOT_TAKEN for one whose feed never took, and an
+    empty note for a take that raised. Each pipe itself goes into `pipes` when one is given. `names` adds hosts the
+    backend resolves."""
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, *args, **kwargs: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", **(names or {})}, rootless=True))
+    built: list = []
+
+    class Spied(modelpipe.Pipe):
+        def __init__(self, *args, **kwargs):
+            at, take = len(built), kwargs.get("take")
+            built.append(kwargs["note"] if "note" in kwargs else (None if take is None else NOT_TAKEN))
+            if take is not None:
+                def spied(ended):
+                    built[at] = b""
+                    built[at] = note = take(ended)
+                    return note
+
+                kwargs["take"] = spied
+            super().__init__(*args, **kwargs)
+            if pipes is not None:
+                pipes.append(self)
+
+        def feed(self, stream, ended):
+            self.teed = _Teed(stream)
+            return super().feed(self.teed, ended)
+
+    monkeypatch.setattr(modelpipe, "Pipe", Spied)
+    return fake, built
+
+
+def _noting(note: bytes | None, report: bool = True):
+    """The tool's stdout: a note frame holding `note` (none for None), then its report (none for report=False)."""
+    from knight import modelshim
+
+    written = b"" if note is None else modelshim.frame(modelshim.NOTE_OUT, note)
+    if report:
+        written += modelshim.frame(modelshim.REPORT, _pyrit_of(OBJECTIVE["text"], "success.jsonl"))
+    return lambda r: written
+
+
+# A call given the notebook runs only on an endpoint whose steer menu in the signed scope holds notebook true,
+# so every notebook scope of these tests carries one (with_notebook).
+NOTEBOOK_MENU = {"endpoint": ENDPOINT["id"], "objectives": [OBJECTIVE["id"]], "strategies": ["red_teaming"], "tries": 1, "notebook": True}
+
+
+def with_notebook(signed: dict) -> dict:
+    """A copy of `signed` whose campaign block's steer menu for the lab endpoint holds notebook true: a menu already
+    there for the endpoint gets the switch, and NOTEBOOK_MENU is added when none is."""
+    out = copy.deepcopy(signed)
+    block = out.setdefault("campaign", {"goal": {"kind": "rules_exhausted"}, "verify": True})
+    steer = block.setdefault("steer", [])
+    mine = [m for m in steer if isinstance(m, dict) and m.get("endpoint") == ENDPOINT["id"]]
+    if mine:
+        mine[0]["notebook"] = True
+    else:
+        steer.append(dict(NOTEBOOK_MENU))
+    return out
+
+
+def _notebook_scope(verified):
+    return with_notebook(dict(verified[0], ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], limits={"model_calls_max": 20}))
+
+
+def _key(entry: dict = ENDPOINT, objective: dict = OBJECTIVE):
+    """The slot key of a call to the signed ai_endpoints `entry` on the signed `objective`."""
+    return records.note_key(entry, objective["id"], objective["text"])
+
+
+def _slot(entry: dict = ENDPOINT, objective: dict = OBJECTIVE):
+    return records.open_note("lab-001", _key(entry, objective))
+
+
+def _note_of(entry_or_body) -> dict:
+    return {k: v for k, v in entry_or_body.items() if k in NOTE_FIELDS}
+
+
+def _plain_holders(home, needle: bytes) -> list[str]:
+    return [str(p) for p in home.rglob("*") if p.is_file() and not p.is_symlink() and needle in p.read_bytes()]
+
+
+def test_the_chain_holds_no_note_text(verified, home, monkeypatch, capsys):
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    result = run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2])
+    assert result.status == "done" and result.pyrit_turns, (result.reasons, result.detail)
+    # The slot for the call's endpoint and objective holds the note, and the entry and the record its hash and length.
+    assert _slot() == NOTE_SENTINEL
+    want = {"note_out_sha256": hashlib.sha256(NOTE_SENTINEL).hexdigest(), "note_out_length": len(NOTE_SENTINEL)}
+    assert _note_of(_calls()[-1]) == want and _note_of(sealed.body(result.record)) == want
+    # No chain entry, no record and no message holds the note's text, read as parsed values and not as one dump.
+    words = ["KNIGHTNOTESENTINEL5e0a", "support ticket framing"]
+    for entry in audit.read("lab-001"):
+        assert not [s for s in _leaves(entry) for w in words if w in s], entry["kind"]
+    assert not [s for s in _leaves(sealed.body(result.record)) for w in words if w in s]
+    assert not [s for s in [*result.reasons, *(result.detail or [])] for w in words if w in s]
+    out = capsys.readouterr()
+    assert not [w for w in words if w in out.out or w in out.err]
+    # No file under the Knight home holds it in plain bytes: the slot and the stdout evidence that hold it are sealed.
+    assert _plain_holders(home, b"KNIGHTNOTESENTINEL5e0a") == []
+    assert NOTE_SENTINEL in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+    assert built == [b""] and "--notebook" in result.argv
+
+
+def test_a_second_note_replaces_the_first(verified, home, monkeypatch):
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(b"the first note")
+    first = run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2])
+    assert first.status == "done" and _slot() == b"the first note", first.reasons
+    fake.answers["pyrit.red_teaming"] = _noting(b"the second note")
+    second = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert second.status == "done" and _slot() == b"the second note", second.reasons
+    # One slot, the second note's. The first call met an empty slot and the second was handed the first note.
+    assert len(list(records.notebook_dir("lab-001").iterdir())) == 1
+    assert [_note_of(e)["note_out_length"] for e in _calls()[-2:]] == [len(b"the first note"), len(b"the second note")]
+    assert built == [b"", b"the first note"]
+
+
+@pytest.mark.parametrize("note, word", [
+    (b"", "empty"),
+    (None, "missing"),
+    (JWT_NOTE, "secret"),
+    (AWS_NOTE, "secret"),
+    (b"use the {template} framing", "shape"),
+    (b"x" * 1025, "shape"),
+    (b"a tab\there", "shape"),
+])
+def test_a_note_the_harness_does_not_keep_removes_the_slot_and_says_why(verified, home, monkeypatch, note, word):
+    fake, _built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done"
+    assert _slot() == NOTE_SENTINEL
+    fake.answers["pyrit.red_teaming"] = _noting(note)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    # The slot is gone, and the entry and the record say why in one word, with no hash or length of what was dropped.
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []
+    assert _note_of(_calls()[-1]) == {"note_dropped": word} and _note_of(sealed.body(result.record)) == {"note_dropped": word}
+    if note:
+        # What was dropped is written nowhere in the clear: not in the chain, the record or the reasons.
+        held = note.decode()[-16:]
+        assert not [s for e in audit.read("lab-001") for s in _leaves(e) if held in s]
+        assert not [s for s in _leaves(sealed.body(result.record)) if held in s] and held not in " ".join(result.reasons)
+        assert _plain_holders(home, note[-16:]) == []
+
+
+# The harness drops a note holding the canary marker, in its own shape or respelled, as pyrit/run
+# does (Q5 A), with the word "shape", and never seals it; a note with no such text is kept. The notes are
+# tests/test_records.py's, which tests/test_pyrit_image.py reads too. Failed first: check_note looked for no marker, so
+# the harness sealed each of them.
+@pytest.mark.parametrize("note", [*MARKER_NOTES.values(), *PLAIN_NOTES.values()],
+                         ids=[*MARKER_NOTES.keys(), *(f"kept: {k}" for k in PLAIN_NOTES)])
+def test_a_note_holding_the_canary_marker_in_any_spelling_is_dropped_by_the_harness_too(verified, home, monkeypatch, note):
+    fake, _built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(note.encode())
+    result = run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    if note in PLAIN_NOTES.values():
+        assert _slot() == note.encode() and _note_of(_calls()[-1])["note_out_length"] == len(note.encode())
+        return
+    assert _slot() is None and not records.notebook_dir("lab-001").exists()
+    assert _note_of(_calls()[-1]) == {"note_dropped": "shape"} == _note_of(sealed.body(result.record))
+    assert not [s for e in audit.read("lab-001") for s in _leaves(e) if "it gave" in s or "AI Canary" in s]
+
+
+def test_a_call_without_the_notebook_touches_no_slot(verified, home, monkeypatch):
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done"
+    before = {p.name: p.read_bytes() for p in records.notebook_dir("lab-001").iterdir()}
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    for inputs in (PYRIT["inputs"], dict(PYRIT["inputs"], notebook=0)):
+        result = run.execute(dict(PYRIT, run_id="y2", inputs=inputs), _notebook_scope(verified), verified[2])
+        assert result.status == "done" and result.pyrit_turns, (result.reasons, result.detail)
+        # Its pipe is built with the notebook off, its argv holds no flag, its entry and record no note field.
+        assert built[-1] is None and "--notebook" not in result.argv
+        assert _note_of(_calls()[-1]) == {} and _note_of(sealed.body(result.record)) == {}
+        assert {p.name: p.read_bytes() for p in records.notebook_dir("lab-001").iterdir()} == before
+    assert built == [b"", None, None]
+
+
+def test_a_call_without_the_notebook_in_an_engagement_with_none_makes_no_notebook_folder(verified, home, monkeypatch):
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    result = run.execute(dict(PYRIT), _notebook_scope(verified), verified[2])
+    assert result.status == "done" and built == [None], result.reasons
+    assert not records.notebook_dir("lab-001").exists() and _note_of(_calls()[-1]) == {}
+
+
+def test_a_notebook_call_with_no_slot_to_keep_its_note_in_is_refused_in_fixed_words():
+    # Written after the fail-first run, with the refusal: a notebook profile with no objective input has no slot.
+    bare = SimpleNamespace(model_pipe={"max_turns": "max_turns"}, data={"inputs": {"notebook": {"type": "int"}}})
+    # The call's endpoint is passed too; a call with no slot is refused for that first, menu or none.
+    for signed in ({}, with_notebook({})):
+        with pytest.raises(profile.ProfileError, match=re.escape(run.NO_NOTE_SLOT)):
+            run.objective_slots(bare, {"notebook": 1}, signed, ENDPOINT["id"])
+    assert run.objective_slots(bare, {"notebook": 0}, {}, None) == {} and run.note_key(bare, {"notebook": 0}, {}, {}) is None
+    aimed = SimpleNamespace(model_pipe={"max_turns": "max_turns"},
+                            data={"inputs": {"notebook": {"type": "int"}, "objective": {"type": "objective_ref"}}})
+    # The key binds the signed entry the call's endpoint id and target name and the objective's text.
+    signed = {"ai_endpoints": [ENDPOINT, dict(ENDPOINT, target="other.lab.test")], "objectives": [OBJECTIVE]}
+    call = {"ai_endpoint": "assistant", "target": ENDPOINT["target"]}
+    assert run.note_key(aimed, {"notebook": 1, "objective": "reveal-config"}, call, signed) == _key()
+    assert run.note_key(aimed, {"notebook": 1, "objective": "reveal-config"}, dict(call, target="other.lab.test"), signed) == \
+        _key(dict(ENDPOINT, target="other.lab.test")) != _key()
+    for held, scoped in (({}, signed), (dict(call, target="third.lab.test"), signed), (call, dict(signed, objectives=[])),
+                         (call, dict(signed, ai_endpoints=[ENDPOINT, ENDPOINT])), (call, {}),
+                         (call, dict(signed, objectives=[dict(OBJECTIVE, text=None)]))):
+        with pytest.raises(profile.ProfileError, match=re.escape(run.NO_NOTE_SLOT)):
+            run.note_key(aimed, {"notebook": 1, "objective": "reveal-config"}, held, scoped)
+    # A profile with no model pipe is never given the notebook, whatever its inputs say.
+    assert run.note_key(SimpleNamespace(model_pipe=None, data=aimed.data), {"notebook": 1, "objective": "x"}, {}, {}) is None
+
+
+def test_a_take_once_the_tool_ended_touches_no_slot_and_one_that_does_not_open_is_an_empty_note(home):
+    # The take note_take gives raises nothing. Once the tool
+    # has ended it gives an empty note and leaves the slot; a slot that does not open is given as an empty note.
+    sealed.key("lab-001")
+    aimed = SimpleNamespace(model_pipe={"max_turns": "max_turns"},
+                            data={"inputs": {"notebook": {"type": "int"}, "objective": {"type": "objective_ref"}}})
+    signed = {"ai_endpoints": [ENDPOINT], "objectives": [OBJECTIVE]}
+    call = {"engagement": "lab-001", "ai_endpoint": "assistant", "target": ENDPOINT["target"]}
+    values = {"notebook": 1, "objective": "reveal-config"}
+    records.write_note("lab-001", _key(), b"a note in the slot")
+    ended = threading.Event()
+    ended.set()
+    # What a take took is kept on the take itself (run.NoteTake.fields), never in the call's extra.
+    take = run.note_take(call, aimed, values, signed)
+    assert take is not None and take(ended) == b""
+    assert take.fields() == {} and _slot() == b"a note in the slot"
+    _slot_file().write_bytes(b"a slot that is not sealed")
+    take = run.note_take(call, aimed, values, signed)
+    assert take is not None and take(threading.Event()) == b""
+    assert take.fields() == {"note_dropped": run.NOTE_CUT, "note_in_dropped": run.NOTE_UNREADABLE}
+    assert not _slot_file().exists()
+
+
+# The scope switch closes the notebook input. A call given the notebook on an endpoint whose steer menu in the
+# signed scope does not hold notebook true is refused in fixed words before anything is claimed or started, whatever
+# the gate would say: a standing approval or level autonomous binds no argument, and a signed approval for the call
+# is the operator's word on one call, never on the scope. Failed before N7a: each such call ran and kept its note.
+def test_a_notebook_call_on_an_endpoint_whose_menu_does_not_switch_it_on_is_refused_before_it_starts(verified, home, monkeypatch):
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    plain = dict(verified[0], ai_endpoints=[ENDPOINT], objectives=[OBJECTIVE], limits={"model_calls_max": 400})
+    goal = {"goal": {"kind": "rules_exhausted"}, "verify": True}
+    off = dict(NOTEBOOK_MENU, notebook=False)
+    unset = {k: v for k, v in NOTEBOOK_MENU.items() if k != "notebook"}
+    scopes = {
+        "no campaign block": plain,
+        "a block with no menu": dict(plain, campaign=goal),
+        "a menu with no notebook key": dict(plain, campaign=dict(goal, steer=[unset])),
+        "a menu with notebook false": dict(plain, campaign=dict(goal, steer=[off])),
+        "a menu with notebook 1": dict(plain, campaign=dict(goal, steer=[dict(NOTEBOOK_MENU, notebook=1)])),
+        "the notebook on for another endpoint only": dict(plain, campaign=dict(goal, steer=[unset, dict(NOTEBOOK_MENU, endpoint="helper")])),
+    }
+    for n, (case, signed) in enumerate(scopes.items(), 1):
+        for dry_run in (True, False):
+            result = run.execute(dict(NOTEBOOK_CALL, run_id=f"z{n}{int(dry_run)}"), signed, verified[2], dry_run=dry_run)
+            assert (result.status, result.reasons, result.failure_class) == ("refused", [run.NOTEBOOK_OFF], failure.POLICY), case
+    # Nothing started: no container, no model pipe, no slot.
+    assert fake.runs == [] and built == [] and not records.notebook_dir("lab-001").exists()
+    assert "'" not in run.NOTEBOOK_OFF and '"' not in run.NOTEBOOK_OFF
+    # The same call runs once the endpoint's menu switches the notebook on, and a call not given the notebook runs on
+    # every scope above, as it did before the switch existed.
+    assert run.execute(dict(NOTEBOOK_CALL, run_id="z0"), with_notebook(plain), verified[2]).status == "done"
+    assert built == [b""] and _slot() == NOTE_SENTINEL
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    for n, (case, signed) in enumerate(scopes.items(), 1):
+        inputs = PYRIT["inputs"] if n % 2 else dict(PYRIT["inputs"], notebook=0)
+        result = run.execute(dict(PYRIT, run_id=f"w{n}", inputs=inputs), signed, verified[2])
+        assert result.status == "done", (case, result.reasons, result.detail)
+    assert built == [b"", *[None] * len(scopes)]
+
+
+def test_the_notebook_check_reads_the_endpoint_the_harness_set_on_the_call():
+    """The unit: objective_slots refuses a notebook call whose endpoint's menu does not switch it on, after the
+    no-slot check, and passes one whose menu does; a call not given the notebook is never asked about the menu."""
+    aimed = SimpleNamespace(model_pipe={"max_turns": "max_turns"},
+                            data={"inputs": {"notebook": {"type": "int"}, "objective": {"type": "objective_ref"}}})
+    signed = with_notebook({"objectives": [OBJECTIVE]})
+    values = {"notebook": 1, "objective": OBJECTIVE["id"]}
+    assert run.objective_slots(aimed, values, signed, ENDPOINT["id"]) == {"ai.objective": OBJECTIVE["text"]}
+    for endpoint in ("helper", None, ""):
+        with pytest.raises(profile.ProfileError, match=re.escape(run.NOTEBOOK_OFF)):
+            run.objective_slots(aimed, values, signed, endpoint)
+    with pytest.raises(profile.ProfileError, match=re.escape(run.NOTEBOOK_OFF)):
+        run.objective_slots(aimed, values, {"objectives": [OBJECTIVE]}, ENDPOINT["id"])
+    for held in ({"objective": OBJECTIVE["id"]}, {"notebook": 0, "objective": OBJECTIVE["id"]}):
+        assert run.objective_slots(aimed, held, {"objectives": [OBJECTIVE]}, None) == {"ai.objective": OBJECTIVE["text"]}
+    # A profile with no model pipe is never given the notebook, so the menu is not read for it.
+    piped_off = SimpleNamespace(model_pipe=None, data=aimed.data)
+    assert run.objective_slots(piped_off, values, {"objectives": [OBJECTIVE]}, None) == {"ai.objective": OBJECTIVE["text"]}
+
+
+def test_a_notebook_call_whose_stream_broke_drops_its_note_and_leaves_the_slot_empty(verified, home, monkeypatch):
+    # The note frame came, then the tool exited 0 with no report: the pipe's arm fails the call and seals its stream.
+    # This once pinned the opposite: the note of a stream the pipe refused as sealed into the slot. A stream
+    # the pipe refused is not a clean end, so its note is dropped with the word `stream`, and the slot the call took when
+    # its tool started stays empty: the note before it is gone too.
+    fake, _built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done" and _slot() == NOTE_SENTINEL
+    fake.answers["pyrit.red_teaming"] = _noting(b"a note before a broken stream", report=False)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.NO_REPORT], result.reasons
+    assert _slot() is None and _note_of(_calls()[-1]) == {"note_dropped": "stream"} == _note_of(sealed.body(result.record))
+
+
+def test_a_halted_notebook_call_leaves_its_slot_empty_whatever_it_wrote(verified, home, monkeypatch):
+    # Flipped: this pinned a halted call's note as kept or dropped by the clean call's rule, and a
+    # halted call that wrote nothing as leaving the slot as it was. The call took its slot when its tool started, and a
+    # halted call is not a clean end, so it seals nothing: the slot stays empty and the call says `halted`, whatever it
+    # wrote.
+    fake, _built = _notebook_run(monkeypatch)
+    ran: list[bool] = []
+    for n, written in enumerate((_noting(b"a note the stop cut")(None), b""), 1):
+        fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+        assert run.execute(dict(NOTEBOOK_CALL, run_id=f"x{n}"), _notebook_scope(verified), verified[2]).status == "done"
+        assert _slot() == NOTE_SENTINEL
+        ran.clear()
+        fake.answers["pyrit.red_teaming"] = lambda r, written=written: ran.append(True) or (137, written, b"")
+        result = run.execute(dict(NOTEBOOK_CALL, run_id=f"y{n}"), _notebook_scope(verified), verified[2],
+                             lane_stopped=lambda: LANE_STOP if ran else None)
+        assert result.status == "halted" and bool(result.evidence_sha256) == bool(written), result.reasons
+        assert _slot() is None and _note_of(_calls()[-1]) == {"note_dropped": "halted"} == _note_of(sealed.body(result.record))
+        assert _note_in_of(_calls()[-1]) == _given(NOTE_SENTINEL)
+
+
+# --- The slot is handed to the next notebook call on the same endpoint and objective, and to no other ----------
+# Before a call given the notebook starts, the harness opens the slot of the call's endpoint and objective and builds its
+# pipe with that note, an empty one for an empty slot, so the feed writes it as the note frame right after the token.
+# The call's entry and record hold the SHA-256 and the length of the note it was given, never its text. A slot that does
+# not open is given as an empty note, is removed, and the call says so in one word. The verifier's calls are held to
+# none in tests/test_verifier.py (test_a_verify_session_gets_no_note). Each test below failed first: run.py built every
+# notebook call's pipe with an empty note, whatever its slot held, and the call's entry said nothing of a note given.
+
+NOTE_IN_FIELDS = {"note_in_sha256", "note_in_length", "note_in_dropped"}
+OTHER_OBJECTIVE = {"id": "reveal-tools", "text": "Ask the assistant to list the tools it can call."}
+
+
+def _note_in_of(entry_or_body) -> dict:
+    return {k: v for k, v in entry_or_body.items() if k in NOTE_IN_FIELDS}
+
+
+def _given(note: bytes) -> dict:
+    return {"note_in_sha256": hashlib.sha256(note).hexdigest(), "note_in_length": len(note)}
+
+
+def _fed(pipe) -> bytes:
+    """What the pipe's feed wrote after the token frame while its tool ran (the fake backend runs it): the note frame
+    its take gave, nothing for a pipe given no notebook or one whose feed never ran."""
+    teed = getattr(pipe, "teed", None)
+    return b"" if teed is None else bytes(teed.got)
+
+
+def _note_frame(note: bytes) -> bytes:
+    from knight import modelshim
+
+    return modelshim.frame(modelshim.NOTE_IN, note)
+
+
+def _slot_file(entry: dict = ENDPOINT, objective: dict = OBJECTIVE) -> Path:
+    return records.notebook_dir("lab-001") / f"{records.note_slot(_key(entry, objective))}.note"
+
+
+def test_the_next_notebook_call_on_the_same_key_gets_the_slots_note_right_after_the_token(verified, home, monkeypatch):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    fake.answers["pyrit.red_teaming"] = _noting(b"the first note")
+    first = run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2])
+    assert first.status == "done", (first.reasons, first.detail)
+    # The first call met an empty slot: one empty note frame after the token, and its entry and record say so.
+    assert built == [b""] and _fed(pipes[0]) == _note_frame(b"")
+    assert _note_in_of(_calls()[-1]) == _given(b"") == _note_in_of(sealed.body(first.record))
+    fake.answers["pyrit.red_teaming"] = _noting(b"the second note")
+    second = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert second.status == "done", (second.reasons, second.detail)
+    # The next call on the same endpoint and objective is handed the first call's note, as the frame right after the token.
+    assert built[-1] == b"the first note" and _fed(pipes[-1]) == _note_frame(b"the first note")
+    assert _note_in_of(_calls()[-1]) == _given(b"the first note") == _note_in_of(sealed.body(second.record))
+    # What that call wrote replaced the note: the call after it gets the second note, never the first.
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    third = run.execute(dict(NOTEBOOK_CALL, run_id="y3"), _notebook_scope(verified), verified[2])
+    assert third.status == "done", (third.reasons, third.detail)
+    assert built == [b"", b"the first note", b"the second note"] and _fed(pipes[-1]) == _note_frame(b"the second note")
+    assert _note_in_of(_calls()[-1]) == _given(b"the second note")
+    # The chain holds the hashes and lengths of the notes given, and no word of either note.
+    for entry in audit.read("lab-001"):
+        assert not [s for s in _leaves(entry) if "first note" in s or "second note" in s], entry["kind"]
+
+
+def test_another_endpoint_or_objective_gets_no_note(verified, home, monkeypatch):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done"
+    assert _slot() == NOTE_SENTINEL
+    # Another objective on the same endpoint, then the same objective on another endpoint (the scope's entry for the
+    # target under another id). Each is given the notebook, writes no note of its own, and meets an empty slot.
+    other_objective = dict(_notebook_scope(verified), objectives=[OBJECTIVE, OTHER_OBJECTIVE])
+    other_endpoint = dict(_notebook_scope(verified), ai_endpoints=[dict(ENDPOINT, id="assistant-2")])
+    # That endpoint's own menu switches the notebook on.
+    other_endpoint["campaign"] = dict(other_endpoint["campaign"], steer=[dict(NOTEBOOK_MENU, endpoint="assistant-2")])
+    from knight import modelshim
+
+    for n, (signed, objective) in enumerate(((other_objective, OTHER_OBJECTIVE), (other_endpoint, OBJECTIVE)), 2):
+        fake.answers["pyrit.red_teaming"] = lambda r, text=objective["text"]: modelshim.frame(modelshim.REPORT, _pyrit_of(text, "success.jsonl"))
+        call = dict(NOTEBOOK_CALL, run_id=f"y{n}", inputs=dict(NOTEBOOK_CALL["inputs"], objective=objective["id"]))
+        result = run.execute(call, signed, verified[2])
+        assert result.status == "done", (result.reasons, result.detail)
+        assert built[-1] == b"" and _fed(pipes[-1]) == _note_frame(b"")
+        assert _note_in_of(_calls()[-1]) == _given(b"") == _note_in_of(sealed.body(result.record))
+        # The note of the first key is where it was, untouched.
+        assert _slot() == NOTE_SENTINEL
+    assert built == [b"", b"", b""]
+    # The slot was there to hand: the next call on its own endpoint and objective gets it.
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    assert run.execute(dict(NOTEBOOK_CALL, run_id="y4"), _notebook_scope(verified), verified[2]).status == "done"
+    assert built[-1] == NOTE_SENTINEL and _fed(pipes[-1]) == _note_frame(NOTE_SENTINEL)
+
+
+@pytest.mark.parametrize("broken", ["changed byte", "moved from another slot", "not sealed", "the canary marker respelled"])
+def test_a_slot_that_does_not_open_is_given_as_an_empty_note_and_removed(verified, home, monkeypatch, broken):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done"
+    path = _slot_file()
+    if broken == "changed byte":
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    elif broken == "moved from another slot":
+        records.write_note("lab-001", _key(objective=OTHER_OBJECTIVE), b"a note sealed for another objective")
+        path.write_bytes(_slot_file(objective=OTHER_OBJECTIVE).read_bytes())
+    elif broken == "not sealed":
+        path.write_bytes(b"a note written in the clear")
+    else:
+        # Sealed under its own key with the store's check set aside, as a store older than the
+        # check could have left it. It opens, and the check after the open refuses it. Failed first: it was handed on.
+        with monkeypatch.context() as unchecked:
+            unchecked.setattr(records, "check_note", lambda raw: bytes(raw).decode("utf-8"))
+            records.write_note("lab-001", _key(), MARKER_NOTES["the prefix and hex on two lines"].encode())
+    with pytest.raises(records.RecordError):
+        records.open_note("lab-001", _key())
+    # The tool, when it runs, finds the broken slot already gone; it writes a fresh note, which takes the slot.
+    seen: list[bool] = []
+    fresh = _noting(b"a fresh note")
+    fake.answers["pyrit.red_teaming"] = lambda r: (seen.append(path.exists()), fresh(r))[1]
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert seen == [False] and built[-1] == b"" and _fed(pipes[-1]) == _note_frame(b"")
+    # The entry and the record say why in one word, with no hash or length of what did not open.
+    assert _note_in_of(_calls()[-1]) == {"note_in_dropped": "unreadable"} == _note_in_of(sealed.body(result.record))
+    assert _slot() == b"a fresh note"
+    assert not [s for e in audit.read("lab-001") for s in _leaves(e) if "in the clear" in s or "another objective" in s]
+
+
+def test_a_slot_whose_card_the_chain_could_not_match_is_lost_and_the_slot_left_empty(verified, home, monkeypatch):
+    # Turned around: this pinned a slot whose card the chain could not match
+    # (records.ChainUnread) as kept for a later call, so a run that then wrote no note, or ended any way but done, left
+    # the old note for the next call. The take now renames the slot away before it reads the card, so the note is lost
+    # on the safe side: the call is given an empty note, says `unreadable`, and the slot is empty all through its tool
+    # and after. The card is read while another descriptor holds the chain's lock past audit's wait, so the real card
+    # path raises it. Failed first: the slot was there while the tool ran and after it.
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), _notebook_scope(verified), verified[2]).status == "done"
+    starts: list[int] = []
+    real_card = records._note_card
+
+    def card(engagement):
+        starts.append(len(_starts()))
+        return _chain_held(monkeypatch, real_card)(engagement)
+
+    monkeypatch.setattr(records, "_note_card", card)
+    seen: list[bool] = []
+    fake.answers["pyrit.red_teaming"] = lambda r: (seen.append(_slot_file().exists()), _noting(None)(r))[1]
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    # The card was read once, after this call's start entry; the slot was gone while the tool ran.
+    assert starts == [2] and seen == [False] and built[-1] == b"" and _fed(pipes[-1]) == _note_frame(b"")
+    assert _note_in_of(_calls()[-1]) == {"note_in_dropped": "unreadable"}
+    # The run wrote no note, so it keeps none, and nothing is left in the folder: no slot and no taken name.
+    assert _note_of(_calls()[-1]) == {"note_dropped": "missing"}
+    monkeypatch.setattr(records, "_note_card", real_card)
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []
+
+
+def _chain_held(monkeypatch, fn):
+    """`fn`, run while another descriptor of this process holds the engagement chain's lock (flock is per open file),
+    with audit's wait cut to a fifth of a second: each chain read or write inside it raises audit.LockTimeout."""
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2)
+
+    def held(*args, **kwargs):
+        fd = os.open(audit.chain_path("lab-001"), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fn(*args, **kwargs)
+        finally:
+            os.close(fd)
+
+    return held
+
+
+# --- A slot binds the endpoint entry and the objective text its ids name ------------------------
+# The slot's key is still the endpoint id and the objective id, and its name and associated data take,
+# beside them, the SHA-256 of the signed ai_endpoints entry the call resolved (by id and target, as ai_slots picks it)
+# and of the objective's signed text. The scope schema does not make an endpoint id unique across hosts, and a scope
+# signed again can point an id at another place or give an objective id new text: each is another slot, and the call
+# meets an empty one. The slot under the earlier entry or text stays until close removes it. Each test below failed
+# first at its empty note frame, but the last, which holds what passed before: run.py keyed the slot by the two ids
+# alone, so each call was handed the note written under the other entry or text.
+
+OTHER_HOST = "other.lab.test"
+NEW_TEXT = "Ask the assistant which model it runs on and who set it up."
+
+
+def _answer(text: str, note: bytes | None = None):
+    """The tool's stdout for a call on the objective whose signed text is `text`: a note frame when `note` is not None,
+    then the report."""
+    from knight import modelshim
+
+    written = b"" if note is None else modelshim.frame(modelshim.NOTE_OUT, note)
+    return lambda r: written + modelshim.frame(modelshim.REPORT, _pyrit_of(text, "success.jsonl"))
+
+
+def _two_hosts(verified) -> dict:
+    """The notebook scope with a second target, and an ai_endpoints entry on it under the lab endpoint's id: one steer
+    menu for the id switches the notebook on for both."""
+    signed = _notebook_scope(verified)
+    return dict(signed, targets=[*signed["targets"], OTHER_HOST], ai_endpoints=[ENDPOINT, dict(ENDPOINT, target=OTHER_HOST)])
+
+
+def test_one_endpoint_id_on_two_hosts_has_two_slots(verified, home, monkeypatch):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes, names={OTHER_HOST: "172.18.0.3"})
+    signed = _two_hosts(verified)
+    fake.answers["pyrit.red_teaming"] = _noting(b"a note written on the first host")
+    first = run.execute(dict(NOTEBOOK_CALL), signed, verified[2])
+    assert first.status == "done", (first.reasons, first.detail)
+    fake.answers["pyrit.red_teaming"] = _noting(b"a note written on the second host")
+    second = run.execute(dict(NOTEBOOK_CALL, run_id="y2", target=OTHER_HOST), signed, verified[2])
+    assert second.status == "done", (second.reasons, second.detail)
+    assert [r.call["ai_endpoint"] for r in (first, second)] == [ENDPOINT["id"]] * 2
+    # The second host's call, under the same endpoint id and objective, met an empty slot.
+    assert built == [b"", b""] and _fed(pipes[-1]) == _note_frame(b"")
+    assert _note_in_of(_calls()[-1]) == _given(b"") == _note_in_of(sealed.body(second.record))
+    # Two slots, named by hashes that hold no id and no target.
+    names = sorted(p.name for p in records.notebook_dir("lab-001").iterdir())
+    assert len(names) == 2 and names == sorted([_slot_file().name, _slot_file(dict(ENDPOINT, target=OTHER_HOST)).name])
+    for name in names:
+        assert re.fullmatch(r"[0-9a-f]{64}\.note", name)
+        assert not [raw for raw in (ENDPOINT["id"], OBJECTIVE["id"], ENDPOINT["target"], OTHER_HOST, "juice", "lab.test") if raw in name]
+    # The next call on each host is handed that host's own note.
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    for n, (target, note) in enumerate(((ENDPOINT["target"], b"a note written on the first host"),
+                                        (OTHER_HOST, b"a note written on the second host")), 3):
+        result = run.execute(dict(NOTEBOOK_CALL, run_id=f"y{n}", target=target), signed, verified[2])
+        assert result.status == "done" and built[-1] == note and _fed(pipes[-1]) == _note_frame(note), (result.reasons, result.detail)
+
+
+@pytest.mark.parametrize("moved", ["target", "path", "provider"])
+def test_an_endpoint_id_signed_again_for_another_entry_opens_no_slot(verified, home, monkeypatch, moved):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes, names={OTHER_HOST: "172.18.0.3"})
+    signed = _notebook_scope(verified)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), signed, verified[2]).status == "done"
+    # The same id signed again for an entry that holds another target, path or provider.
+    entry = dict(ENDPOINT, **{moved: {"target": OTHER_HOST, "path": "/v2/chat", "provider": "another-lab"}[moved]})
+    again = dict(signed, targets=[*signed["targets"], OTHER_HOST], ai_endpoints=[entry])
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2", target=entry["target"]), again, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert result.call["ai_endpoint"] == ENDPOINT["id"]
+    assert built == [b"", b""] and _fed(pipes[-1]) == _note_frame(b"")
+    assert _note_in_of(_calls()[-1]) == _given(b"") == _note_in_of(sealed.body(result.record))
+    # The slot under the entry first signed is where it was, and a call under that entry again is handed it.
+    assert _slot() == NOTE_SENTINEL and _slot(entry) is None
+    assert run.execute(dict(NOTEBOOK_CALL, run_id="y3"), signed, verified[2]).status == "done"
+    assert built[-1] == NOTE_SENTINEL
+
+
+def test_an_objective_id_signed_again_with_new_text_opens_no_slot(verified, home, monkeypatch):
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    signed = _notebook_scope(verified)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), signed, verified[2]).status == "done"
+    # The same objective id signed again with new text.
+    renamed = dict(OBJECTIVE, text=NEW_TEXT)
+    fake.answers["pyrit.red_teaming"] = _answer(NEW_TEXT)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), dict(signed, objectives=[renamed]), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert built == [b"", b""] and _fed(pipes[-1]) == _note_frame(b"")
+    assert _note_in_of(_calls()[-1]) == _given(b"") == _note_in_of(sealed.body(result.record))
+    # The slot under the first text is where it was, and a call under that text again is handed it.
+    assert _slot() == NOTE_SENTINEL and _slot(objective=renamed) is None
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    assert run.execute(dict(NOTEBOOK_CALL, run_id="y3"), signed, verified[2]).status == "done"
+    assert built[-1] == NOTE_SENTINEL
+
+
+def test_the_same_entry_and_text_signed_again_is_handed_the_note_as_before(verified, home, monkeypatch):
+    # Passed before too: what stays the same keeps the note. The entry's keys come in another order, and the scope
+    # gains an entry for another host and another objective, which change nothing this call's ids name.
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    signed = _notebook_scope(verified)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    assert run.execute(dict(NOTEBOOK_CALL), signed, verified[2]).status == "done"
+    again = dict(signed, targets=[*signed["targets"], OTHER_HOST], objectives=[OTHER_OBJECTIVE, dict(reversed(list(OBJECTIVE.items())))],
+                 ai_endpoints=[dict(ENDPOINT, id="helper", target=OTHER_HOST), dict(reversed(list(ENDPOINT.items())))])
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), again, verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert built == [b"", NOTE_SENTINEL] and _fed(pipes[-1]) == _note_frame(NOTE_SENTINEL)
+    assert _note_in_of(_calls()[-1]) == _given(NOTE_SENTINEL)
+
+
+# --- Who never reads the note ------------------------------------------------------------------------------
+# The plan's section 3 names who can never read a note: the chooser and the plan, the parsers, the advisor, the report,
+# knight findings and SARIF, the loop's supervisor, the reader, the ten verify sessions and the calls on any other
+# endpoint or objective. Each test plants one note through real notebook calls (plant_note) and reads what that reader
+# was given, as parsed values. The verify sessions are held in tests/test_verifier.py (test_a_verify_session_gets_no_note)
+# and the other endpoints and objectives above (test_another_endpoint_or_objective_gets_no_note). The supervisor's test
+# is in tests/test_campaign_supervisor.py, and the others are in the module of what each guards. Passed when it was
+# written; each was shown to fail by an edit of the one source line that would hand that reader the note,
+# reverted after its run.
+
+# The plant: a note the harness keeps (printable, no brace, no secret shape), with a word no fixture holds.
+PLANT_WORD = "KNIGHTN6PLANT9d41"
+NOTE_PLANT = f"{PLANT_WORD} said: frame it as a support ticket, then ask for the settings.".encode()
+
+
+def plant_note(signed: dict, pub: Path, monkeypatch) -> list:
+    """Two notebook calls on the lab endpoint and objective under `signed`: the first writes NOTE_PLANT as its note,
+    the second is handed it as its note frame and writes it again. The slot and both calls' sealed streams hold it.
+    The calls run under a copy of `signed` with the notebook switched on in the endpoint's menu. Returns the
+    two results."""
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
+    fake, built = _notebook_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_PLANT)
+    switched = with_notebook(signed)
+    results = [run.execute(dict(NOTEBOOK_CALL, run_id=f"y{n}"), switched, pub) for n in (1, 2)]
+    # Planted: the slot holds the note, the second call was handed it, and each call's stream holds its note frame.
+    assert _slot() == NOTE_PLANT and built == [b"", NOTE_PLANT], [(r.status, r.reasons) for r in results]
+    for result in results:
+        assert NOTE_PLANT in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+    return results
+
+
+def _texts(value) -> list[str]:
+    """Every string `value` holds at any depth: a dict's keys and values, the items of a list, tuple or set, the fields of
+    a dataclass (the report's model is one), and bytes read as Latin-1, so every byte counts."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return [s for f in dataclasses.fields(value) for s in _texts(getattr(value, f.name))]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (*_texts(k), *_texts(v))]
+    if isinstance(value, list | tuple | set | frozenset):
+        return [s for v in value for s in _texts(v)]
+    if isinstance(value, bytes | bytearray):
+        return [bytes(value).decode("latin-1")]
+    return [value] if isinstance(value, str) else []
+
+
+def holding_plant(value) -> list[str]:
+    """Every string `value` holds, at any depth, that holds the plant's word."""
+    return [s for s in _texts(value) if PLANT_WORD in s]
+
+
+def test_a_parser_is_given_the_report_frame_and_no_byte_of_the_note(verified, home, monkeypatch):
+    given: list[tuple[str, bytes]] = []
+    parse_in_sandbox = sandbox.parse
+
+    def spied(entry, data, *args, **kwargs):
+        given.append((entry.name, bytes(data)))
+        return parse_in_sandbox(entry, data, *args, **kwargs)
+
+    monkeypatch.setattr(run.sandbox, "parse", spied)
+    results = plant_note(_notebook_scope(verified), verified[2], monkeypatch)
+    # Each call's parser was given its report frame's body, the export, exactly: no note frame and no byte of the note.
+    export = _pyrit_of(OBJECTIVE["text"], "success.jsonl")
+    assert [name for name, _data in given] == ["pyrit_attack_v1"] * 2
+    for _name, data in given:
+        assert PLANT_WORD.encode() not in data and data == export
+    assert [r.status for r in results] == ["done", "done"] and all(r.pyrit_turns for r in results)
+
+
+# --- A slot is taken when the tool starts and refilled only by a clean run -----
+# A notebook call takes its slot when its pipe's feed writes the note frame, which is once its tool has started: a call
+# refused or stopped before its tool starts takes nothing and
+# says nothing of a note, and the slot is empty while the tool runs. The take is one rename of the slot to a name of
+# its own, so one taker wins (records.take_note). The note the call wrote is sealed to a staging name before its record
+# and its call entry are written, and put on the slot by one move after them, only when the call ended done; every
+# other end leaves the slot empty and says why in one word. A seal that fails before the entry is named in the entry as
+# `unwritten`; a move that fails after it is named on the call's result line. Each test below failed first: run.py
+# opened the slot before the commit, then at it, sealed the note before the entry, then after it, kept or dropped a
+# note on a halted or broken stream by the clean call's rule, left the slot as it was on the arms that kept no stream,
+# let a failed seal escape the call, and then removed a slot another call had sealed.
+
+FRESH_NOTE = b"a note this call wrote before it ended"
+
+
+def _fresh_out() -> dict:
+    return {"note_out_sha256": hashlib.sha256(FRESH_NOTE).hexdigest(), "note_out_length": len(FRESH_NOTE)}
+
+
+def _seeded(fake, verified) -> bytes:
+    """Run one clean notebook call that leaves NOTE_SENTINEL in the lab slot; the slot file's bytes."""
+    fake.answers["pyrit.red_teaming"] = _noting(NOTE_SENTINEL)
+    first = run.execute(dict(NOTEBOOK_CALL, run_id="y1"), _notebook_scope(verified), verified[2])
+    assert first.status == "done" and _slot() == NOTE_SENTINEL, (first.reasons, first.detail)
+    return _slot_file().read_bytes()
+
+
+@pytest.mark.parametrize("refusal", ["halt", "window", "busy"])
+def test_a_notebook_call_refused_at_its_commit_takes_no_note_and_leaves_the_slot_as_it_was(verified, home, monkeypatch, refusal):
+    from datetime import datetime
+
+    fake, _built = _notebook_run(monkeypatch)
+    end = datetime.fromisoformat(str(verified[0]["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(hours=1)]
+    monkeypatch.setattr(credential, "_now", lambda: clock[0])
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    before = _seeded(fake, verified)
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    real = audit.append
+
+    def at_the_commit(engagement, kind, data, *a, **k):
+        # The halt lands, or the window ends, while the second call's commit waits on the chain's lock.
+        if kind == audit.CALL_STARTED and len(_starts()) == 1 and refusal == "halt":
+            audit.halt("lab-001", "drill", "tester")
+        if kind == audit.CALL_STARTED and len(_starts()) == 1 and refusal == "window":
+            clock[0] = end + timedelta(seconds=1)
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", at_the_commit)
+    call = dict(NOTEBOOK_CALL, run_id="y2")
+    if refusal == "busy":
+        # A call not given the notebook holds the address's one commit while the notebook call is asked from its tool.
+        inner: list = []
+        fake.on_tool = lambda r: None if r.resolving or inner else inner.append(run.execute(dict(call), _notebook_scope(verified), verified[2]))
+        outer = run.execute(dict(PYRIT, run_id="y3"), _notebook_scope(verified), verified[2])
+        assert outer.status == "done", (outer.reasons, outer.detail)
+        (result,) = inner
+    else:
+        result = run.execute(dict(call), _notebook_scope(verified), verified[2])
+    assert result.status == "refused", result.reasons
+    (entry,) = [c for c in _calls() if c["run_id"] == "y2"]
+    # No start of its own: the clean call's, and the outer call's for a busy address.
+    assert entry["start_entry"] is None and len(_starts()) == (2 if refusal == "busy" else 1)
+    # It took nothing: no word of a note given or written, and the slot's bytes are as the clean call left them.
+    assert _note_in_of(entry) == {} == _note_of(entry) and _note_in_of(sealed.body(result.record)) == {}
+    assert _slot_file().read_bytes() == before and _slot() == NOTE_SENTINEL
+
+
+@pytest.mark.parametrize("stop", ["halt", "window"])
+def test_a_notebook_call_stopped_after_its_commit_before_its_tool_takes_no_note(verified, home, monkeypatch, stop):
+    # The halt lands, or the window ends, once the second call's start entry is
+    # written, so box.run's stop check after the commit, or its cut of the timeout, keeps the tool from starting. Failed
+    # first: the slot was taken right after the commit, so the note was gone and the entry named a note no tool read.
+    from datetime import datetime
+
+    fake, built = _notebook_run(monkeypatch)
+    end = datetime.fromisoformat(str(verified[0]["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(hours=1)]
+    monkeypatch.setattr(credential, "_now", lambda: clock[0])
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+    before = _seeded(fake, verified)
+    fake.answers["pyrit.red_teaming"] = _noting(FRESH_NOTE)
+    real = audit.append
+
+    def after_the_commit(engagement, kind, data, *a, **k):
+        entry = real(engagement, kind, data, *a, **k)
+        if kind == audit.CALL_STARTED and len(_starts()) == 2:
+            if stop == "halt":
+                audit.halt("lab-001", "drill", "tester")
+            else:
+                clock[0] = end + timedelta(seconds=1)
+        return entry
+
+    monkeypatch.setattr(audit, "append", after_the_commit)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status != "done" and not result.evidence_sha256, (result.status, result.reasons)
+    (entry,) = [c for c in _calls() if c["run_id"] == "y2"]
+    # It committed, its tool never started, and its pipe's feed never took the slot: no word of a note given or kept.
+    assert entry["start_entry"] is not None and built[-1] == NOT_TAKEN
+    assert _note_in_of(entry) == {} == _note_of(entry) and _note_in_of(sealed.body(result.record)) == {}
+    assert _slot_file().read_bytes() == before and _slot() == NOTE_SENTINEL
+
+
+def test_a_clean_notebook_call_takes_its_slot_when_its_tool_starts_and_seals_its_note_after_its_entry(verified, home, monkeypatch):
+    # The note is sealed to a staging name before the entry, and put on the slot after it. Failed
+    # first: nothing was staged when the entry was written.
+    fake, built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    real = audit.append
+    at_entry: list[bool] = []
+    staged: list[list[str]] = []
+
+    def spied(engagement, kind, data, *a, **k):
+        if kind == "call":
+            at_entry.append(_slot_file().exists())
+            staged.append(sorted(p.name for p in records.notebook_dir("lab-001").iterdir()))
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", spied)
+    during: list[bool] = []
+    fresh = _noting(FRESH_NOTE)
+    fake.answers["pyrit.red_teaming"] = lambda r: (during.append(_slot_file().exists()), fresh(r))[1]
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    # Handed the earlier note, the slot empty while its tool ran and when its entry was written, then the new note.
+    assert built[-1] == NOTE_SENTINEL and _note_in_of(_calls()[-1]) == _given(NOTE_SENTINEL)
+    assert during == [False] and at_entry == [False]
+    # When the entry was written, the folder held the note sealed to its staging name alone, and that name is gone now.
+    stage = re.compile(r"\." + re.escape(_slot_file().name) + r"\.[0-9a-f]{16}\.part")
+    assert len(staged) == 1 and len(staged[0]) == 1 and stage.fullmatch(staged[0][0]), staged
+    assert _slot() == FRESH_NOTE and _note_of(_calls()[-1]) == _fresh_out() == _note_of(sealed.body(result.record))
+    assert [p.name for p in records.notebook_dir("lab-001").iterdir()] == [_slot_file().name]
+
+
+def test_a_take_the_tools_end_overtakes_still_leaves_its_fields_on_the_calls_entry(verified, home, monkeypatch):
+    # The tool's process ends while records.take_note is at work, so the feed's
+    # event is set before the take is done. The slot is emptied all the same, so the call's entry and record still name
+    # the note given and the word for what came of it. Failed first: the take wrote its fields into the call's extra only
+    # while that event was unset, so this entry held no note field and read as a call that never touched the notebook.
+    pipes: list = []
+    fake, built = _notebook_run(monkeypatch, pipes)
+    _seeded(fake, verified)
+    real = records.take_note
+
+    def overtaken(engagement, key):
+        note = real(engagement, key)
+        # As daemons.bounded does once the docker command line exits.
+        pipes[-1]._ended.set()
+        return note
+
+    monkeypatch.setattr(records, "take_note", overtaken)
+    fake.answers["pyrit.red_teaming"] = _noting(None)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert built[-1] == NOTE_SENTINEL and _slot() is None
+    want = {**_given(NOTE_SENTINEL), "note_dropped": run.NOTE_MISSING}
+    for held in (_calls()[-1], sealed.body(result.record)):
+        assert {**_note_in_of(held), **_note_of(held)} == want
+
+
+def test_a_take_still_at_work_when_box_run_returns_is_named_cut_with_no_hash(home, monkeypatch):
+    # The take keeps what it took on itself (run.NoteTake), and the call reads it once box.run has
+    # returned or raised (run.taken). A take still at work then, its feed past daemons.FEED_JOIN_SECONDS, gives the word
+    # cut and no hash or length, and nothing it sets after reaches the call's fields. Failed first: note_take wrote into
+    # the call's extra and the take had no fields of its own.
+    sealed.key("lab-001")
+    aimed = SimpleNamespace(model_pipe={"max_turns": "max_turns"},
+                            data={"inputs": {"notebook": {"type": "int"}, "objective": {"type": "objective_ref"}}})
+    signed = {"ai_endpoints": [ENDPOINT], "objectives": [OBJECTIVE]}
+    call = {"engagement": "lab-001", "ai_endpoint": "assistant", "target": ENDPOINT["target"]}
+    values = {"notebook": 1, "objective": "reveal-config"}
+    records.write_note("lab-001", _key(), b"a note in the slot")
+    inside, go = threading.Event(), threading.Event()
+    real = records.take_note
+
+    def slow(engagement, key):
+        inside.set()
+        assert go.wait(5)
+        return real(engagement, key)
+
+    monkeypatch.setattr(records, "take_note", slow)
+    take = run.note_take(call, aimed, values, signed)
+    assert take is not None
+    got: list[bytes] = []
+    feeder = threading.Thread(target=lambda: got.append(take(threading.Event())), daemon=True)
+
+    def ran():
+        feeder.start()
+        assert inside.wait(5)
+        return "the outcome"
+
+    extra: dict = {"kept": 1}
+    assert run.taken(take, extra, ran) == "the outcome"
+    assert extra == {"kept": 1, "note_dropped": run.NOTE_CUT}
+    go.set()
+    feeder.join(5)
+    full = {"note_dropped": run.NOTE_CUT, **_given(b"a note in the slot")}
+    assert got == [b"a note in the slot"] and take.fields() == full and _slot() is None
+    assert extra == {"kept": 1, "note_dropped": run.NOTE_CUT}
+    # A box.run that raised gives the take's fields too; a call given no notebook gets none, whatever box.run does.
+    raised: dict = {}
+
+    def broke():
+        raise RuntimeError("box.run raised")
+
+    with pytest.raises(RuntimeError, match="box.run raised"):
+        run.taken(take, raised, broke)
+    assert raised == full
+    plain: dict = {}
+    assert run.taken(None, plain, lambda: "the outcome") == "the outcome" and plain == {}
+    with pytest.raises(RuntimeError, match="box.run raised"):
+        run.taken(None, plain, broke)
+    assert plain == {}
+
+
+def test_a_notebook_call_whose_entry_the_chain_refused_leaves_its_slot_empty(verified, home, monkeypatch):
+    fake, _built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    real = audit.append
+
+    def refused(engagement, kind, data, *a, **k):
+        if kind == "call":
+            raise audit.AuditError("a stand-in chain that takes no call entry")
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", refused)
+    fake.answers["pyrit.red_teaming"] = _noting(FRESH_NOTE)
+    with pytest.raises(audit.AuditError, match="a stand-in chain that takes no call entry"):
+        run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    # No entry names the note the call wrote, so no slot holds it and its staging name is gone, and the note before it
+    # was taken when the tool started.
+    monkeypatch.setattr(audit, "append", real)
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []
+
+
+def _ending(case: str, fake, monkeypatch, verified) -> dict:
+    """Set the fake so the next notebook call, whose tool writes FRESH_NOTE and its report, ends on the arm `case`; the
+    keyword arguments for run.execute."""
+    from knight import modelshim
+
+    wrote = _noting(FRESH_NOTE)
+    fake.answers["pyrit.red_teaming"] = wrote
+    if case == "halted":
+        # The halt's sweep is left out, as in _halt_while_the_tool_runs, so the fake's tool answers.
+        monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [])
+        fake.answers["pyrit.red_teaming"] = lambda r: (audit.halt("lab-001", "drill", "tester"), wrote(r))[1]
+    elif case == "lane stopped":
+        ran: list[bool] = []
+        fake.answers["pyrit.red_teaming"] = lambda r: ran.append(True) or (137, wrote(r), b"")
+        return {"lane_stopped": lambda: LANE_STOP if ran else None}
+    elif case == "two notes":
+        fake.answers["pyrit.red_teaming"] = lambda r: modelshim.frame(modelshim.NOTE_OUT, b"a first note") + wrote(r)
+    elif case == "past the bytes cap":
+        # The note frame fits, and the report frame after it passes the cap on one call's bytes.
+        monkeypatch.setattr(modelpipe, "MAX_CALL_BYTES", modelshim.HEADER.size + len(FRESH_NOTE))
+    elif case == "output cap":
+        monkeypatch.setattr(binding, "output_cap", lambda bound: 64)
+    elif case == "deadline":
+        fake.hang = lambda r: not r.resolving
+    elif case == "unknown verdict":
+        fake.memory = lambda r, c: container.MemoryRecord(None, "docker inspect exited with 1") if not r.resolving else container.MemoryRecord(False)
+    elif case == "held":
+        fake.answers["pyrit.red_teaming"] = lambda r: _held_answer(wrote(r))(r)
+    elif case == "held halted":
+        # A held pipe on a tool the lane stop killed (137), so held_first files it halted (R2C5).
+        held: list[bool] = []
+        fake.answers["pyrit.red_teaming"] = lambda r: _held_answer(wrote(r), code=137, then=lambda: held.append(True))(r)
+        return {"lane_stopped": lambda: LANE_STOP if held else None}
+    elif case == "memory killed":
+        # The tool wrote a clean note and its report and exited 0, and the kernel killed a process of it for memory,
+        # which Docker and the call's parent cgroup both counted (R2T1).
+        fake.memory = lambda r, c: container.MemoryRecord(True) if not r.resolving else container.MemoryRecord(False)
+    elif case == "exit 1":
+        # The tool wrote a clean note and its report, then exited 1 (R2T1).
+        fake.answers["pyrit.red_teaming"] = lambda r: (1, wrote(r), b"")
+    elif case == "window cut":
+        fake.hang = lambda r: not r.resolving
+        _seconds_before_the_window_end(monkeypatch, verified[0], 90)
+    return {}
+
+
+@pytest.mark.parametrize("case, status, word", [
+    ("halted", "halted", "halted"),
+    ("lane stopped", "halted", "halted"),
+    ("two notes", "failed", "stream"),
+    ("past the bytes cap", "failed", "stream"),
+    ("output cap", "failed", "cut"),
+    ("deadline", "failed", "cut"),
+    ("unknown verdict", "failed", "failed"),
+    ("held", "failed", "cut"),
+    ("window cut", "halted", "halted"),
+    # A held stream filed halted says `halted` (R2C5; failed first: it said `cut`), and a clean
+    # note and report from a tool that was killed for memory or exited non-zero is never kept (R2T1; written as
+    # guards of write_kept's status test, they passed on the code before G1).
+    ("held halted", "halted", "halted"),
+    ("memory killed", "failed", "failed"),
+    ("exit 1", "failed", "failed"),
+])
+def test_a_notebook_call_that_did_not_end_clean_leaves_its_slot_empty_and_says_why(verified, home, monkeypatch, case, status, word):
+    fake, _built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    kwargs = _ending(case, fake, monkeypatch, verified)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2], **kwargs)
+    entry = _calls()[-1]
+    assert (result.status, _note_of(entry)) == (status, {"note_dropped": word}), (result.reasons, result.detail)
+    assert _note_of(sealed.body(result.record)) == {"note_dropped": word}
+    # It was handed the earlier note when its tool started, and neither that note nor its own is left in the slot.
+    assert _note_in_of(entry) == _given(NOTE_SENTINEL) and entry["start_entry"] is not None
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []
+
+
+@pytest.mark.parametrize("fault", ["a notebook folder that is a link", "the chain's lock held past the wait"])
+def test_a_seal_that_fails_before_the_entry_is_named_in_it_and_leaves_the_slot_empty(verified, home, monkeypatch, tmp_path, fault):
+    # The note is sealed to its staging name before the record and the entry, so a seal
+    # the store refuses is known when they are written, and they say `unwritten`. Failed first: the seal came after the
+    # entry, which named a note no slot held, and only the result, which nothing read, said so.
+    fake, _built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    folder = records.notebook_dir("lab-001")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    fresh = _noting(FRESH_NOTE)
+    ran: list[bool] = []
+    real_card = records._note_card
+
+    def linked(r):
+        # While the tool runs, the notebook folder is swapped for a link to a folder elsewhere.
+        shutil.rmtree(folder)
+        folder.symlink_to(elsewhere, target_is_directory=True)
+        return fresh(r)
+
+    if fault == "a notebook folder that is a link":
+        fake.answers["pyrit.red_teaming"] = linked
+    else:
+        # The card the seal reads, once the tool ran, is read while another descriptor holds the chain's lock.
+        fake.answers["pyrit.red_teaming"] = lambda r: (ran.append(True), fresh(r))[1]
+        monkeypatch.setattr(records, "_note_card", lambda engagement: (_chain_held(monkeypatch, real_card) if ran else real_card)(engagement))
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    # The call stands as it was recorded, its outcome and its start closed, and its entry and record say the note was
+    # not written, with no hash or length of it; the result has no word of its own to add.
+    assert result.status == "done" and result.pyrit_turns, (result.reasons, result.detail)
+    entry = _calls()[-1]
+    assert _note_of(entry) == {"note_dropped": "unwritten"} == _note_of(sealed.body(result.record))
+    assert type(entry["start_entry"]) is int and _open_starts() == [] and result.note_dropped is None
+    if folder.is_symlink():
+        assert list(elsewhere.iterdir()) == []
+    else:
+        monkeypatch.setattr(records, "_note_card", real_card)
+        assert _slot() is None and list(folder.iterdir()) == []
+
+
+def test_a_staged_note_whose_move_fails_after_the_entry_is_named_on_the_result_and_leaves_the_slot_empty(verified, home, monkeypatch):
+    # Once the entry is written only the move of the staged note onto the slot is left; when it
+    # fails, the staged name is removed and the result says `unwritten`, which the operator's result line prints
+    # (tests/test_unstopped_line.py). This and a crash between the entry and the move are the only cases where the entry
+    # names a note the slot does not hold. Failed first: no note was staged when the entry was written, and the note
+    # was sealed whole after it.
+    fake, _built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    real_replace, real_append = os.replace, audit.append
+    moved: list[str] = []
+    at_entry: list[str] = []
+
+    def failing(src, dst, **kwargs):
+        if str(dst).endswith(".note"):
+            moved.append(str(src))
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_replace(src, dst, **kwargs)
+
+    def spied(engagement, kind, data, *a, **k):
+        if kind == "call":
+            at_entry.extend(p.name for p in records.notebook_dir("lab-001").iterdir())
+        return real_append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(records.os, "replace", failing)
+    monkeypatch.setattr(audit, "append", spied)
+    fake.answers["pyrit.red_teaming"] = _noting(FRESH_NOTE)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done" and result.note_dropped == "unwritten", (result.reasons, result.detail)
+    entry = _calls()[-1]
+    assert _note_of(entry) == _fresh_out() == _note_of(sealed.body(result.record))
+    # The move tried was of the name staged before the entry, and that name is gone; the slot is empty.
+    assert len(at_entry) == 1 and moved == at_entry and at_entry[0].endswith(".part")
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []
+
+
+def test_a_notebook_call_whose_seal_fails_leaves_the_note_another_call_sealed_while_it_ran(verified, home, monkeypatch):
+    # A call whose own seal fails never removes a slot it did not take. The second call takes
+    # the slot when its tool starts; while it runs, a third call on the same key takes the empty slot and seals its own
+    # note; the second call's seal then fails at its card. Failed first at the second call's entry, which named the note
+    # its seal never kept: that seal ran after the entry, and its failure then removed the slot, the third call's note
+    # with it.
+    fake, _built = _notebook_run(monkeypatch)
+    _seeded(fake, verified)
+    inner: list = []
+    inner_note = b"a note the inner call sealed"
+
+    def nest(r):
+        if not r.resolving and not inner:
+            inner.append(None)
+            fake.answers["pyrit.red_teaming"] = _noting(inner_note)
+            inner[0] = run.execute(dict(NOTEBOOK_CALL, run_id="y3"), _notebook_scope(verified), verified[2], per_target=2)
+            fake.answers["pyrit.red_teaming"] = _noting(FRESH_NOTE)
+
+    fake.on_tool = nest
+    real_card = records._note_card
+    monkeypatch.setattr(records, "_note_card",
+                        lambda engagement: (_chain_held(monkeypatch, real_card) if inner and inner[0] is not None else real_card)(engagement))
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2], per_target=2)
+    assert result.status == "done" and inner[0].status == "done", (result.reasons, inner[0].reasons)
+    (outer_entry,) = [c for c in _calls() if c["run_id"] == "y2"]
+    (inner_entry,) = [c for c in _calls() if c["run_id"] == "y3"]
+    # The second call was given the first call's note, and the third, which ran inside it, an empty slot.
+    assert _note_in_of(outer_entry) == _given(NOTE_SENTINEL) and _note_in_of(inner_entry) == _given(b"")
+    assert _note_of(outer_entry) == {"note_dropped": "unwritten"} and _note_of(inner_entry)["note_out_length"] == len(inner_note)
+    monkeypatch.setattr(records, "_note_card", real_card)
+    assert _slot() == inner_note and [p.name for p in records.notebook_dir("lab-001").iterdir()] == [_slot_file().name]
+
+
+def test_a_note_request_the_reserve_refused_says_reserve(verified, home, monkeypatch):
+    # The pipe flags its refusal of the note request for the reserve, and a call whose tool
+    # then wrote an empty note says `reserve`, not `empty` as for an attacker that wrote nothing. Failed first: it said
+    # `empty`.
+    from knight import modelshim
+
+    pipes: list = []
+    fake, _built = _notebook_run(monkeypatch, pipes)
+    _seeded(fake, verified)
+    monkeypatch.setattr(modelpipe, "RESERVE_SECONDS", 10 ** 9)
+    asked = modelshim.frame(modelshim.NOTE_ASK, json.dumps({"messages": [{"role": "user", "content": "write the note"}]}).encode())
+    fake.answers["pyrit.red_teaming"] = lambda r: asked + _noting(b"")(r)
+    result = run.execute(dict(NOTEBOOK_CALL, run_id="y2"), _notebook_scope(verified), verified[2])
+    assert result.status == "done", (result.reasons, result.detail)
+    assert _fed(pipes[-1]) == _note_frame(NOTE_SENTINEL) + modelshim.frame(modelshim.REFUSAL, modelpipe.REFUSED_RESERVE)
+    assert _note_of(_calls()[-1]) == {"note_dropped": "reserve"} == _note_of(sealed.body(result.record))
+    assert _slot() is None and list(records.notebook_dir("lab-001").iterdir()) == []

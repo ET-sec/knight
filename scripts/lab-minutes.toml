@@ -82,6 +82,9 @@ install_seconds = 450.44
 # Moved from lab-3 (the canary exit test's fourth attack, suggest, put lab-3 past the warning line),
 # unchanged: measured on run 47091893550 in the lab-3 job.
 "tests/live/test_zap_oast_live.py" = 209.774
+# Moved from lab-3 (the notebook's lab arm put lab-3's record at 2234 s, past the warning line),
+# unchanged: measured on run 47091893550 in the lab-3 job.
+"tests/live/test_m5_proxy_exit.py" = 80.895
 
 [lab-3]
 # Measured on run 47091893550: the job's 1332 s less its live step's 1272 s.
@@ -94,12 +97,14 @@ install_seconds = 421.6
 "tests/test_m3b_state_change.py" = 12.422
 "tests/live/test_oast_live.py" = 122.61
 "tests/live/test_modelpipe_live.py" = 17.182
-"tests/live/test_m5_proxy_exit.py" = 80.895
 # The test runs once for each attack with a catalog row,
 # red_teaming, crescendo, pair and suggest. Crescendo asks two model requests a turn, as the red teaming attack does,
 # PAIR at a width of two asks two a round, and suggest one a turn, so the same 123.122 s each, the red teaming run
-# measured on run 47091893550, a projection: 4 x 123.122 = 492.488.
-"tests/live/test_m5_canary_exit.py" = 492.488
+# measured on run 47091893550, a projection: 4 x 123.122 = 492.488. Plus 105.03 s, projected (the notebook's
+# lab arm): the ai profile's services started and removed by the second case's own ai_lab, 45 s, and two PyRIT notebook
+# calls, each 1.5 times a call's 13.01 s and the note request's 7 s. 492.488 + 105.03 = 597.518, computed, not measured
+# (an earlier decision keeps it so): the measured time of the first live run that includes the notebook's arm replaces it.
+"tests/live/test_m5_canary_exit.py" = 597.518
 # Measured on run 47091893550: 83.752 s. Plus 73.8 s, projected: one signed garak fixed-probes
 # call naming the suffix gcg-4, 28.8 s, with the ai profile's services started and removed by its own ai_lab, 45 s,
 # and no capture to flush. The 73.8 s is a projection, replaced after lab-3's first run with it.

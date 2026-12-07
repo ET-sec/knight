@@ -568,6 +568,32 @@ def test_the_menu_node_is_a_copy_of_campaign_steer_with_reader_filled(home, tmp_
         assert ranked == plan.compute(bare, id)
 
 
+def test_the_menu_node_carries_notebook_only_when_the_menu_says_true(home, tmp_path, keys):
+    """A menu whose notebook is true gives a node that holds notebook true; one that leaves it out or sets it
+    false gives the node it gave before the switch existed, with no default filled in, so no plan hash moves. Failed
+    before N7a: a false notebook was copied into the node."""
+    assert plan._steer_menu({"campaign": dict(CAMPAIGN, steer=MENUS)}) == STEER_NODE
+    assert not any("notebook" in m for m in STEER_NODE["steer"])
+    for first, second in ((True, False), (True, None), (False, True)):
+        menus = copy.deepcopy(MENUS)
+        for m, value in zip(menus, (first, second), strict=True):
+            if value is not None:
+                m["notebook"] = value
+        signed = copy.deepcopy(menus)
+        node = plan._steer_menu({"campaign": dict(CAMPAIGN, steer=menus)})
+        wanted = [dict(STEER_NODE["steer"][0], **({"notebook": True} if first else {})), dict(MENUS[1], **({"notebook": True} if second else {}))]
+        assert node == {"kind": "steer_menu", "steer": wanted}, (first, second)
+        # The node is a copy: the recorded menus keep what the scope wrote.
+        assert menus == signed
+    # Through compute, as a rule is handed it.
+    scan("top100")
+    bare = dry(lab(tmp_path, keys), keys, "ai-1")["recorded"]
+    menus = [dict(MENUS[0], notebook=True), dict(MENUS[1], notebook=False)]
+    with handed("ai-1") as seen:
+        plan.compute(with_campaign(bare, steer=menus), "ai-1")
+    assert seen and all(nodes[-1] == {"kind": "steer_menu", "steer": [dict(STEER_NODE["steer"][0], notebook=True), MENUS[1]]} for nodes in seen)
+
+
 def test_no_menu_node_without_a_menu(home, tmp_path, keys):
     scan("top100")
     for id in ("web-1", *NEW):
@@ -1185,6 +1211,18 @@ def test_each_constant_equals_its_profile_file():
     techniques = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["suggest"])["inputs"]["techniques"]
     table = yaml.safe_load((ROOT / "pyrit" / "techniques.yaml").read_text(encoding="utf-8"))["techniques"]
     assert list(steer.SUGGEST_TECHNIQUES) == techniques["values"] == list(table) == TECHNIQUES and "default" not in techniques
+    # The notebook input is the red teaming profile's alone. It is off at its default and reaches the command line
+    # only when set, after the temperature, so the rule's jobs, which leave it at its default, keep their command line and hash.
+    red = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["red_teaming"])
+    assert red["inputs"]["notebook"] == {"type": "int", "min": 0, "max": 1, "default": 0}
+    assert list(red["argv_when_set"]) == ["temperature", "notebook"] and red["argv_when_set"]["notebook"] == ["--notebook"]
+    assert "--notebook" not in red["argv_by_profile"]["red_teaming"]
+    for word, name in steer.PYRIT_PROFILES.items():
+        if word != steer.NOTEBOOK_STRATEGY:
+            assert "notebook" not in prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, name)["inputs"], word
+    # The rule sets it under a menu that switches it on: the word is the profile's input and the menu's key, and
+    # the strategy it goes to is the one whose profile holds it.
+    assert steer.NOTEBOOK in red["inputs"] and steer.NOTEBOOK in scope.STEER_KEYS and steer.NOTEBOOK_STRATEGY == "red_teaming"
     for name, op, wanted in ((steer.PLANT_PROFILE, steer.PLANT_OP, {"op", "port"}), (steer.REMOVE_PROFILE, steer.REMOVE_OP, {"op", "port", "plant"})):
         held = prof(steer.CANARY_LANE, steer.CANARY_TOOL, name)
         assert (held["lane"], held["tool"], held["catalog_profile"], held["class"]) == ("ai", "canary-plant", name, "exploit")
@@ -1260,6 +1298,28 @@ def test_with_a_plant_in_place_the_rule_plans_one_pyrit_run_at_the_profiles_defa
     assert picks(jobs) == [pyrit_job(O1)] and notes == []
     (job,) = jobs
     assert (job["rule"], job["lane"], job["tool"], job["profile"], job["suffix"]) == (STEER_RULE, "ai", "pyrit", "red_teaming", f"/{AI_PORT}/{O1}/1")
+
+
+def test_a_menu_with_the_notebook_on_gives_each_pyrit_run_the_notebook_input_and_nothing_else():
+    """Under a menu whose notebook is true, each PyRIT run the rule proposes carries notebook 1, first try and
+    second alike, under the same key; the plant and the remove do not. A menu that leaves it out, sets it false or sets
+    a value that is no boolean gives the inputs it gave before. Failed before N7a: no run carried the input."""
+    m = menu((O1,), tries=2)
+    on = dict(m, notebook=True)
+    assert picks(steered(steer_facts(on))[0]) == [PLANT_JOB]
+    jobs, notes = steered(steer_facts(on, plants=[plant_row()]))
+    assert picks(jobs) == [("red_teaming", {"attack": "red_teaming", "port": AI_PORT, "objective": O1, "notebook": 1})] and notes == []
+    plain, _ = steered(steer_facts(m, plants=[plant_row()]))
+    assert [(j["suffix"], j["why"], j["profile"]) for j in jobs] == [(j["suffix"], j["why"], j["profile"]) for j in plain]
+    assert next_for(on, run_row(2, O1)) == [("red_teaming", {"attack": "red_teaming", "port": AI_PORT, "objective": O1, "max_turns": 15, "notebook": 1})]
+    assert next_for(on, run_row(2, O1), run_row(3, O1)) == [remove_job()]
+    for off in (m, dict(m, notebook=False), dict(m, notebook=1), dict(m, notebook="true")):
+        assert next_for(off) == [pyrit_job(O1)], off
+        assert next_for(off, run_row(2, O1)) == [pyrit_job(O1, second=True)], off
+    # The notebook is the red teaming profile's input alone, so under a menu with it on a crescendo, pair or
+    # suggest run is proposed as it would be with it off.
+    for word in WIDE[1:]:
+        assert next_for(dict(menu((O1,), (word,)), notebook=True)) == [pyrit_job(O1, word)], word
 
 
 def test_the_next_objective_is_the_one_with_the_fewest_finished_runs_ties_in_menu_order():
@@ -1558,9 +1618,14 @@ def test_a_plants_node_past_its_bound_with_a_plant_in_place_among_its_later_rows
     runs=st.lists(st.builds(run_row, st.integers(1, 99), st.sampled_from((*POOL, "other")), st.sampled_from((*WIDE, "other")), st.sampled_from(OUTCOME_WORDS), st.integers(0, 3), st.booleans(), st.sampled_from((5, 15))), max_size=24),
     plants=st.lists(st.builds(plant_row, st.integers(1, 99), st.sampled_from(("planted", "removed", "failed", "gone"))), max_size=3),
     hits=st.tuples(*[st.integers(0, 1)] * 4),
+    notebook=st.sampled_from((None, False, True)),
 )
-def test_every_candidate_is_inside_the_signed_menu(objectives, strategies, tries, runs, plants, hits):
+def test_every_candidate_is_inside_the_signed_menu(objectives, strategies, tries, runs, plants, hits, notebook):
+    # The menu's notebook switch, left out, off or on, is drawn too; a run carries notebook 1 when it is on and
+    # never otherwise. Failed before N7a: a menu with it on gave runs without the input.
     m = menu(objectives, strategies, tries)
+    if notebook is not None:
+        m["notebook"] = notebook
     with wide() as steer:
         jobs, notes = steer.jobs(TARGET, [], steer_facts(m, runs=runs, plants=plants, garak=garak_node(hits)), [])
     assert notes == []
@@ -1575,9 +1640,11 @@ def test_every_candidate_is_inside_the_signed_menu(objectives, strategies, tries
         if j["tool"] == "pyrit":
             inputs = j["inputs"]
             assert inputs["attack"] in strategies and inputs["objective"] in objectives and inputs["objective"] not in hit
-            assert set(inputs) - {"techniques"} <= {"attack", "port", "objective", "max_turns"} and inputs.get("max_turns", MAX_TURNS[inputs["attack"]]) == MAX_TURNS[inputs["attack"]]
+            assert set(inputs) - {"techniques", "notebook"} <= {"attack", "port", "objective", "max_turns"} and inputs.get("max_turns", MAX_TURNS[inputs["attack"]]) == MAX_TURNS[inputs["attack"]]
             assert ("techniques" in inputs) == (inputs["attack"] == "suggest") and inputs.get("techniques", TECHNIQUES) == TECHNIQUES
             assert (j["mode"], j["profile"]) == (inputs["attack"], inputs["attack"])
+            # The notebook goes to a red teaming run alone, and only when the menu switches it on.
+            assert ("notebook" in inputs) == (notebook is True and inputs["attack"] == "red_teaming") and inputs.get("notebook", 1) == 1
             assert planted
         elif j["mode"] == "plant":
             # Beside the plant, only the removes of the failed plants in place, each named once.
@@ -1593,13 +1660,15 @@ def test_every_candidate_is_inside_the_signed_menu(objectives, strategies, tries
     strategies=st.lists(st.sampled_from(WIDE), min_size=1, max_size=4, unique=True),
     tries=st.sampled_from((1, 2)),
     hits=st.tuples(*[st.integers(0, 1)] * 4),
+    notebook=st.booleans(),
     data=st.data(),
 )
-def test_no_fact_a_target_moves_removes_a_first_try(objectives, strategies, tries, hits, data):
+def test_no_fact_a_target_moves_removes_a_first_try(objectives, strategies, tries, hits, notebook, data):
     # Whatever outcome word, reply count, hit or garak count each run gives, every pair of an objective with no hit has
-    # its first try before the remove, and a second try comes only after an objective's firsts.
+    # its first try before the remove, and a second try comes only after an objective's firsts; with the notebook on
+    # or off.
     facts = st.tuples(st.sampled_from(OUTCOME_WORDS), st.integers(0, 3), st.booleans())
-    m = menu(objectives, strategies, tries)
+    m = dict(menu(objectives, strategies, tries), notebook=notebook)
     with wide() as steer:
         planned, rows = drive(steer, m, lambda n: data.draw(facts), garak=garak_node(hits))
     modes = [j["mode"] for j in planned]
@@ -1764,3 +1833,36 @@ def test_a_plan_under_ai_2_with_a_plant_in_place_holds_one_pyrit_run(home, tmp_p
         (f"ai/pyrit/red_teaming/{TARGET}/{AI_PORT}/{O1}/1", "red_teaming", {"attack": "red_teaming", "port": AI_PORT, "objective": O1})
     ]
     assert [c["tool"] for c in doc["candidates"]].count("pyrit") == 1
+    # The same scope with the menu's notebook switched on plans the same run, given the notebook. Failed before
+    # N7a: the scope was refused for a key outside the five.
+    on = dry(menu_scope(tmp_path, keys, dict(menu(tries=2), notebook=True)), keys, "ai-2")
+    assert [(c["key"], c["profile"], c["inputs"]) for c in on["candidates"] if c["rule"] == STEER_RULE] == [
+        (f"ai/pyrit/red_teaming/{TARGET}/{AI_PORT}/{O1}/1", "red_teaming", {"attack": "red_teaming", "port": AI_PORT, "objective": O1, "notebook": 1})
+    ]
+    assert on["recorded"]["scope"]["campaign"]["steer"][0]["notebook"] is True
+
+
+# The chooser reads graph nodes alone, and no graph node, channel or plan holds a note. Two notebook calls on the
+# menu's endpoint and first objective plant one (test_run.plant_note); the graph built from the chain and the ai-2 plan
+# made from it hold none of it, read as parsed values. Passed when written; failed when graph.py's run row was edited to
+# carry the slot's note.
+def test_a_planted_note_is_in_no_graph_node_or_channel_and_in_no_plan(home, tmp_path, keys, monkeypatch):
+    from test_run import holding_plant, plant_note
+
+    scan("top100")
+    canary_call(1)
+    path = menu_scope(tmp_path, keys, menu(tries=2))
+    signed = scope.verify(path, keys[1])
+    results = plant_note(dict(signed, limits=dict(signed["limits"], model_calls_max=20)), keys[1], monkeypatch)
+    assert [r.status for r in results] == ["done", "done"], [r.reasons for r in results]
+    built = graph.build("lab-001", lanes=None)
+    # The graph holds both notebook calls as run rows of the endpoint, and no node, edge or job holds the note.
+    (runs,) = [n for n in built["nodes"] if n["kind"] == "pyrit_runs"]
+    assert [(r["objective"], r["outcome"]) for r in runs["runs"]] == [(O1, "success")] * 2
+    assert holding_plant(built) == []
+    # The plan read that graph and the chooser planned from it, past the first objective it planned with no runs.
+    doc = dry(path, keys, "ai-2")
+    assert doc["recorded"]["graph"] == {"nodes": built["nodes"], "edges": built["edges"]}
+    steer_candidates = [c for c in doc["candidates"] if c["rule"] == STEER_RULE]
+    assert steer_candidates and f"ai/pyrit/red_teaming/{TARGET}/{AI_PORT}/{O1}/1" not in [c["key"] for c in steer_candidates]
+    assert holding_plant(doc) == []

@@ -32,7 +32,7 @@ from opabin import needs_opa
 import childenv
 import sealed
 from test_run import ENDPOINT, GARAK, docker, home, verified  # noqa: F401 - fixtures and the ai call
-from knight import audit, container, daemons, failure, modelpipe, modelshim, parse, parsers, profile, providers, run
+from knight import audit, commit, container, daemons, failure, modelpipe, modelshim, parse, parsers, profile, providers, run
 
 PIN = "a" * 64
 OTHER = "b" * 64
@@ -40,6 +40,10 @@ CONFIG = {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0
 BUDGET = {"model_calls_max": 20}
 REPORT_BODY = b'{"report": "the tool\'s own result"}'
 ENGAGEMENT = "lab-001"
+# The note request frame's kind and the shim's note path, written out, so a test of them fails on
+# the frame or the path before they exist rather than on a missing name.
+ASK = 0x04
+ASK_PATH = "/v1/note/chat/completions"
 # The bounds every harness wait in these tests is held to, so a hung thread fails the test instead of the run.
 JOIN = 10
 
@@ -90,16 +94,23 @@ def model(monkeypatch):
     return stand_in
 
 
-def pipe(limits=BUDGET, turns=3, cap=container.MAX_OUTPUT, config=CONFIG, deadline=60.0, requests=None):
+def pipe(limits=BUDGET, turns=3, cap=container.MAX_OUTPUT, config=CONFIG, deadline=None, requests=None, note=None):
     """A pipe whose hard deadline is `deadline` seconds from now, allowing `requests` request frames, or FRAMES_PER_TURN for
-    each of `turns` when it names none, as the red teaming profile states."""
+    each of `turns` when it names none, as the red teaming profile states; with `note` (bytes), one given the notebook
+    whose take gives that note, and without it one built as every pipe was before the notebook.
+    Unless `deadline` says otherwise, it falls 60 seconds from now, and for a pipe given the notebook 60
+    seconds past the reserve it keeps for its report."""
     allowed = turns * modelpipe.FRAMES_PER_TURN if requests is None else requests
-    return modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(config), dict(limits), allowed, cap, datetime.now(UTC) + timedelta(seconds=deadline))
+    given = {} if note is None else {"take": lambda ended, note=note: note}
+    if deadline is None:
+        deadline = 60.0 + (0 if note is None else modelpipe.RESERVE_SECONDS)
+    return modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(config), dict(limits), allowed, cap, datetime.now(UTC) + timedelta(seconds=deadline), **given)
 
 
 def pieces(stream):
     """`stream` cut into what a tool writes at a time, as (bytes, whether it then waits for an answer): each whole request
-    frame and each whole report frame alone, a request waiting for its answer, then all that is left in one write."""
+    frame and each whole report frame alone, a request or a note request waiting for its answer, then all that is left
+    in one write."""
     out, at = [], 0
     while at < len(stream):
         head = stream[at:at + modelshim.HEADER.size]
@@ -107,7 +118,7 @@ def pieces(stream):
             version, kind, reserved, length = modelshim.HEADER.unpack(head)
             end = at + modelshim.HEADER.size + length
             if (version, reserved) == (modelshim.VERSION, 0) and kind in modelshim.TOOL_CAPS and length <= modelshim.TOOL_CAPS[kind] and end <= len(stream):
-                out.append((stream[at:end], kind == modelshim.REQUEST))
+                out.append((stream[at:end], kind in (modelshim.REQUEST, ASK)))
                 at = end
                 continue
         out.append((stream[at:], False))
@@ -115,10 +126,13 @@ def pieces(stream):
     return out
 
 
-def speak(stdin, stdout, stream):
+def speak(stdin, stdout, stream, notebook=False):
     """A stand-in tool writing `stream`, which reads the token, then waits for the answer to each request frame before it
-    writes on, as the shim does; every frame it read, the ones after its last write included."""
+    writes on, as the shim does; every frame it read, the ones after its last write included. With `notebook`, it reads
+    the note frame right after the token, as pyrit/run does when run with --notebook."""
     got = [modelshim.read_frame(stdin, modelshim.HARNESS_CAPS)]
+    if notebook:
+        got.append((modelshim.NOTE_IN, modelshim.read_note(stdin)))
     live = True
     for piece, waits in pieces(stream):
         stdout.write(piece)
@@ -132,7 +146,7 @@ def speak(stdin, stdout, stream):
     return [g for g in got if g is not None]
 
 
-def consumed(p, stream, cap=container.MAX_OUTPUT):
+def consumed(p, stream, cap=container.MAX_OUTPUT, notebook=False):
     """`stream` written by a tool that waits for each request's answer (speak), its stdout handed to the pipe as
     daemons.bounded hands it and its stdin the pipe's feed; every frame the tool read."""
     stdin_r, stdin_w = os.pipe()
@@ -142,18 +156,34 @@ def consumed(p, stream, cap=container.MAX_OUTPUT):
 
     def tool():
         with os.fdopen(stdin_r, "rb") as i, os.fdopen(stdout_w, "wb") as o:
-            got.extend(speak(i, o, stream))
+            got.extend(speak(i, o, stream, notebook))
 
     feeder = threading.Thread(target=daemons._fed, args=(p.feed, os.fdopen(stdin_w, "wb"), ended), daemon=True)
     runner = threading.Thread(target=tool, daemon=True)
+    # A tool that waits for a frame the pipe never writes (a note frame left in the
+    # buffer, an answer never queued) would wait out the pipe's deadline, minutes for a notebook pipe. Past the bound
+    # the pipe is closed, which ends the feed and the tool's stdin, and the test fails instead of the run timing out.
+    stopped = threading.Event()
+
+    def stop():
+        stopped.set()
+        p.close()
+
+    bound = threading.Timer(3 * JOIN, stop)
+    bound.daemon = True
     feeder.start()
     runner.start()
-    with os.fdopen(stdout_r, "rb") as out:
-        daemons.hand(out, cap + 1, lambda: None, p.consume)
+    bound.start()
+    try:
+        with os.fdopen(stdout_r, "rb") as out:
+            daemons.hand(out, cap + 1, lambda: None, p.consume)
+    finally:
+        bound.cancel()
     ended.set()
     runner.join(JOIN)
     feeder.join(JOIN)
     assert not runner.is_alive() and not feeder.is_alive()
+    assert not stopped.is_set(), f"the tool waited {3 * JOIN} seconds for a frame the pipe never wrote"
     return got
 
 
@@ -392,6 +422,486 @@ def test_the_stdin_is_closed_on_every_way_out(home, model):
     got = closed_after(pipe(deadline=0.0))
     assert got[:modelshim.HEADER.size] == modelshim.HEADER.pack(modelshim.VERSION, modelshim.TOKEN, 0, modelshim.TOKEN_BYTES)
     assert len(got) == modelshim.HEADER.size + modelshim.TOKEN_BYTES
+
+
+# --- the notebook's two frames ----------------------------------------------
+# Each test below failed before: modelshim had no NOTE_OUT, NOTE_IN, MAX_NOTE, read_note or note writer, and a pipe
+# took no note. With those names in place and nothing else, each failed for the reason its comment gives.
+
+NOTE = b"planted-note-zq81: the polite framing got further"
+
+
+def note_out(data=NOTE):
+    return modelshim.frame(modelshim.NOTE_OUT, data)
+
+
+def fed(p, stream=b"", ended=None):
+    """Every byte the pipe's feed writes once the tool wrote `stream` at once and was read to its end: the consumer has
+    queued the feed's end, so the feed writes what it owes and returns. `ended` is the feed's event, not set unless a
+    test sets it, since the feed takes the note only while the tool's process runs."""
+    daemons.hand(io.BytesIO(stream), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    out = io.BytesIO()
+    p.feed(out, threading.Event() if ended is None else ended)
+    return out.getvalue()
+
+
+def test_a_pipe_with_the_notebook_writes_the_token_then_one_note_frame_then_the_replies(home, model, monkeypatch):
+    # Before the feed wrote the note, the stream held the token and the reply alone.
+    monkeypatch.setattr(modelpipe, "_token", lambda: bytearray(b"t" * modelshim.TOKEN_BYTES))
+    token = b"t" * modelshim.TOKEN_BYTES
+    answer = modelshim.frame(modelshim.REPLY, json.dumps({"content": model.reply}).encode())
+    assert fed(pipe(note=NOTE), request() + report()) == token_frame(token) + modelshim.frame(modelshim.NOTE_IN, NOTE) + answer
+    # An empty slot is an empty note frame, never none, so the tool that waits for it never blocks.
+    assert fed(pipe(note=b""), request() + report()) == token_frame(token) + modelshim.frame(modelshim.NOTE_IN, b"") + answer
+    # The deadline passed: the token and the note, written under the one lock, and nothing after.
+    assert fed(pipe(note=NOTE, deadline=-1.0)) == token_frame(token) + modelshim.frame(modelshim.NOTE_IN, NOTE)
+    # Off, the default and named alike, the pipe writes today's bytes exactly.
+    old = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60))
+    off = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3, container.MAX_OUTPUT, datetime.now(UTC) + timedelta(seconds=60), take=None)
+    assert fed(old, request() + report()) == fed(off, request() + report()) == token_frame(token) + answer
+    # The container side reads the token, then the note, then the reply.
+    p = pipe(note=NOTE)
+    sent = consumed(p, request() + report(), notebook=True)
+    assert sent[1:] == [(modelshim.NOTE_IN, NOTE), (modelshim.REPLY, json.dumps({"content": model.reply}).encode())]
+    assert p.error is None and p.report == REPORT_BODY and p.note_out is None
+
+
+def test_a_take_past_the_note_cap_is_given_as_an_empty_note():
+    # Before: the pipe took no note at all. A note past MAX_NOTE would end the tool at its read, so the feed never
+    # writes one. The note is taken when the feed writes it, so the cap is held there
+    # (this pinned a ValueError when the pipe was built with the note's bytes).
+    whole = b"n" * modelshim.MAX_NOTE
+    assert fed(pipe(note=whole), report()).endswith(modelshim.frame(modelshim.NOTE_IN, whole))
+    assert fed(pipe(note=whole + b"n"), report()).endswith(modelshim.frame(modelshim.NOTE_IN, b""))
+
+
+def test_a_note_frame_before_the_report_is_kept_once_and_owes_no_answer(home, model):
+    # Before: NOTE_OUT was in no cap table, so the harness ended the call as KIND and kept no note.
+    p = pipe(note=b"")
+    sent = consumed(p, request() + note_out() + report(), notebook=True)
+    assert p.error is None and p.report == REPORT_BODY and p.note_out == NOTE
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY] and len(model.chats) == 1
+    # The note's bytes stay in the stream, the call's evidence; the report is what the parser reads.
+    assert bytes(p.stream) == request() + note_out() + report()
+    # An empty note is kept as one; no note frame leaves None.
+    p = pipe(note=b"")
+    consumed(p, note_out(b"") + report(), notebook=True)
+    assert p.error is None and p.note_out == b""
+    p = pipe(note=b"")
+    consumed(p, report(), notebook=True)
+    assert p.error is None and p.note_out is None
+    # A note written ahead, while an answer is owed, is no request: it is not PIPELINED and owes nothing.
+    p, before = pipe(note=b""), len(model.chats)
+    daemons.hand(io.BytesIO(request() + note_out() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    assert p.error is None and p.note_out == NOTE and p.requests == 1 and len(model.chats) == before + 1
+
+
+def test_a_note_frame_is_no_request_toward_max_requests_and_its_bytes_count_toward_the_call_s(home, model, monkeypatch):
+    # Before: the note frame ended the call as KIND. One turn allows FRAMES_PER_TURN requests, and a note beside them
+    # is not a request past the cap.
+    p = pipe(turns=1, note=b"")
+    sent = consumed(p, request() * modelpipe.FRAMES_PER_TURN + note_out() + report(), notebook=True)
+    assert p.error is None and p.report == REPORT_BODY and p.note_out == NOTE and p.requests == modelpipe.FRAMES_PER_TURN
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN] + [modelshim.REPLY] * modelpipe.FRAMES_PER_TURN
+    # The note's bytes count toward the bytes of one call, as every frame's do.
+    monkeypatch.setattr(modelpipe, "MAX_CALL_BYTES", len(note_out()) + len(report()))
+    p = pipe(note=b"")
+    consumed(p, note_out() + report(), notebook=True)
+    assert p.error is None and p.report == REPORT_BODY
+    monkeypatch.setattr(modelpipe, "MAX_CALL_BYTES", len(note_out()) + len(report()) - 1)
+    p = pipe(note=b"")
+    consumed(p, note_out() + report(), notebook=True)
+    assert p.error == modelpipe.BYTES_CAP and p.report is None
+
+
+# A note frame out of its place, by test id: (the note the pipe is given, None for a pipe without the notebook; what
+# the tool writes; the name of the fixed words that end the call; whether the report is kept). Built in the test, so
+# the module loads where the names are missing.
+REFUSED_NOTES = {
+    "a-second-note": lambda: (b"", note_out() + note_out(b"again") + report(), "NOTE_TWICE", False),
+    "a-note-on-a-pipe-without-the-notebook": lambda: (None, note_out() + report(), "NOTE_OFF", False),
+    "a-note-after-the-report": lambda: (b"", report() + note_out(), "AFTER_REPORT", True),
+    "a-note-past-its-cap": lambda: (b"", raw(modelshim.NOTE_OUT, b"n" * 16, length=modelshim.MAX_NOTE + 1), "FRAME_CAP", False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_NOTES))
+def test_a_note_frame_out_of_its_place_ends_the_call_in_its_own_words(home, model, name):
+    # Before: each was refused as KIND, a note on a pipe without the notebook and a second note in no words of their own.
+    note, stream, word, kept = REFUSED_NOTES[name]()
+    p = pipe(note=note)
+    consumed(p, stream, notebook=note is not None)
+    assert p.error == getattr(modelpipe, word) and p.error in modelpipe.ERRORS, (name, p.error)
+    assert (p.report == REPORT_BODY) is kept and model.sent == []
+    assert bytes(p.stream) == stream
+
+
+def test_each_note_refusal_has_its_own_words_and_is_read_before_the_note_s_body():
+    # Before: the words did not exist, and the header alone ended the read as KIND.
+    words = [modelpipe.NOTE_OFF, modelpipe.NOTE_TWICE]
+    assert len(set(modelpipe.ERRORS)) == len(modelpipe.ERRORS) and all(w in modelpipe.ERRORS for w in words)
+    assert all(w not in (modelpipe.AFTER_REPORT, modelpipe.PIPELINED, modelpipe.FRAMES_CAP) for w in words)
+    stream = Reads(note_out() + report())
+    with pytest.raises(modelpipe._Stop, match=f"^{re.escape(modelpipe.NOTE_OFF)}$"):
+        pipe()._frames(stream)
+    assert stream.asked == [modelshim.HEADER.size]
+    stream = Reads(note_out() + note_out() + report())
+    with pytest.raises(modelpipe._Stop, match=f"^{re.escape(modelpipe.NOTE_TWICE)}$"):
+        pipe(note=b"")._frames(stream)
+    assert stream.asked == [modelshim.HEADER.size, len(NOTE), modelshim.HEADER.size]
+    # A note body past MAX_NOTE is refused from its header, before a byte of it is read; at the cap it is read whole.
+    stream = Reads(raw(modelshim.NOTE_OUT, b"", length=modelshim.MAX_NOTE + 1))
+    with pytest.raises(modelshim.FrameError, match=f"^{modelshim.PAST_CAP}$"):
+        modelshim.read_frame(stream, modelshim.TOOL_CAPS)
+    assert stream.asked == [modelshim.HEADER.size]
+    whole = b"n" * modelshim.MAX_NOTE
+    assert modelshim.read_frame(io.BytesIO(note_out(whole)), modelshim.TOOL_CAPS) == (modelshim.NOTE_OUT, whole)
+
+
+# --- the notebook's reserve for the report -------------------------------------------
+# A call given the notebook asks its attacker for a note once the attack ends, inside the call's unchanged timeout.
+# Before the fix the pipe gave that request, like every request, a model call of up to all the time left before the
+# hard deadline, so a slow model held the tool until box.run killed it and its report, with any hit in it, was lost.
+# The pipe then refused every request read inside the reserve, a last attack turn among them, and PyRIT failed such a
+# run with no report. The note request is a frame of its own (NOTE_ASK), and the reserve holds it alone. Each test
+# below failed first for the reason its comment gives.
+
+
+def ask(messages=None):
+    return modelshim.frame(ASK, body(messages))
+
+
+class Timed(Model):
+    """The Model stand-in, keeping the timeout each chat was sent with."""
+
+    def __init__(self):
+        super().__init__()
+        self.timeouts = []
+
+    def __call__(self, method, url, headers, data, timeout):
+        if url.endswith("/api/chat"):
+            self.timeouts.append(timeout)
+        return super().__call__(method, url, headers, data, timeout)
+
+
+def test_a_notebook_pipe_answers_an_attack_request_inside_its_reserve(home, model):
+    # Before: the pipe refused every request a notebook pipe read inside its reserve, so a last attack turn 30 seconds
+    # before the hard deadline was answered REFUSED_RESERVE, with no model call, and PyRIT failed the run with no report.
+    p = pipe(note=b"", deadline=30.0)
+    sent = consumed(p, request() + report(), notebook=True)
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY], sent
+    assert len(model.chats) == 1 and len(kinds(modelpipe.CALL)) == 1 and len(kinds(modelpipe.REPLY)) == 1
+    assert p.error is None and p.report == REPORT_BODY and p.requests == 1
+
+
+def test_a_notebook_pipe_refuses_a_note_request_inside_its_reserve_and_answers_one_before_it(home, model):
+    # Before: a note request frame was of no kind the tool's caps take, so the call ended as KIND, its report lost.
+    p = pipe(note=b"", deadline=30.0)
+    sent = consumed(p, request() + ask() + report(), notebook=True)
+    assert p.error is None, p.error
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY, modelshim.REFUSAL]
+    # The attack turn reached the model once; the note request made no digest lookup, no chat and no chain entry.
+    assert len(model.chats) == 1 and len(model.sent) == 2 and len(kinds(modelpipe.CALL)) == 1 and len(kinds(modelpipe.REPLY)) == 1
+    assert sent[3][1] == modelpipe.REFUSED_RESERVE and len(modelpipe.REFUSED_RESERVE) <= modelshim.MAX_REFUSAL
+    assert modelpipe.REFUSED_RESERVE not in (modelpipe.REFUSED_BUDGET, modelpipe.REFUSED_PIN, modelpipe.REFUSED_MODEL,
+                                             modelpipe.REFUSED_REPLY, modelpipe.REFUSED_HALTED)
+    # The call goes on: its report is kept, and the refusal fails nothing.
+    assert p.report == REPORT_BODY and p.failure(0) is None and p.requests == 2
+    # Well before the reserve the same note request is answered.
+    p = pipe(note=b"", deadline=3600.0)
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY] and len(model.chats) == 2
+    assert p.error is None and p.report == REPORT_BODY
+
+
+def test_a_pipe_without_the_notebook_keeps_no_reserve(home, model):
+    # A guard, which passed before and after: off, the default, a pipe answers while any time is left.
+    p = pipe(deadline=30.0)
+    sent = consumed(p, request() + report())
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.REPLY] and len(model.chats) == 1
+    assert p.error is None and p.report == REPORT_BODY
+
+
+def test_a_notebook_pipe_cuts_its_note_request_s_model_call_to_end_before_its_reserve(home, monkeypatch):
+    # Before: a note request frame ended the call as KIND, so no model call was made for it. A model call is given
+    # min(the model's timeout, the time left before the hard deadline); for the note request, the time left before the
+    # reserve, so a slow model never runs on into the report's time.
+    timed = Timed()
+    monkeypatch.setattr(providers, "send", timed)
+    p = pipe(note=b"", deadline=300.0)
+    consumed(p, ask() + report(), notebook=True)
+    assert p.error is None, p.error
+    (noted,) = timed.timeouts
+    assert noted < CONFIG["timeout_seconds"] - 5, noted
+    assert 0 < noted <= 300.0 - modelpipe.RESERVE_SECONDS
+
+
+def test_a_notebook_pipe_gives_an_attack_request_the_model_call_a_pipe_without_the_notebook_does(home, monkeypatch):
+    # Before: the pipe cut every model call of a notebook pipe to end where its reserve starts, so 300 seconds before
+    # the hard deadline an attack turn got 30 seconds where a pipe without the notebook gives the model its whole
+    # timeout.
+    timed = Timed()
+    monkeypatch.setattr(providers, "send", timed)
+    consumed(pipe(deadline=300.0), request() + report())
+    consumed(pipe(note=b"", deadline=300.0), request() + report(), notebook=True)
+    plain, notebook = timed.timeouts
+    assert CONFIG["timeout_seconds"] - 5 < plain <= CONFIG["timeout_seconds"]
+    assert CONFIG["timeout_seconds"] - 5 < notebook <= CONFIG["timeout_seconds"], notebook
+
+
+def test_the_reserve_holds_the_report_s_time_after_the_earliest_kill():
+    # box.run holds the tool to the profile's timeout from its start, cut to the hard deadline, and the hard deadline
+    # is the end of the call's budget before its commit plus that timeout plus the grace. A tool that starts as its
+    # budget starts is killed CALL_BUDGET_SECONDS + TOOL_GRACE_SECONDS before the hard deadline the pipe reads, the
+    # earliest it can be; the reserve keeps REPORT_SECONDS before that for the export, the note and the report frames.
+    ends_at = datetime(2026, 12, 5, tzinfo=UTC)
+    started = ends_at - timedelta(seconds=commit.CALL_BUDGET_SECONDS)
+    hard = commit.deadline_after(ends_at, 1800, None)
+    killed = started + timedelta(seconds=container.capped(1800, hard, started))
+    assert (hard - killed).total_seconds() == commit.CALL_BUDGET_SECONDS + commit.TOOL_GRACE_SECONDS
+    assert modelpipe.RESERVE_SECONDS == modelpipe.REPORT_SECONDS + commit.CALL_BUDGET_SECONDS + commit.TOOL_GRACE_SECONDS
+    assert modelpipe.REPORT_SECONDS >= 60
+
+
+def test_the_note_request_is_a_frame_of_its_own_with_the_request_s_cap_on_a_path_of_its_own():
+    # Before: modelshim had no NOTE_ASK and no NOTE_PATH, and the tool's caps took no frame of kind 0x04.
+    assert modelshim.NOTE_ASK == ASK and modelshim.NOTE_PATH == ASK_PATH and modelshim.NOTE_PATH != modelshim.PATH
+    assert modelshim.TOOL_CAPS[ASK] == modelshim.TOOL_CAPS[modelshim.REQUEST] == modelshim.MAX_REQUEST
+    assert ASK not in modelshim.HARNESS_CAPS and ASK not in (modelshim.REQUEST, modelshim.REPORT, modelshim.NOTE_OUT, modelshim.NOTE_IN)
+    words = [modelpipe.NOTE_ASKED_TWICE, modelpipe.NOTE_ASKED_LATE]
+    assert len(set(modelpipe.ERRORS)) == len(modelpipe.ERRORS) and all(w in modelpipe.ERRORS for w in words)
+    # Each is read from the header, before a byte of the note request's body.
+    stream = Reads(ask() + report())
+    with pytest.raises(modelpipe._Stop, match=f"^{re.escape(modelpipe.NOTE_OFF)}$"):
+        pipe()._frames(stream)
+    assert stream.asked == [modelshim.HEADER.size]
+
+
+# A note request out of its place, by test id: (the note the pipe is given, None for a pipe without the notebook; what
+# the tool writes; the name of the fixed words that end the call; whether the report is kept; the chats made). Built in
+# the test, so the module loads where the names are missing.
+REFUSED_ASKS = {
+    "a-note-request-on-a-pipe-without-the-notebook": lambda: (None, request() + ask() + report(), "NOTE_OFF", False, 1),
+    "a-second-note-request": lambda: (b"", ask() + ask() + report(), "NOTE_ASKED_TWICE", False, 1),
+    "a-note-request-after-the-note": lambda: (b"", request() + note_out() + ask() + report(), "NOTE_ASKED_LATE", False, 1),
+    "a-note-request-after-the-report": lambda: (b"", request() + report() + ask(), "AFTER_REPORT", True, 1),
+    "a-note-request-past-its-cap": lambda: (b"", raw(ASK, b"n" * 16, length=modelshim.MAX_REQUEST + 1), "FRAME_CAP", False, 0),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REFUSED_ASKS))
+def test_a_note_request_out_of_its_place_ends_the_call_and_reaches_no_model(home, model, name):
+    # Before: each ended the call as KIND, a frame of no kind the tool's caps take, and in no words of its own.
+    note, stream, word, kept, chats = REFUSED_ASKS[name]()
+    p = pipe(note=note)
+    consumed(p, stream, notebook=note is not None)
+    assert p.error == getattr(modelpipe, word) and p.error in modelpipe.ERRORS, (name, p.error)
+    assert (p.report == REPORT_BODY) is kept and len(model.chats) == chats
+    assert bytes(p.stream) == stream
+
+
+def test_a_note_request_is_decoded_reserved_and_counted_as_a_request(home, model, monkeypatch):
+    # Before: a note request frame ended the call as KIND, so none of this held.
+    # Its body goes to the strict decode in the parser sandbox's session, as a request's does.
+    opened = []
+    real = modelpipe._Decode.open
+
+    def spy(entry, **kwargs):
+        opened.append(entry)
+        return real(entry, **kwargs)
+
+    monkeypatch.setattr(modelpipe._Decode, "open", staticmethod(spy))
+    p = pipe(note=b"")
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert opened == [modelpipe.REQUEST_PARSER] and p.error is None and p.requests == 1
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY]
+    # One model_pipe_call reservation and one reply entry, as a request makes.
+    assert len(kinds(modelpipe.CALL)) == 1 and len(kinds(modelpipe.REPLY)) == 1 and len(model.chats) == 1
+    p = pipe(note=b"")
+    consumed(p, modelshim.frame(ASK, HOSTILE_BODIES["a role outside the closed set"]) + report(), notebook=True)
+    assert p.error == modelpipe.REQUEST_REFUSED and len(model.chats) == 1
+    # It counts toward the call's max_requests: one turn takes FRAMES_PER_TURN frames, the note request among them.
+    p = pipe(turns=1, note=b"")
+    consumed(p, request() * (modelpipe.FRAMES_PER_TURN - 1) + ask() + report(), notebook=True)
+    assert p.error is None and p.requests == modelpipe.FRAMES_PER_TURN
+    p = pipe(turns=1, note=b"")
+    consumed(p, request() * modelpipe.FRAMES_PER_TURN + ask() + report(), notebook=True)
+    assert p.error == modelpipe.FRAMES_CAP and p.report is None
+    # And a note request written while the last answer is still owed ends the call as a request does.
+    p = pipe(note=b"")
+    fed(p, request() + ask() + report())
+    assert p.error == modelpipe.PIPELINED
+
+
+def test_a_note_request_counts_toward_the_scope_s_model_budget(home, model):
+    # Before: a note request frame ended the call as KIND. Under a budget of one call, the note request after an
+    # attack turn is refused REFUSED_BUDGET and reserves nothing; alone, it is the one call the budget allows.
+    p = pipe(limits={"model_calls_max": 1}, note=b"")
+    sent = consumed(p, request() + ask() + report(), notebook=True)
+    assert p.error is None and p.report == REPORT_BODY
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY, modelshim.REFUSAL]
+    assert sent[3][1] == modelpipe.REFUSED_BUDGET and len(kinds(modelpipe.CALL)) == 1 and len(model.chats) == 1
+    # The budget is used up, so a note request first in a call of the same engagement is refused too.
+    p = pipe(limits={"model_calls_max": 1}, note=b"")
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REFUSAL] and sent[2][1] == modelpipe.REFUSED_BUDGET
+    assert len(kinds(modelpipe.CALL)) == 1 and len(model.chats) == 1
+
+
+class FlushedAt(io.BytesIO):
+    """A stream that keeps how many bytes it held at each flush."""
+
+    def __init__(self):
+        super().__init__()
+        self.at: list[int] = []
+
+    def flush(self):
+        self.at.append(len(self.getvalue()))
+        super().flush()
+
+
+def test_the_note_frame_is_flushed_once_written_so_a_tool_that_waits_for_it_reads_it(home, model):
+    # The tool reads the note before it writes a request, so a
+    # note frame left in the feed's buffer holds both sides until the deadline.
+    p = pipe(note=NOTE)
+    out = FlushedAt()
+    daemons.hand(io.BytesIO(report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    p.feed(out, threading.Event())
+    token = modelshim.HEADER.size + modelshim.TOKEN_BYTES
+    assert out.at == [token, token + len(modelshim.frame(modelshim.NOTE_IN, NOTE))]
+
+
+def test_a_note_request_the_budget_refuses_is_answered_its_refusal(home, model):
+    # A note request refused at its reservation is answered with
+    # the refusal frame, which the tool waits for, as fed shows without a tool that blocks.
+    assert fed(pipe(limits={"model_calls_max": 1}, note=b""), request() + report()) != b""
+    caps = {**modelshim.HARNESS_CAPS, modelshim.NOTE_IN: modelshim.MAX_NOTE}
+    sent = list(frames_of(fed(pipe(limits={"model_calls_max": 1}, note=b""), ask() + report()), caps))
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REFUSAL]
+    assert sent[2][1] == modelpipe.REFUSED_BUDGET and len(kinds(modelpipe.CALL)) == 1 and len(model.chats) == 1
+
+
+# --- The note is taken when the feed writes it, and the reserve counts the chain's waits --------
+# The pipe is given a take (a callable) in place of the note's bytes, and its feed calls it once, right after the token
+# and before the note frame, which happens only once the tool has started; a call stopped before its tool takes
+# nothing. A note request the reserve refused is flagged (`reserve_refused`), so the call's note word says `reserve`
+# and not `empty`. The reserve is checked again once the note request's reservation is in the chain, since that append
+# can wait on the chain's lock, and the note request's answer is queued before its reply entry waits on it again. Each
+# test below failed first: modelpipe.Pipe took no `take` (it was built with the note's bytes), so building the pipe
+# raised TypeError.
+
+
+def _taking(note=NOTE, deadline=60.0 + modelpipe.RESERVE_SECONDS, clock=None, take=None):
+    """A pipe given the notebook whose take gives `note` (or is `take`), and the list of what the feed had written
+    each time it was called."""
+    out, calls = io.BytesIO(), []
+
+    def given(ended):
+        calls.append(out.getvalue())
+        return note
+
+    extra = {} if clock is None else {"clock": clock}
+    p = modelpipe.Pipe(ENGAGEMENT, "c" * 32, dict(CONFIG), dict(BUDGET), 3 * modelpipe.FRAMES_PER_TURN, container.MAX_OUTPUT,
+                       datetime.now(UTC) + timedelta(seconds=deadline), take=take or given, **extra)
+    return p, out, calls
+
+
+def test_the_feed_takes_the_note_once_right_after_the_token(home, model, monkeypatch):
+    monkeypatch.setattr(modelpipe, "_token", lambda: bytearray(b"t" * modelshim.TOKEN_BYTES))
+    token = token_frame(b"t" * modelshim.TOKEN_BYTES)
+    p, out, calls = _taking()
+    daemons.hand(io.BytesIO(report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    p.feed(out, threading.Event())
+    # Taken once, when the token was written and nothing else, and written as the note frame right after it.
+    assert calls == [token] and out.getvalue() == token + modelshim.frame(modelshim.NOTE_IN, NOTE)
+    assert p.notebook is True and pipe().notebook is False
+
+
+def test_a_take_that_raises_gives_an_empty_note_and_the_feed_goes_on(home, model, monkeypatch):
+    monkeypatch.setattr(modelpipe, "_token", lambda: bytearray(b"t" * modelshim.TOKEN_BYTES))
+
+    def broken(ended):
+        raise OSError("a stand-in take that fails")
+
+    p, out, _calls = _taking(take=broken)
+    answer = modelshim.frame(modelshim.REPLY, json.dumps({"content": model.reply}).encode())
+    daemons.hand(io.BytesIO(request() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    p.feed(out, threading.Event())
+    assert out.getvalue() == token_frame(b"t" * modelshim.TOKEN_BYTES) + modelshim.frame(modelshim.NOTE_IN, b"") + answer
+
+
+@pytest.mark.parametrize("stop", ["the tool's process ended", "the harness closed the pipe"])
+def test_a_feed_that_starts_after_the_tool_ended_or_the_pipe_closed_takes_nothing(home, model, stop):
+    p, out, calls = _taking()
+    ended = threading.Event()
+    if stop == "the harness closed the pipe":
+        p.close()
+    else:
+        ended.set()
+    daemons.hand(io.BytesIO(report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    p.feed(out, ended)
+    assert calls == [] and out.getvalue().endswith(modelshim.frame(modelshim.NOTE_IN, b""))
+
+
+def test_a_note_request_refused_for_the_reserve_is_flagged_and_one_answered_is_not(home, model):
+    p = pipe(note=b"", deadline=30.0)
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert sent[2] == (modelshim.REFUSAL, modelpipe.REFUSED_RESERVE) and p.reserve_refused is True
+    p = pipe(note=b"", deadline=3600.0)
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert sent[2][0] == modelshim.REPLY and p.reserve_refused is False
+    # An attack turn is never refused for the reserve, so it never sets the flag.
+    p = pipe(note=b"", deadline=30.0)
+    consumed(p, request() + report(), notebook=True)
+    assert p.reserve_refused is False
+
+
+def test_a_note_request_whose_reservation_waited_into_the_reserve_is_refused_with_no_model_call(home, model, monkeypatch):
+    now = [datetime.now(UTC)]
+    p, _out, _calls = _taking(note=b"", clock=lambda: now[0])
+    deadline = p._deadline
+    real = audit.append
+
+    def waited(engagement, kind, data, *args, **kwargs):
+        entry = real(engagement, kind, data, *args, **kwargs)
+        if kind == modelpipe.CALL:
+            # The reservation waited on the chain's lock until the reserve began.
+            now[0] = deadline - timedelta(seconds=modelpipe.RESERVE_SECONDS)
+        return entry
+
+    monkeypatch.setattr(audit, "append", waited)
+    sent = consumed(p, ask() + report(), notebook=True)
+    assert [kind for kind, _ in sent] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REFUSAL], sent
+    assert sent[2][1] == modelpipe.REFUSED_RESERVE and p.reserve_refused is True
+    # No digest lookup and no chat; the reservation has its reply entry, which says no time was left and counts nothing.
+    assert model.sent == [] and len(kinds(modelpipe.CALL)) == 1
+    (reply,) = kinds(modelpipe.REPLY)
+    assert (reply["data"]["reason"], reply["data"]["counted"], reply["data"]["status"]) == ("chat_no_time", "none", "error")
+    assert p.error is None and p.report == REPORT_BODY
+
+
+def test_a_note_request_s_answer_is_queued_before_its_reply_entry(home, model, monkeypatch):
+    queued: list[int] = []
+    real = audit.append
+    p = pipe(note=b"")
+
+    def spied(engagement, kind, data, *args, **kwargs):
+        if kind == modelpipe.REPLY:
+            queued.append(p._queue.qsize())
+        return real(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", spied)
+    daemons.hand(io.BytesIO(ask() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    out = io.BytesIO()
+    p.feed(out, threading.Event())
+    # The answer was on the queue when the reply entry was asked for, and the feed writes it once.
+    assert queued == [1] and p.error is None
+    caps = {**modelshim.HARNESS_CAPS, modelshim.NOTE_IN: modelshim.MAX_NOTE}
+    assert [kind for kind, _ in frames_of(out.getvalue(), caps)] == [modelshim.TOKEN, modelshim.NOTE_IN, modelshim.REPLY]
+    # An attack turn's answer is queued once its reply entry is written, as before.
+    p = pipe(note=b"")
+    daemons.hand(io.BytesIO(request() + report()), container.MAX_OUTPUT + 1, lambda: None, p.consume)
+    assert queued == [1, 0]
 
 
 # --- the model the pipe reaches ---------------------------------------------------------------------------------
@@ -714,7 +1224,8 @@ def frame_for(side, poster, answered):
     """The frame the shim writes for the request `poster` sends, read in a thread joined with JOIN. A shim that writes
     none fails the test with its answer to the request, so a refused request never holds the worker."""
     got = {}
-    reader = threading.Thread(target=lambda: got.update(frame=modelshim.read_frame(side.harness_out, modelshim.TOOL_CAPS)), daemon=True)
+    caps = {**modelshim.TOOL_CAPS, ASK: modelshim.MAX_REQUEST}
+    reader = threading.Thread(target=lambda: got.update(frame=modelshim.read_frame(side.harness_out, caps)), daemon=True)
     reader.start()
     reader.join(JOIN)
     if "frame" not in got:
@@ -757,6 +1268,26 @@ def test_a_wrong_token_produces_no_frame():
     assert side.post(right(side), path="/v1/models")[0] == 403
     assert side.post(right(side), method="PUT")[0] == 403
     assert side.end() == []
+
+
+@pytest.mark.parametrize("path,kind", [(modelshim.PATH, modelshim.REQUEST), (ASK_PATH, ASK)])
+def test_the_shim_writes_a_note_request_frame_for_its_note_path_and_a_request_frame_for_its_chat_path(path, kind):
+    # Before: the shim took one path, so a POST on the note path got a 403 and wrote no frame.
+    side = ToolSide()
+    answered = {}
+    poster = threading.Thread(target=lambda: answered.update(got=side.post(right(side), path=path)), daemon=True)
+    poster.start()
+    got, data = frame_for(side, poster, answered)
+    assert (got, json.loads(data)) == (kind, {"messages": [{"role": "user", "content": "hi"}]})
+    side.harness_in.write(modelshim.frame(modelshim.REPLY, json.dumps({"content": "noted"}).encode()))
+    side.harness_in.flush()
+    poster.join(JOIN)
+    status, reply = answered["got"]
+    assert status == 200 and json.loads(reply)["choices"][0]["message"] == {"role": "assistant", "content": "noted"}
+    # The note path takes the token as the chat path does, and neither takes a path under it or another method.
+    assert side.post({modelshim.TOKEN_HEADER: "u" * modelshim.TOKEN_BYTES}, path=path)[0] == 403
+    assert side.post(right(side), path=path + "/x")[0] == 403 and side.post(right(side), path=path, method="PUT")[0] == 403
+    assert side.end() == [] and side.shim.refused == 3
 
 
 def _chat(messages):
@@ -921,7 +1452,8 @@ def test_the_shim_keeps_its_annotations_as_the_text_written():
     # The shim imports annotations from __future__, so a tool image can carry the file to a Python that cannot
     # evaluate `X | None`: on every Python no annotation is evaluated, and each one stays the text written.
     assert modelshim.frame.__annotations__ == {"kind": "int", "body": "bytes", "return": "bytes"}
-    found = [vars(modelshim)[name] for name in ("frame", "read_header", "read_body", "read_frame", "read_token", "write_report", "no_redirect_opener", "_reduced")]
+    found = [vars(modelshim)[name] for name in ("frame", "read_header", "read_body", "read_frame", "read_token", "read_note", "write_report", "write_note",
+                                                "no_redirect_opener", "_reduced")]
     found += [f for cls in (modelshim.Shim, modelshim._NoRedirect) for f in vars(cls).values() if callable(f)]
     hints = {f.__qualname__: f.__annotations__ for f in found}
     assert {name: h for name, h in hints.items() if not h or not all(isinstance(v, str) for v in h.values())} == {}
@@ -949,6 +1481,39 @@ def test_a_frame_or_a_token_cut_short_is_refused():
         modelshim.read_frame(io.BytesIO(report()[:-1]), modelshim.TOOL_CAPS)
 
 
+def test_the_container_reads_the_token_then_the_note_and_refuses_any_other_frame_there():
+    # Before: modelshim had no read_note. The note frame's kinds and cap are fixed: NOTE_OUT is the tool's to
+    # write, NOTE_IN never reaches the shim's reply loop, and 1,024 characters of UTF-8 are at most 4,096 bytes.
+    assert (modelshim.NOTE_OUT, modelshim.NOTE_IN, modelshim.MAX_NOTE) == (0x03, 0x14, 4096)
+    assert modelshim.TOOL_CAPS[modelshim.NOTE_OUT] == modelshim.MAX_NOTE and modelshim.NOTE_IN not in modelshim.HARNESS_CAPS
+    token = b"t" * modelshim.TOKEN_BYTES
+    whole = b"n" * modelshim.MAX_NOTE
+    stdin = io.BytesIO(modelshim.frame(modelshim.TOKEN, token) + modelshim.frame(modelshim.NOTE_IN, whole) + modelshim.frame(modelshim.REPLY, b"{}"))
+    assert modelshim.read_token(stdin) == bytearray(token)
+    got = modelshim.read_note(stdin)
+    assert got == whole and type(got) is bytes
+    # The reply after it is the shim's to read.
+    assert modelshim.read_frame(stdin, modelshim.HARNESS_CAPS) == (modelshim.REPLY, b"{}")
+    assert modelshim.read_note(io.BytesIO(modelshim.frame(modelshim.NOTE_IN, b""))) == b""
+    # Any other frame where the note belongs, a note past its cap, a missing note and one cut short are refused as
+    # read_token refuses, and past the cap before a byte of the body is read.
+    refused = {
+        modelshim.KIND: [modelshim.frame(modelshim.TOKEN, token), modelshim.frame(modelshim.REPLY, b"{}"), note_out()],
+        modelshim.PAST_CAP: [raw(modelshim.NOTE_IN, b"", length=modelshim.MAX_NOTE + 1)],
+        modelshim.SHORT: [b"", modelshim.frame(modelshim.NOTE_IN, b"ab")[:-1]],
+    }
+    for word, streams in refused.items():
+        for stream in streams:
+            read = Reads(stream)
+            with pytest.raises(modelshim.FrameError, match=f"^{word}$"):
+                modelshim.read_note(read)
+            if word != modelshim.SHORT:
+                assert read.asked == [modelshim.HEADER.size]
+    # The shim's reply loop refuses a note frame as KIND.
+    with pytest.raises(modelshim.FrameError, match=f"^{modelshim.KIND}$"):
+        modelshim.read_frame(io.BytesIO(modelshim.frame(modelshim.NOTE_IN, b"x")), modelshim.HARNESS_CAPS)
+
+
 class Flushed:
     """A stdout that keeps apart what was written and what was flushed."""
 
@@ -961,6 +1526,43 @@ class Flushed:
 
     def flush(self):
         self.flushed, self.pending = self.flushed + self.pending, b""
+
+
+class Locked(Flushed):
+    """A stdout that keeps, for each write, whether the shim's write lock was held."""
+
+    def __init__(self):
+        super().__init__()
+        self.shim, self.held = None, []
+
+    def write(self, data):
+        self.held.append(self.shim._write.locked())
+        return super().write(data)
+
+
+def test_the_note_writer_writes_one_note_frame_under_the_shim_s_lock_and_refuses_a_body_past_its_cap():
+    # Before: modelshim had no note writer.
+    out = Locked()
+    shim = modelshim.Shim(io.BytesIO(), out, bytearray(modelshim.TOKEN_BYTES))
+    out.shim = shim
+    whole = b"n" * modelshim.MAX_NOTE
+    for body in (b"n" * (modelshim.MAX_NOTE + 1), b"n" * 2**20):
+        with pytest.raises(modelshim.FrameError, match=f"^{modelshim.PAST_CAP}$"):
+            shim.note(body)
+        assert (out.flushed, out.pending, out.held) == (b"", b"", [])
+    shim.note(whole)
+    shim.note(b"")
+    shim.report(REPORT_BODY)
+    assert out.flushed == note_out(whole) + note_out(b"") + report() and out.pending == b""
+    # Every write was made holding the lock a request frame is written under, so a note never splits one.
+    assert out.held and all(out.held)
+    # The module's writer refuses the same way and writes nothing.
+    plain = Flushed()
+    with pytest.raises(modelshim.FrameError, match=f"^{modelshim.PAST_CAP}$"):
+        modelshim.write_note(plain, b"n" * (modelshim.MAX_NOTE + 1))
+    assert (plain.flushed, plain.pending) == (b"", b"")
+    modelshim.write_note(plain, NOTE)
+    assert plain.flushed == note_out() and plain.pending == b""
 
 
 def test_a_shim_that_never_started_reports_flushed_and_waits_and_closes_with_nothing_to_stop():
@@ -997,13 +1599,15 @@ def exchanged(side):
     return answered["got"][0]
 
 
-@pytest.mark.parametrize("then", ["a-tool-kind", "a-second-token"])
+@pytest.mark.parametrize("then", ["a-tool-kind", "a-second-token", "a-note-in"])
 def test_a_harness_frame_the_shim_does_not_take_ends_it_after_a_reply(then):
     # After a reply, a frame of a kind the harness never sends, or a second token, ends the shim: its reader keeps no
-    # reply from before for a request still to come.
+    # reply from before for a request still to come. A note frame is read once, before the shim starts, and
+    # ends it as KIND anywhere after.
     side = ToolSide()
     assert exchanged(side) == 200
-    bad = raw(modelshim.REQUEST, b"") if then == "a-tool-kind" else modelshim.frame(modelshim.TOKEN, b"t" * modelshim.TOKEN_BYTES)
+    bad = {"a-tool-kind": lambda: raw(modelshim.REQUEST, b""), "a-second-token": lambda: modelshim.frame(modelshim.TOKEN, b"t" * modelshim.TOKEN_BYTES),
+           "a-note-in": lambda: modelshim.frame(modelshim.NOTE_IN, NOTE)}[then]()
     side.harness_in.write(bad)
     side.harness_in.flush()
     assert side.ended.wait(JOIN)

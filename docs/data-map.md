@@ -96,12 +96,20 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### sealed-plans
 
-- Where: `H/engagements/<engagement>.noindex/plans/<plan hash>-<hex>.plan, and the owner-only folders on the way to it and to the tool keys`
+- Where: `H/engagements/<engagement>.noindex/plans/<plan hash>-<hex>.plan, and the owner-only folders on the way to it, to the tool keys and to the notebook`
 - Holds: the recorded scope, the attack graph with service, product and version strings a target sent, and the advisor's raw reply, sealed
 - Cap: none
 - Lifetime: destroyed at close with the sealed store
 - Gap: method 5
 - Written by: `src/knight/records.py` `_open_folder`, `src/knight/records.py` `write_plan`
+
+### notebook-slots
+
+- Where: `H/engagements/<engagement>.noindex/notebook/<slot>.note, the slot a hash of the endpoint and objective ids, the signed endpoint entry and the objective text`
+- Holds: the attacker model's last note for one endpoint and objective of a PyRIT call given the notebook, sealed
+- Cap: records.NOTE_MAX characters per slot, one slot per endpoint entry and objective text the signed scope gives the ids
+- Lifetime: every slot removed at close just before its engagement_closed entry, with a notebook_closed entry that counts them, with any staging or taken name a crash left, then the folder with the sealed store; taken by one rename, then opened and removed, when the tool's command line of the next call given the notebook on its endpoint and objective starts, before Docker has made a container, whose entry's note_in_sha256 and note_in_length name the note handed to the tool's command line when it starts, not a note a started tool is known to have read; a rename that fails leaves the slot as it was, and a taken note that does not open is lost, the entry saying note_in_dropped unreadable for either; filled again only when that call ended done: its note sealed to a staging name before its entry and moved onto the slot after it; a move that fails after the entry, which `knight run` prints beneath the call as unwritten, or a crash between the two, leaves the slot empty, the only cases where the entry names a note the slot does not hold; a notebook folder that cannot be opened refuses every take and every seal
+- Written by: `src/knight/records.py` `_notebook_folder`, `src/knight/records.py` `stage_note`, `src/knight/records.py` `place_note`, `src/knight/records.py` `take_note`
 
 ### migrated-seals
 

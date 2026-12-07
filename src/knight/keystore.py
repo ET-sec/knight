@@ -647,7 +647,11 @@ def _sealed_present(engagement: str) -> str | None:
     key records derives from the engagement's card root, which only its wrapped root opens, and losing that root
     orphans each: a record (evidence.MAGIC in its header: evidence, run records, osint records, loot, plans, anything
     sealed the same way), a sealed tool key (records.TOOL_KEY_PREFIX after the key id line in toolkeys/<source>.key)
-    and a sealed queue row (queuestore.SEALED_PREFIX, the call document in queue.db). A stray file in the engagement
+    and a sealed queue row (queuestore.SEALED_PREFIX, the call document in queue.db). A sealed notebook note
+    (records.place_note, notebook/<slot>.note) is a fourth, and the scan leaves it out: each note sits beside the
+    sealed stdout evidence of the call that wrote it, a record the scan already finds, and a lone note left under a
+    new card fails to open once records.take_note has renamed it away, so the call that takes it is given an empty
+    note and the slot is emptied (run.note_take). A stray file in the engagement
     folder, a rendered report (it is not under the engagement folder and needs no key) and a plaintext queue row are
     not sealed under that root, so a fresh engagement that holds only those still makes its key."""
     row = _sealed_queue_row(engagement)

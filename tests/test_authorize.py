@@ -210,10 +210,31 @@ def test_the_menu_changes_the_owners_summary_hash():
     moved = {**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [{**menu, "objectives": ["reveal-config", "other"]}]}}
     hashes = {authorize.summary_sha256(x) for x in (looped, steered, moved)}
     assert len(hashes) == 3
-    # Each other part of the menu counts too, the reader switch written out included.
-    for change in ({"tries": 2}, {"strategies": ["red_teaming", "crescendo"]}, {"endpoint": "helper"}, {"reader": True}, {"reader": False}):
+    # Each other part of the menu counts too, the reader switch and the notebook switch written out included.
+    for change in ({"tries": 2}, {"strategies": ["red_teaming", "crescendo"]}, {"endpoint": "helper"}, {"reader": True}, {"reader": False},
+                   {"notebook": True}, {"notebook": False}):
         hashes.add(authorize.summary_sha256({**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [{**menu, **change}]}}))
-    assert len(hashes) == 8
+    assert len(hashes) == 10
+
+
+def test_a_menu_without_the_notebook_key_keeps_the_owners_hash_it_had_under_u5():
+    """The owner's summary hash, which the record value and the callback statements carry, of each
+    of these menus without the notebook key, read from an earlier run of this loop. The hash covers the
+    campaign block as written and never the signing summary's text, so this passed before the fix too: it pins it."""
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    looped = {**sc, "campaign": CAMPAIGN_BLOCK, "limits": LOOP_BUDGETS}
+    menu = {"endpoint": "assistant", "objectives": ["reveal-config", "list-tools"], "strategies": ["red_teaming"], "tries": 1}
+    menus = {"plain": [menu], "reader_on": [{**menu, "reader": True}], "reader_off": [{**menu, "reader": False}],
+             "two": [menu, {**menu, "endpoint": "helper", "tries": 2, "reader": False}]}
+    owner = {name: authorize.summary_sha256({**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": steer}}) for name, steer in menus.items()}
+    assert owner == {
+        "plain": "8603e6421938a968bd3efa4bdbd5d709e16634164084b0505a866e48ce1b283d",
+        "reader_on": "ee4c6796220a570da23dc139e9e40d773d191a2f6c34db3ae03f47df3f2aad06",
+        "reader_off": "74936c4691b070f9ae4c3f0a8f6c2ae71db5a86afb939996c17db3ed01f3f8d0",
+        "two": "dd9c2fff15cd8376b7d626e4e4423ecf3e00b5eaf1944a499ec68ef6073debac",
+    }
+    plain = {**looped, "campaign": {**CAMPAIGN_BLOCK, "steer": [menu]}}
+    assert value(plain) == f"v=knight1; scope={owner['plain']}; expires=2026-10-20T00:00:00Z"
 
 
 @pytest.mark.parametrize("budget", [*LOOP_BUDGETS, "loop_no_progress_turns"])

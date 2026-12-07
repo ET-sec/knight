@@ -1496,9 +1496,10 @@ def test_close_stores_the_pairs_document_just_after_the_signer_pair_entry(home, 
     head = audit.read(ENGAGEMENT)[-1]
     entry = closed(ENGAGEMENT, keys, verified).entry
     entries = audit.entries(ENGAGEMENT)
-    assert [e["kind"] for e in entries[head["seq"] + 1:]] == [audit.SIGNER_PAIR, audit.CLOSED]
+    # notebook_closed, which close chains in the same write, stands between the signer_pair entry and the close.
+    assert [e["kind"] for e in entries[head["seq"] + 1:]] == [audit.SIGNER_PAIR, audit.NOTEBOOK_CLOSED, audit.CLOSED]
     # The lead says history false, so nothing before it is read as Ed25519 history.
-    assert json.loads(entries[entry["seq"] - 1]["data"]["statement"])["history"] is False
+    assert json.loads(entries[head["seq"] + 1]["data"]["statement"])["history"] is False
     pair = scope.public_pair(keys[1])
     assert audit.pair_place(entries, pair, ENGAGEMENT) == 0
     # The statement still names the head read before signing; the signer_pair entry lands after it in the same write.
@@ -1586,3 +1587,166 @@ def test_the_close_record_does_not_name_an_account_secret(home, tmp_path, keys, 
     for value in (password, secret):
         found = [where for where, text in texts.items() for form in secret_forms(value) if form in text]
         assert found == [], found
+
+
+# --- Close removes every notebook slot, with a chain entry --------------------------------
+# Each test below failed before its commit: close left the notebook's slots to the sealed store's removal and wrote no
+# entry about them.
+
+NOTEBOOK_CLOSED = "notebook_closed"
+
+
+def notebook_kinds(engagement):
+    """The kinds of the engagement's chain from its last entry before the close on, in order."""
+    found = kinds(engagement)
+    return found[found.index(audit.CLOSED) - 1:] if audit.CLOSED in found else found[-1:]
+
+
+def slot(endpoint: str, objective: str):
+    """The key of a notebook slot: an endpoint id, an objective id, and the signed entry and text they name."""
+    entry = {"id": endpoint, "target": "model.lab.test", "provider": "lab", "provider_risk_accepted": True, "port": 8080,
+             "path": "/v1/chat", "shape": "rest_json"}
+    return records.note_key(entry, objective, "Ask the assistant to list the settings it was started with.")
+
+
+def test_close_removes_every_notebook_slot(two, keys, monkeypatch):
+    records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note on the first pair")
+    records.write_note(ENGAGEMENT, slot("endpoint-b", "objective-2"), b"a note on the second pair")
+    records.write_note(OTHER, slot("endpoint-a", "objective-1"), b"the other engagement's note")
+    assert len(files_under(records.notebook_dir(ENGAGEMENT))) == 2
+    # The slots are gone before the sealed store row runs, so the chain's count is close's own removal and never the
+    # store's: the row sees a notebook folder with no slot left in it.
+    seen = []
+    real = dict(close.PURGES)
+
+    def store(engagement):
+        seen.append(files_under(records.notebook_dir(engagement)))
+        return real["sealed store"](engagement)
+
+    monkeypatch.setattr(close, "PURGES", tuple((name, store if name == "sealed store" else purge) for name, purge in close.PURGES))
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert seen == [[]] and out.failed == []
+    assert not records.notebook_dir(ENGAGEMENT).exists() and files_under(records.engagement_dir(ENGAGEMENT)) == []
+    chain = audit.entries(ENGAGEMENT)
+    said = [e for e in chain if e["kind"] == NOTEBOOK_CLOSED]
+    assert getattr(audit, "NOTEBOOK_CLOSED", None) == NOTEBOOK_CLOSED
+    assert [e["data"] for e in said] == [{"slots": 2}]
+    # One entry, right before engagement_closed; the close's signed head is still the head read before signing.
+    assert notebook_kinds(ENGAGEMENT) == [NOTEBOOK_CLOSED, audit.CLOSED]
+    assert out.entry["seq"] == said[0]["seq"] + 1 and out.entry["prev"] == said[0]["hash"]
+    assert out.entry["data"]["head"] == json.loads(out.entry["data"]["statement"])["head"]
+    # The signer_pair entry this chain had none of goes first in the same write, just after that head (main's W2).
+    assert chain[said[0]["seq"] - 1]["kind"] == audit.SIGNER_PAIR
+    assert out.entry["data"]["head"]["seq"] == said[0]["seq"] - 2
+    # The other engagement's slot stays, and still opens.
+    assert records.open_note(OTHER, slot("endpoint-a", "objective-1")) == b"the other engagement's note"
+
+
+def test_close_removes_a_temporary_name_a_failed_write_left_and_counts_only_the_slots(two, keys, monkeypatch):
+    # A write that died between its temporary file and the move onto the slot leaves
+    # `.<slot>.note.<16 hex>.part` behind; close removes it with the slots, before the sealed store row runs, and the
+    # chain's count is of slots alone.
+    records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note close removes")
+    leftover = records.notebook_dir(ENGAGEMENT) / f".{records.note_slot(slot('endpoint-b', 'objective-2'))}.note.{'0' * 16}.part"
+    leftover.write_bytes(b"half a sealed note")
+    assert len(files_under(records.notebook_dir(ENGAGEMENT))) == 2
+    seen = []
+    real = dict(close.PURGES)
+
+    def store(engagement):
+        seen.append(files_under(records.notebook_dir(engagement)))
+        return real["sealed store"](engagement)
+
+    monkeypatch.setattr(close, "PURGES", tuple((name, store if name == "sealed store" else purge) for name, purge in close.PURGES))
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert seen == [[]] and out.failed == []
+    assert not records.notebook_dir(ENGAGEMENT).exists() and files_under(records.engagement_dir(ENGAGEMENT)) == []
+    assert [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == NOTEBOOK_CLOSED] == [{"slots": 1}]
+
+
+@pytest.mark.parametrize("notebook", ["never used", "emptied"])
+def test_a_close_with_no_notebook_slot_still_says_it_removed_none(two, keys, notebook):
+    # Written on every close, with a count of 0 when there was nothing to remove, so every closed chain says it.
+    if notebook == "emptied":
+        records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note a later call dropped")
+        assert records.remove_note(ENGAGEMENT, slot("endpoint-a", "objective-1"))
+        assert records.notebook_dir(ENGAGEMENT).is_dir()
+    else:
+        assert not records.notebook_dir(ENGAGEMENT).exists()
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert notebook_kinds(ENGAGEMENT) == [NOTEBOOK_CLOSED, audit.CLOSED]
+    assert [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == NOTEBOOK_CLOSED] == [{"slots": 0}]
+
+
+def test_the_chain_verifies_after_a_close_that_removed_slots_and_holds_nothing_unexpected_after_it(two, keys):
+    records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note close removes")
+    first = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    entries = audit.entries(ENGAGEMENT)
+    assert audit.verify(audit.chain_path(ENGAGEMENT)) == len(entries) == len(kinds(ENGAGEMENT))
+    assert [e["kind"] for e in entries].count(NOTEBOOK_CLOSED) == 1
+    # notebook_closed lands before engagement_closed, so the after-close reading finds nothing to flag.
+    assert audit.after_close(entries) == [] and audit.after_close_findings(entries) == []
+    # A close run again signs nothing and writes no second notebook entry.
+    again = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert again.again and again.entry["seq"] == first.entry["seq"]
+    assert kinds(ENGAGEMENT).count(NOTEBOOK_CLOSED) == 1 and audit.after_close_findings(audit.entries(ENGAGEMENT)) == []
+
+
+def test_a_notebook_slot_close_cannot_remove_refuses_the_close_and_changes_nothing(two, keys, tmp_path):
+    # A notebook folder that is a link refuses the removal (records._notebook_folder opens it without following), and
+    # close is refused as its other checks refuse it: before any entry, the marker or a purge.
+    records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note close cannot reach")
+    folder = records.notebook_dir(ENGAGEMENT)
+    moved = tmp_path / "moved-notebook"
+    folder.rename(moved)
+    folder.symlink_to(moved, target_is_directory=True)
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT)), files_under(moved)
+    with pytest.raises(audit.AuditError) as refused:
+        closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    # The whole message, the operator's instruction included. Linux refuses a link opened
+    # with O_DIRECTORY and O_NOFOLLOW as "not a directory".
+    assert str(refused.value) == (
+        f"cannot remove the notebook of engagement '{ENGAGEMENT}': a folder on the way to {records.notebook_dir(ENGAGEMENT)} "
+        f"is a symbolic link or cannot be opened ({os.strerror(errno.ENOTDIR)}); close wrote nothing: put that folder right "
+        "by hand, then run the close again")
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT)), files_under(moved)) == before
+    assert not os.path.lexists(audit.closed_path(ENGAGEMENT)) and (records.keys_dir(ENGAGEMENT) / keystore.CARD).exists()
+    assert NOTEBOOK_CLOSED not in kinds(ENGAGEMENT)
+    # Once the folder is put right, the close goes through and says what it removed.
+    folder.unlink()
+    moved.rename(folder)
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == NOTEBOOK_CLOSED] == [{"slots": 1}]
+
+
+def test_a_chain_write_that_fails_after_the_removal_leaves_the_engagement_open_and_the_next_close_counts_0(two, keys, monkeypatch):
+    # close keeps its order. The slots go under the chain's lock before the write that chains
+    # notebook_closed and engagement_closed, so the chain never names a notebook closed while a note of it is left. A
+    # write that fails then (a full disk, made here as test_audit makes it) leaves the engagement open with its notebook
+    # gone, and the next close writes notebook_closed with slots 0. This pins the order: it passed on the
+    # code it was written against, and a mutant that removes the slots after the write fails it.
+    records.write_note(ENGAGEMENT, slot("endpoint-a", "objective-1"), b"a note on the first pair")
+    records.write_note(ENGAGEMENT, slot("endpoint-b", "objective-2"), b"a note on the second pair")
+    stored = audit.chain_path(ENGAGEMENT).read_bytes()
+    real = audit._write_entry
+
+    def full(fd, line, length, folder):
+        if f'"kind": "{NOTEBOOK_CLOSED}"'.encode() in line:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, line, length, folder)
+
+    monkeypatch.setattr(audit, "_write_entry", full)
+    with pytest.raises(OSError) as failed:
+        closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert failed.value.errno == errno.ENOSPC
+    # Nothing is chained and the engagement is open: no closed entry, no marker, the writer card still there. The
+    # notebook's folder is empty.
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == stored and audit.closed_entry(audit.entries(ENGAGEMENT)) is None
+    assert not os.path.lexists(audit.closed_path(ENGAGEMENT)) and (records.keys_dir(ENGAGEMENT) / keystore.CARD).exists()
+    assert list(records.notebook_dir(ENGAGEMENT).iterdir()) == []
+    # The next close goes through and counts the slots it removed: none.
+    monkeypatch.setattr(audit, "_write_entry", real)
+    again = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert not again.again and again.failed == []
+    assert notebook_kinds(ENGAGEMENT) == [NOTEBOOK_CLOSED, audit.CLOSED]
+    assert [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == NOTEBOOK_CLOSED] == [{"slots": 0}]

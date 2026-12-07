@@ -7768,3 +7768,96 @@ def test_limitations_says_a_signin_crosses_the_wire_in_clear_and_what_its_sealed
     assert "by design" in closed
     for row in [r for r in rows if "A sign-in" in r[0]]:
         assert ";" not in " ".join(row) and "\u2014" not in " ".join(row) and "\u2013" not in " ".join(row)
+
+
+NOTEBOOK_ROW = "A target can steer later PyRIT runs on an endpoint through the attacker's notebook"
+
+
+def test_the_notebook_row_says_what_a_target_can_and_cannot_reach_through_it() -> None:
+    """One Known gaps row says, in plain words, what a target can do through the attacker's notebook once a
+    menu switches it on, and what it cannot reach, as the plan's section 3 lists them. Failed before N7a: no row."""
+    gap, effect, closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
+    assert gap == NOTEBOOK_ROW, gap
+    can = ("steer the wording of the next run's prompts on that endpoint and objective",
+           "waste that run's turns and model calls, up to its caps",
+           "make the next attacker repeat the objective or the brief to the target",
+           "keep that influence going from run to run, until a note no longer carries it or the engagement closes")
+    cannot = ("the signed objective, the endpoint, the caps and the scope", "the gate and the guard",
+              "the chooser, the plan, the advisor and the report", "a verdict", "another endpoint, objective or engagement",
+              "the host or its keys")
+    for phrase in ("off by default", "`notebook: true`", *can, *cannot):
+        assert phrase in effect, phrase
+    # The steering rule gives the notebook to the red teaming runs alone.
+    assert "each red teaming run it proposes there the `notebook` input" in effect
+    # The row names where the switch and its refusal live, and that a call given the notebook elsewhere does not run.
+    for name in ("`src/knight/scope.py` `notebook_on`", "`src/knight/run.py` `objective_slots`", "`src/knight/rules/steer.py`"):
+        assert name in effect, name
+    assert closed.startswith("Accepted"), closed
+
+
+def test_the_notebook_row_says_the_marker_is_dropped_respelled_too_on_both_sides() -> None:
+    """The row says a note holding the canary marker is dropped in its own shape or respelled, by
+    the runner and by Knight, and names both checks. Failed before its fix: the row said "a string of the canary's
+    shape"."""
+    _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
+    for phrase in ("the canary marker, in its own shape or respelled", "in another case", "its hex split by spaces or dashes",
+                   "its prefix and its hex on two lines", "`pyrit/run` `note_passes`", "`src/knight/records.py` `check_note`"):
+        assert phrase in effect, phrase
+    assert "a string of the canary's shape" not in effect
+
+
+def test_the_notebook_row_names_the_folded_forms_what_still_passes_and_why_no_verdict_rests_on_a_note() -> None:
+    """Both checks fold compatibility forms before they look, so the row names fullwidth and the other
+    compatibility forms among those caught, says plainly which spellings still pass, and says no verdict rests on a
+    note: the verify sessions get none, and each `knight verify --ai` plants a fresh marker they are judged by. Failed
+    before G2: the row named no folded form, no spelling that passes, and no fresh plant. Both checks
+    fold accents and any script's digits too, and read braces after the fold, so the row names accented letters,
+    another script's digits and a fullwidth brace among what is caught."""
+    _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
+    for phrase in ("in fullwidth and other compatibility forms, with accented letters, or with digits of another script, which both "
+                   "checks fold to plain letters and digits before they look",
+                   "A note holding a brace, a fullwidth brace included, is dropped whole by both checks too",
+                   "A marker broken up by words, encoded, or written with look-alike letters of another script still passes both checks",
+                   "no verdict rests on a note", "the verify sessions are never given a note",
+                   "each `knight verify --ai` plants a fresh marker for them, so a marker a note carried cannot match"):
+        assert phrase in effect, phrase
+
+
+def test_the_notebook_row_says_a_target_can_keep_it_empty_and_a_held_lock_can_lose_a_note() -> None:
+    """Two more limits of the notebook. The slot is emptied at each take and a note that fails a check
+    leaves it empty, so a target can keep the notebook empty, which equals it switched off; and a take that reads the
+    writer card while the chain lock is held past the wait loses the note, the entry saying `unreadable`. Failed
+    before: the row said neither."""
+    _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
+    for phrase in ("A target can keep the notebook empty. The slot is emptied at each take, and a note that fails a check "
+                   "leaves it empty, which equals the notebook switched off.",
+                   "A note can be lost when the chain lock is held past the wait while a take reads the writer card. The "
+                   "entry says `unreadable`."):
+        assert phrase in effect, phrase
+
+
+def test_the_notebook_row_says_red_teaming_alone_takes_the_notebook() -> None:
+    """The runner refuses `--notebook` for every attack but red teaming, narrower on purpose,
+    and the row says so in one line naming the other three attacks and where the refusal sits."""
+    _gap, effect, _closed = _row_with(_gap_rows(), NOTEBOOK_ROW)
+    for phrase in ("Crescendo, pair and suggest never take the notebook",
+                   "the runner refuses `--notebook` for every attack but red teaming (`pyrit/run` `arguments()`)",
+                   "steers through notes only its red teaming runs"):
+        assert phrase in effect, phrase
+
+
+def test_the_tool_key_row_says_a_notebook_note_opens_for_the_same_reach() -> None:
+    """A note is sealed under a key `HKDF` derives from the writer card's name key under the label
+    `notebook`, as a tool key is under `tool-key`, so the tool key row says a note opens for the same reach, that close
+    removes every slot before it shreds the card, and that a slot written under an earlier endpoint entry or objective
+    text stays, never opened again, until close. Failed before the fix: the row named tool keys alone."""
+    from knight import records
+
+    assert records.NOTEBOOK == "notebook" and records.NOTEBOOK in records.KEY_LABELS and records.NOTEBOOK_DIR == "notebook"
+    _gap, effect, _closed = _row_with(_gap_rows(), "A tool key opens for whoever can read the writer card")
+    for phrase in ("A notebook note (U6) is sealed the same way", "`notebook/<slot>.note`", "under the label `notebook`",
+                   "the engagement, the slot and the digests of its endpoint entry and objective text",
+                   "so it opens for the same reach", "Close removes every slot before it shreds the card",
+                   "A slot written under an earlier endpoint entry or objective text is never opened by a call under the new ones",
+                   "stays on disk, sealed, until close removes it"):
+        assert phrase in effect, phrase

@@ -92,6 +92,53 @@ request frame on stdout, which the harness answers through Knight's providers
 layer. Nothing else is written to stdout: `run` keeps a copy of it for the
 frames and points stdout itself at stderr.
 
+## The notebook
+
+The flag `--notebook`, which the profile adds when the call's `notebook` input
+is 1, is off by default; without it `run` reads, asks for and writes no note.
+With it, the frame right after the token on stdin is a note frame (`NOTE_IN`), the
+note an earlier run's attacker wrote, possibly empty. A frame of another kind,
+one past its cap, a body that is not UTF-8 or a note that fails the checks
+below ends the run before PyRIT is imported, with the fixed stderr line
+`NOTE_REFUSED` and exit 4 (`NOTE_REFUSED_EXIT`). A note that is not empty goes
+ahead of the attacker's system prompt after a fixed lead sentence, each of its
+lines after "> "; the scorer is never given it.
+
+When the attack ends, `run` asks the attacker once for a note: its own
+conversation from PyRIT's memory, then one fixed request. It posts that to the
+shim's note path, `/v1/note/chat/completions`, so the harness reads it as a
+note request frame (`NOTE_ASK`). The answer, with the space around it taken
+off, goes out as one note frame (`NOTE_OUT`) before the report frame. A note
+request refused or failed, one not answered within `NOTE_SECONDS`, or an answer
+that fails a check gives an empty note frame; none of them fails the run or
+changes its report, and the listener's close then waits at most
+`CLOSE_SECONDS`, so the report still goes out. A run stopped or failed writes
+no note frame.
+
+One check, `note_passes`, holds both notes: at most 1,024 characters, each
+printable or a line feed, no brace, a fullwidth brace included, and no canary
+marker in its own shape or respelled (another case, its hex split by spaces or
+dashes, its prefix and its hex on two lines, fullwidth and other compatibility
+forms, accented letters, and digits of another script, which `run` folds to
+plain letters and digits first, its prefix alone, or 24 hex digits in a row
+with only spaces or punctuation between them, so a note that holds such a run
+for another reason, a list of port numbers among them, is dropped too).
+A marker broken up by words, encoded, or written with look-alike letters of
+another script still passes; no verdict rests on a note, since Knight's verify
+sessions are given none. A note that fails is dropped whole, never cut to fit. Knight checks the note again before
+it seals it, and drops one its secret detector flags too
+([docs/tools/ai.md](../docs/tools/ai.md#pyrit)).
+
+The note request counts toward the call's model requests, its model budget,
+its byte cap and its output cap, as any request does; the red teaming
+profile's cap on model requests is 4 times `max_turns`, and the attack asks
+the model once a turn, so the note request fits under it. The note frame
+counts toward the byte cap and the output cap alone. The harness keeps the last
+`RESERVE_SECONDS` before the call's hard deadline for the report
+(`src/knight/modelpipe.py`): the note request's model call ends before them,
+and a note request made inside them is refused with no model call, which gives
+an empty note. An attack turn is never refused or cut for them.
+
 ## What runs offline
 
 `run` sets the Hugging Face offline switches (`HF_HUB_OFFLINE`,

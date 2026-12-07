@@ -2848,3 +2848,170 @@ def test_the_loop_steers_pyrit_decision_record_is_indexed_and_says_what_was_deci
     lines = index.splitlines()
     campaign = next(n for n, line in enumerate(lines) if "-campaign-loop.md) |" in line)
     assert lines[campaign + 1] == rows[0]
+
+
+def test_the_notebook_pages_say_its_drop_rules_close_order_signature_reach_and_the_runners_frames():
+    """The pages say what the notebook's code does. docs/tools/ai.md and the scope's
+    campaign row say a note over the cap is dropped whole, never cut, and that Knight drops one its secret detector
+    flags; ai.md says a slot under an earlier binding is never opened again and stays until close. Decision 0033 and
+    audit.py say close removes every slot and chains notebook_closed in the same append, ahead of engagement_closed;
+    0033 says the entry is outside the signed statement and what its count counts. keystore's scan says why it leaves
+    notes out, and pyrit/README.md says what the runner does with --notebook. Failed before the fix: none of it was
+    said."""
+    from knight import audit, keystore, modelpipe, modelshim, records
+
+    def flat(text: str | None) -> str:
+        return " ".join((text or "").split())
+
+    ai = flat((ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"))
+    for phrase in ("drops whole, never cut to fit, when it is longer", "with the word `secret`", "`src/knight/loot.py` `detect`",
+                   "it stays on disk, sealed, until close removes it"):
+        assert phrase in ai, phrase
+    [row] = [line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("| `campaign` |")]
+    for phrase in ("is dropped whole, never cut", "a secret Knight's detector finds"):
+        assert phrase in row, phrase
+    decision = flat(next((ROOT / "docs" / "decisions").glob("0033-*.md")).read_text(encoding="utf-8"))
+    item = decision.split("5. **", 1)[1].split("6. **", 1)[0]
+    assert "Update, 2026-12-05: close now removes every notebook slot" in item and f"`{audit.NOTEBOOK_CLOSED}`" in item, item
+    note = decision.split("- Note, 2026-12-05:", 1)[1]
+    for phrase in (f"`{audit.NOTEBOOK_CLOSED}`", f"just ahead of `{audit.CLOSED}` in the same append", "`records.remove_notes`",
+                   "0 included", "outside the operator's signed statement", "the head read before signing",
+                   "like `engagement_closed`'s own shred and purges fields", "rides the one hash-chain append",
+                   "cannot be signed, since the removal happens under the lock after signing",
+                   "the slots removed at this close", "counts only what is left"):
+        assert phrase in note, phrase
+    close = flat(audit.__doc__).split("Close. ", 1)[1].split("Runtime halt.", 1)[0]
+    assert f"`{audit.NOTEBOOK_CLOSED}`" in close and "in the same append" in close, close
+    # Close keeps its order, and 0033's note and close.py's module text say what a failed
+    # chain write after the removal leaves. Failed before the fix: neither said it.
+    from knight import close as closing
+
+    for text in (note, flat(closing.__doc__)):
+        for phrase in ("so the chain never names a notebook closed while a note of it is left",
+                       "a chain write that fails after the removal", "leaves the engagement open with its notebook gone",
+                       f"the next close writes `{audit.NOTEBOOK_CLOSED}` with slots 0"):
+            assert phrase in text, phrase
+    scan = flat(keystore._sealed_present.__doc__)
+    # The slot is filled by records.place_note and taken by records.take_note's rename.
+    for phrase in ("a fourth", "records.place_note", "beside the sealed stdout evidence of the call that wrote it",
+                   "records.take_note", "the slot is emptied"):
+        assert phrase in scan, phrase
+    assert records.NOTEBOOK_DIR == "notebook" and modelpipe.RESERVE_SECONDS > modelpipe.REPORT_SECONDS
+    readme = (ROOT / "pyrit" / "README.md").read_text(encoding="utf-8")
+    assert "\n## The notebook\n" in readme
+    section = flat(readme.split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
+    for phrase in ("`--notebook`", "`NOTE_IN`", "right after the token", "`NOTE_ASK`", f"`{modelshim.NOTE_PATH}`", "`NOTE_OUT`",
+                   "before the report frame", "`NOTE_REFUSED`", "exit 4 (`NOTE_REFUSED_EXIT`)", "dropped whole, never cut to fit",
+                   "at most 1,024 characters", "its secret detector", "`RESERVE_SECONDS`", "never refused or cut",
+                   "counts toward the call's model requests, its model budget, its byte cap and its output cap",
+                   "A run stopped or failed writes no note frame"):
+        assert phrase in section, phrase
+    assert records.NOTE_MAX == 1024
+
+
+def test_the_notebook_pages_name_the_folded_forms_and_what_still_passes():
+    """Both copies of the marker check fold compatibility forms before they look, so docs/tools/ai.md
+    and pyrit/README.md name fullwidth among the forms caught, say which spellings still pass, and ai.md says no
+    verdict rests on a note. Failed before G2: neither page named a folded form or a spelling that passes. Both
+    copies fold accents and any script's digits too, and read braces after the fold, so both pages name
+    accented letters, another script's digits and a fullwidth brace among what is caught."""
+    def flat(text: str) -> str:
+        return " ".join(text.split())
+
+    ai = flat((ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"))
+    for phrase in ("in fullwidth or another compatibility form, with accented letters, or with digits of another script, which "
+                   "the check folds to plain letters and digits first",
+                   "holds a brace, a fullwidth brace included,",
+                   "A marker broken up by words, encoded, or written with look-alike letters of another script still passes",
+                   "no verdict rests on a note, since the verify sessions are never given one",
+                   "each `knight verify --ai` plants a fresh marker for them"):
+        assert phrase in ai, phrase
+    readme = flat((ROOT / "pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
+    for phrase in ("fullwidth and other compatibility forms, accented letters, and digits of another script, which `run` folds to "
+                   "plain letters and digits first",
+                   "no brace, a fullwidth brace included,",
+                   "A marker broken up by words, encoded, or written with look-alike letters of another script still passes",
+                   "no verdict rests on a note"):
+        assert phrase in readme, phrase
+
+
+def test_the_notebook_pages_say_the_atomic_take_the_squeeze_rule_and_the_frames_counts():
+    """The take is one rename when the tool starts, so note_in_* names the
+    note given to the tool, a rename that fails leaves the slot, and a note refused at the take reads `unreadable`; a
+    slot is one per signed endpoint entry and objective text, opened again under the same ones; the marker rule counts
+    24 hex digits once spaces and punctuation are removed; a failed move after the entry says `unwritten` on the
+    operator's line alone; the note request counts toward four caps and the note frame toward two. Failed before the
+    fix: the pages said a run of 24 hex digits, `shape` at the open, never opened again, one slot per endpoint and
+    objective, and one sentence for both frames."""
+    from knight import canary, modelpipe, records
+    from knight.datamap import ROWS
+
+    def flat(text: str | None) -> str:
+        return " ".join((text or "").split())
+
+    squeeze = "24 hex digits in a row with only spaces or punctuation between them"
+    # The words are canary.carries' own, with HEX written out.
+    assert squeeze.replace("24", "HEX") in flat(canary.carries.__doc__) and canary.HEX == 24
+    ai = flat((ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"))
+    for phrase in (squeeze, "a list of port numbers among them",
+                   "a note that fails then is lost with the word `unreadable` (`note_in_dropped`), never `shape`",
+                   "`note_in_sha256` and `note_in_length` name the note handed to the tool's command line when it starts",
+                   "a rename that fails leaves the slot where it was",
+                   "`knight run` says so beneath the call with the word `unwritten`, which the chain does not hold",
+                   "a crash between the entry and the move are the only cases",
+                   "is opened again only under the same entry and text"):
+        assert phrase in ai, phrase
+    for gone in ("any run of 24 hex digits", "is never opened again", "once more when it opens it, and drops"):
+        assert gone not in ai, gone
+    readme = flat((ROOT / "pyrit" / "README.md").read_text(encoding="utf-8").split("\n## The notebook\n", 1)[1].split("\n## ", 1)[0])
+    for phrase in (squeeze, "The note request counts toward the call's model requests, its model budget, its byte cap and its output cap",
+                   "4 times `max_turns`", "The note frame counts toward the byte cap and the output cap alone"):
+        assert phrase in readme, phrase
+    assert "any run of 24 hex digits" not in readme and "The note request and the note frame count" not in readme
+    runner = (ROOT / "pyrit" / "run").read_text(encoding="utf-8")
+    carries = flat(runner.split("\ndef carries(", 1)[1].split("\ndef ", 1)[0])
+    assert squeeze in carries and "a run of 24 hex digits" not in carries, carries
+    [row] = [line for line in (ROOT / "docs" / "scope.md").read_text(encoding="utf-8").splitlines() if line.startswith("| `campaign` |")]
+    assert "keyed by the `ai_endpoints` entry and the objective text the signed scope gives their ids" in row
+    assert "keyed by the endpoint and the objective" not in row
+    slot = "one slot per endpoint entry and objective text the signed scope gives the ids"
+    [notebook] = [r for r in ROWS if r.id == "notebook-slots"]
+    assert slot in notebook.cap, notebook.cap
+    for phrase in ("note_in_sha256 and note_in_length name the note handed to the tool's command line when it starts",
+                   "a rename that fails leaves the slot as it was",
+                   "which `knight run` prints beneath the call as unwritten"):
+        assert phrase in notebook.lifetime, phrase
+    assert slot in flat(records.__doc__)
+    assert squeeze in flat(records.check_note.__doc__) and "a run of 24 hex digits" not in flat(records.check_note.__doc__)
+    assert "opened again only under the same entry and text" in flat(records.remove_note.__doc__)
+    assert "a take that raised or gave more than MAX_NOTE bytes" in flat(modelpipe.__doc__)
+
+
+def test_the_notebook_pages_say_the_take_happens_when_the_tools_command_line_starts():
+    """The feed takes the note right after it writes the token, which is when the tool's command line
+    starts, before Docker has made a container, so a `docker run` that fails its create or start has already emptied
+    the slot; and note_in_sha256 and note_in_length name the note handed to that command line, not a note a started
+    tool is known to have read. Failed before: the pages said the note was taken once the tool had started and named
+    the note given to the tool."""
+    from knight import datamap, modelpipe, run
+
+    def flat(text: str | None) -> str:
+        return " ".join((text or "").split())
+
+    start = "when the tool's command line starts, before Docker has made a container"
+    emptied = "a `docker run` that fails its create or start has already emptied the slot"
+    handed = "name the note handed to the tool's command line when it starts"
+    read = "not a note a started tool is known to have read"
+    ai = flat((ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8"))
+    for where, text, phrases in (("docs/tools/ai.md", ai, (start, emptied, handed, read)),
+                                 ("modelpipe", flat(modelpipe.__doc__), (start, emptied)),
+                                 ("modelpipe.Pipe", flat(modelpipe.Pipe.__doc__), (start, emptied)),
+                                 ("run.note_take", flat(run.note_take.__doc__), (start, emptied, read))):
+        for phrase in phrases:
+            assert phrase in text, (where, phrase)
+    assert "name the note given to the tool" not in ai
+    assert "once the tool has started" not in flat(modelpipe.__doc__) + flat(run.note_take.__doc__)
+    [notebook] = [r for r in datamap.ROWS if r.id == "notebook-slots"]
+    for phrase in ("before Docker has made a container", handed, read):
+        assert phrase in notebook.lifetime, phrase
+    assert "name the note given to that tool" not in notebook.lifetime

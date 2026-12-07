@@ -8,9 +8,11 @@ object per output under a name keyed by the engagement's name key),
 `runs/<run_id>/` (sealed run records), `osint/`, with `records/` (sealed
 facts records) and `raw/` (sealed raw replies, under keyed names), and
 `loot/` (the secrets loot.py moved out of run records, one sealed object per
-handle under a keyed name), `plans/` (sealed plan files), and `toolkeys/`
+handle under a keyed name), `plans/` (sealed plan files), `toolkeys/`
 (each source's sealed application programming interface (API) key, one file
-per source). One folder stays outside it:
+per source), and `notebook/` (the attacker model's last sealed note, one slot
+per endpoint entry and objective text the signed scope gives the ids). One
+folder stays outside it:
 `reports/<engagement>/` (the reports `knight report render` wrote).
 
 Writers hold only the engagement's writer card (keystore.writer_card), so a
@@ -20,8 +22,8 @@ has no key; a run and a lookup ask keystore.ensure for one before their first
 entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
-A call document waiting in queue.db and a source's API key are the two things
-sealed another way, each in its own section after the writers: `seal_payload` seals it with AES-GCM under a
+A call document waiting in queue.db, a source's API key and a notebook note are
+the three things sealed another way, each in its own section after the writers: `seal_payload` seals it with AES-GCM under a
 payload key HKDF derives from the writer card's name key (`_queue_key`, under a
 label in `KEY_LABELS`), with a random nonce and associated data that binds the
 engagement and the call id, and `open_payload` opens it, so whoever holds the
@@ -35,16 +37,27 @@ with associated data that binds the engagement, the source and a random key id
 key id in clear before the sealed blob, replacing an earlier key of the source;
 `tool_key_id` reads the id alone, `open_tool_key` opens the key with the card
 `queue_card` reads, so a closed engagement is refused, and `remove_tool_key`
-takes the file away.
+takes the file away. The notebook's note is sealed the same way again, under a
+key derived under its own label (`NOTEBOOK`), with associated data that binds
+the engagement, the slot and what its ids name (`seal_note`). `stage_note` seals
+it to a staging name and `place_note` moves it onto `notebook/<slot>.note` in
+one step (`write_note` is the two), the slot the SHA-256 of the endpoint and
+objective ids and of the signed endpoint entry and objective text they name
+(`note_key`, `note_slot`), replacing the slot's earlier note; `take_note`
+renames the slot away, so one taker gets it, then opens it with the card
+`queue_card` reads and unlinks it, `open_note` opens a slot in place, and
+`remove_note` and `remove_notes` take slots away. A notebook folder on the way
+that cannot be opened, a link among them, refuses every take and every seal.
 
 The writers (`store_evidence`, `store_stream`, `stage_stream` with `link_staged`,
 `write_run_record`, `write_osint_record`, `keep_sealed`, `write_loot`, `write_plan`,
-`write_tool_key` and `write_report`) are the only code
+`write_tool_key`, `stage_note` with `place_note`, and `write_report`) are the only code
 that puts files there, and the reader `open` gives is the only code that reads
-them, with three exceptions: `report.lint` and `report.sign` read a report file by
+them, with four exceptions: `report.lint` and `report.sign` read a report file by
 the path the operator gives, which may be under `reports/`, `read_plan`
-reads the sealed plan file at the path the operator gives, and `tool_key_id`
-and `open_tool_key` read `toolkeys/`, which the chain does not index. A change to how
+reads the sealed plan file at the path the operator gives, `tool_key_id`
+and `open_tool_key` read `toolkeys/`, and `take_note` and `open_note` read `notebook/`, neither
+of which the chain indexes. A change to how
 these folders are read has to cover those readers too. Nothing reads the loot
 store yet.
 
@@ -141,14 +154,14 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from knight import approval, audit, evidence, keystore, naming, paths
+from knight import approval, audit, canary, evidence, keystore, naming, paths
 from knight.queuestore import CALL_ID, SEALED_PREFIX
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
@@ -444,7 +457,7 @@ def _sealing(engagement: str, folder: Path | None,
              card: Callable[[str], keystore.WriterCard] | None = None) -> Iterator[_Seal]:
     """The one way a writer seals a file under the engagement's folder.
 
-    It takes the writer card (`_card`, or `card` for the tool keys), which refuses a closed engagement, then makes
+    It takes the writer card (`_card`, or `card` for the tool keys and the notebook), which refuses a closed engagement, then makes
     `folder`'s levels below the engagement's own folder (`_leaf`); a writer that opens its folders itself passes None
     and adds what it made to `made`. The writer notes each file it creates (`own`), and never a name it found
     already there, since the store keeps identical bytes once. Once the writer is done, the closed marker is looked at
@@ -662,11 +675,13 @@ def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
 
 # --- queued call documents --------------------------------------------------------
 
-# The labels a payload key is derived under (_queue_key), from the writer card's name key: two, the key a call document
-# waiting in queue.db is sealed under and the tool key a source's sealed API key is sealed under (`seal_tool_key`).
+# The labels a payload key is derived under (_queue_key), from the writer card's name key: three, the key a call
+# document waiting in queue.db is sealed under, the tool key a source's sealed API key is sealed under
+# (`seal_tool_key`), and the notebook key a notebook note is sealed under (`seal_note`).
 QUEUE_PAYLOAD = "queue-payload"
 TOOL_KEY = "tool-key"
-KEY_LABELS = (QUEUE_PAYLOAD, TOOL_KEY)
+NOTEBOOK = "notebook"
+KEY_LABELS = (QUEUE_PAYLOAD, TOOL_KEY, NOTEBOOK)
 _QUEUE_NONCE, _QUEUE_TAG = 12, 16
 # The kinds of the keyed names a queue row carries (evidence.name): its target alias and its dedup key.
 ALIAS, DEDUP = "alias", "dedup"
@@ -1045,6 +1060,471 @@ def remove_tool_key(engagement: str, source: str) -> None:
     finally:
         for held in fds:
             os.close(held)
+
+
+# --- the notebook -----------------------------------------------------------------
+
+# A PyRIT call given the notebook may end with a note its attacker model wrote for the next call on the same
+# endpoint and objective. The last such note is kept in the engagement's `notebook/` folder, one slot per pair of
+# endpoint id and objective id as the signed scope the call ran under gave them meaning (`note_key`): beside the two
+# ids, the key holds the SHA-256 of the ai_endpoints entry the call resolved and of the objective's text, since an
+# endpoint id is not unique across hosts and a scope signed again can point an id at another place or give an objective
+# id new text, and either is another slot. The file is named by a hash of the key (`note_slot`), so neither id nor a
+# target is in a name. The file holds NOTE_PREFIX, a random 12-byte nonce, and AES-GCM under the notebook key HKDF
+# derives from the writer card's name key under the label NOTEBOOK (`_queue_key`), with associated data that binds the
+# engagement, the slot and the two digests of its key. Whoever holds the writer card opens it, as a tool key, so the
+# harness reads a slot back without the engagement's root. A note is checked before it is sealed and again once it is
+# opened (`check_note`): the rule of pyrit/run's own check (note_passes), the canary marker in its own shape or
+# respelled (canary.carries) among it, and also not empty, since an empty note is no note to keep. No refusal quotes a
+# byte of it.
+NOTEBOOK_DIR = "notebook"
+NOTE_PREFIX = b"KNNB\x01"
+# The most characters a note holds, as the tool's own check counts them.
+NOTE_MAX = 1024
+# A slot as note_slot makes it.
+NOTE_SLOT = re.compile(r"[0-9a-f]{64}")
+_NOTE_SUFFIX = ".note"
+# The longest file a sealed note can make: the prefix, the nonce, the largest note in UTF-8, the tag.
+_NOTE_FILE_MAX = len(NOTE_PREFIX) + _QUEUE_NONCE + 4 * NOTE_MAX + _QUEUE_TAG
+
+
+def check_note(note: bytes) -> str:
+    """The note as text, or a RecordError naming the rule it breaks and never a byte of it: a note is UTF-8, not empty,
+    at most NOTE_MAX characters, each printable or a line feed, with no brace in the text or in the text folded
+    (canary.folded, so a fullwidth brace is a brace), and holds no canary marker, in its own shape or respelled
+    (canary.carries: another case, its hex split by spaces or dashes, its prefix and hex on two lines, fullwidth and
+    other compatibility forms, accented letters, digits of another script, its prefix alone, or 24 hex digits in a row
+    with only spaces or punctuation between them). A note dropped for holding such a run for another reason errs on
+    the safe side."""
+    if not isinstance(note, (bytes, bytearray)):
+        raise RecordError("a note is not bytes")
+    if not note:
+        raise RecordError("the note is empty")
+    try:
+        text = bytes(note).decode("utf-8")
+    except UnicodeDecodeError:
+        raise RecordError("the note is not UTF-8") from None
+    if len(text) > NOTE_MAX:
+        raise RecordError(f"the note is longer than {NOTE_MAX} characters")
+    if any(c != "\n" and not c.isprintable() for c in text):
+        raise RecordError("the note holds a character that is not printable and not a line feed")
+    if any(brace in each for each in (text, canary.folded(text)) for brace in "{}"):
+        raise RecordError("the note holds a brace, which a template could read")
+    if canary.carries(text):
+        raise RecordError("the note holds the canary marker, in its own shape or respelled")
+    return text
+
+
+def notebook_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's notebook slots, which only the notebook functions here write and read."""
+    return engagement_dir(engagement) / NOTEBOOK_DIR
+
+
+class NoteKey(NamedTuple):
+    """The key of one notebook slot (note_key): the endpoint id and the objective id a call names, and the SHA-256 of
+    the signed ai_endpoints entry and of the signed objective text those ids named for it."""
+
+    endpoint: str
+    objective: str
+    entry_sha256: str
+    text_sha256: str
+
+
+def note_key(entry: Any, objective: Any, text: Any) -> NoteKey:
+    """The key of the slot of a call to the signed ai_endpoints `entry` on the objective whose id is `objective` and
+    whose signed text is `text`.
+
+    The endpoint id is the entry's own. The entry's digest is the SHA-256 of the entry as canonical JSON (sorted keys,
+    no spaces, UTF-8), so the same id signed again for another target, port, path, scheme, shape, provider or account
+    is another slot; the text's is the SHA-256 of its UTF-8, so the same objective id with new text is another slot.
+    An entry that is no object, an id or an objective id that is no string or empty, a text that is no string or
+    empty, or an entry JSON cannot write is refused."""
+    if not isinstance(entry, dict):
+        raise RecordError("a notebook slot needs the signed endpoint entry as an object")
+    for what, value in (("an endpoint id", entry.get("id")), ("an objective id", objective), ("an objective text", text)):
+        if not isinstance(value, str) or not value:
+            raise RecordError(f"a notebook slot needs {what} that is a string, not empty")
+    try:
+        canonical = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise RecordError("a notebook slot needs a signed endpoint entry JSON can write") from None
+    return NoteKey(entry["id"], objective, hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+                   hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+def note_slot(key: NoteKey) -> str:
+    """The slot of a key: the SHA-256 of `knight/notebook`, a zero byte, and the key's two ids and two digests as a
+    JSON array, so the ids are kept apart and a name of fixed length holds neither, nor anything the entry holds."""
+    if not isinstance(key, tuple) or len(key) != 4:
+        raise RecordError("a notebook slot needs a key of two ids and two digests")
+    for what, value in (("an endpoint", key[0]), ("an objective", key[1])):
+        if not isinstance(value, str) or not value:
+            raise RecordError(f"a notebook slot needs {what} id that is a string, not empty")
+    for what, value in (("endpoint entry", key[2]), ("objective text", key[3])):
+        if not isinstance(value, str) or not SHA256.fullmatch(value):
+            raise RecordError(f"a notebook slot needs the {what}'s SHA-256 in lower-case hexadecimal")
+    bound = json.dumps(list(key), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(b"knight/" + NOTEBOOK.encode("ascii") + b"\x00" + bound).hexdigest()
+
+
+def _note_what(engagement: str, slot: str) -> str:
+    return f"notebook slot {slot} of engagement {engagement!r}"
+
+
+def _note_aad(card: keystore.WriterCard, key: NoteKey) -> bytes:
+    """The associated data of one sealed note: `knight/notebook`, the engagement, the key's slot, and the key's digests
+    of the endpoint entry and of the objective text, each ended by a zero byte, so a sealed note opens only as the slot
+    and engagement it was sealed for, under the entry and text it was sealed under."""
+    slot = note_slot(key)
+    parts = ("knight/" + NOTEBOOK, card.engagement, slot, key[2], key[3])
+    return b"".join(part.encode("ascii") + b"\x00" for part in parts)
+
+
+def seal_note(card: keystore.WriterCard, key: NoteKey, note: bytes) -> bytes:
+    """The note sealed for the key's slot: NOTE_PREFIX, a random 12-byte nonce, then AES-GCM under the engagement's
+    notebook key with the key's associated data. A note check_note refuses is refused here too."""
+    aad = _note_aad(card, key)
+    try:
+        check_note(note)
+    except RecordError as exc:
+        raise RecordError(f"{_note_what(card.engagement, note_slot(key))} is refused: {exc}") from None
+    nonce = secrets.token_bytes(_QUEUE_NONCE)
+    return NOTE_PREFIX + nonce + AESGCM(_queue_key(card, NOTEBOOK)).encrypt(nonce, bytes(note), aad)
+
+
+def _note_card(engagement: str) -> keystore.WriterCard:
+    """The writer card a note is sealed and opened with, through queue_card, so a closed engagement is refused as a
+    tool key's is. A chain that could not be read stays ChainUnread, with its cause."""
+    what = f"the notebook of engagement {engagement!r}"
+    try:
+        if audit.marker_there(engagement):
+            raise RecordError(_closed(engagement))
+        return queue_card(engagement)
+    except ChainUnread as exc:
+        raise ChainUnread(f"{what} cannot be sealed or opened: {exc}", exc.cause) from exc
+    except RecordError as exc:
+        raise RecordError(f"{what} cannot be sealed or opened: {exc}") from exc
+
+
+def _notebook_folder(engagement: str, make: bool) -> tuple[list[int], int | None]:
+    """The open descriptors from $KNIGHT_HOME down to the engagement's notebook folder, as _tool_key_folder opens the
+    toolkeys folder, and the last of them, or None when `make` is false and a folder is missing. The caller closes
+    every descriptor."""
+    folder = notebook_dir(engagement)
+    fds: list[int] = []
+    try:
+        if make:
+            fds.append(os.open(paths.private_dir(home()), os.O_RDONLY | os.O_DIRECTORY))
+            # The engagement's own folder (folder.parent) is never made here: a seal makes its leaf alone (_leaf).
+            for level in (folder.parent.parent, folder.parent, folder):
+                fds.append(_open_folder(fds[-1], level.name, level, what="notes", make=level != folder.parent))
+            return fds, fds[-1]
+        fds.append(os.open(home(), os.O_RDONLY | os.O_DIRECTORY))
+        for level in (folder.parent.parent, folder.parent, folder):
+            fds.append(os.open(level.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        return fds, fds[-1]
+    except FileNotFoundError:
+        return fds, None
+    except BaseException:
+        for held in fds:
+            os.close(held)
+        raise
+
+
+def _read_at(at: int, name: str, limit: int, what: str) -> bytes | None:
+    """At most `limit` bytes of the file `name` in the open folder `at`, or None when there is none. A symbolic link or
+    anything but a regular file is refused; an OSError of the read itself is the caller's to word."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RecordError(f"{what} is a symbolic link or cannot be read; refused") from exc
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise RecordError(f"{what} is not a regular file; refused")
+        return fh.read(limit)
+
+
+def _read_note_file(engagement: str, slot: str, limit: int) -> bytes | None:
+    """At most `limit` bytes of the slot's file, or None when there is none. A symbolic link, anything but a regular
+    file, or a folder on the way that is a link is refused."""
+    name = slot + _NOTE_SUFFIX
+    what = _note_what(engagement, slot)
+    try:
+        fds, at = _notebook_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"{what} cannot be read: a folder on the way to {notebook_dir(engagement)} is a symbolic "
+                          f"link or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            return None
+        return _read_at(at, name, limit, what)
+    except OSError as exc:
+        raise RecordError(f"{what} is a symbolic link or cannot be read: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+
+
+def write_note(engagement: str, key: NoteKey, note: bytes) -> str:
+    """Keep `note` sealed in the slot of the key (note_key), owner-only, replacing the slot's earlier note; returns the
+    SHA-256 of the note. It is stage_note then place_note, so the slot takes the note in one step or keeps what it held.
+    """
+    place_note(engagement, key, stage_note(engagement, key, note))
+    return hashlib.sha256(bytes(note)).hexdigest()
+
+
+def stage_note(engagement: str, key: NoteKey, note: bytes) -> str:
+    """Seal `note` for the slot of the key (note_key) to a staging name in the notebook folder, owner-only and flushed,
+    and return that name, `.<slot>.note.<16 hex digits>.part`, for place_note to put on the slot or discard_note to
+    remove. The slot itself is not touched.
+
+    The note is checked (check_note) before anything is made, and the card is read through queue_card, so a closed
+    engagement is refused, as is a chain that could not be read (ChainUnread). The staging name is removed when any step
+    fails, and the folder is flushed once it holds it. Every folder is opened relative to an open folder with O_NOFOLLOW,
+    as write_tool_key opens them, so a folder on the way that is a link is refused.
+    """
+    slot = note_slot(key)
+    what = _note_what(engagement, slot)
+    try:
+        check_note(note)
+    except RecordError as exc:
+        raise RecordError(f"{what} is refused: {exc}") from None
+    with _sealing(engagement, None, _note_card) as seal:
+        data = seal_note(seal.card, key, note)
+        had_folder = notebook_dir(engagement).is_dir()
+        try:
+            fds, at = _notebook_folder(engagement, make=True)
+        except OSError as exc:
+            raise RecordError(_closed_refusal(engagement, f"cannot write {what}: {exc.strerror}")) from exc
+        except RecordError as exc:
+            raise RecordError(f"cannot write {what}: {exc}") from exc
+        try:
+            if at is None:
+                raise RecordError(_closed_refusal(engagement, f"cannot write {what}: its folder could not be made"))
+            if not had_folder:
+                seal.made.append(notebook_dir(engagement))
+            temp = f".{slot}{_NOTE_SUFFIX}.{secrets.token_hex(8)}.part"
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=at)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    paths.flush(fh.fileno())
+                # A private name: taken back if the engagement turns out closed once the seal is done (_sealing).
+                seal.own(notebook_dir(engagement) / temp, private=True)
+                paths.flush(at)
+            except BaseException:
+                try:
+                    os.unlink(temp, dir_fd=at)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            raise RecordError(f"cannot write {what}: {exc.strerror}") from exc
+        finally:
+            for held in fds:
+                os.close(held)
+    return temp
+
+
+def _staged_of(engagement: str, key: NoteKey | None, staged: Any) -> str:
+    """`staged` when it is a staging name stage_note gives (of the key's slot, for a key), else a RecordError."""
+    slot = note_slot(key) if key is not None else None
+    if not (isinstance(staged, str) and _NOTE_TEMP.fullmatch(staged) and (slot is None or staged.startswith(f".{slot}{_NOTE_SUFFIX}."))):
+        what = _note_what(engagement, slot) if slot is not None else f"the notebook of engagement {engagement!r}"
+        raise RecordError(f"{staged!r} is not a staged note of {what}")
+    return staged
+
+
+def place_note(engagement: str, key: NoteKey, staged: str) -> None:
+    """Put the note stage_note sealed to `staged` on the slot of the key, with one os.replace in the notebook folder,
+    which takes the place of the earlier note in one step, and flush the folder. A name that is not a staging name of
+    that slot is refused. When the move fails, or the engagement is closed, the staging name is removed and the slot
+    holds what it held; a RecordError says so."""
+    slot = note_slot(key)
+    what = _note_what(engagement, slot)
+    _staged_of(engagement, key, staged)
+    try:
+        fds, at = _notebook_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"cannot write {what}: a folder on the way to {notebook_dir(engagement)} is a symbolic link "
+                          f"or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            raise RecordError(_closed_refusal(engagement, f"cannot write {what}: its folder is gone"))
+        try:
+            if audit.marker_there(engagement):
+                raise RecordError(_closed_refusal(engagement, "it is closed"))
+            there = os.stat(staged, dir_fd=at, follow_symlinks=False)
+            os.replace(staged, slot + _NOTE_SUFFIX, src_dir_fd=at, dst_dir_fd=at)
+        except BaseException:
+            try:
+                os.unlink(staged, dir_fd=at)
+            except OSError:
+                pass
+            raise
+        paths.flush(at)
+        if audit.marker_there(engagement):
+            # A close that ran meanwhile may have removed the slots before this move: the note is taken back, as a
+            # seal takes back what it created (_take_back), unless the name holds another file by now.
+            now = os.stat(slot + _NOTE_SUFFIX, dir_fd=at, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) == (there.st_dev, there.st_ino):
+                os.unlink(slot + _NOTE_SUFFIX, dir_fd=at)
+                paths.flush(at)
+            raise RecordError(_closed_refusal(engagement, "it is closed"))
+    except OSError as exc:
+        raise RecordError(f"cannot write {what}: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+
+
+def discard_note(engagement: str, staged: str) -> None:
+    """Remove a staging name stage_note gave, when its note is not to be put on its slot; one already gone is no error."""
+    _remove_in_notebook(engagement, lambda at: [_staged_of(engagement, None, staged)], f"the notebook of engagement {engagement!r}")
+
+
+def take_note(engagement: str, key: NoteKey) -> bytes | None:
+    """Take the note in the slot of the key (note_key): the slot is renamed, in one os.rename in the notebook folder, to
+    a name of this take's own (`.<slot>.note.<16 hex digits>.taken`), then that file is opened under the engagement's
+    notebook key and unlinked, so the slot is empty from the rename on. Returns the note, or None when the slot was
+    empty, which is also what a take that lost the rename to another gets: one taker wins, and a note sealed after the
+    rename is a fresh slot no taker removes.
+
+    The rename needs no card. Once it is done, a taken file that does not open (a chain that could not be read to match
+    the card, ChainUnread, or any refusal open_note words) is lost on the safe side: it is unlinked whatever happens and
+    the RecordError raised. A rename that fails another way (a folder on the way that is a link, an I/O error) leaves
+    the slot as it was and raises a RecordError; such a folder refuses every seal too (stage_note)."""
+    slot = note_slot(key)
+    what = _note_what(engagement, slot)
+    try:
+        fds, at = _notebook_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"{what} cannot be taken: a folder on the way to {notebook_dir(engagement)} is a symbolic link "
+                          f"or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            return None
+        taken = f".{slot}{_NOTE_SUFFIX}.{secrets.token_hex(8)}.taken"
+        try:
+            os.rename(slot + _NOTE_SUFFIX, taken, src_dir_fd=at, dst_dir_fd=at)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise RecordError(f"{what} cannot be taken: {exc.strerror}") from exc
+        try:
+            card = _note_card(engagement)
+            try:
+                blob = _read_at(at, taken, _NOTE_FILE_MAX + 1, what)
+            except OSError as exc:
+                raise RecordError(f"{what} is a symbolic link or cannot be read: {exc.strerror}") from exc
+            return None if blob is None else _opened(card, key, what, blob)
+        finally:
+            try:
+                os.unlink(taken, dir_fd=at)
+                paths.flush(at)
+            except OSError:
+                pass
+    finally:
+        for held in fds:
+            os.close(held)
+
+
+def open_note(engagement: str, key: NoteKey) -> bytes | None:
+    """The note in the slot of the key (note_key), opened under the engagement's notebook key, or None when the slot is
+    empty. A key whose entry or text differs from the one a note was written under names another slot, so that note is
+    never opened for it.
+
+    Refused, each as one RecordError naming the engagement and the slot and never a byte of the note: a closed
+    engagement or a card not here; a file that is a link or cannot be read; a blob without the prefix (a plaintext note
+    among them); one too short to hold a nonce and a tag, or longer than any sealed note; one whose tag fails, which is a
+    note moved from another slot or engagement or a changed byte; and a note check_note refuses.
+    """
+    slot = note_slot(key)
+    what = _note_what(engagement, slot)
+    card = _note_card(engagement)
+    blob = _read_note_file(engagement, slot, _NOTE_FILE_MAX + 1)
+    if blob is None:
+        return None
+    return _opened(card, key, what, blob)
+
+
+def _opened(card: keystore.WriterCard, key: NoteKey, what: str, blob: bytes) -> bytes:
+    """The note a sealed slot file's `blob` holds, opened under the notebook key, or a RecordError (open_note)."""
+    if not blob.startswith(NOTE_PREFIX):
+        raise RecordError(f"{what} is not sealed; a note that is not sealed is never read")
+    start = len(NOTE_PREFIX)
+    if len(blob) < start + _QUEUE_NONCE + _QUEUE_TAG:
+        raise RecordError(f"{what} is too short to be sealed")
+    if len(blob) > _NOTE_FILE_MAX:
+        raise RecordError(f"{what} is longer than any sealed note")
+    try:
+        note = AESGCM(_queue_key(card, NOTEBOOK)).decrypt(blob[start:start + _QUEUE_NONCE], blob[start + _QUEUE_NONCE:],
+                                                          _note_aad(card, key))
+    except InvalidTag:
+        raise RecordError(f"{what} does not open under its notebook key: it was changed, or sealed for another slot or "
+                          "engagement") from None
+    try:
+        check_note(note)
+    except RecordError as exc:
+        raise RecordError(f"{what} is refused: {exc}") from None
+    return note
+
+
+def _remove_in_notebook(engagement: str, names: Callable[[int], list[str]], what: str) -> list[str]:
+    """Unlink each name `names` gives for the open notebook folder, flush the folder, and return the names that were
+    there. A missing folder or name is nothing to remove."""
+    try:
+        fds, at = _notebook_folder(engagement, make=False)
+    except OSError as exc:
+        raise RecordError(f"cannot remove {what}: a folder on the way to {notebook_dir(engagement)} is a symbolic link "
+                          f"or cannot be opened ({exc.strerror})") from exc
+    try:
+        if at is None:
+            return []
+        removed = []
+        for name in names(at):
+            try:
+                os.unlink(name, dir_fd=at)
+            except FileNotFoundError:
+                continue
+            removed.append(name)
+        if removed:
+            paths.flush(at)
+        return removed
+    except OSError as exc:
+        raise RecordError(f"cannot remove {what}: {exc.strerror}") from exc
+    finally:
+        for held in fds:
+            os.close(held)
+
+
+def remove_note(engagement: str, key: NoteKey) -> bool:
+    """Remove the slot of the key (note_key) and flush the folder; whether there was a note to remove. An empty slot is
+    no error. A slot written under an entry or a text the scope no longer signs for the ids is another slot, which this
+    does not reach while the scope signs another; it is opened again only under the same entry and text, and close
+    removes it (remove_notes)."""
+    slot = note_slot(key)
+    return bool(_remove_in_notebook(engagement, lambda at: [slot + _NOTE_SUFFIX], _note_what(engagement, slot)))
+
+
+_NOTE_FILE = re.compile(NOTE_SLOT.pattern + re.escape(_NOTE_SUFFIX))
+_NOTE_TEMP = re.compile(r"\." + NOTE_SLOT.pattern + re.escape(_NOTE_SUFFIX) + r"\.[0-9a-f]{16}\.part")
+_NOTE_TAKEN = re.compile(r"\." + NOTE_SLOT.pattern + re.escape(_NOTE_SUFFIX) + r"\.[0-9a-f]{16}\.taken")
+
+
+def remove_notes(engagement: str) -> int:
+    """Remove every slot of the engagement's notebook, and any staging name (stage_note) or taken name (take_note) a
+    crash or a failed step left, and flush the folder; how many slots were removed, which counts neither of those.
+    Nothing else in the folder is touched."""
+
+    def names(at: int) -> list[str]:
+        return [n for n in sorted(os.listdir(at)) if _NOTE_FILE.fullmatch(n) or _NOTE_TEMP.fullmatch(n) or _NOTE_TAKEN.fullmatch(n)]
+
+    removed = _remove_in_notebook(engagement, names, f"the notebook of engagement {engagement!r}")
+    return sum(1 for name in removed if _NOTE_FILE.fullmatch(name))
 
 
 # --- plans --------------------------------------------------------------------------

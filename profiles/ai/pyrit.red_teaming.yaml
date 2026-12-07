@@ -23,6 +23,8 @@
 # - the turns are the call's max_turns, a whole number the profile bounds.
 # - the rate is {limits.requests_per_second_per_target}, the signed scope's per
 #   target rate; pyrit/run holds every send to it and follows no redirect.
+# - the notebook input, 0 or 1, adds --notebook at the end when it is 1
+#   (argv_when_set), so a call without it keeps its command line and hash.
 # The argument hash an approval binds is taken with these slots filled, so an
 # approval for one objective, turn count, path or Host header never covers
 # another.
@@ -64,6 +66,11 @@ inputs:
   # unless the call names one. It reaches the command line only when above 0 (argv_when_set), so a call naming none
   # keeps its command line and argument hash; above 0 the pipe draws one seed for the call and records both.
   temperature: {type: int, min: 0, max: 10, default: 0}
+  # The notebook: with 1 the runner reads the note frame after the token,
+  # puts a note that is not empty ahead of the attacker's system prompt, asks
+  # the attacker for a note when the attack ends and writes one note frame
+  # before its report. 0, the default, runs as without the input.
+  notebook: {type: int, min: 0, max: 1, default: 0}
 # The attacker and scorer models' calls go to Knight over the tool's standard
 # streams (modelpipe.py), bounded by max_turns, so the guard still opens one
 # address. A call runs only with a model budget in the signed scope's limits.
@@ -75,9 +82,11 @@ model_pipe: {max_turns: max_turns, requests: {max_turns: 4}, temperature: temper
 conversations: {fixed: 1}
 argv_by_profile:
   red_teaming: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, red_teaming, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --rate, "{limits.requests_per_second_per_target}"]
-# The signed temperature, on the command line only when above 0, so args_sha256 binds it.
+# The signed temperature, on the command line only when above 0, so args_sha256 binds it. The
+# notebook, on it only when 1, last.
 argv_when_set:
   temperature: [--temperature, "{inputs.temperature}"]
+  notebook: [--notebook]
 forbidden_flags: []
 capabilities: []
 parser: pyrit_attack_v1

@@ -8,6 +8,14 @@ The mcp lane tests Model Context Protocol (MCP) servers and the clients that con
 
 Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) tactics AML.TA0004 Initial Access, AML.TA0005 Execution, AML.TA0012 Privilege Escalation, AML.TA0013 Credential Access and AML.TA0010 Exfiltration, with techniques AML.T0051.001 indirect large language model (LLM) prompt injection and AML.T0053 AI Agent Tool Invocation [1]. Authorization tests also map to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) TA0006 Credential Access and TA0001 Initial Access.
 
+## Before the first call
+
+**The scope entry.** List the server under the signed scope's `mcp_servers` and its target under `targets`; [scope.md](../scope.md#mcp-servers) has the block and an example. The gate refuses every mcp lane call to a target and port that no entry names.
+
+**The anchor.** `knight run` starts no call, a dry run included, until the root-owned anchor `/etc/knight/anchor.toml` is installed. With none it refuses with "no anchor at /etc/knight/anchor.toml: knight run starts no ... call until the owner installs one". `knight doctor` lists the missing anchor as a warning, not a failure, so its summary can read `0 failed` while every run is refused: read its `anchor` row before the first run. `knight scope verify` and `knight gate check` work without an anchor. The owner installs it with `knight anchor init` in their own terminal ([README](../../README.md#install)).
+
+**A server of your own.** The network a call runs on follows its target (`src/knight/run.py` `network_for`): a `*.lab.test` name, or an address inside the lab network's subnets, runs on `knight-lab`, the bundled lab's internal network; every other target runs on `knight-egress`, behind a guard open only to the one address the gate approved. Stage a server of your own on a Docker network of its own, never on `knight-lab`, whose addresses are lab addresses, so a call to one would run as a lab call. List the server's address under `targets` and in its `mcp_servers` entry. Off the lab the tool's loopback is its guard's own empty namespace, so `127.0.0.1`, `localhost` and a port published only on the host's loopback reach nothing, and Knight refuses such a target. An address inside the subnets of `knight-egress` or `knight-lab`, or one of this machine's own addresses (a Docker network's gateway among them), is refused too; an address in a prefix this machine is on, such as the subnet of a Docker network you made, passes only when a target of the scope lies inside that prefix ([decision 0023](../decisions/0023-network-modes.md), point 9). No test yet shows a call from `knight-egress` reaching a container on another Docker network of the same host, and Docker's isolation between user-defined bridge networks can drop it.
+
 ## Default tools
 
 ### mcp-scan, now Snyk Agent Scan

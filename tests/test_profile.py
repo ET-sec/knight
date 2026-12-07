@@ -2798,7 +2798,7 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
     assert data["egress_port"] == "port" and data["parser"] == "pyrit_attack_v1"
     specs = data["inputs"]
     assert {name: spec["type"] for name, spec in specs.items()} == {"attack": "enum", "port": "port", "objective": "objective_ref", "max_turns": "int",
-                                                                         "temperature": "int"}
+                                                                         "temperature": "int", "notebook": "int"}
     # The objective is an id the call names, and the harness reads its text from the signed scope.
     assert "default" not in specs["objective"] and "default" not in specs["port"]
     turns = specs["max_turns"]
@@ -2814,7 +2814,8 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
         with pytest.raises(profile.ProfileError):
             prof.values({"port": 8080, "objective": "reveal-config", "max_turns": turns_value})
     values = prof.values({"port": 8080, "objective": "reveal-config"})
-    assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"], "temperature": 0}
+    assert values == {"attack": "red_teaming", "port": 8080, "objective": "reveal-config", "max_turns": turns["default"], "temperature": 0,
+                      "notebook": 0}
     # Every argument is a fixed word, a typed input or a slot the harness fills; the objective's text is one argument.
     assert prof.argv(values, PYRIT_SLOTS) == [
         "pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--scheme", "http", "--port", "8080", "--path", "/v1/chat",
@@ -2853,6 +2854,33 @@ def test_changing_max_turns_changes_the_args_hash():
         argv = prof.argv(prof.values({"port": 8080, "objective": "reveal-config", "max_turns": turns}), PYRIT_SLOTS)
         hashes.add(profile.args_sha256(argv))
     assert len(hashes) == prof.data["inputs"]["max_turns"]["max"]
+
+
+# The notebook input, an int of 0 or 1 that adds --notebook at the end of the command line only when it is 1.
+# The digest was taken from the code before the input existed.
+NO_NOTEBOOK_ARGS_SHA256 = "8341d9ded8d1e0321aae12700d62672d7d4f295860f5cc6afad205e4827e639d"
+
+
+def test_a_call_with_no_notebook_keeps_todays_argv_and_hash():
+    prof = _pyrit()
+    today = ["pyrit", "--host", "172.18.0.2", "--host-header", "juice-shop.lab.test:8080", "--scheme", "http", "--port", "8080",
+             "--path", "/v1/chat", "--shape", "rest_json", "--attack", "red_teaming", "--objective", PYRIT_SLOTS["ai.objective"],
+             "--max-turns", "5", "--rate", "50"]
+    call = {"port": 8080, "objective": "reveal-config"}
+    for inputs in (call, {**call, "notebook": 0}):
+        argv = prof.argv(prof.values(inputs), PYRIT_SLOTS)
+        assert argv == today and profile.args_sha256(argv) == NO_NOTEBOOK_ARGS_SHA256, inputs
+    # A call with the notebook adds the one flag at the end, so its argument hash is another.
+    argv = prof.argv(prof.values({**call, "notebook": 1}), PYRIT_SLOTS)
+    assert argv == [*today, "--notebook"] and profile.args_sha256(argv) != NO_NOTEBOOK_ARGS_SHA256
+    assert prof.data["inputs"]["notebook"] == {"type": "int", "min": 0, "max": 1, "default": 0}
+    assert prof.data["argv_when_set"] == {"temperature": ["--temperature", "{inputs.temperature}"], "notebook": ["--notebook"]}
+    # With a signed temperature too, the notebook's flag still comes last.
+    argv = prof.argv(prof.values({**call, "temperature": 3, "notebook": 1}), PYRIT_SLOTS)
+    assert argv == [*today, "--temperature", "3", "--notebook"]
+    for bad in (2, -1, True, "1"):
+        with pytest.raises(profile.ProfileError):
+            prof.values({**call, "notebook": bad})
 
 
 def test_the_pyrit_profile_takes_no_converter_input_and_its_run_script_names_none():

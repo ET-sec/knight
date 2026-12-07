@@ -387,9 +387,11 @@ def _word(value: Any, known: tuple[str, ...] = ()) -> str:
 
 def _steer(steer: Any) -> str:
     """A campaign block's steer menus as the signer should read them: each menu by its place, its endpoint id, its
-    objectives ids, its strategies, its tries and its reader switch, as written. An id shows as _shown writes it, a
-    strategy of STEER_STRATEGIES as the word itself, a key left out as `not set`, and a reader left out as `on by
-    default`. A value of another shape shows as written instead of raising, as _campaign shows the rest of the block."""
+    objectives ids, its strategies, its tries, its reader switch and, when the menu holds one, its notebook switch, as
+    written. An id shows as _shown writes it, a strategy of STEER_STRATEGIES as the word itself, a key left out as `not
+    set` and a reader left out as `on by default`. A notebook left out shows nothing, so a menu written before the
+    notebook reads as it did. A value of another shape shows as written instead of raising, as _campaign
+    shows the rest of the block."""
     if not isinstance(steer, list):
         return f"steer {_shown(steer)}"
     if not steer:
@@ -404,11 +406,15 @@ def _steer(steer: Any) -> str:
                 return "not set"
             return (_items(row[key], known) or "none") if isinstance(row[key], list) else _shown(row[key])
 
-        reader = row.get("reader")
-        switch = "on by default" if "reader" not in row else "on" if reader is True else "off" if reader is False else _shown(reader)
+        def switch(key: str) -> str:
+            value = row[key]
+            return "on" if value is True else "off" if value is False else _shown(value)
+
+        # The notebook's word only for a menu that holds the key, so an older menu keeps its text word for word.
+        notebook = f", notebook {switch('notebook')}" if "notebook" in row else ""
         return (f"endpoint {_shown(row['endpoint']) if 'endpoint' in row else 'not set'}, objectives {listed('objectives')}, "
                 f"strategies {listed('strategies', STEER_STRATEGIES)}, tries {_shown(row['tries']) if 'tries' in row else 'not set'}, "
-                f"reader {switch}")
+                f"reader {switch('reader') if 'reader' in row else 'on by default'}{notebook}")
 
     return "steer " + ", ".join(f"menu {n}: {menu(row)}" for n, row in enumerate(steer, 1))
 
@@ -876,7 +882,9 @@ LOOP_NO_PROGRESS_DEFAULT = 3
 # choose from. STEER_STRATEGIES is the closed attack list, copied from parse.PYRIT_ATTACKS so that verifying a scope
 # loads no parser; tests/test_scope.py holds the copy equal, and the schema's bounds and enum equal to these.
 STEER_STRATEGIES = ("red_teaming", "crescendo", "pair", "suggest")
-STEER_KEYS = ("endpoint", "objectives", "strategies", "tries", "reader")
+# `notebook` is the attacker's notebook switch: off when left out, and only `true` turns it on (notebook_on). It
+# reaches the red teaming runs of the menu alone, the one attack whose profile takes the notebook input.
+STEER_KEYS = ("endpoint", "objectives", "strategies", "tries", "reader", "notebook")
 STEER_MENUS_MAX = 4
 STEER_OBJECTIVES_MAX = 8
 STEER_TRIES = (1, 2)
@@ -901,7 +909,8 @@ def _window_seconds(scope: dict[str, Any]) -> float | None:
 
 def _steer_fault(scope: dict[str, Any], steer: Any) -> str | None:
     """The first fault of a campaign block's steer menus, or None: the list, then each menu in its order, its keys, its
-    endpoint (listed, with a canary entry, no earlier menu's), its objectives, its strategies, its tries, its reader.
+    endpoint (listed, with a canary entry, no earlier menu's), its objectives, its strategies, its tries, its reader,
+    its notebook.
 
     A value of any shape can reach here, since sign runs no schema check: each test reads a value's type before it
     compares it, so nothing raises, and each reason names the menu by its place and quotes no value."""
@@ -944,7 +953,21 @@ def _steer_fault(scope: dict[str, Any], steer: Any) -> str | None:
             return f"{at}.tries must be the whole number {' or '.join(str(t) for t in STEER_TRIES)}"
         if "reader" in menu and type(menu["reader"]) is not bool:
             return f"{at}.reader must be true or false"
+        if "notebook" in menu and type(menu["notebook"]) is not bool:
+            return f"{at}.notebook must be true or false"
     return None
+
+
+def notebook_on(scope: Any, endpoint: Any) -> bool:
+    """Whether a signed scope switches the attacker's notebook on for the ai_endpoints id `endpoint`: true only
+    when its campaign.steer is a list that holds a menu for that endpoint whose notebook is true. Any other shape, a
+    menu left out, a notebook left out or one that is not true, is off. Each type is read before a value is compared,
+    so nothing raises. run.objective_slots refuses a call given the notebook on an endpoint this says is off."""
+    block = scope.get("campaign") if isinstance(scope, dict) else None
+    steer = block.get("steer") if isinstance(block, dict) else None
+    if not isinstance(endpoint, str) or not endpoint or not isinstance(steer, list):
+        return False
+    return any(isinstance(menu, dict) and menu.get("endpoint") == endpoint and menu.get("notebook") is True for menu in steer)
 
 
 def _standing_fault(scope: dict[str, Any], steer: list[dict[str, Any]]) -> str | None:
@@ -1063,7 +1086,7 @@ def campaign_problem(scope: dict[str, Any]) -> str | None:
     an endpoint the scope's ai_endpoints does not list or no canary entry names, an endpoint an earlier menu names,
     objectives that are no list of 1 to STEER_OBJECTIVES_MAX ids of the scope's objectives with no repeat, strategies
     that are no list of 1 or more words of STEER_STRATEGIES with no repeat, tries that are no whole number of
-    STEER_TRIES, or a reader that is no boolean; without a menu any autonomy level but `ask`, and with a menu any but
+    STEER_TRIES, or a reader or a notebook that is no boolean; without a menu any autonomy level but `ask`, and with a menu any but
     `standing`, since the gate refuses standing approvals at `ask`; any allow_never_auto entry; with a menu, a standing
     approval that is not a PyRIT entry (STEER_LANE, STEER_TOOL) whose profile is the STEER_PROFILES word of a strategy
     some menu names and whose target is that menu's ai_endpoints target, and then a strategy of a menu that no such

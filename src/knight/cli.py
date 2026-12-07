@@ -1051,6 +1051,12 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
     return allowed, refused, unchecked
 
 
+def _note_lines(result: run.Result | osint.Result) -> list[str]:
+    """The one fixed line beneath a notebook call whose note, named by its entry, could not be put in its slot after
+    that entry was written (run.Result.note_dropped); none for any other call. An osint lookup's result carries none."""
+    return [run.NOTE_UNWRITTEN_LINE] if getattr(result, "note_dropped", None) else []
+
+
 def _cleanup_lines(result: run.Result | osint.Result) -> list[str]:
     """The lines beneath a call's status when its daemon did not confirm its containers were removed: the record's
     `cleanup` text, cleaned through t(), then the two commands that clear what may still run. A call that finished
@@ -1202,7 +1208,7 @@ def _run(args: argparse.Namespace) -> int:
         chains: dict[str, list[dict[str, Any]] | None] = {}
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
-            for line in [*_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
+            for line in [*_note_lines(r), *_cleanup_lines(r), *_earlier_left_lines(r, chains)]:
                 print(f"       {line}")
             # A call that ended unstopped on knight-net's daemon: what may still stand there, beneath its row and the
             # cleanup lines above, in their indent. An osint lookup's result has no standing, since it runs no container.
@@ -1257,7 +1263,7 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  - {t(reason)}")
     if gate.down(result.gate_no_answer):
         print(gate.DOWN_LINE)
-    for line in [*_cleanup_lines(result), *_earlier_left_lines(result)]:
+    for line in [*_note_lines(result), *_cleanup_lines(result), *_earlier_left_lines(result)]:
         print(f"  - {line}")
     # A call that ended unstopped on knight-net's daemon: after the cleanup text above, the daemon, and that the daemon
     # takes no further call until it is recreated, in the same list. The status and the exit below are the call's as before.

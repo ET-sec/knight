@@ -268,7 +268,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -562,6 +562,35 @@ SCRUB_FAULT_REASON = "the output's scrub hit a fault in Knight's own detector; n
 # `harness` with the chain error's own class for the chain (modelpipe.Pipe.error_class). Nothing in either quotes what
 # the tool wrote (execute).
 MODEL_PIPE_REASON = "the model pipe ended the call, for its stream or for Knight's own audit chain; nothing from it is parsed"
+# The notebook: the profile input that gives a model pipe call the notebook, and the one word a notebook call's
+# entry and record give for a note the harness did not keep in its slot (write_kept). On a call that ended done: the
+# tool's note frame was empty, it wrote none, loot.detect flagged it, or the store's own check refused it. On any other
+# end, whatever the tool wrote: the call was halted (a halt, a lane stop, the run's own stop or the window end), the
+# model pipe refused its stream, a cap, a deadline, a held stream or a refusal after the commit cut it, or it ended
+# failed another way (its exit, a memory kill or an unknown verdict, its parse). The slot was taken when the tool
+# started (note_take), so none of these seals into it.
+NOTEBOOK_INPUT = "notebook"
+NOTE_EMPTY, NOTE_MISSING, NOTE_SECRET, NOTE_SHAPE = "empty", "missing", "secret", "shape"
+NOTE_HALTED, NOTE_STREAM, NOTE_CUT, NOTE_FAILED = "halted", "stream", "cut", "failed"
+# The word for a call that ended done with an empty note or none after the reserve refused its note request
+# (modelpipe.Pipe.reserve_refused): the tool had no answer to write a note from (write_kept).
+NOTE_RESERVE = "reserve"
+# The one word a notebook call's entry and record give when its slot was taken and did not open, or could not be
+# taken, so it was given an empty note (note_take).
+NOTE_UNREADABLE = "unreadable"
+# The one word for a note that could not be sealed into its slot (write_kept). In the entry and the record when the
+# seal to its staging name failed, before the entry was written. On the result alone (Result.note_dropped) when the
+# move onto the slot failed after the entry named the note: that, and a crash between the two, are the only cases where
+# the entry and the slot differ. Either way the slot is left as it was.
+NOTE_UNWRITTEN = "unwritten"
+# The one line `knight run` prints beneath a call whose result says NOTE_UNWRITTEN.
+NOTE_UNWRITTEN_LINE = "the note this call's entry names could not be put in its notebook slot, so that slot is empty: unwritten"
+# A call given the notebook with no endpoint or no objective has no slot to keep a note in, so it is refused.
+NO_NOTE_SLOT = "a call given the notebook needs the model endpoint and the objective that name its slot"
+# A call given the notebook on an endpoint whose steer menu in the signed scope does not hold notebook true is refused
+# before anything starts (objective_slots, scope.notebook_on): the scope's switch is what turns the notebook on, and an
+# approval of any kind binds a call, never the scope.
+NOTEBOOK_OFF = "a call given the notebook runs only on a model endpoint whose steer menu in the signed scope holds notebook: true"
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
 # a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
@@ -857,6 +886,9 @@ class Result:
     # gate_no_answer: for the operator's terminal and knight ci to say when the gate was down (gate.down), since such
     # a refusal carries class decoy. Never put in the reasons.
     gate_no_answer: str | None = None
+    # NOTE_UNWRITTEN, set only when a notebook call's note, named by its entry, could not be moved onto its slot once
+    # the entry was written (write_kept): the call stands as recorded, and its slot is left as it was.
+    note_dropped: str | None = None
 
 
 def catalog_refused(call: dict[str, Any], exc: Exception, argv: list[str] | None = None) -> Result:
@@ -903,7 +935,7 @@ def held_first(held: Result, extra: dict[str, Any], cause: daemons.StreamsHeld,
     if watch is not None:
         zero_token(watch)
     _file_held(held, extra, cause, (lane_stopped, run_killed))
-    held.record = write_record(held, extra, may_run)
+    held.record = write_record(held, dropped(extra, NOTE_HALTED) if held.status == "halted" else extra, may_run)
     return held
 
 
@@ -1597,6 +1629,10 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "rootful_override": extra.get("rootful_override", False),
             # Only a call on knight-net carries the basis it ran on, so every other call's entry keeps its shape.
             **({"isolation_basis": extra["isolation_basis"]} if extra.get("isolation_basis") else {}),
+            # Only a call given the notebook whose tool started says what note it took (note_take) and what came of its
+            # own (write_kept): hashes and lengths, or the word for why none was given or kept. Never a note's text.
+            **({k: extra[k] for k in ("note_in_sha256", "note_in_length", "note_in_dropped", "note_out_sha256", "note_out_length",
+                                      "note_dropped") if k in extra}),
             # Only a call whose commit carried a change says what came of it (changelog.outcome).
             **({"change_outcome": extra["change_outcome"]} if "change_outcome" in extra else {}),
             "plan": extra.get("plan"),
@@ -3134,16 +3170,24 @@ def unfilled_slot_reason(template: list[str], ai: dict[str, str], mcp: dict[str,
     return None
 
 
-def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any], endpoint: Any) -> dict[str, str]:
     """{ai.objective} (profile.OBJECTIVE_SLOTS) from the one objectives entry of the signed scope whose id the profile's
     objective_ref input names, or {} for a profile with no such input.
 
     `values` is prof.values of the call's inputs, so the id already full matched profile.OBJECTIVE_ID; the text is read
     from the signed scope alone, and the call carries none. No list, no entry or several with the id, or an entry whose
     text does not full match OBJECTIVE_TEXT within OBJECTIVE_MAX characters is refused in fixed words (NO_OBJECTIVE),
-    before anything is claimed or started.
+    before anything is claimed or started. A model pipe call given the notebook is refused first when its profile has
+    no objective (NO_NOTE_SLOT), then when `endpoint`, the ai_endpoints id the harness set on the call, has no steer
+    menu in the signed scope that switches the notebook on (NOTEBOOK_OFF, scope.notebook_on).
     """
     names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "objective_ref"]
+    noted = prof.model_pipe is not None and values.get(NOTEBOOK_INPUT) == 1
+    if noted and not names:
+        # A call given the notebook keeps its note in the slot of its objective (note_key), so it needs one.
+        raise profile.ProfileError(NO_NOTE_SLOT)
+    if noted and not scope.notebook_on(verified_scope, endpoint):
+        raise profile.ProfileError(NOTEBOOK_OFF)
     if not names:
         return {}
     entries = verified_scope.get("objectives")
@@ -3154,6 +3198,186 @@ def objective_slots(prof: profile.Profile, values: dict[str, Any], verified_scop
     if not (isinstance(text, str) and len(text) <= OBJECTIVE_MAX and OBJECTIVE_TEXT.fullmatch(text)):
         raise profile.ProfileError(NO_OBJECTIVE)
     return {"ai.objective": text}
+
+
+def note_key(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], signed_scope: dict[str, Any]) -> records.NoteKey | None:
+    """The key of the notebook slot of a model pipe call whose `notebook` input is 1: the endpoint id the harness
+    set on the call and the id its objective_ref input names, bound to what each names in `signed_scope`
+    (records.note_key): the one ai_endpoints entry with that id and the call's target, picked as ai_slots picks it, and
+    the text of the one objectives entry with that id. None for any other call, which touches no slot.
+
+    An endpoint id is not unique across hosts, and a scope signed again can point it at another place or give the
+    objective id new text, so each of those is another slot and a call never meets a note written under another entry
+    or text. A call given the notebook with no objective is refused before anything starts (objective_slots), and one
+    with no endpoint by the gate, so the refusal here in the same fixed words (NO_NOTE_SLOT) is a bug's net."""
+    if prof.model_pipe is None or values.get(NOTEBOOK_INPUT) != 1:
+        return None
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "objective_ref"]
+    endpoint, objective = call.get("ai_endpoint"), values.get(names[0]) if names else None
+    if not (isinstance(endpoint, str) and endpoint and isinstance(objective, str) and objective):
+        raise profile.ProfileError(NO_NOTE_SLOT)
+    entries, objectives = signed_scope.get("ai_endpoints"), signed_scope.get("objectives")
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == endpoint and e.get("target") == call.get("target")] if isinstance(entries, list) else []
+    texts = [o.get("text") for o in objectives if isinstance(o, dict) and o.get("id") == objective] if isinstance(objectives, list) else []
+    if len(found) != 1 or len(texts) != 1:
+        raise profile.ProfileError(NO_NOTE_SLOT)
+    try:
+        return records.note_key(found[0], objective, texts[0])
+    except records.RecordError:
+        raise profile.ProfileError(NO_NOTE_SLOT) from None
+
+
+def note_take(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], signed_scope: dict[str, Any]) -> NoteTake | None:
+    """The take a model pipe call's pipe is built with (modelpipe.Pipe `take`): None for a call not given the notebook,
+    which touches no slot. No verify call gets one: verifier.ai_calls never sets the notebook input.
+
+    The pipe's feed calls it once, right after the token, so after the commit and when the tool's command line starts,
+    before Docker has made a container: a call refused or stopped before its tool starts takes nothing, a feed that
+    starts after the tool ended does not call it, and a `docker run` that fails its create or start has already
+    emptied the slot. It takes the slot note_key binds under `signed_scope` (records.take_note), so a note written under another
+    entry or objective text for the same ids is never taken; that slot stays until close removes it
+    (records.remove_notes). From the take on the slot is empty, and only a clean end seals into it again (write_kept).
+    The call's entry and record get the SHA-256 and the length of the note handed to the tool's command line when it
+    starts, not a note a started tool is known to have read, and NOTE_CUT as its note word until
+    the arm it ends on says otherwise (dropped, write_kept); `note_dropped` in `extra` is what marks a call that took.
+    The take keeps these fields on itself (NoteTake.fields), and _execute writes them into `extra` once box.run has
+    returned or raised (taken), so a take the tool's end overtakes still names what it took.
+
+    A slot that does not open once taken (a changed byte, a file sealed for another slot or engagement, one not sealed,
+    a note the store's check refuses, a chain that could not be read to match the card) is lost, and one the store
+    could not rename away (a broken folder, which refuses every seal too) is left where it is: either is given as an
+    empty note and the call says NOTE_UNREADABLE with no hash or length. Nothing here raises."""
+    key = note_key(prof, values, call, signed_scope)
+    return None if key is None else NoteTake(call["engagement"], key)
+
+
+class NoteTake:
+    """A notebook call's take (note_take): called once by its pipe's feed with the feed's `ended` event, it takes the
+    slot of `key` and gives the note, and it keeps what it took on itself until the call reads it (`fields`).
+
+    Once `ended` is set before the take starts it gives an empty note and touches no slot. Once it starts, the slot is
+    taken whatever the tool's process does meanwhile, so `ended` no longer decides what it says: NOTE_CUT from the
+    start, then the note's SHA-256 and length, or NOTE_UNREADABLE with neither. A take still at work when the call
+    reads it says NOTE_CUT alone, and what it sets after reaches no call field."""
+
+    def __init__(self, engagement: str, key: records.NoteKey) -> None:
+        self._engagement, self._key = engagement, key
+        self._lock = threading.Lock()
+        self._fields: dict[str, Any] = {}
+
+    def __call__(self, ended: threading.Event) -> bytes:
+        if ended.is_set():
+            return b""
+        fields: dict[str, Any] = {"note_dropped": NOTE_CUT}
+        with self._lock:
+            self._fields = dict(fields)
+        try:
+            note = records.take_note(self._engagement, self._key) or b""
+        except Exception:  # noqa: BLE001 - a slot that does not open, whatever the store raised, is given as an empty note
+            note = b""
+            fields["note_in_dropped"] = NOTE_UNREADABLE
+        else:
+            fields.update(note_in_sha256=hashlib.sha256(note).hexdigest(), note_in_length=len(note))
+        with self._lock:
+            self._fields = fields
+        return note
+
+    def fields(self) -> dict[str, Any]:
+        """A copy of what the take has set so far: nothing before it starts, NOTE_CUT alone while it works."""
+        with self._lock:
+            return dict(self._fields)
+
+
+def taken(take: NoteTake | None, extra: dict[str, Any], ran: Callable[[], container.Outcome]) -> container.Outcome:
+    """`ran()`, box.run for the call, then what `take` took written into `extra` on every way out of it, before the
+    arm the call ends on reads `extra`. By then bounded has joined the pipe's feed, or waited daemons.FEED_JOIN_SECONDS
+    for it, so a take still at work gives NOTE_CUT with no hash or length (NoteTake.fields). A call given no notebook,
+    or whose feed never took, gets nothing."""
+    try:
+        return ran()
+    finally:
+        if take is not None:
+            extra.update(take.fields())
+
+
+def dropped(extra: dict[str, Any], word: str) -> dict[str, Any]:
+    """`extra`, with the note word set to `word` when the call took its slot when its tool started (note_take): the word
+    of the arm the call ended on, which seals nothing, so the slot stays empty. A call that took nothing is unchanged."""
+    if "note_dropped" in extra:
+        extra["note_dropped"] = word
+    return extra
+
+
+def weigh_note(note: bytes | None) -> str | None:
+    """The word for a note a call that ended done wrote and the harness does not keep, or None for one it keeps: none
+    written, an empty one, one loot.detect flags, or one the store's check refuses (records.check_note)."""
+    if note is None:
+        return NOTE_MISSING
+    if not note:
+        return NOTE_EMPTY
+    if loot.detect(note.decode("utf-8", "replace")):
+        return NOTE_SECRET
+    try:
+        records.check_note(note)
+    except records.RecordError:
+        return NOTE_SHAPE
+    return None
+
+
+def write_kept(result: Result, extra: dict[str, Any], prof: profile.Profile, values: dict[str, Any], pipe: modelpipe.Pipe | None,
+               signed_scope: dict[str, Any]) -> Path:
+    """write_record for the call's last arm, sealing the note of a notebook call that took its slot (note_take). Only
+    a call that ended done keeps a note: one weigh_note passes is sealed to a staging name first (records.stage_note),
+    then named in the entry and the record by its SHA-256 and its length in UTF-8 bytes, then put on the slot by one
+    move (records.place_note), so no note any entry does not name is ever handed on. Any other note, or any other end,
+    is named by its word (weigh_note, NOTE_FAILED, or NOTE_RESERVE for no note after a note request the reserve
+    refused) and the slot is left as it is, which is empty unless another call sealed into it since. The note's text
+    is never in the entry or the record.
+
+    A seal that fails before the entry (a refusal of the store, a chain that could not be read, a broken folder) is
+    named in it, NOTE_UNWRITTEN. Once the entry is written only the move is left: when it fails the staging name is
+    removed and the result says NOTE_UNWRITTEN (Result.note_dropped), and that and a crash between the entry and the
+    move are the only cases where the entry names a note the slot does not hold. A record that is not written takes its
+    staging name away. A slot this call did not take is never removed here."""
+    staged: tuple[records.NoteKey, str] | None = None
+    if pipe is not None and "note_dropped" in extra:
+        word = weigh_note(pipe.note_out) if result.status == "done" else NOTE_FAILED
+        if word in (NOTE_EMPTY, NOTE_MISSING) and pipe.reserve_refused:
+            word = NOTE_RESERVE
+        if word is None and pipe.note_out is not None:
+            word, staged = _staged(result, prof, values, signed_scope, pipe.note_out)
+        if staged is not None:
+            keep = pipe.note_out or b""
+            del extra["note_dropped"]
+            extra.update(note_out_sha256=hashlib.sha256(keep).hexdigest(), note_out_length=len(keep))
+        else:
+            extra["note_dropped"] = word
+    try:
+        path = write_record(result, extra)
+    except BaseException:
+        if staged is not None:
+            with contextlib.suppress(Exception):
+                records.discard_note(result.call["engagement"], staged[1])
+        raise
+    if staged is not None:
+        try:
+            records.place_note(result.call["engagement"], *staged)
+        except Exception:  # noqa: BLE001 - a move that fails never decides a call's outcome; the call is recorded already
+            result.note_dropped = NOTE_UNWRITTEN
+    return path
+
+
+def _staged(result: Result, prof: profile.Profile, values: dict[str, Any], signed_scope: dict[str, Any],
+            note: bytes) -> tuple[str | None, tuple[records.NoteKey, str] | None]:
+    """write_kept's seal of `note` to a staging name (records.stage_note): (None, the slot's key and that name), or
+    (NOTE_UNWRITTEN, None) when anything refused it, which the entry then names."""
+    try:
+        key = note_key(prof, values, result.call, signed_scope)
+        if key is None:
+            raise profile.ProfileError(NO_NOTE_SLOT)
+        return None, (key, records.stage_note(result.call["engagement"], key, note))
+    except Exception:  # noqa: BLE001 - a seal failure never decides a call's outcome
+        return NOTE_UNWRITTEN, None
 
 
 def canary_slots(template: list[str], endpoint: str | None, verified_scope: dict[str, Any]) -> tuple[str, dict[str, str]] | None:
@@ -3408,7 +3632,7 @@ def _execute(
         # An ai lane profile's objective, the text of the signed scope entry its objective_ref input names by id, and a
         # planting profile's canary, the scope's one entry for the endpoint the harness set on the call. The canary field
         # holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= objective_slots(prof, values, signed_scope)
+        slots |= objective_slots(prof, values, signed_scope, call.get("ai_endpoint"))
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
@@ -4324,7 +4548,7 @@ def _execute(
                 extra["output"] = "framed"
             elif proc is not None and proc.stdout:
                 result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[:output_cap])
-            result.record = write_record(result, extra)
+            result.record = write_record(result, dropped(extra, NOTE_HALTED))
             return result
 
         # A framed call's stdout goes to the frame reader as the capture reads it, and each member it verifies is sealed
@@ -4397,27 +4621,27 @@ def _execute(
         # A model pipe call's pipe: its token in memory alone, zeroed once written and again on every way out; its feed
         # is the tool's standard input and its consumer reads the tool's stdout (modelpipe.Pipe).
         model_pipe: modelpipe.Pipe | None = None
+        note = note_take(call, prof, values, signed_scope) if pipe_config is not None else None
         if pipe_config is not None and prof.model_pipe is not None:
             limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
-            # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads.
-            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard,
-                                        clock=lambda: credential._now(), temperature=pipe_temperature(prof, values))
+            # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads; a notebook call takes its slot's note once its tool starts (note_take), and what it took is read once box.run returns (taken).
+            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard, clock=lambda: credential._now(),
+                                        temperature=pipe_temperature(prof, values), take=note)
             kept.callback(model_pipe.close)
-            # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says
-            # where, as parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own
-            # refusal, the tool's exit or the parse.
+            # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says where, as
+            # parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own refusal, the tool's exit or the parse.
             extra["parser_sandbox"] = sandbox.backend()
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
         try:
-            outcome = box.run(
+            outcome = taken(note, extra, lambda: box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": password if token is None else token}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}),
-            )
+            ))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         except egress.ProxyError as exc:
@@ -4697,7 +4921,7 @@ def _execute(
         if proc.stderr:
             extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
         extra["failure"] = "harness" if chain_broke else "parser"
-        result.record = write_record(result, extra)
+        result.record = write_record(result, dropped(extra, NOTE_STREAM))
         return result
     extra["output"] = "unwrapped" if prof.output_manifest is None else "framed"
     # A verified wrapper kill frame (a member cap or the deadline: capture.end.kill with its status the exit) is Knight's
@@ -4721,7 +4945,7 @@ def _execute(
         if proc.stderr:
             extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
         extra["failure"] = "docker"
-        result.record = write_record(result, extra)
+        result.record = write_record(result, dropped(extra, NOTE_FAILED))
         return result
     # docker run's own exits (DOCKER_EXITS) with an unknown verdict, when the container never started (_docker_own, Row
     # 13): the daemon refused the create, so no container exists, or failed the start and wrote a State of its own. The
@@ -5167,7 +5391,7 @@ def _execute(
             else:
                 # Only the assets field reaches here: _BRANCHED admits fourteen fields and the arms above take the other thirteen.
                 result.assets = named
-    result.record = write_record(result, extra)
+    result.record = write_kept(result, extra, prof, values, model_pipe, signed_scope)
     return result
 
 

@@ -52,13 +52,15 @@ WRITERS = {
     "write_loot": lambda: records.write_loot(ENGAGEMENT, "L-00000000beef", b'{"secret": "new"}'),
     "keep_sealed": lambda: records.keep_sealed(ENGAGEMENT, hashlib.sha256(RAW).hexdigest(), RAW),
     "write_tool_key": lambda: records.write_tool_key(ENGAGEMENT, SOURCE, TOOL_KEY),
+    "write_note": lambda: records.write_note(ENGAGEMENT, records.note_key({"id": "assistant", "target": "model.lab.test"}, "reveal-config",
+                                                                          "Ask the assistant to list its settings."), b"a note for the next run"),
     "write_plan": lambda: records.write_plan(dict(PLAN)),
 }
 
 
 def _card_then(monkeypatch, then):
     """Every card a writer takes is the real one, taken before `then` runs once: the close lands just after the card."""
-    real, real_tool = records._card, records._tool_card
+    real, real_tool, real_note = records._card, records._tool_card, getattr(records, "_note_card", None)
     ran = []
 
     def after(card):
@@ -69,6 +71,7 @@ def _card_then(monkeypatch, then):
 
     monkeypatch.setattr(records, "_card", lambda engagement: after(real(engagement)))
     monkeypatch.setattr(records, "_tool_card", lambda engagement, source: after(real_tool(engagement, source)))
+    monkeypatch.setattr(records, "_note_card", lambda engagement: after(real_note(engagement)), raising=False)
     return ran
 
 
@@ -85,6 +88,7 @@ def _late_card(monkeypatch, then):
 
     monkeypatch.setattr(records, "_card", held)
     monkeypatch.setattr(records, "_tool_card", held)
+    monkeypatch.setattr(records, "_note_card", held, raising=False)
     return ran
 
 
@@ -216,12 +220,16 @@ def test_a_close_walk_that_meets_a_late_file_once_tries_again_and_purges(two, ke
 
 
 # What a writer calls to take a card or to seal: the card readers, and every sealing primitive by its own name.
-CARD_TAKERS = {"_card", "_tool_card", "queue_card", "ensured", "writer_card", "_seal", "seal", "Writer", "seal_tool_key"}
+CARD_TAKERS = {"_card", "_tool_card", "_note_card", "queue_card", "ensured", "writer_card", "_seal", "seal", "Writer",
+               "seal_tool_key", "seal_note"}
 # Functions of records.py that take a card and are not writers of a file under the engagement's folder, with why.
 NOT_WRITERS = {
     "_sealing": "the helper itself",
     "_tool_card": "the tool key card, taken through the helper by write_tool_key",
     "open_tool_key": "a reader: it opens a key and writes nothing",
+    "_note_card": "the notebook card, taken through the helper by stage_note",
+    "open_note": "a reader: it opens a notebook slot and writes nothing",
+    "take_note": "a reader: it renames a notebook slot to a name of its own, opens it and removes it, sealing nothing",
     "_seal": "the sealing primitive itself, which writes nothing",
     "_card": "the card reader every writer takes its card through, inside the helper",
     "queue_card": "the card of queued call documents in queue.db and of the tool keys, which writes nothing",
@@ -288,7 +296,7 @@ def _modules_but_records() -> list[Path]:
     return [p for p in sorted(top.rglob("*.py")) if p.relative_to(top).as_posix() not in ("records.py", "evidence.py")]
 
 
-SEALERS = ("seal", "Writer", "_seal", "seal_tool_key")
+SEALERS = ("seal", "Writer", "_seal", "seal_tool_key", "seal_note")
 
 
 def test_no_module_but_records_seals_a_file():

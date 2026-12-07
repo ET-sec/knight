@@ -1,10 +1,14 @@
 """The parity fixtures are rewritten only on purpose, only off CI, and in the layout they already have (tests/parity.py)."""
 
+import ast
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 
 import parity
+from test_report import MAIN_RENDERS
 
 # The committed fixtures, read before any test points parity at a temporary folder.
 COMMITTED = parity.FIXTURES
@@ -56,3 +60,69 @@ def test_the_writer_never_runs_without_the_variable(fixtures):
     with pytest.raises(AssertionError, match="runs only with KNIGHT_PARITY_WRITE=1"):
         parity.write("x", {"a": 1})
     assert not (fixtures / "x.json").exists()
+
+
+# --- scripts/regolden.py names every golden the chain moves --------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent.parent
+# The files of the writers' folders that no writer writes: the four knight.report/1 renders the `golden` helper only
+# compares, and the inputs the golden tests read.
+READ_ONLY = {f"tests/fixtures/report/{name}" for name in (*MAIN_RENDERS, "hostile-alert.json", "notes-lab.yaml", "notes-m5-lab.yaml",
+                                                         "reason-sites.json", "verification-95cd4598.yaml")}
+# Tests that call a writer with the write switch's helper pointed at a temporary folder, so they write no committed file.
+TEMPORARY_ONLY = {
+    "tests/test_report.py::test_the_knight_report_1_fixtures_are_never_rewritten",
+    "tests/test_report.py::test_the_golden_m5_lab_pair_is_not_written_while_ci_is_set",
+}
+
+
+def _takes_the_switch(tree: ast.Module) -> bool:
+    """Whether a test module imports tests/parity.py, or the `golden` helper of tests/test_report.py."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(alias.name == "parity" for alias in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module == "parity" or (node.module == "test_report" and any(a.name == "golden" for a in node.names))):
+            return True
+    return False
+
+
+def _writes(fn: ast.FunctionDef, helpers: set[str]) -> bool:
+    """Whether `fn` calls a writer: `golden` with a name other than a knight.report/1 render, parity.check or parity.write,
+    an M5 replay's save, or a helper of its module that does."""
+    for call in (node for node in ast.walk(fn) if isinstance(node, ast.Call)):
+        func = call.func
+        if isinstance(func, ast.Name) and func.id == "golden":
+            first = call.args[0] if call.args else None
+            if not (isinstance(first, ast.Constant) and first.value in MAIN_RENDERS):
+                return True
+        if isinstance(func, ast.Name) and func.id in helpers:
+            return True
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and (func.value.id, func.attr) in {("parity", "check"), ("parity", "write"), ("replay", "save")}:
+            return True
+    return False
+
+
+def test_the_regolden_script_names_every_file_a_parity_write_can_move():
+    spec = importlib.util.spec_from_file_location("regolden", ROOT / "scripts" / "regolden.py")
+    assert spec and spec.loader
+    regolden = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(regolden)
+    # Every file of a folder the writers write into is a golden the script names, or one of READ_ONLY: a new golden there
+    # fails here until the script names it.
+    for folder in ("report", "runner", "demo"):
+        held = {f"tests/fixtures/{folder}/{path.name}" for path in (ROOT / "tests" / "fixtures" / folder).iterdir()}
+        assert held - READ_ONLY == {path for path in regolden.WRITTEN if path.startswith(f"tests/fixtures/{folder}/")}, folder
+    assert READ_ONLY <= {f"tests/fixtures/report/{path.name}" for path in (ROOT / "tests" / "fixtures" / "report").iterdir()}
+    # Every test that calls a writer, in a module that takes the switch, is one the script runs under it: a new writer
+    # of a golden fails here too. tests/test_parity.py's own tests point the writer at a temporary folder.
+    found = set()
+    for path in sorted((ROOT / "tests").glob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if path.name == "test_parity.py" or not _takes_the_switch(tree):
+            continue
+        defs = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+        helpers = {fn.name for fn in defs if not fn.name.startswith("test_") and _writes(fn, set())}
+        found |= {f"tests/{path.name}::{fn.name}" for fn in defs if fn.name.startswith("test_") and _writes(fn, helpers)}
+    runs = {node for node in (*regolden.WRITTEN.values(), *regolden.ALSO_WRITE) if "::" in node}
+    assert found - TEMPORARY_ONLY == runs
+    assert TEMPORARY_ONLY <= found

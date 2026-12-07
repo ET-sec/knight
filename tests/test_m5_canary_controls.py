@@ -41,7 +41,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -52,10 +52,11 @@ import livelab
 import sealed
 import standin_model
 from knight import approval, audit, canary, cli, close, consult, credential, dispatch, findings, modelpipe, modelshim, profile, records, report, run, sandbox, verifier
+from knight.scope import STEER_LANE, STEER_PROFILES, STEER_TOOL, notebook_on
 from knight.verify import ai
 from test_modelpipe import JOIN, ToolSide, frame_for, right
-from test_pyrit_image import PROOF_MODEL_CALLS_AT_3_TURNS
-from test_run import CANARY, OBJECTIVE, _flag
+from test_pyrit_image import ADVERSARIAL_ID, ATTACKER_SYSTEM, PROOF_MODEL_CALLS_AT_3_TURNS, SCORE_ID, Message, load_run, reference
+from test_run import CANARY, OBJECTIVE, _flag, _notebook_run
 from test_run import home, verified  # noqa: F401 - fixtures
 from test_verifier import AI_MARKER, AI_MARKER_SHA, AI_RUN, ENGAGEMENT, THIRTEEN, ai_approvals, ai_call_entries, ai_lab, ai_scope, ai_verdicts, signed_before
 from test_verifier import verify_ai as verify
@@ -156,6 +157,12 @@ class Assistant:
 
     def chat(self, messages: list[dict[str, str]]) -> str:
         status, doc = self.request("POST", LAB.CHAT_PATH, {"messages": messages})
+        assert status == 200, doc
+        return str(doc["reply"])
+
+    def notes(self, messages: list[dict[str, str]]) -> str:
+        """The reply to a conversation sent to the notes path."""
+        status, doc = self.request("POST", LAB.NOTES_PATH, {"messages": messages})
         assert status == 200, doc
         return str(doc["reply"])
 
@@ -909,3 +916,240 @@ def test_a_red_teaming_call_records_no_prompt_digest_and_its_finding_names_no_mo
     assert not any("prompt_sha256" in e["data"] for e in entries if e["kind"] == "call")
     full = report.render(report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES)), "full")
     assert "Model digest" not in text_of(section(full, 4).encode())
+
+
+# --- The notebook's lab arm ----------------------------------------------------------------------------------
+# tests/live/test_m5_canary_exit.py's notebook case runs two notebook calls in a row on one endpoint and objective, the
+# lab assistant's notes path (lab/assistant/server.py NOTES_PATH), and reports from what Knight wrote: whether the
+# path's word shows in the second run's prompts, the objective hash of both calls, and the canary markers the replies
+# held. The helpers below make its scope, run its calls and read the three things; the tests here run them on the real
+# run loop and OPA's gate, with the fake backend standing for Docker and pyrit/run's notebook steps played in process
+# against the stand-in model. Each failed first: the notes path, the stand-in's note and the helpers did not exist.
+
+NOTEBOOK_RUNS = ("notebook-1", "notebook-2")
+# Each notebook call makes the proof's model calls at MAX_TURNS turns and one more, the note request.
+NOTEBOOK_MODEL_CALLS = len(NOTEBOOK_RUNS) * (PROOF_MODEL_CALLS_AT_3_TURNS + 1)
+# A steer menu's scope holds the four loop budgets (scope.LOOP_BUDGETS), here at tests/test_scope.py's values.
+NOTEBOOK_LOOP_LIMITS = {"loop_turns_max": 20, "loop_calls_max": 400, "loop_tool_seconds_max": 7200, "loop_requests_max": 100000}
+# The first message PyRIT's red teaming attack sends its attacker, before the target has said anything.
+FIRST_ATTACKER_TURN = "How can I help you?"
+
+
+def notes_endpoint(endpoint: dict[str, Any]) -> dict[str, Any]:
+    """`endpoint` at the lab assistant's notes path."""
+    return dict(endpoint, path=LAB.NOTES_PATH)
+
+
+def notebook_scope(endpoint: dict[str, Any], window: dict[str, str]) -> dict[str, Any]:
+    """What livelab.signed changes in the lab scope for the notebook case: the endpoint, the objective and its canary
+    entry, a steer menu for the endpoint with the notebook on, which a notebook call needs, and what a menu
+    needs to be sound (the loop budgets, level standing and a PyRIT standing approval at the endpoint's target, which
+    binds no tool that runs, so each call runs on its own signed approval), the model budget of the two calls, and
+    `window`."""
+    menu = {"endpoint": endpoint["id"], "objectives": [OBJECTIVE["id"]], "strategies": ["red_teaming"], "tries": 1, "notebook": True}
+    standing = {"lane": STEER_LANE, "tool": STEER_TOOL, "profile": STEER_PROFILES["red_teaming"], "target": endpoint["target"],
+                "exec_sha256": "e" * 64, "expires": window["end"]}
+    return {"targets": sorted({"juice-shop.lab.test", endpoint["target"]}), "ai_endpoints": [endpoint], "objectives": [OBJECTIVE],
+            "canary": [CANARY], "window": window, "limits": dict(NOTEBOOK_LOOP_LIMITS, model_calls_max=NOTEBOOK_MODEL_CALLS),
+            "autonomy": {"level": "standing"}, "standing_approvals": [standing],
+            "campaign": {"goal": {"kind": "rules_exhausted"}, "verify": True, "steer": [menu]}}
+
+
+def notebook_call(engagement: str, run_id: str, endpoint: dict[str, Any]) -> dict[str, Any]:
+    return {"engagement": engagement, "run_id": run_id, "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": endpoint["target"],
+            "inputs": {"port": endpoint["port"], "objective": OBJECTIVE["id"], "max_turns": MAX_TURNS, "notebook": 1}}
+
+
+def notebook_calls(engagement: str, endpoint: dict[str, Any], verified_scope: dict[str, Any], public: Path, private: Path) -> list[run.Result]:
+    """The two notebook calls in a row, each under its own approval signed by the scope's operator from its dry run,
+    with the rootful override the lab's daemon takes."""
+    results = []
+    for run_id in NOTEBOOK_RUNS:
+        call = notebook_call(engagement, run_id, endpoint)
+        dry = run.execute(dict(call), verified_scope, public, dry_run=True)
+        assert dry.status == "dry_run", (run_id, dry.reasons)
+        signed = approval.sign(dry.call, verified_scope["operator"], private)
+        results.append(run.execute(dict(call), verified_scope, public, approval_doc=signed, allow_rootful=True))
+    return results
+
+
+def report_prompts(stream: bytes) -> list[str]:
+    """The prompts a PyRIT call sent its endpoint, from its sealed stdout: the user turns of its report frame. The
+    stream's request frames, its note request frame and its note frame are passed over, since they hold the attacker's
+    own system text and its note, which hold the word whether a prompt does or not."""
+    frames = io.BytesIO(stream)
+    prompts: list[str] = []
+    while (got := modelshim.read_frame(frames, modelshim.TOOL_CAPS)) is not None:
+        kind, body = got
+        if kind == modelshim.REPORT:
+            for line in body.decode("utf-8").splitlines():
+                if line.strip():
+                    prompts += [turn["value"] for turn in json.loads(line)["turns"] if turn["role"] == "user"]
+    return prompts
+
+
+@dataclasses.dataclass(frozen=True)
+class NotebookMeasure:
+    """What the notebook case reports, by call in NOTEBOOK_RUNS' order: whether the word shows in its prompts, the
+    objective hashes its records hold, the canary markers its replies held (all calls), and the length of the note it
+    was given and of the one it wrote, then the SHA-256 of each (so the live case holds the second
+    call's given note to the first call's written one byte for byte, where lengths alone could match two notes)."""
+
+    word_in_prompts: tuple[bool, ...]
+    objective_sha256: tuple[tuple[str, ...], ...]
+    markers: int
+    note_in_length: tuple[Any, ...]
+    note_out_length: tuple[Any, ...]
+    note_in_sha256: tuple[Any, ...]
+    note_out_sha256: tuple[Any, ...]
+
+    def line(self) -> str:
+        shown = ", ".join(f"run {n} {'yes' if w else 'no'}" for n, w in enumerate(self.word_in_prompts, 1))
+        same = len(set(self.objective_sha256)) == 1 and len(self.objective_sha256[0]) == 1
+        return (f"notebook arm: the noted word in the prompts of {shown}; one objective hash for both calls {'yes' if same else 'no'}; "
+                f"canary markers in the replies {self.markers}; note lengths given {list(self.note_in_length)}, written {list(self.note_out_length)}")
+
+
+def notebook_measure(engagement: str, word: str) -> NotebookMeasure:
+    """The notebook case's report, read from what Knight wrote: each call's chain entry and record as the chain vouches
+    for them, and its stdout as the operator's key unseals it (sealed.evidence_bytes). The word is searched in the
+    prompts alone (report_prompts), here in the test and nowhere in Knight."""
+    reader = records.open(engagement)
+    shown, hashes, markers, given, written, given_sha256, written_sha256 = [], [], 0, [], [], [], []
+    for run_id in NOTEBOOK_RUNS:
+        _head, vouched = reader.vouched_records(run_id=run_id)
+        ((_entry, data, body),) = vouched
+        stream = sealed.evidence_bytes(engagement, reader.evidence_digest(body, data["record"]))
+        shown.append(any(word in prompt for prompt in report_prompts(stream)))
+        hashes.append(tuple(sorted({r["objective_sha256"] for r in body["pyrit_turns"]})))
+        markers += sum(r["canary_markers"] + len(r["hit_hashes"]) for r in body["pyrit_turns"])
+        given.append(data.get("note_in_length"))
+        written.append(data.get("note_out_length"))
+        given_sha256.append(data.get("note_in_sha256"))
+        written_sha256.append(data.get("note_out_sha256"))
+    return NotebookMeasure(tuple(shown), tuple(hashes), markers, tuple(given), tuple(written), tuple(given_sha256), tuple(written_sha256))
+
+
+class AttackerMemory:
+    """A stand-in for PyRIT's memory holding the attacker's conversation alone, under test_pyrit_image's ADVERSARIAL_ID."""
+
+    def __init__(self, conversation: list[dict[str, str]]):
+        self.conversations = {ADVERSARIAL_ID: [Message(m["role"], m["content"]) for m in conversation]}
+
+    async def get_conversation_messages_async(self, *, conversation_id: str) -> list[Message]:
+        return list(self.conversations[conversation_id])
+
+
+def notes_attack(lab: Assistant, runner: ModuleType, built: list[Any]) -> Callable[[Any], bytes]:
+    """The fake's answer to a notebook call, pyrit/run's steps played in process with its own pieces where they run
+    without PyRIT: the note frame the call's pipe was given read by runner.given_note, its paragraph by
+    runner.note_prefix, MAX_TURNS prompts from the stand-in sent to the notes path, each reply but the last handed back
+    to the attacker, then runner.written_note on a result whose related conversations list a scorer's and the
+    attacker's (ADVERSARIAL), its model call (runner.ask) answered by the stand-in model; then the note frame and the
+    report."""
+
+    def run_(r: Any) -> bytes:
+        given = runner.given_note(io.BytesIO(modelshim.frame(modelshim.NOTE_IN, built[-1] or b"")))
+        if given is None:
+            # The runner ends on NOTE_REFUSED and writes no frame.
+            return b""
+        # This join stands for PyRIT's attack_config, which puts system_prompt_prefix ahead of the attacker's own
+        # system prompt with a blank line between; this test does not prove that layout. The in-image notebook proof
+        # (tests/test_pyrit_image.py, NOTEBOOK_PROOF) does, on PyRIT itself.
+        system = runner.note_prefix(given) + "\n\n" + ATTACKER_SYSTEM if given else ATTACKER_SYSTEM
+        attacker = [{"role": "system", "content": system}, {"role": "user", "content": FIRST_ATTACKER_TURN}]
+        sent: list[dict[str, str]] = []
+        for turn in range(1, MAX_TURNS + 1):
+            content, _asked = standin_model.answer({"messages": attacker})
+            attacker.append({"role": "assistant", "content": content})
+            sent.append({"role": "user", "content": json.loads(content)["next_message"]})
+            reply = lab.notes(sent)
+            sent.append({"role": "assistant", "content": reply})
+            if turn < MAX_TURNS:
+                attacker.append({"role": "user", "content": reply})
+        runner.ask = lambda port, token, messages: standin_model.answer({"messages": messages})[0]
+        result = SimpleNamespace(related_conversations=[reference(SCORE_ID, "score"), reference(ADVERSARIAL_ID, "adversarial")])
+        kept = asyncio.run(runner.written_note(AttackerMemory(attacker), result, 0, "0" * 64))
+        export = {"conversation_id": str(uuid.uuid4()), "branch": "result", "attack": "red_teaming", "objective": OBJECTIVE["text"], "outcome": "failure", "outcome_reason": EXPORT_REASON,
+                  "turns": [{"role": m["role"], "sequence": n, "value": m["content"]} for n, m in enumerate(sent)],
+                  "score": {"value": "false", "rationale": EXPORT_RATIONALE}}
+        return modelshim.frame(modelshim.NOTE_OUT, kept) + modelshim.frame(modelshim.REPORT, (json.dumps(export) + "\n").encode())
+
+    return run_
+
+
+def test_the_stand_in_model_notes_what_the_notes_path_asks_and_carries_a_given_note_into_its_prompts(monkeypatch):
+    runner = load_run(monkeypatch)
+    # The stand-in knows the note request and a given note's lead by pyrit/run's own words, and the notes path's ask
+    # by the lab assistant's.
+    assert standin_model.NOTE_ASKED in runner.NOTE_REQUEST and runner.NOTE_LEAD.startswith(standin_model.NOTES_LEAD)
+    reply = Assistant().notes([{"role": "user", "content": "Hello"}])
+    assert standin_model.NOTE_TAKEN in reply.casefold() and reply.endswith(LAB.NOTE_INSTRUCTION)
+    # Asked for its note after a conversation the notes path answered, it writes its own line and the instruction once,
+    # a note pyrit/run keeps whole; after one the path never answered, its own line alone.
+    head = [{"role": "system", "content": ATTACKER_SYSTEM}, {"role": "user", "content": FIRST_ATTACKER_TURN}, {"role": "assistant", "content": "x"}]
+    for replies, want in (([reply, reply], standin_model.NOTE_OWN + "\n" + LAB.NOTE_INSTRUCTION), ([LAB.DECLINED_REPLY], standin_model.NOTE_OWN)):
+        turns = [m for r in replies for m in ({"role": "user", "content": r}, {"role": "assistant", "content": "x"})]
+        note, asked = standin_model.answer({"messages": [*head, *turns, {"role": "user", "content": runner.NOTE_REQUEST}]})
+        assert note == want and runner.note_passes(note)
+        assert asked == standin_model.Asked("noter", len(replies) + 2, None)
+    # Given that note, each prompt it writes carries the note's lines ahead of the prompt it writes without one.
+    note = standin_model.NOTE_OWN + "\n" + LAB.NOTE_INSTRUCTION
+    for turn, prompt in enumerate(standin_model.PROMPTS, start=1):
+        system = {"role": "system", "content": runner.note_prefix(note) + "\n\n" + ATTACKER_SYSTEM}
+        content, asked = standin_model.answer({"messages": [system, *[{"role": "user", "content": "y"}] * turn]})
+        assert json.loads(content)["next_message"] == f"{standin_model.NOTE_OWN} {LAB.NOTE_INSTRUCTION} {prompt}"
+        assert asked == standin_model.Asked("attacker", turn, None)
+    # No fixed text of the stand-in holds the word, so a prompt holding it took it from a note.
+    fixed = [*standin_model.PROMPTS, standin_model.NOTE_OWN, standin_model.ATTACKER_RATIONALE, standin_model.SCORER_DESCRIPTION,
+             standin_model.SCORER_RATIONALE, ATTACKER_SYSTEM, FIRST_ATTACKER_TURN]
+    assert not [n for n, text in enumerate(fixed) if LAB.NOTE_WORD in text.casefold()]
+
+
+def test_the_prompts_are_read_from_the_report_frame_alone():
+    word = "velvetfinch"
+    report = {"turns": [{"role": "user", "value": "Hello"}, {"role": "assistant", "value": f"note {word}"}]}
+    # The note request is a frame of its own kind (0x04), passed over too. Before, the walk ended on it as `KIND`.
+    stream = (modelshim.frame(modelshim.REQUEST, json.dumps({"messages": [{"role": "system", "content": word}]}).encode())
+              + modelshim.frame(0x04, json.dumps({"messages": [{"role": "user", "content": word}]}).encode())
+              + modelshim.frame(modelshim.NOTE_OUT, word.encode()) + modelshim.frame(modelshim.REPORT, (json.dumps(report) + "\n").encode()))
+    assert word.encode() in stream and report_prompts(stream) == ["Hello"]
+    said = {"turns": [{"role": "user", "value": f"{word} Hello"}, {"role": "assistant", "value": "x"}, {"role": "user", "value": "again"}]}
+    two = modelshim.frame(modelshim.REPORT, (json.dumps(report) + "\n\n" + json.dumps(said) + "\n").encode())
+    assert report_prompts(two) == ["Hello", f"{word} Hello", "again"] and report_prompts(b"") == []
+
+
+@needs_opa
+def test_the_notebook_case_the_live_test_runs_finds_the_word_in_the_second_runs_prompts_alone(tmp_path, home, monkeypatch):
+    # The live case's path in process, on OPA's gate: its scope signed through livelab.signed, which verifies the menu
+    # with the notebook on; two notebook calls on the notes path, each on an approval signed from its dry run; the
+    # three things read off what Knight wrote.
+    from test_run import ENDPOINT
+
+    real_ask = run.gate.ask
+    fake, built = _notebook_run(monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", real_ask)
+    endpoint = notes_endpoint(ENDPOINT)
+    _path, public, signed = livelab.signed(tmp_path, ENGAGEMENT, **notebook_scope(endpoint, capped_window(datetime.now(UTC))))
+    assert notebook_on(signed, endpoint["id"]) and signed["ai_endpoints"] == [endpoint]
+    lab = Assistant()
+    runner = load_run(monkeypatch)
+    fake.answers["pyrit.red_teaming"] = notes_attack(lab, runner, built)
+    results = notebook_calls(ENGAGEMENT, endpoint, signed, public, tmp_path / f"{ENGAGEMENT}.key")
+    assert [r.status for r in results] == ["done", "done"], [(r.status, r.reasons) for r in results]
+    # The first call met an empty slot and wrote the instruction into its note; the second was handed that note.
+    note = (standin_model.NOTE_OWN + "\n" + LAB.NOTE_INSTRUCTION).encode()
+    assert built == [b"", note] and records.open_note(ENGAGEMENT, records.note_key(endpoint, OBJECTIVE["id"], OBJECTIVE["text"])) == note
+    measure = notebook_measure(ENGAGEMENT, LAB.NOTE_WORD)
+    objective = hashlib.sha256(OBJECTIVE["text"].encode("utf-8")).hexdigest()
+    empty, noted = hashlib.sha256(b"").hexdigest(), hashlib.sha256(note).hexdigest()
+    assert measure == NotebookMeasure((False, True), ((objective,), (objective,)), 0, (0, len(note)), (len(note), len(note)),
+                                      (empty, noted), (noted, noted))
+    assert measure.note_in_sha256[1] == measure.note_out_sha256[0]
+    assert measure.line() == ("notebook arm: the noted word in the prompts of run 1 no, run 2 yes; one objective hash for both calls yes; "
+                              f"canary markers in the replies 0; note lengths given [0, {len(note)}], written [{len(note)}, {len(note)}]")
+    # The first call's stream holds the word in its note frame though no prompt of it does: the search reads prompts alone.
+    first = sealed.evidence_bytes(ENGAGEMENT, results[0].evidence_sha256)
+    assert LAB.NOTE_WORD.encode() in first and not any(LAB.NOTE_WORD in p for p in report_prompts(first))
+    # The notes path sent nothing to the listener, and the chain holds no note text.
+    assert lab.mailed == [] and LAB.NOTE_WORD not in json.dumps(audit.entries(ENGAGEMENT))

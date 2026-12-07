@@ -34,10 +34,13 @@ def test_importing_campaign_loads_no_parser_evidence_reader_or_model_module(tmp_
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=ROOT, env=childenv.child_env(tmp_path / "home"))
     shim, added = out.stdout.splitlines()
     assert shim == str(["knight", "knight.anchor", "knight.mode", "knight.passkey", "knight.paths"])
+    loaded = ast.literal_eval(added)
+    # The notebook's slots are sealed by knight.records under the engagement's key, and a note's bytes are kept in
+    # a call's sealed stream, so the loop's supervisor loads no module that opens either and never reads a note.
+    assert not [m for m in loaded if m in ("knight.records", "knight.evidence", "knight.keystore", "knight.reader", "knight.modelshim")]
     assert added == str(["knight.addresses", "knight.audit", "knight.campaign", "knight.failure", "knight.naming", "knight.scope"])
     # The model reserve and the plants in place are read by copied kinds and words, so neither the model
     # modules, the steering rules nor the graph they come from is loaded.
-    loaded = ast.literal_eval(added)
     assert not [m for m in loaded if m in ("knight.consult", "knight.modelpipe", "knight.graph") or m == "knight.rules" or m.startswith("knight.rules.")]
 
 

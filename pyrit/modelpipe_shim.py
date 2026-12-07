@@ -8,14 +8,18 @@ Every frame is a fixed 8-byte header, then its body: version (1), kind, a reserv
 length, big-endian. Each side reads the header alone first and refuses a length past its kind's cap before it reads
 or allocates a byte of the body.
 
-- From the tool: REQUEST, a JSON body of `messages` alone, and REPORT, the tool's own result, its last frame.
-- From the harness: TOKEN, the call's token, first and once; REPLY, a JSON body of `content` alone; REFUSAL, fixed
+- From the tool: REQUEST, a JSON body of `messages` alone, and REPORT, the tool's own result, its last frame; and,
+  for a call given the notebook, at most one NOTE_ASK, the request for the attacker model's note, a body as a
+  request's, then at most one NOTE_OUT, that note, before the report.
+- From the harness: TOKEN, the call's token, first and once; for a call given the notebook, NOTE_IN, the note it is
+  handed, possibly empty, right after the token and once; REPLY, a JSON body of `content` alone; REFUSAL, fixed
   words.
 
 The shim listens on 127.0.0.1 inside the tool's container for an OpenAI-shaped chat request, which a tool's own
-model client can send, and turns each one into one request frame. A request without the call's token in its header,
-on another path or method, or with a body it cannot reduce to role and content gets a fixed refusal and no frame. It
-logs nothing, and it ends when its stdin reaches its end.
+model client can send, and turns each one into one request frame, or into one note request frame for a request on
+its note path. A request without the call's token in its header, on another path or method, or with a body it cannot
+reduce to role and content gets a fixed refusal and no frame. It logs nothing, and it ends when its stdin reaches its
+end.
 
 Standard library only, with no Knight import, so a tool image can carry this one file.
 """
@@ -41,13 +45,23 @@ MAX_REPLY = 64 * 1024
 MAX_REPORT = 4 * 1024 * 1024
 MAX_REFUSAL = 256
 TOKEN_BYTES = 64
+# The notebook's frames: NOTE_OUT from the tool, NOTE_IN from the harness, one cap for both, since 1,024
+# characters of UTF-8 text are at most 4,096 bytes.
+NOTE_OUT = 0x03
+NOTE_IN = 0x14
+MAX_NOTE = 4096
+# The note request: the tool's request for its attacker's note, a request in all but its kind, so the harness can
+# keep the time it holds back for the report from it alone and never from an attack turn.
+NOTE_ASK = 0x04
 # What a request's messages may hold, the bounds the harness's strict decode holds them to (modelpipe.decode_request),
 # so the shim refuses here a request the harness would refuse, before it costs the tool a frame.
 ROLES = ("system", "user", "assistant")
 MAX_MESSAGES = 64
 MAX_CONTENT = 32 * 1024  # characters
 # What each side may read: the tool's frames, as the harness reads them, and the harness's, as the tool reads them.
-TOOL_CAPS = {REQUEST: MAX_REQUEST, REPORT: MAX_REPORT}
+# NOTE_IN is in neither: the tool reads it once with read_note, before the shim starts, so the shim's reply loop
+# refuses it.
+TOOL_CAPS = {REQUEST: MAX_REQUEST, REPORT: MAX_REPORT, NOTE_OUT: MAX_NOTE, NOTE_ASK: MAX_REQUEST}
 HARNESS_CAPS = {TOKEN: TOKEN_BYTES, REPLY: MAX_REPLY, REFUSAL: MAX_REFUSAL}
 
 # Why a stream of frames is refused, in fixed words that quote nothing of it.
@@ -56,8 +70,10 @@ FORMAT = "a model pipe frame has another version or a reserved field that is not
 KIND = "a model pipe frame is of a kind its side does not send"
 PAST_CAP = "a model pipe frame is past its cap"
 
-# The shim's one path and its token header.
+# The shim's two paths, the chat path and the note path, whose requests it writes as NOTE_ASK frames, and its token
+# header.
 PATH = "/v1/chat/completions"
+NOTE_PATH = "/v1/note/chat/completions"
 TOKEN_HEADER = "X-Knight-Pipe-Token"
 REFUSED_BODY = b'{"error": "refused"}'
 UNANSWERED_BODY = b'{"error": "the model pipe gave no answer"}'
@@ -122,6 +138,22 @@ def read_token(stdin: Any) -> bytearray:
     if got is None or len(got[1]) != TOKEN_BYTES:
         raise FrameError(SHORT)
     return bytearray(got[1])
+
+
+def read_note(stdin: Any) -> bytes:
+    """The call's note, the frame right after the token on the stdin of a tool run with the notebook; possibly empty."""
+    got = read_frame(stdin, {NOTE_IN: MAX_NOTE})
+    if got is None:
+        raise FrameError(SHORT)
+    return got[1]
+
+
+def write_note(stdout: IO[bytes], body: bytes) -> None:
+    """The tool's note frame, before its report; a body past MAX_NOTE is refused before a byte is written."""
+    if len(body) > MAX_NOTE:
+        raise FrameError(PAST_CAP)
+    stdout.write(frame(NOTE_OUT, body))
+    stdout.flush()
 
 
 def write_report(stdout: IO[bytes], body: bytes) -> None:
@@ -237,7 +269,8 @@ class Shim:
 
     def _handle(self, handler: http.server.BaseHTTPRequestHandler) -> None:
         given = handler.headers.get(TOKEN_HEADER)
-        if handler.path != PATH or given is None or not hmac.compare_digest(given.encode("utf-8", "surrogateescape"), bytes(self._token)):
+        kind = {PATH: REQUEST, NOTE_PATH: NOTE_ASK}.get(handler.path)
+        if kind is None or given is None or not hmac.compare_digest(given.encode("utf-8", "surrogateescape"), bytes(self._token)):
             return self._refuse(handler, 403)
         try:
             length = int(handler.headers.get("Content-Length", ""))
@@ -251,7 +284,7 @@ class Shim:
         if self._ended.is_set():
             return self._refuse(handler, 503, UNANSWERED_BODY)
         with self._write:
-            self._stdout.write(frame(REQUEST, reduced))
+            self._stdout.write(frame(kind, reduced))
             self._stdout.flush()
         got = self._replies.get()
         if got is None:
@@ -278,6 +311,11 @@ class Shim:
         """The tool's report frame, written under the shim's own lock."""
         with self._write:
             write_report(self._stdout, body)
+
+    def note(self, body: bytes) -> None:
+        """The tool's note frame, written under the shim's own lock, so it never splits a request frame."""
+        with self._write:
+            write_note(self._stdout, body)
 
     def wait(self, timeout: float) -> None:
         """Wait, up to `timeout` seconds each, for the reader and the listener to end, then close the listener."""

@@ -15,6 +15,7 @@ import yaml
 import childenv
 from knight import advisor, gate, opa, parse, plan, profile, schema
 from opabin import needs_opa
+from test_run import home, verified  # noqa: F401  (both are fixtures)
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "evals" / "advisor" / "cases"
@@ -699,6 +700,26 @@ def test_the_advisor_view_of_a_chain_holding_an_mcp_call_record_shows_none_of_it
                     assert item not in text, key
     # The checks still read the job as recorded, so a repeat of it would be a done duplicate if it were ever proposed.
     assert v["hidden"]["done"] == done
+
+
+# The advisor's view is built from the graph, which reads records alone, so a note the notebook calls planted in
+# their slot and their note frames reaches neither the view nor the prompt, read as parsed values. Passed when written;
+# failed when advisor.view was edited to show the slot's note.
+def test_the_advisor_view_of_a_chain_holding_a_planted_note_holds_none_of_it(verified, home, monkeypatch):
+    from knight import graph, scope
+    from test_run import _notebook_scope, holding_plant, plant_note
+
+    signed = _notebook_scope(verified)
+    results = plant_note(signed, verified[2], monkeypatch)
+    assert [r.status for r in results] == ["done", "done"], [r.reasons for r in results]
+    built = graph.build("lab-001", lanes=None)
+    rec = {"scope": scope.unverified(signed), "graph": {"nodes": built["nodes"], "edges": built["edges"]}, "done": built["done"],
+           "failed": built["failed"], "weights": plan.load_weights(), "advisor_proposals": []}
+    v = plan.advisor_view(rec)
+    # The view was made from the graph that holds both notebook calls: their two run rows and the one job both did.
+    assert [len(n["runs"]) for n in built["nodes"] if n["kind"] == "pyrit_runs"] == [2]
+    assert [(j["tool"], j["inputs"].get("notebook")) for j in v["hidden"]["done"]] == [("pyrit", 1)]
+    assert holding_plant(v) == [] and holding_plant(advisor.messages(v)) == []
 
 
 def test_every_name_off_the_menu_is_a_catalog_entry():

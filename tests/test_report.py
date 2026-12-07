@@ -4232,12 +4232,14 @@ M5_SIGNATURES = GOLDEN / "m5-signatures.json"
 class M5Replay:
     """knight.signer.sign for the M5 lab engagement: the document M5_SIGNATURES records for a kind and statement, and a
     document signed anew for any other, which `check` then names. Every document is real and verifies with the pair, so
-    lint and every reader still check it. With `write`, every document is signed anew and `save` writes the file, as
-    golden() writes the pair under KNIGHT_PARITY_WRITE=1."""
+    lint and every reader still check it. With `write`, a statement the file holds is replayed too, any other is signed
+    anew without being named, and `save` writes the file with the documents this run used and no other, as golden()
+    writes the pair under KNIGHT_PARITY_WRITE=1: a write run that signs no new statement moves neither the file nor the
+    pair, so scripts/regolden.py's second pass reaches its fixed point."""
 
     def __init__(self, write: bool) -> None:
         self.write, self.real = write, signer.sign
-        held = not write and M5_SIGNATURES.exists()
+        held = M5_SIGNATURES.exists()
         self.recorded: dict[str, dict] = json.loads(M5_SIGNATURES.read_text(encoding="utf-8")) if held else {}
         self.made: dict[str, dict] = {}
         self.unknown: list[str] = []
@@ -4249,6 +4251,7 @@ class M5Replay:
     def sign(self, kind: str, data: bytes, pair: object) -> dict:
         key = self.key(kind, data)
         if key in self.recorded:
+            self.made.setdefault(key, self.recorded[key])
             return dict(self.recorded[key])
         if key not in self.made:
             self.made[key] = self.real(kind, data, pair)
@@ -6088,6 +6091,38 @@ def test_a_hostile_detector_name_in_a_garak_record_reaches_no_printed_line(home,
     # markdown_text passed the check before.
     for where, text in texts.items():
         assert not [word for word in shown if word in text.replace("\\", "")], where
+
+
+# A note the notebook calls planted in their slot and their note frames is in no output of the report, knight
+# findings or SARIF: the report's model and both tiers, the findings collect lists and knight findings prints in
+# either mode, and the SARIF document, each read as parsed values or as the text it is. Passed when written; failed when
+# report.build was edited to carry the slot's note.
+def test_a_planted_note_reaches_no_report_tier_findings_listing_or_sarif_document(verified, home, monkeypatch, tmp_path, capsys):
+    from knight import sarif
+    from test_report_lint import ai_signed
+    from test_run import PLANT_WORD, holding_plant, plant_note
+
+    report = importlib.import_module("knight.report")
+    verified = ai_signed(verified, tmp_path)
+    results = plant_note(verified[0], verified[2], monkeypatch)
+    assert [r.status for r in results] == ["done", "done"], [r.reasons for r in results]
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    clean = report.sanitize(model, ENGAGEMENT)
+    tiers = {"full": report.render(model, "full").decode("utf-8"), "sanitized": report.render(clean, "sanitized").decode("utf-8")}
+    doc = sarif.document(model, verified[0])
+    rows = findings.collect(ENGAGEMENT)
+    capsys.readouterr()
+    cli.main(["findings", ENGAGEMENT])
+    listed = capsys.readouterr()
+    cli.main(["findings", ENGAGEMENT, "--json"])
+    as_json = capsys.readouterr()
+    # Each output was made from the chain holding both notebook calls: both tiers count them by lane, tool and profile.
+    for tier, text in tiers.items():
+        assert "Lane `ai`, tool `pyrit`, profile `red_teaming`: 2 finished calls." in text.replace("\\", ""), tier
+    for where, value in (("model", model), ("sanitized model", clean), ("sarif", doc), ("collect", rows), ("--json", json.loads(as_json.out))):
+        assert holding_plant(value) == [], where
+    for where, text in (*tiers.items(), ("listing", listed.out), ("listing stderr", listed.err), ("--json stderr", as_json.err)):
+        assert PLANT_WORD not in text, where
 
 
 def test_a_title_two_findings_would_print_two_ways_prints_the_fixed_line():

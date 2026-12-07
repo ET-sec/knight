@@ -215,7 +215,9 @@ def _scope_lists(sc: Any) -> dict[str, Any]:
 # The node `compute` hands every job rule after scope_lists when the signed scope's campaign block holds a steer menu:
 # a copy of campaign.steer and nothing else, each menu's reader filled in as true where the menu leaves it out,
 # so a rule never derives that default itself. A scope with no menu gets no node, so every plan made from
-# one keeps its nodes and its hash; web-1, ai-1 and mcp-1 read no node of this kind.
+# one keeps its nodes and its hash; web-1, ai-1 and mcp-1 read no node of this kind. A menu's notebook switch is
+# carried only when it is true and gets no default, so a menu that leaves it out or sets it false gives the node it
+# gave before the switch existed, and no plan hash moves.
 STEER_MENU = "steer_menu"
 
 
@@ -228,6 +230,8 @@ def _steer_menu(sc: Any) -> dict[str, Any] | None:
     for menu in steer if isinstance(steer, list) else []:
         if isinstance(menu, dict) and "reader" not in menu:
             menu["reader"] = True
+        if isinstance(menu, dict) and "notebook" in menu and menu["notebook"] is not True:
+            del menu["notebook"]
     return {"kind": STEER_MENU, "steer": steer}
 
 

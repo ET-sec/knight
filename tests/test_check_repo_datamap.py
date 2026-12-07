@@ -309,6 +309,19 @@ def test_the_gate_input_row_names_both_places_the_kill_and_its_gaps():
     assert "gate" in tmp.holds, tmp.holds
 
 
+def test_the_notebook_row_says_what_note_in_names_and_when_the_take_happens():
+    """The notebook-slots row and the page say the take happens before Docker has made a container,
+    and that note_in_sha256 and note_in_length name the note handed to the tool's command line when it starts, not a
+    note a started tool is known to have read. Failed before: the row named the note given to that tool."""
+    notebook = _real_row("notebook-slots")
+    page = " ".join((REPO / PAGE).read_text(encoding="utf-8").split())
+    for phrase in ("before Docker has made a container",
+                   "note_in_sha256 and note_in_length name the note handed to the tool's command line when it starts",
+                   "not a note a started tool is known to have read"):
+        assert phrase in notebook.lifetime, phrase
+        assert phrase in page, phrase
+
+
 def test_the_sealed_evidence_row_names_the_proxys_exchange_log_and_its_bound():
     """run.proxy_facts seals a proxied call's decrypted exchange log in the sealed store, bounded by the
     profile's max_log_bytes and not by container.MAX_OUTPUT, and the egress proxy's image is outside the check."""

@@ -12,7 +12,7 @@
 # Hugging Face offline switches are set here and again by the run script. pip, ensurepip and every shell are removed
 # after install, and the build fails if pip or ensurepip is left. Built on x86_64 with the base already pulled and no
 # layer cached: 219 seconds, a 1.66 gigabyte image (2026-11-30).
-FROM python:3.12-slim-trixie@sha256:aa943ce411423c7582288f18707ff66eddcbaeb510502d747a72aeb34f30d159
+FROM python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHON_DOTENV_DISABLED=1 OPENSSL_CONF=/opt/knight/openssl.cnf
 # The trust list an https request to the endpoint checks a certificate against: Mozilla's bundle,
 # config/authorization/cacert.pem byte for byte, made read only and checked against the SHA-256 trust.PINNED names

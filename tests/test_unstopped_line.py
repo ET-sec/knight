@@ -282,3 +282,28 @@ def test_a_batch_reads_the_chain_once_for_its_earlier_call_lines(tmp_path, home,
     capsys.readouterr()
     assert cli.main(["run", "--scope", str(two_targets[0]), "--pub", str(two_targets[1]), "--calls", str(path)]) == 0
     assert reads.count("lab-001") == 1, reads
+
+
+# A notebook call whose note, named by its chain entry, could not be put in its slot after that entry
+# (Result.note_dropped, run.write_kept) says so in one fixed line beneath its status, for one call and for each row of a
+# batch; its status and exit stay as they were. Failed first: the result carried the word and no line printed it.
+UNWRITTEN_LINE = "the note this call's entry names could not be put in its notebook slot, so that slot is empty: unwritten"
+
+
+def test_a_note_that_could_not_be_put_in_its_slot_after_the_entry_is_named_beneath_the_call(tmp_path, home, monkeypatch, capsys, two_targets):
+    done = run.Result("done", dict(SCAN, engagement="lab-001"))
+    done.note_dropped = "unwritten"
+    monkeypatch.setattr(run, "execute", lambda *a, **k: done)
+    code, out, _err = _run(tmp_path, *two_targets, dict(SCAN), capsys)
+    lines = out.splitlines()
+    assert code == 0 and lines[0] == "done" and f"  - {UNWRITTEN_LINE}" in lines, out
+    plain = run.Result("done", dict(SCAN, engagement="lab-001", run_id="r2"))
+    monkeypatch.setattr(dispatch, "execute_many", lambda *a, **k: dispatch.Results([done, plain]))
+    path = tmp_path / "calls.json"
+    path.write_text(json.dumps([dict(SCAN), dict(SCAN, run_id="r2")]))
+    capsys.readouterr()
+    assert cli.main(["run", "--scope", str(two_targets[0]), "--pub", str(two_targets[1]), "--calls", str(path)]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    # The first row's line beneath it, and none for the row whose note was put in its slot.
+    first = next(n for n, line in enumerate(rows) if line.startswith("  0  "))
+    assert rows[first + 1] == f"       {UNWRITTEN_LINE}" and UNWRITTEN_LINE not in "\n".join(rows[first + 2:]), rows

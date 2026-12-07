@@ -78,7 +78,10 @@ and a phone callback record refuse on it too, under the chain's lock
 (X-seal-after-close). An append with no check of its own is still
 taken after it, the halt among them; `after_close` names every entry after
 the close, expected or not expected, and `knight audit verify` and doctor
-print what it names, refusing nothing.
+print what it names, refusing nothing. Just ahead of `engagement_closed`, in
+the same append, close chains `notebook_closed` (`NOTEBOOK_CLOSED`), the count
+of notebook slots it removed once its checks held again under the lock
+(decision 0033, its note of 2026-12-05).
 
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
@@ -554,6 +557,9 @@ def halt_path(engagement: str, strict: bool = True) -> Path:
 
 # The kind `knight engagement close` appends (close.py): a fact, after which the engagement takes nothing new.
 CLOSED = "engagement_closed"
+# The kind close chains just ahead of CLOSED, in the same write: it removed every notebook slot of the engagement
+# (records.remove_notes), with data {"slots": <how many>}, 0 included, on every close.
+NOTEBOOK_CLOSED = "notebook_closed"
 
 
 def closed_path(engagement: str) -> Path:
@@ -1586,7 +1592,8 @@ MOVED = "the chain moved while the signer_pair entry was signed; run again"
 def with_pair(check: Callable[[list[dict[str, Any]]], str | None] | None, lead: list[tuple[str, dict[str, Any]]],
               pair_data: dict[str, Any] | None, follows: dict[str, Any] | None, public: Any) -> Callable[[list[dict[str, Any]]], str | None]:
     """`check`, then, under the same lock, `pair_data` put ahead of the entry (append's lead) when the chain holds no
-    `signer_pair` entry yet, so no pair-signed entry is ever written where a reader would take it for history.
+    `signer_pair` entry yet, so no pair-signed entry is ever written where a reader would take it for history. It goes
+    first in `lead`, ahead of any entry `check` put there, so it stands just after the entry it follows.
 
     `pair_data` was signed before the lock for the chain's head as it was read then, `follows` (None when that chain
     held a marker already and none was signed). When the chain holds no marker and its head is no longer that one, the
@@ -1605,21 +1612,23 @@ def with_pair(check: Callable[[list[dict[str, Any]]], str | None] | None, lead: 
         if why is None and not any(entry.get("kind") == SIGNER_PAIR for entry in chain):
             if pair_data is None or pair_follows(chain) != follows:
                 return MOVED
-            lead.append((SIGNER_PAIR, pair_data))
+            lead.insert(0, (SIGNER_PAIR, pair_data))
         return why
 
     return guarded
 
 
 def append_signed(engagement: str, kind: str, data: dict[str, Any], operator: str, private_key: Path, public_key: Path,
-                  check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> dict[str, Any]:
+                  check: Callable[[list[dict[str, Any]]], str | None] | None = None,
+                  lead: list[tuple[str, dict[str, Any]]] | None = None) -> dict[str, Any]:
     """`append` for an entry whose `data` holds a pair-signed statement: the `signer_pair` entry goes ahead of it in the
     same write when the chain has none, signed for the head read here and refused under the lock if the head moved or
-    the chain is under another pair."""
+    the chain is under another pair. `lead`, a list `check` may fill as append's lead, is chained after that
+    `signer_pair` entry and just ahead of the entry (close's `notebook_closed`)."""
     from knight import scope
 
     public = scope.public_pair(public_key)
-    lead: list[tuple[str, dict[str, Any]]] = []
+    lead = [] if lead is None else lead
     chain = entries(engagement)
     marker: dict[str, Any] | None = None
     follows: dict[str, Any] | None = None

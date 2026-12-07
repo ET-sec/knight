@@ -73,8 +73,13 @@ input, runs the harness's own key feed (container.key_feed) through daemons'
 writer into a pipe once the tool starts, reads it to its end and keeps what
 arrived (`Run.key_stdin`).
 
-A call handed a model `pipe` is checked as Docker.run checks it (container.check_pipe). Its feed is never run: the
-fake's tool writes no request frame, and tests/test_modelpipe.py drives the pipe through Docker.run's own path.
+A call handed a model `pipe` is checked as Docker.run checks it (container.check_pipe). For a modelpipe.Pipe given the
+notebook, once the tool starts, the pipe's feed runs through daemons' writer into a pipe the fake reads (`Run.feed`),
+as Docker.run runs it on the tool's standard input, so its note is taken there; the tool is answered once the token
+and the note frame have arrived, and the feed's end is set once the tool's stdout has been consumed, as
+daemons.bounded sets it once the process has ended. Any other pipe's feed is never run, so the clock readings of its
+feed's loop never fall among the call's own and a held clock's entries stay in one order. The fake's tool reads no
+reply: tests/test_modelpipe.py drives the requests through Docker.run's own path.
 
 A call handed an `egress` proxy (an egress.Launch) starts it where a broker
 starts, in Docker.run's order: it keeps the proxy's spec, the leaf key's bytes
@@ -108,7 +113,7 @@ import pytest
 
 from knight import broker as kbroker
 from knight import commit as kcommit
-from knight import container, daemons, frames, guard, images, lab, paths, profile, supply, wire
+from knight import container, daemons, frames, guard, images, lab, modelshim, paths, profile, supply, wire
 from knight import egress as kegress
 
 REAL_WHICH = shutil.which
@@ -163,7 +168,8 @@ class Run:
     # A wrapped call's control header, as container.control_header builds it, and what its stdin carried meanwhile.
     header: bytes | None = None
     stdin: bytes | None = None
-    # A wrapped call's stdin while the tool runs, so an answer can wait for what the feed has sent (Stdin.arrived).
+    # A wrapped call's stdin while the tool runs, or a notebook model pipe call's, so an answer can wait for what the feed has
+    # sent (Stdin.arrived).
     feed: Stdin | None = None
     # What the call's broker was handed when it started: its spec, its key's bytes as they were then, and its image.
     # Test-only: a real broker's key leaves the harness on the broker's stdin alone, and nothing keeps a copy of it.
@@ -394,7 +400,8 @@ class Stdin:
     never times the feed with a sleep.
     """
 
-    def __init__(self, header: bytes, upto: int | None = None, inputs: bytes = b"") -> None:
+    def __init__(self, header: bytes, upto: int | None = None, inputs: bytes = b"", feed: daemons.Feed | None = None) -> None:
+        # `feed`, when given, is run in place of the control feed: a model pipe's (FakeBackend._piped).
         r, w = os.pipe()
         self._read = os.fdopen(r, "rb", buffering=0)
         self.ended = threading.Event()
@@ -402,7 +409,8 @@ class Stdin:
         self.upto = upto
         self._grew = threading.Condition()
         self._done = False
-        self.feeder = threading.Thread(target=daemons._fed, args=(container.control_feed(header, inputs), os.fdopen(w, "wb"), self.ended), daemon=True)
+        fed = container.control_feed(header, inputs) if feed is None else feed
+        self.feeder = threading.Thread(target=daemons._fed, args=(fed, os.fdopen(w, "wb"), self.ended), daemon=True)
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self.feeder.start()
         self._reader.start()
@@ -834,8 +842,11 @@ class FakeBackend:
             if not why:
                 started = time.monotonic()
                 try:
-                    proc = handed(self._tool(run, credential), consume, isolation.max_output or container.MAX_OUTPUT)
+                    proc = handed(self._tool(run, credential, pipe), consume, isolation.max_output or container.MAX_OUTPUT)
                 finally:
+                    if pipe is not None and run.feed is not None:
+                        # As daemons.bounded: the feed's end is set once the process has ended and its stdout is read.
+                        run.feed.ended.set()
                     if ran:
                         ran()
         except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, as Docker.run holds it
@@ -1026,12 +1037,29 @@ class FakeBackend:
             box.state = "removed"
         return None
 
-    def _tool(self, run: Run, credential: kbroker.Credential | None = None) -> subprocess.CompletedProcess[bytes]:
+    def _piped(self, run: Run, pipe: daemons.Feed) -> None:
+        """As Docker.run: a notebook pipe's feed writes the tool's standard input from the container's start, and the
+        tool is answered once the token and its note frame have arrived, so the note is taken when the tool starts,
+        never after it ends. Any other pipe's feed is left unrun."""
+        owner = getattr(pipe, "__self__", None)
+        if owner is None or not callable(getattr(owner, "consume", None)) or not getattr(owner, "notebook", False):
+            return
+        piped = run.feed = Stdin(b"", feed=pipe)
+        head = modelshim.HEADER.size
+        ends = head + modelshim.TOKEN_BYTES
+        if piped.arrived(ends + head, 5):
+            ends += head + modelshim.HEADER.unpack(bytes(piped.got[ends:ends + head]))[3]
+        if not piped.arrived(ends, 5):
+            pytest.fail(f"the model pipe's feed of {run.name} did not write its token and its note frame")
+
+    def _tool(self, run: Run, credential: kbroker.Credential | None = None, pipe: daemons.Feed | None = None) -> subprocess.CompletedProcess[bytes]:
         run.tool_box = self._start(run.name, "resolve" if run.resolving else "tool", run.isolation)
         if credential is not None:
             # As Docker.run: once the container starts, the harness's own feed writes the key's frame on the tool's
             # standard input through daemons' writer, and the tool reads it to the end the writer closes it at.
             run.key_stdin = _read_fed(container.key_feed(credential))
+        if pipe is not None:
+            self._piped(run, pipe)
         left_running = False
         stdin = None
         if container.wrapped(run.prof, run.isolation):

@@ -19,6 +19,23 @@ still opens one address.
   counts, never a prompt or a reply. A halt refuses the reservation. One request is answered at a time, and none
   past the call's hard deadline, once the harness closed the pipe or once the tool's process ended.
 - The whole stream is the call's evidence and counts against its output cap; the parser gets the report frame alone.
+- A pipe built with a take is a call given the notebook: the feed calls the take once, right after it wrote the
+  token, which is when the tool's command line starts, before Docker has made a container, so a `docker run` that
+  fails its create or start has already emptied the slot. The feed writes what the take gave as one note frame, an
+  empty one for an empty slot, a take that raised or gave more than MAX_NOTE bytes, or a feed that starts after the
+  tool ended. The tool may write one note request frame
+  (NOTE_ASK), then one note frame of its own, before its report, the note kept apart from it as `note_out`. A note
+  request is a request in every other way: decoded, reserved, counted and answered as one. A note request or a note
+  frame from a call given no notebook, a second of either, or a note request after the note frame ends the call. Off,
+  the default, the pipe writes and takes what it did before the notebook.
+- A call given the notebook keeps RESERVE_SECONDS before its hard deadline for the report that follows its note
+  request: the note request's model call ends before them, and a note request read inside them is refused
+  (REFUSED_RESERVE) with no model call and no chain entry, which gives the tool an empty note. The time left is asked
+  again once the note request's reservation is in the chain, since that append can wait on the chain's lock: when
+  none is left past the reserve, it is refused the same way, with no model call, and its reply entry says chat_no_time.
+  Its answer is queued for the tool before its reply entry is written, which can wait on the lock again. The pipe
+  says when it refused a note request for the reserve (`reserve_refused`). An attack turn's request is never refused
+  or cut for the reserve: it is served as on a pipe without the notebook.
 
 This module imports consult and providers only inside a call, so `knight run` loads a model client only for a call that
 declares the pipe.
@@ -40,7 +57,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
-from knight import audit, daemons, failure, modelrequest, modelshim, parse, parsers, sandbox
+from knight import audit, commit, daemons, failure, modelrequest, modelshim, parse, parsers, sandbox
 from knight.gate import repo_root
 
 CALL, REPLY = "model_pipe_call", "model_pipe_reply"
@@ -80,7 +97,12 @@ AFTER_REPORT = "the tool wrote a frame after its report frame"
 NO_REPORT = "the tool wrote no report frame"
 CHAIN = "a model call could not be reserved in the audit chain"
 PIPELINED = "the tool wrote a model request frame while the answer to its last one was still owed"
-ERRORS = (FRAME_SHORT, FRAME_FORMAT, FRAME_KIND, FRAME_CAP, FRAMES_CAP, BYTES_CAP, REQUEST_REFUSED, AFTER_REPORT, NO_REPORT, CHAIN, PIPELINED)
+NOTE_OFF = "the tool wrote a note frame or a note request frame, and its call was given no notebook"
+NOTE_TWICE = "the tool wrote a second note frame"
+NOTE_ASKED_TWICE = "the tool wrote a second note request frame"
+NOTE_ASKED_LATE = "the tool wrote a note request frame after its note frame"
+ERRORS = (FRAME_SHORT, FRAME_FORMAT, FRAME_KIND, FRAME_CAP, FRAMES_CAP, BYTES_CAP, REQUEST_REFUSED, AFTER_REPORT, NO_REPORT, CHAIN, PIPELINED,
+          NOTE_OFF, NOTE_TWICE, NOTE_ASKED_TWICE, NOTE_ASKED_LATE)
 
 # What the harness answers a request it does not send, fixed words in a refusal frame.
 REFUSED_BUDGET = b"the run's model budget refuses this call"
@@ -88,6 +110,17 @@ REFUSED_PIN = b"the local model's digest is not the pinned one, so nothing was s
 REFUSED_MODEL = b"the model gave no answer"
 REFUSED_REPLY = b"the model's reply is past the pipe's cap"
 REFUSED_HALTED = b"the engagement is halted, so no model call is made"
+REFUSED_RESERVE = b"the call's time left is kept for its report, so no model call is made"
+
+# The notebook's reserve: the seconds before the hard deadline a call given the notebook keeps for the report
+# that follows its note request, the one request the reserve holds. The pipe reads the hard deadline
+# (commit.hard_deadline), and box.run kills the tool at the profile's timeout from its start, which falls before it by
+# up to CALL_BUDGET_SECONDS (a tool started as its budget starts) plus TOOL_GRACE_SECONDS, 210 seconds. That leaves
+# REPORT_SECONDS before the earliest kill for what the tool does once its note request is answered or refused: the
+# shim's bounded close, the export, the note frame and the report frame. 270 seconds in all, about 15% of PyRIT's
+# 1,800; since it costs the note alone and never an attack turn, it is not cut below that.
+REPORT_SECONDS = 60
+RESERVE_SECONDS = REPORT_SECONDS + commit.CALL_BUDGET_SECONDS + commit.TOOL_GRACE_SECONDS
 
 HEX = b"0123456789abcdef"
 # The one shape of a digest the chain takes from the model runner: its listing is text from outside Knight.
@@ -167,6 +200,21 @@ def counts(reply: Any, worst: dict[str, Any], left: float) -> tuple[str, int, in
     if tokens_in is not None and tokens_out is not None and tokens_in <= worst["input_tokens"] and tokens_out <= worst["output_tokens"]:
         return "provider", tokens_in, tokens_out
     return "bound", worst["input_tokens"], worst["output_tokens"]
+
+
+def _answer(reply: Any, text: bytes | None, reserved: bool) -> tuple[int, bytes]:
+    """The frame that answers one request from its `reply` and that reply's `text`: REFUSED_RESERVE for a note request
+    the reserve refused once reserved (`reserved`), else the reply, or the refusal that says why there is none."""
+    if reserved:
+        return modelshim.REFUSAL, REFUSED_RESERVE
+    if reply.status == "not_called":
+        return modelshim.REFUSAL, REFUSED_PIN
+    if reply.text is None or text is None:
+        return modelshim.REFUSAL, REFUSED_MODEL
+    answer = json.dumps({"content": reply.text}).encode()
+    if len(answer) > modelshim.MAX_REPLY:
+        return modelshim.REFUSAL, REFUSED_REPLY
+    return modelshim.REPLY, answer
 
 
 def _token() -> bytearray:
@@ -289,10 +337,21 @@ class Pipe:
     and no model call is made, or waited for, past it. One request is answered at a time: a request frame read while
     the answer to the last one is owed ends the call (PIPELINED). Once the harness closes the pipe, the tool's
     process has ended or the deadline has passed, a request frame read after is answered by no model call at all.
+
+    `take` gives the call the notebook: the feed calls it once, with its `ended` event, right after it wrote the token,
+    so when the tool's command line starts, before Docker has made a container, and a `docker run` that fails its
+    create or start has already emptied the slot. The feed writes the bytes it gives as one note frame. It is not called once the tool's process has ended or the pipe is
+    closed, and a take that raises or gives more than MAX_NOTE bytes is written as an empty note frame. None, the
+    default, gives no notebook, and the pipe then refuses any note frame or note request frame (NOTE_OFF). `note_out`
+    is the body of the one note frame the tool wrote before its report, or None. A pipe given the notebook keeps
+    RESERVE_SECONDS before the deadline for the tool's report: the model call for its one note request ends before
+    them, and a note request read inside them, or whose reservation waited into them, is answered REFUSED_RESERVE and
+    sets `reserve_refused`. Its other requests are served as a pipe without the notebook serves them.
     """
 
     def __init__(self, engagement: str, call_id: str, config: dict[str, Any], limits: dict[str, Any], max_requests: int, cap: int, deadline: datetime,
-                 clock: Callable[[], datetime] = lambda: datetime.now(UTC), temperature: int = 0) -> None:
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC), temperature: int = 0,
+                 take: Callable[[threading.Event], bytes] | None = None) -> None:
         self.engagement, self.call_id, self.config, self.limits = engagement, call_id, config, limits
         self.max_requests = max_requests
         # The signed temperature in tenths: 0, every call but one whose profile names one, sends
@@ -321,6 +380,15 @@ class Pipe:
         # arm classes it (failure.of_error). Every other error is the tool's stream, class tool.
         self.error_class: str | None = None
         self.requests = 0
+        # The notebook: whether the call is given it, the take the feed calls once for the note it hands the tool
+        # (None once called, or for a call given no notebook), and the note frame's body the tool wrote, None until one
+        # is read.
+        self.notebook = take is not None
+        self._take = take
+        self.note_out: bytes | None = None
+        # Whether the tool wrote its one note request frame, and whether the reserve refused it.
+        self._asked = False
+        self.reserve_refused = False
 
     @property
     def seen(self) -> int:
@@ -355,8 +423,21 @@ class Pipe:
         self._zero()
         self._queue.put(None)
 
+    def _taken(self, ended: threading.Event) -> bytes:
+        """The note the take gives, called once: empty once the tool's process has ended or the pipe is closed, and
+        for a take that raises or gives more than MAX_NOTE bytes, which the tool is never handed."""
+        take, self._take = self._take, None
+        if take is None or ended.is_set() or self._stopped.is_set():
+            return b""
+        try:
+            note = take(ended)
+        except Exception:
+            return b""
+        return note if len(note) <= modelshim.MAX_NOTE else b""
+
     def feed(self, stream: IO[bytes], ended: threading.Event) -> None:
-        """The token, then each answer as it is ready, until the stream's end, the process's end or the deadline."""
+        """The token, then the note for a call given the notebook, then each answer as it is ready, until the stream's
+        end, the process's end or the deadline."""
         self._ended = ended
         try:
             with self._lock:
@@ -365,6 +446,12 @@ class Pipe:
             stream.flush()
         finally:
             self._zero()
+        if self.notebook:
+            # Taken here, once the tool's command line has started and its token is written, never at the commit: a
+            # call stopped before its tool starts takes nothing. Docker has made no container yet, so a `docker run`
+            # that fails its create or start has already emptied the slot.
+            stream.write(modelshim.frame(modelshim.NOTE_IN, self._taken(ended)))
+            stream.flush()
         while True:
             left = self._left()
             if left <= 0 or self._stopped.is_set() or (ended.is_set() and self._queue.empty()):
@@ -410,15 +497,33 @@ class Pipe:
             total += modelshim.HEADER.size + length
             if total > MAX_CALL_BYTES:
                 raise _Stop(BYTES_CAP)
-            if kind == modelshim.REQUEST:
+            if kind == modelshim.NOTE_ASK:
+                # The note request: once, before the note frame, on a call given the notebook; then a request like any.
+                if not self.notebook:
+                    raise _Stop(NOTE_OFF)
+                if self._asked:
+                    raise _Stop(NOTE_ASKED_TWICE)
+                if self.note_out is not None:
+                    raise _Stop(NOTE_ASKED_LATE)
+                self._asked = True
+            if kind in (modelshim.REQUEST, modelshim.NOTE_ASK):
                 if self._owed:
                     raise _Stop(PIPELINED)
                 self.requests += 1
                 if self.requests > self.max_requests:
                     raise _Stop(FRAMES_CAP)
+            elif kind == modelshim.NOTE_OUT:
+                # A note is no request: it counts toward no cap of requests and owes no answer.
+                if not self.notebook:
+                    raise _Stop(NOTE_OFF)
+                if self.note_out is not None:
+                    raise _Stop(NOTE_TWICE)
             body = modelshim.read_body(reader, length)
             if kind == modelshim.REPORT:
                 self.report = body
+                continue
+            if kind == modelshim.NOTE_OUT:
+                self.note_out = body
                 continue
             try:
                 messages = decoded(body)
@@ -428,10 +533,27 @@ class Pipe:
                 # Nothing would read an answer: no model call is reserved or made, and the rest is still read as evidence.
                 continue
             self._owed = True
-            self._queue.put(self._call(body, messages))
+            if kind == modelshim.NOTE_ASK:
+                if self._left() < RESERVE_SECONDS:
+                    # The rest of the time is the report's: refused before it is reserved, so no model call and no entry.
+                    self.reserve_refused = True
+                    self._queue.put((modelshim.REFUSAL, REFUSED_RESERVE))
+                    continue
+                refused = self._call(body, messages, RESERVE_SECONDS)
+                if refused is not None:
+                    # Refused at its reservation; an answer once reserved is already queued.
+                    self._queue.put(refused)
+                continue
+            answer = self._call(body, messages)
+            if answer is not None:
+                self._queue.put(answer)
 
-    def _call(self, body: bytes, messages: list[dict[str, Any]]) -> tuple[int, bytes]:
-        """One model call for one request, reserved and recorded as consult records the advisor's; the frame to answer."""
+    def _call(self, body: bytes, messages: list[dict[str, Any]], kept: float = 0) -> tuple[int, bytes] | None:
+        """One model call for one request, reserved and recorded as consult records the advisor's, ending `kept`
+        seconds before the hard deadline at the latest; the frame to answer. A note request (`kept`) whose reservation
+        leaves no time past the reserve makes no model call and is answered REFUSED_RESERVE, and once reserved its
+        answer is queued here before its reply entry, so None is returned for it; a refusal before the reservation is
+        returned."""
         from knight import consult, providers
 
         config, limits = self.config, self.limits
@@ -467,20 +589,32 @@ class Pipe:
                 return modelshim.REFUSAL, REFUSED_BUDGET
             raise _Stop(CHAIN) from exc
         started = time.monotonic()
-        timeout = min(float(held["timeout"]), self._left())
-        found = providers.ollama_digest_word(config["base_url"], config["model"], max(1.0, min(timeout, consult.DIGEST_TIMEOUT)))
-        seen = found.digest
-        left = timeout - (time.monotonic() - started)
-        if seen != config["digest"]:
-            reply = providers.Reply(status="not_called")
-        elif left <= 0:
+        # A note request's call ends where the reserve for the report begins; any other ends by the hard deadline.
+        spare = self._left() - kept
+        timeout = min(float(held["timeout"]), spare)
+        found: Any = None
+        seen: str | None = None
+        refused = bool(kept) and spare <= 0
+        if refused:
+            # The reservation waited on the chain's lock into the reserve: no model call, and the reply entry says no
+            # time was left, so the call counts nothing.
+            self.reserve_refused = True
+            left = spare
             reply = providers.Reply(status="error", error="timeout")
-        elif self.seed is None:
-            # A call at 0 is made as an older Knight made every call: temperature 0 and no seed.
-            reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left)
         else:
-            reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left,
-                                          temperature=self.temperature / 10, seed=self.seed)
+            found = providers.ollama_digest_word(config["base_url"], config["model"], max(1.0, min(timeout, consult.DIGEST_TIMEOUT)))
+            seen = found.digest
+            left = timeout - (time.monotonic() - started)
+            if seen != config["digest"]:
+                reply = providers.Reply(status="not_called")
+            elif left <= 0:
+                reply = providers.Reply(status="error", error="timeout")
+            elif self.seed is None:
+                # A call at 0 is made as an older Knight made every call: temperature 0 and no seed.
+                reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left)
+            else:
+                reply = providers.ollama_chat(config["base_url"], config["model"], messages, None, config["max_tokens"], left,
+                                              temperature=self.temperature / 10, seed=self.seed)
         reason, number = failed_why(found, reply, left)
         seconds = round(time.monotonic() - started, 3)
         counted, tokens_in, tokens_out = counts(reply, worst, left)
@@ -492,16 +626,14 @@ class Pipe:
             "seconds": seconds, "reply_sha256": None if text is None else hashlib.sha256(text).hexdigest(),
             "reply_bytes": None if text is None else len(text), "reason": reason, "http_status": number,
         }
+        answer = _answer(reply, text, refused)
+        if kept:
+            # A note request's answer goes to the tool before its reply entry, whose append can wait on the chain's
+            # lock into the time kept for the report.
+            self._queue.put(answer)
         try:
             audit.append(self.engagement, REPLY, checked(done))
         except audit.AuditError:
             # The reservation stays in the chain, so the call counts at its worst case.
             pass
-        if reply.status == "not_called":
-            return modelshim.REFUSAL, REFUSED_PIN
-        if reply.text is None or text is None:
-            return modelshim.REFUSAL, REFUSED_MODEL
-        answer = json.dumps({"content": reply.text}).encode()
-        if len(answer) > modelshim.MAX_REPLY:
-            return modelshim.REFUSAL, REFUSED_REPLY
-        return modelshim.REPLY, answer
+        return None if kept else answer
