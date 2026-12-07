@@ -116,8 +116,8 @@ def own_addresses() -> frozenset[ipaddress.IPv4Address]:
 
     In this process and with no command, since the relay's profile starts no process (authorize.host_networks runs
     ifconfig or ip). getifaddrs reads the kernel's interface list (sysctl on macOS, netlink on Linux) and allocates
-    the list itself; this reads each entry's address family (one byte after the length byte on macOS and the other
-    BSDs, a native short on Linux) and, for IPv4, the four address bytes that follow the port. A failed read is a
+    the list itself; this reads each entry's address family (on macOS one byte after a length byte, on Linux a native
+    short) and, for IPv4, the four address bytes that follow the port. A failed read is a
     RelayError, so approved() refuses rather than passing an address it could not judge.
     """
     libc = ctypes.CDLL(None, use_errno=True)
