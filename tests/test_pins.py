@@ -423,7 +423,7 @@ def test_a_comment_line_ends_a_continuation_in_a_requirements_file_as_pip_reads_
 def test_every_pip_install_in_the_real_repository_is_hashed():
     installs = pins.pip_installs(REPO)
     assert [(i.file, i.problem) for i in installs if i.problem] == []
-    # ci.yml's policy, lab, lab-2 and lab-3 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
+    # ci.yml's policy, lab, lab-2, lab-3 and lab-4 jobs, the Semgrep environment, repo-checks and workflow-audit, and in each of the
     # five unit test shards the dev requirements and a Semgrep environment; the freshness workflow's two (its scripts and,
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the crawler; the dev requirements in each of the milestone Windows workflow's
@@ -434,8 +434,9 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "agent-scan/Dockerfile",
                                                   "crawler/Dockerfile", "garak/Dockerfile", "pyrit/Dockerfile"]
-    # Twenty-seven: the fourth unit shard brought two, and PyRIT two.
-    assert len(installs) == 29
+    # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
+    # the fourth lab job, lab-4, brought one.
+    assert len(installs) == 30
 
 
 def apk(root, rel, text):

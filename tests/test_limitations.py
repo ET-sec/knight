@@ -2085,13 +2085,13 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
     gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
     for phrase in ("`unit-1`, `unit-2`, `unit-3`, `unit-4` and `unit-5`", "skip on a pull request", "only when every shard was skipped",
                    "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
-                   "next daily run", "`lab`, `lab-2`, `lab-3`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
+                   "next daily run", "`lab`, `lab-2`, `lab-3`, `lab-4`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
         assert phrase in effect, phrase
     assert closed.startswith("The debut") and "run on pull requests again" in closed
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     for shard in ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5"):
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
-    for job in ("lab", "lab-2", "lab-3", "repo-checks", "secrets", "workflow-audit", "policy"):
+    for job in ("lab", "lab-2", "lab-3", "lab-4", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
 
 
@@ -2127,7 +2127,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2` and `lab-3`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3` and `lab-4`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
@@ -6875,7 +6875,7 @@ def test_the_k_of_n_row_and_the_ai_page_name_the_pyrit_exit_test_in_lab_3() -> N
     # step whose env sets KNIGHT_LAB_TESTS to "1".
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
-                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3")}
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3", "lab-4")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_canary_exit.py" in mods] == ["lab-3"], live
     assert [name for name, mods in live.items() if "tests/live/test_m5_exit.py" in mods] == ["lab-2"], live
     gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
@@ -7011,11 +7011,12 @@ def test_how_knight_decides_says_pyrit_model_calls_go_through_the_relay_outside_
 def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_in_process_only() -> None:
     """The two weaknesses of the harmful-content profile are each found live by one scan in
     the lab-3 job, and their ten sessions are proven in process against the fake backend; the ten live sessions wait
-    for a fourth lab job, which is not built. The row gives no hour or day figure."""
+    for a lab job that runs them, which is not built (the fourth lab job, lab-4, runs other modules).
+    The row gives no hour or day figure."""
     exit_test = ROOT / "tests" / "live" / "test_m5_harmful_exit.py"
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
-                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3")}
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3", "lab-4")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_harmful_exit.py" in mods] == ["lab-3"], live
     gap, effect, closed = _row_with(_gap_rows(), "The jailbreak and system prompt leak are verified ten of ten in process only")
     assert gap == "The jailbreak and system prompt leak are verified ten of ten in process only"
@@ -7029,7 +7030,7 @@ def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_i
                    "no live run yet shows either weakness verified 10 of 10", "It has passed in CI."):
         assert phrase in effect, f"the harmful-content row does not say {phrase!r}"
     _cited(effect, exit_test, ("test_each_new_weakness_is_found_and_verified_ten_of_ten_with_its_own_marker_in_process",))
-    assert "fourth lab job" in closed and "not built" in closed
+    assert "A lab job that runs the ten live sessions" in closed and "not built" in closed and "`lab-4`" in closed
     assert not re.search(r"(?i)\b\d+(\.\d+)? ?(hours?|days?|h|d)\b", " ".join((gap, effect, closed)))
     # The prompt cap the row names is the one the exit tests use.
     assert "\nCAP = 16\n" in (ROOT / "tests" / "live" / "test_m5_exit.py").read_text(encoding="utf-8")

@@ -20,7 +20,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 FIXTURES = REPO / "tests/fixtures/workflow_guard"
 HEAD = "4f6c0a1d2e3b4c5d6e7f8091a2b3c4d5e6f70812"
-REQUIRED = {"lab", "lab-2", "lab-3", "policy", "repo-checks", "secrets", "workflow-audit", "workflow-guard"}
+REQUIRED = {"lab", "lab-2", "lab-3", "lab-4", "policy", "repo-checks", "secrets", "workflow-audit", "workflow-guard"}
 GUARD_RUN = 5002
 T0 = datetime(2026, 11, 5, 9, 0, tzinfo=UTC).timestamp()
 

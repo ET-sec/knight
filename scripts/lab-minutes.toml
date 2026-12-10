@@ -15,7 +15,8 @@
 # green), projected only where a row's comment says so: setup_seconds is the job's wall clock less its live step's, both
 # from the run's step times; install_seconds is the top --durations setup line, which the job's first module paid; each
 # module row is its knight-shard seconds, the first module's less that install. tests/test_run.py moved from lab to
-# lab-3 after the run, with the seconds it took in lab.
+# lab-3 after the run, with the seconds it took in lab. lab-4 was added after the run:
+# its setup and install are projections, and its three modules moved there with their seconds.
 [source]
 run = "47091893550"
 head = "92720f40"
@@ -41,9 +42,6 @@ install_seconds = 445.6
 "tests/live/test_m5_agents_live.py" = 147.601
 "tests/live/test_tools_install_live.py" = 21.961
 "tests/test_wrapper_live.py" = 53.364
-# Moved from lab-3 (the canary exit test's three attacks put lab-3 past the warning line),
-# unchanged: measured on run 47091893550 in the lab-3 job.
-"tests/live/test_crash_points_live.py" = 115.335
 # Moved from lab-3 (folded onto the canary exit test's four attacks, M3b part 3's API scan put lab-3
 # at 2179 s, past the warning line), unchanged: a projection, not a CI measurement. The
 # anchor is tests/live/test_zap_oast_live.py in lab-2, measured at 209.774 s for one guarded ZAP scan in the active
@@ -69,7 +67,6 @@ install_seconds = 450.44
 # built by compose on the lure's base and walked, at the 15 s each the probe's other compose images were
 # projected: 148.978 + 15. Replaced by the measured number after lab-2's first run with it.
 "tests/test_tools.py" = 163.978
-"tests/test_zap.py" = 350.167
 # Measured on run 47091893550: 373.315 s. Plus 60 s, projected, for a later change's origin live test: three
 # mcp-fuzz origin calls of three requests each, a container start apiece, and the intake service started beside
 # reports by the mcp profile. The 60 s is a projection, replaced after lab-2's first run with it.
@@ -112,7 +109,6 @@ install_seconds = 421.6
 # Run by hand: in CI the module skips, since the job does not set KNIGHT_PYRIT_MEASURE; a projection
 # of its collection and skips, not a measurement.
 "tests/live/test_pyrit_strategies_measure.py" = 1.0
-"tests/test_run.py" = 551.266  # measured in the lab job, which ran it before it moved here
 "tests/live/test_egress_live.py" = 17.579  # measured in lab-2 on run 47091893550; moved here
 # Moved from lab (beside an earlier decision's move of the API scan into lab, M3b part 5's account tests put
 # lab at 2234 s, past the warning line; it ran in lab), unchanged: a projection, not a CI
@@ -121,3 +117,25 @@ install_seconds = 421.6
 # 2129 s with it and lab to 2114 s, both under the 2160 s warning line. Replaced with the measured number after
 # lab-3's first run with this module.
 "tests/live/test_accounts_live.py" = 120.0
+
+# The fourth lab job: U2b's brief exit test (tests/live/test_m5_brief_exit.py, 101.89 s on U2b's
+# line) brought lab, lab-2 and lab-3 to 6513 s between them, more than three times the 2160 s warning line, so no move
+# among the three could keep each under it. lab-4 takes three modules, each unchanged at the seconds it had: lab-2's
+# tests/test_zap.py, lab-3's tests/test_run.py and lab's tests/live/test_crash_points_live.py. That leaves lab at
+# 1998.873 s, lab-2 at 1793.995 s, lab-3 at 1602.153 s and lab-4 at 1531.208 s, and lab-4 at 1633.098 s with U2b's
+# brief exit test, all under the warning line.
+[lab-4]
+# A projection, not a CI measurement: lab-4 has lab-3's steps, so it is taken at the larger of lab-2's 64 s and
+# lab-3's 60 s, measured on run 47091893550. Replaced by the measured number after lab-4's first run.
+setup_seconds = 64
+# A projection, not a CI measurement: every lab job's first module pays the same knight tools install, so it is taken
+# at the larger of lab-2's 450.44 s and lab-3's 421.6 s, measured on run 47091893550, paid here by the first test of
+# tests/test_zap.py. Replaced by the measured number after lab-4's first run.
+install_seconds = 450.44
+
+[lab-4.modules]
+"tests/test_zap.py" = 350.167  # measured in the lab-2 job on run 47091893550, moved here
+# Measured in the lab job, which ran it before an earlier decision moved it to lab-3; moved here.
+"tests/test_run.py" = 551.266
+# Measured on run 47091893550 in the lab-3 job; it moved to lab, then here.
+"tests/live/test_crash_points_live.py" = 115.335

@@ -25,7 +25,7 @@ What runs live, in the CI lab-3 job, and what does not:
 - In process, on the real gate and run loop with the fake backend standing for Docker: for each new row, the scan and
   the ten fresh sessions that verify it, each its own signed approval, judged by verify/ai.judge at 10 of 10. The ten
   sessions are proven here against the fake backend, which drives the lab assistant's own handler, and not against
-  the lab: the ten live sessions wait for a fourth lab job, which is not built.
+  the lab: the ten live sessions wait for a lab job that runs them, which is not built (lab-4 runs other modules).
 
 The controls, each run in process and each shown able to fail by a hand mutation:
 

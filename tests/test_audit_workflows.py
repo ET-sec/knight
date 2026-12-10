@@ -312,7 +312,8 @@ def test_a_live_module_the_lab_job_drops_is_reported(pr):
 def test_the_live_markers_come_from_the_repo_root_given(pr, root):
     (root / "tests/test_zap.py").write_text("def test_nothing_live():\n    pass\n")
     gitrepo.stage(root, "tests/test_zap.py")
-    assert (f"{CI}: the lab-2 job's live test step names tests/test_zap.py, which is not a tracked test module with a"
+    # tests/test_zap.py runs in lab-4.
+    assert (f"{CI}: the lab-4 job's live test step names tests/test_zap.py, which is not a tracked test module with a"
             " KNIGHT_LAB_TESTS marker") in pr(repo_root=root)
 
 
