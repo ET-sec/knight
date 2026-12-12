@@ -1,0 +1,64 @@
+# The browser API mapper's profile for the web lane: the
+# API requests an application's own pages try, in a browser with a fixed fake
+# sign-in, none of them sent. Field reference: docs/tools/web.md.
+#
+# Built by Knight from browser/, Playwright's image, the one extra
+# folder an in_house tool may name (scripts/check_repo.py
+# IN_HOUSE_EXTRA_BUILDS). It runs browser/apimap.py, which
+# loads browse.py beside it for the same walls: Chromium's own sandbox on by
+# name, the one-origin launch switches and dead proxy rule, the target
+# tripwire, the request cap and the watchdog, in a fresh context. The catalog
+# marks the profile as a browser (browser_profiles), so the gate runs it only
+# on knight-net, in the web lane, under seccomp/browser.json and runc.
+#
+# The pages are the harness's own and the profile has no input for them: the
+# same-origin page paths of every finished scrapling fetch of this engagement
+# that the audit chain vouches for, for this target, port and scheme, each
+# once, sorted, at most 16 (run.api_map_pages), passed as one JSON array. A
+# call that brings a path of its own is refused as an unknown input, and with
+# no such crawl the call is refused before anything starts.
+#
+# The mapper plants a fixed fake token, constants of apimap.py, lets through
+# only a same-origin GET of a page, script, style, image or font load with no
+# credential and no part of the token, clearing the cookie jar first, and
+# answers every other request itself with one fixed empty success. Each
+# request it answered becomes a typed candidate (api_map_v1, via browser).
+#
+# It runs only behind the recording relay's read-only mode, which refuses a
+# credential, a body or any method but GET before it dials (proxy/relay.py,
+# its markers from apimap.markers). The relay is not yet wired into a call, so
+# the run loop refuses every call to this profile (run.API_MAP_NO_RELAY).
+id: api-map.browser
+tool: api-map
+lane: web
+catalog_profile: browser
+class: scan
+build: browser
+binary: /opt/knight/apimap.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1594, T1592]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: browser
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+argv_by_profile:
+  http: [api-map, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --timeout, "{timeout_seconds}", --pages, "{api_map.pages}"]
+  https: [api-map, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --timeout, "{timeout_seconds}", --pages, "{api_map.pages}"]
+forbidden_flags: [no-sandbox, disable-setuid-sandbox]
+capabilities: []
+timeout_seconds: 600
+# What `knight plan --estimate` counts (decision 0017): each listed page loads and asks for its files from the one
+# origin, at least one, and at most 512 requests a job, the mapper's cap; the list is no input, so the floor is written.
+estimate:
+  requests_at_least: {http: 1, https: 1}
+  more_when: each listed page loads and asks for the files it names from the one origin, at most 512 requests in one job
+memory: 2g
+pids: 512
+tmp_mb: 256
+parser: api_map_v1
+evidence: [stdout_jsonl, stderr_summary]

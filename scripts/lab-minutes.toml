@@ -154,6 +154,12 @@ install_seconds = 421.6
 # lab-3 records 60 + 421.6 + 1421.953 = 1903.553 s. Replaced with the measured number after lab-3's
 # first run with this module.
 "tests/live/test_websocket_live.py" = 120.0
+# PROJECTED: the browser API mapper's one live image test, the mapper run in
+# the browser image with no network on two pages of a stand-in origin inside the container. Part 7's two live sandbox
+# tests take 90 s for three image starts and a page each; this one starts the image once and loads two pages with their
+# subresources, about 30 s, plus 10 percent and the image check, 45 s. The browser build is in install_seconds already.
+# Replaced by the measured number after the first lab-3 run.
+"tests/test_api_map_browser.py" = 45.0
 
 # The fourth lab job: U2b's brief exit test (tests/live/test_m5_brief_exit.py, 101.89 s on U2b's
 # line) brought lab, lab-2 and lab-3 to 6513 s between them, more than three times the 2160 s warning line, so no move

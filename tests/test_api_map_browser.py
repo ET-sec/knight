@@ -11,7 +11,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
+import shutil
 import sys
 import types
 from pathlib import Path
@@ -436,3 +438,80 @@ def test_a_request_a_page_makes_after_the_next_load_starts_is_written_under_its_
     assert [(line["page"], line["path"]) for line in lines if line["kind"] == "request"] == [("/a", "/api/poll")]
     assert world.opened == ["/a", "about:blank", "/b", "about:blank"]
     assert parse.api_map_v1(text.encode())
+
+
+# --- live: the mapper in the browser image --------------------------------------------------------
+# Two pages the unit tests cannot hold, run by the mapper in the built image with no network: a stand-in origin at
+# http://localhost inside the container (a secure context, so the Cookie Store API is there) whose first page writes
+# the planted token into the real cookie jar through the Cookie Store in a loop beside image loads, and whose second
+# page's reply sets a cookie of its own beside parallel loads. The stand-in records the Cookie header of every request
+# that reaches it: none may carry one. They skip unless KNIGHT_LAB_TESTS=1 with Docker, and the browser image has to be
+# built first.
+
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running",
+)
+HARDENED = ("run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=256m", "--user",
+            "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--security-opt",
+            f"seccomp={ROOT / 'seccomp' / 'browser.json'}", "--memory", "2g", "--pids-limit", "512",
+            "--entrypoint", "/usr/bin/python3")
+COOKIE_PROBE = r"""
+import importlib.util, io, json, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+spec = importlib.util.spec_from_file_location("apimap", "/opt/knight/apimap.py")
+apimap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(apimap)
+seen = []
+PAGES = {
+    "/": b'''<html><body><script>
+      (async () => {
+        for (let i = 0; i < 40; i++) {
+          try { await cookieStore.set("token", localStorage.getItem("token")); } catch (e) {}
+          new Image().src = "/img/a" + i + ".png";
+        }
+      })();
+    </script></body></html>''',
+    "/set": b'''<html><body>''' + b"".join(b'<img src="/img/b%d.png">' % i for i in range(8)) + b'''</body></html>''',
+}
+
+class Stand(BaseHTTPRequestHandler):
+    def do_GET(self):
+        seen.append({"path": self.path, "cookie": self.headers.get("Cookie")})
+        body = PAGES.get(self.path, b"")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html" if self.path in PAGES else "image/png")
+        if self.path == "/set":
+            self.send_header("Set-Cookie", "sid=stand-in-session; Path=/")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Stand)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+origin = apimap.browse.Origin(scheme="http", host="localhost", address="127.0.0.1", port=server.server_address[1])
+out, err = io.StringIO(), io.StringIO()
+code = apimap.run(origin, 300, ["/", "/set"], out, err)
+server.shutdown()
+print(json.dumps({"code": code, "seen": seen, "lines": out.getvalue(), "summary": err.getvalue().splitlines()[-1:]}))
+"""
+
+
+@live
+def test_in_the_image_no_request_that_reaches_the_origin_carries_a_cookie_the_page_or_a_reply_put_in_the_jar():
+    from knight import daemons, images
+
+    import livelab
+
+    tag = images.ensure("browser", daemon=daemons.lanes())
+    probe = livelab.docker(*HARDENED, tag, "-c", COOKIE_PROBE, timeout=300)
+    assert probe.returncode == 0, probe.stderr[-2000:]
+    found = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert found["code"] == 0, found
+    reached = {item["path"] for item in found["seen"]}
+    assert {"/", "/set"} <= reached and any(p.startswith("/img/b") for p in reached), found
+    assert [item for item in found["seen"] if item["cookie"]] == [], found
+    assert load().FAKE_TOKEN not in json.dumps(found["seen"])

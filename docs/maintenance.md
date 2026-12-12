@@ -149,7 +149,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 833 | count of policy_tests |
+| `policy_tests` | 835 | count of policy_tests |
 | `required_checks` | nine | count of required_ci_jobs |
 | `catalog_tools` | 50 | count of catalog_tools |
 | `catalog_current` | 25 | count of catalog_status:current |
@@ -158,7 +158,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 13 | count of catalog_origin:in_house |
 | `trust_root_tools` | 11 | count of trust_root_tools |
-| `tool_profiles` | 41 | count of profiles |
+| `tool_profiles` | 42 | count of profiles |
 <!-- facts:index:end -->
 
 ## Re-recording the goldens
@@ -232,7 +232,7 @@ If the answers hold, update `last_reviewed`. If not, mark it `deprecated` with a
 
 ## Swapping or adding a tool
 
-1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, `profiles` when the tool has modes with different risk, `single_port` for the profiles that reach one port of the target, and `endpoint_bound: true` for an ai lane tool that sends to a model endpoint the signed scope lists under `ai_endpoints`. A new tool enters as `status: proposed`, which the gate refuses. `current` means the gate may allow the tool; `knight run` also needs a profile file in each of its lanes (step 2), and the repo checker fails a current or deprecated tool without one. Today 41<!--fact:tool_profiles--> profile files exist, for nmap, naabu, the Scrapling fetch crawl, the ZAP baseline, active and api scans, the replay request, active, send and race, the Playwright browse job, the garak fixed-probes scan and harmful-content run, the canary-plant plant and remove, the mcp-scan inspect scan, the mcp-fuzz definitions, authorization, protocol, audience and origin runs, the mcp-call call and call_token, the PyRIT red_teaming, crescendo, pair and suggest attacks, the crtsh, rdap, mail_posture, censys and shodan lookups, the agent-probe fingerprint, the confirm bearer attempt, which the gate refuses while the confirm tool is proposed and the run loop refuses before the gate while its profile names no credential delivery, the smugglex scan, the Web Cache Vulnerability Scanner scan, the proposed signin account, swap, seed and upgrade, and the proposed api-map static. The five<!--fact:catalog_grandfathered--> current tools with none carry a `grandfathered` milestone, `knight run` refuses them, and no tool may join that list.
+1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, `profiles` when the tool has modes with different risk, `single_port` for the profiles that reach one port of the target, and `endpoint_bound: true` for an ai lane tool that sends to a model endpoint the signed scope lists under `ai_endpoints`. A new tool enters as `status: proposed`, which the gate refuses. `current` means the gate may allow the tool; `knight run` also needs a profile file in each of its lanes (step 2), and the repo checker fails a current or deprecated tool without one. Today 42<!--fact:tool_profiles--> profile files exist, for nmap, naabu, the Scrapling fetch crawl, the ZAP baseline, active and api scans, the replay request, active, send and race, the Playwright browse job, the garak fixed-probes scan and harmful-content run, the canary-plant plant and remove, the mcp-scan inspect scan, the mcp-fuzz definitions, authorization, protocol, audience and origin runs, the mcp-call call and call_token, the PyRIT red_teaming, crescendo, pair and suggest attacks, the crtsh, rdap, mail_posture, censys and shodan lookups, the agent-probe fingerprint, the confirm bearer attempt, which the gate refuses while the confirm tool is proposed and the run loop refuses before the gate while its profile names no credential delivery, the smugglex scan, the Web Cache Vulnerability Scanner scan, the proposed signin account, swap, seed and upgrade, and the proposed api-map static and browser. The five<!--fact:catalog_grandfathered--> current tools with none carry a `grandfathered` milestone, `knight run` refuses them, and no tool may join that list.
 2. Add a tool profile: the fixed argument templates, the parser that turns output into typed fields, and the evidence schema. The model never writes arguments, so the profile defines everything the tool can be asked to do. A tool with catalog `profiles` has one profile file per catalog profile, and each file names the catalog profile it serves. "Attaching a tool" below walks through every file with a worked example.
 3. Add policy tests that prove the tool runs only in its lanes and that every exploit or capture class profile needs an approval. The coverage floor fails the build if a new gate rule has no test.
 4. Add a lab fixture that the tool must find, so the golden run covers it.

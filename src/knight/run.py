@@ -261,7 +261,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -285,7 +285,7 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts")
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts", "api_map_pages")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -329,9 +329,9 @@ WRAPPER_KILLS = {
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
 NO_READER = ("a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader that "
              "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
-# The same refusal for an API map call, whose script list comes from the engagement's sealed crawl records
-# (api_map_scripts). knight verify runs no such call, so these words name knight run alone.
-NO_MAP_READER = ("an API map call reads its script list from the engagement's sealed evidence, and this run was given no "
+# The same refusal for an API map call, whose script or page list comes from the engagement's sealed crawl records
+# (api_map_scripts, api_map_pages). knight verify runs no such call, so these words name knight run alone.
+NO_MAP_READER = ("an API map call reads its script or page list from the engagement's sealed evidence, and this run was given no "
                  "reader that holds {engagement}'s key; run it from knight run, which unlocks the key once before the first call")
 # Why a call to a profile that uses the ai slots is refused when the signed scope gives it no one endpoint entry.
 NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope lists for the call's target, and the scope's "
@@ -2163,9 +2163,22 @@ def maps_scripts(prof: profile.Profile) -> bool:
     return any(slot in template for template in prof.data["argv_by_profile"].values())
 
 
+def maps_pages(prof: profile.Profile) -> bool:
+    """Whether the profile's command line names {api_map.pages} (profile.API_MAP_PAGES_SLOT), so a call to it reads its
+    page list from crawl records in the engagement's sealed evidence (api_map_pages)."""
+    slot = "{" + profile.API_MAP_PAGES_SLOT + "}"
+    return any(slot in template for template in prof.data["argv_by_profile"].values())
+
+
+def maps_origin(prof: profile.Profile) -> bool:
+    """Whether a call to the profile reads a script or page list from the engagement's sealed crawl records, and so
+    needs the reader the run's command unlocked (maps_scripts, maps_pages)."""
+    return maps_scripts(prof) or maps_pages(prof)
+
+
 def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
-    """The engagement's reader, unlocked now, when any of `calls` replays a finding or maps an origin's scripts
-    (maps_scripts); None when none does.
+    """The engagement's reader, unlocked now, when any of `calls` replays a finding or maps an origin's scripts or
+    pages (maps_origin); None when none does.
 
     The run loop never asks for a passphrase (decision 0022), so the command that runs such calls unwraps the root
     here, once, before its first call, and hands the reader to every call. A call whose profile does not load is left
@@ -2176,7 +2189,7 @@ def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reade
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
         except (KeyError, TypeError, profile.ProfileError):
             continue
-        if replays(prof) or maps_scripts(prof):
+        if replays(prof) or maps_origin(prof):
             return records.open(engagement).unlock()
     return None
 
@@ -3832,6 +3845,10 @@ def api_slots(definition_id: Any, target: Any, port: Any, verified_scope: dict[s
 # character, so a scrubbed path (`{loot:kind}`) is never listed. api-map/map.py holds its --scripts to the same shape.
 _API_MAP_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2})"
 API_MAP_SCRIPT = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}+(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
+# A page path the browser API mapper may be handed: the script path's characters, with the root and
+# a path that ends in a slash allowed, since a page is often one. browser/apimap.py holds its --pages to printable
+# paths of one leading slash, at most parse.MAX_FIELD characters.
+API_MAP_PAGE = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}*(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
 # The origin a page's script source is resolved against: a name no script can name, so one that leaves it is dropped.
 _API_MAP_BASE = "http://origin.invalid"
 NO_API_MAP_SCRIPTS = ("this profile reads the script paths of the call's origin from crawl records the engagement's audit chain "
@@ -3855,26 +3872,28 @@ def _api_map_script(page_path: Any, script: Any) -> str | None:
     return path if len(path) <= parse.MAX_FIELD and API_MAP_SCRIPT.fullmatch(path) else None
 
 
-def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
-    """The script paths the static API mapper is handed for `call`, and how many were found: every same-origin script
-    path of every finished scrapling fetch of the call's engagement that the audit chain vouches for, for the call's
-    target, egress `port` and `scheme`, each once, sorted, at most parse.MAX_API_SCRIPTS (the first of the sorted
-    list). The count is of the paths before that cap, so a count above the list's length says the cap cut it.
+NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from crawl records the engagement's audit chain "
+                    "vouches for, and no finished scrapling fetch of this target, port and scheme lists one; run the crawl first")
+# Why every browser API map call is refused today: the browser mapper runs only behind the relay's
+# read-only mode, the second wall, and no call runs behind the relay until it is wired into one.
+API_MAP_NO_RELAY = ("the browser API mapper runs only behind the recording relay's read-only mode, which refuses a "
+                    "credential, a body or any method but GET before it dials, and the relay is not yet wired into a call; "
+                    "nothing of this call was started")
 
-    The records are read through `reader`, the engagement's reader the run's command unlocked (replay_reader), as a
-    replay's finding is: the run loop never unwraps the root. With none, as on a dry run, this opens the engagement's
-    own, which asks custody for the key as the dry run of a replay does. A reader of another engagement is refused.
 
-    Only records the chain names are read, and a crawl is matched on its chain entry (lane, tool, profile, target,
-    done) before its record is opened, so a file planted in a run folder is never listed and a damaged record of
-    another tool never stops this. A matched record must still find its stored evidence, as the graph requires. No
-    path comes from the call: the profile has no input for one. A record the chain names that cannot be read as it was
-    written raises ProfileError, which refuses the call.
-    """
+def _api_map_page(path: Any) -> str | None:
+    """A crawl record's page path as the browser API mapper may be handed it, or None."""
+    if not isinstance(path, str) or len(path) > parse.MAX_FIELD or not API_MAP_PAGE.fullmatch(path):
+        return None
+    return path
+
+
+def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None) -> Iterator[dict[str, Any]]:
+    """The page entries of every finished scrapling fetch of `call`'s engagement that the audit chain vouches for, for
+    the call's target, egress `port` and `scheme`, read through `reader` as api_map_scripts says."""
     engagement = call.get("engagement")
-    found: set[str] = set()
     if reader is not None and reader.engagement != engagement:
-        raise profile.ProfileError("the reader given for the script list is for another engagement than the call's")
+        raise profile.ProfileError("the reader given for the script or page list is for another engagement than the call's")
     try:
         reader = reader or records.open(engagement)
         _, entries = records.counted(engagement)
@@ -3892,11 +3911,40 @@ def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: record
             if (inputs.get("scheme") or "http") != scheme:
                 continue
             reader.evidence_digest(body, data["record"])
-            for page in body.get("pages") or []:
-                if isinstance(page, dict) and isinstance(page.get("scripts"), list):
-                    found.update(p for p in (_api_map_script(page.get("path"), s) for s in page["scripts"]) if p is not None)
+            yield from (page for page in body.get("pages") or [] if isinstance(page, dict))
     except records.RecordError as exc:
-        raise profile.ProfileError(f"the crawl records the script list is read from cannot be vouched for: {exc}") from exc
+        raise profile.ProfileError(f"the crawl records the list is read from cannot be vouched for: {exc}") from exc
+
+
+def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
+    """The page paths the browser API mapper is handed for `call`, and how many were found: the path of every page of
+    every vouched crawl (_vouched_crawl_pages) that the mapper may take (_api_map_page), each once, sorted, at most
+    parse.MAX_API_PAGES (the first of the sorted list). No path comes from the call: the profile has no input for one."""
+    found = {path for path in (_api_map_page(page.get("path")) for page in _vouched_crawl_pages(call, scheme, port, reader))
+             if path is not None}
+    return sorted(found)[:parse.MAX_API_PAGES], len(found)
+
+
+def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
+    """The script paths the static API mapper is handed for `call`, and how many were found: every same-origin script
+    path of every finished scrapling fetch of the call's engagement that the audit chain vouches for, for the call's
+    target, egress `port` and `scheme`, each once, sorted, at most parse.MAX_API_SCRIPTS (the first of the sorted
+    list). The count is of the paths before that cap, so a count above the list's length says the cap cut it.
+
+    The records are read through `reader`, the engagement's reader the run's command unlocked (replay_reader), as a
+    replay's finding is: the run loop never unwraps the root. With none, as on a dry run, this opens the engagement's
+    own, which asks custody for the key as the dry run of a replay does. A reader of another engagement is refused.
+
+    Only records the chain names are read, and a crawl is matched on its chain entry (lane, tool, profile, target,
+    done) before its record is opened, so a file planted in a run folder is never listed and a damaged record of
+    another tool never stops this. A matched record must still find its stored evidence, as the graph requires. No
+    path comes from the call: the profile has no input for one. A record the chain names that cannot be read as it was
+    written raises ProfileError, which refuses the call.
+    """
+    found: set[str] = set()
+    for page in _vouched_crawl_pages(call, scheme, port, reader):
+        if isinstance(page.get("scripts"), list):
+            found.update(p for p in (_api_map_script(page.get("path"), s) for s in page["scripts"]) if p is not None)
     return sorted(found)[:parse.MAX_API_SCRIPTS], len(found)
 
 
@@ -3909,7 +3957,21 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
 
     `noted` gains `api_map`, which every record of the call written after this holds beside the call: `found`, how many
     script paths the crawl records named, and `cut`, whether the cap left some of them off the list. The two are no
-    fields of the call, so the gate's input and the argument hash are as they were."""
+    fields of the call, so the gate's input and the argument hash are as they were.
+
+    A profile whose command line names {api_map.pages} (maps_pages), the browser API mapper, gets its page list the
+    same way (api_map_pages, the harness-only field api_map_pages, NO_API_MAP_PAGES when empty), and is then refused in
+    fixed words (API_MAP_NO_RELAY), since it runs only behind the relay and no call runs behind it yet.
+    Its slot, a JSON array, is filled once the relay is wired."""
+    if maps_pages(prof):
+        # The browser mapper's page list, built and noted as the script list is; then the call is refused, since no
+        # call runs behind the relay yet (API_MAP_NO_RELAY).
+        pages, found = api_map_pages(call, values.get("scheme"), port, reader)
+        if not pages:
+            raise profile.ProfileError(NO_API_MAP_PAGES)
+        call["api_map_pages"] = pages
+        noted["api_map"] = {"found": found, "cut": found > len(pages)}
+        raise profile.ProfileError(API_MAP_NO_RELAY)
     if not maps_scripts(prof):
         return {}
     scripts, found = api_map_scripts(call, values.get("scheme"), port, reader)
@@ -4627,8 +4689,8 @@ def _execute(
         # The first of the two stops for a key call behind the egress proxy (TOKEN_BEHIND_PROXY says why and where).
         if (token_row is not None or account) and prof.proxy is not None:
             raise profile.ProfileError(TOKEN_BEHIND_PROXY)
-        if (replays(prof) or maps_scripts(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
-            # The finding, or the API mapper's script list, sits in sealed evidence, and the run loop never unwraps a
+        if (replays(prof) or maps_origin(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+            # The finding, or an API mapper's script or page list, sits in sealed evidence, and the run loop never unwraps a
             # root or asks for a passphrase: Knight's own setup failed, so no run credential counts the refusal.
             return recorded(Result("refused", call, reasons=[(NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
         replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key, statuses=statuses)

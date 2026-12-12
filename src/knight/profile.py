@@ -123,6 +123,10 @@ API_FIELDS = ("api_definition", "api_methods", "api_values", "api_sha256", "api_
 # and the profile has no input a path could come in by.
 API_MAP_SLOT = "api_map.scripts"
 KNOWN_SLOTS |= {API_MAP_SLOT}
+# The browser API mapper's slot (run.api_map_slots): the page paths of the call's origin, a JSON
+# array, from the same vouched crawl records. Only the harness fills it, as it fills the script list.
+API_MAP_PAGES_SLOT = "api_map.pages"
+KNOWN_SLOTS |= {API_MAP_PAGES_SLOT}
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
 # and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like

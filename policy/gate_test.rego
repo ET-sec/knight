@@ -471,9 +471,10 @@ allowed_current(i) if {
 		with data.catalog.tools as api_map_current
 }
 
-test_api_map_static_is_recon_on_one_port if {
-	data.catalog.tools["api-map"].profiles == {"static": "recon"}
-	data.catalog.tools["api-map"].single_port == ["static"]
+test_api_map_is_static_recon_and_browser_scan_on_one_port if {
+	data.catalog.tools["api-map"].profiles == {"static": "recon", "browser": "scan"}
+	data.catalog.tools["api-map"].single_port == ["static", "browser"]
+	data.catalog.tools["api-map"].browser_profiles == ["browser"]
 	data.catalog.tools["api-map"].lanes == ["web"]
 }
 
@@ -486,7 +487,19 @@ test_api_map_static_runs_once_its_row_is_current if allowed_current(api_map)
 
 test_api_map_needs_its_profile if not allowed_current(object.remove(api_map, ["profile"]))
 
-test_api_map_has_no_other_profile if not allowed_current(object.union(api_map, {"profile": "browser"}))
+test_api_map_has_no_other_profile if not allowed_current(object.union(api_map, {"profile": "crawl", "daemon": "knight-net"}))
+
+api_map_browser := object.union(api_map, {"profile": "browser", "daemon": "knight-net"})
+
+test_api_map_browser_runs_on_knight_net_once_its_row_is_current if allowed_current(api_map_browser)
+
+# On the shipped mark: the browser profile on the lanes daemon is refused with the browser reason alone.
+test_api_map_browser_on_the_lanes_daemon_is_refused_by_the_real_mark if {
+	call := object.union(api_map_browser, {"daemon": "lanes"})
+	not allowed_current(call)
+	r := gate.deny with input as call with data.scope as scope with time.now_ns as noon with data.catalog.tools as api_map_current
+	r == {"api-map/browser drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes"}
+}
 
 test_api_map_stays_in_the_web_lane if not allowed_current(object.union(api_map, {"lane": "ai"}))
 

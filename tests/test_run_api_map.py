@@ -16,7 +16,7 @@ import pytest
 import conftest
 import fakebackend
 import sealed
-from knight import keystore, parse, parsers, profile, records, run, tools
+from knight import binding, keystore, parse, parsers, profile, records, run, tools
 from opabin import needs_opa
 from test_run import SCAN, docker, home, verified  # noqa: F401 (fixtures)
 
@@ -105,7 +105,7 @@ def test_the_list_is_capped_and_an_engagement_with_no_crawl_has_none(home):
 def test_the_profile_is_recon_one_origin_and_takes_no_script_input():
     prof = profile.load("web", "api-map", catalog_profile="static")
     entry = tools.catalog()["api-map"]
-    assert prof.tool_class == "recon" and entry["profiles"] == {"static": "recon"} and entry["single_port"] == ["static"]
+    assert prof.tool_class == "recon" and entry["profiles"]["static"] == "recon" and "static" in entry["single_port"]
     assert (entry["origin"], entry["status"], entry["lanes"], entry["code"]) == ("in_house", "proposed", ["web"], "api-map/")
     assert sorted(prof.data["inputs"]) == ["port", "scheme"] and prof.data["parser"] == "api_map_v1"
     for argv in prof.data["argv_by_profile"].values():
@@ -152,7 +152,7 @@ def test_the_list_is_inside_the_argument_hash(home, verified):
 
 
 
-MAP_READER_WORDS = ("an API map call reads its script list from the engagement's sealed evidence, and this run was given no "
+MAP_READER_WORDS = ("an API map call reads its script or page list from the engagement's sealed evidence, and this run was given no "
                     "reader that holds lab-001's key; run it from knight run, which unlocks the key once before the first call")
 
 
@@ -396,3 +396,90 @@ def test_the_run_loop_scrubs_an_api_map_output_by_script(home, verified, monkeyp
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert [c["path_template"] for c in result.api_endpoints] == ["/a&key={loot:url_secret}", "/api/v1/users/{}/orders"]
+
+
+# api-map's browser profile, built from browser/, the one extra folder
+# an in_house tool may name; its page list from the same vouched crawls; and its every call refused until the relay is
+# wired into one. Each test failed before 6d: no browser profile, no page list.
+
+BROWSER = dict(MAP, run_id="m2", profile="browser")
+
+
+def pages(call=BROWSER, scheme="http", port=3000):
+    return run.api_map_pages(call, scheme, port)[0]
+
+
+def test_the_browser_profile_is_a_scan_class_browser_on_one_origin_built_from_browser_with_no_page_input():
+    prof = profile.load("web", "api-map", catalog_profile="browser")
+    entry = tools.catalog()["api-map"]
+    assert prof.tool_class == "scan" and entry["profiles"] == {"static": "recon", "browser": "scan"}
+    assert entry["single_port"] == ["static", "browser"] and entry["browser_profiles"] == ["browser"]
+    assert (entry["origin"], entry["status"], entry["code"]) == ("in_house", "proposed", "api-map/")
+    assert (prof.data["build"], prof.data["binary"], prof.data["seccomp"]) == ("browser", "/opt/knight/apimap.py", "browser")
+    assert sorted(prof.data["inputs"]) == ["port", "scheme"] and prof.data["parser"] == "api_map_v1"
+    for argv in prof.data["argv_by_profile"].values():
+        assert argv[argv.index("--pages") + 1] == "{api_map.pages}" and "--scripts" not in argv and "--steps" not in argv
+    for own in ({"pages": ["/admin"]}, {"pages": "/admin"}, {"steps": "[]"}, {"scripts": "/x.js"}):
+        with pytest.raises(profile.ProfileError):
+            prof.values({"scheme": "http", "port": 3000, **own})
+    assert "api_map_pages" in run.HARNESS_ONLY
+    assert run.maps_pages(prof) and not run.maps_scripts(prof) and run.maps_origin(prof)
+    static = profile.load("web", "api-map", catalog_profile="static")
+    assert run.maps_scripts(static) and not run.maps_pages(static) and run.maps_origin(static)
+    # The exec hash binds the image built from browser/, the folder the browse profile builds.
+    image = binding.members("web", "api-map", "browser", {"scheme": "http", "port": 3000})["image"]
+    assert image.startswith("build:browser@")
+    assert image == binding.members("web", "playwright", "browse", {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]})["image"]
+
+
+def test_the_page_list_is_the_page_paths_of_vouched_crawls_sorted_once_each(home):
+    crawl([page("/", "/main.js"), page("/shop/index.html"), page("/admin/")])
+    crawl([page("/"), page("/search?q=1")], run_id="c2")
+    assert pages() == ["/", "/admin/", "/search?q=1", "/shop/index.html"]
+
+
+@pytest.mark.parametrize("path", [
+    "//cdn.example.test/x", "http://juice-shop.lab.test:3000/", "/a b", "/café", "/x\\y", "/app;jsessionid={loot:url_secret}",
+    "{loot:secret}/", "/" + "a" * 256, "", "?v=1", "#top", None, 7,
+])
+def test_a_page_that_is_not_a_plain_path_of_the_origin_is_never_listed(home, path):
+    crawl([page("/ok"), dict(page("/"), path=path)])
+    assert pages() == ["/ok"]
+
+
+def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_counted(home):
+    crawl([page("/elsewhere")], target="other.lab.test")
+    crawl([page("/other-port")], run_id="c2", egress_port=8080)
+    assert pages() == []
+    crawl([page(f"/p{i:02}") for i in range(20)], run_id="c3")
+    listed, found = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == [f"/p{i:02}" for i in range(16)] and found == 20
+
+
+def test_a_browser_map_call_is_refused_before_the_gate_until_the_relay_is_wired(home, verified, monkeypatch):
+    crawl([page("/"), page("/shop")])
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == [run.API_MAP_NO_RELAY], result.reasons
+    assert result.failure_class == run.failure.POLICY
+    # The harness built its own list first, and a caller's was dropped.
+    assert result.call["api_map_pages"] == ["/", "/shop"]
+
+
+def test_a_browser_map_call_with_no_vouched_crawl_is_refused_for_its_page_list(home, verified, monkeypatch):
+    sealed.key(ENGAGEMENT)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == [run.NO_API_MAP_PAGES]
+
+
+def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(home, verified, monkeypatch):
+    asked = passphrase_custody(verified, monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    alone = run.execute(dict(BROWSER), verified[0], verified[2])
+    assert alone.status == "refused" and alone.reasons == [MAP_READER_WORDS] and alone.failure_class == run.failure.INFRA_FATAL
+    assert asked == [] and "api_map_pages" not in alone.call
+    reader = run.replay_reader([dict(BROWSER)], ENGAGEMENT)
+    assert reader is not None and reader.unlocked and len(asked) == 1
+    given = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert given.reasons == [run.API_MAP_NO_RELAY] and len(asked) == 1

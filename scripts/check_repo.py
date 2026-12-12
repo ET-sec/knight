@@ -557,6 +557,14 @@ def _written_merges(text: str) -> list[str]:
     return found
 
 
+# The one extra build folder each listed in_house tool may name beside its code folder:
+# api-map's browser profile builds from the browser image folder, browser/, so its one row, its proposed
+# status, the graph's channel, the reader rule and the admission tripwire stay keyed on api-map. A closed list, never a
+# general permission: any other in_house tool naming another folder, or api-map naming any folder but this one, is
+# still refused as not its code folder.
+IN_HOUSE_EXTRA_BUILDS = frozenset({("api-map", "browser")})
+
+
 def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     text = (ROOT / "catalog/tools.yaml").read_text()
     # A tagged node is refused before the catalog is read, since a tag such as !custom stops the reader itself, and so
@@ -678,9 +686,11 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 if ("egress_port" in data) != (cp is not None and cp in (t.get("single_port") or [])):
                     errors.append(f"catalog: {f.relative_to(ROOT)} egress_port and {name}'s single_port list disagree; a one-port profile needs both, any other profile neither")
                 # A third-party tool's image is built from its wrapper folder or one of its extra_builds, an in-house
-                # tool's from its code folder.
+                # tool's from its code folder or the one extra folder IN_HOUSE_EXTRA_BUILDS lists for it.
                 key = "code" if t["origin"] == "in_house" else "wrapper"
                 built = {str(t.get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
+                if key == "code":
+                    built |= {folder for tool, folder in IN_HOUSE_EXTRA_BUILDS if tool == name}
                 if "build" in data and data["build"] not in built:
                     errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s {key} folder")
                 # A profile that builds a browser image folder is marked, and a marked one builds from such a folder, so

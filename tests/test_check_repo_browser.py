@@ -264,7 +264,9 @@ def test_an_osint_tool_carries_no_browser_mark(marks):
     assert errors == ["catalog: crtsh browser_profiles must be a non-empty list of profiles the tool's profiles map names"]
 
 
-def test_playwright_browse_is_the_one_profile_the_catalog_marks():
-    """The first marked profile, playwright/browse, came with the browser profile itself."""
+def test_the_catalog_marks_playwright_browse_and_api_map_browser_and_no_other_profile():
+    """The first marked profile, playwright/browse, came with the browser profile itself; the
+    second, api-map/browser, with the browser API mapper, which builds from the same folder."""
     tools = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
-    assert {n: t["browser_profiles"] for n, t in tools.items() if "browser_profiles" in t} == {"playwright": ["browse"]}
+    assert {n: t["browser_profiles"] for n, t in tools.items() if "browser_profiles" in t} == {
+        "playwright": ["browse"], "api-map": ["browser"]}

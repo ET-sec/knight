@@ -670,9 +670,11 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
 # The other folders keep their hashes. Playwright's browse profile is here too: nmap looks its target's name up too.
+# api-map's browser profile is here for the
+# same reason.
 WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
                  "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
-                 "web/api-map/static"}
+                 "web/api-map/static", "web/api-map/browser"}
 
 
 def test_a_wrapper_edit_moves_the_exec_sha256_of_every_profile_that_builds_nmap_or_naabu(whole_root):
@@ -814,13 +816,15 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     # Playwright's browse (seccomp/browser.json), and smugglex's and
     # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
     # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
-    # tool's seed profile names its own.
+    # tool's seed profile names its own, and api-map's browser
+    # names browser.json, as browse does.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
                      "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
-                     "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed"}
+                     "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed",
+                     "web/api-map/browser"}
     assert every_hash(root) == recorded
     append(root / "seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
@@ -1015,8 +1019,9 @@ def test_the_browser_key_is_there_exactly_when_the_gate_reads_a_browser_call(who
 
 
 def test_the_browser_key_moves_no_golden_row_but_the_browse_profiles(whole_root):
-    # With the browser mark taken off the catalog every row hashes as it did before the mark, so only the browse row moves:
-    # the browser key is there only for a browser call.
+    # With Playwright's browser mark taken off the catalog every row hashes as it did before the mark, so only the browse
+    # row moves: the browser key is there only for a browser call. api-map's browser profile
+    # carries its own tool's mark, which stays on, so it is keyed as browse is.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     assert every_hash(whole_root) == recorded
     browser_mark(whole_root, UNSET)
@@ -1026,7 +1031,7 @@ def test_the_browser_key_moves_no_golden_row_but_the_browse_profiles(whole_root)
     # The row is recorded with the mark on and the key in it.
     assert binding.members("web", "playwright", "browse", inputs_for("web", "playwright", "browse"))["catalog"]["browser"] is True
     keyed = {golden_key(*call) for call in runnable() if "browser" in binding.members(*call, inputs_for(*call))["catalog"]}
-    assert keyed == {"web/playwright/browse"}
+    assert keyed == {"web/playwright/browse", "web/api-map/browser"}
 
 
 def test_an_approval_made_while_the_mark_was_on_stops_covering_the_call_once_it_is_off(whole_root, tmp_path):

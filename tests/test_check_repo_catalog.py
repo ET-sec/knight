@@ -581,6 +581,36 @@ def test_an_in_house_tool_builds_from_its_code_folder(check):
     assert "catalog: scrapling code osint/ must be an existing folder holding an in_house tool's code" in check(third_party_code)
 
 
+def test_an_in_house_tool_names_an_extra_build_folder_only_from_the_closed_list(check):
+    """api-map's browser profile builds from browser/, the browser image's folder, by
+    one listed pair. No general permission: any other in_house tool naming another folder, and api-map naming any
+    folder but browser/, is still not its code folder. Failed before 6d: the browser profile was refused."""
+    assert check.mod.IN_HOUSE_EXTRA_BUILDS == frozenset({("api-map", "browser")})
+    assert not [e for e in check() if "api-map" in e]
+
+    def rewrite(name, old, new):
+        path = check.root / "profiles" / "web" / name
+        path.write_text(path.read_text().replace(old, new))
+
+    # Another in_house tool may not build from browser/, the listed folder.
+    rewrite("api-map.static.yaml", "build: api-map\n", "build: browser\n")
+    rewrite("api-map.browser.yaml", "build: browser\n", "build: crawler\n")
+    errors = check()
+    # The static profile is api-map's too, so the pair lets it build browser/; it is then held to the browser mark.
+    assert "catalog: profiles/web/api-map.static.yaml builds browser/, which is not api-map's code folder" not in errors
+    assert any(e.startswith("catalog: profiles/web/api-map.static.yaml builds browser/, a browser image folder") for e in errors)
+    # api-map may not build from a third-party tool's folder the list does not name.
+    assert "catalog: profiles/web/api-map.browser.yaml builds crawler/, which is not api-map's code folder" in errors
+    rewrite("api-map.static.yaml", "build: browser\n", "build: api-map\n")
+    rewrite("api-map.browser.yaml", "build: crawler\n", "build: browser\n")
+    assert not [e for e in check() if "api-map" in e]
+    # The pair names api-map alone: the same folder from another in_house tool is refused.
+    path = check.root / "profiles" / "osint" / "crtsh.yaml"
+    path.write_text(path.read_text().replace("build: osint\n", "build: browser\n"))
+    assert "catalog: profiles/osint/crtsh.yaml builds browser/, which is not crtsh's code folder" in check()
+
+
+
 def test_the_agent_probe_is_current_in_house_with_its_folder_and_needs_its_profile(check):
     # Entered as proposed and promoted to current later, with its live test.
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["agent-probe"]

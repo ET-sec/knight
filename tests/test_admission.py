@@ -286,7 +286,7 @@ def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
             continue
         for prof in tools.runnable(name, entry):
             call = {"lane": prof.data["lane"], "tool": name, "profile": prof.data.get("catalog_profile")}
-            if (run.replays(prof) or run.maps_scripts(prof)) and not admission.replays(call, {}):
+            if (run.replays(prof) or run.maps_origin(prof)) and not admission.replays(call, {}):
                 found.append("/".join(part for part in call.values() if part))
     return found
 
@@ -301,7 +301,8 @@ def test_no_call_that_needs_the_runs_reader_is_admitted_once_its_tool_leaves_pro
     # The wire is live: api-map's status alone holds it back today. When admission refuses the call, drop this half.
     assert catalog["api-map"]["status"] == "proposed"
     promoted = {**catalog, "api-map": {**catalog["api-map"], "status": "current"}}
-    assert admitted_without_a_reader(promoted) == ["web/api-map/static"]
+    # Both of its profiles read a list from sealed crawl records: the static script list and the browser page list.
+    assert admitted_without_a_reader(promoted) == ["web/api-map/browser", "web/api-map/static"]
 
 
 def test_allow_rootful_is_refused(service, signed):

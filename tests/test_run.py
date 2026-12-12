@@ -1103,7 +1103,7 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
                                 "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary",
-                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts")
+                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts", "api_map_pages")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]

@@ -96,8 +96,8 @@ def test_the_shipped_profiles_pass():
     # upgrade name replay's ATT&CK id, and the proposed confirm bearer attempt names T1550.001, and the proposed static API map
     # profile the crawl's. The smugglex scan and the Web Cache Vulnerability Scanner scan are
     # the web lane's staging-only exploit profiles, each naming T1190. The seeded read names
-    # replay's, as the swap does.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 41
+    # replay's, as the swap does, and the proposed browser API map profile the crawl's too.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 42
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

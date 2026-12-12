@@ -1387,6 +1387,7 @@ jobs:
           tests/test_m3b_browser.py
           tests/test_browser.py
           tests/live/test_websocket_live.py
+          tests/test_api_map_browser.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
