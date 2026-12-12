@@ -36,8 +36,9 @@ a Transfer-Encoding or a Content-Length above zero (body), a Cookie header (cook
 request target or its header lines (marker). A --marker is the text of a fixed fake value the browser holds, or of
 one of its parts, 8 to 512 characters of letters, digits and . _ ~ -, and is taken only with --read-only. The match is
 on the literal bytes, so a page that encodes or splits the value gets it past this check, though what leaves is then
-not the value. In this mode a marker in a request target or a request's Content-Type is written as [marker] in the
-capture, so the capture holds no marker's bytes. Without --read-only the relay passes what it passed before.
+not the value. In this mode a marker in a request's method, target or Content-Type is written as [marker] where its
+entry is first filled, whichever check refuses it, so the capture holds no marker's bytes. Without --read-only the
+relay passes what it passed before.
 
 The capture is an HTTP Archive (HAR) 1.2 file written at the stop to --capture, mode 0600, never through a symbolic
 link. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
@@ -463,10 +464,16 @@ class Session:
     # One request and its reply.
 
     def begin(self, request: h11.Request) -> Exchange:
+        """The entry of one request, filled as it arrives. In --read-only mode a marker in the method, the target or
+        the type is written as [marker] here, where the entry is first filled, so a request refused before the mode's
+        own check (another authority, a Host that does not match, HTTP 1.0, a CONNECT elsewhere) keeps no marker's
+        bytes in the capture either."""
         exchange = Exchange(tunnel=self.tunnel)
-        exchange.method = request.method.decode("ascii", "replace")
-        exchange.url = request.target.decode("latin-1")[:URL_MAX]
-        exchange.request_mime = mime(request.headers)
+        markers = self.relay.markers if self.relay.read_only else ()
+        kind = next((value for name, value in request.headers if name == b"content-type"), b"")
+        exchange.method = shown(request.method.decode("ascii", "replace"), markers)
+        exchange.url = shown(request.target.decode("latin-1"), markers)[:URL_MAX]
+        exchange.request_mime = shown(kind.decode("latin-1"), markers)[:MIME_MAX]
         exchange.has_body = any(name in (b"content-length", b"transfer-encoding") for name, _ in request.headers)
         return exchange
 
@@ -655,15 +662,11 @@ class Session:
 
     def read_only(self, request: h11.Request) -> None:
         """--read-only's check, before anything is dialled: a request that is not a plain GET is refused with 403 and
-        read_only_refused, its shape naming the first rule it broke. A marker in the request target or its type is
-        written as [marker] in the capture first, whichever rule refuses the request."""
+        read_only_refused, its shape naming the first rule it broke. It only judges: begin has already written any
+        marker in the entry's method, target and type as [marker]."""
         relay = self.relay
         if not relay.read_only:
             return
-        if self.exchange is not None:
-            self.exchange.url = shown(request.target.decode("latin-1"), relay.markers)[:URL_MAX]
-            kind = next((value for name, value in request.headers if name == b"content-type"), b"")
-            self.exchange.request_mime = shown(kind.decode("latin-1"), relay.markers)[:MIME_MAX]
         names = [name for name, _ in request.headers]
         lengths = [value for name, value in request.headers if name == b"content-length"]
         head = [request.target, *(name + b":" + value for name, value in request.headers.raw_items())]

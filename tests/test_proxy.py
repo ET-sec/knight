@@ -915,6 +915,38 @@ def test_a_read_only_relay_refuses_a_forged_or_writing_request_before_it_dials(r
     assert MARKER not in proxy.capture.read_text()
 
 
+def k6_early_cases(port: int) -> list[tuple[str, bytes]]:
+    """Requests refused before the read-only check runs, each holding the marker in what the capture keeps."""
+    host = f"{NAME}:{port}"
+    url = f"http://{host}"
+    return [
+        ("another_authority", f"GET http://other.example.test/?t={MARKER} HTTP/1.1\r\nHost: other.example.test\r\n\r\n".encode()),
+        ("a_host_that_does_not_match", f"GET {url}/?t={MARKER} HTTP/1.1\r\nHost: other.example.test\r\n\r\n".encode()),
+        ("http_1_0", f"GET {url}/?t={MARKER} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode()),
+        ("a_connect_to_another_authority", f"CONNECT {MARKER}.example.test:443 HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("the_method_word", f"{MARKER} {url}/ HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("the_type_of_another_authority", (f"GET http://other.example.test/ HTTP/1.1\r\nHost: other.example.test\r\n"
+                                           f"Content-Type: text/{MARKER}\r\n\r\n").encode()),
+    ]
+
+
+@pytest.mark.parametrize("case", range(6), ids=[c[0] for c in k6_early_cases(1)])
+def test_a_request_refused_before_the_read_only_check_leaves_no_marker_in_the_capture(relay_mod, upstream, tmp_path,
+                                                                                         case):
+    # `begin` wrote the raw target, type and method into the entry, and only the
+    # read-only check wrote a marker as [marker], so a request refused before it (another authority, a Host that does
+    # not match, HTTP 1.0, a CONNECT elsewhere) kept the marker's bytes. It failed before on those.
+    name, data = k6_early_cases(upstream.port)[case]
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, data)
+    finally:
+        proxy.har()
+    assert 400 <= status(answer) < 500, name
+    assert len(upstream.connections) == 0, name
+    assert MARKER not in proxy.capture.read_text(), name
+
+
 def test_a_read_only_relay_refuses_inside_a_tunnel_too(relay_mod, upstream, tmp_path):
     proxy = read_only(relay_mod, upstream, tmp_path)
     try:
