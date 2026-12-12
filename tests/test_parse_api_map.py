@@ -452,6 +452,35 @@ def test_a_browser_path_writes_each_segment_that_is_a_value_by_its_shape_as_a_va
     assert record["path_template"] == kept
 
 
+@pytest.mark.parametrize("path,kept", [
+    # encodeURIComponent writes an address's at sign as %40, so the escaped spelling is an at sign too.
+    ("/api/users/a%40b.example", "/api/users/{}"),
+    ("/api/users/bob%40corp.example/roles", "/api/users/{}/roles"),
+    # Digits with marks and no letter are a number: a date, a telephone number, a card number.
+    ("/api/cards/1234-5678-9012-3456-7890", "/api/cards/{}"),
+    ("/api/reports/2026-12-12", "/api/reports/{}"),
+    ("/api/rates/1.5", "/api/rates/{}"),
+    # What a shape still cannot see is kept, as LIMITATIONS says: a short id that mixes letters and digits, fewer than
+    # sixteen hexadecimal digits, a number with an extension and a number written with escapes.
+    ("/api/orders/ORD-12345", "/api/orders/ORD-12345"),
+    ("/api/users/hunter2hunter2", "/api/users/hunter2hunter2"),
+    ("/api/blobs/0123456789abcde", "/api/blobs/0123456789abcde"),
+    ("/api/users/42.json", "/api/users/42.json"),
+    ("/api/users/%34%32", "/api/users/%34%32"),
+])
+def test_an_escaped_at_sign_and_digits_with_marks_are_values_and_what_a_shape_cannot_see_is_kept(path, kept):
+    # A%40b.example and digits with marks were kept whole. Failed before on those.
+    [record] = browser(browser_request(path))
+    assert record["path_template"] == kept
+
+
+def test_the_fold_also_takes_some_fixed_names_as_limitations_says():
+    # The other way a shape errs: a version number in its own segment, a date and a long name with a digit
+    # are written {} though they name the endpoint.
+    assert parse.api_folded("/rest/api/2/issue") == "/rest/api/{}/issue"
+    assert parse.api_folded("/api/oauth2-authorization-server") == "/api/{}"
+
+
 def test_a_static_path_is_not_folded():
     # The static mapper's tokenizer writes {} for what a script computes; a literal it reads is the script's own text.
     [record] = one(endpoint("/api/users/42"))

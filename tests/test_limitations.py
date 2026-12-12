@@ -8609,20 +8609,27 @@ def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
         assert phrase in web, phrase
 
 
-def test_limitations_says_a_browser_path_keeps_a_value_that_looks_like_a_word():
+def test_limitations_says_a_browser_path_keeps_some_values_and_folds_some_names():
     """The parser writes {} for a segment of a browser path that is a
     value by its shape, and one row says what a shape cannot see. Failed before its row."""
     from knight import parse
 
-    rows = [row for row in _gap_rows() if row[0] == "A browser candidate's path keeps a value that looks like a word"]
+    rows = [row for row in _gap_rows() if row[0] == "A browser candidate's path keeps some values and folds some names"]
     assert len(rows) == 1, rows
     [(_gap, effect, closed)] = rows
-    for phrase in ("`api_map_v1` writes `{}`", "a number, a universally unique identifier (UUID), sixteen or more hexadecimal digits",
-                   "an at sign", "twenty or more characters holding a letter and a digit", "`parse.api_folded`",
-                   "such as a user name or a slug, is not seen", "The static mapper's paths are not folded"):
+    for phrase in ("`api_map_v1` writes `{}`", "a number, digits with marks and no letter",
+                   "a universally unique identifier (UUID), sixteen or more hexadecimal digits",
+                   "an at sign, written plain or escaped as `%40`", "twenty or more characters holding a letter and a digit",
+                   "`parse.api_folded`", "a word such as a user name or a slug",
+                   "a short identifier that mixes letters and digits (under twenty characters)",
+                   "fewer than sixteen hexadecimal digits", "a number that carries an extension or is written with escapes",
+                   "`/rest/api/2/issue`", "The static mapper's paths are not folded"):
         assert phrase in effect, phrase
     assert "several values" in closed
     # The facts the row names are the parser's own.
     assert parse.api_folded("/api/users/42/alice") == "/api/users/{}/alice"
     assert parse.api_folded("/api/x/a@b.test/" + "a1" * 10) == "/api/x/{}/{}"
     assert parse.api_folded("/api/0123456789abcdef/550e8400-e29b-41d4-a716-446655440000") == "/api/{}/{}"
+    assert parse.api_folded("/api/a%40b.example/2026-12-12") == "/api/{}/{}"
+    assert parse.api_folded("/api/ORD-12345/0123456789abcde/42.json") == "/api/ORD-12345/0123456789abcde/42.json"
+    assert parse.api_folded("/rest/api/2/issue") == "/rest/api/{}/issue"

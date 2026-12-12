@@ -429,9 +429,12 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
 
 
 # A path segment that is a value by its shape, which a browser candidate's path holds as {}: a
-# number, a UUID, sixteen or more hexadecimal digits, an at sign (an address), or twenty or more characters holding a
-# letter and a digit (a token or a key). A value that looks like a word (a user name, a slug) is not seen and is kept.
-API_VALUE_SEGMENT = re.compile(r"[0-9]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{16,}")
+# number, digits with marks and no letter (a date, a telephone or card number), a UUID, sixteen or more hexadecimal
+# digits, an at sign written plain or escaped as %40 (an address), or twenty or more characters holding a letter and a
+# digit (a token or a key). What a shape cannot see is kept: a word (a user name, a slug), a short identifier that
+# mixes letters and digits, fewer than sixteen hexadecimal digits, and a number with an extension or written with
+# escapes. And a shape folds some fixed names: a version number as its own segment, a date, a long name with a digit.
+API_VALUE_SEGMENT = re.compile(r"[0-9][0-9._~-]*|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{16,}")
 
 
 def _api_kind(doc: Any) -> str | None:
@@ -442,12 +445,14 @@ def _api_kind(doc: Any) -> str | None:
 
 def api_folded(path: str) -> str:
     """`path` with its query and fragment cut and each segment that is a value by its shape (API_VALUE_SEGMENT, an at
-    sign, or twenty or more characters with a letter and a digit) written {}, so the path as the app tried it becomes a
-    template and keeps no value a shape can see."""
+    sign plain or escaped as %40, as encodeURIComponent writes it, or twenty or more characters with a letter and a
+    digit) written {}, so the path as the app tried it becomes a template and keeps no value a shape can see. The
+    comment above API_VALUE_SEGMENT says what a shape cannot see, and which fixed names it folds."""
 
     def value(segment: str) -> bool:
         long = len(segment) >= 20 and any(c.isdigit() for c in segment) and any(c.isalpha() for c in segment)
-        return API_VALUE_SEGMENT.fullmatch(segment) is not None or "@" in segment or long
+        address = "@" in segment or "%40" in segment
+        return API_VALUE_SEGMENT.fullmatch(segment) is not None or address or long
 
     head = re.split(r"[?#]", path, maxsplit=1)[0]
     return "/".join("{}" if segment and value(segment) else segment for segment in head.split("/"))
@@ -492,8 +497,8 @@ def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
     a page listed before it that opened; then the summary, which counts the pages, those that opened and the request
     lines, a dropped one included, and gives the mapper's own counts of what it let through and what it failed off the
     origin. A request's path is cut at its query or fragment, each segment that is a value by its shape is written {}
-    (api_folded: a value that looks like a word is not seen, and is kept), and it is then held to API_TEMPLATE, or
-    dropped."""
+    (api_folded: a value its shape cannot show, such as a word or a short identifier, is kept, and some fixed names
+    are folded), and it is then held to API_TEMPLATE, or dropped."""
     pages: dict[str, bool] = {}
     lines_seen = 0
     records: list[dict[str, Any]] = []
