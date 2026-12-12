@@ -375,7 +375,17 @@ OUTPUTS = {
          "offset": 6},
         {"kind": "endpoint", "script": "/static/app.js", "script_sha256": "e" * 64, "path": "/api/orders/{}",
          "method": None, "offset": 22},
-        {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 2, "reached": True, "stopped": None}))],
+        {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 2, "reached": True, "stopped": None})),
+        # Built by hand as the browser mapper prints them: one page and two requests the
+        # mapper answered, one with a JSON object body and one with none, so the keys only a browser candidate holds,
+        # its source with no digest and its body's key count are each seen set and empty.
+        b"".join(json.dumps(line).encode() + b"\n" for line in (
+            {"kind": "page", "path": "/account", "status": 200},
+            {"kind": "request", "page": "/account", "method": "POST", "path": "/api/orders?page=2",
+             "header_names": ["accept", "content-type", "x requested"], "body": {"kind": "json_object", "bytes": 17, "keys": 2}},
+            {"kind": "request", "page": "/account", "method": "OPTIONS", "path": "/api/me", "header_names": [],
+             "body": {"kind": "none", "bytes": 0, "keys": None}},
+            {"kind": "summary", "pages": 1, "opened": 1, "passed": 3, "answered": 2, "failed": 1, "stopped": None}))],
     # Built by hand as signin.py --swap prints them: a swap read whole with a marker, one read
     # whole with no marker given (marker_seen null in every read, which the read's declared field must allow), and
     # one refused before any connection, which sets the error alone.

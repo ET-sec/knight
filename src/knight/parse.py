@@ -376,6 +376,19 @@ API_TEMPLATE = re.compile(rf"/(?!/){_API_SEGMENT}(?:/{_API_SEGMENT})*")
 _API_KEYS = {"script": ("kind", "path", "status", "content_type", "sha256", "size", "truncated"),
              "endpoint": ("kind", "script", "script_sha256", "path", "method", "offset"),
              "summary": ("kind", "scripts", "answered", "endpoints", "reached", "stopped")}
+# The browser mapper's lines: a page the harness listed, a request the app tried on
+# the origin that the mapper answered itself, and its summary. A request keeps header names alone, each a token of RFC
+# 9110 section 5.6.2 of at most MAX_HEADER_NAME characters, at most MAX_HEADER_NAMES of them, and its body as one closed
+# word with a byte count and, for a JSON object, a key count: never a header value or a byte of the body.
+MAX_API_PAGES = 16
+MAX_HEADER_NAMES = 32
+MAX_HEADER_NAME = 64
+HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+API_BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
+_BROWSER_KEYS = {"page": ("kind", "path", "status"),
+                 "request": ("kind", "page", "method", "path", "header_names", "body"),
+                 "summary": ("kind", "pages", "opened", "passed", "answered", "failed", "stopped")}
+_BODY_KEYS = ("kind", "bytes", "keys")
 
 
 def api_template(value: Any) -> str | None:
@@ -386,30 +399,41 @@ def api_template(value: Any) -> str | None:
 
 
 def api_map_v1(data: bytes) -> list[dict[str, Any]]:
-    """One candidate per endpoint Knight's static API mapper (api-map/map.py) found, JSON Lines.
+    """One candidate per endpoint Knight's API mapper found, JSON Lines: the static mapper (api-map/map.py) or the
+    browser mapper, told apart by the kind of the first line, and never both in one output.
 
-    The output repeats paths a target's scripts hold, so each line is taken by its kind and its exact keys and refused
-    otherwise, a line that writes one key twice included, as signin_v1 and swap_v1 refuse it, so no value is read as
-    the last of two. A script record names a path of the origin in printable ASCII (PATH), its status, and the digest
-    and size of the bytes the mapper read; an endpoint must name a script listed before it that gave bytes, with that
-    script's digest, so a record's source hash is the script's. An endpoint path that is not a template of the origin
-    (API_TEMPLATE: a single leading slash, no query, no space, no non-ASCII character, `{}` for a variable segment,
-    at most MAX_FIELD characters) is dropped, and a method outside API_METHODS becomes null. The summary comes last
-    and counts the scripts listed, those that answered and every endpoint line, a dropped one included; a mapper
+    The output repeats text a target's scripts or pages hold, so each line is taken by its kind and its exact keys and
+    refused otherwise, a line that writes one key twice included, as signin_v1 and swap_v1 refuse it, so no value is
+    read as the last of two, and a line whose kind is no word. A static script record names a path of the origin in
+    printable ASCII (PATH), its status, and the digest and size of the bytes the mapper read; an endpoint must name a
+    script listed before it that gave bytes, with that script's digest, so a record's source hash is the script's. An
+    endpoint path that is not a template of the origin (API_TEMPLATE: a single leading slash, no query, no space, no
+    non-ASCII character, `{}` for a variable segment, at most MAX_FIELD characters) is dropped, and a method outside
+    API_METHODS becomes null. The summary comes last and counts the scripts listed, those that answered and every endpoint line, a dropped one included; a mapper
     stopped at its deadline printed a line only for the scripts it asked for, so then the lines may be fewer than the
-    scripts listed, and every script it read is kept. No record holds a field that can carry a sentence: a method
-    word, a template, a script path, a digest, an offset and fixed words.
+    scripts listed, and every script it read is kept. The browser's lines are read by _api_browser. No record holds a
+    field that can carry a sentence: a method word, a template, a path, a digest, an offset, header names in the token
+    set, counts and fixed words.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
+    docs: list[tuple[int, Any]] = []
+    for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
+        if raw.strip():
+            docs.append((n, loads(raw, f"api map line {n}", unique_keys=True)))
+    first = docs[0][1] if docs else None
+    if isinstance(first, dict) and (first.get("kind") in ("page", "request") or tuple(first) == _BROWSER_KEYS["summary"]):
+        return _api_browser(docs)
+    return _api_static(docs)
+
+
+def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
+    """The static mapper's lines, as api_map_v1 says."""
     scripts: dict[str, str | None] = {}
     answered = lines_seen = 0
     records: list[dict[str, Any]] = []
     summary = None
-    for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
-        if not raw.strip():
-            continue
-        doc = loads(raw, f"api map line {n}", unique_keys=True)
+    for n, doc in docs:
         kind = doc.get("kind") if isinstance(doc, dict) else None
         if not isinstance(kind, str) or kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
             raise ParseError(f"api map line {n} is not a script, endpoint or summary record in its own keys, or comes "
@@ -434,6 +458,89 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
             or summary["reached"] is not (answered > 0) or summary["stopped"] not in (None, *API_STOPPED)):
         raise ParseError("api map output has no summary, or its summary does not count the lines before it")
     return records
+
+
+def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
+    """The browser mapper's lines: pages first, each a path of the origin the harness listed, once, with the status it
+    loaded with or None; then one request line for each request the app tried that the mapper answered itself, naming
+    a page listed before it that opened; then the summary, which counts the pages, those that opened and the request
+    lines, a dropped one included, and gives the mapper's own counts of what it let through and what it failed off the
+    origin. A request's path is cut at its query or fragment and then held to API_TEMPLATE, or dropped."""
+    pages: dict[str, bool] = {}
+    lines_seen = 0
+    records: list[dict[str, Any]] = []
+    summary = None
+    for n, doc in docs:
+        kind = doc.get("kind") if isinstance(doc, dict) else None
+        if not isinstance(kind, str) or kind not in _BROWSER_KEYS or summary is not None \
+                or tuple(doc) != _BROWSER_KEYS[kind]:
+            raise ParseError(f"api map line {n} is not a page, request or summary record in its own keys, or comes "
+                             f"after the summary")
+        if kind == "summary":
+            summary = doc
+        elif kind == "page":
+            _api_page(doc, n, pages)
+        else:
+            lines_seen += 1
+            if lines_seen > MAX_API_ENDPOINTS:
+                raise ParseError(f"api map output holds more than {MAX_API_ENDPOINTS} requests")
+            record = _api_request(doc, n, pages)
+            if record is not None:
+                records.append(record)
+    counts = ("pages", "opened", "passed", "answered", "failed")
+    if (summary is None or any(type(summary[k]) is not int or summary[k] < 0 for k in counts)
+            or summary["pages"] != len(pages) or summary["opened"] != sum(pages.values())
+            or summary["answered"] != lines_seen or summary["stopped"] not in (None, *API_STOPPED)):
+        raise ParseError("api map output has no summary, or its summary does not count the lines before it")
+    return records
+
+
+def _api_page(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> None:
+    """Check one page record and note under its path whether it opened."""
+    path, status = doc["path"], doc["status"]
+    if not isinstance(path, str) or len(path) > MAX_FIELD or not PATH.fullmatch(path) or path in pages:
+        raise ParseError(f"api map line {n}: the page path is not a printable path of the origin, or repeats")
+    if status is not None and (type(status) is not int or not 100 <= status <= 599):
+        raise ParseError(f"api map line {n}: status is not an HTTP status")
+    if len(pages) >= MAX_API_PAGES:
+        raise ParseError(f"api map output holds more than {MAX_API_PAGES} pages")
+    pages[path] = status is not None
+
+
+def _api_request(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> dict[str, Any] | None:
+    """One candidate from a request record, None when its path is not one of the origin. Header names are kept as given,
+    each once and sorted, never lower-cased, so the scrub reads a secret in one in the shape it was sent; one outside the
+    token set or past MAX_HEADER_NAME is dropped, and past MAX_HEADER_NAMES cut, all counted. Any header given as more
+    than a name, or a body given as more than its word and counts, refuses the output."""
+    page, names, body = doc["page"], doc["header_names"], doc["body"]
+    if not isinstance(page, str) or not pages.get(page):
+        raise ParseError(f"api map line {n}: the request names no page listed before it that opened")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise ParseError(f"api map line {n}: header_names is not a list of names")
+    kept = {name for name in names if len(name) <= MAX_HEADER_NAME and HEADER_TOKEN.fullmatch(name)}
+    dropped = sum(1 for name in names if len(name) > MAX_HEADER_NAME or not HEADER_TOKEN.fullmatch(name))
+    if not isinstance(body, dict) or tuple(body) != _BODY_KEYS or body["kind"] not in API_BODY_WORDS:
+        raise ParseError(f"api map line {n}: the body is not one closed word with its counts")
+    size, keys = body["bytes"], body["keys"]
+    if type(size) is not int or size < 0 or (body["kind"] == "none" and size != 0) or not (
+            (body["kind"] == "json_object" and type(keys) is int and keys >= 0) or (body["kind"] != "json_object" and keys is None)):
+        raise ParseError(f"api map line {n}: the body's byte or key count is out of shape")
+    path = doc["path"]
+    template = api_template(re.split(r"[?#]", path, maxsplit=1)[0]) if isinstance(path, str) else None
+    if template is None:
+        return None
+    method = doc["method"]
+    return {
+        "method": method if isinstance(method, str) and method in API_METHODS else None,
+        "path_template": template,
+        "template_truncated": False,
+        "source": {"path": page, "sha256": None},
+        "via": "browser",
+        "header_names": sorted(kept)[:MAX_HEADER_NAMES],
+        "header_names_dropped": dropped + max(0, len(kept) - MAX_HEADER_NAMES),
+        "body": {"kind": body["kind"], "bytes": size, "keys": keys},
+        "basis": {"path_template": "observed", "method": "observed"},
+    }
 
 
 def _api_script(doc: dict[str, Any], n: int, scripts: dict[str, str | None]) -> int:

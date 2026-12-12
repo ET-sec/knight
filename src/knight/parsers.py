@@ -96,6 +96,7 @@ from knight.parse import (
     AGENT_CONTENT_TYPES,
     AGENT_PLATFORMS,
     AGENT_VERSION,
+    API_BODY_WORDS,
     API_METHODS,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
@@ -135,6 +136,8 @@ from knight.parse import (
     HAR_QUERY_NAMES,
     HAR_STARTED,
     MAX_FIELD,
+    MAX_HEADER_NAME,
+    MAX_HEADER_NAMES,
     MAX_ITEMS,
     MAX_URL,
     MCP_CALL_HASHES,
@@ -771,14 +774,20 @@ FIELDS["upgrade_v1"] = {
 
 # One candidate per endpoint the static API mapper found (parse.api_map_v1): a method word of six or None, a path
 # template of the origin in a fixed character set (parse.API_TEMPLATE), the script it came from by path and digest, an
-# offset and fixed words. No key holds a sentence or any text of a script but the path the template keeps.
+# offset and fixed words. No key holds a sentence or any text of a script but the path the template keeps. A candidate
+# the browser mapper saw names the page it came from with no digest and has no offset, and adds
+# header names in the token set (parse.HEADER_TOKEN) with a count of those dropped, and its body as a closed word with
+# a byte count and a key count: never a header value or a byte of a body.
 FIELDS["api_map_v1"] = {
     "method": _words(API_METHODS),
     "path_template": _text(),
     "template_truncated": BOOL,
-    "source": Field("map", keys={"path": _text(), "sha256": _SHA256}),
-    "offset": INT,
-    "via": _words(("static",), nullable=False),
+    "source": Field("map", keys={"path": _text(), "sha256": _HASH}),
+    "offset": Field("int", optional=True),
+    "via": _words(("static", "browser"), nullable=False),
+    "header_names": _list(_text(MAX_HEADER_NAME), MAX_HEADER_NAMES, optional=True),
+    "header_names_dropped": Field("int", optional=True),
+    "body": _map({"kind": _words(API_BODY_WORDS, nullable=False), "bytes": INT, "keys": _COUNT}, optional=True),
     "basis": _basis("path_template", "method"),
 }
 

@@ -1857,8 +1857,9 @@ def test_an_api_map_record_keeps_no_session_or_token_in_its_script_path_or_its_t
 
 
 def test_the_api_map_row_scrubs_both_paths_with_the_kind_alone_within_the_parser_cap():
-    assert loot.FIELDS["api_map_v1"] == {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD}
-    assert {"path_template", "source.path"} <= loot.KIND_ONLY
+    assert loot.FIELDS["api_map_v1"] == {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD,
+                                         "header_names[]": parse.MAX_HEADER_NAME}
+    assert {"path_template", "source.path", "header_names[]"} <= loot.KIND_ONLY
     assert loot.VALID["path_template"]("/api/{}/x/{loot:jwt}") and not loot.VALID["path_template"]("/api/{loot:jwt} x")
     assert not loot.VALID["path_template"]("//other.example.test/api")
 
@@ -1920,3 +1921,22 @@ def test_an_api_map_value_is_replaced_only_in_the_candidates_of_a_script_that_sh
     assert app[0] == "/api/v1/users/{}/orders"
     assert sess not in app[1] + app[2] and jwt not in app[2], app
     assert count == 3
+
+
+def test_a_browser_candidates_header_names_keep_no_token_and_stay_names():
+    # A page can send a token as a header name, so each name the browser mapper kept is
+    # scrubbed with the kind alone and stays a token of the header grammar, a JSON Web Token (JWT) of 63 characters
+    # included. It failed before its fix: loot.FIELDS scrubbed no header name.
+    names = ["accept", API_SECRETS[2], f"x-{API_SECRETS[4]}", f"x-slack-{API_SECRETS[5]}", API_SECRETS[3]]
+    lines = [{"kind": "page", "path": "/account", "status": 200},
+             {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
+              "body": {"kind": "none", "bytes": 0, "keys": None}},
+             {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]
+    [row] = parse.api_map_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+    assert row["header_names_dropped"] == 0 and len(row["header_names"]) == 5
+    [out], count = loot.scrub(ENGAGEMENT, "m3", "api-map", [row], loot.FIELDS["api_map_v1"])
+    assert count == 4 and not any(secret in json.dumps(out) for secret in API_SECRETS)
+    assert out["header_names"] == ["{loot:aws_access_key_id}", "accept", "{loot:jwt}", "x-{loot:github_token}",
+                                   "x-slack-{loot:slack_token}"]
+    assert all(loot.VALID["header_names[]"](name) for name in out["header_names"])
+    assert not loot.VALID["header_names[]"]("x {loot:jwt}") and not loot.VALID["header_names[]"]("x:{loot:jwt}")

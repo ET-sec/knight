@@ -69,13 +69,16 @@ FIELDS: dict[str, dict[str, int]] = {
     "ffuf_json_v1": {"url": parse.MAX_URL, "redirect_location": parse.MAX_URL},
     # The static API mapper's candidates: the script's path, which a crawl took from a page's script tag and which can
     # carry a session value (`;jsessionid=`, `?token=`), and the endpoint's template, which a script can hard-code a
-    # token in. Both get the kind alone, at the parser's cap.
-    "api_map_v1": {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD},
+    # token in. Both get the kind alone, at the parser's cap. A
+    # browser candidate's header names are a page's own text too, and a page can send a token as a name: each gets the
+    # kind alone at its own cap.
+    "api_map_v1": {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD, "header_names[]": parse.MAX_HEADER_NAME},
 }
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs, and
-# the API mapper's script path and endpoint template, which name places on the origin.
-KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]", "path_template", "source.path"})
+# the API mapper's script path and endpoint template, which name places on the origin, and a browser candidate's header
+# names, which a reader compares as names.
+KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]", "path_template", "source.path", "header_names[]"})
 # The kind a KIND_ONLY field names for a value no detector finds in that field's own text.
 OTHER_KIND = "secret"
 
@@ -101,6 +104,8 @@ VALID: dict[str, Callable[[str], bool]] = {
     # with each written placeholder standing where a variable segment `{}` may.
     "source.path": lambda text: parse.PATH.fullmatch(text) is not None,
     "path_template": lambda text: parse.API_TEMPLATE.fullmatch(WRITTEN.sub("{}", text)) is not None,
+    # A browser candidate's header name stays a token once each placeholder stands as one.
+    "header_names[]": lambda text: parse.HEADER_TOKEN.fullmatch(WRITTEN.sub("x", text)) is not None,
 }
 
 

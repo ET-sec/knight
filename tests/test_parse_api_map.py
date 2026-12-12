@@ -248,3 +248,185 @@ def test_a_script_whose_content_type_is_not_text_refuses_the_output(content_type
     # parse.py 449 deleted: a content type of any shape was let through, where the record holds text or null.
     with pytest.raises(parse.ParseError, match="content_type is not text"):
         parse.api_map_v1(output(script(content_type=content_type), summary(1, 1, 0)))
+
+
+# --- The browser mapper's lines. A page line
+# names a page the harness listed and the browser opened; a request line is a request the app tried on the origin and
+# the mapper answered itself, kept as a method word, a path of the origin, header names in the token set and closed
+# body words with counts. Each failed before the commit: api_map_v1 took no page or request line.
+TOKEN_NAMES = ["accept", "content-type", "x-requested-with"]
+BODY_NONE = {"kind": "none", "bytes": 0, "keys": None}
+BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
+
+
+def browser_page(path="/account", status=200):
+    return {"kind": "page", "path": path, "status": status}
+
+
+def browser_request(path="/api/orders", method="POST", page="/account", header_names=None, body=None):
+    return {"kind": "request", "page": page, "method": method, "path": path,
+            "header_names": TOKEN_NAMES if header_names is None else header_names,
+            "body": {"kind": "json_object", "bytes": 17, "keys": 2} if body is None else body}
+
+
+def browser_summary(pages=1, opened=1, passed=0, answered=1, failed=0, stopped=None):
+    return {"kind": "summary", "pages": pages, "opened": opened, "passed": passed, "answered": answered,
+            "failed": failed, "stopped": stopped}
+
+
+def browser(*requests, page_lines=None, **counts):
+    pages = [browser_page()] if page_lines is None else page_lines
+    opened = sum(1 for p in pages if p["status"] is not None)
+    tally = {"pages": len(pages), "opened": opened, "answered": len(requests), **counts}
+    return parse.api_map_v1(output(*pages, *requests, browser_summary(**tally)))
+
+
+def test_a_browser_request_becomes_a_typed_candidate_seen_by_the_browser():
+    assert browser(browser_request()) == [{
+        "method": "POST", "path_template": "/api/orders", "template_truncated": False,
+        "source": {"path": "/account", "sha256": None}, "via": "browser",
+        "header_names": ["accept", "content-type", "x-requested-with"], "header_names_dropped": 0,
+        "body": {"kind": "json_object", "bytes": 17, "keys": 2},
+        "basis": {"path_template": "observed", "method": "observed"}}]
+
+
+def test_the_registry_check_takes_browser_records_and_static_ones_unchanged():
+    parsers.check_records("api_map_v1", browser(browser_request(), browser_request("/api/me", "GET", body=BODY_NONE)))
+    [static] = one(endpoint())
+    assert set(static) == {"method", "path_template", "template_truncated", "source", "offset", "via", "basis"}
+    assert static["via"] == "static" and static["basis"] == {"path_template": "inferred", "method": "inferred"}
+
+
+@pytest.mark.parametrize("path,kept", [
+    ("/api/orders?token=eyJhbGciOiJub25lIn0.knightfake", "/api/orders"), ("/api/orders#top", "/api/orders"),
+    ("/api/orders/7?x=1#y", "/api/orders/7"), ("/api/orders?", "/api/orders"),
+])
+def test_a_request_path_keeps_neither_its_query_nor_its_fragment(path, kept):
+    [record] = browser(browser_request(path))
+    assert record["path_template"] == kept
+    assert "?" not in json.dumps(record) and "knightfake" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("path", ["http://other.example.test/api", "//other.example.test/api", "api/me", "/api me",
+                                  "/café", "/", "?x=1", "/" + "a" * 256, "/api/{name}"])
+def test_a_request_path_that_is_not_one_of_the_origin_is_dropped_and_still_counted(path):
+    assert browser(browser_request(path)) == []
+
+
+@pytest.mark.parametrize("method", ["OPTIONS", "get", "", None, 7])
+def test_a_request_method_outside_the_six_becomes_null_and_stays_observed(method):
+    [record] = browser(browser_request(method=method))
+    assert record["method"] is None and record["basis"]["method"] == "observed"
+
+
+def test_a_header_name_outside_the_token_set_or_past_its_length_is_dropped_and_counted():
+    names = ["Content-Type", "x y", "x:y", "", "a" * 65, "a" * 64, "café", "x\r\nset-cookie", "Accept", "accept"]
+    [record] = browser(browser_request(header_names=names))
+    # As given, never lower-cased, each once, sorted; the six that are not a token of at most 64 characters are dropped
+    # and counted.
+    assert record["header_names"] == ["Accept", "Content-Type", "a" * 64, "accept"]
+    assert record["header_names_dropped"] == 6
+
+
+def test_more_than_thirty_two_header_names_are_cut_and_the_cut_is_counted():
+    [record] = browser(browser_request(header_names=[f"x-h{i:02}" for i in range(40)]))
+    assert len(record["header_names"]) == parse.MAX_HEADER_NAMES == 32
+    assert record["header_names_dropped"] == 8
+
+
+@pytest.mark.parametrize("line", [
+    # A header value in any shape: a pair, a mapping, a key of its own.
+    browser_request(header_names=[["authorization", "Bearer x"]]),
+    browser_request(header_names=[{"cookie": "session=1"}]),
+    browser_request(header_names="accept"),
+    {**browser_request(), "headers": {"authorization": "Bearer x"}},
+    # A body's text, in place of its words or beside them.
+    browser_request(body='{"user": "alice"}'),
+    browser_request(body={"kind": "json_object", "bytes": 17, "keys": 2, "text": '{"user": "alice"}'}),
+    browser_request(body={"kind": "json_object", "bytes": 17}),
+    # Any key a request line does not hold, or one it holds left out.
+    {**browser_request(), "query": "token=x"},
+    {k: v for k, v in browser_request().items() if k != "header_names"},
+])
+def test_a_header_value_a_body_text_or_an_unknown_key_refuses_the_whole_output(line):
+    with pytest.raises(parse.ParseError):
+        parse.api_map_v1(output(browser_page(), line, browser_summary()))
+
+
+@pytest.mark.parametrize("body", [
+    {"kind": "html", "bytes": 10, "keys": None}, {"kind": "JSON_OBJECT", "bytes": 10, "keys": 1},
+    {"kind": "json_array", "bytes": 10, "keys": 3}, {"kind": "json_object", "bytes": -1, "keys": 0},
+    {"kind": "json_object", "bytes": 10, "keys": -1}, {"kind": "none", "bytes": 4, "keys": None},
+    {"kind": "text", "bytes": True, "keys": None}, {"kind": "form", "bytes": 1.5, "keys": None},
+])
+def test_a_body_word_outside_the_closed_set_or_counts_out_of_shape_refuse_the_output(body):
+    with pytest.raises(parse.ParseError):
+        browser(browser_request(body=body))
+
+
+@pytest.mark.parametrize("word", BODY_WORDS)
+def test_each_body_word_is_kept_with_its_byte_count(word):
+    assert parse.API_BODY_WORDS == BODY_WORDS
+    body = {"kind": word, "bytes": 0 if word == "none" else 12, "keys": 3 if word == "json_object" else None}
+    [record] = browser(browser_request(body=body))
+    assert record["body"] == body
+
+
+@pytest.mark.parametrize("lines", [
+    # A request from a page not listed before it, or from one that never opened.
+    [browser_page(), browser_request(page="/other"), browser_summary()],
+    [browser_page(status=None), browser_request(), browser_summary(opened=0)],
+    # A page listed twice, a page that is not a path of the origin, a page line out of its keys.
+    [browser_page(), browser_page(), browser_summary(pages=2, opened=2, answered=0)],
+    [browser_page("https://other.example.test/"), browser_summary(answered=0)],
+    [{**browser_page(), "title": "Account"}, browser_summary(answered=0)],
+    # Static and browser lines in one output.
+    [script(), browser_page(), browser_summary(answered=0)],
+    [browser_page(), endpoint(), browser_summary(answered=0)],
+    [browser_page(), summary(1, 1, 0)],
+    [script(), browser_summary(answered=0)],
+    [browser_page(), script(), browser_summary(answered=0)],
+])
+def test_a_page_or_request_out_of_place_refuses_the_output(lines):
+    with pytest.raises(parse.ParseError):
+        parse.api_map_v1(output(*lines))
+
+
+@pytest.mark.parametrize("counts", [
+    {"pages": 2}, {"opened": 0}, {"answered": 2}, {"passed": -1}, {"failed": "1"}, {"stopped": "done"},
+])
+def test_the_browser_summary_must_count_the_lines_before_it(counts):
+    with pytest.raises(parse.ParseError):
+        browser(browser_request(), **counts)
+
+
+def test_a_dropped_request_still_counts_and_the_passed_and_failed_counts_are_the_mappers():
+    assert browser(browser_request("http://other.example.test/x"), browser_request(), passed=5, failed=2,
+                   stopped="cap") == browser(browser_request())
+
+
+def test_browser_output_past_its_caps_is_refused():
+    pages = [browser_page(f"/p{i}") for i in range(parse.MAX_API_PAGES + 1)]
+    with pytest.raises(parse.ParseError):
+        browser(page_lines=pages)
+    with pytest.raises(parse.ParseError):
+        browser(*[browser_request()] * (parse.MAX_API_ENDPOINTS + 1))
+
+
+def test_a_browser_output_of_its_summary_alone_is_kept_as_no_candidate():
+    # A mapper handed no page prints its summary alone, and that is a browser output, not a static one with no scripts.
+    assert parse.api_map_v1(output(browser_summary(pages=0, opened=0, answered=0))) == []
+    assert parse.api_map_v1(output(summary(0, 0, 0, reached=False))) == []
+
+
+# The API map's parser refuses a line that writes a key twice
+# and a line whose kind is no word; the browser's lines are read by the same loop and the same kind test, so both
+# hold there too. Failed before the hand hunk: the second path was kept, and a list as kind raised a TypeError.
+def test_a_browser_line_that_writes_a_key_twice_or_names_no_word_as_its_kind_refuses_the_output():
+    twice = json.dumps(browser_request(path="/api/first"))[:-1] + ', "path": "/api/second"}'
+    data = output(browser_page()) + twice.encode() + b"\n" + output(browser_summary())
+    with pytest.raises(parse.ParseError, match="api map line 2: an object holds a key twice"):
+        parse.api_map_v1(data)
+    for kind in (["page"], {"a": 1}, 7):
+        with pytest.raises(parse.ParseError):
+            parse.api_map_v1(output(browser_page(), {**browser_request(), "kind": kind}, browser_summary()))
