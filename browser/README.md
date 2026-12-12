@@ -12,6 +12,7 @@ first.
 | Playwright for Python | Third party: [microsoft/playwright-python](https://github.com/microsoft/playwright-python), Apache-2.0, version and hashes pinned in `requirements.txt` |
 | Chromium | Third party: the build Playwright 1.64.0 drives, inside the base image |
 | `browse.py` | In house: the step list, the origin checks, the caps and the output |
+| `apimap.py` | In house: the browser API mapper. It loads `browse.py` beside it for the same walls, plants a fixed fake sign-in, answers every API request the app tries with an empty success and prints `api_map_v1`'s browser lines. No profile runs it yet |
 | Base image | `mcr.microsoft.com/playwright/python:v1.64.0-noble`, Playwright's own image for the same release, pinned by its multi-platform index digest in `Dockerfile` |
 
 ## What a job can do

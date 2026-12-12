@@ -29,6 +29,6 @@ RUN python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
     && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
     && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
-COPY --chmod=0555 browse.py /opt/knight/browse.py
+COPY --chmod=0555 browse.py apimap.py /opt/knight/
 USER 65534:65534
 ENTRYPOINT ["/opt/knight/browse.py"]

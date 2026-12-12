@@ -386,6 +386,7 @@ jobs:
           tests/test_allowances.py
           tests/test_anchor.py
           tests/test_api_map.py
+          tests/test_api_map_browser.py
           tests/test_assistant.py
           tests/test_callback.py
           tests/test_check_python_cleanup.py
