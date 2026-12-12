@@ -306,7 +306,8 @@ class Mapper(browse.Job):
 
 
 def context_options() -> dict[str, Any]:
-    """A fresh context that keeps nothing, as browse.py's, with no HAR: the record of what left is the relay's."""
+    """A fresh context that keeps nothing, as browse.py's, with no HTTP Archive (HAR): the record of what left is
+    the relay's."""
     return {"accept_downloads": False, "service_workers": "block", "permissions": [], "ignore_https_errors": True}
 
 
