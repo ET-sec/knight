@@ -935,7 +935,7 @@ def test_a_request_refused_before_the_read_only_check_leaves_no_marker_in_the_ca
                                                                                          case):
     # `begin` wrote the raw target, type and method into the entry, and only the
     # read-only check wrote a marker as [marker], so a request refused before it (another authority, a Host that does
-    # not match, HTTP 1.0, a CONNECT elsewhere) kept the marker's bytes. It failed before on those.
+    # not match, HTTP 1.0, a `CONNECT` elsewhere) kept the marker's bytes. It failed before on those.
     name, data = k6_early_cases(upstream.port)[case]
     proxy = read_only(relay_mod, upstream, tmp_path)
     try:

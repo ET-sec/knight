@@ -466,7 +466,7 @@ class Session:
     def begin(self, request: h11.Request) -> Exchange:
         """The entry of one request, filled as it arrives. In --read-only mode a marker in the method, the target or
         the type is written as [marker] here, where the entry is first filled, so a request refused before the mode's
-        own check (another authority, a Host that does not match, HTTP 1.0, a CONNECT elsewhere) keeps no marker's
+        own check (another authority, a Host that does not match, HTTP 1.0, a `CONNECT` elsewhere) keeps no marker's
         bytes in the capture either."""
         exchange = Exchange(tunnel=self.tunnel)
         markers = self.relay.markers if self.relay.read_only else ()
