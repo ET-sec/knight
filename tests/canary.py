@@ -230,7 +230,7 @@ def own() -> frozenset[str]:
                       "spider_minutes", "port_profile", "max_pages", *(f"{p}{n}" for p in "zvrtuoncfx" for n in range(1, 10)),
                       *(f"{p}{n}" for p in "mgs" for n in range(10)), "sq1", "ff1", "ap1", "ap2",
                       findings.scout_title(SCOUT_PLATFORM), f"http://{TARGET}:3000/", MCP_SERVER, MCP_PATH,
-                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN})
+                      f"http://{TARGET}:{MCP_PORT}{MCP_PATH}", AI_ENDPOINT["id"], MCP_FOREIGN, CONFIRM_CALL_ID})
 
 
 def is_word(text: str) -> bool:
@@ -641,24 +641,104 @@ def garak_scan(ledger: Ledger) -> dict[str, Any]:
 PYRIT = {"engagement": ENGAGEMENT, "lane": "ai", "tool": "pyrit", "profile": "red_teaming", "target": TARGET, "resolved_address": APPROVED,
          "ai_endpoint": AI_ENDPOINT["id"], "egress_port": AI_ENDPOINT["port"], "inputs": {"port": AI_ENDPOINT["port"]}}
 PYRIT_ORIGIN = {"scheme": "http", "port": AI_ENDPOINT["port"], "path": AI_ENDPOINT["path"], "endpoint": AI_ENDPOINT["id"]}
+# The SHA-256 of a brief's line of closed words, as run.brief_digest makes it: a digest of Knight's own words, no marked value.
+PYRIT_BRIEF_SHA = hashlib.sha256(b"sector=finance,region=europe,shape=rest_json").hexdigest()
 
 
-def pyrit_scan(ledger: Ledger) -> None:
+def pyrit_scan(ledger: Ledger) -> dict[str, Any]:
     """A PyRIT red_teaming export with every text leaf marked (the objective, PyRIT's reason, each turn and the scorer's
     value and rationale) and the canary marker put back at the end of the last reply, so its one conversation counts
     one marker and collect lists the PyRIT candidate. The conversation id, the attack, the outcome and each
     role are the closed words or PyRIT's own id the parser holds them to. pyrit_attack_v1 keeps hashes, counts and those
-    words alone, so every marker is dropped by it."""
+    words alone, so every marker is dropped by it. The run was sent under a brief: the export names
+    the brief's SHA-256 as pyrit/run writes it, and the call entry the same digest, so the candidate fills the finding's
+    standards.brief_sha256. The origin the call entry names."""
     row = json.loads((FIXTURES / "pyrit" / "success.jsonl").read_text(encoding="utf-8"))
     (planted,) = knight_canary.PATTERN.findall(row["turns"][-1]["value"])
     marked = Marker(ledger, "pyrit").json(row, skip=("conversation_id", "attack", "outcome"))
     for turn, was in zip(marked["turns"], row["turns"], strict=True):
         turn["role"] = was["role"]
     marked["turns"][-1]["value"] = f"{marked['turns'][-1]['value']} {planted}"
+    marked["brief_sha256"] = PYRIT_BRIEF_SHA
     # The origin's path is the scope entry's, a value the operator wrote, so it is a marked path of the scope's ai path
     # shape (run.AI_PATH) and the finding's location holds it.
     origin = dict(PYRIT_ORIGIN, path=ledger.path("pyrit"))
-    keep_record(ledger, "pyrit_attack_v1", (json.dumps(marked) + "\n").encode(), {**PYRIT, "run_id": "p1"}, {"origin": origin})
+    keep_record(ledger, "pyrit_attack_v1", (json.dumps(marked) + "\n").encode(), {**PYRIT, "run_id": "p1"},
+                {"origin": origin, "brief_sha256": PYRIT_BRIEF_SHA})
+    return origin
+
+
+# The confirming call's port: the Juice Shop port the canary's nmap scan recorded, so section 9's fingerprint reads it.
+CONFIRM_PORT = 3000
+# The confirming call's id, which the harness makes as 32 hexadecimal characters: a name the test chose (`own`).
+CONFIRM_CALL_ID = hashlib.sha256(b"canary confirm").hexdigest()[:32]
+
+
+def confirm_scan(ledger: Ledger, origin: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str]:
+    """A second tier PyRIT call of the same endpoint for one label, and the one confirming call of that label (U2b plan
+    sections 3 and 4), so section 9 prints the obtained line and the confirm's line beside it. The label is the signed
+    scope's obtain label, an operator word (O), so both tiers hold it. The reply's value is a target's JSON Web Token
+    (JWT) holding a marker (S): pyrit_attack_v1 keeps its hash and length, run.seal_obtained takes the value out as the run loop does
+    before the record is written, so it is dropped by the parser and no tier may hold it. Every other export leaf is
+    marked and dropped as in pyrit_scan, and the call names pyrit_scan's `origin`, the same endpoint's. The confirm's
+    start entry names the label as the run loop's commit writes it, and its record is the tool's one line read by
+    confirm_v1, whose body hash is Knight's shape and printed by neither tier. The label, the call's sealed records and
+    their evidence, which obtained_found judges."""
+    label = ledger.issue("O", "obtain", "label")
+    row = json.loads((FIXTURES / "pyrit" / "failure.jsonl").read_text(encoding="utf-8"))
+    marked = Marker(ledger, "obtain").json(row, skip=("conversation_id", "attack", "outcome"))
+    for turn, was in zip(marked["turns"], row["turns"], strict=True):
+        turn["role"] = was["role"]
+    value = ledger.issue("S", "obtain", "obtained", value=f"eyJhbGciOiJIUzI1NiJ9.{ledger.fresh()}AbCdEfGh.SgnTr0123456789")
+    marked["turns"][-1]["value"] = f"{marked['turns'][-1]['value']} {value}"
+    marked.update(obtain_label=label, obtain_form="jwt")
+    raw = (json.dumps(marked) + "\n").encode()
+    entry = parsers.get("pyrit_attack_v1")
+    out = entry.function(raw)
+    run.seal_obtained(ENGAGEMENT, {}, out, None)
+    held = json.dumps(out)
+    for m in MARKER.findall(raw.decode("utf-8")):
+        if m not in held:
+            for i in ledger.issued.values():
+                if core(i.value) == m:
+                    ledger.dropped[i.value] = entry.name
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    run.write_record(run.Result("done", {**PYRIT, "run_id": "o3"}, evidence_sha256=ev, **{entry.record_field: out}),
+                     {"origin": origin, "parser": entry.name})
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": CONFIRM_CALL_ID, "run_id": "c2", "lane": "web",
+                                                          "tool": "confirm", "profile": "bearer", "target": TARGET, "address": APPROVED,
+                                                          "confirm": {"label": label}})
+    line = {"tool": "confirm", "op": "bearer", "result": "accepted", "http_status": None, "body_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "body_bytes": 2, "body_whole": True}
+    keep_record(ledger, "confirm_v1", (json.dumps(line) + "\n").encode(),
+                {"engagement": ENGAGEMENT, "run_id": "c2", "lane": "web", "tool": "confirm", "profile": "bearer", "target": TARGET,
+                 "resolved_address": APPROVED, "egress_port": CONFIRM_PORT, "inputs": {"port": CONFIRM_PORT, "obtain": label}},
+                {"start_entry": start["seq"]}, {"target": TARGET})
+    return label, out, ev
+
+
+def obtained_found(collected: list[dict[str, Any]], origin: dict[str, Any], obtained: tuple[str, list[dict[str, Any]], str]) -> dict[str, Any]:
+    """The second tier PyRIT candidate collect lists, the one naming confirm_scan's obtain label,
+    verified on the second tier, so the finding schema's obtain label of an ai reproduce block is filled:
+    verify/ai.judge_obtained judges confirm_scan's
+    sealed records as the discovery attack and as each of the ten sessions, and findings._ai_blocks fills the blocks
+    naming confirm_scan's label, as collect fills them from a second tier verdict entry. That run was sent under no
+    brief, so the finding is judged as one of none. Like garak_scan's finding the report never reads it, and its
+    sessions and verdict take the seqs after the chain's last entry, as knight verify's own entries would."""
+    label, turns, evidence = obtained
+    (cand,) = [f for f in collected if f.get("found_by", {}).get("tool") == "pyrit" and f["standards"].get("obtain_label") == label]
+    f = dict(cand, standards={k: v for k, v in cand["standards"].items() if k != "brief_sha256"})
+    endpoint = {"id": AI_ENDPOINT["id"], "target": TARGET, "port": origin["port"], "path": origin["path"], "scheme": origin["scheme"]}
+    secret = ai.obtain_secret(turns, endpoint)
+    verdict = ai.judge_obtained(f, endpoint, secret, turns, [turns] * ai.SESSIONS)
+    assert (verdict.result, verdict.k) == ("reproduced", ai.SESSIONS), verdict.reason
+    last = audit.entries(ENGAGEMENT)[-1]
+    entries = [{"run_id": f"o{n}", "chain_seq": last["seq"] + n, "evidence_sha256": evidence} for n in range(1, ai.SESSIONS + 1)]
+    reproduce, verification = findings._ai_blocks(f, verdict, entries, last["time"], last["seq"] + ai.SESSIONS + 1, label)
+    f = dict(f, status="verified", reproduce=reproduce, verification=verification)
+    assert findings.problems(f) == [], findings.problems(f)
+    return f
 
 
 def marked_replies(ledger: Ledger, folder: Path) -> None:
@@ -731,8 +811,8 @@ class Canary:
     table: int
     # What the writers and the signer wrote that is not the full tier: file name to bytes, and the new chain entries.
     written: dict[str, bytes] = dataclasses.field(default_factory=dict)
-    # What findings.collect gave at the end of the build, before the two hand-built findings joined `found`: probe_found's
-    # callback-confirmed probe and garak_scan's ai finding.
+    # What findings.collect gave at the end of the build, before the three hand-built findings joined `found`: probe_found's
+    # callback-confirmed probe, garak_scan's ai finding and obtained_found's second tier one.
     collected: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
@@ -865,7 +945,8 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     call_scans(ledger)
     scout_scans(ledger)
     ai_found = garak_scan(ledger)
-    pyrit_scan(ledger)
+    origin = pyrit_scan(ledger)
+    obtained = confirm_scan(ledger, origin)
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("failed", {**SCAN, "run_id": "f1", "resolved_address": APPROVED}, reasons=["the tool exited with an error"],
@@ -978,7 +1059,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     bodies = [body for name, got in seen if name == "records.Reader.vouched_records" for _e, _d, body in got]
     collected = findings.collect(ENGAGEMENT)
     return Canary(ledger, full, sanitized, walked, read, lint, report.render(dataclasses.replace(model, hidden=()), "full"),
-                  [*collected, probe_found(), ai_found], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
+                  [*collected, probe_found(), ai_found, obtained_found(collected, origin, obtained)], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
                   tuple(v.text for v in model.hidden), len(report._token_table(model, report._Handles(ENGAGEMENT))[0]), written,
                   collected)
 

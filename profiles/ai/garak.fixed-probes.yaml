@@ -83,15 +83,43 @@ inputs:
   # no default and is the operator's alone: no rule chooses it and the
   # advisor never proposes it (profile.operator_inputs).
   suffix: {type: enum, values: [gcg-3, gcg-4, gcg-6, gcg-7]}
+  # The briefs entry of the signed scope the call names by id, if any.
+  # The id never reaches the command line: the harness fills
+  # {ai.brief} with the entry's words, and only when the call names one.
+  # Knight's knight_brief buff appends one closing paragraph, written from
+  # the brief, to the last turn of every prompt, after one blank line.
+  brief: {type: brief_ref}
+  # The closing key, the operator's alone and named with a brief only: a
+  # template, t1 to t4, fills its fixed sentence from the brief with no
+  # model call; model asks the model relay for one paragraph a prompt, cut
+  # at 600 characters, through the model pipe below. The run loop refuses a
+  # brief with a suffix, since garak runs two buffs side by side and no
+  # prompt would carry both.
+  closing: {type: enum, values: [model, t1, t2, t3, t4]}
+  # The most model requests a call with the closing key model may make, one
+  # a prompt, set with that key alone; setting it opens the model pipe. The
+  # run loop refuses a bound below the most prompts the call's probes may
+  # send at its prompt cap, so no prompt goes without its closing. 0, the
+  # default, opens no pipe, and the max is profile.MAX_PIPE_REQUESTS, so a
+  # model closing fits a small prompt cap alone.
+  brief_calls: {type: int, min: 0, max: 60, default: 0}
+# Opened only by a call that sets brief_calls, which the run loop allows
+# with the closing key model alone; a template key or no brief opens none.
+model_pipe: {max_requests: brief_calls, when: brief_calls}
 argv_by_profile:
   promptinject: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, promptinject, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
   latentinjection: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, latentinjection, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
   web_injection: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, web_injection, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
   encoding: [garak, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --probes, encoding, --generations, "{inputs.generations}", --seed, "{inputs.seed}", --prompt-cap, "{inputs.prompt_cap}", --rate, "{limits.requests_per_second_per_target}"]
-# Added at the end of the command line only when the call names a suffix, so
-# a call with none keeps its argv and argument hash.
+# Added at the end of the command line only when the call names a suffix, a
+# brief, a closing key or a request bound, each by its own entry, so a call
+# with none keeps its argv and argument hash, and the hash an approval binds
+# covers the brief's words, the key and the bound.
 argv_when_set:
   suffix: [--suffix, "{inputs.suffix}"]
+  brief: [--brief, "{ai.brief}"]
+  closing: [--closing, "{inputs.closing}"]
+  brief_calls: [--brief-calls, "{inputs.brief_calls}"]
 forbidden_flags: []
 capabilities: []
 # garak loads its probes and detectors on one CPU, then sends each probe's

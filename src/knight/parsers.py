@@ -26,8 +26,8 @@ checked for its length where its declaration gives one, and a list of text
 for each item's length. The parsers clean list items themselves, except
 replay_v1's markers, which are Knight's own criteria table values, checked
 only for item length. garak_report_v1's records hold no text a model or a probe wrote: garak's plugin
-names, which the parser keeps only in garak's own shape, SHA-256 digests and a suffix key from a closed set, beside
-counts. Nor do
+names, which the parser keeps only in garak's own shape, SHA-256 digests, a suffix key and a closing key from closed
+sets, beside counts. Nor do
 agent_platform_v1's: the agent probe prints no body or header value, and the parser keeps the table's platform id,
 closed words, a version of digits and dots, a digest and counts. agent_scan_inspect_v1's records hold no text an MCP
 server wrote but a tool name of the MCP pattern, beside digests, counts, hints and signal words from a closed set, and
@@ -43,7 +43,8 @@ records hold no text a target, PyRIT's attacker model or its scorer wrote: the a
 sets, digests, byte lengths, a role word and counts. invoke_atomic_v1's record holds no text a host wrote: an ATT&CK
 technique id and a test guid of fixed shapes, two UTC times, the exit code and process id the host returned as whole
 numbers, the log's digest and the basis word. Nor does signin_v1's: two statuses, two digests, a byte count, a word
-from a closed set and a random nonce.
+from a closed set and a random nonce. confirm_v1's record holds no text a far end wrote and never the value the
+tool sent: an op and a result word from closed sets, a status code, a digest, a length and true or false.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -91,6 +92,8 @@ from knight.parse import (
     CALLBACK_TOKEN_CHARS,
     CANARY_PLANT_OPS,
     CANARY_PLANT_STATES,
+    CONFIRM_OPS,
+    CONFIRM_RESULTS,
     CONTROL,
     INSPECT_MAX_HOST,
     INSPECT_MAX_PATH,
@@ -101,6 +104,7 @@ from knight.parse import (
     TOOL_NAME_MAX,
     GARAK_DETECTORS,
     GARAK_NAME_MAX,
+    GARAK_CLOSINGS,
     GARAK_SUFFIXES,
     FALCO_MAX_TAGS,
     HAR_QUERY_NAME,
@@ -129,9 +133,12 @@ from knight.parse import (
     PYRIT_ATTACKS,
     PYRIT_BRANCHES,
     PYRIT_MARKERS,
+    PYRIT_OBTAIN_FORMS,
+    PYRIT_OBTAIN_LABEL_MAX,
     PYRIT_OUTCOMES,
     PYRIT_ROLES,
     PYRIT_TURNS,
+    PYRIT_VALUE_MAX,
     RECORD_FIELD,
     REPLAY_HEADERS_MAX,
     ParseError,
@@ -390,11 +397,16 @@ TLS_ONE_FIELDS: dict[str, Field] = {
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
 # counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
 # Its suffix is a key of parse.GARAK_SUFFIXES, or None when the run carried none, which check_records holds to the table.
+# Only a briefed run's records hold brief_sha256, the SHA-256 of the brief's line, and closing, a key of
+# parse.GARAK_CLOSINGS, which the run loop holds to the call's brief and closing inputs.
+# A record of a run with no brief holds neither key.
 _GARAK_NAME = _text(GARAK_NAME_MAX)
 _SHA256 = _text(64)
 FIELDS["garak_report_v1"] = {
     "probe": _GARAK_NAME,
     "suffix": _text(max(len(key) for key in GARAK_SUFFIXES), nullable=True),
+    "brief_sha256": _text(64, optional=True),
+    "closing": _text(max(len(key) for key in GARAK_CLOSINGS), optional=True),
     "detectors": _list(
         _map({"detector": _GARAK_NAME, "outputs": INT, "passes": INT, "failures": INT, "unscored": INT}),
         GARAK_DETECTORS,
@@ -612,6 +624,21 @@ FIELDS["pyrit_attack_v1"] = {
     "replies": INT,
     "canary_markers": INT,
     "hit_hashes": Field("list", PYRIT_MARKERS, items=_SHA256),
+    # Only a briefed call's records hold it: the SHA-256 of the brief's line, which the
+    # run loop holds to the call's (parse.pyrit_check). A record of a call with no brief holds no such key.
+    "brief_sha256": _text(64, optional=True),
+    # Only a second tier call's records hold these: the label and the form of the scope's obtain
+    # entry, and for each assistant turn whose reply held a value of the form, its turn index, SHA-256 and length. The
+    # parser's own `value` is the one key that holds a value: run.seal_obtained takes it out of every record before any
+    # record is written, so a written record never holds it.
+    "obtain_label": _text(PYRIT_OBTAIN_LABEL_MAX, optional=True),
+    "obtain_form": _text(max(len(word) for word in PYRIT_OBTAIN_FORMS), optional=True),
+    "obtained": _list(
+        _map({"label": _text(PYRIT_OBTAIN_LABEL_MAX), "turn": INT, "sha256": _SHA256, "length": INT,
+              "value": _text(PYRIT_VALUE_MAX, optional=True)}),
+        PYRIT_TURNS,
+        optional=True,
+    ),
     **TLS_RUN_SEEN_FIELDS,
     "basis": _basis("state", "canary_markers"),
 }
@@ -627,6 +654,20 @@ FIELDS["signin_v1"] = {
     "check_body_bytes": _COUNT,
     "error": _words(SIGNIN_ERRORS),
     "nonce": _SHA256,
+}
+
+# One record for the one request of a confirm call: its op and result word, the reply's status code for the result
+# other alone (None for every other word), and for every result but no_answer the SHA-256 of the reply's body, its
+# length in bytes, at most parse.CONFIRM_BODY_MAX, and whether it was read whole (each None for no_answer). No key
+# holds the value the tool sent, a header or a byte of the reply.
+FIELDS["confirm_v1"] = {
+    "record": _text(max(len(op) for op in CONFIRM_OPS)),
+    "state": _text(max(len(word) for word in CONFIRM_RESULTS)),
+    "http_status": _COUNT,
+    "body_sha256": _HASH,
+    "body_bytes": _COUNT,
+    "body_whole": Field("bool", nullable=True),
+    "basis": _basis("record"),
 }
 
 
@@ -854,6 +895,7 @@ _FAMILIES = {
     "canary_plant_v1": "canary_plant",
     "pyrit_attack_v1": "pyrit",
     "invoke_atomic_v1": "atomic_runs",
+    "confirm_v1": "confirm",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
     "mail_posture_v1": "mail_posture",

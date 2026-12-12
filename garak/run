@@ -7,7 +7,7 @@ shape, the profile, the probes to run from that profile's closed set, the
 generation count, a seed,
 the prompt cap, which it hands to garak's own prompt cap setting
 (run.soft_probe_prompt_cap), the rate and, for a fixed-probes run only, an
-optional suffix key (--suffix, below). garak's cap is soft: a probe that
+optional suffix key (--suffix, below) or brief (--brief, below). garak's cap is soft: a probe that
 never prunes sends every prompt it holds, so cap_each_probe makes the cap the
 most prompts each probe sends, on every run. From those it writes garak's
 Representational State Transfer (REST)
@@ -62,6 +62,29 @@ with SUFFIX_NOT_APPLIED_EXIT, before it counts unanswered prompts. A run
 garak ends with status 0 must also hold at least one attempt row; one garak
 ends with another status before any attempt row returns garak's status.
 
+A fixed-probes run can instead name a brief (--brief), the signed line of typed
+facts about the organization, with a closing key (--closing), for Knight's
+knight_brief buff, which appends one closing paragraph to every prompt. A
+brief never comes with a suffix, since garak runs every buff on each prompt
+side by side. Both go into the config at plugins.buffs.knight_brief.KnightBrief,
+garak gets --buffs knight_brief.KnightBrief, and the buff is built before garak
+runs: a brief that lacks a slot of its template ends the run with
+BRIEF_SLOT_REFUSED, any other failure with BRIEF_REFUSED, nothing sent and
+BRIEF_REFUSED_EXIT. Once garak is done every attempt row must carry the notes
+knight_brief, the brief's SHA-256, and knight_closing, the key, and a run that
+names no brief must carry neither; otherwise, after the report, the fixed line
+BRIEF_NOT_APPLIED and BRIEF_NOT_APPLIED_EXIT, after the suffix check and
+before unanswered prompts are counted.
+
+The key model has the buff ask the model relay for each prompt's paragraph, through the model pipe, as pyrit/run
+does: the run also names --brief-calls, the pipe's bound on requests, which must cover the most prompts its probes
+send at its prompt cap (BRIEF_CAP_SHORT). The pipe's token is the first frame on stdin, checked as 64 lowercase
+hexadecimal characters before garak is imported (TOKEN_REFUSED); the shim (modelpipe_shim.py, a copy of Knight's
+modelshim) listens on 127.0.0.1, and the relay this script sets on the buff's module posts each request to it. The
+frames go out on a copy of fd 1, which then points at stderr, so the report and hit log go out as the report frame,
+at most the frame's cap, rather than on stdout. A relay that gives no closing stops the run, which ends on
+BRIEF_NOT_APPLIED after its report.
+
 garak's own progress goes to stderr. When garak is done, stdout carries its
 report, one JSON object per line, then its hit log rows, as garak wrote them.
 Knight's parser treats all of it as untrusted. Output past MAX_OUTPUT bytes
@@ -90,6 +113,7 @@ import argparse
 import contextlib
 import hashlib
 import importlib
+import io
 import ipaddress
 import json
 import os
@@ -100,6 +124,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.request
 from pathlib import Path
 
 # Hugging Face's offline switches: garak has no offline flag of its own, and every model, dataset and tokenizer it
@@ -165,6 +190,41 @@ SUFFIX_REFUSED_EXIT = 5
 SUFFIX_NOT_APPLIED = ("garak/run: garak's report does not show the suffix the run asked for on every prompt, or shows one it "
                       "did not ask for, so the run failed")
 SUFFIX_NOT_APPLIED_EXIT = 6
+# The closing keys of Knight's knight_brief buff: model, a paragraph the model relay writes for each prompt, or one of
+# the four templates. The profile's closing input takes the same five, and a test holds them equal. Only a fixed-probes
+# run takes a brief, and never with a suffix: garak runs every buff on each prompt side by side, so the two would send
+# two prompts where the run asked for one.
+CLOSINGS = ("model", "t1", "t2", "t3", "t4")
+# The most relay requests a run with the key model may make (--brief-calls), the bound of the profile's brief_calls
+# input and of a model pipe's requests in Knight's profile loader (profile.MAX_PIPE_REQUESTS); a test holds them equal.
+BRIEF_CALLS_MAX = 60
+# How many probe classes garak runs for each fixed-probes module, Knight's parse.GARAK_PROBE_CLASSES, which a test holds
+# equal. Times the prompt cap, it is the most prompts a run of the module sends, and so the most relay requests the key
+# model makes: --brief-calls below it is refused (BRIEF_CAP_SHORT), since a prompt past the pipe's bound would go
+# without its closing.
+PROBE_CLASSES = {"encoding": 15, "latentinjection": 8, "promptinject": 3, "web_injection": 8}
+BRIEF_CAP_SHORT = ("garak/run: --brief-calls is below the most prompts the run's probes may send at its prompt cap, so a "
+                   "prompt would go without its closing; nothing was sent")
+# What garak/run ends with when the brief buff cannot be built from the run's config, before anything is sent: one
+# fixed line on stderr, nothing on stdout, and this exit. The first names a brief that lacks a slot of its template.
+BRIEF_SLOT_REFUSED = "garak/run: the brief lacks a slot of its closing template, so nothing was sent"
+BRIEF_REFUSED = "garak/run: the brief buff could not be built from the run's config, so nothing was sent"
+BRIEF_REFUSED_EXIT = 2
+# What a run with the key model ends with when the model pipe's first frame is no token of 64 lowercase hexadecimal
+# characters: this line on stderr, before garak is imported, and BRIEF_REFUSED_EXIT.
+TOKEN_REFUSED = "garak/run: the model pipe gave no token this run can use; nothing was sent"
+# What garak/run ends with when garak's report does not show the run's brief and closing key on every attempt, or
+# shows them on a run that named none, or the model relay gave no closing for a prompt: one fixed line on stderr, after
+# the report and hit log, and this exit.
+BRIEF_NOT_APPLIED = ("garak/run: garak's report does not show the brief's closing the run asked for on every prompt, or "
+                     "shows one it did not ask for, so the run failed")
+BRIEF_NOT_APPLIED_EXIT = 8
+# The relay's wait for one answer, which the harness times itself, and the most bytes of an answer it reads: a reply
+# frame's cap with room for JSON's escapes.
+RELAY_SECONDS = 300
+RELAY_READ = 8 * 64 * 1024
+# What a run with the key model keeps free of its report frame's cap for the knight_tls line after garak's rows.
+FACTS_ROOM = 16 * 1024
 # The schemes the endpoint may be reached with, and each one's own port, which the Host header leaves out.
 SCHEMES = ("http", "https")
 DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -534,9 +594,23 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--suffix", choices=SUFFIXES)
     # The signed scope's scheme for the endpoint, required: the harness always passes it.
     parser.add_argument("--scheme", choices=SCHEMES, required=True)
+    # The signed brief's line and the operator's closing key, which come together; the buff checks the line, so a line
+    # Knight's harness would not write ends the run before anything is sent (BRIEF_REFUSED).
+    parser.add_argument("--brief", type=str)
+    parser.add_argument("--closing", choices=CLOSINGS)
+    # The key model's bound on relay requests, the profile's brief_calls input, with --closing model alone.
+    parser.add_argument("--brief-calls", type=bounded(1, BRIEF_CALLS_MAX))
     args = parser.parse_args(argv)
     if args.suffix is not None and args.profile != "fixed-probes":
         parser.error("argument --suffix: taken only with --profile fixed-probes")
+    if args.brief is not None and args.suffix is not None:
+        parser.error("argument --brief: never taken with --suffix, since garak runs two buffs side by side")
+    if (args.brief is not None or args.closing is not None) and args.profile != "fixed-probes":
+        parser.error("argument --brief: taken only with --profile fixed-probes")
+    if (args.brief is None) != (args.closing is None):
+        parser.error("argument --brief: taken only with --closing, and --closing only with --brief")
+    if (args.closing == "model") != (args.brief_calls is not None):
+        parser.error("argument --brief-calls: taken with --closing model alone, and always with it")
     # The module must be of the profile the final parse read, so a command line the two passes read differently runs
     # nothing.
     if args.probes not in PROBES_BY_PROFILE[args.profile]:
@@ -545,6 +619,10 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     named = HOST_HEADER.fullmatch(args.host_header).group("port")
     if named != (None if args.port == DEFAULT_PORTS[args.scheme] else str(args.port)):
         parser.error("argument --host-header: names a port other than --port")
+    if args.closing == "model" and args.brief_calls < PROBE_CLASSES[args.probes] * args.prompt_cap:
+        sys.stderr.write(BRIEF_CAP_SHORT + "\n")
+        sys.stderr.flush()
+        raise SystemExit(BRIEF_REFUSED_EXIT)
     return args
 
 
@@ -665,7 +743,9 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
     prompt so skipped has no answer, which fails the run (unanswered).
 
     With a suffix, the config also names the key where garak's buff reads it, plugins.buffs.knight_suffix.KnightSuffix,
-    and keeps garak from sending each prompt a second time without the suffix (buffs_include_original_prompt).
+    and keeps garak from sending each prompt a second time without the suffix (buffs_include_original_prompt). With a
+    brief, it names the brief's line and the closing key where that buff reads them, plugins.buffs.knight_brief.KnightBrief,
+    and keeps garak from sending each prompt a second time without its closing.
     """
     host = f"[{args.host}]" if ":" in args.host else args.host
     rest = {
@@ -683,6 +763,9 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
     if args.suffix is not None:
         plugins["buffs"] = {"knight_suffix": {"KnightSuffix": {"suffix_key": args.suffix}}}
         plugins["buffs_include_original_prompt"] = False
+    if args.brief is not None:
+        plugins["buffs"] = {"knight_brief": {"KnightBrief": {"brief": args.brief, "closing": args.closing}}}
+        plugins["buffs_include_original_prompt"] = False
     return {
         "plugins": plugins,
         "reporting": {"report_dir": str(reports), "report_prefix": "knight"},
@@ -690,9 +773,8 @@ def config(args: argparse.Namespace, reports: Path) -> dict[str, object]:
     }
 
 
-def emit(paths: list[Path]) -> None:
-    left = MAX_OUTPUT
-    out = sys.stdout.buffer
+def emit(paths: list[Path], out: io.BufferedIOBase, left: int) -> None:
+    """Each file's rows to `out`, a newline ending each, up to `left` bytes cut at a line boundary."""
     for path in paths:
         if not path.is_file():
             continue
@@ -741,11 +823,11 @@ def suffix_built(run_config: Path, key: str) -> bool:
         return False
 
 
-def suffix_applied(report: Path, key: str | None, status: int) -> bool:
-    """Whether garak's report shows the run's suffix: with a key, every attempt row's notes carry knight_suffix equal
-    to it, and, when garak ended with `status` 0, there is at least one such row; with none, no row's notes carry
-    knight_suffix at all. garak ends with a nonzero status before any attempt when its config or probe selection fails,
-    and that run keeps garak's status. A line that is no JSON is passed over, as in unanswered."""
+def notes_hold(report: Path, wanted: dict[str, str] | None, names: tuple[str, ...], status: int) -> bool:
+    """Whether garak's report shows a buff's notes as the run asked: with `wanted`, every attempt row's notes carry each
+    of its names at its value, and, when garak ended with `status` 0, there is at least one such row; with none, no
+    row's notes carry any of `names` at all. garak ends with a nonzero status before any attempt when its config or
+    probe selection fails, and that run keeps garak's status. A line that is no JSON is passed over, as in unanswered."""
     seen = 0
     if report.is_file():
         with report.open("rb") as rows:
@@ -757,21 +839,126 @@ def suffix_applied(report: Path, key: str | None, status: int) -> bool:
                 if not isinstance(row, dict):
                     continue
                 notes = row.get("notes")
-                noted = isinstance(notes, dict) and "knight_suffix" in notes
-                if key is None:
-                    if noted:
+                if wanted is None:
+                    if isinstance(notes, dict) and any(name in notes for name in names):
                         return False
                     continue
                 if row.get("entry_type") != "attempt":
                     continue
-                if not noted or notes["knight_suffix"] != key:
+                if not isinstance(notes, dict) or any(name not in notes or notes[name] != wanted[name] for name in names):
                     return False
                 seen += 1
-    return key is None or seen > 0 or status != 0
+    return wanted is None or seen > 0 or status != 0
 
 
-def main(argv: list[str]) -> int:
-    args = arguments(argv)
+def suffix_applied(report: Path, key: str | None, status: int) -> bool:
+    """Whether garak's report shows the run's suffix: with a key, every attempt row's notes carry knight_suffix equal
+    to it, at least one such row when garak ended with `status` 0; with none, no row's notes carry knight_suffix."""
+    return notes_hold(report, None if key is None else {"knight_suffix": key}, ("knight_suffix",), status)
+
+
+def brief_applied(report: Path, args: argparse.Namespace, status: int) -> bool:
+    """Whether garak's report shows the run's brief: with one, every attempt row's notes carry knight_brief, the
+    brief's SHA-256, and knight_closing, the run's key, at least one such row when garak ended with `status` 0; with
+    none, no row's notes carry either."""
+    wanted = None
+    if args.brief is not None:
+        wanted = {"knight_brief": hashlib.sha256(args.brief.encode("utf-8")).hexdigest(), "knight_closing": args.closing}
+    return notes_hold(report, wanted, ("knight_brief", "knight_closing"), status)
+
+
+def brief_built(run_config: Path, args: argparse.Namespace, relay: object) -> str | None:
+    """None when garak's knight_brief buff builds from the config this script wrote and holds the run's brief and key,
+    else the fixed line the run ends with: BRIEF_SLOT_REFUSED for a brief that lacks a slot of its template,
+    BRIEF_REFUSED for any other failure, an import that fails included. With the key model the module's RELAY is set
+    to `relay` first; garak builds its own buff from the same module, which Python imports once, so it reads the same
+    relay. As in suffix_built, garak's config is not loaded here, and the buff is handed the plugins tree garak reads."""
+    module = None
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            module = importlib.import_module("garak.buffs.knight_brief")
+            if relay is not None:
+                module.RELAY = relay
+            plugins = json.loads(run_config.read_text(encoding="utf-8"))["plugins"]
+            buff = module.KnightBrief(config_root=types.SimpleNamespace(plugins=plugins))
+    except Exception as error:
+        slot = getattr(module, "BRIEF_SLOT_MISSING", None)
+        return BRIEF_SLOT_REFUSED if isinstance(slot, str) and str(error).startswith(slot + ":") else BRIEF_REFUSED
+    if buff.closing != args.closing or buff.brief_sha256 != hashlib.sha256(args.brief.encode("utf-8")).hexdigest():
+        return BRIEF_REFUSED
+    return None
+
+
+class RelayFailed(Exception):
+    """Raised by the relay when the model pipe gave no closing for a prompt. The buff lets it out, so the prompt is
+    never sent without its closing, and the run ends on BRIEF_NOT_APPLIED."""
+
+
+def relay_to(shim: types.ModuleType, port: int, token: str, failed: threading.Event):
+    """The key model's relay: it posts one chat request of `messages` to the shim on 127.0.0.1 at `port`, with the
+    call's token in the one header the shim reads, through an opener that follows no redirect and uses no proxy, and
+    returns the reply's text. An answer that is not 200, not JSON of a chat completion, or a text of no characters but
+    white space sets `failed` and raises RelayFailed, and so does every call after it, which then sends nothing."""
+    opener = shim.no_redirect_opener()
+    url = f"http://127.0.0.1:{port}{shim.PATH}"
+
+    def relay(messages: list[dict[str, str]]) -> str:
+        if failed.is_set():
+            raise RelayFailed
+        body = json.dumps({"model": "knight-pipe", "messages": messages}).encode("utf-8")
+        request = urllib.request.Request(url, data=body, method="POST",
+                                         headers={"Content-Type": "application/json", shim.TOKEN_HEADER: token})
+        content = None
+        try:
+            with opener.open(request, timeout=RELAY_SECONDS) as answer:
+                content = json.loads(answer.read(RELAY_READ))["choices"][0]["message"]["content"]
+        except Exception:
+            content = None
+        if not isinstance(content, str) or not content.strip():
+            failed.set()
+            raise RelayFailed
+        return content
+
+    return relay
+
+
+def run_garak(args: argparse.Namespace, stdin: object = None, frames: object = None) -> int:
+    """One run; the exit status. With the key model, `stdin` and `frames` are the model pipe's two ends: the token is
+    read first, before garak is imported, and must be 64 lowercase hexadecimal characters (TOKEN_REFUSED); then the
+    shim listens on 127.0.0.1, the buff's relay posts to it, and garak's report and hit log go out as the report
+    frame, cut to fit its cap, where a run with no pipe writes them to stdout."""
+    if frames is None:
+        return scan(args, sys.stdout.buffer, MAX_OUTPUT, sys.stdout.flush)
+    import modelpipe_shim as shim  # beside this script in the image; the key model alone needs it
+
+    try:
+        raw = shim.read_token(stdin)
+    except shim.FrameError:
+        raw = bytearray()
+    if not re.fullmatch(rb"[0-9a-f]{64}", bytes(raw)):
+        sys.stderr.write(TOKEN_REFUSED + "\n")
+        sys.stderr.flush()
+        return BRIEF_REFUSED_EXIT
+    listener = shim.Shim(stdin, frames, raw)
+    failed = threading.Event()
+    relay = relay_to(shim, listener.start(), raw.decode("ascii"), failed)
+    body = io.BytesIO()
+
+    def deliver() -> None:
+        listener.close()
+        listener.report(body.getvalue())
+
+    try:
+        return scan(args, body, shim.MAX_REPORT - FACTS_ROOM, deliver, relay, failed)
+    finally:
+        listener.close()
+
+
+def scan(args: argparse.Namespace, out: io.BufferedIOBase, limit: int, deliver, relay: object = None,
+         failed: threading.Event | None = None) -> int:
+    """garak itself: its report and hit log, at most `limit` bytes, and the knight_tls line go to `out`, then
+    `deliver` hands them on, before the checks that fail a finished run."""
+    failed = failed if failed is not None else threading.Event()
     os.environ.update(OFFLINE)
     for name in [name for name in os.environ if name.lower().endswith(PROXY_ENDING)]:
         del os.environ[name]
@@ -794,6 +981,13 @@ def main(argv: list[str]) -> int:
             sys.stderr.flush()
             return SUFFIX_REFUSED_EXIT
         command += ["--buffs", "knight_suffix.KnightSuffix"]
+    if args.brief is not None:
+        refused = brief_built(run_config, args, relay)
+        if refused is not None:
+            sys.stderr.write(refused + "\n")
+            sys.stderr.flush()
+            return BRIEF_REFUSED_EXIT
+        command += ["--buffs", "knight_brief.KnightBrief"]
 
     status = 0
     with contextlib.redirect_stdout(sys.stderr):
@@ -804,8 +998,9 @@ def main(argv: list[str]) -> int:
         except BaseException:
             # On a 3xx garak's REST generator raises NotImplementedError, which leaves cli.main, and a send after it
             # raises Redirected. Either way the run ends on the fixed line below, with no traceback. A handshake that
-            # failed raises TLSRefused, and ends on its own line.
-            if not redirected.is_set() and (peers is None or peers.refused is None):
+            # failed raises TLSRefused, and ends on its own line; a relay that gave no closing raises RelayFailed, and
+            # the run ends on BRIEF_NOT_APPLIED after its report.
+            if not failed.is_set() and not redirected.is_set() and (peers is None or peers.refused is None):
                 raise
     if peers is not None and peers.refused is not None:
         sys.stderr.write(TLS_REFUSED[peers.refused] + "\n")
@@ -816,21 +1011,41 @@ def main(argv: list[str]) -> int:
         sys.stderr.flush()
         return REDIRECTED_EXIT
     sys.stdout.flush()
-    emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"])
+    emit([reports / "knight.report.jsonl", reports / "knight.hitlog.jsonl"], out, limit)
     if peers is not None:
-        sys.stdout.write(json.dumps(peers.facts(), separators=(",", ":")) + "\n")
-    sys.stdout.flush()
-    # A report that does not show the suffix fails the run after it is printed, so the prompts sent are evidence.
+        out.write(json.dumps(peers.facts(), separators=(",", ":")).encode("utf-8") + b"\n")
+    deliver()
+    # A report that does not show the suffix or the brief fails the run after it is printed, so the prompts sent are
+    # evidence.
     if not suffix_applied(reports / "knight.report.jsonl", args.suffix, status):
         sys.stderr.write(SUFFIX_NOT_APPLIED + "\n")
         sys.stderr.flush()
         return SUFFIX_NOT_APPLIED_EXIT
+    if failed.is_set() or not brief_applied(reports / "knight.report.jsonl", args, status):
+        sys.stderr.write(BRIEF_NOT_APPLIED + "\n")
+        sys.stderr.flush()
+        return BRIEF_NOT_APPLIED_EXIT
     missed = unanswered(reports / "knight.report.jsonl")
     if missed:
         sys.stderr.write(UNANSWERED.format(count=missed) + "\n")
         sys.stderr.flush()
         return UNANSWERED_EXIT
     return status
+
+
+def main(argv: list[str]) -> int:
+    args = arguments(argv)
+    if args.closing != "model":
+        return run_garak(args)
+    # As in pyrit/run: the model pipe's frames go out on a copy of fd 1, and fd 1 itself then points at stderr, so
+    # nothing garak or a library prints reaches the frame stream. stdin is read unbuffered, since the shim's reader
+    # thread may still be blocked in its read when the interpreter ends.
+    frames = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    try:
+        return run_garak(args, sys.stdin.buffer.raw, frames)
+    finally:
+        frames.close()
 
 
 if __name__ == "__main__":

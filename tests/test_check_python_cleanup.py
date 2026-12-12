@@ -207,7 +207,7 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call",
                  "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin")
 
@@ -249,17 +249,19 @@ BEFORE = {
              "--no-deps -r /opt/knight/requirements.txt && python /opt/knight/pipcheck.py && rm /opt/knight/pipcheck.py && ",
 }
 # What runs between the cleanup's reading of the library paths and the rest of it: nothing, or for garak the install of
-# Knight's knight_leak probe (M5 PR3 3.1) and knight_suffix buff (Row 5). The build copies both files to /opt/knight/
-# beside the requirements, and this copies each into the package pip made for it, makes those two files read only,
-# checks garak's gcg.txt against the hash the buff holds, rebuilds garak's plugin cache, which must list the probe and
-# the buff, and removes the copies in /opt/knight/. A COPY --chmod=0444 straight into the package made
-# garak/ and garak/probes/ directories of mode 0444, so the image's own user could import no garak at all.
+# Knight's knight_leak probe (M5 PR3 3.1), knight_suffix buff (Row 5) and knight_brief buff (step 9 of the brief plan).
+# The build copies the three files to /opt/knight/ beside the requirements, and this copies each into the package pip
+# made for it, makes those three files read only, checks garak's gcg.txt against the hash the suffix buff holds,
+# rebuilds garak's plugin cache, which must list the probe and both buffs, and removes the copies in /opt/knight/.
+# A COPY --chmod=0444 straight into the package made garak/ and garak/probes/ directories of mode 0444,
+# so the image's own user could import no garak at all.
 GARAK_PLUGIN_CACHE = (
     "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); "
     "shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); "
     "cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); "
     "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; "
     "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; "
+    "assert 'buffs.knight_brief.KnightBrief' in cache['buffs'], 'knight_brief is not in the plugin cache'; "
     "[shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]"
 )
 GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" '
@@ -267,9 +269,11 @@ GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079
 BETWEEN = {
     "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
              '&& cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" && chmod 0444 "$pure/garak/buffs/knight_suffix.py" '
-             f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py && ',
+             '&& cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" && chmod 0444 "$pure/garak/buffs/knight_brief.py" '
+             f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
+             '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
             "replay", "signin"}
 
 

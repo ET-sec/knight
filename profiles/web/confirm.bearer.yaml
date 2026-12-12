@@ -1,0 +1,86 @@
+# confirm bearer profile for the web lane: Knight's own tool makes one
+# attempt with a value a second tier call sealed into its slot, one GET of
+# the path the signed scope's obtain.systems entry names for the value's
+# label, at that system's address and port, with the value as a bearer token
+# in the Authorization header, and reports one of four closed words. Field
+# reference: docs/tools/web.md.
+#
+# Built by Knight from confirm/ (confirm.py, standard library only, base
+# image by digest, pip, ensurepip and every shell removed). The script is the
+# entrypoint: no shell runs. Plain http only: the tool takes no scheme and no
+# trust list, so an https system is out of its reach until a row adds one.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness
+# fills, and no input is free text:
+# - the address is {resolved_ip}, the one the gate approved for the target,
+#   and the port is the call's one port input (egress_port). The egress guard
+#   drops every packet to any other address or port.
+# - the path and the Host header are {confirm.path} and
+#   {confirm.host_header}, which the harness fills from the obtain.systems
+#   entry the label names: its path, and its target and port as the replay's
+#   Host header is built (findings.host_header). Only the confirm tool's web
+#   profile may pass either (profile._validate_confirm).
+# - the label is the call's obtain input, an obtain_ref, and the form is
+#   {ai.obtain_form}, the form the signed scope's obtain.secrets entry gives
+#   that label; both pass through the input's own argv_when_set entry, so
+#   args_sha256 binds them. This is the one profile outside the ai lane that
+#   may take an obtain_ref input. The tool refuses a run that names no label.
+#
+# The value never reaches an argument, an environment variable or a file.
+# The tool reads it as one frame on its standard input, copies it once into
+# the one request and zeroes both buffers. The run loop opens the label's
+# slot for a confirm profile that names credential_delivery stdin, spends it
+# at the call's commit and confirms a label at most once (run.key_route,
+# run.confirm_once). This profile names no credential_delivery yet, so the
+# run loop refuses every call to it before the gate (run.NO_CONFIRM_KEY) and
+# no value reaches the tool, and the gate refuses the tool while its catalog
+# status is proposed.
+#
+# The tool sends one request, follows no redirect, keeps no cookie and
+# retries nothing; the request is cut at 20 seconds. It prints a result word,
+# the status code for other alone, and the reply body's SHA-256 and length,
+# never a byte of the reply. The class is exploit and the catalog lists
+# credential_use under this profile's never-auto effects, so every call needs
+# its own signed approval (gate.rego, d9_signed_only) and runs only on
+# knight-net (gate.rego, web_exploit). The advisor never proposes it.
+id: confirm.bearer
+tool: confirm
+lane: web
+catalog_profile: bearer
+class: exploit
+build: confirm
+binary: /opt/knight/confirm.py
+upstream: https://github.com/ET-sec/knight
+license: Apache-2.0
+# MITRE ATT&CK: use alternate authentication material, an application access
+# token presented in place of a sign-in.
+attack: [T1550.001]
+mode_input: op
+# The egress guard opens the approved address on this one port and nothing
+# else; the gate checks the call carries it (catalog single_port).
+egress_port: port
+# The tool runs under seccomp/confirm.json, Docker's default seccomp profile
+# less the calls one process uses to trace or read another: a Knight-built
+# Python tool, standard library only, has no use for them.
+seccomp: confirm
+inputs:
+  op: {type: enum, values: [bearer], default: bearer}
+  port: {type: port}
+  obtain: {type: obtain_ref}
+argv_by_profile:
+  bearer: [confirm, bearer, --host, "{resolved_ip}", --host-header, "{confirm.host_header}", --port, "{inputs.port}", --path, "{confirm.path}"]
+argv_when_set:
+  obtain: [--label, "{inputs.obtain}", --form, "{ai.obtain_form}"]
+forbidden_flags: [--value, --token, --scheme]
+capabilities: []
+# The tool's one JSON line, read by confirm_v1 into the confirms field: an op, a result word, a status code for other,
+# and the reply body's SHA-256, length and wholeness, never the value or a byte of the reply.
+parser: confirm_v1
+timeout_seconds: 60
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl, stderr_summary]
+cleanup: nothing to undo; the one GET reads and changes nothing the tool knows of, though a system may count a failed sign-in against an account
+estimate:
+  requests_at_least: {bearer: 1}
+  more_when: never; the tool sends one request a run and follows no redirect

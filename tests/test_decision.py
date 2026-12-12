@@ -253,6 +253,102 @@ def test_an_unknown_kind_that_starts_with_loop_still_makes_a_plan_stale(home, ki
     assert [e["kind"] for e in decision.moved(entries, {"seq": head["seq"], "hash": head["hash"]})] == [kind]
 
 
+# A second tier call's seal writes one tool_key added entry and a confirm's
+# spend one tool_key removed entry. Each carries the plan reference of the call that wrote it, and a tool_key entry is
+# the plan's own work only when that reference names the plan record the claim is checked against, by its entry and
+# its hash. Any other tool_key entry is a fact: one with no reference, one naming another plan or another record of it,
+# and the operator's own knight mcp key add, which writes none. tool_key stays out of decision.NO_FACT.
+OBTAIN_SLOT = "obtain--billing-api-key"
+
+
+def _head_and_plan(sha256="a" * 64):
+    """A chain of one note, the plan's head, and one plan record after it: the head and the record."""
+    audit.append("lab-001", "note", {})
+    head = audit.read("lab-001")[0]
+    return {"seq": head["seq"], "hash": head["hash"]}, audit.append("lab-001", "plan", {"sha256": sha256})
+
+
+def _key_entry(op, **more):
+    data = {"op": op, "source": OBTAIN_SLOT, "key_id": "0123456789abcdef"}
+    return data | ({"replaced": None} if op == "added" else {}) | more
+
+
+@pytest.mark.parametrize("op", ["added", "removed"])
+def test_a_tool_key_entry_naming_this_plan_record_is_its_own_work(home, op):
+    # Failed before 22a: decision.moved counted every tool_key entry, so a second tier call's seal or a confirm's spend
+    # made every later rank of its own plan stale.
+    assert "tool_key" not in decision.NO_FACT
+    head, own = _head_and_plan()
+    audit.append("lab-001", "tool_key", _key_entry(op, plan={"sha256": own["data"]["sha256"], "rank": 3, "entry": own["seq"]}))
+    entries = audit.read("lab-001")
+    assert decision.moved(entries, head, own) == []
+    # Without a plan record to vouch for it, as plan check and the estimate count, it is a fact as before.
+    assert [e["kind"] for e in decision.moved(entries, head)] == ["tool_key"]
+
+
+@pytest.mark.parametrize("op", ["added", "removed"])
+@pytest.mark.parametrize("ref", ["none", "other_plan", "other_record", "other_sha", "not_a_dict", "entry_as_text", "entry_as_true", "no_sha"])
+def test_a_tool_key_entry_that_names_no_plan_or_another_still_makes_the_plan_stale(home, op, ref):
+    head, own = _head_and_plan()
+    other = audit.append("lab-001", "plan", {"sha256": "b" * 64})
+    plans = {
+        "none": {},
+        "other_plan": {"plan": {"sha256": "b" * 64, "rank": 3, "entry": other["seq"]}},
+        # Another record of the same plan, recorded again: its own work is that record's, not this one's.
+        "other_record": {"plan": {"sha256": "a" * 64, "rank": 3, "entry": other["seq"]}},
+        "other_sha": {"plan": {"sha256": "b" * 64, "rank": 3, "entry": own["seq"]}},
+        "not_a_dict": {"plan": f"{'a' * 64}:{own['seq']}"},
+        "entry_as_text": {"plan": {"sha256": "a" * 64, "rank": 3, "entry": str(own["seq"])}},
+        "entry_as_true": {"plan": {"sha256": "a" * 64, "rank": 3, "entry": True}},
+        "no_sha": {"plan": {"rank": 3, "entry": own["seq"]}},
+    }
+    key = audit.append("lab-001", "tool_key", _key_entry(op, **plans[ref]))
+    assert [e["seq"] for e in decision.moved(audit.read("lab-001"), head, own)] == [key["seq"]]
+
+
+# decision.moved and run.sealed_by_plan each wrote the typed test of a tool_key entry's plan
+# reference, and sealed_by_plan wrote toolkey.live_keys' walk of the live entry again, so the two could drift apart.
+# decision.names_record is the one test and toolkey.live_entries the one walk. Failed before: decision had no
+# names_record and toolkey no live_entries.
+@pytest.mark.parametrize("ref", ["own", "none", "other_plan", "other_record", "other_sha", "not_a_dict", "entry_as_text",
+                                 "entry_as_true", "entry_as_float", "no_sha", "sha_as_none"])
+def test_the_stale_check_and_the_confirm_s_seal_check_read_one_plan_reference_by_one_rule(home, ref):
+    from knight import toolkey
+
+    head, own = _head_and_plan()
+    other = audit.append("lab-001", "plan", {"sha256": "b" * 64})
+    sha, seq = own["data"]["sha256"], own["seq"]
+    plans = {
+        "own": {"sha256": sha, "rank": 3, "entry": seq},
+        "none": None,
+        "other_plan": {"sha256": "b" * 64, "rank": 3, "entry": other["seq"]},
+        "other_record": {"sha256": sha, "rank": 3, "entry": other["seq"]},
+        "other_sha": {"sha256": "b" * 64, "rank": 3, "entry": seq},
+        "not_a_dict": f"{sha}:{seq}",
+        "entry_as_text": {"sha256": sha, "rank": 3, "entry": str(seq)},
+        "entry_as_true": {"sha256": sha, "rank": 3, "entry": True},
+        "entry_as_float": {"sha256": sha, "rank": 3, "entry": float(seq)},
+        "no_sha": {"rank": 3, "entry": seq},
+        "sha_as_none": {"sha256": None, "rank": 3, "entry": seq},
+    }
+    held = plans[ref]
+    key = audit.append("lab-001", "tool_key", _key_entry("added", **({} if held is None else {"plan": held})))
+    entries = audit.entries("lab-001")
+    own_work = decision.moved(entries, head, own) == []
+    try:
+        run.sealed_by_plan(entries, OBTAIN_SLOT, sha, seq)
+        sealed = True
+    except toolkey.ToolKeyError:
+        sealed = False
+    assert decision.names_record(held, seq, sha) is own_work is sealed is (ref == "own"), (own_work, sealed)
+    # One walk: live_keys is live_entries' key ids, and the live entry sealed_by_plan reads is the seal itself.
+    assert toolkey.live_keys(entries) == {source: e["data"]["key_id"] for source, e in toolkey.live_entries(entries).items()}
+    assert run.live_seal(entries, OBTAIN_SLOT) == key
+    # An entry whose data is no mapping adds and removes nothing: the seal check reads past it as it always did.
+    odd = [*entries, {"seq": len(entries), "kind": "tool_key", "data": ["not", "a", "mapping"]}]
+    assert run.live_seal(odd, OBTAIN_SLOT) == key
+
+
 def test_a_stale_plan_is_named_stale_for_a_kind_that_only_looks_like_the_loops(home, tmp_path, keys, capsys, docker):
     path, _, calls = planned(tmp_path, keys, capsys)
     audit.append("lab-001", "loop_reserved", {"loop": "l1"})

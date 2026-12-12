@@ -50,7 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ZAP_JAR = "/zap/zap-2.17.0.jar"
+ZAP_JAR = "/zap/zap-2.17.1.jar"
 JAVA = "/usr/bin/java"
 HEAP = "-Xmx1g"
 USER_AGENT = "knight-zap (authorized security test)"

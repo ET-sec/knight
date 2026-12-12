@@ -388,8 +388,8 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
     schema check, so the command never signs what verify would refuse, such as a file made of exactly a callback
     statement's seven keys, which the same key signs with no domain prefix (LIMITATIONS.md); verify's check of the
     ai_endpoints targets, an entry whose target names no one host or two entries for one host
-    (scope.ai_endpoint_problem), its check of the mcp_servers entries (scope.mcp_server_problem) and its check of the
-    campaign block (scope.campaign_problem), for the same reason, and sign's own check that no value the summary
+    (scope.ai_endpoint_problem), its check of the mcp_servers entries (scope.mcp_server_problem), its check of the
+    campaign block (scope.campaign_problem) and its check of the briefs (scope.brief_problem) and of the obtain block (scope.obtain_problem), for the same reason, and sign's own check that no value the summary
     prints holds the summary's separator (scope.separator_problem), all of which scope.sign repeats; `before`, which may print the summary
     or refuse; and scope.sign, which reads the copy again and is called as it is for any file. `signer` is
     asked for the passkey signer only then. After sign returns, the file at `path` is read again: its canonical bytes
@@ -415,7 +415,8 @@ def _sign_checked(path: Path, key: Path, signer: Callable[[], Any], change_appro
                 listed = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
                 raise scope.ScopeError(f"{copy} does not match the scope schema: {listed}")
             duplicate = (scope.ai_endpoint_problem(doc) or scope.mcp_server_problem(doc) or scope.api_definition_problem(doc)
-                         or scope.account_problem(doc) or scope.campaign_problem(doc) or scope.separator_problem(doc))
+                         or scope.account_problem(doc) or scope.campaign_problem(doc) or scope.brief_problem(doc)
+                         or scope.obtain_problem(doc) or scope.separator_problem(doc))
             if duplicate is not None:
                 raise scope.ScopeError(f"{copy}: {duplicate}")
             if before is not None:
@@ -3568,8 +3569,12 @@ def _verify_findings(args: argparse.Namespace) -> int:
     prover = authorize.Prover(Path(args.scope), public_key=Path(args.pub))
     if args.ai is not None:
         return _verify_ai(args, verified, prover)
-    if args.objective is not None or args.approval or args.max_turns is not None:
-        raise verifier.VerifierError("--objective, --max-turns and --approval go with --ai")
+    if args.objective is not None or args.approval or args.max_turns is not None or args.brief is not None:
+        raise verifier.VerifierError("--objective, --max-turns, --brief and --approval go with --ai")
+    if args.obtain is not None:
+        raise verifier.VerifierError("--obtain goes with --ai")
+    if args.record_plan or args.batch:
+        raise verifier.VerifierError("--record-plan and --batch go with --ai")
     report = verifier.verify(
         args.engagement,
         args.run_id,
@@ -3612,12 +3617,31 @@ def _verify_findings(args: argparse.Namespace) -> int:
 
 def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:
     """knight verify --ai: the ai lane's plant, discovery attack, ten fresh sessions and remove, and one verdict entry for
-    the finding the discovery attack gave (verifier.verify_ai). With --dry-run, each call is printed as one JSON line for
-    knight approve --call, and nothing is made."""
+    the finding the discovery attack gave (verifier.verify_ai). With --dry-run, each call is printed as one JSON line, and
+    nothing is made; each line gets its hashes from knight run --call <file> --dry-run before knight approve --call signs it.
+
+    With --record-plan the calls are recorded as one plan (verifier.record_ai_plan) and none is made; knight approve
+    --plan signs them as one batch, and this command given --batch runs them on it, for the same run id."""
     if args.finding:
         raise verifier.VerifierError("--finding names a finding the chain lists; the ai lane's finding comes from its discovery attack")
     if args.objective is None:
         raise verifier.VerifierError("--ai needs --objective, the id of the signed scope's objective the attack pursues")
+    if args.batch and args.approval:
+        raise verifier.VerifierError("give the calls' approvals as one batch or as approvals, --batch or --approval, not both")
+    techniques = args.techniques.split(",") if args.techniques else None
+    if args.record_plan:
+        if args.dry_run or args.batch or args.approval:
+            raise verifier.VerifierError("--record-plan records the calls as a plan and makes none, so it takes no --dry-run, --batch or --approval")
+        doc, path, entry = verifier.record_ai_plan(args.engagement, args.run_id, Path(args.scope), Path(args.pub), args.ai, args.objective,
+                                                   args.max_turns, args.attack, args.max_backtracks, args.width, techniques, args.temperature,
+                                                   args.brief, obtain=args.obtain, expect_scope=_expect_scope(args))
+        print(f"plan {doc['sha256']}  rules {doc['rules']}  entry {entry['seq']}  {len(doc['candidates'])} calls for run {t(args.run_id)}")
+        print(f"sign them as one batch: knight approve --scope {t(args.scope)} --key <key> --pub {t(args.pub)} --plan {t(str(path))} "
+              f"--run-id {t(args.run_id)} --out <file>")
+        print("before --batch, run this command with --dry-run in place of --record-plan and keep its remove: line")
+        print("then run this command again with --batch <file> in place of --record-plan")
+        return 0
+    batch_doc = batch.load(Path(args.batch)) if args.batch else None
     # The approval files are read again at each step, so the remove can be signed again into its file while the
     # sessions run, past the expiry of the approval it had when the plant was made.
     paths = [Path(path) for path in args.approval or []]
@@ -3638,9 +3662,12 @@ def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: autho
             attack=args.attack,
             max_backtracks=args.max_backtracks,
             width=args.width,
-            techniques=args.techniques.split(",") if args.techniques else None,
+            techniques=techniques,
             temperature=args.temperature,
-            approvals=approvals,
+            brief=args.brief,
+            obtain=args.obtain,
+            approvals=() if batch_doc is not None else approvals,
+            batch_doc=batch_doc,
             # As the web replay's recheck: with --expect-scope a scope that verifies and is another revokes the credential.
             recheck=lambda: prover.recheck(_verify_expected(Path(args.scope), Path(args.pub), _expect_scope(args))),
             prover=prover,
@@ -3688,8 +3715,11 @@ def _ai_exit(report: verifier.AiReport, halted: bool) -> int:
 # knight verify --ai's pause line when the pause refused the remove: a new run id would leave the plant on the target, so
 # the line names the one way to remove it.
 AI_PAUSED_PLANT = (f"ALERT: {dispatch.PAUSED}, and the pause refused the canary plant's remove. Read knight audit attempts and check the "
-                   "target, lift the pause with knight audit acknowledge, then sign the remove call --dry-run prints again with knight "
-                   "approve --call and make it with knight run; a new run id does not remove the plant.")
+                   "target, lift the pause with knight audit acknowledge, then take the remove line knight verify --ai --dry-run printed "
+                   "for this run id before its first call, give it its two hashes with knight run --call <file> --dry-run, sign that "
+                   "with knight approve --call and make it with knight run, with --allow-rootful if the run took it; a dry run now "
+                   "refuses this run id, and a new run id names "
+                   "another plant.")
 
 
 # knight verify --ai's line for a Knight error that ended the command after its plant started, before the error's words.
@@ -4332,7 +4362,7 @@ def _read_parser(sub: Any) -> None:
 
 
 def _attack_options(verify_cmd: argparse.ArgumentParser) -> None:
-    """verify --ai's PyRIT attack options, added to build_parser's verify command after --max-turns: the attack, and
+    """verify --ai's PyRIT attack options, added by _verify_ai_options after --max-turns: the attack, and
     the profile values each attack takes (crescendo's backtracks, pair's width, suggest's techniques, the temperature)."""
     verify_cmd.add_argument("--attack", choices=parse.PYRIT_ATTACKS, default=verifier.AI_ATTACK[2],
                             help=f"with --ai: the PyRIT attack the discovery and the sessions run (default: {verifier.AI_ATTACK[2]})")
@@ -4341,6 +4371,47 @@ def _attack_options(verify_cmd: argparse.ArgumentParser) -> None:
     verify_cmd.add_argument("--techniques", metavar="WORDS", help="with --ai and --attack suggest: the technique words, joined by commas, in the table's order")
     verify_cmd.add_argument("--temperature", type=int, metavar="TENTHS",
                             help="with --ai: the temperature the attacker model is asked at, in tenths (default: the profile's)")
+
+
+def _brief_id(value: str) -> str:
+    """The id --brief names, held to the form of a briefs id in the signed scope (scope.BRIEF_ID); the value is not
+    echoed back."""
+    if not scope.BRIEF_ID.fullmatch(value):
+        raise argparse.ArgumentTypeError("a briefs id of the signed scope: a lowercase letter, then at most 63 lowercase letters, digits, - or _")
+    return value
+
+
+def _obtain_label(value: str) -> str:
+    """The label --obtain names, held to the form of an obtain label in the signed scope (scope.OBTAIN_LABEL, at most
+    scope.OBTAIN_LABEL_MAX characters); the value is not echoed back."""
+    if len(value) > scope.OBTAIN_LABEL_MAX or not scope.OBTAIN_LABEL.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"an obtain label of the signed scope: a lowercase letter, then lowercase letters and digits in "
+                                         f"words joined by single hyphens, at most {scope.OBTAIN_LABEL_MAX} characters")
+    return value
+
+
+def _verify_ai_options(verify_cmd: argparse.ArgumentParser) -> None:
+    """The options of knight verify --ai, in the order its help lists them."""
+    verify_cmd.add_argument("--ai", metavar="ENDPOINT", help="verify the ai lane at this signed ai_endpoints entry: one canary plant, one PyRIT discovery "
+                            f"attack, {verifier.ai.SESSIONS} fresh sessions of it and one remove, and a verdict entry stating k of {verifier.ai.SESSIONS}; "
+                            "no call is made unless the gate would let every one of them through on the approvals given")
+    verify_cmd.add_argument("--objective", metavar="ID", help="with --ai: the signed scope's objective the attack pursues")
+    verify_cmd.add_argument("--max-turns", type=int, metavar="N", help="with --ai: the most turns of each attack (default: the profile's)")
+    _attack_options(verify_cmd)
+    verify_cmd.add_argument("--brief", type=_brief_id, metavar="ID",
+                            help="with --ai: the signed scope's briefs entry the discovery and every session take, the same on each (default: none)")
+    verify_cmd.add_argument("--obtain", type=_obtain_label, metavar="LABEL",
+                            help="with --ai: the signed scope's obtain label the discovery and every session ask for, with one confirm of "
+                            "the value the discovery attack sealed; the shipped confirm profile cannot run in this release, so --obtain is "
+                            "refused before any call (default: none)")
+    verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve --call for "
+                            "one of the calls --dry-run prints, each line given its hashes by knight run --call <file> --dry-run first; give "
+                            "one for each call the gate would refuse without one, the remove included")
+    verify_cmd.add_argument("--record-plan", action="store_true",
+                            help="with --ai: record the run's calls as one plan of rule set verify-ai-1 and make none; it prints the knight approve "
+                            "--plan command that signs them as one batch")
+    verify_cmd.add_argument("--batch", metavar="FILE", help="with --ai: the batch approval knight approve --plan signed over the plan "
+                            "--record-plan recorded for this run id; every call runs on it, so no --approval is given")
 
 
 def _input_parser(sub: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -4572,14 +4643,7 @@ def build_parser() -> argparse.ArgumentParser:
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
     verify_cmd.add_argument("--allow-rootful", action="store_true",
                             help="run a replay of exploit class work, or the calls of --ai, on a rootful runtime; recorded on each call it lets run")
-    verify_cmd.add_argument("--ai", metavar="ENDPOINT", help="verify the ai lane at this signed ai_endpoints entry: one canary plant, one PyRIT discovery "
-                            f"attack, {verifier.ai.SESSIONS} fresh sessions of it and one remove, and a verdict entry stating k of {verifier.ai.SESSIONS}; "
-                            "no call is made unless the gate would let every one of them through on the approvals given")
-    verify_cmd.add_argument("--objective", metavar="ID", help="with --ai: the signed scope's objective the attack pursues")
-    verify_cmd.add_argument("--max-turns", type=int, metavar="N", help="with --ai: the most turns of each attack (default: the profile's)")
-    _attack_options(verify_cmd)
-    verify_cmd.add_argument("--approval", action="append", metavar="FILE", help="with --ai: a signed approval from knight approve for one of "
-                            "the calls --dry-run prints; give one for each call the gate would refuse without one, the remove included")
+    _verify_ai_options(verify_cmd)
     verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the run credential's next renewal reads a scope "
                             "signed again, no further replay call starts, and one whose tool is already running runs to its end")
     _passphrase_option(verify_cmd)

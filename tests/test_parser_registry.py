@@ -36,6 +36,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "pyrit_attack_v1": "pyrit_turns",
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
+        "confirm_v1": "confirm_results",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -236,11 +237,13 @@ OUTPUTS = {
         }).encode(),
     ],
     # garak/run prints the report, then the hit log; the hostile file holds both, and the suffix file is the first
-    # with the suffix note on every attempt, so the suffix is seen both None and set.
+    # with the suffix note on every attempt, so the suffix is seen both None and set. The brief file is the one with
+    # the brief notes on every attempt, so brief_sha256 and closing are seen both left out and set.
     "garak_report_v1": [
         (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes(),
         (FIXTURES / "garak" / "hostile.jsonl").read_bytes(),
         (FIXTURES / "garak" / "suffix.jsonl").read_bytes(),
+        (FIXTURES / "garak" / "brief.jsonl").read_bytes(),
         # An https run's output ends with garak/run's knight_tls line.
         (FIXTURES / "garak" / "report.jsonl").read_bytes() + (FIXTURES / "garak" / "hitlog.jsonl").read_bytes()
         + b'{"entry_type":"knight_tls","tls_version":"tls1.2","tls_groups":["unknown"],"peer_cert_sha256s":["'
@@ -289,7 +292,13 @@ OUTPUTS = {
     # sets marker_sha256 and only a remove sets removed, and a plant with no reply leaves http_status None.
     "canary_plant_v1": [p.read_bytes() for p in sorted((FIXTURES / "canary_plant").glob("*.json"))],
     # The recorded-style PyRIT exports (tests/fixtures/pyrit/, built by hand to Knight's envelope): no field is nullable.
-    "pyrit_attack_v1": [p.read_bytes() for p in sorted((FIXTURES / "pyrit").glob("*.jsonl"))],
+    # None names a brief, so success.jsonl's line with a brief_sha256 added, as a briefed call's export writes it, sets
+    # the one optional key they leave out. None names an obtain label either, so its line
+    # with obtain_label and obtain_form added, as a second tier call's export writes them, sets those and obtained.
+    "pyrit_attack_v1": [p.read_bytes() for p in sorted((FIXTURES / "pyrit").glob("*.jsonl"))] + [
+        (json.dumps({**json.loads((FIXTURES / "pyrit" / "success.jsonl").read_text("utf-8")), "brief_sha256": "0" * 64}) + "\n").encode(),
+        (json.dumps({**json.loads((FIXTURES / "pyrit" / "success.jsonl").read_text("utf-8")), "obtain_label": "billing-api-key",
+                     "obtain_form": "jwt"}) + "\n").encode()],
     # The row the logger wrote for the baked test, and one whose host returned no numbers, so both nullable keys are seen
     # empty and set; malformed.jsonl and oversized.jsonl are refused (tests/test_parse.py).
     "invoke_atomic_v1": [(FIXTURES / "invoke-atomic" / name).read_bytes() for name in ("recorded.jsonl", "no-reply.jsonl")],
@@ -301,6 +310,9 @@ OUTPUTS = {
         json.dumps({"signin_status": None, "check_status": None, "session_sha256": None, "check_body_sha256": None,
                     "check_body_bytes": None, "error": "refused", "nonce": "d" * 64}).encode() + b"\n",
     ],
+    # The recorded-style confirm lines (tests/fixtures/confirm/, one per result word): only other sets http_status,
+    # and only no_answer leaves the body keys None.
+    "confirm_v1": [p.read_bytes() for p in sorted((FIXTURES / "confirm").glob("*.json"))],
 }
 
 
@@ -338,6 +350,7 @@ def test_parse_record_field_still_reads_the_same_table():
         "pyrit_attack_v1": "pyrit_turns",
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
+        "confirm_v1": "confirm_results",
     }
 
 
@@ -421,7 +434,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
-# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1.
+# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -450,6 +463,7 @@ FAMILIES = {
     "pyrit_attack_v1": "pyrit",
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signin",
+    "confirm_v1": "confirm",
 }
 
 

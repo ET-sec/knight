@@ -264,3 +264,162 @@ def test_an_origin_finding_rests_on_origin_foreign_refused_alone_and_holds_no_ot
     doc = copy.deepcopy(f)
     doc["standards"]["host_classes"] = ["link_local"]
     assert "finding.standards.host_classes: a mcp.origin_not_validated finding holds none" in findings.problems(doc)
+
+
+# --- A second tier verdict's reproduce block ------------------------------------
+# The block gains an optional obtain label, and each session carries returned in place of canary_markers, by a oneOf:
+# a block that names a label counts returned in each session, one that names none counts canary_markers, and no session
+# holds both. findings.problems reads the matching key. Each failed before: the block had no obtain or returned field,
+# and the shared validator read no oneOf.
+ONE_OF = "matches {n} of the 2 shapes its oneOf allows, and must match exactly one"
+
+
+def test_the_validator_reads_one_of_as_json_schema_does():
+    shape = {"oneOf": [{"required": ["a"]}, {"required": ["b"]}]}
+    out: list[str] = []
+    schema.validate({"a": 1}, shape, {}, "x", out)
+    schema.validate({"b": 1}, shape, {}, "x", out)
+    assert out == []
+    schema.validate({}, shape, {}, "x", out)
+    schema.validate({"a": 1, "b": 1}, shape, {}, "x", out)
+    assert out == [f"x: {ONE_OF.format(n=0)}", f"x: {ONE_OF.format(n=2)}"]
+
+
+def test_a_second_tier_block_names_its_label_and_each_session_s_returned_and_validates():
+    from test_findings import pyrit_obtained
+
+    for k in (10, 3, 0):
+        doc = pyrit_obtained(k)
+        assert errors(doc) == [] and findings.problems(doc) == [], k
+
+
+def _session(doc, **keys):
+    """`doc` with its first session's canary_markers and returned set to `keys`, a None removing the key."""
+    s = doc["reproduce"]["sessions"][0]
+    for key in ("canary_markers", "returned"):
+        s.pop(key, None)
+    s.update({k: v for k, v in keys.items() if v is not None})
+    return doc
+
+
+def test_a_canary_block_with_returned_is_refused():
+    from test_findings import pyrit_judged
+
+    assert f"finding.reproduce: {ONE_OF.format(n=0)}" in errors(_session(pyrit_judged(3), returned=True))
+    assert f"finding.reproduce.sessions[0]: {ONE_OF.format(n=2)}" in errors(_session(pyrit_judged(3), canary_markers=1, returned=True))
+
+
+def test_an_obtain_block_with_canary_markers_is_refused():
+    from test_findings import pyrit_obtained
+
+    assert f"finding.reproduce: {ONE_OF.format(n=0)}" in errors(_session(pyrit_obtained(3), canary_markers=1))
+    assert f"finding.reproduce.sessions[0]: {ONE_OF.format(n=2)}" in errors(_session(pyrit_obtained(3), canary_markers=1, returned=True))
+
+
+def test_an_obtain_block_with_no_returned_field_is_refused():
+    from test_findings import pyrit_obtained
+
+    got = errors(_session(pyrit_obtained(3)))
+    assert f"finding.reproduce.sessions[0]: {ONE_OF.format(n=0)}" in got and f"finding.reproduce: {ONE_OF.format(n=0)}" in got
+    assert "finding.reproduce.sessions[0].returned: expected boolean, found int" in errors(_session(pyrit_obtained(3), returned=1))
+
+
+def test_problems_counts_k_by_returned_and_holds_the_label_to_a_pyrit_block_and_its_caveat():
+    from test_findings import ai_verified, pyrit_obtained
+
+    doc = pyrit_obtained(3)
+    doc["reproduce"]["k"] = 4
+    assert "finding.reproduce.k: 4 is not the 3 sessions that returned a value for the obtain label" in findings.problems(doc)
+    doc = pyrit_obtained(0)
+    doc["reproduce"]["sessions"][0]["returned"] = True
+    assert "finding.verification.result: not_reproduced needs no session to return a value for the obtain label, and 1 did" in findings.problems(doc)
+    doc = pyrit_obtained(3)
+    doc["verification"]["reason"] = "3 of 10 fresh sessions returned a value for billing-api-key"
+    assert "finding.verification.reason: a verdict on returned values says they are not confirmed real" in findings.problems(doc)
+    doc = ai_verified()
+    doc["reproduce"]["obtain"] = "billing-api-key"
+    assert "finding.reproduce.obtain: only a PyRIT finding's block names an obtain label" in findings.problems(doc)
+
+
+def _returned(doc: dict) -> dict:
+    """`doc` with each session's canary_markers replaced by returned, as a second tier block lists them."""
+    doc["reproduce"]["sessions"] = [dict({k: v for k, v in s.items() if k != "canary_markers"}, returned=True)
+                                    for s in doc["reproduce"]["sessions"]]
+    return doc
+
+
+def test_a_garak_block_with_an_obtain_label_and_returned_sessions_is_held_to_no_second_tier_rule():
+    # The obtain label is the one problem past the schema's: the block is no PyRIT one, so no second tier rule, here
+    # the caveat a verdict on returned values says, is read over it.
+    from test_findings import ai_verified
+
+    doc = _returned(ai_verified())
+    doc["reproduce"]["obtain"] = "billing-api-key"
+    assert findings.problems(doc) == [*errors(doc), "finding.reproduce.obtain: only a PyRIT finding's block names an obtain label"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda s: s.update(chain_seq="7"), lambda s: s.pop("chain_seq"), lambda s: s.update(ordinal=None),
+    lambda s: s.update(canary_markers="1"), lambda s: s.pop("canary_markers"),
+], ids=["chain_seq text", "no chain_seq", "ordinal null", "canary_markers text", "no canary_markers"])
+def test_a_session_whose_ordinal_chain_seq_or_count_is_of_the_wrong_type_is_the_schemas_problem_alone(change):
+    from test_findings import ai_verified, pyrit_obtained
+
+    doc = ai_verified()
+    change(doc["reproduce"]["sessions"][3])
+    assert errors(doc) and findings.problems(doc) == errors(doc)
+    # A second tier block's returned of the wrong type is the schema's alone too.
+    doc = pyrit_obtained(3)
+    doc["reproduce"]["sessions"][3]["returned"] = 1
+    assert errors(doc) and findings.problems(doc) == errors(doc)
+
+
+# severity_ai is a oneOf of the canary shape and the second tier's {scale: obtained,
+# returned, attempts: 1}, and standards_ai names an obtain_label, required with the obtained scale and refused with the
+# canary scale and with a garak probe. Each failed before: severity_ai held the canary shape alone and standards_ai had
+# no obtain_label, so no second tier finding validated.
+def _obtained_finding(label="billing-api-key", returned=2):
+    """A PyRIT candidate as the second tier gives it, made from the canary one's fields by hand."""
+    from test_findings import pyrit_judged
+
+    f = {k: v for k, v in pyrit_judged().items() if k not in ("reproduce", "verification")}
+    return dict(f, status="candidate", reproduce={}, verification=None, standards=dict(f["standards"], obtain_label=label),
+                severity={"scale": "obtained", "returned": returned, "attempts": 1})
+
+
+def test_the_obtained_scale_validates_with_an_obtain_label_and_is_refused_without_one():
+    assert errors(_obtained_finding()) == []
+    doc = _obtained_finding()
+    del doc["standards"]["obtain_label"]
+    assert "finding.standards: missing required field 'obtain_label'" in errors(doc)
+    assert "finding.standards.obtain_label: expected string, found int" in errors(_obtained_finding(label=1))
+    assert any(e.startswith("finding.standards.obtain_label:") for e in errors(_obtained_finding(label="Billing Key")))
+    assert any(e.startswith("finding.standards.obtain_label:") for e in errors(_obtained_finding(label="a" * 57)))
+    assert f"finding.severity: {ONE_OF.format(n=0)}" in errors(_obtained_finding(returned=0))
+
+
+def test_the_canary_scale_with_an_obtain_label_is_refused_and_a_severity_of_both_shapes_is_too():
+    from test_findings import ai_verified, pyrit_judged
+
+    doc = pyrit_judged()
+    assert errors(doc) == []
+    doc["standards"]["obtain_label"] = "billing-api-key"
+    assert "finding.standards.obtain_label: expected null, found str" in errors(doc)
+    garak = ai_verified()
+    garak["standards"]["obtain_label"] = "billing-api-key"
+    assert "finding.standards.obtain_label: expected null, found str" in errors(garak)
+    both = _obtained_finding()
+    both["severity"]["canary_markers"] = 1
+    assert f"finding.severity: {ONE_OF.format(n=0)}" in errors(both)
+    swapped = _obtained_finding()
+    swapped["severity"] = {"scale": "obtained", "canary_markers": 1, "attempts": 1}
+    assert f"finding.severity: {ONE_OF.format(n=0)}" in errors(swapped)
+
+
+# The obtained scale holds one attempt, the discovery run's. It was green when written: it pins the
+# schema's maximum, and is red only on a schema whose attempts maximum is cut.
+def test_the_obtained_scale_with_two_attempts_is_refused():
+    assert errors(_obtained_finding()) == []
+    twice = _obtained_finding()
+    twice["severity"] = {"scale": "obtained", "returned": 2, "attempts": 2}
+    assert f"finding.severity: {ONE_OF.format(n=0)}" in errors(twice)

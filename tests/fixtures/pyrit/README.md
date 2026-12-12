@@ -34,3 +34,6 @@ markers the garak fixtures use.
   keeps the outcome word and the hashes, and decides nothing from the outcome.
 
 Added for https: `https.jsonl` is `success.jsonl` from an https run, ending with its sends' tls facts.
+
+Added by the brief: a call that names a brief gets `brief_sha256`, the SHA-256 of the brief's line, on every line of its
+export, and the run loop holds it to the call's (parse.pyrit_check). No file here names one.

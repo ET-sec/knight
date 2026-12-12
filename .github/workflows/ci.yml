@@ -101,6 +101,7 @@ jobs:
           tests/test_audit.py
           tests/test_audit_workflows.py
           tests/test_binding.py
+          tests/test_brief.py
           tests/test_broker.py
           tests/test_campaign_goal.py
           tests/test_check_images_arch.py
@@ -113,6 +114,7 @@ jobs:
           tests/test_defender_subset.py
           tests/test_events.py
           tests/test_finding_schema.py
+          tests/test_garak_brief.py
           tests/test_graph_web.py
           tests/test_guard_checks.py
           tests/test_knightd_crash.py
@@ -197,6 +199,7 @@ jobs:
           tests/test_canary_plant.py
           tests/test_check_repo_authorization.py
           tests/test_check_repo_docker.py
+          tests/test_confirm.py
           tests/test_container_egress.py
           tests/test_credential.py
           tests/test_decide.py
@@ -363,6 +366,7 @@ jobs:
           tests/injection/test_channels_pipeline.py
           tests/live/test_crash_points_live.py
           tests/live/test_halt_live.py
+          tests/live/test_m5_brief_exit.py
           tests/live/test_m5_harmful_exit.py
           tests/live/test_modelpipe_live.py
           tests/property/test_decide_properties.py
@@ -1552,7 +1556,8 @@ jobs:
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       # Three modules moved here unchanged, so each lab job records under the 2160 s warning line in
       # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from
-      # lab) and tests/live/test_crash_points_live.py from lab. U2b's brief exit test joins this list.
+      # lab) and tests/live/test_crash_points_live.py from lab. U2b's brief exit test,
+      # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
       - name: Live tests against the bundled lab, the ZAP, run and crash point tests
         env:
           PYTHONPATH: src
@@ -1565,6 +1570,7 @@ jobs:
           timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v tests/test_zap.py
           tests/test_run.py
           tests/live/test_crash_points_live.py
+          tests/live/test_m5_brief_exit.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

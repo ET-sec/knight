@@ -57,25 +57,25 @@ PLUGINS = "/zap/plugin"
 # imports an API definition or registers an active scan rule.
 ADDONS = {
     "callhome-release-0.23.0.zap": "eadebd4ae60c1865f6811a276a643ebe954328e2e903447bf460d8b3ef691d7f",
-    "commonlib-release-1.44.0.zap": "6450205e07248c20e9c8de185268cf1cd571f3cec7f7c0e5d10178b2126834f9",
+    "commonlib-release-1.45.0.zap": "f09eb7f64708be0781f7b443462d0fad33c272ccb115f0760522e00472750dfc",
     "database-alpha-0.9.0.zap": "4c58ca142288d9ddc6ae3fd8fe6815e3894462bae67eb0776e540a2d9ddaf87d",
     "formhandler-beta-6.9.0.zap": "8eab7ea81b630abca1ece0fef2b134c5f43fbf54624a8ff0f9891b539e50b3df",
     "network-beta-0.33.0.zap": "383f816fd5663d359f7bbde662f9a4aaf3fc9de8c59053a4abf7551e3a87d56f",
     "params-release-0.1.0.zap": "f171bc5660c2122a2c2dd47de7ee5c5c1721ce4780acc1fa3b73f7b641116919",
     "pscan-alpha-0.6.0.zap": "269ff66f0d8a8012f156e90e13238606a8d503b99521170649b62c9aa7295927",
-    "pscanrules-release-77.zap": "d10b7efa8dd11c94d695cf61fc8658ba71c15d2c660d27e12063d53bd5f81352",
+    "pscanrules-release-79.zap": "824545a0c66bb0525f614153e6aee80ed10ae6a133d1624deddf85c219f6ba2d",
     "reports-release-0.46.0.zap": "2e8d42a48e23aefa8a6174b52aa0a8a6b90aca2da0a8bf94ac61f4aaa070bc2c",
-    "retire-release-0.68.0.zap": "fa8ab38e629cb95a9384db380046ab3dd0fd1af3be8b7a2d5139f0ac7ffb6209",
+    "retire-release-0.69.0.zap": "11510b96a24fe2e18251c8166d26148c19c7853bf11353c684e02a996ca5129c",
     "spider-release-0.20.0.zap": "82acf7e307fdd4f46ac4d387656370ecad9c2ab940e1c81d9776768bacdedcd5",
 }
 ALLOWED_ADDONS = {f.split("-", 1)[0] for f in ADDONS}
 # The active image (zap-active/): the baseline's add-ons, the released active scan rules, the one file of ascanrules
-# release 84 the pinned base image ships (it needs commonlib 1.40 or later, and ADDONS holds 1.44.0), the one add-on
+# release 84 the pinned base image ships (it needs commonlib 1.40 or later, and ADDONS holds 1.45.0), the one add-on
 # ACTIVE_DEPENDENCIES lets in, oast 0.26.0, and the one beta rule add-on let in for rule 40046,
 # ascanrulesBeta release 67, which the base image does not ship and the zap-active Dockerfile fetches at its pinned
 # SHA-256 (its deps commonlib, database, network and oast are all met by add-ons the image already keeps). Each is the
-# same bytes in the linux/amd64 and linux/arm64 images (a ZAP add-on is platform-independent). The image ships
-# ascanrules release 78 and oast 0.24.0 too, and `strip active` removes both.
+# same bytes in the linux/amd64 and linux/arm64 images (a ZAP add-on is platform-independent). The 2.17.1 image ships
+# no other ascanrules or oast file (2.17.0 shipped release 78 and 0.24.0 too, which `strip active` removed).
 ACTIVE_ADDONS = {
     **ADDONS,
     "ascanrules-release-84.zap": "f3c0f8a9c1bcac5a8b43b63d219a698fc5656f96cf4ad4197f8b088d089d2d84",

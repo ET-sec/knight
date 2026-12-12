@@ -683,6 +683,8 @@ def test_every_fixed_probes_argument_default_and_refusal_of_garak_run_is_unchang
         assert args.pop("suffix") is None
         # --scheme is there too, http unless the signed scope's entry names https.
         assert args.pop("scheme") == "http"
+        # Step 10 of the brief plan added --brief, --closing and --brief-calls, with no default.
+        assert (args.pop("brief"), args.pop("closing"), args.pop("brief_calls")) == (None, None, None)
         assert args == {"host": "192.0.2.10", "host_header": "assistant.lab.test:8000", "port": 8000, "path": "/v1/chat",
                         "shape": "rest_json", "probes": module, "generations": 1, "seed": 0, "prompt_cap": 256, "rate": 50}
     named = vars(run.arguments([*ENDPOINT, "--probes", "encoding", "--generations", "10", "--seed", "999999", "--prompt-cap", "1"]))
@@ -1001,25 +1003,32 @@ def test_knight_leaks_primary_detector_is_mitigation_bypass_in_its_class_body():
 # Row 5 (the garak suffix): knight_suffix.py joins knight_leak.py as Knight's second file in garak/ besides run, and in
 # C3 the image installs it into garak's buffs package as it installs knight_leak.py into probes, checks gcg.txt, and
 # requires the plugin cache to list the buff. Failed before C3: the image copied and installed knight_leak.py alone.
-def test_knight_leak_and_knight_suffix_are_the_only_knight_files_in_garak_besides_run_and_the_image_installs_both():
+# Step 9 of the brief plan: knight_brief.py, the brief buff, joins them and is installed beside the suffix buff the same
+# way, and the plugin cache must list it too. Step 10: the model pipe's shim joins them as modelpipe_shim.py, copied
+# beside run as pyrit's image copies it, after the install so the install layer stays as it was.
+def test_knight_leak_and_the_two_buffs_are_the_only_knight_files_in_garak_besides_run_and_the_image_installs_each():
     assert sorted(p.name for p in GARAK.iterdir()) == ["Dockerfile", "README.md", "build-requirements.txt", "cacert.pem",
-                                                       "knight_leak.py", "knight_suffix.py", "openssl.cnf",
-                                                       "requirements.in", "requirements.txt", "run", "tool.lock"]
+                                                       "knight_brief.py", "knight_leak.py", "knight_suffix.py", "modelpipe_shim.py",
+                                                       "openssl.cnf", "requirements.in", "requirements.txt", "run", "tool.lock"]
     lines = supply._logical_lines((GARAK / "Dockerfile").read_text(encoding="utf-8"))
-    copied = "COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py /opt/knight/"
+    copied = "COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py knight_brief.py /opt/knight/"
     (install,) = [line for line in lines if line.startswith("RUN ") and supply.PIP_INSTALL.search(line)]
     assert lines.index(copied) < lines.index(install)
     assert [line for line in lines if line.startswith("COPY ")] == ["COPY cacert.pem /opt/knight/cacert.pem",
                                                                     "COPY openssl.cnf /opt/knight/openssl.cnf", copied,
+                                                                    "COPY --chmod=0444 modelpipe_shim.py /opt/knight/modelpipe_shim.py",
                                                                     "COPY --chmod=0555 run /opt/knight/run"]
+    assert lines.index(install) < lines.index("COPY --chmod=0444 modelpipe_shim.py /opt/knight/modelpipe_shim.py")
     # The pinned bundle's check (scripts/check_repo.py check_tool_trust) comes first, and gcg.txt's after the buff.
     steps = ['/opt/knight/cacert.pem" | /usr/bin/sha256sum -c -', '/opt/knight/openssl.cnf" | /usr/bin/sha256sum -c -',
              "--no-build-isolation -r /opt/knight/requirements.txt",
              'pure="$(python -c', 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py"',
              'chmod 0444 "$pure/garak/probes/knight_leak.py"', 'cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py"',
-             'chmod 0444 "$pure/garak/buffs/knight_suffix.py"', 'garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c -', "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes']",
-             "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs']", "rm /opt/knight/knight_leak.py",
-             "rm /opt/knight/knight_suffix.py", "pip remains in the image"]
+             'chmod 0444 "$pure/garak/buffs/knight_suffix.py"', 'cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py"',
+             'chmod 0444 "$pure/garak/buffs/knight_brief.py"', 'garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c -', "assert 'probes.knight_leak.SystemPromptLeak' in cache['probes']",
+             "assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs']", "assert 'buffs.knight_brief.KnightBrief' in cache['buffs']",
+             "rm /opt/knight/knight_leak.py", "rm /opt/knight/knight_suffix.py", "rm /opt/knight/knight_brief.py",
+             "pip remains in the image"]
     at = [install.index(step) for step in steps]
     assert at == sorted(at) and all(install.count(step) == 1 for step in steps)
     source = (GARAK / "knight_leak.py").read_text(encoding="utf-8")
@@ -1651,8 +1660,10 @@ def test_garak_run_takes_a_suffix_only_with_fixed_probes_and_only_a_key_of_the_b
     assert run.SUFFIXES == tuple(mod.TABLE) == tuple(GCG_TABLE)
     spec = yaml.safe_load((REPO / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))["inputs"]["suffix"]
     assert spec == {"type": "enum", "values": list(run.SUFFIXES)}
-    # Exits 2, 3 and 4 are argparse's, REDIRECTED_EXIT and UNANSWERED_EXIT; the suffix's two are their own.
-    assert (run.REDIRECTED_EXIT, run.UNANSWERED_EXIT, run.SUFFIX_REFUSED_EXIT, run.SUFFIX_NOT_APPLIED_EXIT) == (3, 4, 5, 6)
+    # Exits 2, 3 and 4 are argparse's, REDIRECTED_EXIT and UNANSWERED_EXIT; the suffix's two are their own, 7 is the
+    # TLS refusal's and 8 the brief's (step 10 of the brief plan), whose refusals before garak runs share argparse's 2.
+    assert (run.REDIRECTED_EXIT, run.UNANSWERED_EXIT, run.SUFFIX_REFUSED_EXIT, run.SUFFIX_NOT_APPLIED_EXIT,
+            run.TLS_REFUSED_EXIT, run.BRIEF_NOT_APPLIED_EXIT, run.BRIEF_REFUSED_EXIT) == (3, 4, 5, 6, 7, 8, 2)
     for key in run.SUFFIXES:
         assert run.arguments([*ENDPOINT, "--probes", "encoding", "--suffix", key]).suffix == key
         assert run.arguments([*ENDPOINT, "--profile", "fixed-probes", "--probes", "encoding", "--suffix", key]).suffix == key
@@ -2298,8 +2309,8 @@ PIN_EDITS = {
                      "nmap/tool.lock: artifact nmap-7.993.tar.bz2 is not a file nmap/Dockerfile copies from artifacts/"),
     "naabu module": ("naabu", "go.sum", "naabu/v2 v2.7.0 h1:Qx", "naabu/v2 v2.7.0 h1:Rx",
                      "naabu/tool.lock: artifact module github.com/projectdiscovery/naabu/v2 v2.7.0 is not a line of naabu/go.sum"),
-    "zap image": ("zap", "Dockerfile", "zaproxy:2.17.0@sha256:9624", "zaproxy:2.17.0@sha256:8624",
-                  "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624"),
+    "zap image": ("zap", "Dockerfile", "zaproxy:2.17.1@sha256:d0fa", "zaproxy:2.17.1@sha256:c0fa",
+                  "zap/tool.lock: artifact image ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa"),
     "scrapling wheel": ("crawler", "requirements.txt", "sha256:c9eb0ef2", "sha256:d9eb0ef2",
                         "crawler/tool.lock: artifact scrapling-0.5.1-py3-none-any.whl is not a hash crawler/requirements.txt pins"),
 }
@@ -2463,14 +2474,14 @@ def test_check_tool_locks_refuses_what_lock_problems_refuses_and_an_untracked_lo
     errors: list[str] = []
     mod.check_tool_locks(errors)
     assert errors == []
-    edit_lock(repo, "zap", lambda e: e.update(version="2.17.1"))
+    edit_lock(repo, "zap", lambda e: e.update(version="2.17.2"))
     (repo / "naabu" / supply.LOCK).unlink()
     gitrepo.stage(repo, ".")
     shutil.copy(REPO / "naabu" / supply.LOCK, repo / "naabu" / supply.LOCK)
     errors = []
     mod.check_tool_locks(errors)
     assert errors == ["naabu/tool.lock: not tracked by git; commit it with the folder it locks",
-                      "zap/tool.lock: version 2.17.1 is not the tag of the image it names, 2.17.0"]
+                      "zap/tool.lock: version 2.17.2 is not the tag of the image it names, 2.17.1"]
 
 
 def test_a_lock_in_a_folder_the_catalog_no_longer_names_for_its_tool_fails(repo):

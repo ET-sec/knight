@@ -463,7 +463,7 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
 
 def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
     text = (ROOT / "zap" / "Dockerfile").read_text()
-    assert "FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:9624669db72f54d86c4b46a7064518bd9bf79d8c61a4c31befa9923489f328af" in text
+    assert "FROM ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c" in text
     # Both steps run in exec form: no shell is needed, and the check fails the build. Each names the baseline mode.
     # The check runs harden.py as a child of a fixed script and needs its positive line beside exit 0.
     assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip", "baseline"]' in text
@@ -4966,7 +4966,7 @@ def test_the_yaml_reader_is_tested_on_the_pyyaml_release_the_dev_lock_pins():
     import yaml
 
     pinned = re.findall(r"^pyyaml==([0-9.]+) ", (ROOT / "requirements-dev.txt").read_text(encoding="utf-8"), re.M)
-    assert pinned == [yaml.__version__] == ["6.0.3"]
+    assert pinned == [yaml.__version__] == ["6.0.4"]
 
 
 # The image half: the zap-active image carries 16 of the 17 Python files of the

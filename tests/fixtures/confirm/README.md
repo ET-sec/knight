@@ -1,0 +1,19 @@
+# confirm outputs
+
+Recorded-style, not recorded: each `.json` file here is hand built from the
+output contract of Knight's own `confirm` tool (confirm/confirm.py), one JSON
+object on one line as the tool prints it with Python's `json.dumps` and no
+spaces, ended by a line feed, for parse.confirm_v1 to read. No file comes from a
+run. The keys are `tool`, `op`, `result`, `http_status`, `body_sha256`,
+`body_bytes` and `body_whole`, in that order. A body hash is the SHA-256 of the
+label `confirm body`, or of no bytes for an empty body, never of a real reply.
+No file holds a value, a header or a byte of a reply.
+
+- `accepted.json`: a request the system answered with a 2xx, so `accepted`, with
+  no status code and the body read whole.
+- `refused.json`: a request the system answered 401 or 403, so `refused`, with
+  a body cut at its deadline, so not whole.
+- `other-302.json`: a request the system answered 302, so `other` with its code
+  and an empty body; no redirect was followed.
+- `no-answer.json`: a request that got no status line, so `no_answer`, with
+  every body key null.

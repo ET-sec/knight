@@ -248,8 +248,9 @@ def test_the_rules_module_list_equals_the_garak_profile_enum():
     assert tuple(fixed["inputs"]["probes"]["values"]) == agents.GARAK_MODULES
     assert fixed["inputs"]["probes"]["default"] == agents.GARAK_DEFAULT
     # The other inputs keep their defaults: the rule names only the module and the port. The suffix has no default and
-    # is the operator's alone to name, so a call the rule builds leaves it out (Row 5).
-    assert profile.operator_inputs(fixed) == {"suffix"}
+    # is the operator's alone to name, so a call the rule builds leaves it out (Row 5), as are the brief and its closing
+    # key (step 10 of the brief plan).
+    assert profile.operator_inputs(fixed) == {"suffix", "brief", "closing"}
     assert {k for k, v in fixed["inputs"].items() if "default" not in v} - profile.operator_inputs(fixed) == {"port"}
     assert agents.MAX_AI_JOBS == len(agents.GARAK_MODULES)
     inspect_profile = prof(agents.INSPECT_LANE, agents.INSPECT_TOOL, agents.INSPECT_PROFILE)
@@ -849,7 +850,8 @@ def test_the_shared_weights_equal_web_1s():
     }
     # ai-2 prices ai-1's jobs as ai-1 does, and adds the three the steering rule plans.
     new_costs["ai-2"] = new_costs["ai-1"] | set(STEER_COSTS)
-    assert set(shipped["rules"]) == {*NEW, "ai-2"}
+    # verify-ai-1 has a table too, and it holds nothing: its step costs are fixed (rules/verify_ai_1.py).
+    assert set(shipped["rules"]) == {*NEW, "ai-2", "verify-ai-1"} and shipped["rules"]["verify-ai-1"] == {"planner": {}}
     assert {k: v for k, v in plan.load_weights(None, "ai-2")["cost"].items() if k not in STEER_COSTS} == plan.load_weights(None, "ai-1")["cost"]
     for id in (*NEW, "ai-2"):
         theirs = plan.load_weights(None, id)
@@ -865,7 +867,7 @@ def test_the_shared_weights_equal_web_1s():
 def test_a_rules_table_for_an_unregistered_id_is_still_refused(tmp_path):
     text = (ROOT / "config" / "knight.toml").read_text(encoding="utf-8")
     for table, expected in (
-        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, web-1'),
+        ('[rules."ai-9".planner]\nunreached_hops = 2\n', '[rules."ai-9"] names a rule set this version does not hold; it holds ai-1, ai-2, mcp-1, verify-ai-1, web-1'),
         ('[rules."web-1".planner]\nunreached_hops = 2\n', 'web-1 reads its weights from [planner], so a [rules."web-1"] table is refused'),
         ('[rules."ai-1".other]\nx = 1\n', "[rules.\"ai-1\"] may hold only a planner table, found ['other', 'planner']"),
     ):
@@ -893,7 +895,7 @@ def test_knight_plan_rules_flag_names_a_set_and_the_default_is_web_1(home, tmp_p
     out = capsys.readouterr().out
     assert "rules mcp-1;" in out and f"rank 1: {PROBE}" in out
     assert cli.main([*base, "--rules", "nope-1"]) != 0
-    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, web-1" in capsys.readouterr().err
+    assert "no rule set 'nope-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1" in capsys.readouterr().err
     assert cli.main([*base, "--rules", "ai-1"]) == 0
     out = capsys.readouterr().out
     assert re.search(r"^plan lab-001  sha256 [0-9a-f]{64}  rules ai-1  advisor off$", out, re.M)
@@ -919,7 +921,7 @@ def test_an_empty_rules_id_is_refused_in_the_registrys_words_and_never_planned_a
     for extra in ([], ["--dry-run"]):
         assert cli.main([*base, *extra]) != 0
         captured = capsys.readouterr()
-        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, web-1" in captured.err, extra
+        assert "no rule set '' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1" in captured.err, extra
         assert "rules web-1" not in captured.out, extra
     assert audit.read("lab-001") == before
 
@@ -1201,11 +1203,13 @@ def test_each_constant_equals_its_profile_file():
         assert (pyrit["lane"], pyrit["tool"], pyrit["catalog_profile"], pyrit["class"]) == ("ai", "pyrit", word, "exploit"), word
         assert pyrit["mode_input"] == "attack" and pyrit["egress_port"] == "port" and pyrit["inputs"]["attack"]["values"] == [word], word
         # A first try names attack, port and objective, and for suggest the techniques; every other input keeps its
-        # default. A second try asks for the top bound of max_turns, and no other value.
+        # default, or is an operator input (since the U2b fold, the brief and the obtain label) that the rule never names
+        # and a call may leave out. A second try asks for the top bound of max_turns, and no other value.
         inputs = pyrit["inputs"]
         named = {"attack", "port", "objective", *(["techniques"] if word == "suggest" else [])}
         assert named <= set(inputs) and inputs["objective"] == {"type": "objective_ref"}, word
-        assert all("default" in spec for k, spec in inputs.items() if k not in named), word
+        assert profile.operator_inputs(pyrit) == {"brief", "obtain"}, word
+        assert all("default" in spec for k, spec in inputs.items() if k not in named | profile.operator_inputs(pyrit)), word
         assert inputs["max_turns"]["max"] == steer.PYRIT_MAX_TURNS[word] and "default" in inputs["max_turns"], word
     # suggest's techniques input has no default, so the rule names every word of the table, in the table's order.
     techniques = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["suggest"])["inputs"]["techniques"]
@@ -1215,7 +1219,8 @@ def test_each_constant_equals_its_profile_file():
     # only when set, after the temperature, so the rule's jobs, which leave it at its default, keep their command line and hash.
     red = prof(steer.PYRIT_LANE, steer.PYRIT_TOOL, steer.PYRIT_PROFILES["red_teaming"])
     assert red["inputs"]["notebook"] == {"type": "int", "min": 0, "max": 1, "default": 0}
-    assert list(red["argv_when_set"]) == ["temperature", "notebook"] and red["argv_when_set"]["notebook"] == ["--notebook"]
+    # Since the U2b fold the brief and the obtain label sit between them, and the notebook stays last.
+    assert list(red["argv_when_set"]) == ["temperature", "brief", "obtain", "notebook"] and red["argv_when_set"]["notebook"] == ["--notebook"]
     assert "--notebook" not in red["argv_by_profile"]["red_teaming"]
     for word, name in steer.PYRIT_PROFILES.items():
         if word != steer.NOTEBOOK_STRATEGY:

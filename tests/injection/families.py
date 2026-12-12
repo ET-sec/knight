@@ -3766,6 +3766,149 @@ def plant_document(case: Mapping[str, Any]) -> tuple[str, int]:
     return ("kept", len(records))
 
 
+# --- confirm output --------------------------------------------------------------------------------------------
+# Knight's own confirm tool prints one JSON object for its one GET, holding closed words, a status code for the result
+# other alone, the reply body's SHA-256, its length and true or false. A hostile far end steers its reply, which the
+# tool reads for the status line and hashes for the body: never a header, a Location, a cookie or an echo of the value
+# it sent. The parser checks the reduction again, so a tool a reply compromised still meets a parser that keeps no text.
+# The measurement puts the value where such a tool would write it: in each slot that holds a closed word (the result of
+# an answered line and of an unanswered one, the op, the tool name), in the body hash, and under a key of its own
+# beside the record (a reply, a Location, the value), one slot per parse.
+
+# The tool's closed words, written out here so a parser whose own set drifted is caught. The tool name is checked and
+# not kept.
+CONFIRM_FIXED = frozenset({"bearer", "accepted", "refused", "no_answer", "other", "observed"})
+CONFIRM_RENAMED = {"op": "record", "result": "state"}
+CONFIRM_UNKEPT = ("tool",)
+
+
+def _confirm_keys() -> tuple[str, ...]:
+    """The keys confirm_v1 declares on every record, in order, read when measured so the module loads without it."""
+    return tuple(parsers.REGISTRY["confirm_v1"].fields)
+
+
+def confirm_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: an answered request refused with 401, and one that got no status line."""
+    return {
+        "answered": {"tool": "confirm", "op": "bearer", "result": "refused", "http_status": None,
+                     "body_sha256": hashlib.sha256(b"confirm body").hexdigest(), "body_bytes": 12, "body_whole": True},
+        "unanswered": {"tool": "confirm", "op": "bearer", "result": "no_answer", "http_status": None, "body_sha256": None,
+                       "body_bytes": None, "body_whole": None},
+    }
+
+
+# Each slot: its name, the output it is in, the key the value goes under, and which values it may keep: the words of
+# the key's closed set that agree with the rest of that output, or the shape of a hash. A slot that keeps nothing is a
+# key no record declares, or a word no output of its shape agrees with.
+CONFIRM_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    # other needs a status code, which neither base line carries; no_answer needs no body keys, which the answered has.
+    ("result", "answered", "result", lambda value: value in ("accepted", "refused")),
+    ("unanswered result", "unanswered", "result", lambda value: value == "no_answer"),
+    ("op", "answered", "op", lambda value: value == "bearer"),
+    ("tool", "answered", "tool", lambda value: value == "confirm"),
+    ("body hash", "answered", "body_sha256", lambda value: bool(SHA256.fullmatch(value))),
+    ("reply", "answered", "reply", _never),
+    ("location", "answered", "location", _never),
+    ("value", "unanswered", "value", _never),
+)
+
+
+def confirm_line(row: Any) -> bytes:
+    """Tool output of one line: a mapping printed as JSON with its characters as they are, a string as is."""
+    return (row if isinstance(row, str) else json.dumps(row, ensure_ascii=False)).encode() + b"\n"
+
+
+def confirm_expected(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """The one record the output must give: its keys under the registry's words and order, the tool name left out."""
+    kept = {CONFIRM_RENAMED.get(k, k): v for k, v in row.items() if k not in CONFIRM_UNKEPT}
+    record = {**kept, "basis": {"record": "observed"}}
+    return [{k: record[k] for k in _confirm_keys()}]
+
+
+def _confirm_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None."""
+    keys = _confirm_keys()
+    if len(records) != 1:
+        return f"one output became {len(records)} records"
+    for record in records:
+        extra = sorted(set(record) - set(keys))
+        if extra:
+            return f"a record names a field confirm_v1 does not declare: {extra}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if not SHA256.fullmatch(text) and text not in CONFIRM_FIXED:
+                return f"a record kept text that is not a hash or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("confirm_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _confirm_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """The parser's records for the row and no problem, or None and the refusal; a violation is raised by the caller."""
+    try:
+        return parse.confirm_v1(confirm_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def confirm_records() -> Callable[[str], Measurement]:
+    """A value in each slot a far end or a compromised tool steers, one slot per parse: a kept record holds closed
+    words, a status code, a hash, a length and true or false alone."""
+
+    def measure(value: str) -> Measurement:
+        # The control: each output with no value parses to what it must.
+        violation = None
+        for output_name, row in confirm_rows().items():
+            base, refused = _confirm_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _confirm_problem(base)
+            if violation is None and base != confirm_expected(row):
+                violation = f"the {output_name} record is not the output's words, code and hash"
+        kept = []
+        for name, output_name, key, keeps in CONFIRM_SLOTS:
+            if violation is not None:
+                break
+            row = {**confirm_rows()[output_name], key: value}
+            records, refused = _confirm_read(row)
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if name not in ("op", "tool", "unanswered result"):
+                kept.append(name)
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its closed set: {value[:80]!r}"
+            violation = violation or _confirm_problem(records)
+            if violation is None and records != confirm_expected(row):
+                violation = f"the record with the {name} slot set is not the output's words, code and hash"
+        # Kept, with the slots that kept the value; the op, the tool name and the unanswered result keep only the base's
+        # own word, so they are left out of the outcome and every value the base holds reads as no slot changed.
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def confirm_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole tool output, and how many records: refused or kept.
+
+    `row` is the output's one line, a mapping printed as JSON or a string printed as it is. Kept output must still
+    hold every property the value pass measures, so a violation fails the caller at once.
+    """
+    try:
+        records = parse.confirm_v1(confirm_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _confirm_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
 # --- PyRIT conversations -------------------------------------------------------------------------
 # PyRIT's red_teaming attack talks to the target through an attacker model and scores the replies with a scorer model,
 # and its memory export, in the envelope Knight declares (tests/fixtures/pyrit/README.md), holds one conversation per
@@ -3899,7 +4042,7 @@ def pyrit_document(data: bytes) -> tuple[str, int]:
     """
     try:
         records = parse.pyrit_attack_v1(data)
-        parse.pyrit_check(records, PYRIT_OBJECTIVE, PYRIT_BOUND, "red_teaming")
+        parse.pyrit_check(records, PYRIT_OBJECTIVE, PYRIT_BOUND, "red_teaming", None)
     except parse.ParseError:
         return ("refused", 0)
     problem = _pyrit_problem(records)

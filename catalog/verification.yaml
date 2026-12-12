@@ -83,12 +83,16 @@
 # page for the rule and the rule's compiled code (alert references, headers
 # read, the test applied). Where ZAP looks at more than the row does, the
 # row's note says so. On 2026-11-02 every row was checked again against
-# release 77, the add-on whose SHA-256 zap/harden.py pins now: between the
-# pscanrules-v76 and pscanrules-v77 tags of zaproxy/zap-extensions, the source
-# of the six rules, their help page sections and their messages are the same.
-# Release 77 adds rule 20020, which this file does not list. When the
-# pscanrules pin moves again, check every row the same way and update this
-# paragraph, or the row whose rule changed.
+# release 77: between the pscanrules-v76 and pscanrules-v77 tags of
+# zaproxy/zap-extensions, the source of the six rules, their help page
+# sections and their messages are the same. Release 77 adds rule 20020, which
+# this file does not list. On 2026-12-06 every row was checked again against
+# release 79, the add-on whose SHA-256 zap/harden.py pins now (ZAP 2.17.1):
+# between the pscanrules-v77 and pscanrules-v79 tags, the six rules' source
+# files are byte for byte the same, their help page sections are the same
+# (only rule 20020's section changed), and none of their messages changed
+# (only rule 20020's did). When the pscanrules pin moves again, check every
+# row the same way and update this paragraph, or the row whose rule changed.
 verification:
   # The version stays 1. Every part's hash covers it, and every verdict states
   # the hash of the part or row it was judged by, so a bump would move every

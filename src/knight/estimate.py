@@ -122,7 +122,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
     for c in chosen:
         try:
             prof, path, raw = profile.read(c["lane"], c["tool"], root, c.get("profile"))
-            values = prof.values(c["inputs"])
+            prof, values = prof.as_called(c["inputs"])
         except profile.ProfileError as exc:
             raise EstimateError(f"rank {c['rank']} {c['key']}: {exc}") from exc
         files[path] = _sha256(raw)
@@ -238,24 +238,25 @@ def _pipe_config(root: Path, sc: dict[str, Any]) -> tuple[dict[str, Any] | None,
 
 
 def _pipe_job(prof: profile.Profile, values: dict[str, Any], config: dict[str, Any] | None, refused: str | None) -> dict[str, Any]:
-    """A model pipe job's model calls and tokens at most, from its own max_turns input and the configured max_tokens.
+    """A model pipe job's model calls and tokens at most, from its own max_turns input, or for a pipe of the second form
+    its max_requests input, and the configured max_tokens.
 
     The run allows at most the request frames the profile states for the call's inputs (profile.Profile.pipe_requests;
-    for the red teaming profile, the turns times modelpipe.FRAMES_PER_TURN), and reserves each in the
+    for the red teaming profile, the turns times modelpipe.FRAMES_PER_TURN, and for the second form the value of its
+    max_requests input, one frame a request), and reserves each in the
     audit chain at consult.worst_case: a frame body of at most modelshim.MAX_REQUEST bytes holds no more prompt bytes
     than that, each byte one token at the most, plus consult.FRAMING_TOKENS, and max_tokens out. With no model named
     there is no max_tokens, so the tokens are not estimated.
     """
     from knight import consult, modelpipe, modelshim
 
-    name = (prof.model_pipe or {})["max_turns"]
-    turns = values[name]
+    pipe = prof.model_pipe or {}
     calls = prof.pipe_requests(values)
     max_tokens = config.get("max_tokens") if config is not None else None
+    bound = ({"max_requests_input": pipe["max_requests"], "max_requests": values[pipe["max_requests"]]} if "max_requests" in pipe else
+             {"max_turns_input": pipe["max_turns"], "max_turns": values[pipe["max_turns"]], "frames_per_turn": modelpipe.FRAMES_PER_TURN})
     return {
-        "max_turns_input": name,
-        "max_turns": turns,
-        "frames_per_turn": modelpipe.FRAMES_PER_TURN,
+        **bound,
         "model_calls_at_most": calls,
         "request_bytes_at_most": modelshim.MAX_REQUEST,
         "framing_tokens": consult.FRAMING_TOKENS,
@@ -649,7 +650,9 @@ def lines(est: dict[str, Any]) -> list[str]:
             # A job the gate or the run loop would refuse keeps its own figures, which the plan's leave out.
             left_out = j["rank"] in set(est["batch"]["refused"]) | set(est["batch"].get("refused_before_start", []))
             named = "model pipe left out of the plan's figures, as this job is refused:" if left_out else "model pipe"
-            out.append(f"    {named} at most {p['model_calls_at_most']} calls ({p['max_turns']} turns of {p['max_turns_input']} at {p['frames_per_turn']} requests a turn), {tokens}")
+            bound = (f"{p['max_requests']} requests of {p['max_requests_input']}, one frame each" if "max_requests" in p else
+                     f"{p['max_turns']} turns of {p['max_turns_input']} at {p['frames_per_turn']} requests a turn")
+            out.append(f"    {named} at most {p['model_calls_at_most']} calls ({bound}), {tokens}")
             if p["refused_before_start"]:
                 out.append(f"    model pipe refused before it starts: {p['refused_before_start']}")
     b = est["batch"]

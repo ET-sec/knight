@@ -3663,8 +3663,8 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
     # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
     # added `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
-    # twenty-nine.
-    assert len(corpus) == 29 and "garak" in corpus and families <= set(corpus), corpus
+    # twenty-nine; then came `confirm`, so thirty.
+    assert len(corpus) == 30 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4164,8 +4164,8 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
     # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
     # and 2.6), so twenty six, and `atomic_runs` on M6 PR1 (1.4) and `api_definitions` on M3b part 3 (2026-12-02), so
-    # twenty eight, and `signin` on M3b part 5, so twenty nine.
-    assert len(corpus) == 29, corpus
+    # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty.
+    assert len(corpus) == 30, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4314,8 +4314,8 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
     # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
     # `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
-    # twenty-nine.
-    assert len(corpus) == 29 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # twenty-nine; then came `confirm`, so thirty.
+    assert len(corpus) == 30 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4545,8 +4545,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
-    # `atomic_runs`, `api_definitions` and `signin`, so twenty nine now.
-    assert len(corpus) == 29 and "falco" in corpus, corpus
+    # `atomic_runs`, `api_definitions`, `signin` and `confirm`, so
+    # thirty now.
+    assert len(corpus) == 30 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4580,7 +4581,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 29 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 30 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5093,7 +5094,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "platforms" in corpus, corpus
+    assert len(corpus) == 30 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5277,7 +5278,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "channels" in corpus, corpus
+    assert len(corpus) == 30 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5327,9 +5328,10 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     counted as the corpus files, every one of which a suite module loads; callback_v1 is a sensor parser the verifier
     reads, and the listener's reduction keeps no caller text. The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`; the dated
+    # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, and thirty
+    # since `atomic_runs`, `api_definitions`, `signin` and `confirm`; the dated
     # note keeps the twenty-four it counted.
-    assert len(corpus) == 29 and "callback" in corpus, corpus
+    assert len(corpus) == 30 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6266,7 +6268,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 30 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6289,7 +6291,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 30 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6313,7 +6315,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "pyrit" in corpus, corpus
+    assert len(corpus) == 30 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6814,6 +6816,74 @@ def test_limitations_says_a_failed_cleanup_leaves_the_synthetic_document_and_the
         assert phrase in closed, f"the failed cleanup row's recovery does not say {phrase!r}"
 
 
+def test_limitations_says_the_second_tier_and_the_confirm_wait_on_the_profiles_credential_delivery() -> None:
+    """The shipped confirm profile names no credential delivery, so
+    knight verify --ai --obtain stops before any call. The row for it names the second tier and the test that holds
+    it, the proposed confirm row no longer closes on the move to current alone, and the six lists of profile files say
+    both reasons. Failed before: the row named no second tier, the closer named the move alone, and each list gave only
+    the proposed reason."""
+    gap, effect, _closed = _row_with(_gap_rows(), "The shipped confirm profile is wired but cannot run in this release")
+    assert gap == "The shipped confirm profile is wired but cannot run in this release"
+    for phrase in ("`knight verify --ai --obtain`, the second tier, stops there too", "a `--dry-run` included",
+                   "the second tier verdict is tested on built chains alone"):
+        assert phrase in effect, f"the confirm row does not say {phrase!r}"
+    assert "test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile" in _named_tests_exist(effect)
+    _gap, _effect, closed = _row_with(_gap_rows(), "the confirm and unfinished confirm lines of section 9")
+    for phrase in ("the shipped profile names its credential delivery", "moving the tool to `current` alone lets no confirming call run"):
+        assert phrase in closed, f"the proposed confirm row's closer does not say {phrase!r}"
+    for rel in ("README.md", "CONTRIBUTING.md", "docs/architecture.md", "docs/scope.md", "docs/maintenance.md", "docs/tools/README.md"):
+        lines = [line for line in (ROOT / rel).read_text(encoding="utf-8").splitlines() if "confirm" in line and "bearer" in line and "proposed" in line]
+        assert lines and all("names no credential delivery" in line for line in lines), rel
+
+
+def test_the_ai_page_says_the_second_tier_cannot_run_and_how_to_remove_a_plant_an_expired_batch_left() -> None:
+    """Review findings D1, D2, D4 and D6: the ai lane page and the report page say knight verify --ai --obtain is wired
+    and cannot run in this release; the batch bullet and the failed cleanup row give the remove a dry run printed for
+    the same run id before the run's first call, with its hashes from knight run --dry-run, and name the test that
+    holds the order; the probabilistic findings bullet names the second tier's judge and the batch; and the status line
+    no longer waits on an image build. Failed before: each said the older thing."""
+    ai_page = (ROOT / "docs" / "tools" / "ai.md").read_text(encoding="utf-8")
+    status = ai_page.split("\n", 3)[2]
+    assert "waits for the PyRIT image to be built again" not in status and "no live PyRIT test sends a brief yet" in status
+    assert "`knight verify --ai --obtain`" in status and "is wired and cannot run in this release" in status
+    [tier] = [line for line in ai_page.splitlines() if line.startswith("- **The second tier verdict.**")]
+    for phrase in ("wired and unable to run in this release", "`run.NO_CONFIRM_KEY`", "a `--dry-run` included", "tested on built chains alone"):
+        assert phrase in tier, f"the second tier bullet does not say {phrase!r}"
+    assert "which cannot run in this release and is tested on built chains alone" in (ROOT / "docs" / "report.md").read_text(encoding="utf-8")
+    [batch] = [line for line in ai_page.splitlines() if line.startswith("- **One plan and one batch for a verify run.**")]
+    assert "sign the remove call `--dry-run` prints" not in batch
+    for phrase in ("before `--batch` run `knight verify --ai --dry-run` with the same run id", "keep the `remove:` line it prints",
+                   "`knight run --call <file> --dry-run`, which prints the call with its `args_sha256` and `exec_sha256`",
+                   "sign what it prints with `knight approve --call`", "fourteen with `--obtain` once the second tier can run"):
+        assert phrase in batch, f"the batch bullet does not say {phrase!r}"
+    assert "test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left" in _named_tests_exist(batch)
+    _gap, _effect, closed = _row_with(_gap_rows(), "A failed cleanup leaves the synthetic document on the target")
+    for phrase in ("prints for the same run id before the run's first call", "given its two hashes by `knight run --dry-run`"):
+        assert phrase in closed, f"the failed cleanup row's recovery does not say {phrase!r}"
+    assert "test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left" in _named_tests_exist(closed)
+    [bullet] = [line for line in ai_page.splitlines() if line.startswith("- **Findings are probabilistic.**")]
+    for phrase in ("`judge_obtained` on the second tier", "its rank of the one batch `--batch` names", "fourteen with the second tier's confirm",
+                   "An approval or a batch that expires"):
+        assert phrase in bullet, f"the ai lane page's bullet does not say {phrase!r}"
+
+
+def test_limitations_says_a_briefed_garak_finding_folds_with_one_from_a_call_with_no_brief() -> None:
+    """Review finding D7: the suffix row says a garak finding from a briefed call and one from a call with none fold
+    into one, since findings.ai_finding_id hashes no brief digest though each record of a briefed call names one, and
+    its closer says the id carries the digest once M5 closes it. Failed before: the row said it of the suffix alone."""
+    import inspect
+
+    from knight import findings, parsers
+
+    _gap, effect, closed = _row_with(_gap_rows(), "made against open models in 2023")
+    for phrase in ("A finding from a briefed call folds the same way", "names `brief_sha256` and `closing`",
+                   "`findings.ai_finding_id` hashes no brief digest", "(`findings.pyrit_finding_id`)"):
+        assert phrase in effect, f"the suffix row does not say {phrase!r}"
+    assert "the id carries the brief's digest too" in closed
+    assert "brief" not in inspect.signature(findings.ai_finding_id).parameters and "brief" in inspect.signature(findings.pyrit_finding_id).parameters
+    assert {"brief_sha256", "closing"} <= set(parsers.FIELDS["garak_report_v1"])
+
+
 def test_limitations_says_the_parser_runs_in_process_off_macos() -> None:
     """X3: pyrit_attack_v1, canary_plant_v1 and the model pipe's decode run in the harness process off macOS, and the
     run record says parser_sandbox: none."""
@@ -6845,8 +6915,9 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
 
     assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    # Twenty-six since `callback`; the dated note keeps the twenty-five it counted.
-    assert len(corpus) == 29 and "pyrit" in corpus, corpus
+    # Twenty-six since `callback`, and thirty since `atomic_runs`, `api_definitions`,
+    # `signin` and `confirm`; the dated note keeps the twenty-five it counted.
+    assert len(corpus) == 30 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -7669,7 +7740,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 29 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 30 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -7862,3 +7933,13 @@ def test_the_tool_key_row_says_a_notebook_note_opens_for_the_same_reach() -> Non
                    "A slot written under an earlier endpoint entry or objective text is never opened by a call under the new ones",
                    "stays on disk, sealed, until close removes it"):
         assert phrase in effect, phrase
+
+
+def test_a_known_gaps_row_says_a_second_tier_verification_cannot_be_planned_while_the_confirm_is_proposed() -> None:
+    """knight verify --ai records its calls as a verify-ai-1 plan,
+    and plan.preflight asks the real gate about each candidate, so a second tier plan, which holds the confirm, is
+    refused while the catalog lists the confirm tool as proposed. A Known gaps row says so, names the rule set and the
+    catalog status, and says when it closes. Failed before: no row named verify-ai-1."""
+    gap, effect, closed = _row_with(_gap_rows(), "`verify-ai-1`")
+    assert "second tier" in gap and "proposed" in effect and "plan.preflight" in effect
+    assert "status: proposed" in effect and "`current`" in closed

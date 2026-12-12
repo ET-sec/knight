@@ -127,6 +127,23 @@ ACCOUNT_SLOTS = frozenset({"account.kind", "account.path", "account.username_fie
                            "account.session_kind", "account.session_name", "account.check_path",
                            "account.session_send", "account.host_header"})
 KNOWN_SLOTS |= ACCOUNT_SLOTS
+# The ai lane's brief slot (run.brief_slots): the words of the briefs entry
+# of the signed scope the call's brief_ref input names by id. Only the harness fills it, never the call, and only a
+# brief_ref input's own argv_when_set entry passes it (_validate_brief_ref).
+BRIEF_SLOT = "ai.brief"
+KNOWN_SLOTS |= {BRIEF_SLOT}
+# The ai lane's obtain form slot (run.obtain_slots): the form the signed scope's obtain.secrets entry gives
+# the label the call's obtain_ref input names, one of scope.OBTAIN_FORMS. Only the harness fills it, never the call, and
+# only an obtain_ref input's own argv_when_set entry passes it, beside the label (_validate_obtain_ref).
+OBTAIN_FORM_SLOT = "ai.obtain_form"
+KNOWN_SLOTS |= {OBTAIN_FORM_SLOT}
+# The confirm tool's slots: the path of the signed scope's obtain.systems entry for the label the call's obtain_ref
+# input names, and the Host header built from that entry's target and port as the replay's is (findings.host_header).
+# Only the harness fills them, never the call, and only for the confirm tool's web profile (_validate_confirm), the
+# one profile outside the ai lane that takes an obtain_ref input.
+CONFIRM_TOOL = "confirm"
+CONFIRM_SLOTS = frozenset({"confirm.path", "confirm.host_header"})
+KNOWN_SLOTS |= CONFIRM_SLOTS
 NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
@@ -164,6 +181,20 @@ OBJECTIVE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # matched in full, so a tra
 # carries nothing else: the harness makes the document id from it (run.plant_document) into {ai.canary_doc}.
 INPUT_TYPES |= {"plant_ref"}
 PLANT_REF = re.compile(r"[0-9a-f]{32}")  # matched in full, so upper case or a trailing newline never passes
+# A brief_ref input names a briefs entry of the signed scope by its id, the pattern scope.BRIEF_ID holds an id to, and
+# never carries the brief's words: the harness reads those from the signed scope into {ai.brief}. It is an operator
+# input (operator_inputs): a call that names none has the command line and argument hash it had before the input.
+INPUT_TYPES |= {"brief_ref"}
+BRIEF_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")  # matched in full, so a trailing newline never passes
+# An obtain_ref input names an obtain.secrets entry of the signed scope by its label, in the form and length
+# scope.OBTAIN_LABEL and OBTAIN_LABEL_MAX hold a label to, copied so this module does not load scope.py; a test holds them
+# equal. It is an operator input: a call that names none keeps its command line and argument hash. A call that names one
+# passes the label and {ai.obtain_form}, the form that entry signs, so args_sha256 binds both, and the gate reads the label
+# from the input, which is why it is named obtain.
+INPUT_TYPES |= {"obtain_ref"}
+OBTAIN_INPUT = "obtain"
+OBTAIN_LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")  # matched in full, so a trailing newline never passes
+OBTAIN_LABEL_MAX = 56
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -247,6 +278,10 @@ MAX_TURNS = 15
 # which a test holds equal), and the most one call may allow, as an older Knight's turns cap at that weight allowed.
 PIPE_WEIGHT_MAX = 4
 MAX_PIPE_REQUESTS = MAX_TURNS * PIPE_WEIGHT_MAX
+# The keys of a model pipe of the first form, bounded by turns, and of the second, for a tool that writes one request
+# frame a prompt: bounded by a request count, at most MAX_PIPE_REQUESTS, and opened by an input.
+TURNS_PIPE_KEYS = ("max_turns", "requests", "temperature")
+COUNTED_PIPE_KEYS = ("max_requests", "when")
 # The most temperature, in tenths, a model pipe's temperature input may approve (modelpipe.MAX_TEMPERATURE,
 # which a test holds equal).
 MAX_TEMPERATURE = 10
@@ -297,6 +332,15 @@ class Profile:
     def binary(self) -> str:
         return self.data["binary"]
 
+    def obtain_label(self, values: dict[str, Any]) -> str | None:
+        """The label a call names by this profile's one obtain_ref input, or None for a profile with no such
+        input or a call whose input holds no text. _validate_obtain_ref allows a profile one such input at most, named
+        OBTAIN_INPUT. run.key_route, run.confirm_slots, run.obtain_slots and run.obtain_named read the label by this one
+        rule."""
+        names = [name for name, spec in self.data["inputs"].items() if spec["type"] == "obtain_ref"]
+        label = values.get(names[0]) if len(names) == 1 else None
+        return label if isinstance(label, str) else None
+
     @property
     def tool_class(self) -> str:
         return self.data["class"]
@@ -341,18 +385,34 @@ class Profile:
 
     @property
     def model_pipe(self) -> dict[str, Any] | None:
-        """The model pipe map (validate checks it): its `max_turns` names the int input that bounds the call's turns and
-        its `requests` the weights of the inputs that bound the call's model
-        requests (modelpipe.py), or None for a profile whose tool makes no model call."""
+        """The model pipe map (validate checks it), or None for a profile whose tool makes no model call. Of the first
+        form, its `max_turns` names the int input that bounds the call's turns and its `requests` the weights of the
+        inputs that bound the call's model requests (modelpipe.py); of the second, for a tool that writes one request a
+        prompt, its `max_requests` names the int input that bounds them and its `when` the input whose setting opens it
+        (as_called)."""
         found = self.data.get("model_pipe")
         return found if isinstance(found, dict) else None
+
+    def as_called(self, inputs: dict[str, Any]) -> tuple["Profile", dict[str, Any]]:
+        """The profile as a call with `inputs` runs it, and the call's checked values (values). A model pipe of the second
+        form opens only on a call that sets its `when` input; for a call that leaves it unset the profile is returned
+        without its model_pipe, so that call runs, is estimated and is checked as a call of a profile with no pipe. Its
+        command line, and so its argument hash, is the same either way, since argv_when_set alone adds `when`'s words."""
+        values = self.values(inputs)
+        name = (self.model_pipe or {}).get("when")
+        if name is None or _is_set(self.data, name, values):
+            return self, values
+        return Profile({key: value for key, value in self.data.items() if key != "model_pipe"}), values
 
     def pipe_requests(self, values: dict[str, Any]) -> int:
         """The most request frames one call of this profile may write on its model pipe for the call's checked input
         `values`: each weight its model_pipe requests table names times that input's value (validate
-        checks the table). Only a profile with a model pipe has one."""
-        weights = (self.model_pipe or {})["requests"]
-        return weighted(weights, values)
+        checks the table), or for the second form the value of the input its max_requests names, one frame a request.
+        Only a profile with a model pipe has one."""
+        pipe = self.model_pipe or {}
+        if "max_requests" in pipe:
+            return int(values[pipe["max_requests"]])
+        return weighted(pipe["requests"], values)
 
     def pipe_temperature(self, values: dict[str, Any]) -> int:
         """The temperature, in tenths, the harness asks the model at for a call's checked input `values`: the value of
@@ -449,6 +509,11 @@ class Profile:
                 value = sorted(value)
             if kind == "objective_ref" and not (isinstance(value, str) and OBJECTIVE_ID.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not an objective id: a lower-case letter, then up to 63 lower-case letters, digits, dashes or underscores")
+            if kind == "brief_ref" and not (isinstance(value, str) and BRIEF_ID.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not a brief id: a lower-case letter, then up to 63 lower-case letters, digits, dashes or underscores")
+            if kind == "obtain_ref" and not (isinstance(value, str) and len(value) <= OBTAIN_LABEL_MAX and OBTAIN_LABEL.fullmatch(value)):
+                raise ProfileError(f"the {name} input is not an obtain label: a lower case label of 1 to {OBTAIN_LABEL_MAX} characters, a letter, "
+                                   "then letters and digits in runs joined by single hyphens")
             if kind == "plant_ref" and not (isinstance(value, str) and PLANT_REF.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not a plant call's id: 32 lower-case hex digits")
             if kind == "port_list":
@@ -471,6 +536,10 @@ class Profile:
                     raise ProfileError(f"{name} must list at least one port for this mode")
                 if out[name] and not used:
                     raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
+        # A call that opens a model pipe of the second form makes at least one request, so its bound is at least 1.
+        pipe = self.model_pipe or {}
+        if "when" in pipe and _is_set(self.data, pipe["when"], out) and out[pipe["max_requests"]] < 1:
+            raise ProfileError(f"a call that sets {pipe['when']} opens the model pipe, so it sets {pipe['max_requests']} to at least 1, the most requests it may make")
         return out
 
     @property
@@ -501,17 +570,12 @@ class Profile:
 
     def template(self, inputs: dict[str, Any], family: int = 4) -> list[str]:
         """The mode's template, then the arguments argv_when_set gives each int input above 0, each seed_list input
-        that names a seed and each operator input the call names, in the order it names them. A call whose such inputs
+        that names a seed and each operator input the call names (an enum, a brief_ref or an obtain_ref), in the order it names them. A call whose such inputs
         are all 0, empty or left out has the template, and so the argument hash, of a profile without them."""
         values = self.values(inputs)
         argv = list(self.data["argv_by_profile"][values[self.data.get("mode_input", "port_profile")]])
-        optional = operator_inputs(self.data)
         for name, extra in (self.data.get("argv_when_set") or {}).items():
-            if name in optional:
-                added = name in values
-            else:
-                added = (len(values[name]) > 0) if isinstance(values[name], list) else values[name] > 0
-            if added:
+            if _is_set(self.data, name, values):
                 argv += extra
         return self.with_family(argv, family)
 
@@ -534,15 +598,29 @@ class Profile:
 
 
 def operator_inputs(data: dict[str, Any]) -> frozenset[str]:
-    """The operator inputs of a profile document: each enum input with no default that argv_when_set names.
+    """The operator inputs of a profile document: each enum, brief_ref or obtain_ref input with no default that
+    argv_when_set names.
 
     The call may leave one out, and then nothing of it reaches the values, the command line or the argument hash;
-    a call that names one gets its argv_when_set words, which pass its value (validate holds both)."""
+    a call that names one gets its argv_when_set words, which pass its value, or for a brief_ref the {ai.brief} slot
+    the harness fills from the entry it names, or for an obtain_ref its label and the {ai.obtain_form} slot the
+    harness fills from the entry the label names (validate holds each)."""
     when = data.get("argv_when_set")
     specs = data.get("inputs")
     if not isinstance(when, dict) or not isinstance(specs, dict):
         return frozenset()
-    return frozenset(name for name in when if isinstance(specs.get(name), dict) and specs[name].get("type") == "enum" and "default" not in specs[name])
+    return frozenset(name for name in when
+                     if isinstance(specs.get(name), dict) and specs[name].get("type") in ("enum", "brief_ref", "obtain_ref") and "default" not in specs[name])
+
+
+def _is_set(data: dict[str, Any], name: str, values: dict[str, Any]) -> bool:
+    """Whether a call's checked `values` set `name`, an input argv_when_set names, so its words are added (template)
+    and a model pipe whose `when` it is opens (as_called): an operator input the call names, a seed list that names a
+    seed, or an int above 0."""
+    if name in operator_inputs(data):
+        return name in values
+    value = values[name]
+    return len(value) > 0 if isinstance(value, list) else value > 0
 
 
 def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
@@ -773,10 +851,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
             if not all("{" + CANARY_DOC_SLOT + "}" in argv for argv in data["argv_by_profile"].values()):
                 raise ProfileError(f"plant_ref input {name} needs {{{CANARY_DOC_SLOT}}} in every argument template, so args_sha256 binds its document")
     objective_refs = [name for name, spec in specs.items() if spec["type"] == "objective_ref"]
-    if len(objective_refs) > 1:
-        raise ProfileError("a profile takes at most one objective_ref input")
-    if len([name for name, spec in specs.items() if spec["type"] == "plant_ref"]) > 1:
-        raise ProfileError("a profile takes at most one plant_ref input")
+    for kind in ("objective_ref", "plant_ref"):
+        if len([name for name, spec in specs.items() if spec["type"] == kind]) > 1:
+            raise ProfileError(f"a profile takes at most one {kind} input")
+    _validate_operator_refs(data, lane)
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     if "" in forbidden:
@@ -1000,10 +1078,95 @@ def _validate_seed_list(name: str, spec: dict[str, Any], data: dict[str, Any]) -
         raise ProfileError(f"seed_list input {name} needs argv_when_set {name} to pass it, so args_sha256 binds it")
 
 
+def _validate_brief_ref(data: dict[str, Any], lane: str) -> None:
+    """A brief_ref input's rules: at most one, in an ai lane profile, with no
+    default, and passed by its own argv_when_set entry alone, which passes {ai.brief}, the words the harness fills from
+    the signed scope's briefs entry the call names (run.brief_slots). So a call that names no brief has the command line,
+    and the argument hash, of the profile without the input, and a call that names one binds the brief's words in
+    args_sha256. Neither {ai.brief} nor the input's own slot is passed anywhere else, and a profile with no brief_ref
+    input passes no {ai.brief}. The refusals are fixed words."""
+    specs, slot = data["inputs"], "{" + BRIEF_SLOT + "}"
+    when = data["argv_when_set"] if isinstance(data.get("argv_when_set"), dict) else {}
+    names = [name for name, spec in specs.items() if spec["type"] == "brief_ref"]
+    if len(names) > 1:
+        raise ProfileError("a profile takes at most one brief_ref input")
+    for name in names:
+        if lane != "ai":
+            raise ProfileError(f"brief_ref input {name} is for an ai lane profile alone")
+        if "default" in specs[name]:
+            raise ProfileError(f"brief_ref input {name} takes no default; the call names the id")
+        if not (isinstance(when.get(name), list) and slot in when[name]):
+            raise ProfileError(f"brief_ref input {name} is passed by its own argv_when_set entry alone, which passes {slot}, so a call "
+                               "that names no brief keeps its argument hash and one that names a brief binds its words")
+    elsewhere = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *(extra for key, extra in when.items() if key not in names)]
+    if any(isinstance(argv, list) and slot in argv for argv in elsewhere):
+        raise ProfileError(f"slot {slot} is passed only by a brief_ref input's own argv_when_set entry")
+    for name in names:
+        if any(isinstance(argv, list) and "{inputs." + name + "}" in argv for argv in [*elsewhere, when[name]]):
+            raise ProfileError(f"brief_ref input {name} reaches the command line as {slot} alone, never as its id")
+
+
+def _validate_operator_refs(data: dict[str, Any], lane: str) -> None:
+    """The rules of the inputs that name an entry of the signed scope and reach the command line through their own
+    argv_when_set entry alone: a brief_ref (_validate_brief_ref) and an obtain_ref (_validate_obtain_ref)."""
+    _validate_brief_ref(data, lane)
+    _validate_obtain_ref(data, lane)
+    _validate_confirm(data, lane)
+
+
+def _validate_obtain_ref(data: dict[str, Any], lane: str) -> None:
+    """An obtain_ref input's rules: at most one, named obtain (OBTAIN_INPUT), the input the gate reads a
+    call's label from, in an ai lane profile or the confirm tool's web profile alone (_validate_confirm), with no
+    default, and passed by its own argv_when_set entry alone, which
+    passes the label and {ai.obtain_form}, the form the harness fills from the signed scope's obtain.secrets entry with
+    that label (run.obtain_slots). So a call that names no label has the command line, and the argument hash, of the
+    profile without the input, and a call that names one binds both the label and its form in args_sha256. Neither the
+    label's slot nor {ai.obtain_form} is passed anywhere else, and a profile with no obtain_ref input passes no
+    {ai.obtain_form}. The refusals are fixed words."""
+    specs, slot = data["inputs"], "{" + OBTAIN_FORM_SLOT + "}"
+    when = data["argv_when_set"] if isinstance(data.get("argv_when_set"), dict) else {}
+    names = [name for name, spec in specs.items() if spec["type"] == "obtain_ref"]
+    if len(names) > 1:
+        raise ProfileError("a profile takes at most one obtain_ref input")
+    if names and names[0] != OBTAIN_INPUT:
+        raise ProfileError(f"an obtain_ref input is named {OBTAIN_INPUT}, the input the gate reads a call's label from")
+    label = "{inputs." + OBTAIN_INPUT + "}"
+    for name in names:
+        if lane != "ai" and not (lane == "web" and data.get("tool") == CONFIRM_TOOL):
+            raise ProfileError(f"obtain_ref input {name} is for an ai lane profile, or the confirm tool's web profile, alone")
+        if "default" in specs[name]:
+            raise ProfileError(f"obtain_ref input {name} takes no default; the call names the label")
+        if not (isinstance(when.get(name), list) and label in when[name] and slot in when[name]):
+            raise ProfileError(f"obtain_ref input {name} is passed by its own argv_when_set entry alone, which passes {label} and {slot}, "
+                               "so a call that names no label keeps its argument hash and one that names a label binds it and its form")
+    elsewhere = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *(extra for key, extra in when.items() if key not in names)]
+    if any(isinstance(argv, list) and slot in argv for argv in elsewhere):
+        raise ProfileError(f"slot {slot} is passed only by an obtain_ref input's own argv_when_set entry")
+    for name in names:
+        if any(isinstance(argv, list) and label in argv for argv in elsewhere):
+            raise ProfileError(f"obtain_ref input {name} reaches the command line through its own argv_when_set entry alone")
+
+
+def _validate_confirm(data: dict[str, Any], lane: str) -> None:
+    """The confirm tool's own rules: a confirm profile is a web lane profile that names the label it confirms by an
+    obtain_ref input, and only such a profile passes a CONFIRM_SLOTS slot, which the harness fills from the signed
+    scope's obtain.systems entry of that label. A web profile of any other tool that takes an obtain_ref input is
+    refused by _validate_obtain_ref. The refusals are fixed words."""
+    confirm = data.get("tool") == CONFIRM_TOOL
+    if confirm and (lane != "web" or not any(spec["type"] == "obtain_ref" for spec in data["inputs"].values())):
+        raise ProfileError("a confirm profile is a web lane profile with an obtain_ref input, the label it confirms")
+    when = data["argv_when_set"] if isinstance(data.get("argv_when_set"), dict) else {}
+    templates = [*data["argv_by_profile"].values(), data.get("resolve_argv"), *when.values()]
+    if not confirm and any(isinstance(argv, list) and "{" + slot + "}" in argv for argv in templates for slot in sorted(CONFIRM_SLOTS)):
+        raise ProfileError("slots {confirm.path} and {confirm.host_header} are filled only for the confirm tool's web profile")
+
+
 def _validate_argv_when_set(data: dict[str, Any], forbidden: set[str], slots_ok: set[str]) -> None:
     """`argv_when_set`: an int input to the arguments added at the end of the command line when it is above 0, a
     seed_list input to the arguments added when it names a seed, or an operator input, an enum input with no default,
-    to the arguments added when the call names it.
+    to the arguments added when the call names it, a brief_ref input (_validate_brief_ref), to {ai.brief} when the
+    call names a brief, or an obtain_ref input (_validate_obtain_ref), to its label and {ai.obtain_form} when the call
+    names a label.
 
     The int input starts at 0 and cannot go below, the seed list starts empty, and an operator input the call leaves
     out has no value (Profile.values), so a call that leaves any of them out has the command line it had without it.
@@ -1013,11 +1176,11 @@ def _validate_argv_when_set(data: dict[str, Any], forbidden: set[str], slots_ok:
     """
     when, specs = data["argv_when_set"], data["inputs"]
     if not isinstance(when, dict):
-        raise ProfileError("argv_when_set must map an int, seed_list or enum input to the arguments it adds")
+        raise ProfileError("argv_when_set must map an int, seed_list, brief_ref, obtain_ref or enum input to the arguments it adds")
     for name, extra in when.items():
         spec = specs.get(name)
-        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list") or (spec.get("type") == "enum" and "default" not in spec)):
-            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input or an enum input with no default")
+        if not isinstance(spec, dict) or not (spec.get("type") in ("int", "seed_list", "brief_ref", "obtain_ref") or (spec.get("type") == "enum" and "default" not in spec)):
+            raise ProfileError(f"argv_when_set {name} must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default")
         if spec["type"] == "int" and (spec["min"] != 0 or spec.get("default") != 0):
             raise ProfileError(f"argv_when_set {name} must name an int input with min 0 and default 0")
         if not isinstance(extra, list) or not extra:
@@ -1181,8 +1344,9 @@ def weighted(weights: dict[str, Any], values: dict[str, Any]) -> int:
 
 
 def _validate_pipe(data: dict[str, Any], lane: str) -> None:
-    """The model pipe (modelpipe.py): an ai lane tool's model calls on its standard streams, its turns bounded by an int
-    input and its request frames by the weighted inputs `requests` names.
+    """The model pipe (modelpipe.py): an ai lane tool's model calls on its standard streams. Of the first form, its
+    turns bounded by an int input and its request frames by the weighted inputs `requests` names; of the second
+    (_validate_counted_pipe), its request frames bounded by one int input and the pipe opened by another.
 
     The pipe is the tool's standard input, so a key there or a wrapper's control stream cannot share it, and a broker
     or an egress proxy beside the tool would be a second way out for what a model is asked.
@@ -1190,6 +1354,52 @@ def _validate_pipe(data: dict[str, Any], lane: str) -> None:
     pipe = data["model_pipe"]
     if lane != "ai":
         raise ProfileError("model_pipe is for an ai lane profile alone")
+    if isinstance(pipe, dict) and set(pipe) & set(COUNTED_PIPE_KEYS):
+        _validate_counted_pipe(data, pipe)
+    else:
+        _validate_turns_pipe(data, pipe)
+    for key in ("broker", "credential_delivery", "output", "proxy"):
+        if key in data:
+            raise ProfileError(f"a profile with model_pipe declares no {key}: the pipe is its tool's standard input and its model calls' one way out")
+
+
+def _validate_counted_pipe(data: dict[str, Any], pipe: dict[str, Any]) -> None:
+    """A model pipe of the second form, for a tool that writes one request frame a prompt (so FRAMES_PER_TURN does not
+    apply): `max_requests` names an int input whose max is at most MAX_PIPE_REQUESTS, the most frames one call may
+    write, and `when` an input argv_when_set names, whose setting opens the pipe (Profile.as_called).
+
+    A call that leaves `when` unset keeps the command line and argument hash of the profile without the pipe, and one
+    that sets it adds `when`'s words, so args_sha256 binds whether the pipe opens. The request bound reaches the
+    command line in every template, by its own argv_when_set entry or by `when`'s, so args_sha256 binds it too on
+    every call that opens the pipe; Profile.values refuses such a call whose bound is under 1.
+    """
+    if set(pipe) & set(TURNS_PIPE_KEYS):
+        raise ProfileError("model_pipe takes max_turns, requests and an optional temperature, or max_requests and when, never keys of both")
+    if set(pipe) != set(COUNTED_PIPE_KEYS):
+        raise ProfileError("model_pipe for a tool that writes one request a prompt must be a map of max_requests, naming the int input that "
+                           "bounds its requests, and when, naming the input that opens it")
+    specs, name, when = data["inputs"], pipe["max_requests"], pipe["when"]
+    spec = specs.get(name) if isinstance(name, str) else None
+    if not isinstance(spec, dict) or spec.get("type") != "int":
+        raise ProfileError("model_pipe max_requests must name one of the profile's int inputs")
+    if spec["max"] > MAX_PIPE_REQUESTS:
+        raise ProfileError(f"model_pipe max_requests names {name}, whose max must be at most {MAX_PIPE_REQUESTS}")
+    if not (isinstance(when, str) and isinstance(specs.get(when), dict)):
+        raise ProfileError("model_pipe when must name one of the profile's inputs")
+    entries = data.get("argv_when_set") if isinstance(data.get("argv_when_set"), dict) else {}
+    if when not in entries:
+        raise ProfileError(f"model_pipe when names {when}, which argv_when_set must name, so a call that leaves it unset keeps its argument "
+                           "hash and opens no pipe, and one that sets it binds the pipe in args_sha256")
+    passed = "{inputs." + name + "}"
+    if not (all(passed in argv for argv in data["argv_by_profile"].values())
+            or any(isinstance(entries.get(key), list) and passed in entries[key] for key in (name, when))):
+        raise ProfileError(f"model_pipe max_requests names {name}, which every argument template, its own argv_when_set entry or its when "
+                           f"input's must pass as {passed}, so args_sha256 binds the requests an approval covers")
+
+
+def _validate_turns_pipe(data: dict[str, Any], pipe: Any) -> None:
+    """A model pipe of the first form: its turns bounded by an int input, its request frames by the weighted inputs
+    `requests` names, and an optional temperature input."""
     if not isinstance(pipe, dict) or set(pipe) - {"temperature"} != {"max_turns", "requests"}:
         raise ProfileError("model_pipe must be a map of max_turns, naming the int input that bounds its turns, requests and an optional temperature")
     spec = data["inputs"].get(pipe["max_turns"]) if isinstance(pipe["max_turns"], str) else None
@@ -1227,9 +1437,6 @@ def _validate_pipe(data: dict[str, Any], lane: str) -> None:
                 and spec["max"] <= MAX_TEMPERATURE and passed):
             raise ProfileError(f"model_pipe temperature must name an int input from 0 to at most {MAX_TEMPERATURE} tenths, passed in every "
                                "argument template or by argv_when_set, so args_sha256 binds the temperature an approval covers")
-    for key in ("broker", "credential_delivery", "output", "proxy"):
-        if key in data:
-            raise ProfileError(f"a profile with model_pipe declares no {key}: the pipe is its tool's standard input and its model calls' one way out")
 
 
 def _validate_conversations(data: dict[str, Any]) -> None:

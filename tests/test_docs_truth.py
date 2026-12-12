@@ -2460,14 +2460,18 @@ def test_ai_md_gives_harmful_contents_inputs_its_own_probe_and_the_estimates_mod
         assert phrase in pace, f"the pace paragraph does not say {phrase!r}"
     [downloads] = [line for line in page.splitlines() if line.startswith("- **Third-party downloads.**")]
     assert "`knight_leak` (`garak/knight_leak.py`) is the one probe module that is not from the garak wheel" in downloads
-    # The cost line names the estimate's model pipe figures, and no garak profile declares a model pipe.
-    assert not [p.name for p in sorted(GARAK_PROFILES.glob("garak.*.yaml"))
-                if "model_pipe" in yaml.safe_load(p.read_text(encoding="utf-8"))]
+    # The cost line names the estimate's model pipe figures; the one garak profile that declares a model pipe opens it
+    # only on a call that sets brief_calls.
+    assert {p.name: yaml.safe_load(p.read_text(encoding="utf-8")).get("model_pipe")
+            for p in sorted(GARAK_PROFILES.glob("garak.*.yaml"))
+            if "model_pipe" in yaml.safe_load(p.read_text(encoding="utf-8"))} == {
+        "garak.fixed-probes.yaml": {"max_requests": "brief_calls", "when": "brief_calls"}}
     assert "model_pipe" in yaml.safe_load((GARAK_PROFILES / "pyrit.red_teaming.yaml").read_text(encoding="utf-8"))
     estimate = (ROOT / "src" / "knight" / "estimate.py").read_text(encoding="utf-8")
     [cost] = [line for line in page.splitlines() if line.startswith("- **Cost.**")]
     for phrase in ("`knight plan --estimate`", "`model_pipe`", "`model_calls_at_most`", "`tokens_at_most`",
-                   "`max_tokens`", "a local model has no bill", "No garak profile declares one"):
+                   "`max_tokens`", "a local model has no bill", "garak's `fixed-probes`", "the `brief_calls` input",
+                   "A garak call opens its pipe only when it sets `brief_calls`"):
         assert phrase in cost, f"the cost line does not say {phrase!r}"
         if phrase.startswith("`") and phrase != "`knight plan --estimate`":
             assert phrase.strip("`") in estimate, phrase
@@ -2492,7 +2496,7 @@ def test_ai_md_names_the_suffix_input_its_four_keys_who_names_it_and_what_the_re
     garak = page.split("### garak\n", 1)[1].split("\n### ", 1)[0]
     fixed = yaml.safe_load((GARAK_PROFILES / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
     assert fixed["inputs"]["suffix"] == {"type": "enum", "values": list(parse.GARAK_SUFFIXES)}
-    assert fixed["argv_when_set"] == {"suffix": ["--suffix", "{inputs.suffix}"]}
+    assert fixed["argv_when_set"]["suffix"] == ["--suffix", "{inputs.suffix}"]
     harmful = yaml.safe_load((GARAK_PROFILES / "garak.harmful-content.yaml").read_text(encoding="utf-8"))
     assert "suffix" not in harmful["inputs"]
     keys = ", ".join(f"`{key}`" for key in parse.GARAK_SUFFIXES)

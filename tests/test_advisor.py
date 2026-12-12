@@ -787,8 +787,11 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
 # plant_ref: canary-plant's remove names its plant by a call id and takes no default.
 # objective_ref and word_set since PyRIT took more than one profile: each PyRIT profile names its objective by id with
 # no default, and the suggest profile's techniques are a word set with no default, so pyrit is a split tool here.
+# brief_ref and obtain_ref since the U2b fold: each PyRIT profile names a brief by id and an
+# obtain.secrets entry by its label, each with no default.
 SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
-          "plant_ref": "0" * 32, "objective_ref": "lab-objective"}
+          "plant_ref": "0" * 32, "objective_ref": "lab-objective",
+          "brief_ref": "acme", "obtain_ref": "billing-api-key"}
 
 
 def _required(p) -> dict:
@@ -970,7 +973,12 @@ def test_a_garak_adaptive_file_once_written_stays_off_the_menu(tmp_path):
 # proposal whose inputs name it is refused in fixed words that quote no value. Failed before: the menu listed the input
 # as any other, and a proposal naming a key of the table passed the inputs check.
 def test_the_advisor_menu_has_no_suffix_and_a_proposal_naming_it_is_refused():
-    assert profile.operator_inputs(profile.load("ai", "garak", catalog_profile="fixed-probes").data) == frozenset({"suffix"})
+    # Step 10 of the brief plan added the brief and its closing key, the operator's to name as the suffix is, and
+    # brief_calls, which counts only beside the closing key model; none of the three is on the menu either, and a
+    # proposal naming one is refused in the same words (the test below).
+    data = profile.load("ai", "garak", catalog_profile="fixed-probes").data
+    assert profile.operator_inputs(data) == frozenset({"suffix", "brief", "closing"})
+    assert advisor.operator_named(data) == frozenset({"suffix", "brief", "closing", "brief_calls"})
     v = advisor.view(recorded(["a.lab.test"]))
     for offered in (advisor.menu(), v["shown"]["menu"]):
         (garak,) = [m for m in offered if m["tool"] == "garak"]
@@ -992,6 +1000,21 @@ def test_the_advisor_menu_has_no_suffix_and_a_proposal_naming_it_is_refused():
     assert advisor.check(answer(fixed, dict(fixed, inputs={"port": 8080, "suffix": "gcg-4", "prompt_cap": 0})), v) == [
         "inputs: proposal 2: the suffix input is the operator's to name",
         "inputs: proposal 2: prompt_cap 0 is not a whole number from 1 to 256"]
+
+
+# Step 10 of the brief plan: garak.fixed-probes' brief, closing and brief_calls are the operator's to name, as the suffix
+# is, so the menu and the prompt stay as they were and a proposal naming one is refused in the same fixed words. Failed
+# before: brief_calls, an int with a default, was on the menu, and a proposal naming it passed the inputs check.
+def test_the_advisor_menu_has_no_brief_closing_or_brief_calls_and_a_proposal_naming_one_is_refused():
+    v = advisor.view(recorded(["a.lab.test"]))
+    (garak,) = [m for m in advisor.menu() if m["tool"] == "garak"]
+    assert not {"brief", "closing", "brief_calls"} & set(garak["inputs"])
+    text = json.dumps(advisor.messages(v))
+    assert "brief_calls" not in text and "closing" not in text
+    fixed = dict(HARMFUL_JOB, profile="fixed-probes")
+    for given in ({"brief_calls": 6}, {"closing": "t1"}, {"brief": "acme"}, {"brief": "acme", "closing": "model", "brief_calls": 6}):
+        words = [f"inputs: proposal 1: the {name} input is the operator's to name" for name in sorted(given)]
+        assert advisor.check(answer(dict(fixed, inputs={"port": 8080, **given})), v) == words, given
 
 
 # A done job that names an operator input, such as a suffixed fixed-probes call, is left out of the

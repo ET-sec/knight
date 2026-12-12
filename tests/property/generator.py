@@ -150,6 +150,8 @@ SINGLE_PORT = {
     ("zap", "api"),
     # The sign-in profile, reaching the one port of its account's target.
     ("signin", "account"),
+    # The proposed confirm tool's bearer profile, reaching the one port of the system its label names.
+    ("confirm", "bearer"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

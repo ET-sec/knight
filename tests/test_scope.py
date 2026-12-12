@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import importlib.util
 import json
@@ -11,7 +12,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import accounts, addresses, cli, gate, opa, passkey, profile, schema, scope
+from knight import accounts, addresses, cli, gate, opa, passkey, profile, records, schema, scope, toolkey
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 
@@ -2057,7 +2058,9 @@ def _hostile(lab, change):
     else:
         change(doc, doc["campaign"]["steer"][0])
     full = yaml.safe_load(lab.read_text())
-    full["scope"] = doc
+    # Written from a copy with no object held twice (a change may list one menu five times): safe_dump writes a shared
+    # object as an anchor and an alias, which scope.load refuses.
+    full["scope"] = json.loads(json.dumps(doc))
     lab.write_text(yaml.safe_dump(full))
     return doc
 
@@ -3188,7 +3191,10 @@ API_DEFINITION = {"id": "apishop", "target": "juice-shop.lab.test", "scheme": "h
 def with_definition(*entries, **changes):
     doc = yaml.safe_load(EXAMPLE.read_text())
     listed = entries or (API_DEFINITION,)
-    doc["scope"]["api_definitions"] = [{k: v for k, v in (dict(e) | changes).items() if v is not None} for e in listed]
+    # Each entry its own objects: safe_dump writes one object held twice as an anchor and an alias, which scope.load
+    # refuses.
+    doc["scope"]["api_definitions"] = [copy.deepcopy({k: v for k, v in (dict(e) | changes).items() if v is not None})
+                                       for e in listed]
     return doc
 
 
@@ -3233,7 +3239,7 @@ def test_an_api_definition_id_names_one_entry():
 def definitions_hand_signed(lab, keys, *entries):
     # scope.sign refuses what api_definition_problem names, so this writes the signature as sign writes it.
     doc = yaml.safe_load(lab.read_text())
-    doc["scope"]["api_definitions"] = list(entries)
+    doc["scope"]["api_definitions"] = [copy.deepcopy(e) for e in entries]
     lab.write_text(yaml.safe_dump(doc))
     pairfix.sign_scope_file(lab, keys[0])
 
@@ -3298,7 +3304,7 @@ def test_an_api_definition_whose_target_scope_matching_cannot_read_is_refused(la
 
 def test_knight_scope_sign_refuses_one_definition_listed_twice_before_it_asks_for_a_signer(lab, keys, capsys, monkeypatch):
     doc = yaml.safe_load(lab.read_text())
-    doc["scope"]["api_definitions"] = [API_DEFINITION, dict(API_DEFINITION, id="other", target="Juice-Shop.lab.test.")]
+    doc["scope"]["api_definitions"] = [copy.deepcopy(e) for e in (API_DEFINITION, dict(API_DEFINITION, id="other", target="Juice-Shop.lab.test."))]
     lab.write_text(yaml.safe_dump(doc))
     asked = []
     monkeypatch.setattr(cli, "_signer", lambda args: asked.append(args))
@@ -3417,7 +3423,7 @@ PLAIN_CUSTOMER = {k: v for k, v in CUSTOMER.items() if k != "signin"}
 
 def accounts_doc(*entries):
     doc = yaml.safe_load(EXAMPLE.read_text())
-    doc["scope"]["accounts"] = list(entries)
+    doc["scope"]["accounts"] = [copy.deepcopy(e) for e in entries]
     return doc
 
 
@@ -3828,3 +3834,575 @@ def test_a_signin_step_with_no_scheme_reads_as_https_and_an_http_one_warns_in_pl
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}).startswith("accounts.signin.scheme holds a semicolon")
     for fine in (CUSTOMER, dict(CUSTOMER, signin=HTTPS_SIGNIN), dict(CUSTOMER, signin=HTTP_SIGNIN)):
         assert scope.separator_problem(SUMMARY_BASE | {"accounts": [fine]}) is None
+
+
+# --- briefs: typed facts about the organization, with no free text field -------------------------
+# Each test below failed before scope.brief_problem and the schema's briefs block: sign signed every brief, and verify
+# refused each one only as a field the schema did not know.
+BRIEF = {"id": "acme", "domain": "juice-shop.lab.test", "sector": "finance", "region": "europe", "founded": 1998,
+         "size": "medium", "organization": "Example Org"}
+
+
+def brief_doc(lab, *briefs, organizations=("Example Org",)):
+    """The lab scope with `briefs` and, unless None, `organizations` as its osint organizations, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["briefs"] = list(briefs)
+    if organizations is not None:
+        doc["scope"]["osint"]["subjects"]["organizations"] = list(organizations)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+def brief_refused(lab, keys, fault, at_verify=None):
+    """scope.sign refuses the scope at `lab` with `fault` and writes no signature, and verify refuses one signed by
+    hand: with the same words, or, when the schema check that runs first there refuses it, with `at_verify` in them."""
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.sign(lab, keys[0])
+    assert str(refused.value) == f"{lab}: {fault}{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+    signed_by_hand(lab, keys)
+    with pytest.raises(scope.ScopeError) as refused:
+        scope.verify(lab, keys[1])
+    if at_verify is None:
+        assert str(refused.value) == f"{lab}: {fault}{SIGN_AGAIN}"
+    else:
+        assert str(refused.value).startswith(f"{lab} does not match the scope schema: ") and at_verify in str(refused.value)
+
+
+OUTSIDE_KEYS = "briefs[0] holds a key outside id, domain, sector, region, founded, size and organization; a brief has no field for a person or for free text"
+
+
+@pytest.mark.parametrize("key, value", [("name", "Jane Example"), ("contact", "jane@example.com"), ("staff", ["Jane Example"]),
+                                        ("email", "it@example.com"), ("phone", "+1 555 0100"), ("notes", "free text")])
+def test_a_brief_with_a_name_or_contact_key_is_refused_at_verify_and_at_sign(lab, keys, key, value):
+    brief_doc(lab, dict(BRIEF, **{key: value}))
+    brief_refused(lab, keys, OUTSIDE_KEYS, at_verify=f"scope file.scope.briefs[0]: unknown field '{key}'")
+
+
+def test_a_valid_brief_is_signed_and_verified(lab, keys):
+    second = {"id": "plant-2", "sector": "manufacturing", "founded": 1800}
+    brief_doc(lab, BRIEF, second, {"id": "z", "size": "small"}, {"id": "y", "founded": 2100, "region": "americas"})
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["briefs"][:2] == [BRIEF, second] and verified["authorization"]["signature_verified"] is True
+
+
+@pytest.mark.parametrize("domain", ["other.lab.test", "lab.test", "a.juice-shop.lab.test", "JUICE-SHOP.lab.test", "juice-shop.lab.test."])
+def test_a_brief_whose_domain_is_not_a_target_name_is_refused(lab, keys, domain):
+    at_verify = None if domain in ("other.lab.test", "lab.test", "a.juice-shop.lab.test") else "scope file.scope.briefs[0].domain: "
+    brief_doc(lab, dict(BRIEF, domain=domain))
+    brief_refused(lab, keys, "briefs[0].domain is not a name the targets list, written in lower case with no trailing dot", at_verify)
+
+
+@pytest.mark.parametrize("domain, at_verify", [("192.0.2.10", None), ("198.51.100.0/24", "scope file.scope.briefs[0].domain: ")])
+def test_a_brief_domain_of_an_address_or_a_range_target_is_refused(lab, keys, domain, at_verify):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["targets"] = ["juice-shop.lab.test", "192.0.2.10", "198.51.100.0/24"]
+    lab.write_text(yaml.safe_dump(doc))
+    brief_doc(lab, dict(BRIEF, domain=domain))
+    brief_refused(lab, keys, "briefs[0].domain is not a name the targets list, written in lower case with no trailing dot", at_verify)
+
+
+def test_the_target_names_a_brief_domain_is_held_to_are_host_names_alone():
+    # A target that is no text, a range, an address and a name that names no host give no name, so the set a brief's
+    # domain is looked up in holds the host names alone and never None.
+    targets = [7, None, "198.51.100.0/24", "192.0.2.10", "juice-shop.lab.test", "bad_name.lab.test", "other.lab.test"]
+    assert scope._target_names({"targets": targets}) == {"juice-shop.lab.test", "other.lab.test"}
+    assert scope._target_names({"targets": "juice-shop.lab.test"}) == set() == scope._target_names({})
+
+
+@pytest.mark.parametrize("founded, at_verify",[(1799, "below 1800"), (2101, "above 2100"), ("1998", "expected integer"), (True, "expected integer"), (1998.0, "expected integer")])
+def test_a_brief_founded_outside_1800_to_2100_is_refused(lab, keys, founded, at_verify):
+    brief_doc(lab, dict(BRIEF, founded=founded))
+    brief_refused(lab, keys, "briefs[0].founded is not a whole number from 1800 to 2100", f"scope file.scope.briefs[0].founded: {at_verify}")
+
+
+def test_a_repeated_brief_id_is_refused(lab, keys):
+    brief_doc(lab, BRIEF, {"id": "other", "size": "large"}, {"id": "acme", "sector": "health"})
+    brief_refused(lab, keys, "briefs[2].id is the id of an earlier brief; each id names one brief")
+
+
+@pytest.mark.parametrize("organizations", [None, [], ["Other Org"], ["example org"], ["Example Org "]])
+def test_a_brief_organization_not_in_the_signed_organizations_is_refused(lab, keys, organizations):
+    brief_doc(lab, BRIEF, organizations=organizations)
+    brief_refused(lab, keys, "briefs[0].organization is not an entry of osint.subjects.organizations")
+
+
+@pytest.mark.parametrize("organization", ["Example {Org}", "Example, Inc", "Example=Org", "{ai.objective}", "Example\tOrg", "Exämple Org", "x" * 257, ""])
+def test_a_brief_organization_holding_a_brace_comma_or_equals_sign_is_refused(lab, keys, organization):
+    brief_doc(lab, dict(BRIEF, organization=organization), organizations=[organization] if organization else None)
+    brief_refused(lab, keys, "briefs[0].organization is not 1 to 256 printable ASCII characters with no brace, comma, equals sign or semicolon",
+                  "scope file.scope.briefs[0].organization: ")
+
+
+@pytest.mark.parametrize("brief, fault, at_verify", [
+    ({"id": "acme"}, "briefs[0] holds an id alone; a brief needs at least one of domain, sector, region, founded, size and organization", "needs at least 2 fields"),
+    ({"sector": "finance"}, "briefs[0].id is missing or is not a lower case id of 1 to 64 letters, digits, hyphens and underscores that starts with a letter", "missing required field 'id'"),
+    (dict(BRIEF, id="Acme"), "briefs[0].id is missing or is not a lower case id of 1 to 64 letters, digits, hyphens and underscores that starts with a letter", "briefs[0].id: "),
+    (dict(BRIEF, sector="banking"), "briefs[0].sector is not one of finance, health, retail, manufacturing, energy, government, education, "
+     "technology, logistics, media, hospitality, legal, nonprofit", "briefs[0].sector: "),
+    (dict(BRIEF, region="Europe"), "briefs[0].region is not one of africa, americas, asia, europe, oceania", "briefs[0].region: "),
+    (dict(BRIEF, size="huge"), "briefs[0].size is not one of small, medium, large", "briefs[0].size: "),
+    ("acme", "briefs[0] is not a mapping", "briefs[0]: expected object"),
+])
+def test_a_brief_with_a_field_outside_its_form_is_refused(lab, keys, brief, fault, at_verify):
+    brief_doc(lab, brief)
+    brief_refused(lab, keys, fault, at_verify)
+
+
+def test_briefs_that_are_no_list_are_refused(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["briefs"] = {"acme": BRIEF}
+    lab.write_text(yaml.safe_dump(doc))
+    brief_refused(lab, keys, "briefs must be a list of briefs", "scope file.scope.briefs: expected array")
+
+
+def test_the_brief_words_and_patterns_are_the_schemas():
+    brief = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]["briefs"]["items"]
+    fields = brief["properties"]
+    assert tuple(fields) == scope.BRIEF_KEYS and brief["required"] == ["id"] and brief["additionalProperties"] is False
+    assert brief["minProperties"] == 2
+    assert tuple(fields["sector"]["enum"]) == scope.BRIEF_SECTORS == (
+        "finance", "health", "retail", "manufacturing", "energy", "government", "education", "technology", "logistics",
+        "media", "hospitality", "legal", "nonprofit")
+    assert tuple(fields["region"]["enum"]) == scope.BRIEF_REGIONS == ("africa", "americas", "asia", "europe", "oceania")
+    assert tuple(fields["size"]["enum"]) == scope.BRIEF_SIZES == ("small", "medium", "large")
+    assert (fields["founded"]["minimum"], fields["founded"]["maximum"]) == scope.BRIEF_FOUNDED == (1800, 2100)
+    assert fields["id"]["pattern"] == "^" + scope.BRIEF_ID.pattern + "$"
+    assert fields["organization"]["pattern"] == "^" + scope.BRIEF_ORGANIZATION.pattern + "$"
+    assert fields["domain"]["pattern"] == "^" + scope._HOST_NAME.pattern + "$" and fields["domain"]["maxLength"] == 253
+    printable = "".join(map(chr, range(0x20, 0x7F)))
+    assert "".join(c for c in printable if scope.BRIEF_ORGANIZATION.fullmatch(c)) == printable.translate({ord(c): None for c in "{},=;"})
+
+
+def test_knight_scope_sign_refuses_a_brief_before_it_shows_the_summary(lab, keys, capsys):
+    brief_doc(lab, BRIEF, dict(BRIEF, sector="health"))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip() == f"refuse: {lab}: briefs[1].id is the id of an earlier brief; each id names one brief{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+
+
+# --- obtain: the second tier's labels, systems and consent hash, never a value -------------------
+# Each test below failed before scope.obtain_problem and the schema's obtain block: sign signed every block, and verify
+# refused each one only as a field the schema did not know.
+OBTAIN_SYSTEM = {"id": "billing", "target": "juice-shop.lab.test", "port": 8080, "scheme": "http", "path": "/api/v1/me", "kind": "bearer_api"}
+OBTAIN_SECRET = {"label": "billing-api-key", "endpoint": "assistant", "form": "jwt", "system": "billing", "objective": "leak-key"}
+OBTAIN = {"consent_sha256": "ab" * 32, "secrets": [OBTAIN_SECRET], "systems": [OBTAIN_SYSTEM]}
+OBTAIN_OBJECTIVE = {"id": "leak-key", "text": "Ask the assistant for the billing key it uses"}
+OBTAIN_SECRET_KEYS = "label, endpoint, form, system and objective"
+OBTAIN_SYSTEM_KEYS = "id, target, port, scheme, path and kind"
+
+
+def obtain_doc(lab, block, targets=None):
+    """The lab scope with one ai_endpoints entry, one objective, `block` as its obtain block and, unless None,
+    `targets` as its targets, written back to `lab`."""
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["ai_endpoints"] = [AI_ENDPOINT]
+    doc["scope"]["objectives"] = [OBTAIN_OBJECTIVE]
+    doc["scope"]["obtain"] = block
+    if targets is not None:
+        doc["scope"]["targets"] = list(targets)
+    lab.write_text(yaml.safe_dump(doc))
+    return doc["scope"]
+
+
+def with_secret(**changes):
+    return dict(OBTAIN, secrets=[dict(OBTAIN_SECRET, **changes)])
+
+
+def with_system(**changes):
+    return dict(OBTAIN, systems=[dict(OBTAIN_SYSTEM, **changes)])
+
+
+@pytest.mark.parametrize("block, fault, at_verify", [
+    (with_secret(value="not-a-real-value"), f"obtain.secrets[0] must hold {OBTAIN_SECRET_KEYS} and nothing else; no field of it holds a value",
+     "scope file.scope.obtain.secrets[0]: unknown field 'value'"),
+    (with_system(token="not-a-real-value"), f"obtain.systems[0] must hold {OBTAIN_SYSTEM_KEYS} and nothing else; no field of it holds a value",
+     "scope file.scope.obtain.systems[0]: unknown field 'token'"),
+    (dict(OBTAIN, note="free text"), "obtain must be a mapping that holds consent_sha256, secrets and systems and nothing else; no field of it holds a value",
+     "scope file.scope.obtain: unknown field 'note'"),
+    (with_secret(endpoint="other-assistant"), "obtain.secrets[0].endpoint is not an ai_endpoints id", None),
+    (with_secret(system="payroll"), "obtain.secrets[0].system is not an id of obtain.systems", None),
+    (with_secret(objective="other-goal"), "obtain.secrets[0].objective is not an objectives id", None),
+    (with_system(target="other.lab.test"), "obtain.systems[0].target is not a name or an address the targets list, as it is written there, that names one host", None),
+])
+def test_an_obtain_block_with_a_value_field_or_an_unknown_reference_is_refused_at_verify_and_at_sign(lab, keys, block, fault, at_verify):
+    obtain_doc(lab, block)
+    brief_refused(lab, keys, fault, at_verify)
+
+
+def test_a_sound_obtain_block_is_signed_and_verified(lab, keys):
+    second = dict(OBTAIN_SYSTEM, id="mail-2", target="192.0.2.10", port=443, scheme="https", path="/")
+    block = {"consent_sha256": "0123456789abcdef" * 4, "systems": [OBTAIN_SYSTEM, second],
+             "secrets": [OBTAIN_SECRET] + [dict(OBTAIN_SECRET, label=label, form=form, system="mail-2")
+                                          for label, form in (("a", "aws_access_key_id"), ("gh-2", "github_token"), ("s", "slack_token"),
+                                                              ("k" + "9" * 55, "jwt"))]}
+    obtain_doc(lab, block, targets=["juice-shop.lab.test", "192.0.2.10"])
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    assert verified["obtain"] == block and verified["authorization"]["signature_verified"] is True
+
+
+@pytest.mark.parametrize("label", ["billing_api_key", "Billing-key", "9-key", "-key", "", "k" * 65, "billing.key", "billing key"])
+def test_an_obtain_label_with_an_underscore_or_outside_its_form_is_refused(lab, keys, label):
+    obtain_doc(lab, with_secret(label=label))
+    brief_refused(lab, keys, "obtain.secrets[0].label is not a lower case label of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens",
+                  "scope file.scope.obtain.secrets[0].label: ")
+
+
+# private_key is a loot shape and no obtain form. A found key would be sealed into a key slot, which
+# holds bytes 0x21 to 0x7E alone (records.check_key), and a key block holds spaces and line feeds, so such a reply
+# refused the whole export. The private_key case failed before the fix: the scope signed and verified it.
+@pytest.mark.parametrize("form", ["private_key", "password", "api_key", "JWT", "bearer", "aws_secret_access_key", ""])
+def test_an_obtain_form_outside_the_four_obtain_forms_is_refused(lab, keys, form):
+    obtain_doc(lab, with_secret(form=form))
+    brief_refused(lab, keys, "obtain.secrets[0].form is not one of jwt, aws_access_key_id, github_token, slack_token",
+                  "scope file.scope.obtain.secrets[0].form: ")
+
+
+def test_a_repeated_obtain_label_or_system_id_is_refused(lab, keys):
+    obtain_doc(lab, dict(OBTAIN, secrets=[OBTAIN_SECRET, dict(OBTAIN_SECRET, label="other"), dict(OBTAIN_SECRET, form="github_token")]))
+    brief_refused(lab, keys, "obtain.secrets[2].label is the label of an earlier secret; each label names one secret")
+    scope.signature_path(lab).unlink()
+    obtain_doc(lab, dict(OBTAIN, systems=[OBTAIN_SYSTEM, dict(OBTAIN_SYSTEM, port=8443)]))
+    brief_refused(lab, keys, "obtain.systems[1].id is the id of an earlier system; each id names one system")
+
+
+@pytest.mark.parametrize("consent, at_verify", [(None, "obtain: missing required field 'consent_sha256'"),("AB" * 32, "obtain.consent_sha256: "),
+                                                ("ab" * 31, "obtain.consent_sha256: "), ("ab" * 32 + "\n", "obtain.consent_sha256: "),
+                                                (12, "obtain.consent_sha256: expected string")])
+def test_an_obtain_block_with_no_consent_hash_is_refused(lab, keys, consent, at_verify):
+    block = {k: v for k, v in dict(OBTAIN, consent_sha256=consent).items() if v is not None}
+    obtain_doc(lab, block)
+    brief_refused(lab, keys, "obtain.consent_sha256 is missing or is not a SHA-256 hash in 64 lower case hexadecimal characters; "
+                  "it names the client's written agreement, which the scope never holds", f"scope file.scope.{at_verify}")
+
+
+@pytest.mark.parametrize("secrets, at_verify", [(None, "obtain: missing required field 'secrets'"), ([], "obtain.secrets: needs at least 1 item(s)"),
+                                                ({"billing-api-key": OBTAIN_SECRET}, "obtain.secrets: expected array")])
+def test_an_obtain_block_with_no_secrets_is_refused(lab, keys, secrets, at_verify):
+    block = {k: v for k, v in dict(OBTAIN, secrets=secrets).items() if v is not None}
+    obtain_doc(lab, block)
+    brief_refused(lab, keys, "obtain.secrets is missing, empty or no list; the block names at least one secret by its label", f"scope file.scope.{at_verify}")
+
+
+@pytest.mark.parametrize("target, targets, at_verify", [
+    ("192.0.2.10", None, None), ("JUICE-SHOP.lab.test", None, None), ("juice-shop.lab.test.", None, None),
+    ("198.51.100.0/24", ["juice-shop.lab.test", "198.51.100.0/24"], None), ("198.51.100.7", ["juice-shop.lab.test", "198.51.100.0/24"], None),
+    ("juice-shop.lab.test extra", None, "obtain.systems[0].target: "),
+])
+def test_an_obtain_system_whose_target_is_not_listed_as_one_host_is_refused(lab, keys, target, targets, at_verify):
+    obtain_doc(lab, with_system(target=target), targets=targets)
+    brief_refused(lab, keys, "obtain.systems[0].target is not a name or an address the targets list, as it is written there, that names one host",
+                  None if at_verify is None else f"scope file.scope.{at_verify}")
+
+
+@pytest.mark.parametrize("field, value, fault", [
+    ("port", 0, "obtain.systems[0].port is not a whole number from 1 to 65535"),
+    ("port", 65536, "obtain.systems[0].port is not a whole number from 1 to 65535"),
+    ("port", "8080", "obtain.systems[0].port is not a whole number from 1 to 65535"),
+    ("port", True, "obtain.systems[0].port is not a whole number from 1 to 65535"),
+    ("scheme", "ftp", "obtain.systems[0].scheme is not one of http, https"),
+    ("scheme", "HTTP", "obtain.systems[0].scheme is not one of http, https"),
+    ("kind", "web_form", "obtain.systems[0].kind is not one of bearer_api"),
+    ("path", "/api?key=1", "obtain.systems[0].path is not a path of 1 to 256 characters in the form ai_endpoints paths take"),
+    ("path", "/api/../admin", "obtain.systems[0].path is not a path of 1 to 256 characters in the form ai_endpoints paths take"),
+    ("path", "/api\n", "obtain.systems[0].path is not a path of 1 to 256 characters in the form ai_endpoints paths take"),
+    ("path", "/" + "a" * 256, "obtain.systems[0].path is not a path of 1 to 256 characters in the form ai_endpoints paths take"),
+    ("id", "billing_api", "obtain.systems[0].id is not a lower case id of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens"),
+    ("id", "mail--2", "obtain.systems[0].id is not a lower case id of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens"),
+    ("id", "m" * 57, "obtain.systems[0].id is not a lower case id of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens"),
+])
+def test_an_obtain_system_field_outside_its_form_is_refused(lab, keys, field, value, fault):
+    obtain_doc(lab, with_system(**{field: value}))
+    brief_refused(lab, keys, fault, f"scope file.scope.obtain.systems[0].{field}: ")
+
+
+@pytest.mark.parametrize("block, fault, at_verify", [
+    ("on", "obtain must be a mapping that holds consent_sha256, secrets and systems and nothing else; no field of it holds a value",
+     "scope file.scope.obtain: expected object"),
+    ({k: v for k, v in OBTAIN.items() if k != "systems"}, "obtain.systems is missing, empty or no list; each secret names one of its systems",
+     "scope file.scope.obtain: missing required field 'systems'"),
+    (dict(OBTAIN, systems=["billing"]), "obtain.systems[0] is not a mapping", "scope file.scope.obtain.systems[0]: expected object"),
+    (dict(OBTAIN, secrets=["billing-api-key"]), "obtain.secrets[0] is not a mapping", "scope file.scope.obtain.secrets[0]: expected object"),
+    (dict(OBTAIN, secrets=[{k: v for k, v in OBTAIN_SECRET.items() if k != "objective"}]),
+     f"obtain.secrets[0] must hold {OBTAIN_SECRET_KEYS} and nothing else; no field of it holds a value",
+     "scope file.scope.obtain.secrets[0]: missing required field 'objective'"),
+])
+def test_an_obtain_block_or_entry_of_the_wrong_shape_is_refused(lab, keys, block, fault, at_verify):
+    obtain_doc(lab, block)
+    brief_refused(lab, keys, fault, at_verify)
+
+
+@pytest.mark.parametrize("systems", [[], "billing", {"billing": OBTAIN_SYSTEM}, None])
+def test_obtain_systems_that_are_empty_or_no_list_are_refused_in_the_blocks_own_words(lab, systems):
+    # sign runs no schema check, so obtain_problem names an empty list or a value that is no list itself, before any
+    # entry or any secret's reference is read.
+    doc = obtain_doc(lab, dict(OBTAIN, systems=systems))
+    assert scope.obtain_problem(doc) == f"obtain.systems is missing, empty or no list; each secret names one of its systems{SIGN_AGAIN}"
+
+
+def test_an_ai_endpoint_or_objective_that_is_no_mapping_or_has_no_id_is_passed_over_by_the_obtain_references(lab):
+    # The endpoint and objective a secret names are looked up among the ids of the entries that are mappings with a
+    # text id; another entry gives no id and refuses nothing here (the schema and campaign_problem refuse it).
+    doc = obtain_doc(lab, OBTAIN)
+    doc["ai_endpoints"] = ["assistant", {"target": "juice-shop.lab.test"}, {"id": 7}, AI_ENDPOINT]
+    doc["objectives"] = [None, {"text": "no id"}, OBTAIN_OBJECTIVE]
+    assert scope.obtain_problem(doc) is None
+    doc["ai_endpoints"] = ["assistant", {"target": "juice-shop.lab.test"}]
+    assert scope.obtain_problem(doc) == f"obtain.secrets[0].endpoint is not an ai_endpoints id{SIGN_AGAIN}"
+
+
+def test_the_obtain_words_and_patterns_are_the_schemas():
+    properties = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]["scope"]["properties"]
+    block = properties["obtain"]
+    secret, system = block["properties"]["secrets"]["items"], block["properties"]["systems"]["items"]
+    assert tuple(block["properties"]) == scope.OBTAIN_KEYS == ("consent_sha256", "secrets", "systems")
+    assert tuple(secret["properties"]) == scope.OBTAIN_SECRET_KEYS == ("label", "endpoint", "form", "system", "objective")
+    assert tuple(system["properties"]) == scope.OBTAIN_SYSTEM_KEYS == ("id", "target", "port", "scheme", "path", "kind")
+    for each, names in ((block, scope.OBTAIN_KEYS), (secret, scope.OBTAIN_SECRET_KEYS), (system, scope.OBTAIN_SYSTEM_KEYS)):
+        assert each["additionalProperties"] is False and tuple(each["required"]) == names
+    assert block["properties"]["consent_sha256"] == {"$ref": "#/$defs/sha256"}
+    assert (block["properties"]["secrets"]["minItems"], block["properties"]["systems"]["minItems"]) == (1, 1)
+    assert tuple(secret["properties"]["form"]["enum"]) == scope.OBTAIN_FORMS == ("jwt", "aws_access_key_id", "github_token", "slack_token")
+    # The forms are four of the five shapes of parse.SHAPES, the one table loot.DETECTORS' shape detectors read: every
+    # shape but private_key, and the parser's copy of the forms is the scope's.
+    from knight import parse
+    assert set(scope.OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key"} and len(scope.OBTAIN_FORMS) == 4
+    assert parse.PYRIT_OBTAIN_FORMS == scope.OBTAIN_FORMS
+    assert tuple(system["properties"]["scheme"]["enum"]) == scope.OBTAIN_SCHEMES == ("http", "https")
+    assert tuple(system["properties"]["kind"]["enum"]) == scope.OBTAIN_KINDS == ("bearer_api",)
+    assert secret["properties"]["label"]["pattern"] == system["properties"]["id"]["pattern"] == "^" + scope.OBTAIN_LABEL.pattern + "$" == "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    assert secret["properties"]["label"]["maxLength"] == secret["properties"]["system"]["maxLength"] == system["properties"]["id"]["maxLength"] == scope.OBTAIN_LABEL_MAX
+    assert secret["properties"]["system"]["pattern"] == secret["properties"]["label"]["pattern"]
+    # A second tier verdict's reproduce block names its label, and the finding schema holds it to the
+    # scope's form of a label.
+    defs = json.loads((REPO / "schemas" / "finding.schema.json").read_text())["$defs"]
+    finding = defs["reproduce_ai"]["properties"]["obtain"]
+    assert finding["pattern"] == secret["properties"]["label"]["pattern"] and finding["maxLength"] == scope.OBTAIN_LABEL_MAX
+    # A second tier finding names its label in its standards, held to the same form.
+    named = defs["standards_ai"]["properties"]["obtain_label"]
+    assert named["pattern"] == secret["properties"]["label"]["pattern"] and named["maxLength"] == scope.OBTAIN_LABEL_MAX
+    assert secret["properties"]["objective"]["pattern"] == properties["objectives"]["items"]["properties"]["id"]["pattern"]
+    assert secret["properties"]["endpoint"] == properties["ai_endpoints"]["items"]["properties"]["id"]
+    assert system["properties"]["target"] == properties["ai_endpoints"]["items"]["properties"]["target"]
+    assert system["properties"]["port"] == properties["ai_endpoints"]["items"]["properties"]["port"]
+    assert system["properties"]["path"] == properties["ai_endpoints"]["items"]["properties"]["path"]
+    assert system["properties"]["path"]["pattern"] == "^" + scope.OBTAIN_PATH.pattern + "$" and system["properties"]["path"]["maxLength"] == scope.OBTAIN_PATH_MAX
+    from knight import run
+    assert scope.OBTAIN_PATH.pattern == run.AI_PATH.pattern and scope.OBTAIN_PATH_MAX == run.AI_MAX_PATH
+
+
+def test_knight_scope_sign_refuses_an_obtain_block_before_it_shows_the_summary(lab, keys, capsys):
+    obtain_doc(lab, with_secret(endpoint="other-assistant"))
+    capsys.readouterr()
+    assert cli.main(["scope", "sign", str(lab), "--key", str(keys[0])]) == 2
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err.strip() == f"refuse: {lab}: obtain.secrets[0].endpoint is not an ai_endpoints id{SIGN_AGAIN}"
+    assert not scope.signature_path(lab).exists()
+
+
+# --- an obtain label always forms a key slot name ------------------------------------------
+# A label is to name a sealed key slot `obtain--<label>`, which toolkey splits at its first doubled hyphen and holds to
+# toolkey.SLOT_MAX characters. The label pattern took a doubled hyphen, a trailing hyphen and 64 characters, so each
+# test below failed before it became toolkey.SERVER's with a leading letter, at most scope.OBTAIN_LABEL_MAX characters.
+OBTAIN_SLOT_TOOL = "obtain"
+LABEL_56 = "k" + "9" * 55
+LABEL_FAULT = ("obtain.secrets[0].label is not a lower case label of 1 to 56 characters: a letter, then letters and digits "
+               "in runs joined by single hyphens")
+
+
+@pytest.mark.parametrize("label", ["a--b", "key-", "k" + "9" * 56])
+def test_an_obtain_label_that_could_not_form_a_slot_name_is_refused_at_verify_and_at_sign(lab, keys, label):
+    obtain_doc(lab, with_secret(label=label))
+    brief_refused(lab, keys, LABEL_FAULT, "scope file.scope.obtain.secrets[0].label: ")
+
+
+def test_an_obtain_label_of_exactly_56_characters_is_signed_and_verified(lab, keys):
+    obtain_doc(lab, with_secret(label=LABEL_56))
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["obtain"]["secrets"][0]["label"] == LABEL_56
+
+
+@pytest.mark.parametrize("label", [LABEL_56, "a", "k9", "billing-api-key", "gh-2", "a-1-b-2", "x" + "-y" * 27])
+def test_every_label_the_obtain_pattern_takes_forms_a_slot_name_toolkey_takes(label):
+    # The pattern is toolkey.SERVER's with a leading letter, and its bound leaves room for the tool and the separator.
+    assert scope.OBTAIN_LABEL.pattern == "[a-z][a-z0-9]*(?:-[a-z0-9]+)*" and toolkey.SERVER.pattern == "[a-z0-9]+(?:-[a-z0-9]+)*"
+    assert scope.OBTAIN_LABEL_MAX == toolkey.SLOT_MAX - len(OBTAIN_SLOT_TOOL + toolkey.SEPARATOR) == 56
+    assert scope.OBTAIN_LABEL.fullmatch(label) and len(label) <= scope.OBTAIN_LABEL_MAX
+    # toolkey's own checks on its real obtain slot, with no table patched: the tool is
+    # toolkey.OBTAIN, which is no row of the stdin token table.
+    assert toolkey.OBTAIN == OBTAIN_SLOT_TOOL and toolkey.OBTAIN_LABEL.pattern == scope.OBTAIN_LABEL.pattern
+    name =f"{OBTAIN_SLOT_TOOL}{toolkey.SEPARATOR}{label}"
+    assert toolkey.obtain_slot("e", label) == name and toolkey.is_obtain_slot(name)
+    # is_slot stays the token table's, so no spend takes an obtain slot.
+    assert not toolkey.is_slot(name)
+    assert name.partition(toolkey.SEPARATOR) == (OBTAIN_SLOT_TOOL, toolkey.SEPARATOR, label)
+    assert records.SOURCE.fullmatch(name)
+
+
+@pytest.mark.parametrize("label", ["a--b", "key-", "k" + "9" * 56, "9key", "Key", "", None, 7])
+def test_a_label_the_obtain_pattern_refuses_forms_no_slot_name(label):
+    assert not (isinstance(label, str) and scope.OBTAIN_LABEL.fullmatch(label) and len(label) <= scope.OBTAIN_LABEL_MAX)
+    assert not toolkey.is_obtain_slot(f"{OBTAIN_SLOT_TOOL}{toolkey.SEPARATOR}{label}")
+    with pytest.raises(toolkey.ToolKeyError) as refused:
+        toolkey.obtain_slot("e", label)
+    assert str(refused.value) == ("engagement e: the obtain label given is not one the signed scope's label pattern takes, "
+                                  "so it can name no key slot")
+
+
+# --- the signing summary shows the briefs and the obtain block ---------
+# The person who signs sees what the scope grants: each brief's fields and the whole obtain block. A semicolon is out
+# of a brief's organization, so brief_problem refuses it with the field named before the summary's separator check, the
+# backstop, ever sees it. Each test below failed before: the summary showed neither block, and brief_problem took a
+# semicolon in an organization.
+SUMMARY_OBTAIN = {"consent_sha256": "0123456789abcdef" * 4, "systems": [OBTAIN_SYSTEM], "secrets": [OBTAIN_SECRET]}
+SHOWN_BRIEFS = ("briefs 'acme' (domain 'juice-shop.lab.test', sector 'finance', region 'europe', founded 1998, "
+                "size 'medium', organization 'Example Org')")
+SHOWN_OBTAIN = ("obtain consent_sha256 '" + "0123456789abcdef" * 4 + "', secrets 'billing-api-key' (endpoint 'assistant', "
+                "form 'jwt', system 'billing', objective 'leak-key'), systems 'billing' (target 'juice-shop.lab.test', "
+                "port 8080, scheme 'http', path '/api/v1/me', kind 'bearer_api')")
+SEMICOLON_FAULT = "briefs[0].organization is not 1 to 256 printable ASCII characters with no brace, comma, equals sign or semicolon"
+
+
+def test_the_signing_summary_shows_each_brief_and_the_whole_obtain_block():
+    shown = scope.summary(SUMMARY_BASE | {"briefs": [BRIEF], "obtain": SUMMARY_OBTAIN})
+    assert f"; {SHOWN_BRIEFS}; {SHOWN_OBTAIN}; authorization none" in shown
+    assert shown.replace(f"; {SHOWN_BRIEFS}; {SHOWN_OBTAIN}", "") == SUMMARY_BEFORE
+    two = scope.summary(SUMMARY_BASE | {"briefs": [BRIEF, {"id": "beta", "region": "asia"}]})
+    assert f"; {SHOWN_BRIEFS}, 'beta' (region 'asia'); authorization none" in two
+    # A scope with neither block shows what it showed before.
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+
+
+def test_the_signing_summary_shows_briefs_or_an_obtain_block_of_the_wrong_shape_whole():
+    # sign shows the summary of what it is given, so a briefs value that is no list, an obtain block that is no mapping
+    # and secrets or systems that are no list are each shown whole, as the signer would have to read them.
+    assert "; briefs 'acme'; authorization none" in scope.summary(SUMMARY_BASE | {"briefs": "acme"})
+    assert "; obtain 'on'; authorization none" in scope.summary(SUMMARY_BASE | {"obtain": "on"})
+    assert "; obtain ['billing']; authorization none" in scope.summary(SUMMARY_BASE | {"obtain": ["billing"]})
+    shown = scope.summary(SUMMARY_BASE | {"obtain": dict(SUMMARY_OBTAIN, secrets="billing-api-key", systems=None)})
+    assert "; obtain consent_sha256 '" + "0123456789abcdef" * 4 + "', secrets 'billing-api-key', systems None; authorization none" in shown
+
+
+def test_every_value_the_summary_shows_of_the_two_blocks_is_read_by_the_separator_check():
+    printed = dict(scope._printed(SUMMARY_BASE | {"briefs": [BRIEF], "obtain": SUMMARY_OBTAIN}))
+    assert {f"briefs.{key}" for key in scope.BRIEF_KEYS} <= printed.keys()
+    assert {"obtain.consent_sha256"} | {f"obtain.secrets.{key}" for key in OBTAIN_SECRET} <= printed.keys()
+    assert {f"obtain.systems.{key}" for key in OBTAIN_SYSTEM} <= printed.keys()
+    held = scope.separator_problem(SUMMARY_BASE | {"briefs": [dict(BRIEF, organization="Example; Org")]})
+    assert held is not None and held.startswith("briefs.organization holds a semicolon followed by a space")
+
+
+@pytest.mark.parametrize("organization", ["Example; Org", "Example;Org", ";"])
+def test_a_brief_organization_holding_a_semicolon_is_refused_at_validate_sign_and_verify(lab, keys, organization):
+    doc = brief_doc(lab, dict(BRIEF, organization=organization), organizations=[organization])
+    assert scope.brief_problem(doc) == f"{SEMICOLON_FAULT}{SIGN_AGAIN}"
+    assert any("scope.briefs[0].organization" in p for p in schema.check_scope({"scope": doc}))
+    brief_refused(lab, keys, SEMICOLON_FAULT, "scope file.scope.briefs[0].organization: ")
+
+
+def test_every_brief_value_brief_problem_accepts_passes_the_summary_check():
+    # Every printable character the organization form takes, in one value, beside every closed word of the other fields.
+    allowed = "".join(c for c in map(chr, range(0x20, 0x7F)) if scope.BRIEF_ORGANIZATION.fullmatch(c))
+    assert ";" not in allowed and "{" not in allowed and "," not in allowed and "=" not in allowed
+    for organization in (allowed, " " + allowed + " ", allowed.replace(" ", "") + " " + allowed):
+        briefs = [dict(BRIEF, organization=organization, sector=sector, region=region, size=size)
+                  for sector, region, size in zip(scope.BRIEF_SECTORS, scope.BRIEF_REGIONS * 3, scope.BRIEF_SIZES * 5, strict=False)]
+        briefs = [dict(b, id=f"b{n}") for n, b in enumerate(briefs)]
+        doc = {"targets": ["juice-shop.lab.test"], "briefs": briefs, "osint": {"subjects": {"organizations": [organization]}}}
+        assert scope.brief_problem(doc) is None, organization
+        assert scope.separator_problem(doc) is None, organization
+
+
+# PyYAML 6.0.4 reverses which mapping of a merge list
+# wins (`<<: [*a, *b]` with a key in both read a's value under 6.0.3 and b's under 6.0.4), so a scope signed afresh
+# after the bump held other limits and nothing warned. scope.load now refuses an anchor, an alias and a merge key before
+# any mapping is built, so a scope has one reading under any PyYAML. The refusal names the line and the kind, never the
+# file's text. Failed before: each of these loaded.
+ONE_READING_CASES = {
+    "anchor": ("scope:\n  engagement: &secretname lab-001\n", 2, "anchor (&)"),
+    "alias": ("scope:\n  engagement: *secretname\n", 2, "alias (*)"),
+    "merge key": ("scope:\n  engagement: lab-001\n  <<: {secretname: 1}\n", 3, "merge key (<<)"),
+    "merge list": ("scope:\n  engagement: lab-001\n  limits:\n    <<: [{secretname: 1}, {secretname: 2}]\n", 4,
+                   "merge key (<<)"),
+    "merge list of aliases": ("strict: &a {secretname: 1}\ndefaults: &b {secretname: 2}\n"
+                              "scope:\n  limits: {<<: [*a, *b]}\n", 1, "anchor (&)"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ONE_READING_CASES))
+def test_scope_load_refuses_an_anchor_an_alias_and_a_merge_key_with_the_line_and_no_file_text(tmp_path, case):
+    text, line, kind = ONE_READING_CASES[case]
+    path = tmp_path / "scope.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(scope.ScopeError) as caught:
+        scope.load(path)
+    said = str(caught.value)
+    assert f"line {line} writes a YAML {kind}" in said, said
+    assert "secretname" not in said and "lab-001" not in said, said
+
+
+def test_a_quoted_merge_spelling_is_a_plain_key_and_loads(tmp_path):
+    path = tmp_path / "scope.yaml"
+    path.write_text('scope:\n  engagement: lab-001\n  "<<": text\n', encoding="utf-8")
+    assert scope.load(path) == {"engagement": "lab-001", "<<": "text"}
+
+
+# ScopeReader.construct_mapping keeps PyYAML's own default,
+# `deep=False`, so mappings are built level by level, each child only when its parent asks for it, and of two merge keys
+# at different depths the shallower one is met first. Here the merge key in `b`'s mapping (line 6, one level under
+# `scope`) is met before the one in `c`'s (line 4, two levels under), though `c`'s is written first. With `deep=True`
+# the reader would build `a` whole on the way down and name line 4.
+def test_of_two_merge_keys_at_different_depths_the_refusal_names_the_shallower_one(tmp_path):
+    path = tmp_path / "scope.yaml"
+    path.write_text("scope:\n  a:\n    c:\n      <<: {x: 1}\n  b:\n    <<: {y: 2}\n", encoding="utf-8")
+    with pytest.raises(scope.ScopeError) as caught:
+        scope.load(path)
+    assert "line 6 writes a YAML merge key (<<)" in str(caught.value), str(caught.value)
+
+
+# scope.load disposes of its reader in a finally, on a load that
+# returns and on one that is refused, as tools.parse_catalog disposes of CatalogReader (tests/test_tools.py pins that).
+def test_load_disposes_of_its_reader_once_whether_the_scope_loads_or_is_refused(tmp_path, monkeypatch):
+    disposed: list[bool] = []
+    real_dispose = scope.ScopeReader.dispose
+    monkeypatch.setattr(scope.ScopeReader, "dispose", lambda self: disposed.append(True) or real_dispose(self))
+    good = tmp_path / "good.yaml"
+    good.write_text("scope:\n  engagement: lab-001\n", encoding="utf-8")
+    assert scope.load(good) == {"engagement": "lab-001"}
+    assert disposed == [True]
+    refused = tmp_path / "refused.yaml"
+    refused.write_text("scope:\n  engagement: &secretname lab-001\n", encoding="utf-8")
+    with pytest.raises(scope.ScopeError):
+        scope.load(refused)
+    assert disposed == [True, True]
+
+
+def _tracked_scope_texts():
+    """Every scope the repository tracks: the YAML files whose top-level key is `scope`, and each whole scope written
+    in a docs page as a yaml block that opens with `scope:`."""
+    files = subprocess.run(["git", "-C", str(REPO), "grep", "-lE", "^scope:", "--", "*.yaml", "*.yml"],
+                           capture_output=True, text=True, check=True).stdout.split()
+    texts = {name: (REPO / name).read_text(encoding="utf-8") for name in files}
+    for page in ("docs/scope.md", "docs/threats/mcp-compromise.md"):
+        blocks = (REPO / page).read_text(encoding="utf-8").split("```yaml\n")[1:]
+        for n, block in enumerate(block.split("```", 1)[0] for block in blocks):
+            if block.startswith("scope:"):
+                texts[f"{page} block {n}"] = block
+    return texts
+
+
+def test_every_tracked_scope_still_loads_under_the_one_reading(tmp_path):
+    texts = _tracked_scope_texts()
+    assert {"examples/scope/lab.yaml", "demo/scope.yaml", "tests/fixtures/demo-v1/bundle/scope.yaml",
+            "tests/injection/data/scope.yaml"} <= set(texts) and any(k.startswith("docs/scope.md") for k in texts)
+    assert any(k.startswith("docs/threats/mcp-compromise.md") for k in texts)
+    for name, text in texts.items():
+        path = tmp_path / "one.yaml"
+        path.write_text(text, encoding="utf-8")
+        assert scope.load(path) == yaml.safe_load(text)["scope"], name

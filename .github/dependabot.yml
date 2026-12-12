@@ -2,7 +2,7 @@ version: 2
 # Every update waits out a 7-day cooldown and arrives as a pull request that the
 # lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
 # Each entry puts all its updates in one group, `all`, so it opens at most one
-# pull request a week: one for the twenty-six docker folders together, and one for each
+# pull request a week: one for the twenty-nine docker folders together, and one for each
 # other entry. The grouping saves GitHub Actions minutes, since each pull request
 # runs CI.
 # The image pins inside profiles/*.yaml are not a format Dependabot reads; the
@@ -80,6 +80,7 @@ updates:
       - /agent-scan
       - /broker
       - /canary
+      - /confirm
       - /crawler
       - /egress
       - /garak

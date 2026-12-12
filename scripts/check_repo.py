@@ -331,6 +331,16 @@ STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp
 HTTP_LANES = ("ai", "mcp", "osint", "web")
 STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
+# An obtained value (src/knight/toolkey.py open_obtained) reaches one profile alone, the confirm
+# profile, on its standard input. A profile takes an obtain slot on standard input when it names the stdin key delivery,
+# by either key profile.py reads it from (credential_delivery or reads_key_once, whatever the value), beside an
+# obtain_ref input. check_key_delivery refuses that on every profile but this one, in any lane, lets this one name the
+# delivery beside the HTTP lanes' STDIN_KEY_PROFILES only while it takes an obtain input, and refuses a pin that names
+# more than one. toolkey.CONFIRM_PROFILE is this file's id, held equal by tests/test_toolkey.py.
+OBTAIN_KEY_PROFILES = ("profiles/web/confirm.bearer.yaml",)
+OBTAIN_KEY_RULE = ("takes an obtain slot on standard input, naming a key delivery beside an obtain_ref input, which only "
+                   f"{' and '.join(OBTAIN_KEY_PROFILES)} may")
+DELIVERY_KEYS = ("credential_delivery", "reads_key_once")
 KEY_WORDS = frozenset({"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "CREDENTIALS"})
 CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 # The isolation classes a catalog entry's isolation_min may name, weakest first (src/knight/profile.py ISOLATION_CLASSES).
@@ -886,15 +896,29 @@ def _names_key(name: str) -> bool:
     return any(word in KEY_WORDS for word in re.split(r"[._-]", name.upper()))
 
 
+def _takes_obtain_ref(data: dict[str, object]) -> bool:
+    """Whether a profile document takes an obtain_ref input: one of that type, or one named obtain, the name
+    profile.OBTAIN_INPUT gives the one obtain_ref input a profile may take."""
+    inputs = data.get("inputs")
+    if not isinstance(inputs, dict):
+        return False
+    return "obtain" in inputs or any(isinstance(spec, dict) and spec.get("type") == "obtain_ref" for spec in inputs.values())
+
+
 def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> None:
     """No key reaches a tool but through its broker or once on its standard input (GA-297).
 
     No tracked profile and no catalog tool names env, environment or key_file as a key at any depth, in any case. No
     argument template of a profile holds a slot that names a key, such as {key} or {broker.api_token}, whole or inside
     a word. No profile of a lane whose tools speak HTTP (HTTP_LANES) names credential_delivery but the profiles of
-    STDIN_KEY_PROFILES, by the lane of its folder or the lane it declares. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them) names a key, in either of its
-    forms, so no image config carries one.
+    STDIN_KEY_PROFILES, by the lane of its folder or the lane it declares, and the one of OBTAIN_KEY_PROFILES while it
+    takes an obtain_ref input. No profile but that one, in any lane, takes an obtain slot on standard input, and the pin
+    names one profile. No ENV of a tracked Dockerfile or Containerfile (scripts/pins.py finds them)
+    names a key, in either of its forms, so no image config carries one.
     """
+    if len(OBTAIN_KEY_PROFILES) != 1:
+        errors.append(f"check_repo: OBTAIN_KEY_PROFILES names {len(OBTAIN_KEY_PROFILES)} profiles, and an obtained value "
+                      "opens for one profile alone")
     tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]["tools"]
     for name, t in tools.items():
         for key, path in _key_places(t):
@@ -907,7 +931,11 @@ def check_key_delivery(errors: list[str], tree: facts.Tree | None = None) -> Non
         if not isinstance(data, dict):
             continue
         lanes = {f.parent.name, str(data.get("lane"))}
-        if "credential_delivery" in data and lanes & set(HTTP_LANES) and at not in STDIN_KEY_PROFILES:
+        obtains = _takes_obtain_ref(data)
+        if any(key in data for key in DELIVERY_KEYS) and obtains and at not in OBTAIN_KEY_PROFILES:
+            errors.append(f"catalog: {at} {OBTAIN_KEY_RULE}")
+        pinned = at in STDIN_KEY_PROFILES or (at in OBTAIN_KEY_PROFILES and obtains)
+        if "credential_delivery" in data and lanes & set(HTTP_LANES) and not pinned:
             errors.append(f"catalog: {at} {STDIN_KEY_RULE}")
         templates = dict(data.get("argv_by_profile") or {})
         if "resolve_argv" in data:

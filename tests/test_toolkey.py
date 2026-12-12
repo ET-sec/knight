@@ -387,6 +387,22 @@ def test_add_remove_and_list_write_the_same_two_tool_key_entry_shapes_as_the_osi
     assert leaked(OTHER, audit.chain_path(ENGAGEMENT).read_text()) == []
 
 
+# The operator's own knight mcp key add writes no plan reference, so its entry
+# is a fact to every plan recorded before it, whichever record a claim is checked against.
+def test_an_operator_key_add_makes_a_recorded_plan_stale_and_carries_no_plan_reference(signed, no_terminal, capsys):
+    from knight import decision
+
+    audit.append(ENGAGEMENT, "note", {})
+    head = audit.read(ENGAGEMENT)[0]
+    own = audit.append(ENGAGEMENT, "plan", {"sha256": "a" * 64})
+    assert add_fd(signed, TOKEN) == 0
+    capsys.readouterr()
+    (added,) = key_entries()
+    assert "plan" not in added
+    later = decision.moved(audit.read(ENGAGEMENT), {"seq": head["seq"], "hash": head["hash"]}, own)
+    assert [(e["kind"], e["data"]) for e in later] == [("tool_key", added)]
+
+
 def test_toolkey_and_osint_read_one_chain_of_tool_key_entries_the_same_way(signed, no_terminal, monkeypatch, capsys):
     t0 = "2026-11-23T10:00:00.000000Z"
     entries = [
@@ -614,8 +630,10 @@ def test_the_mcp_key_verbs_and_the_two_token_profiles_reach_no_planner_surface_a
         "-h", "--help", "--scope", "--pub", "--tool", "--server"}
     # Every parser under knight mcp refuses without repeating a word (cli._OsintParser).
     assert all(isinstance(verbs[path], cli._OsintParser) for path in mcp)
-    # The handlers and the module name no planner surface, and the module imports records, audit, keystore, broker
-    # and the standard library alone: never osint or run, which would be a cycle, and no network library.
+    # The handlers and the module name no planner surface, and the module imports records, audit, keystore, broker,
+    # scope and the standard library alone: never osint or run, which would be a cycle, and no network library. Scope
+    # came with review finding H-1, so _obtain_name reads a label's secrets entry by scope.obtain_entry; scope names
+    # none of toolkey, osint or run in its imports, so it brings no cycle either.
     for code in (inspect.getsource(cli._mcp_key_add), inspect.getsource(cli._mcp_key_list),
                  inspect.getsource(cli._mcp_key_remove), inspect.getsource(toolkey)):
         assert not SURFACES.search(code), SURFACES.search(code)
@@ -629,7 +647,15 @@ def test_the_mcp_key_verbs_and_the_two_token_profiles_reach_no_planner_surface_a
             other.add(node.module.split(".")[0])
         elif isinstance(node, ast.Import):
             other |= {alias.name.split(".")[0] for alias in node.names}
-    assert knight_imports == {"records", "audit", "keystore", "broker"}
+    assert knight_imports == {"records", "audit", "keystore", "broker", "scope"}
+    from knight import scope
+
+    for node in ast.walk(ast.parse(inspect.getsource(scope))):
+        if isinstance(node, ast.ImportFrom):
+            assert not {node.module, *(f"{node.module}.{a.name}" for a in node.names)} & {
+                "knight.toolkey", "knight.osint", "knight.run"}, ast.dump(node)
+        elif isinstance(node, ast.Import):
+            assert not {a.name for a in node.names} & {"knight.toolkey", "knight.osint", "knight.run"}, ast.dump(node)
     assert other <= set(sys.stdlib_module_names) - {"socket", "http", "urllib", "ssl", "subprocess", "ftplib", "smtplib"}, other
     assert "print(" not in inspect.getsource(toolkey) and "eventlog" not in inspect.getsource(toolkey)
     # The profile half, since K3 and K4: each token profile carries an ATLAS id and no attack list and is on no
@@ -1508,3 +1534,209 @@ def test_unlink_spent_returns_why_the_file_stays_when_its_key_file_cannot_be_rea
     # Nothing was removed: the file and the chain are as they were.
     monkeypatch.setattr(records, "tool_key_id", real_id)
     assert slot_file(SLOT).exists() and slot_file(SLOT).read_bytes() == kept and key_entries() == before
+
+
+# --- An obtained value opens for the confirm profile alone -------------------------
+# open_obtained and spend_obtained are their own pair beside the token table's open_for_call and spend_at_commit: held
+# to the confirm.bearer profile by its exact name, to the label the call names and to exactly one signed obtain.secrets
+# entry for it, with PROFILES and is_slot unchanged. Each test below failed before: toolkey had no
+# open_obtained, no spend_obtained and no CONFIRM row. The value is built from pieces, as tests/test_run.py OBTAIN_JWT is.
+OBTAINED = ("eyJ" + "Q" * 24 + "." + "eyJ" + "R" * 24 + "." + "S" * 32).encode()
+LABEL = "billing-api-key"
+OBTAIN_SLOT = f"obtain--{LABEL}"
+SECRET = {"label": LABEL, "endpoint": "assistant", "form": "jwt", "system": "billing", "objective": "leak-key"}
+SYSTEM = {"id": "billing", "target": "juice-shop.lab.test", "port": 8080, "scheme": "http", "path": "/api/v1/me", "kind": "bearer_api"}
+NOT_CONFIRM = "the call's profile is not confirm.bearer, the one profile an obtained value opens for"
+
+
+class _Named(str):
+    """A str subclass that compares equal to the profile name: not the name itself."""
+
+
+def _obtain_scope(verified, secrets=(SECRET,)):
+    return dict(verified, obtain={"consent_sha256": "ab" * 32, "secrets": [dict(s) for s in secrets], "systems": [dict(SYSTEM)]})
+
+
+def _sealed(verified):
+    """The scope with an obtain block, the key id of OBTAINED sealed in the label's slot, and a time one second after."""
+    scoped = _obtain_scope(verified)
+    key_id = toolkey.add_obtained(ENGAGEMENT, LABEL, bytearray(OBTAINED), scoped, call_id="call-1")
+    return scoped, key_id, added_at(OBTAIN_SLOT, key_id) + timedelta(seconds=1)
+
+
+def test_open_obtained_opens_for_the_confirm_profile_alone_by_its_exact_name(signed):
+    _, _, verified = signed
+    scoped, key_id, now = _sealed(verified)
+    # The confirm row stands outside the token table, and no token slot is an obtain slot.
+    assert toolkey.CONFIRM == toolkey.Row("web", "confirm", "bearer") and toolkey.CONFIRM_PROFILE == "confirm.bearer"
+    assert toolkey.CONFIRM not in toolkey.PROFILES and toolkey.row("web", "confirm", "bearer") is None
+    # The name is the id of the one profile scripts/check_repo.py OBTAIN_KEY_PROFILES pins.
+    assert yaml.safe_load((ROOT / "profiles" / "web" / "confirm.bearer.yaml").read_text())["id"] == toolkey.CONFIRM_PROFILE
+    assert not toolkey.is_slot(OBTAIN_SLOT) and toolkey.is_obtain_slot(OBTAIN_SLOT)
+    before = key_entries()
+    words = f"engagement {ENGAGEMENT}: {NOT_CONFIRM}, so no value opens for it"
+    for given in ("confirm.bearer ", " confirm.bearer", "Confirm.bearer", "confirm.Bearer", "confirm", "bearer", "confirm-bearer",
+                  "confirm.bearer.yaml", "web/confirm.bearer", "confirm.bearer\n", "mcp-call.call_token", "mcp-fuzz.audience",
+                  "pyrit.red_teaming", "", None, 7, b"confirm.bearer", _Named("confirm.bearer"), toolkey.CONFIRM,
+                  toolkey.PROFILES[0], ("confirm", "bearer")):
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.open_obtained(ENGAGEMENT, scoped, given, LABEL, now)
+        assert str(exc.value) == words, given
+    assert key_entries() == before and records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) == key_id
+    credential = toolkey.open_obtained(ENGAGEMENT, scoped, "confirm.bearer", LABEL, now)
+    try:
+        assert credential.key_id == key_id and bytes(credential.key) == OBTAINED
+    finally:
+        credential.key[:] = bytes(len(credential.key))
+    # Opening spends nothing: the commit spends it (spend_obtained).
+    assert key_entries() == before and records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) == key_id
+    # The age cap holds for an obtained value as it holds for a token.
+    aged = toolkey.MAX_AGE_SECONDS
+    with pytest.raises(toolkey.ToolKeyError, match=f"key {key_id} of slot {OBTAIN_SLOT} in engagement {ENGAGEMENT} was added {aged} seconds ago"):
+        toolkey.open_obtained(ENGAGEMENT, scoped, "confirm.bearer", LABEL, now + timedelta(seconds=aged - 1))
+
+
+def test_open_obtained_refuses_a_label_that_is_not_in_exactly_one_signed_secrets_entry(signed):
+    _, _, verified = signed
+    scoped, key_id, now = _sealed(verified)
+    before = key_entries()
+    other = dict(SECRET, label="deploy-key")
+    block = scoped["obtain"]
+    words = (f"engagement {ENGAGEMENT} slot {OBTAIN_SLOT}: the signed scope's obtain block names this label in no one "
+             "secrets entry, so no value opens for it")
+    for given in (None, LABEL, [block], {}, dict(block, secrets=[]), dict(block, secrets=[other]), dict(block, secrets=[SECRET, SECRET]),
+                  dict(block, secrets=[SECRET, dict(other, label=LABEL)]), dict(block, secrets={LABEL: SECRET}), dict(block, secrets=None),
+                  {k: v for k, v in block.items() if k != "secrets"}):
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.open_obtained(ENGAGEMENT, dict(scoped, obtain=given), "confirm.bearer", LABEL, now)
+        assert str(exc.value) == words, given
+    # A label the scope's label pattern refuses names no slot, and is not repeated.
+    for label in ("Billing-api-key", "billing--api-key", "billing-api-key-", "-billing", "", "a" * 60, None, 7, b"billing-api-key"):
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.open_obtained(ENGAGEMENT, scoped, "confirm.bearer", label, now)
+        assert str(exc.value) == (f"engagement {ENGAGEMENT}: the obtain label given is not one the signed scope's label pattern "
+                                  "takes, so it can name no key slot"), label
+    # The call's label is the one opened: a label signed once and sealed by no call opens nothing, and the slot of the
+    # label sealed is not opened for it.
+    both = _obtain_scope(verified, (SECRET, other))
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.open_obtained(ENGAGEMENT, both, "confirm.bearer", "deploy-key", now)
+    assert str(exc.value) == (f"engagement {ENGAGEMENT} keeps no value in slot obtain--deploy-key: no second tier call sealed "
+                              "one for this label, or it was spent")
+    # A scope for another engagement opens nothing.
+    with pytest.raises(toolkey.ToolKeyError, match="its verified scope is for 'lab-002'"):
+        toolkey.open_obtained(ENGAGEMENT, dict(scoped, engagement="lab-002"), "confirm.bearer", LABEL, now)
+    assert key_entries() == before and records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) == key_id
+
+
+def test_spend_obtained_takes_no_token_slot_and_the_token_spends_take_no_obtain_slot(signed):
+    _, _, verified = signed
+    scoped, obtained_id, now = _sealed(verified)
+    token_id = toolkey.add(ENGAGEMENT, FUZZ, "reports", bytearray(TOKEN), verified)
+    token_now = added_at(SLOT, token_id) + timedelta(seconds=1)
+    entries = audit.entries(ENGAGEMENT)
+    before = key_entries()
+    # spend_obtained: a token slot, live or not, and any name that is no obtain slot is refused without being repeated.
+    for given, key_id in ((SLOT, token_id), ("mcp-call--reports", token_id), ("obtain-billing-api-key", obtained_id),
+                          ("obtain--Billing-api-key", obtained_id), ("obtain--", obtained_id), ("obtain", obtained_id),
+                          (OBTAIN_SLOT + " ", obtained_id), ("", obtained_id), (None, obtained_id), (7, obtained_id)):
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", given, key_id, token_now, entries)
+        assert str(exc.value) == f"engagement {ENGAGEMENT}: the slot given is no obtain slot, so nothing is spent", given
+    # The token spends, with the commit's lock and without, refuse the obtain slot.
+    table = f"engagement {ENGAGEMENT}: the slot given is no slot of the token table, so nothing is spent"
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.spend_at_commit(ENGAGEMENT, OBTAIN_SLOT, obtained_id, now, entries)
+    assert str(exc.value) == table
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.spend(ENGAGEMENT, OBTAIN_SLOT, obtained_id, now)
+    assert str(exc.value) == table
+    # spend_obtained is held to the confirm profile's exact name too.
+    for given in ("mcp-fuzz.audience", "confirm", "confirm.bearer ", None, _Named("confirm.bearer"), toolkey.CONFIRM):
+        with pytest.raises(toolkey.ToolKeyError) as exc:
+            toolkey.spend_obtained(ENGAGEMENT, given, OBTAIN_SLOT, obtained_id, now, entries)
+        assert str(exc.value) == f"engagement {ENGAGEMENT}: {NOT_CONFIRM}, so nothing is spent", given
+    # A key id that is not 16 lower-case hexadecimal digits, or that the slot's file does not hold, spends nothing.
+    with pytest.raises(toolkey.ToolKeyError, match="the key id given is not 16 lower-case hexadecimal digits"):
+        toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, obtained_id.upper(), now, entries)
+    with pytest.raises(toolkey.ToolKeyError, match=f"holds key {obtained_id}, and the call opened key {'0' * 16}"):
+        toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, "0" * 16, now, entries)
+    assert key_entries() == before
+    assert records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) == obtained_id and records.tool_key_id(ENGAGEMENT, SLOT) == token_id
+    # The confirm profile's spend returns the removed entry the commit writes ahead of its start, and removes nothing.
+    data = toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, obtained_id, now, entries)
+    assert data == {"op": "removed", "source": OBTAIN_SLOT, "key_id": obtained_id}
+    assert records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) == obtained_id
+    # Written as the commit writes it, the value is spent: it opens for no second call and spends no second time.
+    audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, data, after=lambda: toolkey.unlink_spent(ENGAGEMENT, OBTAIN_SLOT, obtained_id))
+    assert records.tool_key_id(ENGAGEMENT, OBTAIN_SLOT) is None
+    with pytest.raises(toolkey.ToolKeyError, match=f"keeps no value in slot {OBTAIN_SLOT}"):
+        toolkey.open_obtained(ENGAGEMENT, scoped, "confirm.bearer", LABEL, now)
+    with pytest.raises(toolkey.ToolKeyError, match=f"slot {OBTAIN_SLOT} keeps no token: it was spent or removed"):
+        toolkey.spend_obtained(ENGAGEMENT, "confirm.bearer", OBTAIN_SLOT, obtained_id, now, audit.entries(ENGAGEMENT))
+    # The token slot is as it was.
+    assert records.tool_key_id(ENGAGEMENT, SLOT) == token_id
+    assert [d for d in key_entries() if d["source"] == SLOT] == [d for d in before if d["source"] == SLOT]
+
+
+# A second tier call's seal names the plan record of the call that obtained
+# the value, so the plan's own seal does not make its later ranks stale; an unplanned seal names none, as before.
+OBTAINED_2 = ("eyJ" + "T" * 24 + "." + "eyJ" + "U" * 24 + "." + "V" * 32).encode()
+
+
+def test_add_obtained_writes_the_plan_reference_it_is_given_and_none_without_one(signed):
+    # Failed before 22a: add_obtained took no plan reference.
+    _, _, verified = signed
+    scoped = _obtain_scope(verified)
+    toolkey.add_obtained(ENGAGEMENT, LABEL, bytearray(OBTAINED), scoped, call_id="call-1")
+    assert "plan" not in key_entries()[-1]
+    ref = {"sha256": "a" * 64, "rank": 2, "entry": 7}
+    key_id = toolkey.add_obtained(ENGAGEMENT, LABEL, bytearray(OBTAINED_2), scoped, plan=ref, call_id="call-2")
+    first = key_entries()[0]
+    assert key_entries()[-1] == {"op": "added", "source": OBTAIN_SLOT, "key_id": key_id, "replaced": first["key_id"], "plan": ref,
+                                 "call_id": "call-2"}
+
+
+@pytest.mark.parametrize("call_id", [None, 7, b"call-1"], ids=["none", "an-int", "bytes"])
+def test_add_obtained_refuses_a_seal_that_names_no_call_and_writes_nothing(signed, call_id):
+    # Every seal names the call that obtained its value, since run.sealed_by_done refuses a seal
+    # that names none. A call id that is no str is refused in fixed words, with no slot file and no entry written.
+    # Before, None wrote a seal naming no call and the others wrote the id as given.
+    _, _, verified = signed
+    scoped = _obtain_scope(verified)
+    with pytest.raises(toolkey.ToolKeyError) as refused:
+        toolkey.add_obtained(ENGAGEMENT, LABEL, bytearray(OBTAINED), scoped, call_id=call_id)
+    assert str(refused.value) == (f"engagement {ENGAGEMENT} slot {OBTAIN_SLOT}: a value is sealed only under the id of the "
+                                  "call that obtained it, and none was given, so nothing was stored")
+    assert key_entries() == [] and not slot_file(OBTAIN_SLOT).exists() and leaked(OBTAINED) == []
+
+
+def test_an_obtain_add_under_a_scope_keystore_refuses_is_refused_in_keystores_words_before_any_key_is_made(signed, monkeypatch):
+    # As toolkey.add: add_obtained asks _check_scope first, so keystore's refusal reaches the caller bare. Without that
+    # first ask keystore.ensure refuses inside the seal's "nothing was stored" words, after the slot is named.
+    _, _, verified = signed
+    monkeypatch.setattr(keystore, "scope_refusal", lambda engagement, scope: REFUSED_SCOPE)
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.add_obtained(ENGAGEMENT, LABEL, bytearray(OBTAINED), _obtain_scope(verified), call_id="call-1")
+    assert str(exc.value) == REFUSED_SCOPE
+    assert files_under(records.toolkeys_dir(ENGAGEMENT)) == [] and key_entries() == [] and leaked(OBTAINED) == []
+
+
+def test_an_obtain_slot_with_an_entry_and_no_file_or_a_file_and_no_entry_is_refused_in_its_own_words(signed):
+    # obtained_ready says "keeps no value" only when neither the chain nor a key file names a value; a chain entry
+    # whose file is gone, and a file no entry names, are each refused in their own words, as the token slots are.
+    _, _, verified = signed
+    scoped, key_id, now = _sealed(verified)
+    records.remove_tool_key(ENGAGEMENT, OBTAIN_SLOT)
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.obtained_ready(ENGAGEMENT, scoped, "confirm.bearer", LABEL, now)
+    assert str(exc.value) == (f"the audit chain names key {key_id} for slot {OBTAIN_SLOT} of engagement {ENGAGEMENT}, and no key "
+                              f"file holds it; {toolkey.OBTAIN_AGAIN}")
+    # A file the store wrote for a label no entry names: never used.
+    other = dict(SECRET, label="deploy-key")
+    both = _obtain_scope(verified, (SECRET, other))
+    filed = records.write_tool_key(ENGAGEMENT, "obtain--deploy-key", OBTAINED)
+    with pytest.raises(toolkey.ToolKeyError) as exc:
+        toolkey.obtained_ready(ENGAGEMENT, both, "confirm.bearer", "deploy-key", now)
+    assert str(exc.value) == (f"engagement {ENGAGEMENT} slot obtain--deploy-key holds key file {filed}, and no tool_key entry in "
+                              "the audit chain names it, so it is never used")

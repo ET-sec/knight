@@ -236,3 +236,8 @@ low = "1"
 "ai/pyrit/crescendo" = 8
 "ai/pyrit/pair" = 8
 "ai/pyrit/suggest" = 8
+
+# Rule set verify-ai-1 (rules/verify_ai_1.py) plans the calls of one knight
+# verify --ai run in a fixed order, each step at a fixed cost, so no weight
+# here reaches it: its table must stay empty.
+[rules."verify-ai-1".planner]

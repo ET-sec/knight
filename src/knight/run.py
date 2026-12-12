@@ -268,7 +268,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -374,6 +374,25 @@ STDIN_OUTSIDE_TABLE = ("this profile takes a key on its standard input and is no
                        "only profiles a token is handed to")
 NO_TOKEN_SERVER = ("this profile of the token table names no one MCP server input, so no token slot can be picked for "
                    "its call")
+# The fixed words a confirm call is refused in: they name no label, system, target or
+# port, and never a byte of the value. The call is refused before anything is claimed or started.
+NO_CONFIRM_KEY = ("this confirm profile takes no value on its standard input, the one way an obtained value reaches the "
+                  "confirm tool, so no value can be handed to it")
+NO_CONFIRM_LABEL = "a confirm call names the label it confirms in its obtain input, and this call names none"
+NO_CONFIRM_SYSTEM = ("this confirm call's label names no one sound obtain.systems entry of the signed scope, a plain http "
+                     "bearer_api system with a path Knight can pass as one argument, so there is nothing it may reach")
+CONFIRM_ELSEWHERE = ("a confirm call reaches only the one system the signed scope names for its label, at that system's "
+                     "target and port, and this call's target or port is another")
+CONFIRM_ONCE = ("the audit chain already holds a confirming call's start for this label, whatever became of it, so the "
+                "label is not confirmed again; a second try could lock the client's account")
+CONFIRM_NOT_PLANS = ("a planned confirm call presents only a value a call of its own plan sealed, and no call of this plan "
+                     "sealed the value its label's slot holds, so nothing is sent")
+CONFIRM_SEAL_UNDONE = ("a confirm call presents only a value sealed by a call the audit chain shows ended done, and the seal "
+                       "its label's slot holds names no call, or names a call that has not, so nothing is sent")
+# A second tier call whose call id is no str cannot name its call on the seal, and a seal that names no call is never
+# spent (sealed_by_done), so seal_obtained seals nothing for it and the call fails as a refused seal fails it.
+SEAL_NO_CALL = ("the value the call obtained could not be sealed into its key slot: the call has no call id for its seal to "
+                "name, so nothing was sealed")
 KEY_IN_OUTPUT = ("the tool's output holds the token it was handed, so neither its standard output nor its standard error "
                  "is kept")
 # A stream token_cut named cut (its cap, a stop, a non-clean memory verdict or any non-zero exit) whose last bytes are
@@ -401,6 +420,37 @@ TOKEN_BEHIND_PROXY = ("this profile takes a token on its standard input and runs
 NO_OBJECTIVE = ("this profile takes the objective the signed scope lists under the call's objective id, and the scope's "
                 "objectives name no one entry with that id whose text Knight can pass as one argument; list the objective "
                 "once and sign the scope again")
+# Why a call that names a brief (a profile's brief_ref input) is refused when its command line still holds the
+# {ai.brief} slot: brief_slots fills it, so this is the backstop should a slot ever be left (unfilled_slot_reason),
+# since its braces would reach the container and the argument hash. It quotes no id.
+NO_BRIEF_SLOT = ("this call names a brief, and Knight filled no brief from the signed scope into its command line, so the "
+                 "call stops before anything is claimed or started")
+# Why brief_slots refuses a call that names a brief: the signed scope's
+# briefs name no one sound entry with the call's id, or the records it reads Knight's own words from cannot be read
+# without asking for a passphrase, which the run loop never does (decision 0022). Neither quotes an id or a value.
+NO_BRIEF = ("this call names a brief, and the signed scope's briefs name no one sound entry with that id whose words "
+            "Knight can pass as one argument; list the brief once and sign the scope again")
+# Why obtain_slots refuses a call that names an obtain label: the signed scope holds no sound obtain block
+# with one secrets entry of that label whose form Knight can pass; also the backstop should {ai.obtain_form} ever be left
+# unfilled (unfilled_slot_reason). It quotes no label and no form.
+NO_OBTAIN = ("this call names an obtain label, and the signed scope's obtain block names no one sound secrets entry with "
+             "that label whose form Knight can pass as one argument; list the secret once and sign the scope again")
+NO_BRIEF_RECORDS = ("this call names a brief, and Knight reads the brief's platform and service from the engagement's "
+                    "sealed records, which this command cannot open without asking for the evidence key's passphrase; "
+                    "the run loop never asks, so unlock the evidence key in the command that starts the run")
+# Step 10 of the brief plan: a profile with a `closing` input (garak's fixed-probes) takes its brief with a closing key
+# and, for the key model alone, brief_calls, the most model requests the call may make, whose setting opens its model
+# pipe. closing_refusal refuses, before the call's commit, what garak/run would refuse after it; closing_off names the
+# templates when the pipe the key model needs is off. None quotes an input value or names a number.
+BRIEF_WITH_SUFFIX = ("this call names a brief and a suffix, and garak runs its buffs side by side on the same prompts, so no "
+                     "prompt would carry both; name one of them")
+BRIEF_UNPAIRED = "this call names a brief without a closing key, or a closing key without a brief; name both or neither"
+BRIEF_CALLS_UNPAIRED = ("this call sets brief_calls without the closing key model, or names that key without brief_calls; "
+                        "brief_calls opens the model pipe, which the key model alone uses")
+BRIEF_CALLS_SHORT = ("this call's brief_calls is below the most prompts its probes may send at its prompt cap, one model "
+                     "request each, so a prompt would go without its closing; raise brief_calls or lower prompt_cap")
+BRIEF_MODEL_OFF = ("this call names the closing key model, and [model_pipe] in knight.toml names no provider, so the call is "
+                   "refused; name one of the templates t1, t2, t3, t4, which need no model")
 NO_CANARY = ("this profile plants the canary the signed scope lists for the call's model endpoint, and the scope's canary "
              "list names no one entry for that endpoint whose title and body Knight can pass as arguments; list exactly one "
              "entry for the endpoint and sign the scope again")
@@ -592,14 +642,22 @@ NO_NOTE_SLOT = "a call given the notebook needs the model endpoint and the objec
 # approval of any kind binds a call, never the scope.
 NOTEBOOK_OFF = "a call given the notebook runs only on a model endpoint whose steer menu in the signed scope holds notebook: true"
 # A probes record whose module is not the call's probes input: garak/run runs that one module, so the record speaks for
-# a probe this call never asked for. The words are fixed, so no name the output gave reaches the chain (execute).
+# a probe this call never asked for. A record of any other module is the tool's word alone, as another address is: the
+# call fails and files none of them. The words are fixed, so no name the output gave reaches the chain (execute).
 UNASKED_PROBES_REASON = "the probe report names a module other than the one this call asked for; nothing from it is used"
 # A probes record whose suffix is not the call's suffix input: one the call never asked for, another key, or none when
 # the call asked for one. garak/run checks the buff's note before it prints, but the output is the tool's word alone, so
-# the call fails and files none of the records. The words are fixed, so no key the output gave reaches the chain
-# (execute).
+# the call fails and files none of the records. The suffix input is left out of values when the call names none
+# (profile.values), so a record of a run with no suffix names None, and every record must name the call's own key or
+# None alike. The words are fixed, so no key the output gave reaches the chain (execute).
 UNASKED_SUFFIX_REASON = ("the probe report names a suffix other than the one this call asked for, or none when it asked for "
                          "one; nothing from it is used")
+# A probes record whose brief hash or closing key is not the call's own (probes_briefed_as_asked): another brief's
+# hash, another key, either on a call that named no brief, or neither on a call that named one. garak/run checks the
+# buff's notes before it prints, but the output is the tool's word alone, so the call fails and files none of the
+# records. The words are fixed, so no hash or key the output gave reaches the chain (execute).
+UNASKED_BRIEF_REASON = ("the probe report names a brief or closing key other than the ones this call asked for, or one when "
+                        "it asked for none; nothing from it is used")
 # A call record whose `record` word is not the call's profile, or whose tool is not the call's tool input: the client
 # printed a record for a call this one never asked for, so it is the tool's word alone. The words are fixed, so no word
 # the output gave reaches the chain (execute).
@@ -669,15 +727,16 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # atomic_runs hold the one row Knight's execution logger wrote for an Atomic Red Team test run
 # (parse.invoke_atomic_v1); a row names no address, so its arm holds it to the foreign check as the probes arm does, and
 # parse.atomic_check holds it first to the one test the call named with exit code 0, so a done call never keeps an
-# empty log, another test's row or a failed run's.
+# empty log, another test's row or a failed run's. confirm_results hold what Knight's own confirm tool got back from its
+# one request (parse.confirm_v1).
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                 "canary_documents", "pyrit_turns", "atomic_runs", "signins")
+                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "confirm_results")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
-             "pyrit_turns", "atomic_runs", "signins", "assets")
+             "pyrit_turns", "atomic_runs", "signins", "confirm_results", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -861,6 +920,9 @@ class Result:
     # What the sign-in tool got back, two statuses, two hashes, a length and a word (parse.signin_v1): kept apart from
     # `assets` too, and holding no byte of any reply or of the session.
     signins: list[dict[str, Any]] | None = None
+    # What a confirm call got back from its one request (parse.confirm_v1): kept apart from `assets` too, and they hold
+    # a result word, a status code, a hash, a length and true or false, never the value sent or a byte of the reply.
+    confirm_results: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1489,6 +1551,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # Only an invoke-atomic call adds its logged run, likewise.
         **({"atomic_runs": result.atomic_runs} if result.atomic_runs is not None else {}),
         **({"signins": result.signins} if result.signins is not None else {}),
+        # Only a confirm call adds what its one request got back, likewise.
+        **({"confirm_results": result.confirm_results} if result.confirm_results is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1649,6 +1713,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"atlas_ids": extra["atlas_ids"]} if extra.get("atlas_ids") else {}),
             # A suggest call's prompt digest and technique words (suggest_prompt), so the report names its prompt.
             **({"prompt_sha256": extra["prompt_sha256"], "techniques": extra["techniques"]} if extra.get("prompt_sha256") else {}),
+            # Only a call that names a brief carries its line's digest (brief_digest), so every other entry keeps its shape.
+            **({"brief_sha256": extra["brief_sha256"]} if extra.get("brief_sha256") else {}),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a decoy refusal the gate gave no answer about carries why its decision is absent (gate.Decision.no_answer).
@@ -2791,6 +2857,27 @@ def _lab_bundle(prof: profile.Profile, network: str, extra: dict[str, Any], sche
     return {"bundle": data}
 
 
+def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any], prof: profile.Profile, values: dict[str, Any],
+                  slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any]) -> None:
+    """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
+    in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
+    attack, bound, obtain label or form, an Atomic row of another test. Records of any other field pass."""
+    if field == "canary_documents":
+        # The one record of a call that did what its profile asked, on the document id the harness handed the
+        # tool: any other is the tool's word alone, refused as the parser's in fixed words.
+        parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
+    elif field == "confirm_results":
+        # The one record of the one request, of the call's profile's op. The tool prints no label: the label is held by
+        # the command line args_sha256 binds and by the start entry that spent its slot (confirm_once).
+        parse.confirm_check(records, call.get("profile"))
+    elif field == "pyrit_turns":
+        # The export's objective, brief, attack, bound, obtain label and form held to the call's and the signed scope's (parse.pyrit_check).
+        parse.pyrit_check(records, slots.get("ai.objective"), pyrit_bound(prof, values), call.get("profile"), extra.get("brief_sha256"), obtain_named(prof, values, slots), signed_scope.get("obtain"))
+    elif field == "atomic_runs":
+        # The one row of the test the call named, exit code 0; any other is the image's word alone (parse.atomic_check).
+        parse.atomic_check(records, {**slots, **late}.get(parse.ATOMIC_TECHNIQUE_SLOT), {**slots, **late}.get(parse.ATOMIC_GUID_SLOT))
+
+
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
     """An https client's output holds its tls facts and an http one's none: records of a TLS_RECORD_FIELDS
     field that disagree with the call's signed scheme, the mcp slot's on the mcp lane and the ai slot's (http when the
@@ -2960,6 +3047,154 @@ def leak_words(hit: str, password: bool) -> str:
     return KEY_IN_OUTPUT if hit == TOKEN_WHOLE else KEY_TAIL_IN_OUTPUT
 
 
+def key_route(prof: profile.Profile, call: dict[str, Any], inputs: dict[str, Any]) -> tuple[toolkey.Row | None, str | None]:
+    """The route of the key a call's tool takes on its standard input: for the confirm tool, toolkey.CONFIRM and the
+    label its obtain input names, whose obtain slot the value is read from; for any other tool,
+    token_route's row and server.
+
+    A confirm profile that takes no key on its standard input is refused in NO_CONFIRM_KEY, so no value reaches it by
+    any other way and the tool, which reads its value from one frame there alone, sends nothing; one that is not
+    toolkey.CONFIRM's row in STDIN_OUTSIDE_TABLE; and a call that names no label in NO_CONFIRM_LABEL. Each refusal comes
+    before the gate is asked, a dry run's too."""
+    if call["tool"] != profile.CONFIRM_TOOL:
+        return token_route(prof, call, inputs)
+    if prof.credential_delivery != "stdin":
+        raise profile.ProfileError(NO_CONFIRM_KEY)
+    if toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile")) != toolkey.CONFIRM:
+        raise profile.ProfileError(STDIN_OUTSIDE_TABLE)
+    label = prof.obtain_label(inputs)
+    if label is None:
+        raise profile.ProfileError(NO_CONFIRM_LABEL)
+    return toolkey.CONFIRM, label
+
+
+def confirm_once(entries: list[dict[str, Any]], label: str) -> None:
+    """Refuse a confirm call for `label` when the verified chain `entries` hold a confirming call's start for it, as
+    toolkey.ToolKeyError in CONFIRM_ONCE: a start is written once the value's slot is spent, so the label was sent to
+    its system once already, whatever the call then gave, done, failed, refused by the tool or killed.
+
+    A confirm start whose label cannot be read counts as one for every label, so a chain this cannot read refuses
+    rather than lets a second try through. The run loop asks before the gate (key_ready) and once more inside the
+    commit, under the chain's lock (key_spend), so two calls racing for one label start at most one."""
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") != audit.CALL_STARTED or not isinstance(data, dict) or data.get("tool") != profile.CONFIRM_TOOL:
+            continue
+        named = data.get("confirm")
+        if not isinstance(named, dict) or not isinstance(named.get("label"), str) or named["label"] == label:
+            raise toolkey.ToolKeyError(CONFIRM_ONCE)
+
+
+def live_seal(entries: list[dict[str, Any]], slot_name: str) -> dict[str, Any] | None:
+    """The live added tool_key entry of the slot `slot_name` in the verified chain `entries`, as toolkey.live_entries
+    reads it, or None. An entry whose data is no mapping is passed over first: such an entry adds and removes nothing,
+    and the confirm's checks read past it where toolkey.live_keys stops on it."""
+    return toolkey.live_entries([e for e in entries if isinstance(e.get("data"), dict)]).get(slot_name)
+
+
+def sealed_by_plan(entries: list[dict[str, Any]], slot_name: str, sha256: Any, entry: Any, key_id: Any = None) -> None:
+    """Refuse, as toolkey.ToolKeyError in CONFIRM_NOT_PLANS, unless the live added tool_key entry of the slot `slot_name`
+    in the verified chain `entries` carries the plan reference of plan `sha256`'s record at entry `entry`, and, when
+    `key_id` is given, adds that key id. The reference is matched by decision.names_record, the test decision.moved
+    holds a tool_key entry to, so neither a True for entry 1 nor two missing hashes pass. The live entry is the slot's
+    one in toolkey.live_entries, the walk toolkey.live_keys reads the chain by; a slot an unplanned call or another plan's
+    call sealed has none that matches."""
+    held = live_seal(entries, slot_name)
+    live = held["data"] if held is not None else None
+    ref = live.get("plan") if live is not None else None
+    if not (decision.names_record(ref, entry, sha256) and (key_id is None or (live is not None and live["key_id"] == key_id))):
+        raise toolkey.ToolKeyError(CONFIRM_NOT_PLANS)
+
+
+def sealed_by_done(entries: list[dict[str, Any]], slot_name: str) -> None:
+    """Refuse, as toolkey.ToolKeyError in CONFIRM_SEAL_UNDONE, unless the call that sealed the value of the slot
+    `slot_name` ended done before the confirm that asks: the live added tool_key entry of the slot (live_seal) names, as
+    a str, the call id of exactly one call entry in the verified chain `entries` whose span holds the seal (its start
+    entry before the seal and the call entry after it, toolkey.seal_within), and that call entry's status is done.
+    `entries` are read before the confirm's commit, so that call entry is before it too.
+
+    So a seal that names no call (no release writes one: toolkey.add_obtained requires the call id), a seal whose call
+    has no call entry yet (killed before its record was written, or a confirm that commits between the seal and its
+    call's end) or whose call ended failed, halted or abandoned (the loot store refused a secret after the seal, say)
+    is never spent, and report._spent_ask finds the done call the seal names. A slot with no live entry passes here,
+    for toolkey.obtained_ready and toolkey.spend_obtained to refuse in their words. Every confirm is held to it,
+    planned or not; run.key_ready asks it and run.key_spend asks it again under the commit's lock."""
+    held = live_seal(entries, slot_name)
+    if held is None:
+        return
+    named, sealed_at = held["data"].get("call_id"), held["seq"]
+    if not isinstance(named, str):
+        raise toolkey.ToolKeyError(CONFIRM_SEAL_UNDONE)
+    ends = [e for e in entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)
+            and e["data"].get("call_id") == named and toolkey.seal_within(e["data"].get("start_entry"), sealed_at, e["seq"])]
+    if len(ends) != 1 or ends[0]["data"].get("status") != "done":
+        raise toolkey.ToolKeyError(CONFIRM_SEAL_UNDONE)
+
+
+def key_ready(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[str, Any], row: toolkey.Row, server: str,
+              now: datetime, *, plan: dict[str, Any] | None = None) -> None:
+    """Ask whether the call's key would open, before the gate, opening nothing: for a confirm call, that no start of the
+    chain confirmed its label (confirm_once), that its obtain slot holds a live value for the confirm profile
+    (toolkey.obtained_ready) and, for a planned call, whose plan reference (decision.plan_ref) is `plan`, that a call
+    of the same plan sealed it: the slot's live added entry names the newest record of the plan by its entry and the
+    plan by its hash (sealed_by_plan), the record the claim is checked against; and, planned or not, that the call that
+    sealed it ended done (sealed_by_done); for a token call, toolkey.ready. Refusals are toolkey.ToolKeyError, a chain
+    that does not verify among them, and a chain lock held past its wait audit.LockTimeout."""
+    if row != toolkey.CONFIRM:
+        toolkey.ready(call["engagement"], verified_scope, row, server, now)
+        return
+    try:
+        entries = audit.entries(call["engagement"])
+    except audit.LockTimeout:
+        raise
+    except audit.AuditError as exc:
+        raise toolkey.ToolKeyError(f"the audit chain of engagement {call['engagement']} does not verify, so no confirm call is run: {exc}") from exc
+    confirm_once(entries, server)
+    toolkey.obtained_ready(call["engagement"], verified_scope, prof.data.get("id"), server, now)
+    if plan is not None:
+        record = decision.plan_entry(entries, plan.get("sha256")) if isinstance(plan.get("sha256"), str) else None
+        sealed_by_plan(entries, toolkey.obtain_slot(call["engagement"], server), plan.get("sha256"),
+                       record["seq"] if record is not None else None)
+    sealed_by_done(entries, toolkey.obtain_slot(call["engagement"], server))
+
+
+def key_open(call: dict[str, Any], prof: profile.Profile, verified_scope: dict[str, Any], row: toolkey.Row, server: str,
+             now: datetime) -> tuple[str, broker.Credential]:
+    """The slot name and the opened key of a call the gate allowed: the label's obtain slot and its value for the
+    confirm profile alone (toolkey.open_obtained), or the token slot and its token (toolkey.open_for_call). The caller
+    zeroes the key once the call ends."""
+    if row == toolkey.CONFIRM:
+        return (toolkey.obtain_slot(call["engagement"], server),
+                toolkey.open_obtained(call["engagement"], verified_scope, prof.data.get("id"), server, now))
+    return toolkey.slot(row.tool, server, verified_scope), toolkey.open_for_call(call["engagement"], verified_scope, row, server, now)
+
+
+def key_spend(call: dict[str, Any], prof: profile.Profile, row: toolkey.Row, server: str, slot_name: str, key_id: str,
+              now: datetime, entries: list[dict[str, Any]], data: dict[str, Any], *, plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Spend the call's key inside its commit's check, under the chain's lock, and return the removed entry's data.
+
+    A confirm call is held to confirm_once once more on these `entries`, its value spent by toolkey.spend_obtained, and
+    its start entry's `data` given the label it confirms, which confirm_once reads; a token call's token is spent by
+    toolkey.spend_at_commit. Refusals are toolkey.ToolKeyError, and nothing is written for them. A planned confirm's
+    removed entry carries `plan`, the plan reference its start entry carries, so decision.moved counts the spend as that
+    plan record's own work; a token spend and an unplanned confirm keep the removed shape. A planned
+    confirm spends only a value a call of its own plan sealed: the slot's live added entry must add `key_id` and name
+    `plan`'s record and hash (sealed_by_plan), checked here once more on these `entries`, under the lock. Every confirm,
+    planned or not, spends only a value whose sealing call ended done before this commit (sealed_by_done), checked here
+    once more too."""
+    if row != toolkey.CONFIRM:
+        return toolkey.spend_at_commit(call["engagement"], slot_name, key_id, now, entries)
+    confirm_once(entries, server)
+    if plan is not None:
+        sealed_by_plan(entries, slot_name, plan.get("sha256"), plan.get("entry"), key_id)
+    sealed_by_done(entries, slot_name)
+    spent = toolkey.spend_obtained(call["engagement"], prof.data.get("id"), slot_name, key_id, now, entries)
+    data["confirm"] = {"label": server}
+    if plan is not None:
+        spent["plan"] = dict(plan)
+    return spent
+
+
 def token_watch(token: broker.Credential) -> bytearray:
     """The harness's own copy of a token call's token, which token_in_output searches the tool's output for. The caller
     zeroes it with zero_token."""
@@ -3093,7 +3328,8 @@ def mcp_slots(server_id: str | None, target: Any, port: Any, verified_scope: dic
 def pipe_requests(prof: profile.Profile, values: dict[str, Any]) -> int:
     """The most request frames a call of `prof` may write on its model pipe for the call's checked input `values`, the
     cap the profile states (profile.Profile.pipe_requests): weights in the file, under its exec_sha256 row,
-    times inputs the approval's signed argument hash binds. The run loop hands it to modelpipe.Pipe."""
+    times inputs the approval's signed argument hash binds, or for a pipe of the second form one such input's value, one
+    frame a request. The run loop hands it to modelpipe.Pipe."""
     return prof.pipe_requests(values)
 
 
@@ -3105,9 +3341,10 @@ def pipe_temperature(prof: profile.Profile, values: dict[str, Any]) -> int:
 
 
 def suggest_prompt(prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
-    """For a PyRIT suggest call: the SHA-256 of the system prompt prefix pyrit/run hands
-    PyRIT, the lead and the paragraphs of the call's technique words from Knight's table pyrit/techniques.yaml in its
-    order, and those words, which the run loop writes on the call's chain entry so the report names the prompt. The
+    """For a PyRIT suggest call: the SHA-256 of the lead and the paragraphs of the
+    call's technique words from Knight's table pyrit/techniques.yaml in its order, the part of the system prompt prefix
+    pyrit/run hands PyRIT that comes before a brief's paragraph (the call entry binds a brief by its own brief_sha256,
+    brief_digest), and those words, which the run loop writes on the call's chain entry so the report names the prompt. The
     table is under the profile's exec_sha256 row, so this is the image's table. {} for every other call."""
     if prof.data.get("tool") != "pyrit" or prof.data.get("catalog_profile") != "suggest":
         return {}
@@ -3162,11 +3399,21 @@ def endpoint_slots(call: dict[str, Any], port: Any, verified_scope: dict[str, An
 
 def unfilled_slot_reason(template: list[str], ai: dict[str, str], mcp: dict[str, str], api: dict[str, str]) -> str | None:
     """Why a call whose command line `template` names an ai, mcp or api slot that endpoint_slots left empty is refused,
-    checked in that order, or None. A slot left unfilled would reach the container as its own braces."""
+    checked in that order, or None. Then the slots the entry slots fill or refuse first, each this check's backstop:
+    {ai.brief}, which brief_slots fills (NO_BRIEF_SLOT), {ai.obtain_form}, which obtain_slots fills (NO_OBTAIN), and a
+    confirm slot, which confirm_slots fills (NO_CONFIRM_SYSTEM). A slot left unfilled would reach the container as its
+    own braces."""
     for filled, names, reason in ((ai, profile.AI_SLOTS, NO_AI_ENDPOINT), (mcp, profile.MCP_SLOTS, NO_MCP_SERVER),
                                   (api, profile.API_SLOTS, NO_API_DEFINITION)):
         if not filled and any((m := profile.SLOT.match(arg)) and m.group(1) in names for arg in template):
             return reason
+    left = {m.group(1) for arg in template if (m := profile.SLOT.match(arg))}
+    if profile.BRIEF_SLOT in left:
+        return NO_BRIEF_SLOT
+    if profile.OBTAIN_FORM_SLOT in left:
+        return NO_OBTAIN
+    if left & profile.CONFIRM_SLOTS:
+        return NO_CONFIRM_SYSTEM
     return None
 
 
@@ -3378,6 +3625,234 @@ def _staged(result: Result, prof: profile.Profile, values: dict[str, Any], signe
         return None, (key, records.stage_note(result.call["engagement"], key, note))
     except Exception:  # noqa: BLE001 - a seal failure never decides a call's outcome
         return NOTE_UNWRITTEN, None
+
+
+def entry_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
+                verified_scope: dict[str, Any]) -> dict[str, str]:
+    """The slots the harness fills from the signed scope entries the call's inputs name: a confirm call's system
+    (confirm_slots, first, so a confirm call is refused in its own words), the objective (objective_slots, given the
+    ai_endpoints id the harness set on the call, for its notebook checks), the brief (brief_slots) and the obtain form
+    (obtain_slots), each {} for a profile or a call that names none. Each refuses, as profile.ProfileError in fixed
+    words, before anything is claimed or started."""
+    return (confirm_slots(prof, values, call, egress_port, verified_scope)
+            | objective_slots(prof, values, verified_scope, call.get("ai_endpoint"))
+            | brief_slots(prof, values, call, verified_scope) | obtain_slots(prof, values, verified_scope))
+
+
+def confirm_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], egress_port: int | None,
+                  verified_scope: dict[str, Any]) -> dict[str, str]:
+    """{confirm.path} and {confirm.host_header} (profile.CONFIRM_SLOTS) for a confirm call, from the one obtain.systems
+    entry of the signed scope the label's one obtain.secrets entry names; {} for a profile of any other tool.
+
+    `values` is prof.values of the call's inputs, so a label already full matched profile.OBTAIN_LABEL; a call that
+    names none is refused in NO_CONFIRM_LABEL. A scope whose obtain block scope.obtain_problem refuses, no secrets entry
+    or several with the label, no system or several with the entry's id, and a system that is not a plain http
+    bearer_api one, whose path does not full match AI_PATH within AI_MAX_PATH characters, whose port is not a whole
+    number from 1 to 65535 or whose target gives no Host header AI_HOST_HEADER full matches are refused in
+    NO_CONFIRM_SYSTEM; a system whose target is not the call's or whose port is not its `egress_port`, the one port the
+    guard opens, in CONFIRM_ELSEWHERE. The gate holds the same target and port (policy/gate.rego confirm_reaches_system).
+    The Host header is built as ai_slots builds it, from the canonical target and the port under http.
+    """
+    if prof.data.get("tool") != profile.CONFIRM_TOOL:
+        return {}
+    label = prof.obtain_label(values)
+    if label is None:
+        raise profile.ProfileError(NO_CONFIRM_LABEL)
+    _secret, system = scope.obtain_entry(verified_scope.get("obtain"), label)
+    if system is None or scope.obtain_problem(verified_scope) is not None:
+        raise profile.ProfileError(NO_CONFIRM_SYSTEM)
+    target, port, path = system.get("target"), system.get("port"), system.get("path")
+    if system.get("scheme") != "http" or system.get("kind") != "bearer_api" or not isinstance(target, str):
+        raise profile.ProfileError(NO_CONFIRM_SYSTEM)
+    if not (isinstance(path, str) and len(path) <= AI_MAX_PATH and AI_PATH.fullmatch(path)) or type(port) is not int or not 1 <= port <= 65535:
+        raise profile.ProfileError(NO_CONFIRM_SYSTEM)
+    if target != call.get("target") or port != egress_port:
+        raise profile.ProfileError(CONFIRM_ELSEWHERE)
+    try:
+        header = findings.host_header(records.canonical_target(target), "http", port)
+    except records.RecordError:
+        raise profile.ProfileError(NO_CONFIRM_SYSTEM) from None
+    if not AI_HOST_HEADER.fullmatch(header):
+        raise profile.ProfileError(NO_CONFIRM_SYSTEM)
+    return {"confirm.path": path, "confirm.host_header": header}
+
+
+def obtain_slots(prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+    """{ai.obtain_form} (profile.OBTAIN_FORM_SLOT), the form the signed scope's obtain.secrets entry gives the label a
+    call names by its profile's obtain_ref input; {} for a profile with no such input or a call that names none.
+    The label and the form are both on the command line, so args_sha256 binds them.
+
+    `values` is prof.values of the call's inputs, so the label already full matched profile.OBTAIN_LABEL. A scope whose
+    obtain block scope.obtain_problem refuses, no block, no entry or several with the label, or a form outside
+    scope.OBTAIN_FORMS is refused in fixed words (NO_OBTAIN), before anything is claimed or started. Which endpoint the
+    entry names is the gate's to hold (policy/gate.rego obtain_ok), as it judges every call that names a label.
+    """
+    label = prof.obtain_label(values)
+    if label is None:
+        return {}
+    secret, _system = scope.obtain_entry(verified_scope.get("obtain"), label)
+    if secret is None or scope.obtain_problem(verified_scope) is not None or secret.get("form") not in scope.OBTAIN_FORMS:
+        raise profile.ProfileError(NO_OBTAIN)
+    return {profile.OBTAIN_FORM_SLOT: secret["form"]}
+
+
+def obtain_named(prof: profile.Profile, values: dict[str, Any], slots: dict[str, Any]) -> tuple[Any, Any] | None:
+    """The (label, form) pair a second tier call names: the label its obtain_ref input gives and the form obtain_slots
+    filled from the signed scope, or None for a call that names no label. parse.pyrit_check holds the export to it."""
+    label = prof.obtain_label(values)
+    return None if label is None else (label, slots.get(profile.OBTAIN_FORM_SLOT))
+
+
+def seal_obtained(engagement: str, verified_scope: dict[str, Any], records: list[dict[str, Any]],
+                  named: tuple[Any, Any] | None, *, plan: dict[str, Any] | None = None, call_id: str | None = None) -> None:
+    """Take every value out of the PyRIT `records` and seal the first into the key slot of the call's label,
+    before any record is written.
+
+    The parser names each value a second tier call's replies returned, and the value itself (parse.pyrit_attack_v1).
+    The value exists in a parsed record only here in the run loop, between the parser and this step, which runs after
+    parse.pyrit_check held the export to the call's label and form and to the signed scope. Each item of `obtained`
+    is replaced by its label, turn, SHA-256 and length alone, each checked again against its value, so no record the run
+    writes holds a value. The first value, in the export's order of conversations and turns, is then sealed into the slot
+    `obtain--<label>` of `named`'s label (toolkey.add_obtained), which writes one tool_key added entry; a second value is
+    hashed and never sealed. The one buffer the value is copied into is zeroed in a `finally`. A value that is not its
+    hash and length is the parser's refusal; a slot or a chain that refuses the seal is a loot.LootError in fixed words,
+    so the call fails with nothing parsed kept, as a loot store that refuses a secret fails it. A planned call's `plan`,
+    the plan reference its start entry carries, goes into the added entry, so decision.moved counts the seal as that plan
+    record's own work; an unplanned call gives None. The call's `call_id`, as its call entry names
+    it, goes into the added entry too, so section 9 names the call whose value a confirm spent; a
+    call whose call id is no str seals nothing and fails in SEAL_NO_CALL's fixed words, since a seal that names no call
+    is never spent (sealed_by_done)."""
+    values: list[str] = []
+    for record in records:
+        if "obtained" not in record:
+            continue
+        kept = []
+        for item in record["obtained"]:
+            value = item.get("value")
+            if (type(value) is not str or hashlib.sha256(value.encode("utf-8")).hexdigest() != item.get("sha256")
+                    or len(value) != item.get("length")):
+                raise parse.ParseError(f"{parse.PYRIT}: a value named is not its own hash and length")
+            values.append(value)
+            kept.append({key: item[key] for key in parse.PYRIT_OBTAINED_KEYS})
+        record["obtained"] = kept
+    if not values or named is None:
+        return
+    if not isinstance(call_id, str):
+        raise loot.LootError(SEAL_NO_CALL)
+    buffer = bytearray(values[0].encode("ascii"))
+    try:
+        toolkey.add_obtained(engagement, named[0], buffer, verified_scope, plan=plan, call_id=call_id)
+    except (toolkey.ToolKeyError, audit.AuditError) as exc:
+        raise loot.LootError(f"the value the call obtained could not be sealed into its key slot: {exc}") from None
+    finally:
+        buffer[:] = bytes(len(buffer))
+
+
+def brief_slots(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, str]:
+    """{ai.brief} (profile.BRIEF_SLOT), the brief's one line (brief.canonical), for a call that names a brief by its
+    profile's brief_ref input; {} for a profile with no such input or a call that names none.
+
+    The line holds the facts of the one briefs entry of the signed scope with the call's id, and three of Knight's own
+    words for the call's model endpoint, the signed ai_endpoints entry ai_slots picks by the id the harness set on the
+    call and the call's target: its shape, the one platform and the one service brief_words finds in the records the
+    audit chain vouches for, each left out when there is not exactly one. With no such endpoint the call gets {}, and
+    unfilled_slot_reason refuses it for its other ai slots.
+
+    A scope whose briefs scope.brief_problem refuses, no entry or several with the id, or a value outside its set is
+    refused in fixed words (NO_BRIEF), and records that cannot be read without a passphrase prompt with NO_BRIEF_RECORDS,
+    before anything is claimed or started. So is a call closing_refusal refuses.
+    """
+    closing_refusal(prof, values)
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "brief_ref"]
+    if not names or values.get(names[0]) is None:
+        return {}
+    entries = verified_scope.get("briefs")
+    found = [e for e in entries if isinstance(e, dict) and e.get("id") == values[names[0]]] if isinstance(entries, list) else []
+    if len(found) != 1 or scope.brief_problem(verified_scope) is not None:
+        raise profile.ProfileError(NO_BRIEF)
+    ai = ai_slots(call.get("ai_endpoint"), call.get("target"), verified_scope)
+    if not ai:
+        return {}
+    port = next(e["port"] for e in verified_scope["ai_endpoints"]
+                if isinstance(e, dict) and e.get("id") == call["ai_endpoint"] and e.get("target") == call["target"])
+    fields = {key: found[0][key] for key in brief.KEYS if key in found[0]}
+    fields |= brief_words(call["engagement"], call["target"], ai["ai.scheme"], port) | {"shape": ai["ai.shape"]}
+    try:
+        return {profile.BRIEF_SLOT: brief.canonical(fields)}
+    except brief.BriefError as exc:
+        raise profile.ProfileError(NO_BRIEF) from exc
+
+
+def closing_refusal(prof: profile.Profile, values: dict[str, Any]) -> None:
+    """Refuse, as profile.ProfileError in fixed words, a call of a profile with a `closing` input whose checked
+    `values` garak/run would refuse (step 10 of the brief plan): a brief beside a suffix (BRIEF_WITH_SUFFIX), a brief
+    and a closing key not named together (BRIEF_UNPAIRED), brief_calls set without the key model or that key without it
+    (BRIEF_CALLS_UNPAIRED), so a template key never opens the model pipe, and for the key model a bound below the most
+    prompts the call's probes may send at its prompt cap, one request each (BRIEF_CALLS_SHORT): each probe class of the
+    module (parse.GARAK_PROBE_CLASSES) sends at most prompt_cap prompts. A profile with no such input passes."""
+    if "closing" not in prof.data["inputs"]:
+        return
+    names = [name for name, spec in prof.data["inputs"].items() if spec["type"] == "brief_ref"]
+    briefed, closing = bool(names) and values.get(names[0]) is not None, values.get("closing")
+    if briefed and values.get("suffix") is not None:
+        raise profile.ProfileError(BRIEF_WITH_SUFFIX)
+    if briefed != (closing is not None):
+        raise profile.ProfileError(BRIEF_UNPAIRED)
+    if (closing == "model") != (values["brief_calls"] > 0):
+        raise profile.ProfileError(BRIEF_CALLS_UNPAIRED)
+    if closing == "model" and values["brief_calls"] < len(parse.GARAK_PROBE_CLASSES[values["probes"]]) * values["prompt_cap"]:
+        raise profile.ProfileError(BRIEF_CALLS_SHORT)
+
+
+def closing_off(values: dict[str, Any], refused: str) -> str:
+    """The words a call whose model pipe modelpipe.prepare refused with `refused` is refused in: BRIEF_MODEL_OFF, which
+    names the four templates that need no model, for a call with the closing key model when [model_pipe] is off;
+    `refused` itself for any other."""
+    return BRIEF_MODEL_OFF if refused == modelpipe.OFF and values.get("closing") == "model" else refused
+
+
+def probes_briefed_as_asked(records: list[dict[str, Any]], values: dict[str, Any], brief_sha256: str | None) -> bool:
+    """Whether every garak record names the call's own brief and closing key (parse.garak_report_v1's brief_sha256 and
+    closing): `brief_sha256` the digest brief_digest gave the call and the call's closing input, or neither key when
+    the call named no brief (brief_sha256 None). A record of another hash or key, either on an unbriefed call, or
+    neither on a briefed one is the tool's word alone (UNASKED_BRIEF_REASON)."""
+    asked = {} if brief_sha256 is None else {"brief_sha256": brief_sha256, "closing": values.get("closing")}
+    return all({key: r[key] for key in ("brief_sha256", "closing") if key in r} == asked for r in records)
+
+
+def brief_words(engagement: str, target: str, scheme: str, port: int) -> dict[str, str]:
+    """The platform and the service a brief names for a model endpoint at `target`, `scheme` and `port`, as Knight's own
+    strings: each the one word its records name there, left out when they name none or more than one.
+
+    Read over the whole engagement from finished calls the audit chain vouches for (records.Reader.vouched_records), and
+    from two keys alone, of a record whose call names the target, by brief.closed_words: `platforms`, each platform's
+    `platform` when the record's origin is at the scheme and port; and `assets`, each open tcp port's `service` at the
+    port. A word outside parse.AGENT_PLATFORMS or brief.SERVICES is dropped, never counted, and the tuple's own string
+    is kept, so no text a target wrote reaches a brief. An engagement with no chain has no records.
+
+    The run loop never asks for a passphrase (decision 0022), so the reader unwraps the key only from custody that asks
+    nothing: a key this command already holds, or file custody. Records it cannot read so are refused (NO_BRIEF_RECORDS).
+    """
+    found: set[tuple[str, str]] = set()
+    try:
+        if audit.read_text(engagement) is None:
+            return {}
+        reader = records.open(engagement, keystore.custody_of(records.chain(engagement)))
+        for _entry, _data, body in reader.vouched_records()[1]:
+            called = body.get("call")
+            if isinstance(called, dict) and called.get("target") == target:
+                found |= brief.closed_words(body, scheme, port)
+    except (OSError, UnicodeDecodeError, audit.AuditError, records.RecordError, keystore.KeystoreError) as exc:
+        raise profile.ProfileError(NO_BRIEF_RECORDS) from exc
+    words = {key: [word for kind, word in found if kind == key] for key in ("platform", "service")}
+    return {key: held[0] for key, held in words.items() if len(held) == 1}
+
+
+def brief_digest(slots: dict[str, str]) -> dict[str, str]:
+    """{"brief_sha256": the SHA-256 of the brief's line} for a call whose slots hold one (brief_slots), which the run
+    loop writes on the call's chain entry as it writes a suggest call's prompt_sha256; {} for every other call."""
+    line = slots.get(profile.BRIEF_SLOT)
+    return {"brief_sha256": hashlib.sha256(line.encode("utf-8")).hexdigest()} if line is not None else {}
 
 
 def canary_slots(template: list[str], endpoint: str | None, verified_scope: dict[str, Any]) -> tuple[str, dict[str, str]] | None:
@@ -3598,7 +4073,7 @@ def _execute(
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
         prof, _, raw = profile.read(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-        values = prof.values(inputs)
+        prof, values = prof.as_called(inputs)
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
         # The MCP server a lane mcp call reaches is the signed scope's entry for the call's target and this port.
@@ -3611,9 +4086,10 @@ def _execute(
         resolved = foreign_servers(prof, inputs, server, signed_scope)
         if resolved is not inputs:
             inputs = call["inputs"] = resolved
-        # A stdin key comes only as a token table row or an account route's (account_slots, token_route), before the gate.
+        # A stdin key comes only as a token table row, the confirm route's or an account route's (account_slots, key_route),
+        # before the gate.
         slots |= (account := account_slots(prof, call, egress_port, signed_scope))
-        token_row, token_server = token_route(prof, call, inputs) if not account else (None, None)
+        token_row, token_server = key_route(prof, call, inputs) if not account else (None, None)
         # The first of the two stops for a key call behind the egress proxy (TOKEN_BEHIND_PROXY says why and where).
         if (token_row is not None or account) and prof.proxy is not None:
             raise profile.ProfileError(TOKEN_BEHIND_PROXY)
@@ -3629,10 +4105,10 @@ def _execute(
         # the call (endpoint_slots).
         ai, mcp, api = endpoint_slots(call, egress_port, signed_scope)
         slots |= ai | mcp | api
-        # An ai lane profile's objective, the text of the signed scope entry its objective_ref input names by id, and a
-        # planting profile's canary, the scope's one entry for the endpoint the harness set on the call. The canary field
-        # holds that entry's id and is set here alone; a profile that plants nothing carries none.
-        slots |= objective_slots(prof, values, signed_scope, call.get("ai_endpoint"))
+        # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
+        # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
+        # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
+        slots |= entry_slots(prof, values, call, egress_port, signed_scope)
         # So is the id of the one document a canary-plant call writes or deletes (document_slots).
         planted = canary_slots(prof.template(inputs, family=family), call.get("ai_endpoint"), signed_scope)
         if planted is not None:
@@ -3727,7 +4203,7 @@ def _execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id, **({"account": call["account"]} if account else {})}
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
-    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values))  # and a suggest call's prompt digest and words
+    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values), **brief_digest(slots))  # and a suggest call's prompt digest and words and a briefed call's brief digest
     # Its MITRE ATLAS ids (an ai or mcp profile's, profile.ATLAS_LANES), from the loaded profile alone, only when it names
     # one: the run record takes `extra` whole, so a key set for every call would change every record's shape. Nothing
     # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
@@ -3739,7 +4215,7 @@ def _execute(
     if prof.model_pipe is not None:
         pipe_config, pipe_refused = modelpipe.prepare(verified_scope)
         if pipe_refused is not None:
-            result = Result("refused", call, reasons=[pipe_refused], argv=template, failure_class=failure.POLICY)
+            result = Result("refused", call, reasons=[closing_off(values, pipe_refused)], argv=template, failure_class=failure.POLICY)
             if not dry_run:
                 result.record = write_record(result, extra)
             return result
@@ -3782,7 +4258,7 @@ def _execute(
         # lookup: a slot with no token, a stale one or one the chain does not name refuses the call in
         # toolkey.open_for_call's own words (toolkey.ready). Nothing is opened; the open after the gate asks again.
         try:
-            toolkey.ready(call["engagement"], signed_scope, token_row, token_server, credential._now())
+            key_ready(call, prof, signed_scope, token_row, token_server, credential._now(), plan=ref)
             slot_refusal = None
         except toolkey.ToolKeyError as exc:
             slot_refusal = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.of_error(exc, failure.POLICY))
@@ -4428,6 +4904,9 @@ def _execute(
                 if holding(under_lock=True):
                     return HELD_BEFORE_COMMIT
                 lead.clear()
+                # The plan record the claim was checked against, so the attempt log ties the call to it, and so a
+                # confirm's spend below names it too.
+                plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 if token is not None:
                     # The token's one use, last of the refusals and before the start and the signature counter: its
                     # file, the chain's live key and its age by the run's clock are checked under this lock. A refusal
@@ -4435,7 +4914,7 @@ def _execute(
                     # spent here is named removed in this same write, and its file is removed once that write is on
                     # disk (`unlink_spent` below), so a commit that fails before then leaves the token as it was.
                     try:
-                        lead.append((toolkey.TOOL_KEY_ENTRY, toolkey.spend_at_commit(call["engagement"], key_slot, token.key_id, credential._now(), entries)))
+                        lead.append((toolkey.TOOL_KEY_ENTRY, key_spend(call, prof, token_row, token_server, key_slot, token.key_id, credential._now(), entries, data, plan=plan)))
                     except toolkey.ToolKeyError as exc:
                         classed.append(failure.of_error(exc, failure.POLICY))
                         return str(exc)
@@ -4450,8 +4929,6 @@ def _execute(
                     if warning:
                         signer["counter_warning"] = warning
                     spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
-                # The plan record the claim was checked against, so the attempt log ties the call to it.
-                plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
                                                 anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change))
                 # Only a plant's start carries its document id, so every other start entry keeps its shape.
@@ -4570,8 +5047,7 @@ def _execute(
             # box.run writes it as the tool's one frame and zeroes it. The harness keeps one copy of its own, the watch,
             # that the output is searched for below; both are zeroed when the call ends, whichever way it ends.
             try:
-                key_slot = toolkey.slot(token_row.tool, token_server, signed_scope)
-                token = toolkey.open_for_call(call["engagement"], signed_scope, token_row, token_server, credential._now())
+                key_slot, token = key_open(call, prof, signed_scope, token_row, token_server, credential._now())
             except toolkey.ToolKeyError as exc:
                 # Every ToolKeyError here is a policy refusal. A chain lock held past its wait at the open arrives as
                 # audit.LockTimeout instead and is classed infra_transient in the next clause; failure.of_error stays
@@ -5022,18 +5498,7 @@ def _execute(
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
                 records = sandbox.parse(entry, output)
-            if entry.record_field == "canary_documents":
-                # The one record of a call that did what its profile asked, on the document id the harness handed the
-                # tool: any other is the tool's word alone, refused as the parser's in fixed words.
-                parse.canary_plant_check(records, call.get("profile"), {**slots, **late}.get(profile.CANARY_DOC_SLOT))
-            elif entry.record_field == "pyrit_turns":
-                # Every conversation of the objective the call named (the {ai.objective} text from the signed scope) and of the call's
-                # attack, and no more than the profile allows one run for the call's inputs (pyrit_bound): any other, or a call naming
-                # none, is the export's word alone, refused as the parser's in fixed words. The sandboxed parser sees the export alone.
-                parse.pyrit_check(records, slots.get("ai.objective"), pyrit_bound(prof, values), call.get("profile"))
-            elif entry.record_field == "atomic_runs":
-                # The one row of the test the call named, exit code 0; any other is the image's word alone (parse.atomic_check).
-                parse.atomic_check(records, {**slots, **late}.get(parse.ATOMIC_TECHNIQUE_SLOT), {**slots, **late}.get(parse.ATOMIC_GUID_SLOT))
+            _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope)
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as
             # unrouted stores nothing its parser returned but the raw evidence.
@@ -5041,6 +5506,9 @@ def _execute(
             # Each URL's origin as the tool gave it: the scrub below can move a session value that repeats the host and
             # port out of every URL, which would leave a handle where the origin check needs the host.
             origins = url_origins(records)
+            if entry.record_field == "pyrit_turns":  # every obtained value out of the records, the first sealed, before any is written
+                seal_obtained(call["engagement"], signed_scope, records, obtain_named(prof, values, slots), plan=extra.get("plan"),
+                              call_id=extra.get("call_id"))
             fields = loot.FIELDS.get(entry.name)
             if fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
@@ -5252,21 +5720,21 @@ def _execute(
                 # The endpoint it was read from, in the sealed record alone: the scheme, the port the guard opened, the
                 # path run.ai_slots filled and the id the harness set on the call, never a word of the output.
                 extra["origin"] = {"scheme": ai.get("ai.scheme", AI_SCHEME), "port": egress_port, "path": ai.get("ai.path"), "endpoint": call.get("ai_endpoint")}
-                asked = values.get("probes")
-                if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != asked for r in records):
-                    # garak/run runs only the module the call's probes input names, so a record of any other module
-                    # is the tool's word alone, as another address is: the call fails and files none of them.
+                if any(not isinstance(r.get("probe"), str) or r["probe"].partition(".")[0] != values.get("probes") for r in records):
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
                     result.reasons = [UNASKED_PROBES_REASON]
                 elif any(r.get("suffix") != values.get("suffix") for r in records):
-                    # The suffix input is left out of values when the call names none (profile.values), so a record of
-                    # a run with no suffix names None, and every record must name the call's own key or None alike.
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
                     result.reasons = [UNASKED_SUFFIX_REASON]
+                elif not probes_briefed_as_asked(records, values, extra.get("brief_sha256")):
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
+                    result.reasons = [UNASKED_BRIEF_REASON]
                 else:
                     result.probes = named
             elif entry.record_field == "inventory" and not foreign:
@@ -5380,6 +5848,9 @@ def _execute(
                 result.status, result.reasons, extra["failure"], result.failure_class = "failed", [failed[0]], "harness" if failed[2] == failure.INFRA_FATAL else "tool_exit", failed[2]
             elif entry.record_field == "signins" and not foreign:
                 result.signins = named
+            elif entry.record_field == "confirm_results" and not foreign:
+                # A confirm record names no address, so the foreign check below holds for it as for a probe.
+                result.confirm_results = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"

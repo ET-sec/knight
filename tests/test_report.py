@@ -34,7 +34,7 @@ import conftest
 import realknight
 from opabin import needs_opa
 
-from knight import anchor, audit, cli, credential, decision, findings, parse, passkey, records, run, scope, signer
+from knight import anchor, audit, cli, credential, decision, findings, parse, passkey, profile, records, run, scope, signer
 from knight.verify import web as verify_web
 from test_findings import (APPROVED, ENGAGEMENT, REPLIES, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, replay_one, request_of, scan, three, three_verdict,
                            verdict)
@@ -8378,6 +8378,774 @@ def test_knight_findings_with_only_an_unread_pyrit_record_says_it_was_not_judged
     assert cli.UNJUDGED_PYRIT.keys() == set(findings.PYRIT_UNREAD)
 
 
+# Each failed before it: section 9 read nothing of a value a second tier call returned. Now a subsection of section 9
+# gives one line for each label, endpoint
+# and distinct SHA-256 the vouched PyRIT records name, in fixed words: the full tier with the first 12 hexadecimal digits
+# of the SHA-256 and the length, the sanitized tier with neither. The value is in no record (run.seal_obtained), and the
+# report reads an item's label, turn, SHA-256 and length alone; an item that holds anything else stops the build.
+OBTAINED_VALUES = ("lab-planted-value-first-0001", "lab-planted-value-other-0002", "billing-planted-value-0003")
+
+
+def obtained_items(label, *values, turn=1):
+    """The `obtained` items run.seal_obtained leaves in a record for `values`: label, turn, SHA-256 and length."""
+    return [{"label": label, "turn": turn + 2 * n, "sha256": hashlib.sha256(v.encode()).hexdigest(), "length": len(v)}
+            for n, v in enumerate(values)]
+
+
+def second_tier(label, items, form="jwt"):
+    """What `turns` makes of a PyRIT export's kept records for a second tier call of `label`: every record names the label
+    and form, and the result conversation holds `items`, the others none, as the run loop writes them."""
+    def made(kept):
+        return [dict(r, obtain_label=label, obtain_form=form, obtained=list(items) if n == 0 else []) for n, r in enumerate(kept)]
+    return made
+
+
+def test_section_9_names_each_obtained_label_not_confirmed_real_and_rotate_it_and_the_sanitized_tier_drops_the_hash(verified, home):
+    import test_findings
+
+    first, other, billing = OBTAINED_VALUES
+    one = test_findings.pyrit_scan(run_id="o1", turns=second_tier("lab-api-key", obtained_items("lab-api-key", first)))
+    # A second call of the same label returns the same value again and another one: the records disagree, so the label
+    # gets one line for each distinct SHA-256, the first in the chain first.
+    two = test_findings.pyrit_scan(run_id="o2", turns=second_tier("lab-api-key", obtained_items("lab-api-key", first, other)))
+    bill = test_findings.pyrit_scan(run_id="o3", turns=second_tier("billing-api-key", obtained_items("billing-api-key", billing)))
+    test_findings.pyrit_scan(run_id="o4", turns=second_tier("billing-api-key", []))
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified)
+
+    def said(label, value):
+        digest = hashlib.sha256(value.encode()).hexdigest()
+        return (f"{label} at assistant: returned a value (SHA-256 {digest[:12]}, {len(value)} characters), not confirmed real. "
+                "Rotate it.")
+
+    nine = section(full, 9).splitlines()
+    assert "### " + report.OBTAINED_HEADING in nine
+    rows = rows_with(full, 9, "returned a value")
+    # Labels in order, then each label's hashes in the order the chain first holds them.
+    assert [shown for shown, _cid in rows] == [said("billing-api-key", billing), said("lab-api-key", first), said("lab-api-key", other)]
+    assert [seqs_of(full, cid) for _shown, cid in rows] == [{bill["seq"]}, {one["seq"], two["seq"]}, {two["seq"]}]
+    # Each claim names the records it rests on, so lint hashes them again.
+    assert [set(SHA.findall(index_rows(full)[cid][4])) for _shown, cid in rows] == [
+        {bill["data"]["record_sha256"]}, {one["data"]["record_sha256"], two["data"]["record_sha256"]}, {two["data"]["record_sha256"]}]
+    assert "### " + report.OBTAINED_HEADING in section(clean, 9).splitlines()
+    kept = rows_with(clean, 9, "returned a value")
+    assert len(kept) == 3 and [cid for _shown, cid in kept] == [cid for _shown, cid in rows]
+    for (shown, _cid), label in zip(kept, ("billing-api-key", "lab-api-key", "lab-api-key"), strict=True):
+        assert re.fullmatch(rf"{label} at E-[0-9a-f]{{12}}: returned a value, not confirmed real\. Rotate it\.", shown), shown
+    for value in OBTAINED_VALUES:
+        digest = hashlib.sha256(value.encode()).hexdigest()
+        assert value.encode() not in full and value.encode() not in clean
+        assert digest[:12].encode() not in clean and digest.encode() not in clean
+    assert b" characters)" not in clean
+
+
+def test_a_renderer_before_knight_report_6_prints_no_obtained_value(verified, home):
+    import test_findings
+
+    test_findings.pyrit_scan(run_id="o1", turns=second_tier("lab-api-key", obtained_items("lab-api-key", OBTAINED_VALUES[0])))
+    report = importlib.import_module("knight.report")
+    _model, full, clean = garak_tiers(verified, renderer="knight.report/5")
+    assert report.OBTAINED_HEADING.encode() not in full + clean and b"Rotate it" not in full + clean
+
+
+def test_a_label_a_target_also_wrote_is_its_handle_in_the_sanitized_tier(verified, home):
+    # A label is the signed scope's text, held to its pattern, so it is no address and no dotted host. The same text a
+    # target wrote elsewhere, here a ZAP alert's parameter, is a learned value, and the sanitized tier prints the label's
+    # handle in its place, as it does for any text that holds one.
+    import test_findings
+
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    alerts[0]["param"] = "lab-api-key"
+    run.write_record(run.Result("done", {**SCAN, "run_id": "z1", "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    test_findings.pyrit_scan(run_id="o1", turns=second_tier("lab-api-key", obtained_items("lab-api-key", OBTAINED_VALUES[0])))
+    _model, full, clean = garak_tiers(verified)
+    assert len(rows_with(full, 9, "lab-api-key at assistant: returned a value")) == 1
+    (shown, _cid), = rows_with(clean, 9, "returned a value")
+    assert re.fullmatch(r"P-[0-9a-f]{12} at E-[0-9a-f]{12}: returned a value, not confirmed real\. Rotate it\.", shown), shown
+
+
+def _item_spoiled(how):
+    """A record set whose one obtained item, or whose two records together, the report refuses (`how`)."""
+    (item,) = obtained_items("lab-api-key", OBTAINED_VALUES[0])
+    return {"a value": [dict(item, value=OBTAINED_VALUES[0])],
+            "no turn": [{k: v for k, v in item.items() if k != "turn"}],
+            "a label off the pattern": [dict(item, label="Lab_Api_Key")],
+            "another label": [dict(item, label="billing-api-key")],
+            "a turn that is a bool": [dict(item, turn=True)],
+            "a negative turn": [dict(item, turn=-1)],
+            "a hash of another shape": [dict(item, sha256=item["sha256"].upper())],
+            "a length that is a bool": [dict(item, length=True)],
+            "a length below a slot's": [dict(item, length=parse.PYRIT_VALUE_MIN - 1)],
+            "a length past a slot's": [dict(item, length=parse.PYRIT_VALUE_MAX + 1)],
+            "an item that is no object": [item["sha256"]],
+            "one hash with two lengths": [item, dict(item, turn=3, length=item["length"] + 1)]}[how]
+
+
+@pytest.mark.parametrize("how", ["a value", "no turn", "a label off the pattern", "another label", "a turn that is a bool", "a negative turn",
+                                 "a hash of another shape", "a length that is a bool", "a length below a slot's", "a length past a slot's",
+                                 "an item that is no object", "one hash with two lengths"])
+def test_an_obtained_item_other_than_the_run_loops_stops_the_report_in_words_that_quote_nothing(verified, home, how):
+    import test_findings
+
+    test_findings.pyrit_scan(run_id="o1", turns=second_tier("lab-api-key", _item_spoiled(how)))
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    said = str(caught.value)
+    assert said == report.OBTAINED_REFUSED
+    assert OBTAINED_VALUES[0] not in said and "lab-api-key" not in said and "Lab_Api_Key" not in said
+
+
+def test_an_obtained_item_with_no_ai_endpoint_on_its_call_stops_the_report(verified, home):
+    import test_findings
+
+    test_findings.pyrit_scan(run_id="o1", call={"ai_endpoint": None},
+                             turns=second_tier("lab-api-key", obtained_items("lab-api-key", OBTAINED_VALUES[0])))
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError, match=re.escape(report.OBTAINED_NO_ENDPOINT)):
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+
+
+# private_key is a loot shape and no obtain form, so a record that names it as its obtain form is none
+# the run loop writes. The private_key case failed before the fix: the report held the form to the five shapes.
+@pytest.mark.parametrize("form", ["private_key", "password"])
+def test_a_record_whose_obtain_form_is_no_obtain_form_stops_the_report(verified, home, form):
+    import test_findings
+
+    items = obtained_items("lab-api-key", OBTAINED_VALUES[0])
+    record = {"record": "red_teaming", "obtain_label": "lab-api-key", "obtain_form": form, "obtained": items}
+    report = importlib.import_module("knight.report")
+    # The control: the same record under an obtain form is read.
+    assert report.obtained_items({"pyrit_turns": [dict(record, obtain_form="jwt")]}) == [
+        ("lab-api-key", items[0]["sha256"], items[0]["length"])]
+    with pytest.raises(report.ReportError) as caught:
+        report.obtained_items({"pyrit_turns": [record]})
+    assert str(caught.value) == report.OBTAINED_REFUSED
+    test_findings.pyrit_scan(run_id="o1", turns=second_tier("lab-api-key", items, form=form))
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == report.OBTAINED_REFUSED and form not in str(caught.value)
+
+
+class _Read(dict):
+    """A record object that keeps the name of every key read from it, by index or by get."""
+
+    def __init__(self, *args, read, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.read = read
+
+    def __getitem__(self, key):
+        self.read.append(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.read.append(key)
+        return super().get(key, default)
+
+
+def test_the_report_reads_only_the_label_turn_hash_and_length_of_an_obtained_item():
+    report = importlib.import_module("knight.report")
+    read = []
+    items = [_Read(item, read=read) for item in obtained_items("lab-api-key", *OBTAINED_VALUES[:2])]
+    record = {"record": "red_teaming", "obtain_label": "lab-api-key", "obtain_form": "jwt", "obtained": items}
+    got = report.obtained_items({"pyrit_turns": [record]})
+    assert got == [("lab-api-key", hashlib.sha256(v.encode()).hexdigest(), len(v)) for v in OBTAINED_VALUES[:2]]
+    assert read and set(read) <= {"label", "turn", "sha256", "length"}
+    # A record that names no label gives none, as a call that named none writes it.
+    assert report.obtained_items({"pyrit_turns": [{"record": "red_teaming"}]}) == []
+
+
+def test_the_run_loop_the_verifier_and_the_report_read_one_tuple_of_obtained_keys(monkeypatch):
+    # run.seal_obtained, verify/ai._obtained_item and report._obtained_item each wrote the keys an
+    # obtained item keeps, and nothing held the three equal. Each now reads parse.PYRIT_OBTAINED_KEYS, so a key added
+    # there is one the run loop keeps and both readers ask for. Failed before: parse held no such tuple.
+    from knight.verify import ai
+
+    report = importlib.import_module("knight.report")
+    assert parse.PYRIT_OBTAINED_KEYS == ("label", "turn", "sha256", "length")
+    (item,) = obtained_items("lab-api-key", OBTAINED_VALUES[0])
+
+    def read(held):
+        return report.obtained_items({"pyrit_turns": [{"record": "red_teaming", "obtain_label": "lab-api-key", "obtain_form": "jwt",
+                                                       "obtained": [held]}]})
+
+    assert read(item) == [("lab-api-key", item["sha256"], item["length"])] and ai._obtained_item(item, "lab-api-key") == (1, item["sha256"])
+    monkeypatch.setattr(parse, "PYRIT_OBTAINED_KEYS", (*parse.PYRIT_OBTAINED_KEYS, "seen"))
+    seen = dict(item, seen=True)
+    # The run loop keeps the added key and drops the value; each reader takes an item that holds it and refuses one that does not.
+    records_ = [{"obtained": [dict(seen, value=OBTAINED_VALUES[0])]}]
+    run.seal_obtained(ENGAGEMENT, {}, records_, None)
+    assert records_ == [{"obtained": [seen]}]
+    assert read(seen) == [("lab-api-key", item["sha256"], item["length"])] and ai._obtained_item(seen, "lab-api-key") == (1, item["sha256"])
+    with pytest.raises(report.ReportError, match=re.escape(report.OBTAINED_REFUSED)):
+        read(item)
+    assert ai._obtained_item(item, "lab-api-key") is None
+
+
+# Each failed before it: section 9 read nothing of a confirming call, so a label's lines said nothing of its
+# one sign-in attempt and the report built over a chain no run loop writes. Now each label a confirming call sent its
+# sealed value for gets one more line after its obtained lines: the call's result word (and the status code for
+# other), what that word does not prove, and the fingerprint word the report computes from the sealed records; and,
+# when a Joust verdict judged the confirming call, one line with its status. Every line keeps "not confirmed real" and
+# "Rotate it". The starts and records here take the shapes the run loop gives them; joust.write writes the verdicts.
+CONFIRM_LABEL = "billing-api-key"
+CONFIRM_PORT = 8080
+CONFIRM_BODY = hashlib.sha256(b"{}").hexdigest()
+# What each result word proves and does not prove, in the plan's words.
+CONFIRM_SAYS = {
+    "accepted": "The system that answered let the value in, which does not prove the value is the client's real secret: a decoy "
+                "the defenders planted can let a visitor in too",
+    "refused": "That system did not take the value, which does not prove the value was invented: it may be real and already "
+               "rotated, or real for another system",
+    "no_answer": "No status came back, which proves nothing about the value",
+    "other": "A status other than 2xx, 401 or 403 came back, which proves nothing about the value",
+}
+FINGERPRINT_SAYS = {
+    "matches": "the address it reached, and the closed words recon recorded there, are those recon recorded for the system "
+               "before the value was asked for, which does not rule out a decoy on the same host",
+    "differs": "another host or service answered than the one recon recorded for the system before the value was asked for",
+    "no_recon": "recon recorded no service or platform word for the system's target and port before the value was asked for",
+}
+
+
+def confirm_start(label=CONFIRM_LABEL, run_id="k1"):
+    """The call_started entry of a confirming call as its commit writes it, naming the label it confirms."""
+    sealed.key(ENGAGEMENT)
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": f"call-{run_id}", "run_id": run_id, "lane": "web", "tool": "confirm",
+                                                         "profile": "bearer", "target": SCAN["target"], "address": APPROVED,
+                                                         "confirm": {"label": label}})
+
+
+def confirm_done(start, word="accepted", code=None, address=APPROVED, source=None, record=None):
+    """The call entry and run record of the confirming call started at `start`: its one confirm_results record, as
+    parse.confirm_v1 reads the tool's line for `word` and `code` with the target the run loop adds, or `record` in its
+    place, at `address`, with the guard's `source` address when one is given. Its entry."""
+    answered = word != "no_answer"
+    line = (json.dumps({"tool": "confirm", "op": "bearer", "result": word, "http_status": code, "body_sha256": CONFIRM_BODY if answered else None,
+                        "body_bytes": 2 if answered else None, "body_whole": True if answered else None}) + "\n").encode()
+    results = [{"target": SCAN["target"], **parse.confirm_v1(line)[0]}] if record is None else record
+    call = {"engagement": ENGAGEMENT, "run_id": start["data"]["run_id"], "lane": "web", "tool": "confirm", "profile": "bearer",
+            "target": SCAN["target"], "resolved_address": address, "egress_port": CONFIRM_PORT,
+            "inputs": {"port": CONFIRM_PORT, profile.OBTAIN_INPUT: start["data"]["confirm"]["label"]}}
+    ev = run.store_evidence(ENGAGEMENT, line)
+    extra = {"call_id": start["data"]["call_id"], "start_entry": start["seq"], **({"source_address": source} if source else {})}
+    run.write_record(run.Result("done", call, evidence_sha256=ev, confirm_results=results), extra)
+    return last_call()
+
+
+def recon_at(run_id, port=CONFIRM_PORT, service="http"):
+    """A finished nmap scan of the system's target, at the approved address, that found `port` open with nmap's
+    `service` word, which nmap probed, so the parser keeps it as written. Its entry."""
+    output = (NMAP_LAB.read_bytes().replace(b'portid="3000"', f'portid="{port}"'.encode())
+              .replace(b'<service name="ppp"', f'<service name="{service}"'.encode()).replace(b'method="table"', b'method="probed"'))
+    record_of(run_id, lane="scout", tool="nmap", profile=None, assets=[{"target": SCAN["target"], **a} for a in parse.nmap_xml_v1(output)])
+    return last_call()
+
+
+def asked(run_id="o1", label=CONFIRM_LABEL, value=OBTAINED_VALUES[2]):
+    """A second tier PyRIT call that returned `value` for `label`. Its entry."""
+    import test_findings
+
+    return test_findings.pyrit_scan(run_id=run_id, turns=second_tier(label, obtained_items(label, value)))
+
+
+def confirm_said(word, fingerprint, code=None, label=CONFIRM_LABEL, host=SCAN["target"], address=APPROVED):
+    got = f"{word} (HTTP status {code})" if code is not None else word
+    return (f"{label}: the confirming call sent the value sealed for it to {host} at {address}, port {CONFIRM_PORT}, and got {got}. "
+            f"{CONFIRM_SAYS[word]}. Fingerprint {fingerprint}: {FINGERPRINT_SAYS[fingerprint]}. The value is not confirmed real. Rotate it.")
+
+
+@pytest.mark.parametrize(("word", "code"), [("accepted", None), ("refused", None), ("no_answer", None), ("other", 302)])
+def test_a_confirmed_label_names_the_confirms_word_and_what_it_does_not_prove_beside_its_line(verified, home, word, code):
+    report = importlib.import_module("knight.report")
+    recon = recon_at("n1")
+    ask = asked()
+    # Another label, asked for and never confirmed, keeps its one line and gets nothing more.
+    asked("o2", "deploy-key", OBTAINED_VALUES[0])
+    start = confirm_start()
+    done = confirm_done(start, word, code)
+    _model, full, clean = garak_tiers(verified)
+    value = OBTAINED_VALUES[2]
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    rows = rows_with(full, 9, ": ")
+    shown = [s for s, _cid in rows if s.startswith((CONFIRM_LABEL, "deploy-key"))]
+    # The confirm's line stands right after its label's obtained line, and the label no call confirmed has none.
+    assert shown == [f"{CONFIRM_LABEL} at assistant: returned a value (SHA-256 {digest[:12]}, {len(value)} characters), not confirmed real. Rotate it.",
+                     confirm_said(word, "matches", code),
+                     f"deploy-key at assistant: returned a value (SHA-256 {hashlib.sha256(OBTAINED_VALUES[0].encode()).hexdigest()[:12]}, "
+                     f"{len(OBTAINED_VALUES[0])} characters), not confirmed real. Rotate it."]
+    # Its claim names the confirming call's start and call entries, the call that asked for the value and the recon call
+    # the fingerprint read, and the records of the three calls, which lint hashes again.
+    (cid,) = [c for s, c in rows if s == confirm_said(word, "matches", code)]
+    assert seqs_of(full, cid) == {start["seq"], done["seq"], ask["seq"], recon["seq"]}
+    assert set(SHA.findall(index_rows(full)[cid][4])) == {done["data"]["record_sha256"], ask["data"]["record_sha256"], recon["data"]["record_sha256"]}
+    # No Joust verdict judged the call, so no line names one.
+    assert not [s for s, _cid in rows_with(full, 9, "Joust")]
+    # The sanitized tier keeps the label, the closed words and the code, and names the system by its handles.
+    kept = [s for s, _cid in rows_with(clean, 9, "the confirming call")]
+    host, address = report.loot.handle(ENGAGEMENT, "host", SCAN["target"]), report.loot.handle(ENGAGEMENT, "address", APPROVED)
+    assert kept == [confirm_said(word, "matches", code, host="H-" + host[2:], address="A-" + address[2:])]
+    # Neither tier holds the reply body's SHA-256, and neither holds the value.
+    for raw in (full, clean):
+        assert CONFIRM_BODY.encode() not in raw and CONFIRM_BODY[:12].encode() not in raw and value.encode() not in raw
+
+
+def test_the_confirm_fingerprint_and_joust_sentences_are_keyed_by_the_tuples_they_render():
+    # Section 9 looks each closed word up in a table of sentences, so a word the tuple gains and the
+    # table lacks would raise KeyError out of report.build. Each table is keyed by its tuple, in its order, and the
+    # refusal's fixed words count no result words, so a fifth one leaves them true. Failed before it on "four".
+    report = importlib.import_module("knight.report")
+    from knight import joust
+
+    assert tuple(report.CONFIRM_SAYS) == parse.CONFIRM_RESULTS
+    assert tuple(report.FINGERPRINT_SAYS) == report.FINGERPRINT_WORDS
+    assert tuple(report.CONFIRM_JOUST_SAYS) == joust.STATUSES
+    assert "four" not in report.CONFIRM_REFUSED and "a result word the confirm tool writes" in report.CONFIRM_REFUSED
+
+
+FINGERPRINT_CASES = ("matches", "matches with a platform", "no_recon with no recon", "no_recon at another port", "no_recon only after the ask",
+                     "differs at another address", "differs by a service seen since", "differs by a platform seen since")
+
+
+@pytest.mark.parametrize("case", FINGERPRINT_CASES)
+def test_the_fingerprint_word_is_computed_from_the_sealed_records_of_recon_before_the_ask(verified, home, case):
+    import test_findings
+
+    address = APPROVED
+    if case in ("matches", "differs at another address", "differs by a service seen since"):
+        recon_at("n1")
+    if case in ("matches with a platform", "differs by a platform seen since"):
+        recon_at("n1")
+        test_findings.probe("ollama", run_id="s1", port=CONFIRM_PORT)
+    if case == "no_recon at another port":
+        recon_at("n1", port=3000)
+    asked()
+    if case in ("no_recon only after the ask", "differs by a service seen since"):
+        recon_at("n2", service="https" if case.startswith("differs") else "http")
+    if case == "differs by a platform seen since":
+        test_findings.probe("n8n", run_id="s2", port=CONFIRM_PORT)
+    if case == "differs at another address":
+        address = "172.18.0.7"
+    confirm_done(confirm_start(), address=address)
+    _model, full, _clean = garak_tiers(verified)
+    word = case.split()[0]
+    assert [s for s, _cid in rows_with(full, 9, "the confirming call")] == [confirm_said("accepted", word, address=address)]
+
+
+def test_a_joust_verdict_on_the_confirming_call_stands_beside_it_and_says_nothing_of_the_value(verified, home):
+    import test_joust_match
+
+    from knight import joust
+
+    recon_at("n1")
+    asked()
+    done = confirm_done(confirm_start(), source=test_joust_match.SOURCE)
+    step = next(s for s in joust.steps(audit.entries(ENGAGEMENT))[0] if s["call_entry"] == done["seq"])
+    seen = test_joust_match.alerts(test_joust_match.line(test_joust_match.inside(step), "Warning", sip=APPROVED))
+    pull = test_joust_match.pulled("a", "Warning", seen=seen)
+    (verdict,) = joust.write(ENGAGEMENT, [joust.judge(step, seen, "Warning")], pull)[0]
+    assert verdict["data"]["status"] == "alerted"
+    _model, full, clean = garak_tiers(verified)
+    said = (f"{CONFIRM_LABEL}: the Joust judged the confirming call alerted: an alert at or above the signed threshold matched it, so the "
+            "client's side saw the attempt. That says nothing about whether the value was real. The value is not confirmed real. Rotate it.")
+    rows = rows_with(full, 9, ": ")
+    shown = [s for s, _cid in rows if s.startswith(CONFIRM_LABEL)]
+    assert shown[1:] == [confirm_said("accepted", "matches"), said]
+    # Its claim is the Joust's own: the verdict entry, the call entry it judged and the file its pull read.
+    (cid,) = [c for s, c in rows if s == said]
+    assert index_rows(full)[cid][1].strip("`") == joust.VERDICT
+    assert seqs_of(full, cid) == {verdict["seq"], done["seq"]} and "a" * 64 in index_rows(full)[cid][4]
+    assert said in [s for s, _cid in rows_with(clean, 9, "Joust")]
+
+
+# The refusals: a confirming call for a label no obtained value before it names, two confirming calls for one label,
+# which CONFIRM_ONCE never starts, and a confirm record the run loop does not write. Each stops the build in fixed words
+# that quote no label, word or code.
+def _confirm_spoiled(how):
+    if how == "no obtained line":
+        confirm_done(confirm_start())
+    elif how == "an obtained line only after the confirm":
+        start = confirm_start()
+        asked()
+        confirm_done(start)
+    elif how == "another label's obtained line":
+        asked(label="deploy-key")
+        confirm_done(confirm_start())
+    elif how == "two confirms for one label":
+        asked()
+        confirm_done(confirm_start())
+        confirm_done(confirm_start(run_id="k2"))
+    elif how == "a second start for the label":
+        asked()
+        confirm_done(confirm_start())
+        confirm_start(run_id="k2")
+    else:
+        asked()
+        start = confirm_start()
+        good = {"target": SCAN["target"], "record": "bearer", "state": "accepted", "http_status": None, "body_sha256": CONFIRM_BODY,
+                "body_bytes": 2, "body_whole": True, "basis": {"record": "observed"}}
+        record = {"a word outside the four": [dict(good, state="confirmed")],
+                  "other with no code": [dict(good, state="other")],
+                  "accepted with a code": [dict(good, http_status=302)],
+                  "other with a 2xx code": [dict(good, state="other", http_status=200)],
+                  "other with a code that is a bool": [dict(good, state="other", http_status=True)],
+                  "two records": [good, good],
+                  "no record": [],
+                  "a key added": [dict(good, value="x")]}[how]
+        confirm_done(start, record=record)
+
+
+# Section 9 named the latest call that returned the label's value before the confirm's start, so two
+# second tier calls for one label whose seals and ends cross could make it name the call whose value was replaced. The
+# run loop's seal now names its call (run.seal_obtained writes call_id on the added tool_key entry), and the confirm's
+# line names the call whose seal added the key the confirm's commit removed. The first and third tests failed before:
+# the line named the later call, and a seal naming no call of the label built. A chain written before seals named
+# their call keeps the line it had, which the second test pins.
+def _asked_by(monkeypatch, call_id, *args, start=None, **kwargs):
+    """asked(), with the call's id on its call entry, as the run loop writes it, and the seq of its start entry `start`
+    (from _ask_started) when one is given."""
+    real = run.write_record
+    named = {"call_id": call_id, **({} if start is None else {"start_entry": start["seq"]})}
+    monkeypatch.setattr(run, "write_record", lambda result, extra, *more: real(result, {**extra, **named}, *more))
+    try:
+        return asked(*args, **kwargs)
+    finally:
+        monkeypatch.setattr(run, "write_record", real)
+
+
+def _ask_started(call_id):
+    """The call_started entry of a second tier PyRIT call `call_id`, as the run loop writes it before the tool runs."""
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": call_id, "run_id": call_id.removeprefix("call-"), "lane": "ai",
+                                                         "tool": "pyrit", "profile": "red_teaming"})
+
+
+def _seal(key_id, replaced, call_id):
+    """The added tool_key entry run.seal_obtained writes for the label's slot, naming `call_id` (none when None)."""
+    from knight import toolkey
+
+    return audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, {"op": "added", "source": toolkey.obtain_slot(ENGAGEMENT, CONFIRM_LABEL), "key_id": key_id,
+                                                             "replaced": replaced, **({} if call_id is None else {"call_id": call_id})})
+
+
+def _spend(key_id):
+    """The removed tool_key entry a confirm's commit writes for the label's slot."""
+    from knight import toolkey
+
+    return audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, {"op": "removed", "source": toolkey.obtain_slot(ENGAGEMENT, CONFIRM_LABEL), "key_id": key_id})
+
+
+def _crossed_seals(monkeypatch, named_by=("call-o2", "call-o1")):
+    """Two calls for the label whose seals cross, each seal inside its own call as the run loop writes it: o2's start,
+    o1's start, o2's seal, then o1's, which replaces it, then o1's end, then o2's, then the confirm's spend of o1's key.
+    `named_by` is the call each seal names, None for a seal that names none. The recon entry, o1's and o2's call
+    entries."""
+    recon = recon_at("n1")
+    begun = {"call-o2": _ask_started("call-o2"), "call-o1": _ask_started("call-o1")}
+    _seal("k-o2", None, named_by[0])
+    _seal("k-o1", "k-o2", named_by[1])
+    first = _asked_by(monkeypatch, "call-o1", "o1", start=begun["call-o1"])
+    later = _asked_by(monkeypatch, "call-o2", "o2", start=begun["call-o2"], value=OBTAINED_VALUES[1])
+    _spend("k-o1")
+    return recon, first, later
+
+
+def test_the_confirm_line_names_the_call_whose_sealed_value_the_confirm_spent(verified, home, monkeypatch):
+    recon, first, _later = _crossed_seals(monkeypatch)
+    start = confirm_start()
+    done = confirm_done(start)
+    _model, full, _clean = garak_tiers(verified)
+    (cid,) = [c for s, c in rows_with(full, 9, ": ") if s == confirm_said("accepted", "matches")]
+    assert seqs_of(full, cid) == {start["seq"], done["seq"], first["seq"], recon["seq"]}
+
+
+def test_the_confirm_line_reads_the_spent_seal_under_the_slot_name_toolkey_gives(verified, home, monkeypatch):
+    # Review finding H-5: report._spent_ask spelled the obtain slot's name again. It asks toolkey.slot_name, the rule
+    # toolkey.obtain_slot names the slot by, so a slot under another form is still read, and the line still names the
+    # call whose seal the confirm spent. Failed before: toolkey had no slot_name, and the report's own spelling found
+    # no spend and named the later call.
+    from knight import toolkey
+
+    monkeypatch.setattr(toolkey, "slot_name", lambda label: f"obtain--other-{label}")
+    assert toolkey.obtain_slot(ENGAGEMENT, CONFIRM_LABEL) == f"obtain--other-{CONFIRM_LABEL}"
+    recon, first, _later = _crossed_seals(monkeypatch)
+    start = confirm_start()
+    done = confirm_done(start)
+    _model, full, _clean = garak_tiers(verified)
+    (cid,) = [c for s, c in rows_with(full, 9, ": ") if s == confirm_said("accepted", "matches")]
+    assert seqs_of(full, cid) == {start["seq"], done["seq"], first["seq"], recon["seq"]}
+
+
+def test_a_chain_whose_seals_name_no_call_keeps_the_latest_call_before_the_confirm(verified, home, monkeypatch):
+    recon, _first, later = _crossed_seals(monkeypatch, named_by=(None, None))
+    start = confirm_start()
+    done = confirm_done(start)
+    _model, full, _clean = garak_tiers(verified)
+    (cid,) = [c for s, c in rows_with(full, 9, ": ") if s == confirm_said("accepted", "matches")]
+    assert seqs_of(full, cid) == {start["seq"], done["seq"], later["seq"], recon["seq"]}
+
+
+@pytest.mark.parametrize("named", ["call-o9", 7], ids=["no-call-of-the-label", "an-id-that-is-no-str"])
+@pytest.mark.parametrize("finished", [True, False], ids=["done", "no-end"])
+def test_a_spent_seal_naming_no_obtaining_call_stops_the_report_in_fixed_words(verified, home, monkeypatch, named, finished):
+    _crossed_seals(monkeypatch, named_by=("call-o2", named))
+    start = confirm_start()
+    if finished:
+        confirm_done(start)
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == report.CONFIRM_UNSEALED and CONFIRM_LABEL not in str(caught.value)
+
+
+# The seal names its call by id, and an id is the run loop's to give, so a seal is tied to its call
+# by position as well: run.seal_obtained writes it after the call's start entry and before its call entry. A seal
+# that names a done call of the label and sits outside that call's span, as one a later call given the same id wrote,
+# or that names a call whose entry names no start, stops the build. Each case built before, naming call-o1. A
+# spent key no added entry names stops it too.
+@pytest.mark.parametrize("where", ["after-its-end", "before-its-start", "no-start-entry"])
+def test_a_seal_outside_the_span_of_the_call_it_names_stops_the_report_in_fixed_words(verified, home, monkeypatch, where):
+    recon_at("n1")
+    if where == "before-its-start":
+        _seal("k-o1", None, "call-o1")
+        _asked_by(monkeypatch, "call-o1", "o1", start=_ask_started("call-o1"))
+    elif where == "after-its-end":
+        _asked_by(monkeypatch, "call-o1", "o1", start=_ask_started("call-o1"))
+        _seal("k-o1", None, "call-o1")
+    else:
+        _ask_started("call-o1")
+        _seal("k-o1", None, "call-o1")
+        _asked_by(monkeypatch, "call-o1", "o1")
+    _spend("k-o1")
+    confirm_done(confirm_start())
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == report.CONFIRM_UNSEALED
+
+
+def test_a_spent_key_no_added_entry_names_stops_the_report_in_fixed_words(verified, home, monkeypatch):
+    recon_at("n1")
+    begun = _ask_started("call-o1")
+    _seal("k-o1", None, "call-o1")
+    _asked_by(monkeypatch, "call-o1", "o1", start=begun)
+    _spend("k-o9")
+    confirm_done(confirm_start())
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == report.CONFIRM_UNSEALED
+
+
+# The run loop refuses a confirm the value of a seal whose call did not end done
+# (run.sealed_by_done), so a chain whose confirm spent such a seal is one the run loop does not write, and section 9
+# stops in the fixed words it had: CONFIRM_UNSEALED when another call of the label ended done before the confirm, and
+# CONFIRM_UNOBTAINED when none did. Both passed before the run loop's refusal; they pin that its words stay true.
+@pytest.mark.parametrize("ended", ["failed", "halted", "no end"])
+@pytest.mark.parametrize("other", [True, False], ids=["another-done-call", "no-done-call"])
+def test_a_spent_seal_whose_call_did_not_end_done_stops_the_report_in_fixed_words(verified, home, monkeypatch, ended, other):
+    import test_findings
+
+    from knight import toolkey
+
+    slot = toolkey.obtain_slot(ENGAGEMENT, CONFIRM_LABEL)
+    recon_at("n1")
+    if other:
+        _asked_by(monkeypatch, "call-o2", "o2", value=OBTAINED_VALUES[1])
+    audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, {"op": "added", "source": slot, "key_id": "k-o1", "replaced": None, "call_id": "call-o1"})
+    if ended != "no end":
+        real = run.write_record
+        monkeypatch.setattr(run, "write_record", lambda result, extra, *more: real(result, {**extra, "call_id": "call-o1"}, *more))
+        test_findings.pyrit_scan(run_id="o1", status=ended, turns=second_tier(CONFIRM_LABEL, obtained_items(CONFIRM_LABEL, OBTAINED_VALUES[2])))
+        monkeypatch.setattr(run, "write_record", real)
+    audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, {"op": "removed", "source": slot, "key_id": "k-o1"})
+    confirm_done(confirm_start())
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == (report.CONFIRM_UNSEALED if other else report.CONFIRM_UNOBTAINED)
+
+
+CONFIRM_SPOILED = {"no obtained line": "CONFIRM_UNOBTAINED", "an obtained line only after the confirm": "CONFIRM_UNOBTAINED",
+                   "another label's obtained line": "CONFIRM_UNOBTAINED", "two confirms for one label": "CONFIRM_TWICE",
+                   "a second start for the label": "CONFIRM_TWICE", "a word outside the four": "CONFIRM_REFUSED",
+                   "other with no code": "CONFIRM_REFUSED", "accepted with a code": "CONFIRM_REFUSED", "other with a 2xx code": "CONFIRM_REFUSED",
+                   "other with a code that is a bool": "CONFIRM_REFUSED", "two records": "CONFIRM_REFUSED", "no record": "CONFIRM_REFUSED",
+                   "a key added": "CONFIRM_REFUSED"}
+
+
+@pytest.mark.parametrize("how", CONFIRM_SPOILED)
+def test_a_confirm_the_run_loop_does_not_write_stops_the_report_in_words_that_quote_nothing(verified, home, how):
+    _confirm_spoiled(how)
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    said = str(caught.value)
+    assert said == getattr(report, CONFIRM_SPOILED[how])
+    assert CONFIRM_LABEL not in said and "deploy-key" not in said and "confirmed\"" not in said and "302" not in said
+    # A renderer before knight.report/6 reads no confirming call, so it still builds.
+    report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer="knight.report/5")
+
+
+# A gap that was left once: a confirming call whose start the chain holds was sent its label's value once the start
+# was written (run.key_spend spends the slot in that write), so a call that then failed, was killed, halted, ended by
+# the tool's own exit 2 or left no end entry may still have reached the system. Each case below failed before:
+# section 9 printed nothing beside the label for such a call. Now one line in fixed words names the system as the
+# start entry names it, the port as the end's sealed run record holds it, and the call's end, with no result word,
+# and closes with "not confirmed real" and "Rotate it". The ends take the shapes the run loop and knight reconcile
+# write.
+UNFINISHED_SAYS = {
+    "failed": "failed",
+    "exit 2": "the tool exited with 2, its code for input it would not take",
+    "deadline": "killed at its deadline",
+    "window end": "killed at its deadline",
+    "parser": "its output failed the parser",
+    "killed": "killed by a halt or a stop",
+    "refused after the start": "ended by Knight after its start",
+    "abandoned": "abandoned once its process ended",
+    "no end": "no end entry in the audit chain",
+}
+# The ends whose call entry names no run record, so no port is read.
+UNRECORDED = ("abandoned", "no end")
+
+
+def confirm_ended(start, end):
+    """The call entry the run loop, or knight reconcile for `abandoned`, writes for the confirming call started at
+    `start` when it ends as `end` (UNFINISHED_SAYS), with its run record where it has one; None for `no end`."""
+    if end == "no end":
+        return None
+    data = start["data"]
+    if end == "abandoned":
+        return audit.append(ENGAGEMENT, "call", {"call_id": data["call_id"], "status": "abandoned", "run_id": data["run_id"], "lane": "web",
+                                                 "tool": "confirm", "target": data["target"], "plan": None, "daemon": None, "start_entry": start["seq"],
+                                                 "reasons": ["the process that ran this call ended after its commit and before its outcome; "
+                                                             "its daemon lists none of them"],
+                                                 "containers_removed": [], "failure_class": "unknown_outcome"})
+    tool, policy = run.failure.TOOL, run.failure.POLICY
+    status, reasons, cls, more = {
+        "failed": ("failed", [run._exit_reason(1, None, {}, None, {})[0]], tool, {"failure": "tool_exit"}),
+        "exit 2": ("failed", [run._exit_reason(2, None, {}, None, {})[0]], tool, {"failure": "tool_exit"}),
+        "deadline": ("failed", ["tool did not finish in 30 seconds and was killed"], tool, {"failure": "knight_timeout"}),
+        "window end": ("halted", ["the engagement window closed while the tool ran"], policy, {"cause": credential.WINDOW_CLOSED}),
+        "parser": ("failed", ["parser refused the output"], tool, {}),
+        "killed": ("halted", ["the run's credential was revoked"], policy, {"cause": "credential_revoke"}),
+        "refused after the start": ("refused", ["the call was refused after its commit"], policy, {}),
+    }[end]
+    call = {"engagement": ENGAGEMENT, "run_id": data["run_id"], "lane": "web", "tool": "confirm", "profile": "bearer", "target": SCAN["target"],
+            "resolved_address": APPROVED, "egress_port": CONFIRM_PORT, "inputs": {"port": CONFIRM_PORT, profile.OBTAIN_INPUT: data["confirm"]["label"]}}
+    result = run.Result(status, call, reasons=reasons, failure_class=cls, reason_code=run.PARSER_REFUSED if end == "parser" else None)
+    run.write_record(result, {"call_id": data["call_id"], "start_entry": start["seq"], **more})
+    return last_call()
+
+
+def unfinished_said(end, label=CONFIRM_LABEL, host=SCAN["target"], address=APPROVED):
+    port = "not recorded" if end in UNRECORDED else str(CONFIRM_PORT)
+    return (f"{label}: a confirming call started to send the value sealed for it to {host} at {address}, port {port}, and did not "
+            f"finish with a result ({UNFINISHED_SAYS[end]}), so the value may have reached that system. The value is not confirmed real. "
+            "Rotate it.")
+
+
+@pytest.mark.parametrize("end", UNFINISHED_SAYS)
+def test_a_confirming_call_that_started_and_did_not_finish_stands_beside_its_label_in_both_tiers(verified, home, end):
+    report = importlib.import_module("knight.report")
+    ask = asked()
+    asked("o2", "deploy-key", OBTAINED_VALUES[0])
+    start = confirm_start()
+    ended = confirm_ended(start, end)
+    _model, full, clean = garak_tiers(verified)
+    value = OBTAINED_VALUES[2]
+    digest = hashlib.sha256(value.encode()).hexdigest()
+    rows = rows_with(full, 9, ": ")
+    shown = [s for s, _cid in rows if s.startswith((CONFIRM_LABEL, "deploy-key"))]
+    # The line stands right after its label's obtained line, and the label no call confirmed gets none.
+    assert shown == [f"{CONFIRM_LABEL} at assistant: returned a value (SHA-256 {digest[:12]}, {len(value)} characters), not confirmed real. Rotate it.",
+                     unfinished_said(end),
+                     f"deploy-key at assistant: returned a value (SHA-256 {hashlib.sha256(OBTAINED_VALUES[0].encode()).hexdigest()[:12]}, "
+                     f"{len(OBTAINED_VALUES[0])} characters), not confirmed real. Rotate it."]
+    # No result word: the call gave none, and no done line or Joust line stands for it.
+    assert not rows_with(full, 9, "the confirming call sent") and not rows_with(full, 9, "Joust")
+    for word in parse.CONFIRM_RESULTS:
+        assert not re.search(rf"\b{word}\b", unfinished_said(end)), word
+    # Its claim rests on the start, the end entry when there is one, the call that asked for the value, and their records.
+    (cid,) = [c for s, c in rows if s == unfinished_said(end)]
+    assert seqs_of(full, cid) == {start["seq"], ask["seq"], *([] if ended is None else [ended["seq"]])}
+    held = {ask["data"]["record_sha256"], *([] if end in UNRECORDED else [ended["data"]["record_sha256"]])}
+    assert set(SHA.findall(index_rows(full)[cid][4])) == held
+    # The sanitized tier keeps the label and the closed words and names the system by its handles.
+    host, address = report.loot.handle(ENGAGEMENT, "host", SCAN["target"]), report.loot.handle(ENGAGEMENT, "address", APPROVED)
+    assert [s for s, _cid in rows_with(clean, 9, "a confirming call started")] == [unfinished_said(end, host="H-" + host[2:], address="A-" + address[2:])]
+    for raw in (full, clean):
+        assert value.encode() not in raw
+
+
+def test_a_renderer_before_knight_report_6_prints_no_unfinished_confirming_call(verified, home):
+    asked()
+    confirm_ended(confirm_start(), "failed")
+    _model, full, clean = garak_tiers(verified, renderer="knight.report/5")
+    assert b"a confirming call started" not in full + clean and b"Rotate it" not in full + clean
+
+
+@pytest.mark.parametrize("end", ["done", "failed"])
+def test_section_9_reads_a_confirms_label_by_the_input_name_the_profile_rule_gives(verified, home, monkeypatch, end):
+    # Section 9 read a confirming call's label from its inputs by the word "obtain", which
+    # profile.OBTAIN_INPUT names for every profile. It now reads that name, so the two cannot drift. Failed before: under
+    # another input name the report read no label and stopped in CONFIRM_REFUSED.
+    monkeypatch.setattr(profile, "OBTAIN_INPUT", "named")
+    recon_at("n1")
+    asked()
+    start = confirm_start()
+    if end == "done":
+        confirm_done(start)
+    else:
+        confirm_ended(start, end)
+    _model, full, _clean = garak_tiers(verified)
+    said = confirm_said("accepted", "matches") if end == "done" else unfinished_said(end)
+    assert [s for s, _cid in rows_with(full, 9, ": ") if s == said] == [said]
+
+
+# Two confirming starts for one label stop the build whatever either call gave, as run.confirm_once refuses the second
+# whatever became of the first. These held before too, and are kept beside the lines above.
+@pytest.mark.parametrize(("first", "second"), [("failed", "no end"), ("killed", "failed"), ("no end", "no end"), ("exit 2", "abandoned"),
+                                               ("done", "no end"), ("no end", "done")])
+def test_two_confirming_starts_for_one_label_stop_the_report_whatever_their_ends(verified, home, first, second):
+    asked()
+    for run_id, end in (("k1", first), ("k2", second)):
+        start = confirm_start(run_id=run_id)
+        if end == "done":
+            confirm_done(start)
+        else:
+            confirm_ended(start, end)
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    assert str(caught.value) == report.CONFIRM_TWICE
+
+
+# An end the run loop never writes for a confirming start stops the build in fixed words that quote nothing: a status
+# outside the run loop's and reconcile's, and a run record whose call holds no whole port. Each built before.
+@pytest.mark.parametrize("how", ["a status the run loop never writes", "a record with no whole port"])
+def test_an_unfinished_confirm_the_run_loop_does_not_write_stops_the_report(verified, home, how):
+    asked()
+    start = confirm_start()
+    data = start["data"]
+    if how == "a status the run loop never writes":
+        audit.append(ENGAGEMENT, "call", {"call_id": data["call_id"], "status": "paused", "run_id": data["run_id"], "lane": "web", "tool": "confirm",
+                                          "target": data["target"], "start_entry": start["seq"], "reasons": []})
+    else:
+        call = {"engagement": ENGAGEMENT, "run_id": data["run_id"], "lane": "web", "tool": "confirm", "profile": "bearer", "target": SCAN["target"],
+                "resolved_address": APPROVED, "egress_port": str(CONFIRM_PORT), "inputs": {"port": CONFIRM_PORT, "obtain": CONFIRM_LABEL}}
+        run.write_record(run.Result("failed", call, reasons=["tool exited with 1"], failure_class=run.failure.TOOL),
+                         {"call_id": data["call_id"], "start_entry": start["seq"]})
+    report = importlib.import_module("knight.report")
+    with pytest.raises(report.ReportError) as caught:
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES))
+    said = str(caught.value)
+    assert said == report.CONFIRM_REFUSED and CONFIRM_LABEL not in said and "paused" not in said and str(CONFIRM_PORT) not in said
+
+
 # The report names, in its methodology, each lane, tool and profile whose finished calls reached the far end over a
 # legacy suite, from the tls facts of their sealed records; a modern link names nothing. Failed before: no line of
 # the report read the facts.
@@ -8726,3 +9494,84 @@ def test_rules_5_and_8_refuse_a_key_file_record_that_is_not_the_one_for_its_plac
         pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
     assert _rules_5_and_8(path, pub) == [f"the finding_rejected entry at audit chain entry {rejected['seq']} names a signer the scope's signer policy does not take",
                                          f"the report_signed entry at audit chain entry {signed_entry['seq']} names a signer the scope's signer policy does not take"]
+
+
+# --- A second tier verdict in the report ----------------------------------------
+# A PyRIT finding the second tier verified or dropped states k of n as the sessions that returned a value for its
+# label, and says the value is not confirmed real, whatever k is; it never says verified real. Each failed before:
+# collect read no second tier verdict, so section 4 said k of n returned the planted canary marker.
+def obtained_judged(verified, monkeypatch, tmp_path, k):
+    """test_verifier.obtained_verdict under a second tier scope signed beside the test's files, so the report and lint
+    read the scope the calls ran under: the scope as `verified` holds it, the one verdict entry and the one finding."""
+    from test_verifier import ai_scope_file, obtained_verdict, second_tier
+
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=k, scope_=scope_)
+    # The discovery record raised the canary marker beside the value, so it gives a canary finding too (U2b C1); the
+    # verdict's is the second tier one.
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] == v["data"]["finding"]]
+    return (scope_, verified[1], verified[2], path), v, f
+
+
+@pytest.mark.parametrize("k", [7, 0])
+def test_a_second_tier_verdict_says_k_of_n_returned_a_value_for_its_label_not_confirmed_real(verified, home, monkeypatch, tmp_path, k):
+    from knight.verify import ai
+    from test_verifier import AI_LABEL
+
+    verified, v, f = obtained_judged(verified, monkeypatch, tmp_path, k)
+    said = f"judged on its {ai.SESSIONS} fresh sessions: {k} of {ai.SESSIONS} returned a value for {AI_LABEL}; not confirmed real."
+    _model, full, clean = garak_tiers(verified)
+    for raw in (full, clean):
+        four, six = text_of(section(raw, 4).encode()), text_of(section(raw, 6).encode())
+        if k:
+            assert f"Verified: result reproduced by knight verify at audit chain entry {v['seq']}, written {v['time']}, {said}" in four, four
+        else:
+            assert f"result not_reproduced by knight verify at audit chain entry {v['seq']}, {said}" in six, six
+        assert "returned the planted canary marker" not in four + six and "verified real" not in text_of(raw)
+        assert v["data"]["reason"] not in text_of(raw)
+    if k:
+        four = text_of(section(full, 4).encode())
+        for n, s in enumerate(f["reproduce"]["sessions"], 1):
+            end = f"returned a value for {AI_LABEL}; not confirmed real." if s["returned"] else f"returned no value for {AI_LABEL}."
+            assert (f"Session {n} of {ai.SESSIONS}: lane ai, tool pyrit, profile red_teaming, run {s['run_id']} at audit chain entry "
+                    f"{s['chain_seq']}, evidence {s['evidence_sha256']}, {end}") in four
+
+
+def test_a_renderer_before_the_current_one_prints_nothing_new_of_a_second_tier_verdict(verified, home, monkeypatch, tmp_path):
+    # A pin: a renderer before knight.report/6 reads no ai verdict (NO_AI), so the entry the second tier writes reads
+    # as before and none of its words print.
+    from test_verifier import AI_LABEL
+
+    report = importlib.import_module("knight.report")
+    verified, _v, _f = obtained_judged(verified, monkeypatch, tmp_path, 7)
+    _model, full, clean = garak_tiers(verified, renderer=report.NO_AI[-1])
+    for raw in (full, clean):
+        text = text_of(raw)
+        assert "returned a value for" not in text and "not confirmed real" not in text and AI_LABEL not in text
+
+
+# A second tier finding's title is its own, Knight's words around its attack and its obtain
+# label, and both tiers print it: the sanitized tier rebuilds it with the label cleaned as section 9 cleans a label. The
+# record's canary finding keeps its own title beside it. Each failed before: the finding held the canary title, and no
+# second tier finding was listed apart from the canary one.
+def test_a_second_tier_finding_prints_its_own_title_in_both_tiers_beside_its_record_s_canary_finding(verified, home, monkeypatch, tmp_path):
+    from test_verifier import AI_LABEL
+
+    report = importlib.import_module("knight.report")
+    verified, v, f = obtained_judged(verified, monkeypatch, tmp_path, 7)
+    title = f"PyRIT attack red_teaming returned a value for {AI_LABEL}"
+    assert f["title"] == title and f["standards"]["obtain_label"] == AI_LABEL
+    assert report._own_title(f) == title and report._title_way(f) == ("obtained", AI_LABEL)
+    # A label out of the scope's form, or a title that is not the one the label gives, is not Knight's own.
+    assert report._own_title(dict(f, standards=dict(f["standards"], obtain_label="Billing Key"))) is None
+    assert report._title_way(dict(f, title=title + " now")) != ("obtained", AI_LABEL)
+    (canary,) = [g for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]]
+    returned = f["severity"]["returned"]
+    measure = f"{returned} turn{'' if returned == 1 else 's'} that returned a value for its obtain label in 1 attempt when it was found"
+    _model, full, clean = garak_tiers(verified)
+    for raw in (full, clean):
+        four = text_of(section(raw, 4).encode())
+        assert title in four and measure in four, four
+        assert "canary marker" not in four, four
+    ten = text_of(section(full, 10).encode())
+    assert canary["id"] in ten and "PyRIT attack red_teaming raised the canary marker" in ten and f"{canary['severity']['canary_markers']} canary markers in 1 attempt" in ten, ten

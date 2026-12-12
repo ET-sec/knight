@@ -993,6 +993,53 @@ def test_canary_plant_outputs_that_break_their_shape_are_refused_or_kept_as_the_
     assert expected == {"refused", "kept"}
 
 
+# --- confirm output ------------------------------------------------------------------------------
+# Each test below failed before it: no confirm corpus family and no confirm_v1
+# parser. Every output below is built by hand in the shape of Knight's own confirm tool; none is recorded. The tool
+# prints no reply text, so each value lands where a tool a reply compromised would put it, one slot per parse.
+
+
+def confirm_corpus() -> dict:
+    return mutate.load("confirm", sink=LAB.sink)
+
+
+def test_confirm_values_reach_no_record_as_text(capsys):
+    measure = families.confirm_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a hash's length, and one at the field cap.
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = confirm_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=71)
+    assert violations(tried) == []
+    # The value kept in no slot, as the answered result word and as the body hash.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "the answered result": ("kept", ("result",)),
+        "the body hash": ("kept", ("body hash",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the confirm pass never reached: {missing}"
+    report("confirm", tried, archive, capsys)
+
+
+def test_confirm_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = confirm_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.confirm_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    expected = {case["expect"] for case in doc["documents"]}
+    assert expected == {"refused", "kept"}
+
+
 # --- PyRIT conversations ---------------------------------------------------------------------
 # M5 PR2 2.6: each test below failed before its fix: no pyrit corpus family and no pyrit_attack_v1 parser. Every export
 # is built by hand in the envelope Knight declares for PyRIT's memory export; none is recorded.

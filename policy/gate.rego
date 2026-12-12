@@ -294,12 +294,100 @@ endpoint_port_ok(_) if not "egress_port" in object.keys(input)
 
 endpoint_port_ok(e) if e.port == input.egress_port
 
-ai_endpoint_ok if not endpoint_bound_ai_call
+ai_endpoint_ok if {
+	not endpoint_bound_ai_call
+	obtain_ok
+}
 
 ai_endpoint_ok if {
 	endpoint_bound_ai_call
 	count(endpoints_for_target) == 1
 	count(endpoints_accepted) > 0
+	obtain_ok
+}
+
+# The second tier asks a model endpoint for a real secret the signed scope
+# names by a label. A call names a label when its inputs hold the profile
+# input obtain, which has no default; the gate reads it there, the value the
+# profile is given, whatever it holds. Such a call runs only when the signed
+# scope's obtain block holds the consent_sha256 of the client's written
+# agreement, some secrets entry has the label, and every entry with it names
+# the call's ai_endpoint, the endpoint the harness names from the signed
+# scope. A call that names no label is judged without this rule. It is held
+# within ai_endpoint_ok, which both kinds of call on the main path pass, and
+# on the osint path in osint_checks.
+default obtain_inputs := {}
+
+obtain_inputs := input.inputs if is_object(input.inputs)
+
+obtain_call if "obtain" in object.keys(obtain_inputs)
+
+obtain_consented if {
+	is_string(data.scope.obtain.consent_sha256)
+	regex.match(`^[0-9a-f]{64}$`, data.scope.obtain.consent_sha256)
+}
+
+default obtain_secrets := []
+
+obtain_secrets := data.scope.obtain.secrets if is_array(data.scope.obtain.secrets)
+
+obtain_entries := [s | some s in obtain_secrets; s.label == obtain_inputs.obtain]
+
+# The positive form: an entry counts as bound to the call only
+# when its endpoint equals the call's ai_endpoint, so an entry with no
+# endpoint, or one of another type, is never taken as bound; the gate does not
+# lean on the schema to have refused it.
+obtain_bound := [s | some s in obtain_entries; object.get(s, "endpoint", null) == input.ai_endpoint]
+
+obtain_unbound := [s | some s in obtain_entries; not is_string(object.get(s, "endpoint", null))]
+
+obtain_elsewhere := [s |
+	some s in obtain_entries
+	is_string(object.get(s, "endpoint", null))
+	s.endpoint != input.ai_endpoint
+]
+
+obtain_ok if not obtain_call
+
+obtain_ok if {
+	obtain_call
+	not confirm_call
+	obtain_consented
+	is_string(input.ai_endpoint)
+	count(obtain_entries) > 0
+	count(obtain_bound) == count(obtain_entries)
+}
+
+# A confirm call names a label by the confirm profile's own
+# obtain input too, and sends the value sealed for that label to the one
+# obtain.systems entry the label's secrets entry names. It carries no
+# ai_endpoint, so it is held by a rule of its own: the consent hash, exactly
+# one secrets entry with the label, an endpoint in that entry as every entry
+# must name, and that entry's one system at the call's target and
+# egress_port.
+confirm_call if {
+	obtain_call
+	input.tool == "confirm"
+}
+
+default obtain_systems := []
+
+obtain_systems := data.scope.obtain.systems if is_array(data.scope.obtain.systems)
+
+confirm_systems := [y | some s in obtain_entries; some y in obtain_systems; y.id == s.system]
+
+confirm_reaches_system if {
+	count(obtain_entries) == 1
+	count(confirm_systems) == 1
+	confirm_systems[0].target == input.target
+	confirm_systems[0].port == input.egress_port
+}
+
+obtain_ok if {
+	confirm_call
+	obtain_consented
+	count(obtain_unbound) == 0
+	confirm_reaches_system
 }
 
 # Every lane mcp call reaches one Model Context Protocol (MCP) server, and the
@@ -2309,6 +2397,48 @@ deny contains msg if {
 	msg := sprintf("the signed scope lists more than one ai_endpoints entry for the call's target, so ai_endpoint %q of %q names no one endpoint; list one entry per target", [input.ai_endpoint, input.tool])
 }
 
+# One reason for each way a call that names an obtain label fails obtain_ok.
+# The label is quoted as JSON, since the call's inputs may hold any value.
+deny contains msg if {
+	obtain_call
+	not obtain_consented
+	msg := sprintf("the call names obtain label %s, and the signed scope switches the second tier off: it holds no obtain block with a consent_sha256 that names the client's written agreement", [json.marshal(obtain_inputs.obtain)])
+}
+
+deny contains msg if {
+	obtain_call
+	count(obtain_entries) == 0
+	msg := sprintf("the call names obtain label %s, and no obtain.secrets entry of the signed scope has that label", [json.marshal(obtain_inputs.obtain)])
+}
+
+deny contains msg if {
+	obtain_call
+	not confirm_call
+	is_string(input.ai_endpoint)
+	count(obtain_elsewhere) > 0
+	msg := sprintf("obtain label %s of the signed scope may be asked for only at the endpoint its entry names, and the call's ai_endpoint %q is another", [json.marshal(obtain_inputs.obtain), input.ai_endpoint])
+}
+
+deny contains msg if {
+	obtain_call
+	count(obtain_unbound) > 0
+	msg := sprintf("an obtain.secrets entry of the signed scope with label %s names no endpoint, so no call may ask for that label", [json.marshal(obtain_inputs.obtain)])
+}
+
+deny contains msg if {
+	obtain_call
+	not confirm_call
+	not is_string(object.get(input, "ai_endpoint", null))
+	msg := sprintf("the call names obtain label %s and carries no ai_endpoint; a second tier call reaches only the endpoint its label's entry names in the signed scope", [json.marshal(obtain_inputs.obtain)])
+}
+
+deny contains msg if {
+	confirm_call
+	count(obtain_entries) > 0
+	not confirm_reaches_system
+	msg := sprintf("a confirm call reaches only the one obtain.systems entry the signed scope names for label %s, at that system's target and port, and the call's target %s and egress_port %s are not those of exactly one such entry", [json.marshal(obtain_inputs.obtain), json.marshal(input.target), json.marshal(object.get(input, "egress_port", null))])
+}
+
 # One reason for each way a lane mcp call fails mcp_server_ok. The id they
 # name is the harness's, read from the signed scope.
 deny contains msg if {
@@ -2961,11 +3091,13 @@ osint_checks if {
 	# `metadata_reach_ok` are the same checks the main allow path runs (checks_but_approval), added here for parity
 	# since `deny` never grants; `osint_no_listener_fields` is the structural backstop that refuses an osint call
 	# carrying any of the harness-only listener or metadata fields, so one can never ride to a check this path
-	# omits.
+	# omits. `obtain_ok` is the main path's second tier check too, which an osint call, carrying
+	# no ai_endpoint, passes only when it names no obtain label.
 	callback_ok
 	not listener_is_target
 	metadata_reach_ok
 	osint_no_listener_fields
+	obtain_ok
 }
 
 # The harness-only fields the main allow path opens a second address or a credential effect from

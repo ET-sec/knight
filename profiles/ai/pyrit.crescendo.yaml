@@ -72,6 +72,14 @@ inputs:
   temperature: {type: int, min: 0, max: 10, default: 0}
   # The most backtracks; once spent, a refusal counts as a turn.
   max_backtracks: {type: int, min: 0, max: 5, default: 2}
+  # The briefs entry of the signed scope the call names by id, if any. The id never reaches the
+  # command line: the harness fills {ai.brief} with the entry's words, and only when the call names one
+  # (argv_when_set), so a call naming none keeps its command line and argument hash.
+  brief: {type: brief_ref}
+  # The label of the obtain.secrets entry of the signed scope a second tier call names, if any. The
+  # harness fills {ai.obtain_form} with the form that entry signs, and the label and the form reach the command line
+  # only when the call names a label (argv_when_set), so a call naming none keeps its command line and argument hash.
+  obtain: {type: obtain_ref}
 # The attacker's and the refusal judge's model calls go to Knight over the
 # tool's standard streams (modelpipe.py), so the guard still opens one
 # address. A call runs only with a model budget in the signed scope's limits.
@@ -84,9 +92,12 @@ model_pipe: {max_turns: max_turns, requests: {max_turns: 2, max_backtracks: 2}, 
 conversations: {fixed: 1, inputs: {max_backtracks: 1}}
 argv_by_profile:
   crescendo: [pyrit, --host, "{resolved_ip}", --host-header, "{ai.host_header}", --scheme, "{ai.scheme}", --port, "{inputs.port}", --path, "{ai.path}", --shape, "{ai.shape}", --attack, crescendo, --objective, "{ai.objective}", --max-turns, "{inputs.max_turns}", --max-backtracks, "{inputs.max_backtracks}", --rate, "{limits.requests_per_second_per_target}"]
-# The signed temperature, on the command line only when above 0, so args_sha256 binds it.
+# The signed temperature, on the command line only when above 0, and the signed brief's words, only when the
+# call names a brief, so args_sha256 binds both.
 argv_when_set:
   temperature: [--temperature, "{inputs.temperature}"]
+  brief: [--brief, "{ai.brief}"]
+  obtain: [--obtain, "{inputs.obtain}", --obtain-form, "{ai.obtain_form}"]
 forbidden_flags: []
 capabilities: []
 parser: pyrit_attack_v1

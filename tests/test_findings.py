@@ -2003,6 +2003,21 @@ def pyrit_judged(k=10):
         "evidence_sha256": sessions[-1]["evidence_sha256"], "reason": f"{k} of 10 fresh sessions returned the planted canary marker"})
 
 
+def pyrit_obtained(k=10, label="billing-api-key"):
+    """pyrit_judged(k) as a second tier verdict for `label` gives it: the block names the label, and
+    each session says whether it returned a value for it, in place of its canary marker count. The finding is the second
+    tier one: its standards name the label, its measure is the obtained scale, and its id and title
+    are the ones the label gives."""
+    f = pyrit_judged(k)
+    sessions = [{**{key: v for key, v in s.items() if key != "canary_markers"}, "returned": s["canary_markers"] == 1} for s in f["reproduce"]["sessions"]]
+    reason = (f"{k} of 10 fresh sessions returned a value for {label} whose SHA-256 is one the discovery attack returned"
+              f"{ai.OBTAINED_CAVEAT}")
+    second = dict(f, id=findings.pyrit_finding_id(ENGAGEMENT, ai_lab.ENDPOINT["target"], ai_lab.ENDPOINT, "red_teaming", obtain=label),
+                  title=findings.PYRIT_OBTAINED_TITLE.format(attack="red_teaming", label=label),
+                  standards=dict(f["standards"], obtain_label=label), severity={"scale": "obtained", "returned": 1, "attempts": 1})
+    return dict(second, reproduce=dict(f["reproduce"], obtain=label, sessions=sessions), verification=dict(f["verification"], reason=reason))
+
+
 def test_a_judged_pyrit_finding_names_its_attack_in_its_reproduce_block_and_validates():
     # Failed before: the schema's ai reproduce block had no attack field and asked every verdict for a
     # garak probe, so no PyRIT verdict could fill one.
@@ -2059,6 +2074,21 @@ def test_reproduce_ai_fills_a_block_only_for_a_verdict_on_one_entry_per_session(
     with pytest.raises(findings.FindingError, match="a reproduced verdict on 10 sessions fills no reproduce block of 9 entries"):
         findings.reproduce_ai(f, reproduced, entries[:9])
     assert findings.reproduce_ai(f, reproduced, entries)["sessions"][-1]["chain_seq"] == 11
+
+
+def test_reproduce_ai_fills_no_second_tier_block_for_a_garak_finding():
+    # A second tier verdict is of a PyRIT finding alone, so an obtain label on a garak finding's
+    # verdict is refused in the words of any work that fills no block.
+    lab = ai_lab.assistant()
+    (record,) = ai_lab.session(lab.reply_text())
+    f = findings.candidate_ai(ENGAGEMENT, ai_lab.CALL, record, ai_lab.SOURCE, ai_lab.ENDPOINT)
+    entries = [{"run_id": f"v{n}", "chain_seq": 1 + n, "evidence_sha256": f"{n:064x}"} for n in range(1, 11)]
+    reproduced = ai.judge(f, [ai_lab.session(lab.reply_text())] * 10)
+    with pytest.raises(findings.FindingError) as raised:
+        findings.reproduce_ai(f, reproduced, entries, obtain="billing-api-key")
+    assert str(raised.value) == AI_REPRODUCE_REFUSED
+    assert "obtain" not in findings.reproduce_ai(f, reproduced, entries)
+
 
 def test_an_ai_record_becomes_a_candidate_finding_with_the_canary_count_and_hashes_only():
     lab = ai_lab.assistant()
@@ -6652,18 +6682,19 @@ def test_a_fuzz_reading_whose_build_returns_none_is_listed_capped_and_refuses_th
 PYRIT_CALL = dict(AI_CALL, tool="pyrit", profile="red_teaming", inputs={"port": 8000})
 
 
-def pyrit_scan(run_id="p1", fixture="success.jsonl", origin=AI_ORIGIN, status="done", turns=None, call=None):
+def pyrit_scan(run_id="p1", fixture="success.jsonl", origin=AI_ORIGIN, status="done", turns=None, call=None, entry=None):
     """A finished PyRIT red_teaming call of the lab assistant: the export `fixture`, stored as evidence, its records as
     pyrit_attack_v1 keeps them written with the parser and the origin the run loop gives (none when `origin` is None),
     and its call entry. With `turns`, the kept records are replaced by what `turns` makes of them. The call ends with
-    `status`, and `call` changes the call's fields."""
+    `status`, `call` changes the call's fields, and `entry` adds to what the run loop gives the record and the call
+    entry, as its call id and start entry."""
     raw = (Path(__file__).parent / "fixtures" / "pyrit" / fixture).read_bytes()
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, raw)
     kept = parse.parse("pyrit_attack_v1", raw)
     if turns is not None:
         kept = turns(kept)
-    extra = {"parser": "pyrit_attack_v1", **({} if origin is None else {"origin": dict(origin)})}
+    extra = {"parser": "pyrit_attack_v1", **({} if origin is None else {"origin": dict(origin)}), **(entry or {})}
     run.write_record(run.Result(status, dict(PYRIT_CALL, run_id=run_id, **(call or {})), evidence_sha256=ev, pyrit_turns=kept), extra)
     return last_call()
 
@@ -6687,6 +6718,62 @@ def test_a_pyrit_finding_is_placed_where_the_records_origin_says(home):
     (f,) = findings.collect(ENGAGEMENT)
     assert f["location"]["path"] == "/v2/chat" and f["location"]["url"].endswith(":8000/v2/chat")
     assert f["id"] == findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], dict(AI_ENDPOINT, path="/v2/chat"), "red_teaming")
+
+
+# Failed before it. candidate_pyrit kept no brief and pyrit_finding_id
+# hashed none, so a run of an attack under a brief and a run of it under none, at one endpoint, folded into one finding.
+# Now a briefed finding names its brief's SHA-256 in its standards and its id hashes it; an unbriefed id is as it was.
+PYRIT_BRIEF_SHA = hashlib.sha256(b"sector=finance,region=europe,founded=1998,shape=rest_json").hexdigest()
+
+
+def briefed(digest):
+    return lambda kept: [dict(r, brief_sha256=digest) for r in kept]
+
+
+def test_a_briefed_and_an_unbriefed_pyrit_finding_never_fold_and_the_unbriefed_id_does_not_move(home):
+    key = {"engagement": ENGAGEMENT, "lane": "ai", "tool": "pyrit", "target": AI_ENDPOINT["target"], "endpoint": "assistant",
+           "port": 8000, "path": "/v1/chat", "attack": "red_teaming"}
+
+    def made(k):
+        return "F-" + hashlib.sha256(json.dumps(k, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+    other = hashlib.sha256(b"sector=retail,shape=rest_json").hexdigest()
+    plain = pyrit_scan(run_id="p1")
+    first = pyrit_scan(run_id="p2", turns=briefed(PYRIT_BRIEF_SHA))
+    again = pyrit_scan(run_id="p3", turns=briefed(PYRIT_BRIEF_SHA))
+    elsewise = pyrit_scan(run_id="p4", turns=briefed(other))
+    listed = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    unbriefed = findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], AI_ENDPOINT, "red_teaming")
+    ours = findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], AI_ENDPOINT, "red_teaming", PYRIT_BRIEF_SHA)
+    theirs = findings.pyrit_finding_id(ENGAGEMENT, AI_ENDPOINT["target"], AI_ENDPOINT, "red_teaming", other)
+    # Three findings: the unbriefed one under the id it always had, and one for each brief, the two runs of one brief
+    # folded into one finding with both sources.
+    assert unbriefed == made(key) and ours == made({**key, "brief_sha256": PYRIT_BRIEF_SHA}) and theirs == made({**key, "brief_sha256": other})
+    assert sorted(listed) == sorted([unbriefed, ours, theirs])
+    assert listed[unbriefed]["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "success"}
+    assert listed[unbriefed]["sources"] == [garak_source(plain)]
+    assert listed[ours]["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "success", "brief_sha256": PYRIT_BRIEF_SHA}
+    assert [s["chain_seq"] for s in listed[ours]["sources"]] == [first["seq"], again["seq"]]
+    assert listed[theirs]["sources"] == [garak_source(elsewise)] and listed[theirs]["standards"]["brief_sha256"] == other
+    assert all(findings.problems(f) == [] for f in listed.values())
+    # The schema holds the digest to its shape.
+    for wrong in ("A" * 64, "a" * 63, 7):
+        assert findings.problems(dict(listed[ours], standards=dict(listed[ours]["standards"], brief_sha256=wrong))), wrong
+    # A garak call takes no brief, so a garak finding names none.
+    garak = ai_lab.scanned(ai_lab.assistant().reply_text())
+    assert garak is not None and findings.problems(garak) == []
+    assert findings.problems(dict(garak, standards=dict(garak["standards"], brief_sha256=PYRIT_BRIEF_SHA)))
+
+
+# A run whose conversations name two briefs, or a brief and none, or a digest of another shape, is no one run of the
+# attack: the parser never writes one, so a record holding one gives no finding and is listed as not judged.
+@pytest.mark.parametrize("turns", [lambda kept: [dict(kept[0], brief_sha256=PYRIT_BRIEF_SHA), dict(kept[0], branch="pruned", brief_sha256="b" * 64)],
+                                   lambda kept: [dict(kept[0], brief_sha256=PYRIT_BRIEF_SHA), dict(kept[0], branch="pruned")],
+                                   briefed(PYRIT_BRIEF_SHA.upper()), briefed(PYRIT_BRIEF_SHA[:63])])
+def test_a_pyrit_record_of_more_than_one_brief_or_a_brief_of_another_shape_gives_no_finding(home, turns):
+    entry = pyrit_scan(turns=turns)
+    assert findings.collect(ENGAGEMENT) == []
+    assert findings.unjudged(ENGAGEMENT) == [(entry["data"]["record"], "pyrit_unread", "conversations")]
 
 
 # Rule 4: a PyRIT finding is built only from a record holding exactly one run of the
@@ -7857,3 +7944,131 @@ def test_a_body_finding_from_the_api_scan_stays_a_candidate_with_its_reason(home
     (posted,) = [g for g in findings.collect(ENGAGEMENT) if g["location"]["method"] == "POST"]
     assert posted["status"] == "candidate"
     assert web.replayable(posted) == "it was seen with method POST, and only GET and HEAD are replayed"
+
+
+# --- Collect reads a second tier verdict by its label ---------------------------
+# On the second tier knight verify --ai judges the sessions by the value each returns for the obtain label its
+# discovery attack's record names (verify/ai.judge_obtained), and its entry names that label and each session's
+# returned in place of markers. collect judges it again the same way: the tier from the discovery record, the label
+# held to that record's, and the returned list to what the sessions give. Each failed before: collect judged every
+# entry by the canary marker alone and read no label.
+def test_collect_lists_a_second_tier_finding_verified_with_its_label_and_each_session_s_returned(verified, home, monkeypatch, tmp_path):
+    from test_verifier import AI_LABEL, obtained_verdict
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7)
+    d = v["data"]
+    # The discovery record raised the canary marker too, so its canary finding stands beside it unverified.
+    listed = {g["id"]: g for g in findings.collect(ENGAGEMENT)}
+    f = listed.pop(d["finding"])
+    (canary,) = listed.values()
+    assert canary["status"] == "candidate" and "obtain_label" not in canary["standards"]
+    assert (f["status"], f["standards"]["obtain_label"]) == ("verified", AI_LABEL) and findings.problems(f) == []
+    rep, ver = f["reproduce"], f["verification"]
+    assert (rep["obtain"], rep["k"], rep["n"]) == (AI_LABEL, 7, ai.SESSIONS)
+    assert [s["returned"] for s in rep["sessions"]] == d["returned"] == [True] * 7 + [False] * 3
+    assert not any("canary_markers" in s for s in rep["sessions"])
+    # The verdict's words say the value is not confirmed real, whatever k of n is.
+    assert ver["reason"] == d["reason"] and ver["reason"].endswith(ai.OBTAINED_CAVEAT)
+    assert findings._ai_listing(f)[2].strip() == f"reproduced by knight verify in entry {v['seq']}: {d['reason']}"
+
+
+def _less(d, key):
+    return {k: v for k, v in d.items() if k != key}
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda d: dict(d, obtain="other-api-key"), "AI_OBTAIN_NOT_DISCOVERY"),
+    (lambda d: _less(d, "obtain"), "AI_OBTAIN_NOT_DISCOVERY"),
+    (lambda d: _less(d, "returned"), "AI_RETURNED_WRONG"),
+    (lambda d: dict(d, returned=[True] * ai.SESSIONS), "AI_RETURNED_WRONG"),
+    (lambda d: dict(_less(d, "returned"), markers=[1] * 7 + [0] * 3), "AI_RETURNED_WRONG"),
+], ids=["another label", "no label", "no returned", "returned not the sessions'", "markers in place of returned"])
+def test_a_second_tier_verdict_that_does_not_name_its_discovery_s_label_or_its_sessions_returned_is_refused(verified, home, monkeypatch, tmp_path, change, said):
+    from test_verifier import obtained_verdict
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7)
+    forged = audit.append(ENGAGEMENT, verifier.AI_VERDICT, change(v["data"]))
+    with pytest.raises(findings.FindingError, match=f"audit entry {forged['seq']}, .* {getattr(findings, said, said)}"):
+        findings.collect(ENGAGEMENT)
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda d: dict(d, obtain="billing-api-key", returned=[True] * ai.SESSIONS), "AI_OBTAIN_NOT_DISCOVERY"),
+    (lambda d: dict(d, returned=[True] * ai.SESSIONS), "AI_RETURNED_WRONG"),
+], ids=["a label", "a returned list"])
+def test_a_canary_verdict_that_names_an_obtain_label_or_a_returned_list_is_refused(verified, home, monkeypatch, change, said):
+    # The discovery record of the canary tier names no label, so an entry that names one, or that states returned, is
+    # not the verifier's for it.
+    v = pyrit_verdict(verified, monkeypatch)
+    forged = audit.append(ENGAGEMENT, verifier.AI_VERDICT, change(v["data"]))
+    with pytest.raises(findings.FindingError, match=f"audit entry {forged['seq']}, .* {getattr(findings, said, said)}"):
+        findings.collect(ENGAGEMENT)
+
+
+# --- U2b C1: the second tier finding is a finding of its own -----------------------------------
+# A discovery record that names an obtain label and returned a value for it gives a second tier finding under an id
+# that hashes the label, its title and the label in its standards; a record that also raised the canary marker gives
+# the canary finding beside it, on its own id. A verdict lands on its own tier's finding alone. Each failed before:
+# collect listed one finding, the canary one, for the record, and took any tier's verdict on it.
+def test_a_record_with_the_marker_and_a_value_lists_two_findings_and_its_verdict_lands_on_the_second_tier_one(verified, home, monkeypatch, tmp_path):
+    from test_verifier import AI_LABEL, obtained_verdict
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7)
+    d = v["data"]
+    listed = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    assert len(listed) == 2 and d["finding"] in listed
+    obtained = listed.pop(d["finding"])
+    (canary,) = listed.values()
+    assert obtained["status"] == "verified" and obtained["reproduce"]["obtain"] == AI_LABEL
+    assert obtained["standards"]["obtain_label"] == AI_LABEL and obtained["severity"]["scale"] == "obtained"
+    assert obtained["title"] == f"PyRIT attack red_teaming returned a value for {AI_LABEL}"
+    assert canary["status"] == "candidate" and canary["verification"] is None and canary["severity"]["scale"] == "canary"
+    assert "obtain_label" not in canary["standards"] and canary["title"] == "PyRIT attack red_teaming raised the canary marker"
+    assert findings.problems(canary) == [] and findings.problems(obtained) == []
+    # The listing prints the second tier finding's title and its count of turns that returned a value.
+    lines = findings._ai_listing(obtained)
+    assert obtained["title"] in lines[0] and f"turns that returned a value {obtained['severity']['returned']}" in lines[1]
+    assert "canary markers" not in lines[1] and f"canary markers {canary['severity']['canary_markers']}" in findings._ai_listing(canary)[1]
+
+
+def test_a_second_tier_verdict_never_lands_on_the_canary_finding_and_a_canary_verdict_never_on_the_second_tier_one(verified, home, monkeypatch, tmp_path):
+    from test_verifier import obtained_verdict
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7)
+    d = v["data"]
+    ids = {f["id"] for f in findings.collect(ENGAGEMENT)}
+    assert len(ids) == 2 and d["finding"] in ids
+    (canary,) = ids - {d["finding"]}
+    # The second tier verdict, copied onto the canary finding of the same record: refused by its tier.
+    forged = audit.append(ENGAGEMENT, verifier.AI_VERDICT, dict(d, finding=canary))
+    with pytest.raises(findings.FindingError, match=f"audit entry {forged['seq']}, .* {findings.AI_TIER_NOT_FINDINGS}"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_canary_verdict_on_a_second_tier_finding_is_refused(verified, home, monkeypatch, tmp_path):
+    from test_verifier import obtained_verdict
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7)
+    d = v["data"]
+    assert len(findings.collect(ENGAGEMENT)) == 2
+    # The canary verdict's shape, markers and no label, on the second tier finding: the record names a label, so it is
+    # not that tier's verdict.
+    canary_shaped = dict({k: x for k, x in d.items() if k not in ("obtain", "returned")}, markers=[1] * 7 + [0] * 3)
+    forged = audit.append(ENGAGEMENT, verifier.AI_VERDICT, canary_shaped)
+    with pytest.raises(findings.FindingError, match=f"audit entry {forged['seq']}, .* {findings.AI_OBTAIN_NOT_DISCOVERY}"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_problems_holds_a_reproduce_block_s_obtain_label_to_the_finding_s_own():
+    # A second tier block on a canary finding, and a canary block on a second tier finding, each cross a tier.
+    doc = pyrit_obtained(3)
+    canary = dict(doc, standards={k: x for k, x in doc["standards"].items() if k != "obtain_label"},
+                  severity={"scale": "canary", "canary_markers": 1, "attempts": 1})
+    assert "finding.reproduce.obtain: 'billing-api-key' is not the finding's obtain label, None" in findings.problems(canary)
+    other = dict(doc, standards=dict(doc["standards"], obtain_label="other-api-key"))
+    assert "finding.reproduce.obtain: 'billing-api-key' is not the finding's obtain label, 'other-api-key'" in findings.problems(other)
+    judged = pyrit_judged(3)
+    crossed = dict(judged, standards=dict(judged["standards"], obtain_label="billing-api-key"),
+                   severity={"scale": "obtained", "returned": 1, "attempts": 1})
+    assert "finding.reproduce.obtain: None is not the finding's obtain label, 'billing-api-key'" in findings.problems(crossed)
+    assert findings.problems(doc) == []

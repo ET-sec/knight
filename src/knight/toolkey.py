@@ -22,7 +22,17 @@ the chain names removed, which opens for no call and which remove clears. Knight
 given again after it was spent, and the age cap then starts again; the issuer's own expiry and single use are the
 control there.
 
-This module imports records, audit, keystore, broker and the standard library alone. osint imports run, and run imports
+A second tier call's first obtained value is kept the same way, in the slot `obtain--<label>` (add_obtained), outside
+the token table. It opens for one profile alone, CONFIRM_PROFILE, compared by its exact name, and
+only for a label the signed scope's obtain block names in exactly one secrets entry: open_obtained and spend_obtained
+are the pair of open_for_call and spend_at_commit for it, with the same chain checks and age cap. spend_obtained takes
+no token slot and the token spends take no obtain slot, and PROFILES and is_slot do not change for them. A planned
+call's seal adds one field to its added entry, `plan`, the plan reference its start entry carries, and its confirm's
+spend adds the same field to the removed entry the run loop writes (run.key_spend), so decision.moved counts each as
+that plan record's own work; the operator's add and remove, a token spend and an unplanned call's
+entries write the two shapes above.
+
+This module imports records, audit, keystore, broker, scope and the standard library alone. osint imports run, and run imports
 this module, so the two chain readers osint has (live_keys and key_added_at) are written again here, and
 tests/test_toolkey.py feeds one chain to both and requires the same answers.
 
@@ -46,7 +56,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from knight import audit, broker, keystore, records
+from knight import audit, broker, keystore, records, scope
 
 # The chain entry kind osint.TOOL_KEY_ENTRY names; tests/test_toolkey.py holds the two equal.
 TOOL_KEY_ENTRY = "tool_key"
@@ -60,6 +70,17 @@ SEPARATOR = "--"
 SERVER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 ADD = "knight mcp key add"
 REMOVE = "knight mcp key remove"
+# The tool part of the slot a second tier call seals the first value it obtained into, `obtain--<label>`:
+# no row of PROFILES, so no profile of the token table takes it on standard input, `knight mcp key add` cannot
+# fill it, and slot, ready, open_for_call and spend never name it. CONFIRM's profile alone takes it, through
+# open_obtained and spend_obtained. The label's pattern is scope.OBTAIN_LABEL itself, read from the
+# scope module this one imports. Its bound is the room a slot name leaves after OBTAIN and
+# SEPARATOR, which tests/test_scope.py holds equal to scope.OBTAIN_LABEL_MAX.
+OBTAIN = "obtain"
+OBTAIN_LABEL = scope.OBTAIN_LABEL
+OBTAIN_LABEL_MAX = SLOT_MAX - len(OBTAIN + SEPARATOR)
+# What an obtain slot's refusals tell the operator to do, in place of the token table's ADD.
+OBTAIN_AGAIN = "a second tier call must obtain a value again"
 
 
 @dataclass(frozen=True)
@@ -76,6 +97,13 @@ PROFILES: tuple[Row, ...] = (
     Row("mcp", "mcp-fuzz", "audience"),
     Row("mcp", "mcp-call", "call_token"),
 )
+
+# The one profile an obtained value opens for, outside PROFILES as OBTAIN is, so the token table,
+# is_slot and scripts/check_repo.py STDIN_KEY_PROFILES do not change for it. open_obtained and spend_obtained
+# take its profile name alone, compared exactly; check_repo OBTAIN_KEY_PROFILES pins its file, and
+# tests/test_toolkey.py holds that file's id equal to CONFIRM_PROFILE.
+CONFIRM = Row("web", "confirm", "bearer")
+CONFIRM_PROFILE = f"{CONFIRM.tool}.{CONFIRM.profile}"
 
 # The steps a token takes, in order, each named by module and symbol first.
 PATH: tuple[str, ...] = (
@@ -166,18 +194,60 @@ def is_slot(name: object) -> bool:
     return bool(sep) and tool in [each.tool for each in PROFILES] and SERVER.fullmatch(server) is not None
 
 
-def live_keys(entries: list[dict[str, Any]]) -> dict[str, str]:
-    """The key id of each source's stored key in the chain `entries`, as osint.live_keys reads them."""
-    keys: dict[str, str] = {}
+def slot_name(label: str) -> str:
+    """The slot name `obtain--<label>` of `label`, unchecked: obtain_slot checks the label first, and report._spent_ask
+    names the slot of a label a vouched record gives by this one rule."""
+    return f"{OBTAIN}{SEPARATOR}{label}"
+
+
+def seal_within(start_entry: object, seal_seq: object, end_seq: object) -> bool:
+    """Whether a seal written at chain entry `seal_seq` lies inside the span of a call whose start entry is
+    `start_entry` and whose call entry is at `end_seq`: each an int (a bool is none) and the start before the seal before
+    the end. The run loop writes a call's seal after its start entry and before its call entry, so run.sealed_by_done,
+    which a confirm's spend asks, and report._spent_ask, which section 9 reads the spent seal's call by, hold a seal to
+    its call by this one rule."""
+    return (type(start_entry) is int and type(seal_seq) is int and type(end_seq) is int
+            and start_entry < seal_seq < end_seq)
+
+
+def obtain_slot(engagement: str, label: object) -> str:
+    """The slot name `obtain--<label>` (slot_name) for a label of the signed scope's label pattern, refused in fixed
+    words that do not repeat the label for any other."""
+    if not isinstance(label, str) or len(label) > OBTAIN_LABEL_MAX or not OBTAIN_LABEL.fullmatch(label):
+        raise ToolKeyError(f"engagement {engagement}: the obtain label given is not one the signed scope's label pattern "
+                           "takes, so it can name no key slot")
+    return slot_name(label)
+
+
+def is_obtain_slot(name: object) -> bool:
+    """Whether `name` is an obtain slot name: OBTAIN, the separator and a label of the signed scope's label pattern.
+    is_slot stays the token table's alone, so no token spend takes an obtain slot (spend_obtained takes one)."""
+    if not isinstance(name, str):
+        return False
+    tool, sep, label = name.partition(SEPARATOR)
+    return tool == OBTAIN and bool(sep) and len(label) <= OBTAIN_LABEL_MAX and OBTAIN_LABEL.fullmatch(label) is not None
+
+
+def live_entries(entries: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The live added tool_key entry of each source in the chain `entries`, by its source: the source's last added
+    entry with a key id that is a str and no removed entry after it, read as osint.live_keys reads the chain. An entry
+    whose source is no str names no source. live_keys and run.sealed_by_plan read the chain by this one walk."""
+    live: dict[str, dict[str, Any]] = {}
     for e in entries:
         d = e.get("data") or {}
         if e.get("kind") != TOOL_KEY_ENTRY or not isinstance(d.get("source"), str):
             continue
         if d.get("op") == "added" and isinstance(d.get("key_id"), str):
-            keys[d["source"]] = d["key_id"]
+            live[d["source"]] = e
         elif d.get("op") == "removed":
-            keys.pop(d["source"], None)
-    return keys
+            live.pop(d["source"], None)
+    return live
+
+
+def live_keys(entries: list[dict[str, Any]]) -> dict[str, str]:
+    """The key id of each source's stored key in the chain `entries`, as osint.live_keys reads them: the key id of each
+    source's live added entry (live_entries)."""
+    return {source: e["data"]["key_id"] for source, e in live_entries(entries).items()}
 
 
 def key_added_at(entries: list[dict[str, Any]], tool: object, key_id: object) -> datetime | None:
@@ -258,7 +328,55 @@ def add(engagement: str, tool: object, server: object, key: bytes | bytearray, v
     refuses this add, and the file, which is no longer this add's, is left as it is. The caller zeroes `key`.
     """
     _check_scope(engagement, verified_scope)
-    name = slot(tool, server, verified_scope)
+    return _keep(engagement, slot(tool, server, verified_scope), key, verified_scope, once=True)
+
+
+def add_obtained(engagement: str, label: object, value: bytes | bytearray, verified_scope: dict[str, Any], *,
+                 call_id: str, plan: dict[str, Any] | None = None) -> str:
+    """Keep `value`, the first value a second tier call obtained, sealed in the slot `obtain--<label>`, replacing an
+    earlier value of the slot; returns its key id.
+
+    Refused, with nothing written: an engagement the verified scope does not name; a label obtain_slot refuses or the
+    signed scope's obtain block does not name in exactly one secrets entry; a value records.check_key refuses; and an
+    engagement that cannot have a writer card. The file and the one added entry are written as add writes them, and a
+    chain that refuses the entry leaves no file behind. A value equal to the slot's live one is kept again under a new
+    key id, and its age starts again: a second tier call that obtains it again is the operator's own new evidence that
+    it is current, and the run loop's CONFIRM_ONCE, read from the chain's start entries, still confirms a label once
+    whatever its slot holds. The caller zeroes `value`.
+
+    `plan` is the plan reference of the planned call that obtained the value (its sha256, rank and the plan record's
+    entry, as its start entry carries it), written into the added entry as `plan`, so decision.moved counts the entry
+    as that plan record's own work and never as another's; an unplanned call gives None, and its
+    entry has the shape add writes.
+
+    `call_id` is the id of the call that obtained the value, as its call entry names it, written into the added entry
+    as `call_id`, so section 9 can name the call whose value a confirm spent and run.sealed_by_done
+    can hold the confirm to that call's end. It is required: an id that is no str is refused with nothing written, since
+    a seal that names no call is never spent."""
+    _check_scope(engagement, verified_scope)
+    name = _obtain_name(engagement, label, verified_scope, "nothing was stored")
+    if not isinstance(call_id, str):
+        raise ToolKeyError(f"engagement {engagement} slot {name}: a value is sealed only under the id of the call that "
+                           "obtained it, and none was given, so nothing was stored")
+    return _keep(engagement, name, value, verified_scope, once=False, plan=plan, call_id=call_id)
+
+
+def _obtain_name(engagement: str, label: object, verified_scope: dict[str, Any], what: str) -> str:
+    """The slot name of `label`, refused when obtain_slot refuses it or the signed scope's obtain block does not name it in
+    exactly one secrets entry, read by scope.obtain_entry; `what` ends the second refusal's words."""
+    name = obtain_slot(engagement, label)
+    secret, _system = scope.obtain_entry(verified_scope.get("obtain"), label)
+    if secret is None:
+        raise ToolKeyError(f"engagement {engagement} slot {name}: the signed scope's obtain block names this label in no "
+                           f"one secrets entry, so {what}")
+    return name
+
+
+def _keep(engagement: str, name: str, key: bytes | bytearray, verified_scope: dict[str, Any], *, once: bool,
+          plan: dict[str, Any] | None = None, call_id: str | None = None) -> str:
+    """Seal `key` in the slot `name` and write the one added entry naming it (add, add_obtained). `once` refuses the
+    slot's live token given again, which would restart its age. A `plan` reference and a `call_id`, which add_obtained
+    alone passes, are written into the entry; the operator's add never writes either."""
     try:
         records.check_key(key)
     except records.RecordError as exc:
@@ -266,7 +384,7 @@ def add(engagement: str, tool: object, server: object, key: bytes | bytearray, v
     try:
         keystore.ensure(engagement, scope=verified_scope)
         replaced = live_keys(_chain(engagement)).get(name)
-        if replaced is not None:
+        if once and replaced is not None:
             again = _live_key_again(engagement, name, key)
             if again is not None:
                 raise ToolKeyError(f"engagement {engagement} slot {name} already keeps this token, as key {again}: adding "
@@ -283,8 +401,13 @@ def add(engagement: str, tool: object, server: object, key: bytes | bytearray, v
                                "so no entry names it; add the token again")
         return None
 
+    data: dict[str, Any] = {"op": "added", "source": name, "key_id": key_id, "replaced": replaced}
+    if plan is not None:
+        data["plan"] = dict(plan)
+    if call_id is not None:
+        data["call_id"] = call_id
     try:
-        _append(engagement, name, {"op": "added", "source": name, "key_id": key_id, "replaced": replaced}, then=still_ours)
+        _append(engagement, name, data, then=still_ours)
     except BaseException:
         # A token the chain does not name is never used, so it is not left in the store; a file that is no longer this
         # add's is someone else's to keep or remove.
@@ -389,9 +512,11 @@ def ready(engagement: str, verified_scope: dict[str, Any], table_row: object, se
     return name, live
 
 
-def _check_age(engagement: str, name: str, live: str, entries: list[dict[str, Any]], now: datetime) -> None:
+def _check_age(engagement: str, name: str, live: str, entries: list[dict[str, Any]], now: datetime,
+               again: str = f"add a new one with {ADD}") -> None:
     """Refuse key `live` of slot `name` when `entries` give no time it was added, `now` has no time zone or is before
-    that time, or its age at `now` is MAX_AGE_SECONDS or more. ready asks this at the open and _take at the spend."""
+    that time, or its age at `now` is MAX_AGE_SECONDS or more. ready and obtained_ready ask this at the open and _take
+    at the spend; `again` ends the age's refusal, the token table's ADD or an obtain slot's OBTAIN_AGAIN."""
     added = key_added_at(entries, name, live)
     if added is None:
         raise ToolKeyError(f"the audit chain gives no time key {live} of slot {name} in engagement {engagement} was added, "
@@ -406,7 +531,7 @@ def _check_age(engagement: str, name: str, live: str, entries: list[dict[str, An
     if age >= timedelta(seconds=MAX_AGE_SECONDS):
         raise ToolKeyError(f"key {live} of slot {name} in engagement {engagement} was added {int(age.total_seconds())} "
                            f"seconds ago, and a token is used for at most {MAX_AGE_SECONDS} seconds, so it is not used; "
-                           f"add a new one with {ADD}")
+                           f"{again}")
 
 
 def open_for_call(engagement: str, verified_scope: dict[str, Any], table_row: object, server: object,
@@ -419,6 +544,66 @@ def open_for_call(engagement: str, verified_scope: dict[str, Any], table_row: ob
     records.open_tool_key, raises audit.LockTimeout.
     """
     name, live = ready(engagement, verified_scope, table_row, server, now)
+    return _open(engagement, name, live)
+
+
+def _confirm_profile(engagement: str, profile_name: object, what: str) -> None:
+    """Refuse every profile name but CONFIRM_PROFILE, compared as an exact str and never repeated; `what` ends the words."""
+    if type(profile_name) is not str or profile_name != CONFIRM_PROFILE:
+        raise ToolKeyError(f"engagement {engagement}: the call's profile is not {CONFIRM_PROFILE}, the one profile an "
+                           f"obtained value opens for, so {what}")
+
+
+def obtained_ready(engagement: str, verified_scope: dict[str, Any], profile_name: object, label: object,
+                   now: datetime) -> tuple[str, str]:
+    """The slot name and the live key id of the obtain slot of `label`, when its value would open for one call of the
+    confirm profile at the time `now`. Nothing is opened and nothing is written.
+
+    Refused: a profile name that is not exactly CONFIRM_PROFILE; an engagement the verified scope does not name; a label
+    obtain_slot refuses or the signed scope's obtain block names in no one secrets entry; a slot the chain names no live
+    key for, or whose file holds another key id or none; and what _check_age refuses. A chain whose lock stays held past
+    the wait raises audit.LockTimeout. The run loop asks this before the gate, open_obtained asks it again at the open,
+    and spend_obtained checks the file, the chain and the age once more inside the call's commit.
+    """
+    what = "no value opens for it"
+    _confirm_profile(engagement, profile_name, what)
+    _check_scope(engagement, verified_scope)
+    name = _obtain_name(engagement, label, verified_scope, what)
+    entries = _chain(engagement)
+    live = live_keys(entries).get(name)
+    filed = _file_id(engagement, name)
+    if live is None and filed is None:
+        raise ToolKeyError(f"engagement {engagement} keeps no value in slot {name}: no second tier call sealed one for "
+                           "this label, or it was spent")
+    if live is None:
+        raise ToolKeyError(f"engagement {engagement} slot {name} holds key file {filed}, and no tool_key entry in the "
+                           "audit chain names it, so it is never used")
+    if filed is None:
+        raise ToolKeyError(f"the audit chain names key {live} for slot {name} of engagement {engagement}, and no key file "
+                           f"holds it; {OBTAIN_AGAIN}")
+    if filed != live:
+        raise ToolKeyError(f"the audit chain names key {live} for slot {name} of engagement {engagement}, and its key file "
+                           f"holds key {filed}, so it is not used")
+    _check_age(engagement, name, live, entries, now, OBTAIN_AGAIN)
+    return name, live
+
+
+def open_obtained(engagement: str, verified_scope: dict[str, Any], profile_name: object, label: object,
+                  now: datetime) -> broker.Credential:
+    """The value of the obtain slot of `label`, opened for one call of the confirm profile at the time `now`,
+    the pair of open_for_call for the one profile outside the token table.
+
+    Refused before the value is opened for what obtained_ready refuses, in its words. The opened value's key id must be
+    the chain's too. It is returned in a broker.Credential the caller zeroes, and zeroed here on every other path. A
+    chain whose lock stays held past the wait raises audit.LockTimeout, as open_for_call's does.
+    """
+    name, live = obtained_ready(engagement, verified_scope, profile_name, label, now)
+    return _open(engagement, name, live)
+
+
+def _open(engagement: str, name: str, live: str) -> broker.Credential:
+    """The slot `name`'s key, opened once `ready` or obtained_ready passed it as `live`, in a broker.Credential the
+    caller zeroes; zeroed here on every other path (open_for_call, open_obtained)."""
     try:
         key_id, key = records.open_tool_key(engagement, name)
     except records.ChainUnread as exc:
@@ -446,18 +631,23 @@ def open_for_call(engagement: str, verified_scope: dict[str, Any], table_row: ob
             key[:] = bytes(len(key))
 
 
-def _spend_name(engagement: str, slot_name: object, key_id: object) -> tuple[str, str]:
+def _spend_name(engagement: str, slot_name: object, key_id: object, obtained: bool = False) -> tuple[str, str]:
     """The slot name and key id a spend was given, refused without being repeated when the slot is no slot of the token
-    table or the key id is not 16 lower-case hexadecimal digits."""
-    if not is_slot(slot_name) or not isinstance(slot_name, str):
+    table (an obtain slot when `obtained`, for spend_obtained) or the key id is not 16 lower-case hexadecimal digits."""
+    if obtained and not is_obtain_slot(slot_name):
+        raise ToolKeyError(f"engagement {engagement}: the slot given is no obtain slot, so nothing is spent")
+    if not obtained and not is_slot(slot_name):
         raise ToolKeyError(f"engagement {engagement}: the slot given is no slot of the token table, so nothing is spent")
+    if not isinstance(slot_name, str):
+        raise ToolKeyError(f"engagement {engagement}: the slot given is no slot name, so nothing is spent")
     if not isinstance(key_id, str) or not records.KEY_ID.fullmatch(key_id):
         raise ToolKeyError(f"engagement {engagement} slot {slot_name}: the key id given is not 16 lower-case hexadecimal "
                            "digits, so nothing is spent")
     return slot_name, key_id
 
 
-def _take(engagement: str, name: str, key_id: str, now: datetime, entries: list[dict[str, Any]]) -> None:
+def _take(engagement: str, name: str, key_id: str, now: datetime, entries: list[dict[str, Any]],
+          again: str = f"add a new one with {ADD}") -> None:
     """The checks of the token's single use, run under the chain's write lock with its verified `entries`: the slot's
     file must hold `key_id`, the chain's last entry for the slot must name it live, and its age at `now` must be under
     MAX_AGE_SECONDS (_check_age). Nothing is removed here, and a refusal here removes nothing: the caller writes the
@@ -465,7 +655,8 @@ def _take(engagement: str, name: str, key_id: str, now: datetime, entries: list[
     the file is unlinked there leaves the file gone, which unlink_spent reads again and counts as removed, so that
     spend completes rather than refusing. An unlink that did not go through refuses for the lockless callers
     spend() and remove(), in words that say the file opens for no call; a call's commit cannot refuse there, since its
-    start entry is already written, so it records the reason on the call (run.unlink_spent, token_file_stayed)."""
+    start entry is already written, so it records the reason on the call (run.unlink_spent, token_file_stayed).
+    `again` ends the age's refusal (_check_age)."""
     filed = _file_id(engagement, name)
     if filed is None:
         raise ToolKeyError(f"engagement {engagement} slot {name} keeps no token: it was spent or removed, so this call "
@@ -476,7 +667,7 @@ def _take(engagement: str, name: str, key_id: str, now: datetime, entries: list[
     if live_keys(entries).get(name) != key_id:
         raise ToolKeyError(f"the audit chain does not name key {key_id} as the live token of slot {name} of "
                            f"engagement {engagement}, so nothing is spent")
-    _check_age(engagement, name, key_id, entries, now)
+    _check_age(engagement, name, key_id, entries, now, again)
 
 
 def unlink_spent(engagement: str, name: str, key_id: str) -> str | None:
@@ -532,6 +723,23 @@ def spend_at_commit(engagement: str, slot_name: object, key_id: object, now: dat
     """
     name, key = _spend_name(engagement, slot_name, key_id)
     _take(engagement, name, key, now, entries)
+    return {"op": "removed", "source": name, "key_id": key}
+
+
+def spend_obtained(engagement: str, profile_name: object, slot_name: object, key_id: object, now: datetime,
+                   entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Spend an obtain slot's value inside the check of a confirm call's commit, as spend_at_commit spends a token, and
+    return the data of the removed entry the commit writes ahead of its start entry.
+
+    The pair of spend_at_commit for the one profile outside the token table: a profile name that is not exactly
+    CONFIRM_PROFILE and a slot name that is no obtain slot, a token slot among them, are refused without being
+    repeated, and spend_at_commit and spend refuse an obtain slot (is_slot), so neither spend takes the other's slot.
+    The checks are then _take's, with the obtain slot's words for the age, and nothing is removed here: the caller
+    removes the file with unlink_spent once the removed entry and its start are written.
+    """
+    _confirm_profile(engagement, profile_name, "nothing is spent")
+    name, key = _spend_name(engagement, slot_name, key_id, obtained=True)
+    _take(engagement, name, key, now, entries, OBTAIN_AGAIN)
     return {"op": "removed", "source": name, "key_id": key}
 
 

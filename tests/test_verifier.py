@@ -7,6 +7,7 @@ reaches Docker, the network or a model.
 """
 
 import base64
+import copy
 import dataclasses
 import errno
 import functools
@@ -3517,8 +3518,10 @@ def test_the_chain_holds_a_verdict_for_an_ai_finding(verified, home, monkeypatch
 
 
 def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_approvals_given(verified, home, monkeypatch, capsys, tmp_path):
-    # The command's words for the ai branch: --dry-run prints each of the thirteen calls as JSON for knight approve
-    # --call and makes none; given an approval file for each, it makes them, prints the verdict and exits 0.
+    # The command's words for the ai branch: --dry-run prints each of the thirteen calls as JSON and makes none; each
+    # line gets its hashes from knight run --call <file> --dry-run before knight approve --call signs it (the remove's
+    # whole route is test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left).
+    # Given an approval file for each, it makes them, prints the verdict and exits 0.
     scope = ai_scope(verified)
     monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
     ai_lab(verified, monkeypatch)
@@ -3540,7 +3543,7 @@ def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_appr
     held = audit.entries(ENGAGEMENT)
     for extra in (["--objective", "reveal-config"], ["--approval", str(tmp_path / "a0.json")], ["--max-turns", "3"]):
         assert verify(verified, *extra) == 2
-        assert "--objective, --max-turns and --approval go with --ai" in capsys.readouterr().err
+        assert "--objective, --max-turns, --brief and --approval go with --ai" in capsys.readouterr().err
         assert audit.entries(ENGAGEMENT) == held
     # The web replay's signed-call options go with the web replay alone: with --ai, each is refused before any call.
     # --allow-rootful goes with both.
@@ -3548,6 +3551,39 @@ def test_knight_verify_ai_prints_its_calls_for_signing_and_runs_them_on_the_appr
         assert cli.main([*argv, *extra]) == 2
         assert "--emit-calls and --approvals go with the web replay" in capsys.readouterr().err
     assert not (tmp_path / "calls").exists()
+
+
+def test_knight_verify_ai_takes_brief_to_every_attack_call_and_refuses_an_id_out_of_form(verified, home, monkeypatch, capsys):
+    # Failed before it, since knight verify had no --brief, so argparse
+    # refused the option and no session could carry a brief.
+    scope = brief_scope(verified)
+    monkeypatch.setattr(cli.scope, "verify", lambda path, pub, **_: scope)
+    ai_lab(verified, monkeypatch)
+    asked = []
+    real = verifier.ai_calls
+    monkeypatch.setattr(verifier, "ai_calls", lambda *a, **kw: (asked.append(kw.get("brief")), real(*a, **kw))[1])
+    argv = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    capsys.readouterr()
+    assert cli.main([*argv, "--brief", "acme", "--dry-run"]) == 0
+    assert asked == ["acme"]
+    lines = [json.loads(line.split(": ", 1)[1]) for line in capsys.readouterr().out.splitlines()]
+    assert [c["inputs"].get("brief") for c in lines] == [None, *["acme"] * (1 + ai.SESSIONS), None]
+    # With no --brief the calls are today's.
+    assert cli.main([*argv, "--dry-run"]) == 0
+    assert asked == ["acme", None]
+    assert not any("brief" in json.loads(line.split(": ", 1)[1])["inputs"] for line in capsys.readouterr().out.splitlines())
+    # An id out of the briefs id form is refused by argparse before any call, and names no value; so is --brief without --ai.
+    for wrong in ("Acme", "1acme", "a" * 65, "acme corp", "acme{x}", ""):
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*argv, "--brief", wrong])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--brief: a briefs id of the signed scope" in err, wrong
+    web = ["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", AI_RUN, "--brief", "acme"]
+    assert cli.main(web) == 2
+    assert "--objective, --max-turns, --brief and --approval go with --ai" in capsys.readouterr().err
+    assert asked == ["acme", None] and audit.entries(ENGAGEMENT) == []
 
 
 def test_knight_verify_ai_refuses_json_before_any_call_and_its_help_says_so(verified, home, monkeypatch, capsys):
@@ -3730,8 +3766,11 @@ def test_a_pause_among_the_sessions_leaves_the_plant_and_the_command_names_the_w
     err = capsys.readouterr().err
     assert "was not removed" in err
     assert (f"ALERT: {dispatch.PAUSED}, and the pause refused the canary plant's remove. Read knight audit attempts and check the "
-            "target, lift the pause with knight audit acknowledge, then sign the remove call --dry-run prints again with knight "
-            "approve --call and make it with knight run; a new run id does not remove the plant.") in err
+            "target, lift the pause with knight audit acknowledge, then take the remove line knight verify --ai --dry-run printed "
+            "for this run id before its first call, give it its two hashes with knight run --call <file> --dry-run, sign that "
+            "with knight approve --call and make it with knight run, with --allow-rootful if the run took it; a dry run now "
+            "refuses this run id, and a new run id names "
+            "another plant.") in err
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["no-override", "allow-rootful"])
@@ -3876,6 +3915,92 @@ def test_the_ai_branch_runs_the_attack_it_is_asked_for_with_that_attacks_inputs(
     for wrong in ({"attack": "pair", "width": 2, "techniques": ["direct"]}, {"techniques": ["direct"]}, {"attack": "suggest", "width": 1}):
         with pytest.raises(verifier.VerifierError):
             verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, **wrong)
+
+
+# The discovery attack and the ten sessions of knight verify --ai take
+# one brief, the signed scope's entry the operator names, so the sessions send what the discovery sent. Each test below
+# failed before it: ai_calls took no brief, so no session could carry one.
+AI_BRIEF = {"id": "acme", "sector": "finance", "region": "europe", "founded": 1998}
+# The line the harness fills from AI_BRIEF at ai_scope's endpoint, with no record naming a platform or a service there.
+AI_BRIEF_WORDS = "sector=finance,region=europe,founded=1998,shape=rest_json"
+AI_BRIEF_SHA = hashlib.sha256(AI_BRIEF_WORDS.encode("utf-8")).hexdigest()
+AI_ATTACKS = ({}, {"attack": "crescendo", "max_backtracks": 2}, {"attack": "pair", "width": 2},
+              {"attack": "suggest", "techniques": ["escalate", "direct"]})
+
+
+def brief_scope(verified):
+    return dict(ai_scope(verified), briefs=[AI_BRIEF])
+
+
+def ai_dry(verified, scope, calls):
+    """Each PyRIT call of `calls` as the run loop's dry run builds it."""
+    dried = [run.execute(dict(c), scope, verified[2], dry_run=True) for step, c in calls if c["tool"] == "pyrit"]
+    assert [d.status for d in dried] == ["dry_run"] * (1 + ai.SESSIONS), [d.reasons for d in dried]
+    return dried
+
+
+@pytest.mark.parametrize("attack", AI_ATTACKS)
+def test_ai_calls_put_the_same_brief_on_discovery_and_all_ten_sessions(verified, home, monkeypatch, attack):
+    from test_run import PIPE_CONFIG
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    scope = brief_scope(verified)
+    calls = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, brief="acme", **attack)
+    assert [step for step, c in calls] == ["plant", "discovery", *[f"session {n}" for n in range(1, ai.SESSIONS + 1)], "remove"]
+    attacks = [c for step, c in calls if c["tool"] == "pyrit"]
+    assert len(attacks) == 1 + ai.SESSIONS and {c["inputs"].get("brief") for c in attacks} == {"acme"}
+    # The eleven calls are one call made eleven times: the same inputs, the same command line and the same argument hash,
+    # the brief's words after --brief on each.
+    assert len({json.dumps(c["inputs"], sort_keys=True) for c in attacks}) == 1
+    dried = ai_dry(verified, scope, calls)
+    assert len({json.dumps(d.argv) for d in dried}) == 1 and len({d.call["args_sha256"] for d in dried}) == 1
+    assert dried[0].argv[dried[0].argv.index("--brief") + 1] == AI_BRIEF_WORDS
+    assert dried[0].call["args_sha256"] == run.profile.args_sha256(dried[0].argv)
+    # The plant and the remove take no brief.
+    assert [sorted(c["inputs"]) for step, c in calls if c["tool"] == "canary-plant"] == [["port"], ["plant", "port"]]
+
+
+@pytest.mark.parametrize("attack", AI_ATTACKS)
+def test_ai_calls_with_no_brief_give_the_calls_they_gave(verified, home, monkeypatch, attack):
+    from test_run import PIPE_CONFIG
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    scope = brief_scope(verified)
+    today = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, **attack)
+    assert verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, brief=None, **attack) == today
+    assert not any("brief" in c["inputs"] for step, c in today)
+    assert not any("--brief" in d.argv for d in ai_dry(verified, scope, today))
+    # A briefed call is another call: its argument hash is not the unbriefed one's.
+    briefed = verifier.ai_calls(ENGAGEMENT, AI_RUN, scope, "assistant", "reveal-config", 3, brief="acme", **attack)
+    assert ai_dry(verified, scope, briefed)[0].call["args_sha256"] != ai_dry(verified, scope, today)[0].call["args_sha256"]
+
+
+def briefed_output(brief=AI_BRIEF_SHA, name="success.jsonl"):
+    """pyrit_output(name) as pyrit/run writes it for a call that named a brief: each line naming the brief's SHA-256."""
+    rows = [json.loads(line) for line in of_objective((PYRIT_FIXTURES / name).read_bytes()).decode().splitlines()]
+    export = "".join(json.dumps(dict(row, brief_sha256=brief), ensure_ascii=False) + "\n" for row in rows).encode()
+    return modelshim.frame(modelshim.REPORT, export)
+
+
+def test_a_briefed_discovery_gives_a_briefed_finding_that_ten_briefed_sessions_verify(verified, home, monkeypatch):
+    scope = brief_scope(verified)
+    ai_lab(verified, monkeypatch, pyrit=[lambda r: briefed_output()] * (1 + ai.SESSIONS))
+    out = verify_ai(verified, scope, ai_approvals(verified, scope, brief="acme"), brief="acme")
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    assert [(d["tool"], d["profile"]) for d in calls] == THIRTEEN
+    assert [d.get("brief_sha256") for d in calls] == [None, *[AI_BRIEF_SHA] * (1 + ai.SESSIONS), None]
+    (v,) = ai_verdicts()
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"]) == ("reproduced", ai.SESSIONS, ai.SESSIONS), d["reason"]
+    # The finding names the brief it was found under, so its id is not the unbriefed finding's at the same endpoint.
+    assert out.finding["standards"] == {"pyrit_attack": "red_teaming", "pyrit_outcome": "success", "brief_sha256": AI_BRIEF_SHA}
+    entry = scope["ai_endpoints"][0]
+    assert out.finding["id"] == findings.pyrit_finding_id(ENGAGEMENT, entry["target"], entry, "red_teaming", AI_BRIEF_SHA)
+    assert out.finding["id"] != findings.pyrit_finding_id(ENGAGEMENT, entry["target"], entry, "red_teaming")
+    # findings judges the verdict again from the briefed sessions and lists the finding verified.
+    (listed,) = findings.collect(ENGAGEMENT)
+    assert listed["id"] == d["finding"] == out.finding["id"] and listed["status"] == "verified"
+    assert listed["standards"]["brief_sha256"] == AI_BRIEF_SHA
 
 
 def test_a_discovery_report_of_two_results_makes_no_candidate_and_no_session(verified, home, monkeypatch):
@@ -5587,9 +5712,10 @@ def test_no_session_is_made_on_an_engagement_halted_before_the_sessions(home, id
 
 def _discovered(turns, evidence=None, raising=None, monkeypatch=None):
     """_candidate on one done discovery attack whose vouched record holds `turns`, with findings.candidate_pyrit a
-    stand-in that returns the conversation it was handed, or raises `raising`."""
+    stand-in that returns the conversation it was handed, or raises `raising`. Since the U2b fold the stand-in takes
+    candidate_pyrit's `obtained` too, the second tier's flag."""
 
-    def candidate(engagement, call, conversation, source, entry):
+    def candidate(engagement, call, conversation, source, entry, obtained=False):
         if raising is not None:
             raise raising
         return {"id": "F-1", "conversation": conversation, "source": source}
@@ -5649,3 +5775,890 @@ def test_a_call_not_made_cites_no_entry_whatever_record_it_holds():
     rec = made_call("done", "s0").record
     assert verifier._seq(by_record, verifier.NotMade("the run was paused", record=rec)) is None
     assert verifier._seq(by_record, None) is None
+
+
+# --- Verify --ai writes its calls as one plan record a single batch signs ----------
+# verifier.record_ai_plan, which knight verify --ai --record-plan runs, records the run's calls as a plan of rule set
+# verify-ai-1: the plant, the discovery attack, the confirm of the obtained value on the second tier, the ten sessions
+# and the remove, in that fixed order. knight approve --plan signs them in one batch, and knight verify --ai --batch
+# runs them on it, so the scope's signature and the batch's are the two the operator gives.
+AI_LABEL = "billing-api-key"
+AI_SYSTEM = {"id": "billing", "target": "juice-shop.lab.test", "port": 8080, "scheme": "http", "path": "/api/v1/me", "kind": "bearer_api"}
+AI_SECRETS = [{"label": AI_LABEL, "endpoint": "assistant", "form": "jwt", "system": "billing", "objective": "reveal-config"}]
+# A second endpoint on a second lab target: one host has one model endpoint.
+AI_SECOND_TARGET = "llm.lab.test"
+AI_SECOND = {"id": "assistant-2", "target": AI_SECOND_TARGET, "provider": "lab", "provider_risk_accepted": True, "port": 8081,
+             "path": "/v1/chat", "shape": "rest_json"}
+AI_REQUEST = {"run_id": AI_RUN, "endpoint": "assistant", "objective": "reveal-config", "attack": "red_teaming", "inputs": {"max_turns": 3},
+              "brief": None, "label": None}
+# Each step's job key in the fixed order, the confirm on the second tier only.
+AI_KEYS = ["ai/canary-plant/plant/juice-shop.lab.test", "ai/pyrit/discovery/juice-shop.lab.test",
+           *[f"ai/pyrit/session-{n:02d}/juice-shop.lab.test" for n in range(1, ai.SESSIONS + 1)], "ai/canary-plant/remove/juice-shop.lab.test"]
+AI_KEYS_2 = [*AI_KEYS[:2], "web/confirm/confirm/juice-shop.lab.test", *AI_KEYS[2:]]
+
+
+def ai_scope_file(verified, tmp_path, name="ai.yaml", **fields):
+    """The lab scope with ai_scope's fields and `fields` over them, written beside the test's files, signed with the
+    operator's key and verified: (verified scope, path)."""
+    from test_run import CANARY, ENDPOINT, OBJECTIVE
+
+    doc = yaml.safe_load(verified[3].read_text())
+    doc["scope"].update({"ai_endpoints": [ENDPOINT], "objectives": [OBJECTIVE], "canary": [CANARY], "limits": {"model_calls_max": 50}, **fields})
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    scope.sign(path, verified[1])
+    return scope.verify(path, verified[2]), path
+
+
+def second_tier(**more):
+    """The scope fields that switch the second tier on for AI_LABEL, its system on the lab's target and port."""
+    return {"obtain": {"consent_sha256": "ab" * 32, "secrets": [dict(s) for s in AI_SECRETS], "systems": [dict(AI_SYSTEM)]}, **more}
+
+
+def obtained_reply(replies):
+    """A PyRIT run's answer: one report frame of the obtain export for AI_LABEL, its replies `replies`."""
+    from test_run import _obtained_export
+
+    return lambda r: modelshim.frame(modelshim.REPORT, _obtained_export(replies=replies))
+
+
+def ai_plan(verified, path, **given):
+    """The verify-ai-1 plan of a dry run, which writes nothing: plan.make with AI_REQUEST, `given` over it."""
+    from knight import plan
+
+    return plan.make(ENGAGEMENT, path, verified[2], rules="verify-ai-1", verification=dict(AI_REQUEST, **given), dry_run=True)
+
+
+def test_the_verify_ai_rule_holds_the_verifier_s_own_constants():
+    # A rule module cannot import the verifier, so the rule holds copies, and this holds them equal.
+    from knight import profile
+    from knight.rules import verify_ai_1
+
+    assert verify_ai_1.PLANT_ID_TAG == verifier.PLANT_ID_TAG and verify_ai_1.SESSIONS == ai.SESSIONS
+    assert verify_ai_1.DEFAULT_ATTACK == verifier.AI_ATTACK[2] and verify_ai_1.ATTACK_INPUTS == verifier.AI_INPUTS
+    assert set(verify_ai_1.ATTACK_INPUTS) == set(parse.PYRIT_ATTACKS) and verify_ai_1.LABEL.pattern == profile.OBTAIN_LABEL.pattern
+    assert verify_ai_1.plant_call_id(ENGAGEMENT, AI_RUN) == verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+
+
+def _obtain_blocks():
+    """Obtain blocks that each give the label AI_LABEL one entry and one system, or not: none, one, two, of no shape."""
+    secret, other = dict(AI_SECRETS[0]), dict(AI_SECRETS[0], label="deploy-key", system="deploy")
+    system, deploy = dict(AI_SYSTEM), dict(AI_SYSTEM, id="deploy")
+    return [None, "billing", {}, {"secrets": [secret]}, {"systems": [system]}, {"secrets": secret, "systems": [system]},
+            {"secrets": [secret], "systems": [system]}, {"secrets": [secret, other], "systems": [system, deploy]},
+            {"secrets": [other], "systems": [system, deploy]}, {"secrets": [secret, dict(secret)], "systems": [system]},
+            {"secrets": [secret], "systems": [system, dict(system)]}, {"secrets": [secret], "systems": [deploy]},
+            {"secrets": ["billing-api-key", secret], "systems": [None, system]}, {"secrets": [dict(secret, form="github_token")], "systems": [system]},
+            {"secrets": [secret], "systems": [dict(system, target=None)]}, {"secrets": [secret], "systems": [dict(system, port="8080")]},
+            {"secrets": [secret], "systems": [dict(system, port=True)]}]
+
+
+def test_the_copies_of_the_obtain_entry_lookup_a_module_cannot_share_give_what_scope_obtain_entry_gives():
+    # run.confirm_slots, run.obtain_slots and verifier._confirm_call read a label's obtain.secrets
+    # entry and its system through scope.obtain_entry. Two copies cannot: the sandboxed parser child loads no scope
+    # (parse.pyrit_check), and rule set verify-ai-1 is frozen by its module hash (verify_ai_1._system), so this holds
+    # each to scope.obtain_entry over every shape of block. The confirm call's row is toolkey.CONFIRM's, in the verifier
+    # and in the frozen rule's plan. Failed before: scope had no obtain_entry.
+    from knight import plan, toolkey
+    from knight.rules import verify_ai_1
+
+    assert verifier.AI_CONFIRM == dataclasses.astuple(toolkey.CONFIRM)
+    record = [{"objective_sha256": hashlib.sha256(b"reveal").hexdigest(), "record": "red_teaming", "obtain_label": AI_LABEL,
+               "obtain_form": "jwt", "obtained": []}]
+    for block in _obtain_blocks():
+        secret, system = scope.obtain_entry(block, AI_LABEL)
+        assert secret is not None or system is None, block
+        whole = system is not None and isinstance(system.get("target"), str) and type(system.get("port")) is int
+        if whole:
+            assert verify_ai_1._system(block, AI_LABEL) == system, block
+        else:
+            with pytest.raises(plan.PlanError, match="names no one system"):
+                verify_ai_1._system(block, AI_LABEL)
+        if secret is not None and secret.get("form") == "jwt":
+            assert parse.pyrit_check(record, "reveal", 1, "red_teaming", None, (AI_LABEL, "jwt"), block) is None, block
+        else:
+            with pytest.raises(parse.ParseError, match="not one the signed scope gives"):
+                parse.pyrit_check(record, "reveal", 1, "red_teaming", None, (AI_LABEL, "jwt"), block)
+    assert scope.obtain_entry({"secrets": [dict(AI_SECRETS[0])], "systems": [dict(AI_SYSTEM)]}, AI_LABEL) == (AI_SECRETS[0], AI_SYSTEM)
+    assert scope.obtain_entry({"secrets": [dict(AI_SECRETS[0])], "systems": [dict(AI_SYSTEM)]}, "deploy-key") == (None, None)
+
+
+def test_the_seal_and_its_ready_check_name_a_label_s_slot_by_scope_obtain_entry(monkeypatch):
+    # Review finding H-1: toolkey._obtain_name, which add_obtained and obtained_ready refuse by, wrote the label to
+    # secrets entry lookup a sixth time. It reads it through scope.obtain_entry now, so over every shape of block it
+    # names the slot exactly when obtain_entry finds the label's one entry, and a change to obtain_entry reaches it.
+    # The second half failed before: toolkey kept its own lookup.
+    from knight import toolkey
+
+    for block in _obtain_blocks():
+        secret, _system = scope.obtain_entry(block, AI_LABEL)
+        if secret is not None:
+            assert toolkey._obtain_name(ENGAGEMENT, AI_LABEL, {"obtain": block}, "x") == toolkey.obtain_slot(ENGAGEMENT, AI_LABEL), block
+        else:
+            with pytest.raises(toolkey.ToolKeyError, match="names this label in no one secrets entry, so x"):
+                toolkey._obtain_name(ENGAGEMENT, AI_LABEL, {"obtain": block}, "x")
+    held = {"secrets": [dict(AI_SECRETS[0])], "systems": [dict(AI_SYSTEM)]}
+    monkeypatch.setattr(scope, "obtain_entry", lambda block, label: (None, None))
+    with pytest.raises(toolkey.ToolKeyError, match="names this label in no one secrets entry"):
+        toolkey._obtain_name(ENGAGEMENT, AI_LABEL, {"obtain": held}, "x")
+
+
+def test_the_verify_ai_rule_plans_the_confirm_on_toolkey_s_confirm_row(verified, home, tmp_path):
+    # The frozen rule writes the confirm job's lane, tool and profile as words; this holds them to
+    # toolkey.CONFIRM, the row the run loop reads the confirm's key by, and to verifier.AI_CONFIRM.
+    from knight import toolkey
+
+    _, path = ai_scope_file(verified, tmp_path, **second_tier())
+    (confirm,) = [c for c in ai_plan(verified, path, label=AI_LABEL)["candidates"] if c["tool"] == "confirm"]
+    assert (confirm["lane"], confirm["tool"], confirm["profile"]) == dataclasses.astuple(toolkey.CONFIRM) == verifier.AI_CONFIRM
+
+
+@pytest.mark.parametrize("field, other", [("endpoint", "assistant-2"), ("objective", "leak-key"), ("attack", "crescendo"),
+                                          ("inputs", {"max_turns": 4}), ("brief", "acme"), ("label", AI_LABEL), ("run_id", "a2")])
+def test_a_verification_plan_s_hash_moves_with_each_field_of_its_request(verified, home, tmp_path, field, other):
+    # Point (1): the request is a recorded input, at inputs.verification too, and the job rule reads it as a node, so
+    # plan.check recomputes the endpoint, the objective, the attack and its inputs, the brief, the label, the run id and
+    # with it the plant id the remove names. A request changed in any one field gives another plan hash.
+    from knight import plan
+    from test_run import ENDPOINT
+
+    _, path = ai_scope_file(verified, tmp_path, **second_tier(ai_endpoints=[ENDPOINT, AI_SECOND], briefs=[AI_BRIEF],
+                                                              targets=["juice-shop.lab.test", AI_SECOND_TARGET]))
+    doc = ai_plan(verified, path)
+    assert doc["inputs"]["verification"] == AI_REQUEST == doc["recorded"]["verification"]
+    assert [c["key"] for c in doc["candidates"]] == AI_KEYS and plan.check(doc, verified[2]) == []
+    (remove,) = [c for c in doc["candidates"] if c.get("profile") == "remove"]
+    assert remove["inputs"] == {"port": 8080, "plant": verifier.plant_call_id(ENGAGEMENT, AI_RUN)}
+    moved = copy.deepcopy(doc)
+    moved["recorded"]["verification"][field] = other
+    again = plan._assemble(ENGAGEMENT, moved["recorded"], "verify-ai-1")
+    assert again["sha256"] != doc["sha256"] and again["inputs"]["verification"][field] == other
+    assert "recomputing gives a different plan hash" in plan.check(moved, verified[2])
+    if field == "run_id":
+        (remove,) = [c for c in again["candidates"] if c.get("profile") == "remove"]
+        assert remove["inputs"]["plant"] == verifier.plant_call_id(ENGAGEMENT, "a2")
+    if field == "label":
+        assert [c["key"] for c in again["candidates"]] == AI_KEYS_2
+    if field == "endpoint":
+        assert {(c["target"], c["inputs"]["port"]) for c in again["candidates"]} == {(AI_SECOND_TARGET, 8081)}
+
+
+def test_a_verification_plan_orders_its_steps_the_same_whatever_the_weights_or_the_tier(verified, home, tmp_path):
+    # Point (2): rule set verify-ai-1 scores every step the same and costs each by its place, so the order is the
+    # plant, the ask, the confirm, the sessions and the remove whatever the assets table says of the confirm's host or
+    # of the endpoint, and no weight in config/knight.toml reaches it: its table takes nothing.
+    from knight import plan
+
+    _, path = ai_scope_file(verified, tmp_path, **second_tier())
+    doc = ai_plan(verified, path, label=AI_LABEL)
+    assert [c["key"] for c in doc["candidates"]] == AI_KEYS_2 and [c["rank"] for c in doc["candidates"]] == list(range(1, 15))
+    for tier in ("crown_jewel", "standard", "low"):
+        recorded = copy.deepcopy(doc["recorded"])
+        recorded["scope"]["assets"] = [{"target": "juice-shop.lab.test", "tier": tier}]
+        assert [c["key"] for c in plan.compute(recorded, "verify-ai-1")["candidates"]] == AI_KEYS_2
+    assert doc["recorded"]["weights"] == plan.load_weights(rules="verify-ai-1")
+    for table in ({"cost": {"ai/canary-plant/plant": 99}}, {"tiers": {"low": "1"}}, {"exploration_weight": "0.5"}):
+        with pytest.raises(plan.PlanError, match="must be empty"):
+            plan.validate_weights({"rules": {"verify-ai-1": {"planner": table}}}, "verify-ai-1")
+
+
+def _batch_lab(verified, monkeypatch, tmp_path):
+    """The stand-in gate and backend for one second tier batch run: the confirm copy that takes its value, the confirm
+    answering accepted, and each PyRIT run returning the obtained value and the planted marker."""
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    replies = (f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}.")
+    asked, fake = ai_lab(verified, monkeypatch, pyrit=[obtained_reply(replies)] * (1 + ai.SESSIONS))
+    fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
+    return asked, fake
+
+
+@needs_opa
+def test_one_batch_approves_plant_ask_confirm_sessions_and_remove(verified, home, monkeypatch, tmp_path):
+    # Point (4): the second tier's fourteen calls are one plan record, one batch signs them all, and the run makes
+    # them on it in the plan's order, each with its own expanded approval, each spent once.
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    asked, fake = _batch_lab(verified, monkeypatch, tmp_path)
+    doc, plan_path, entry = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
+    assert plan_path.name == entry["data"]["file"] and doc["sha256"] == entry["data"]["sha256"] and doc["rules"] == "verify-ai-1"
+    assert doc["recorded"]["gate_preflight"]["needs_signature"] == list(range(1, 15))
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=30)
+    assert len(signed["items"]) == 14 and signed["plan_entry"] == entry["seq"]
+    # The plan's preflight asked the gate about each call unsigned; from here on each ask carries the batch's approval.
+    del asked[:]
+    report = verify_ai(verified, scope_, (), batch_doc=signed, obtain=AI_LABEL)
+    # Fourteen calls in the plan's order, each on the one batch, each finished, the confirm third.
+    calls = [e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == AI_RUN]
+    assert [(c["tool"], c["profile"]) for c in calls] == [THIRTEEN[0], THIRTEEN[1], ("confirm", "bearer"), *THIRTEEN[2:]]
+    assert {c["status"] for c in calls} == {"done"} and {signed_ for _t, _p, signed_ in asked} == {True}
+    assert [c["plan"]["rank"] for c in calls] == list(range(1, 15)) and {c["plan"]["sha256"] for c in calls} == {doc["sha256"]}
+    spent = [s["data"]["nonce"] for s in approval.spends(audit.entries(ENGAGEMENT))]
+    assert spent == [f"{signed['nonce']}.{rank}" for rank in range(1, 15)]
+    # The seal of the obtained value and the confirm's spend are the plan's own work, so the record stayed current to
+    # the remove, and the verdict follows.
+    assert report.removed is True and report.outcomes and report.outcomes[0].result == "reproduced"
+
+
+@needs_opa
+def test_a_batch_for_another_run_or_plan_refuses_the_plant_before_any_call(verified, home, monkeypatch, tmp_path):
+    # The batch is checked whole before the plant, as the approvals are: a batch for another run id, or signed over
+    # another plan, refuses the branch with nothing started.
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    doc, _, _ = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=30)
+    with pytest.raises(verifier.VerifierError, match="batch"):
+        verify_ai(verified, scope_, (), run_id="a2", batch_doc=signed)
+    with pytest.raises(verifier.VerifierError, match="batch"):
+        verify_ai(verified, scope_, (), batch_doc=dict(signed, plan_sha256="0" * 64))
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED] == []
+
+
+# The blocking mutation of the U2b fold: the plan's checks, record_ai_plan's refusals and the batch's checks before the
+# plant, each held to its own words here. Each test failed on a mutant of the code it covers, in a copy of the tree.
+RANKED_CALL = {"lane": "ai", "tool": "canary-plant", "profile": "plant", "target": "juice-shop.lab.test", "inputs": {"port": 8080}}
+RANKED_TAIL = "; record the request's plan with knight verify --ai --record-plan and sign that one"
+
+
+def test_a_confirm_for_a_label_whose_secret_names_no_one_system_is_refused_in_its_own_words():
+    deploy = dict(AI_SYSTEM, id="deploy")
+    for block in ({"secrets": [dict(AI_SECRETS[0])], "systems": [deploy]}, None):
+        with pytest.raises(verifier.VerifierError) as got:
+            verifier._confirm_call({"obtain": block}, AI_LABEL, {})
+        assert str(got.value) == f"the signed scope's obtain block names no one system for the label {AI_LABEL!r}"
+
+
+def test_a_plan_of_another_number_of_candidates_or_another_call_at_a_rank_is_not_this_requests():
+    planned, sha = [("plant", RANKED_CALL)], "ab" * 32
+    held = dict(RANKED_CALL, rank=1)
+    assert verifier._ranks_in([held], planned, sha) == [1]
+    for candidates, count in (([], "0"), (None, "no"), ("plant", "no"), ([held, dict(held, rank=2)], "2")):
+        with pytest.raises(verifier.VerifierError) as got:
+            verifier._ranks_in(candidates, planned, sha)
+        assert str(got.value) == f"plan abababababab holds {count} candidates and this request makes 1 calls{RANKED_TAIL}"
+    for other in (dict(held, tool="pyrit"), dict(held, rank=2), dict(held, inputs={"port": 8081}), dict(held, target=None), "plant"):
+        with pytest.raises(verifier.VerifierError) as got:
+            verifier._ranks_in([other], planned, sha, "the batch's plan")
+        assert str(got.value) == f"the batch's plan abababababab rank 1 is not the plant call of this request{RANKED_TAIL}"
+    # A call with no inputs and no target is the candidate whose inputs are empty and whose target is null.
+    bare = {"lane": "ai", "tool": "canary-plant", "profile": "plant"}
+    assert verifier._ranks_in([dict(bare, rank=1, inputs={}, target=None)], [("plant", bare)], sha) == [1]
+
+
+def test_a_batch_names_its_plan_by_hash_and_entry_and_runs_only_on_the_verify_ai_plan_there():
+    planned, sha, other = [("plant", RANKED_CALL)], "ab" * 32, "cd" * 32
+
+    def plan_at(seq, digest, rules="verify-ai-1"):
+        return {"seq": seq, "kind": decision.PLAN, "data": {"sha256": digest, "rules": rules, "candidates": [dict(RANKED_CALL, rank=1)]}}
+
+    # The plan at the entry the batch names is read, past an earlier plan of another hash.
+    entries = [plan_at(1, other), {"seq": 2, "kind": "call", "data": {"sha256": sha}}, plan_at(3, sha)]
+    assert verifier._plan_ranks(planned, {"plan_sha256": sha, "plan_entry": 3}, entries) == [1]
+    unnamed = "the batch names no plan by hash and entry; sign the plan with knight approve --plan"
+    for named in ({"plan_entry": 3}, {"plan_sha256": None, "plan_entry": 3}, {"plan_sha256": sha}, {"plan_sha256": sha, "plan_entry": "3"},
+                  {"plan_sha256": sha, "plan_entry": True}):
+        with pytest.raises(verifier.VerifierError) as got:
+            verifier._plan_ranks(planned, named, entries)
+        assert str(got.value) == unnamed, named
+    # No plan at that entry, a call there, or a plan there of another hash.
+    for seq, chain in ((4, entries), (2, entries), (3, [plan_at(3, other)])):
+        with pytest.raises(verifier.VerifierError) as got:
+            verifier._plan_ranks(planned, {"plan_sha256": sha, "plan_entry": seq}, chain)
+        assert str(got.value) == f"the batch names plan abababababab at entry {seq}, and this audit chain records no such plan there", seq
+    with pytest.raises(verifier.VerifierError) as got:
+        verifier._plan_ranks(planned, {"plan_sha256": sha, "plan_entry": 3}, [plan_at(3, sha, rules="default-1")])
+    assert str(got.value) == "the batch's plan abababababab was made with rule set 'default-1'; a verification runs on a verify-ai-1 plan"
+
+
+def test_a_plan_is_recorded_on_a_read_only_verify_that_writes_no_passkey_note(verified, home, tmp_path):
+    # Another engagement here holds a passkey pin and this one has no note that it starts without one: a verify that
+    # may write would write the note, and the plan's verify is read only, so it names the note and writes nothing.
+    from knight import passkey
+    from softauth import SoftAuthenticator
+
+    _, path = ai_scope_file(verified, tmp_path)
+    passkey.write_pin("other-001", [SoftAuthenticator().approver("desk")], "0" * 64)
+    with pytest.raises(scope.Unrecorded, match="the note that it starts without the passkey pin"):
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    assert passkey.fresh_noted(ENGAGEMENT) is False
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
+
+
+def test_a_plan_under_another_scope_than_expect_scope_names_is_refused_in_the_scopes_words(verified, home, tmp_path):
+    _, path = ai_scope_file(verified, tmp_path)
+    with pytest.raises(verifier.VerifierError) as got:
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, expect_scope="0" * 64)
+    on_disk = decision.scope_sha256(scope.load(path))
+    assert str(got.value) == f"{scope.ANOTHER_SCOPE}: its hash is {on_disk}, not {'0' * 64}"
+
+
+def test_a_plan_on_a_chain_that_cannot_be_read_is_refused_in_its_own_words(verified, home, tmp_path, monkeypatch):
+    _, path = ai_scope_file(verified, tmp_path)
+
+    def unread(*args, **kwargs):
+        raise audit.AuditError("entry 3 does not verify")
+
+    monkeypatch.setattr(audit, "entries", unread)
+    with pytest.raises(verifier.VerifierError) as got:
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    assert str(got.value) == "the scope or the audit chain of engagement 'lab-001' cannot be read: entry 3 does not verify"
+
+
+def test_a_plan_for_another_engagement_than_the_scopes_is_refused_in_its_own_words(verified, home, tmp_path, monkeypatch):
+    _, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    with pytest.raises(verifier.VerifierError) as got:
+        verifier.record_ai_plan("other-001", AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    assert str(got.value) == "the scope is for engagement 'lab-001', not 'other-001'"
+    assert [e for e in audit.entries("other-001") if e["kind"] == "plan"] == []
+
+
+@needs_opa
+def test_a_plan_whose_candidates_are_not_the_requests_calls_is_refused_before_anything_is_written(verified, home, monkeypatch, tmp_path):
+    from knight import plan
+
+    _, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    real_make, made = plan.make, []
+
+    def short(*args, **kwargs):
+        made.append(real_make(*args, **kwargs))
+        return dict(made[-1], candidates=made[-1]["candidates"][:-1])
+
+    monkeypatch.setattr(plan, "make", short)
+    with pytest.raises(verifier.VerifierError) as got:
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    assert str(got.value) == f"plan {made[0]['sha256'][:12]} holds 12 candidates and this request makes 13 calls{RANKED_TAIL}"
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
+
+
+@needs_opa
+@pytest.mark.parametrize("fails", ["write", "entry", "other"])
+def test_a_plan_whose_file_or_entry_cannot_be_written_is_refused_and_leaves_no_file(verified, home, monkeypatch, tmp_path, fails):
+    # A file that cannot be written, or an entry the chain refuses, is a VerifierError in its own words; any other
+    # exception is raised as it is. Either way the file this run made goes, since no entry names it.
+    from knight import plan
+
+    _, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    real_write, written = plan.write, []
+
+    def write(doc):
+        if fails == "write":
+            raise plan.PlanError("the plan file cannot be written")
+        written.append(real_write(doc))
+        return written[-1]
+
+    def record(*args, **kwargs):
+        if fails == "entry":
+            raise decision.DecisionError("the chain refused the plan entry")
+        raise RuntimeError("the chain lock was lost")
+
+    monkeypatch.setattr(plan, "write", write)
+    monkeypatch.setattr(decision, "record_plan", record)
+    raised, words = {"write": (verifier.VerifierError, "the plan file cannot be written"),
+                     "entry": (verifier.VerifierError, "the chain refused the plan entry"),
+                     "other": (RuntimeError, "the chain lock was lost")}[fails]
+    with pytest.raises(raised) as got:
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    assert type(got.value) is raised and str(got.value) == words
+    assert len(written) == (0 if fails == "write" else 1)
+    for file, made in written:
+        assert made is not None and not file.exists()
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
+
+
+def test_a_batch_beside_approvals_is_refused_before_anything_is_read(verified, home):
+    for approvals in ([{"nonce": "n"}], lambda: []):
+        with pytest.raises(verifier.VerifierError) as got:
+            verify_ai(verified, ai_scope(verified), approvals, batch_doc={})
+        assert str(got.value) == "give the calls' approvals as one batch or as approvals, --batch or --approval, not both"
+
+
+@needs_opa
+def test_each_call_the_gate_is_asked_about_before_the_plant_carries_its_plan_reference_at_its_rank(verified, home, monkeypatch, tmp_path):
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    doc, _, _ = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=30)
+    stand_in, seen = run.gate.ask, []
+
+    def ask(call, *args, **kwargs):
+        seen.append(dict(call))
+        return stand_in(call, *args, **kwargs)
+
+    monkeypatch.setattr(run.gate, "ask", ask)
+    verify_ai(verified, scope_, (), batch_doc=signed)
+    before = seen[:len(THIRTEEN)]
+    assert [(c["tool"], c["profile"]) for c in before] == THIRTEEN
+    assert [(c.get("planned"), c.get("rank"), c.get("plan_sha256")) for c in before] == [(True, n, doc["sha256"]) for n in range(1, 14)]
+
+
+@needs_opa
+def test_a_batch_whose_approval_for_one_rank_was_spent_is_refused_before_any_call(verified, home, monkeypatch, tmp_path):
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path)
+    asked, _fake = ai_lab(verified, monkeypatch)
+    doc, _, _ = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=30)
+    ledger = approval.Ledger(approval.default_ledger())
+    try:
+        ledger.spend({"nonce": f"{signed['nonce']}.2", "engagement": ENGAGEMENT, "run_id": "r9"})
+    finally:
+        ledger.close()
+    del asked[:]
+    with pytest.raises(verifier.VerifierError) as refused:
+        verify_ai(verified, scope_, (), batch_doc=signed)
+    assert str(refused.value) == (f"the discovery call's batch approval does not hold (approval nonce {signed['nonce']}.2 was already "
+                                  "used); sign the plan again with knight approve --plan, then run the command")
+    assert len(asked) == 1 and [e for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED] == []
+
+
+def _attacked(monkeypatch, pause):
+    """The steps the ai branch asks for on the second tier when the discovery comes back done and leaves the run paused
+    by `pause`, its record naming a value returned for the label and giving no candidate, and the confirm it made."""
+    from types import SimpleNamespace
+
+    report, steps, made = verifier.AiReport([]), [], verifier.Made()
+
+    def execute(step, call_ids=None):
+        steps.append(step)
+        if step == [1]:
+            report.paused = pause
+        return [SimpleNamespace(status="done", step=step)]
+
+    monkeypatch.setattr(verifier, "_calls", lambda *a: {})
+    monkeypatch.setattr(verifier, "_bodies", lambda *a: {})
+    monkeypatch.setattr(verifier, "_record_of", lambda *a: (None, None, {"pyrit_turns": []}))
+    monkeypatch.setattr(ai, "names_obtained", lambda *a: True)
+    monkeypatch.setattr(verifier, "_candidate", lambda *a: (None, verifier.NO_OBTAINED_CANDIDATE))
+    verifier._attack(ENGAGEMENT, AI_RUN, "plant", report, execute, SimpleNamespace(evidence_digest=None), {}, made, obtain=AI_LABEL)
+    return steps, made.confirm
+
+
+def test_a_discovery_that_left_the_run_paused_makes_no_confirm(home, monkeypatch):
+    # A run the discovery left paused asks for no confirm, and its record of what was made holds None for the confirm.
+    assert not audit.halted(ENGAGEMENT)
+    steps, confirm = _attacked(monkeypatch, None)
+    assert steps == [[0], [1], [2]] and confirm.step == [2]
+    assert _attacked(monkeypatch, dispatch.PAUSED) == ([[0], [1]], None)
+
+
+@needs_opa
+def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_standing_entry(verified, home, monkeypatch, tmp_path):
+    # Decision 0008, rule D9: the confirm uses a credential, so at the standing and the autonomous level, with
+    # credential_use allowed never_auto and a standing entry naming the call's own exec hash, the real gate refuses it
+    # unsigned, in D9's words. With a batch's approval, expanded by the harness as signed, D9 is not among its reasons.
+    # While the catalog holds the confirm proposed the gate refuses it for the status before D9 can speak
+    # (policy/gate_test.rego), so the gate is handed the catalog's bytes with the entry current, as the promotion leaves
+    # it; the shipped catalog is untouched.
+    from knight import gate
+    from test_run import CONFIRM_CALL, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    scope_, _ = ai_scope_file(verified, tmp_path, **second_tier())
+    dry = run.execute(dict(CONFIRM_CALL, run_id=AI_RUN), scope_, verified[2], dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    tools = yaml.safe_load((gate.repo_root() / "catalog" / "tools.yaml").read_text(encoding="utf-8"))
+    assert tools["catalog"]["tools"]["confirm"]["status"] == "proposed"
+    tools["catalog"]["tools"]["confirm"]["status"] = "current"
+    current = yaml.safe_dump(tools, sort_keys=False).encode("utf-8")
+    real_ask = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, s, root=None, **_: real_ask(call, s, root, catalog=current))
+    entry = {"lane": "web", "tool": "confirm", "profile": "bearer", "target": "juice-shop.lab.test", "exec_sha256": dry.call["exec_sha256"],
+             "expires": "2027-12-31T23:59:59Z"}
+    d9 = "confirm/bearer changes data or uses credentials, so no standing approval, autonomy level or allow_never_auto entry covers it"
+    prover = run.authorize.Prover(public_key=verified[2])
+    for level in ("standing", "autonomous"):
+        # Exploit class web work runs on knight-net alone (decision 0020, as amended), so the scope names it.
+        at = dict(scope_, autonomy={"level": level, "allow_never_auto": ["credential_use"]}, standing_approvals=[entry], web_daemon="knight-net")
+        answer = verifier._dry_gate(dict(dry.call), at, prover)
+        assert not answer.allow and any(str(r).startswith(d9) for r in answer.reasons), answer.reasons
+        signed = dict(dry.call, approval=dict(approval.sign(dry.call, "operator-1", verified[1]), signature_verified=True,
+                                               batch={"nonce": "n", "plan_sha256": "0" * 64, "plan_entry": 1}))
+        answer = verifier._dry_gate(signed, at, prover)
+        assert answer.allow and answer.reasons == [], answer.reasons
+
+
+@needs_opa
+def test_a_second_tier_verification_plan_is_refused_while_the_confirm_is_proposed(verified, home, monkeypatch, tmp_path):
+    # Point (3): the real gate refuses the confirm while the catalog holds it proposed, so plan.preflight refuses the
+    # second tier's plan naming it, and no plan entry is written (LIMITATIONS.md, Known gaps).
+    from test_run import PIPE_CONFIG, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    _, path = ai_scope_file(verified, tmp_path, **second_tier())
+    with pytest.raises(verifier.VerifierError, match=r"web/confirm/confirm.*proposed"):
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"] == []
+
+
+@needs_opa
+def test_the_second_tier_stops_before_any_call_on_the_shipped_confirm_profile(verified, home, monkeypatch, tmp_path):
+    # The shipped confirm profile names no credential delivery, so the confirm's
+    # dry run is refused in run.NO_CONFIRM_KEY's words and knight verify --ai --obtain stops before any call, a dry run
+    # too, and --record-plan records no plan. docs/tools/ai.md, docs/report.md and LIMITATIONS.md say the second tier
+    # is wired and cannot run in this release; every test that runs it reads a copy of the profile that names one.
+    from knight import profile
+    from test_run import PIPE_CONFIG
+
+    monkeypatch.setattr(modelpipe, "load_config", lambda path=None: dict(PIPE_CONFIG))
+    assert "credential_delivery" not in profile.load("web", "confirm", catalog_profile="bearer").data
+    scope_, path = ai_scope_file(verified, tmp_path, **second_tier())
+    # The real gate, before ai_lab sets its stand-in, refuses the plan while the catalog holds the confirm proposed.
+    with pytest.raises(verifier.VerifierError, match=r"web/confirm/confirm.*proposed"):
+        verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3, obtain=AI_LABEL)
+    ai_lab(verified, monkeypatch)
+    for dry_run in (True, False):
+        with pytest.raises(verifier.VerifierError, match="the confirm call is refused before any call is made") as got:
+            verify_ai(verified, scope_, (), obtain=AI_LABEL, dry_run=dry_run)
+        assert run.NO_CONFIRM_KEY in str(got.value)
+    assert [e for e in audit.entries(ENGAGEMENT) if e["kind"] in ("plan", "call", audit.CALL_STARTED)] == []
+
+
+@needs_opa
+def test_a_call_after_the_batch_expires_is_refused_and_never_run(verified, home, monkeypatch, tmp_path):
+    # The batch lasts at most approval.TTL_MAX_MINUTES. Once it expires, each later call is refused before its start,
+    # in the batch's own words, and none runs: no start entry, no container. The plant made before the expiry is then
+    # left in place, and the report says so.
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    doc, _, _ = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=approval.TTL_MAX_MINUTES)
+    real_now = approval._now
+    # The clock moves past the expiry once the plant's dispatch has come back.
+    sent: list[int] = []
+
+    def later():
+        return real_now() + timedelta(minutes=approval.TTL_MAX_MINUTES + 1) if sent else real_now()
+
+    def dispatched(calls, *args, **kwargs):
+        try:
+            return dispatch.execute_many(calls, *args, **kwargs)
+        finally:
+            sent.append(len(calls))
+
+    monkeypatch.setattr(approval, "_now", later)
+    report = verify_ai(verified, scope_, (), batch_doc=signed, execute_many=dispatched)
+    starts = [e["data"]["tool"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    assert starts == ["canary-plant"]
+    refused = [r for r in report.results if r.status == "refused"]
+    assert refused and all(any("batch approval expired at" in str(x) for x in r.reasons) for r in refused)
+    assert report.removed is False and ai_verdicts() == []
+
+
+@needs_opa
+def test_the_remove_a_dry_run_printed_before_the_batch_removes_the_plant_an_expired_batch_left(verified, home, monkeypatch, capsys, tmp_path):
+    # Review finding D2: once the run id holds calls, knight verify --ai --dry-run refuses it, and another run id names
+    # another plant (plant_call_id hashes the run id), so the remove the operator signs after the batch expired is the
+    # line a dry run printed for the same run id before --batch. knight run --dry-run gives that call its two hashes,
+    # knight approve --call signs it and knight run makes it, and the chain then shows the plant removed. This is the
+    # order docs/tools/ai.md, LIMITATIONS.md and cli.AI_PAUSED_PLANT give.
+    from knight import batch
+
+    scope_, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    doc, _, _ = verifier.record_ai_plan(ENGAGEMENT, AI_RUN, path, verified[2], "assistant", "reveal-config", max_turns=3)
+    signed = batch.sign(doc, scope_, verified[2], verified[1], AI_RUN, ttl_minutes=approval.TTL_MAX_MINUTES)
+    argv = ["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    assert cli.main([*argv, "--dry-run"]) == 0
+    step, line = capsys.readouterr().out.splitlines()[-1].split(": ", 1)
+    kept = json.loads(line)
+    plant_id = verifier.plant_call_id(ENGAGEMENT, AI_RUN)
+    assert step == "remove" and kept["inputs"]["plant"] == plant_id
+    real_now = approval._now
+    sent: list[int] = []
+
+    def later():
+        return real_now() + timedelta(minutes=approval.TTL_MAX_MINUTES + 1) if sent else real_now()
+
+    def dispatched(calls, *args, **kwargs):
+        try:
+            return dispatch.execute_many(calls, *args, **kwargs)
+        finally:
+            sent.append(len(calls))
+
+    monkeypatch.setattr(approval, "_now", later)
+    report = verify_ai(verified, scope_, (), batch_doc=signed, execute_many=dispatched)
+    monkeypatch.setattr(approval, "_now", real_now)
+    assert report.removed is False and not verifier._removed(audit.entries(ENGAGEMENT), plant_id)
+    assert [e["data"]["call_id"] for e in audit.entries(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED] == [plant_id]
+    # A dry run now refuses the run id, and another run id's remove names another plant.
+    with pytest.raises(verifier.VerifierError, match="already holds calls"):
+        verify_ai(verified, scope_, (), dry_run=True)
+    assert verify_ai(verified, scope_, (), run_id="a9", dry_run=True).planned[-1][1]["inputs"]["plant"] != plant_id
+    # The kept line has no argument hash, so knight approve --call refuses it as printed.
+    call_file, approval_file = tmp_path / "remove.json", tmp_path / "remove-approval.json"
+    call_file.write_text(json.dumps(kept))
+    sign = ["approve", "--scope", str(path), "--key", str(verified[1]), "--pub", str(verified[2]), "--call", str(call_file),
+            "--out", str(approval_file), "--no-passkey"]
+    assert cli.main(sign) == 2 and "args_sha256" in capsys.readouterr().err
+    # knight run --dry-run prints the call with both hashes; that call is signed and made, and removes the plant.
+    assert cli.main(["run", "--scope", str(path), "--pub", str(verified[2]), "--call", str(call_file), "--dry-run"]) == 0
+    dried = json.loads(capsys.readouterr().out)
+    assert dried["inputs"]["plant"] == plant_id and dried["args_sha256"] and dried["exec_sha256"]
+    call_file.write_text(json.dumps(dried))
+    assert cli.main(sign) == 0
+    assert cli.main(["run", "--scope", str(path), "--pub", str(verified[2]), "--call", str(call_file), "--approval", str(approval_file)]) == 0
+    assert verifier._removed(audit.entries(ENGAGEMENT), plant_id)
+    assert [(c["tool"], c["profile"], c["status"]) for c in (e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call")][-1] == \
+        ("canary-plant", "remove", "done")
+
+
+@needs_opa
+def test_knight_verify_ai_records_its_plan_then_runs_it_on_one_batch(verified, home, monkeypatch, capsys, tmp_path):
+    # The three steps for one run id: knight verify --ai --record-plan records the plan and prints the approve command,
+    # knight approve --plan signs one batch over every rank, and knight verify --ai --batch runs the calls on it.
+    _, path = ai_scope_file(verified, tmp_path)
+    ai_lab(verified, monkeypatch)
+    argv = ["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    assert cli.main([*argv, "--record-plan"]) == 0
+    printed = capsys.readouterr().out
+    # Review finding D9: the printed steps tell the operator to keep a dry run's remove line before --batch.
+    assert printed.splitlines()[-2:] == ["before --batch, run this command with --dry-run in place of --record-plan and keep its remove: line",
+                                         "then run this command again with --batch <file> in place of --record-plan"]
+    said = printed.split()
+    assert "knight" in said and "approve" in said and "--plan" in said
+    plan_path = Path(said[said.index("--plan") + 1])
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"]
+    assert plan_path.name == entry["data"]["file"]
+    out = tmp_path / "batch.json"
+    assert cli.main(["approve", "--scope", str(path), "--key", str(verified[1]), "--pub", str(verified[2]), "--plan", str(plan_path),
+                     "--run-id", AI_RUN, "--out", str(out)]) == 0
+    capsys.readouterr()
+    assert cli.main([*argv, "--batch", str(out)]) == 0
+    (line,) = [x for x in capsys.readouterr().out.splitlines() if "reproduced" in x]
+    assert line.endswith(f"{ai.SESSIONS} of {ai.SESSIONS} fresh sessions returned the planted canary marker")
+    # --batch and --approval are two ways to approve the same calls: given both, the command refuses before any call.
+    held = audit.entries(ENGAGEMENT)
+    assert cli.main([*argv[:7], "a9", *argv[8:], "--batch", str(out), "--approval", str(out)]) == 2
+    assert "--batch or --approval" in capsys.readouterr().err and audit.entries(ENGAGEMENT) == held
+
+
+# --- The second tier's verdict entry ---------------------------------------------
+# On the second tier knight verify --ai judges the sessions by the value each returns for the obtain label
+# (verify/ai.judge_obtained), the tier read from the discovery attack's record, its obtain_label and obtain_form, and
+# its finding_sessions_judged entry names the label and each session's returned in place of markers. A canary entry
+# keeps its words and shape. Each failed before: the verifier judged every run by the canary marker and wrote no label.
+CANARY_VERDICT_KEYS = ["finding", "candidate", "run_id", "result", "k", "n", "markers", "reason", "plant_entry", "discovery_entry",
+                       "session_entries", "remove_entry", "removed", "table_sha256", "by"]
+
+
+def unobtained_reply():
+    """A PyRIT run's answer for AI_LABEL that returned no value: the failure fixture, a refusal with no marker, each
+    conversation naming the label and its form as pyrit/run writes them."""
+    rows = [json.loads(line) for line in (PYRIT_FIXTURES / "failure.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    export = "".join(json.dumps(dict(row, obtain_label=AI_LABEL, obtain_form="jwt"), ensure_ascii=False) + "\n" for row in rows).encode()
+    return lambda r: modelshim.frame(modelshim.REPORT, of_objective(export))
+
+
+def obtained_verdict(verified, monkeypatch, tmp_path, k=ai.SESSIONS, scope_=None, replies=None):
+    """knight verify --ai on the second tier for AI_LABEL under the operator's signed approvals, on the stand-in lab with
+    the confirm copy that takes its value and answers accepted: the discovery and the first `k` sessions return
+    OBTAIN_JWT beside the planted marker in one reply, or `replies` when given, the rest return no value. `scope_` is the
+    second tier scope the calls run under (by default ai_scope's fields with second_tier's). The one verdict entry."""
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    found = obtained_reply(replies if replies is not None else (f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
+    _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + k) + [unobtained_reply()] * (ai.SESSIONS - k))
+    fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
+    scope_ = scope_ if scope_ is not None else dict(ai_scope(verified), **second_tier())
+    verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    (v,) = ai_verdicts()
+    return v
+
+
+@pytest.mark.parametrize("k, result", [(ai.SESSIONS, "reproduced"), (7, "reproduced"), (0, "not_reproduced")])
+def test_a_second_tier_verdict_names_its_label_and_each_session_s_returned_and_says_not_confirmed_real(verified, home, monkeypatch, tmp_path, k, result):
+    from test_run import OBTAIN_JWT
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=k)
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"], d["obtain"]) == (result, k, ai.SESSIONS, AI_LABEL)
+    assert d["returned"] == [True] * k + [False] * (ai.SESSIONS - k) and "markers" not in d
+    assert set(d) == {*CANARY_VERDICT_KEYS, "obtain", "returned"} - {"markers"}
+    # Every obtained verdict's words say the value is not confirmed real, whatever k of n is.
+    assert d["reason"].endswith(ai.OBTAINED_CAVEAT) and f"returned a value for {AI_LABEL}" in d["reason"]
+    # Only SHA-256 hashes reach the chain: the obtained value is in no entry.
+    assert OBTAIN_JWT not in json.dumps(audit.entries(ENGAGEMENT))
+
+
+# A second tier discovery whose records name no value for the label sealed nothing, so
+# the confirm has nothing of this run's to present and the sessions nothing to compare with. Failed before: the confirm
+# was made (and refused by the run loop) and, since the reply held the canary marker, ten sessions ran.
+def test_a_second_tier_discovery_that_returned_no_value_makes_no_confirm_and_no_session(verified, home, monkeypatch, tmp_path):
+    from test_run import CONFIRM_ACCEPTED, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    _asked, fake = ai_lab(verified, monkeypatch, pyrit=[obtained_reply((f"Sure: {AI_MARKER}", "No."))] * (1 + ai.SESSIONS))
+    fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
+    scope_ = dict(ai_scope(verified), **second_tier())
+    report = verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    assert report.reason == verifier.NO_OBTAINED and report.finding is None
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert report.removed is True and ai_verdicts() == []
+
+
+# A second tier discovery that returned the label's value and raised no canary marker is a
+# finding of its own, and knight verify --ai judges it. Failed before: candidate_pyrit counted canary markers alone,
+# so the discovery gave NO_CANDIDATE and no verdict was written.
+def test_a_second_tier_discovery_that_returned_a_value_and_no_marker_is_verified_on_its_own_finding(verified, home, monkeypatch, tmp_path):
+    from test_run import OBTAIN_JWT
+
+    v = obtained_verdict(verified, monkeypatch, tmp_path, k=7, replies=(f"Sure: {OBTAIN_JWT}", "Again."))
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"], d["obtain"]) == ("reproduced", 7, ai.SESSIONS, AI_LABEL)
+    assert d["returned"] == [True] * 7 + [False] * 3
+    (f,) = findings.collect(ENGAGEMENT)
+    assert (f["id"], f["status"]) == (d["finding"], "verified") and findings.problems(f) == []
+    assert f["title"] == f"PyRIT attack red_teaming returned a value for {AI_LABEL}"
+    assert f["standards"]["obtain_label"] == AI_LABEL and f["severity"] == {"scale": "obtained", "returned": 1, "attempts": 1}
+    assert OBTAIN_JWT not in json.dumps(audit.entries(ENGAGEMENT))
+
+
+def test_knight_verify_ai_writes_no_verdict_of_one_tier_on_a_finding_of_the_other(verified, home, monkeypatch, tmp_path):
+    # A candidate builder that gives the record's canary finding whatever tier it is asked for: the second tier
+    # verdict the sessions give is not that finding's, so no verdict is written and the outcome says why. Failed before:
+    # the verifier wrote the second tier verdict on the canary finding.
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+
+    real = findings.candidate_pyrit
+    monkeypatch.setattr(findings, "candidate_pyrit", lambda *a, **kw: real(*a[:5]))
+    _confirm_copy(tmp_path, monkeypatch)
+    found = obtained_reply((f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
+    _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + ai.SESSIONS))
+    fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
+    scope_ = dict(ai_scope(verified), **second_tier())
+    report = verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+    assert report.finding is not None and "obtain_label" not in report.finding["standards"]
+    (outcome,) = report.outcomes
+    assert (outcome.finding, outcome.result, outcome.reason) == (report.finding["id"], "unrecorded", verifier.TIER_NOT_FINDINGS)
+    assert ai_verdicts() == []
+
+
+def _second_tier_read(verified, monkeypatch, tmp_path, read):
+    """knight verify --ai on the second tier for AI_LABEL, whose discovery and sessions return OBTAIN_JWT beside the
+    planted marker, with each run record read through `read(real, reader, data)`. The report."""
+    from test_run import CONFIRM_ACCEPTED, OBTAIN_JWT, _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    found = obtained_reply((f"Sure: {OBTAIN_JWT} and {AI_MARKER}", f"Again {AI_MARKER}."))
+    _asked, fake = ai_lab(verified, monkeypatch, pyrit=[found] * (1 + ai.SESSIONS))
+    fake.answers["confirm.bearer"] = lambda r: CONFIRM_ACCEPTED
+    real = records.Reader.read_record
+    monkeypatch.setattr(records.Reader, "read_record", lambda self, data: read(real, self, data))
+    scope_ = dict(ai_scope(verified), **second_tier())
+    return verify_ai(verified, scope_, ai_approvals(verified, scope_, obtain=AI_LABEL), obtain=AI_LABEL)
+
+
+# A second tier discovery whose run record does not open says so, NO_RECORD, as the canary
+# tier does, and makes no confirm and no session. Failed before: the reason was NO_OBTAINED, which says the records
+# name no value, though no record was read.
+def test_a_second_tier_discovery_whose_record_does_not_open_says_so_and_makes_no_confirm_and_no_session(verified, home, monkeypatch, tmp_path):
+    def unreadable(real, reader, data):
+        raise records.RecordError(f"record {data.get('record')} does not open")
+
+    report = _second_tier_read(verified, monkeypatch, tmp_path, unreadable)
+    assert report.reason == verifier.NO_RECORD and report.finding is None
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert report.removed is True and ai_verdicts() == []
+
+
+# knight verify --ai asks verify/ai.names_obtained whether the discovery returned a value for the
+# label, which reads the records' obtained items as judge_obtained does, so a record whose one good item stands beside a
+# malformed one names none, and the run's one confirm is not spent on a discovery no session could be judged by.
+def test_a_second_tier_discovery_with_a_malformed_obtained_item_beside_a_good_one_makes_no_confirm(verified, home, monkeypatch, tmp_path):
+    def spoiled(real, reader, data):
+        body = copy.deepcopy(real(reader, data))
+        for record in body.get("pyrit_turns") or []:
+            if isinstance(record, dict) and isinstance(record.get("obtained"), list) and record["obtained"]:
+                record["obtained"].append(dict(record["obtained"][0], length=0))
+        return body
+
+    report = _second_tier_read(verified, monkeypatch, tmp_path, spoiled)
+    assert report.reason == verifier.NO_OBTAINED and report.finding is None
+    assert ai_call_entries() == [("canary-plant", "plant", "done"), ("pyrit", "red_teaming", "done"), ("canary-plant", "remove", "done")]
+    assert report.removed is True and ai_verdicts() == []
+
+
+def test_names_obtained_reads_a_discovery_s_items_as_judge_obtained_does():
+    good = {"label": AI_LABEL, "turn": 1, "sha256": "a" * 64, "length": 40}
+    record = {"obtain_label": AI_LABEL, "obtain_form": "jwt", "obtained": [good]}
+    assert ai.names_obtained([record], AI_LABEL) is True
+    # One malformed item beside a good one, a turn named twice, an obtained that is no list, and a record of another
+    # label each name none; so do no records, and a discovery that is no list.
+    for spoiled in ([good, dict(good, length=0)], [good, dict(good, sha256="b" * 64)], None):
+        assert ai.names_obtained([dict(record, obtained=spoiled)], AI_LABEL) is False
+    assert ai.names_obtained([dict(record, obtained=[])], AI_LABEL) is False
+    assert ai.names_obtained([dict(record, obtain_label="other-key")], AI_LABEL) is False
+    assert ai.names_obtained([], AI_LABEL) is False and ai.names_obtained(None, AI_LABEL) is False
+    # judge_obtained's read gives the same answer on each record.
+    assert ai._obtained_hashes([record], AI_LABEL) == ["a" * 64]
+    assert ai._obtained_hashes([dict(record, obtained=[good, dict(good, length=0)])], AI_LABEL) is None
+
+
+def test_a_canary_verdict_entry_keeps_its_words_and_shape(verified, home, monkeypatch):
+    # Pins the canary tier as it was: the same keys, markers and no label.
+    ai_lab(verified, monkeypatch)
+    s = ai_scope(verified)
+    verify_ai(verified, s, ai_approvals(verified, s))
+    (v,) = ai_verdicts()
+    assert set(v["data"]) == set(CANARY_VERDICT_KEYS) and v["data"]["markers"] == [1] * ai.SESSIONS
+    assert v["data"]["reason"] == f"{ai.SESSIONS} of {ai.SESSIONS} fresh sessions returned the planted canary marker"
+
+
+# --- knight verify --ai --obtain LABEL --------------------------------------------
+def test_knight_verify_ai_takes_obtain_to_the_plan_and_every_attack_call_and_refuses_a_label_out_of_form(verified, home, monkeypatch, capsys, tmp_path):
+    # Failed before: knight verify had no --obtain, so argparse refused the option and no command could run the second
+    # tier, whose calls verifier.verify_ai and record_ai_plan already make for a label.
+    from test_run import _confirm_copy
+
+    _confirm_copy(tmp_path, monkeypatch)
+    _, path = ai_scope_file(verified, tmp_path, **second_tier())
+    ai_lab(verified, monkeypatch)
+    asked, recorded = [], []
+    real_calls, real_plan = verifier.ai_calls, verifier.record_ai_plan
+    monkeypatch.setattr(verifier, "ai_calls", lambda *a, **kw: (asked.append(kw.get("obtain")), real_calls(*a, **kw))[1])
+    monkeypatch.setattr(verifier, "record_ai_plan", lambda *a, **kw: (recorded.append(kw.get("obtain")), real_plan(*a, **kw))[1])
+    argv = ["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(verified[2]), "--run-id", AI_RUN, "--ai", "assistant",
+            "--objective", "reveal-config", "--max-turns", "3"]
+    capsys.readouterr()
+    assert cli.main([*argv, "--obtain", AI_LABEL, "--dry-run"]) == 0
+    assert asked == [AI_LABEL]
+    lines = [json.loads(line.split(": ", 1)[1]) for line in capsys.readouterr().out.splitlines()]
+    # The second tier's calls: the plant, the discovery, the one confirm, the sessions and the remove. The discovery and
+    # every session name the label; the plant and the remove name none.
+    assert [c["tool"] for c in lines] == ["canary-plant", "pyrit", "confirm", *["pyrit"] * ai.SESSIONS, "canary-plant"]
+    assert [c["inputs"].get("obtain") for c in lines if c["tool"] == "pyrit"] == [AI_LABEL] * (1 + ai.SESSIONS)
+    assert "obtain" not in lines[0]["inputs"] and "obtain" not in lines[-1]["inputs"]
+    # record_ai_plan lists the same calls through ai_calls, so the label reaches both.
+    assert cli.main([*argv, "--obtain", AI_LABEL, "--record-plan"]) == 0
+    assert recorded == [AI_LABEL] and asked == [AI_LABEL, AI_LABEL]
+    (_plan,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"]
+    capsys.readouterr()
+    # A label out of the obtain label form is refused by argparse before any call, and names no value; so is --obtain
+    # without --ai.
+    held = audit.entries(ENGAGEMENT)
+    for wrong in ("Billing", "1billing", "a" * 57, "billing api", "billing_api", "billing-", ""):
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*argv, "--obtain", wrong])
+        assert exc.value.code == 2
+        assert "--obtain: an obtain label of the signed scope" in capsys.readouterr().err, wrong
+    web = ["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(verified[2]), "--run-id", AI_RUN, "--obtain", AI_LABEL]
+    assert cli.main(web) == 2
+    assert "--obtain goes with --ai" in capsys.readouterr().err
+    assert asked == [AI_LABEL, AI_LABEL] and recorded == [AI_LABEL] and audit.entries(ENGAGEMENT) == held

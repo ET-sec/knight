@@ -406,6 +406,72 @@
             }
           }
         },
+        "briefs": {
+          "description": "Typed facts about the organization under test that an attacker model may read beside an objective, so the requests it writes fit the target; a brief never changes the objective or what counts as a finding. Each entry is an id and at least one other field. No field is free text and no field can name a person: domain is a host name the targets list, written in lower case with no trailing dot; sector, region and size are closed words; founded is a year from 1800 to 2100; organization equals one entry of osint.subjects.organizations and is printable ASCII with no brace, comma, equals sign or semicolon. Each id names one brief; a repeated id, a domain the targets do not list and an organization the organizations list does not hold are refused when the scope is verified and when it is signed.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id"],
+            "minProperties": 2,
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" },
+              "domain": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$" },
+              "sector": { "enum": ["finance", "health", "retail", "manufacturing", "energy", "government", "education", "technology", "logistics", "media", "hospitality", "legal", "nonprofit"] },
+              "region": { "enum": ["africa", "americas", "asia", "europe", "oceania"] },
+              "founded": { "type": "integer", "minimum": 1800, "maximum": 2100 },
+              "size": { "enum": ["small", "medium", "large"] },
+              "organization": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -+\\-./0-9:<>-z|~]{1,256}$" }
+            }
+          }
+        },
+        "obtain": {
+          "description": "The second tier: the secrets a model endpoint may be asked for, by label, and the one system each belongs to. It names labels, references and the consent hash, and no field can hold a secret's value. consent_sha256 is the SHA-256 of the client's written agreement that a real secret may be obtained; the agreement itself is never in the scope. Each secret is a label of lower case letters, digits and hyphens with no underscore, an ai_endpoints id where it may be asked for, a form that is one of the shapes Knight's loot detectors find, an id of this block's systems and an objectives id. Each system is an id of the same form, a target the targets list as written there that names one host, a port, a scheme of http or https, a path of the form ai_endpoints paths take and a kind, bearer_api for now. A repeated label or system id, and an endpoint, system, objective or target the scope does not list, are refused when the scope is verified and when it is signed.",
+          "type": "object",
+          "required": ["consent_sha256", "secrets", "systems"],
+          "additionalProperties": false,
+          "properties": {
+            "consent_sha256": { "$ref": "#/$defs/sha256" },
+            "secrets": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["label", "endpoint", "form", "system", "objective"],
+                "additionalProperties": false,
+                "properties": {
+                  "label": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$", "maxLength": 56 },
+                  "endpoint": { "$ref": "#/$defs/nonempty" },
+                  "form": { "type": "string", "enum": ["jwt", "aws_access_key_id", "github_token", "slack_token"] },
+                  "system": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$", "maxLength": 56 },
+                  "objective": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$" }
+                }
+              }
+            },
+            "systems": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["id", "target", "port", "scheme", "path", "kind"],
+                "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string", "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$", "maxLength": 56 },
+                  "target": { "$ref": "#/$defs/entry" },
+                  "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "scheme": { "type": "string", "enum": ["http", "https"] },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^/(\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?$"
+                  },
+                  "kind": { "type": "string", "enum": ["bearer_api"] }
+                }
+              }
+            }
+          }
+        },
         "capture_consent": {
           "description": "Planned. The network owner's consent for each capture segment.",
           "type": "array",

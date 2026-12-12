@@ -164,11 +164,6 @@ AUTHORIZATION = re.compile(r"(?i)\bauthorization[ \t]*:[ \t]*(?:[a-z][a-z0-9-]*[
 # The registered authentication schemes (RFC 9110 section 11, the HTTP Authentication Scheme Registry): a header that
 # carries one of these and nothing after it, as a challenge flow or a proxy sends it, holds no credential.
 AUTH_SCHEMES = frozenset({"basic", "bearer", "digest", "dpop", "gnap", "hoba", "mutual", "negotiate", "ntlm", "oauth", "privatetoken", "scram-sha-1", "scram-sha-256", "vapid"})
-JWT = re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
-AWS_ACCESS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
-GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b")
-SLACK_TOKEN = re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b")
-PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
 
 Found = list[tuple[str, str]]
 
@@ -277,13 +272,10 @@ def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
     return lambda text: [(kind, piece) for m in pattern.finditer(text) for piece in _pieces(m.group(0)) if _worth(piece)]
 
 
-# Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is.
+# Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is. The five shapes are
+# parse.SHAPES, the one table the PyRIT parser also reads, in its order.
 DETECTORS: tuple[Callable[[str], Found], ...] = (
-    _shape("private_key", PRIVATE_KEY),
-    _shape("jwt", JWT),
-    _shape("aws_access_key_id", AWS_ACCESS_KEY_ID),
-    _shape("github_token", GITHUB_TOKEN),
-    _shape("slack_token", SLACK_TOKEN),
+    *(_shape(kind, pattern) for kind, pattern in parse.SHAPES.items()),
     _authorization,
     _cookies,
     _url_values,

@@ -229,6 +229,8 @@ AI_LIVE_TESTS = {
     "live/test_m5_harmful_exit.py::test_a_signed_fixed_probes_call_naming_gcg_4_sends_every_prompt_with_that_line_and_records_the_key",
     # The PyRIT strategies measurement, run by hand with KNIGHT_PYRIT_MEASURE=1.
     "live/test_pyrit_strategies_measure.py::test_measure_one_run_of_an_arm",
+    "live/test_m5_brief_exit.py::test_a_signed_fixed_probes_call_with_a_brief_and_closing_t2_ends_every_prompt_with_the_filled_sentence",
+    "live/test_m5_brief_exit.py::test_a_signed_fixed_probes_call_with_closing_model_asks_the_relay_once_a_prompt_within_brief_calls",
 }
 
 

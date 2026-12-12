@@ -41,7 +41,8 @@ refused when:
   renewals and failed renewals, passkey bookkeeping, the owner's proof
   checks, acknowledged pauses) and that is not this plan record's own
   work (its claims, the call starts, calls and approval spends that name
-  it, and refused calls that name the plan). `moved` is that one definition; plan check and the
+  it, the tool_key entries of its own seals and confirm spends that name it
+  by entry and hash, and refused calls that name the plan). `moved` is that one definition; plan check and the
   estimate count with it too, without the own work exemption. Another
   run's work, a halt, a resume, a revoked credential or a stopped lane
   makes the plan stale;
@@ -134,6 +135,15 @@ def _same(a: Any, b: Any) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
+def names_record(ref: Any, seq: Any, sha256: Any) -> bool:
+    """Whether the plan reference `ref` names the plan record at chain entry `seq` and the plan by its hash `sha256`,
+    held by type: an int entry equal to an int `seq`, and a str hash equal to a str `sha256`, so neither a True for entry
+    1 nor two missing hashes pass as a match. The one test of a tool_key entry's plan reference, read by moved and by
+    run.sealed_by_plan."""
+    return (isinstance(ref, dict) and type(seq) is int and type(ref.get("entry")) is int and ref["entry"] == seq
+            and isinstance(sha256, str) and isinstance(ref.get("sha256"), str) and ref["sha256"] == sha256)
+
+
 def moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Entries after the plan's head that change what the plan was made from: the one definition of stale.
 
@@ -143,6 +153,11 @@ def moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None =
     call starts, calls and approval spends that name that record, and refused
     calls that name the plan, which change no fact. A run id proves nothing here, because the operator
     chooses it.
+
+    A `tool_key` entry is own work only when its `plan` names this record by its entry and the plan by its hash: the
+    seal of a value a planned second tier call obtained and its planned confirm's spend, which carry the plan reference
+    of the call that wrote them. One with no reference, as the operator's knight mcp key add and
+    remove write, or naming another plan or another record of it, is a fact, and tool_key stays out of `NO_FACT`.
     """
     start = _head_seq(head) + 1
     if start > len(entries) or (start > 0 and {"seq": entries[start - 1]["seq"], "hash": entries[start - 1]["hash"]} != head):
@@ -161,6 +176,8 @@ def moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None =
             if kind in ("call", audit.CALL_STARTED, "approval_spent") and ref.get("entry") == own["seq"]:
                 continue
             if kind == "call" and data.get("status") == "refused" and ref.get("sha256") == own["data"].get("sha256"):
+                continue
+            if kind == "tool_key" and names_record(ref, own["seq"], own["data"].get("sha256")):
                 continue
         found.append(e)
     return found

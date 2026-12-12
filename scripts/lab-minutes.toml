@@ -139,3 +139,7 @@ install_seconds = 450.44
 "tests/test_run.py" = 551.266
 # Measured on run 47091893550 in the lab-3 job; it moved to lab, then here.
 "tests/live/test_crash_points_live.py" = 115.335
+# The two live calls of garak's brief buff, closing t2 and closing model, each with
+# the ai profile's services started and removed by its own ai_lab: the module's own run, 101.89 s, measured locally on
+# 2026-12-05, not on CI. It runs here, not in lab; replaced after lab-4's first run with it.
+"tests/live/test_m5_brief_exit.py" = 101.89

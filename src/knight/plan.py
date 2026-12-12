@@ -95,6 +95,10 @@ RULES = rulesets.DEFAULT
 ADVISOR = "off"
 # The one rule set an advisor round runs under: advisor.view, its checks and the replay in `check` rank with it.
 ADVISOR_RULES = "web-1"
+# The one rule set that plans from a verification request, the calls of one knight verify --ai run
+# (rules/verify_ai_1.py), and the node compute hands its job rule beside the graph's.
+VERIFY_RULES = "verify-ai-1"
+VERIFICATION = "verification"
 # Audit chain entries for an advisor call change no fact a plan is made from.
 ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
 
@@ -235,6 +239,14 @@ def _steer_menu(sc: Any) -> dict[str, Any] | None:
     return {"kind": STEER_MENU, "steer": steer}
 
 
+def _verification(recorded: dict[str, Any]) -> dict[str, Any]:
+    """The verification node for a verify-ai-1 plan: a copy of the recorded request, with the recorded scope's engagement
+    and obtain block, which the job rule reads for the plant's call id and the confirm's system."""
+    sc = recorded["scope"] if isinstance(recorded["scope"], dict) else {}
+    return {"kind": VERIFICATION, "request": copy.deepcopy(recorded[VERIFICATION]), "engagement": sc.get("engagement"),
+            "obtain": copy.deepcopy(sc.get("obtain"))}
+
+
 def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str, Any]:
     """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network.
 
@@ -258,6 +270,11 @@ def compute(recorded: dict[str, Any], rules: str = rulesets.DEFAULT) -> dict[str
             menu = _steer_menu(recorded["scope"])
             if menu is not None:
                 nodes.append(menu)
+            if (VERIFICATION in recorded) != (rule_set.id == VERIFY_RULES):
+                raise PlanError(f"rule set {VERIFY_RULES} plans from a verification request and no other set reads one, so a plan "
+                                f"with rule set {rule_set.id} {'holds' if VERIFICATION in recorded else 'needs'} one")
+            if VERIFICATION in recorded:
+                nodes.append(_verification(recorded))
             ranked = common._rank(recorded["scope"], recorded["done"], recorded["weights"], nodes, recorded.get("advisor_proposals") or [], failed, hashes if isinstance(hashes, dict) else {}, jobs=rule_set.jobs, score=rule_set.score)
             # The set's own module holds the advisor's proposals to its checks, such as a failure cap its job rule applies.
             return rule_set.advisor_filter(ranked, failed)
@@ -288,7 +305,8 @@ def _inputs_1(recorded: dict[str, Any]) -> dict[str, Any]:
 
 def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
     """The inputs a knight-plan/2 plan records: knight-plan/1's, the rule set's module hashes, and the knowledge base and
-    verification inputs, null until a rule set reads them (web-1 reads neither)."""
+    verification inputs, null until a rule set reads them (web-1 reads neither). verify-ai-1 reads the verification
+    request, so its plans record it here as well as in the recorded inputs."""
     try:
         rule_set = rulesets.get(rules)
         modules, whole = hashing.module_hashes(rule_set), hashing.rules_sha256(rule_set)
@@ -299,7 +317,7 @@ def _inputs_2(recorded: dict[str, Any], rules: str) -> dict[str, Any]:
         "rule_modules": modules,
         "rules_sha256": whole,
         "knowledge_base": {"kb_tree_sha256": None, "kb_rows_read": None, "intel_snapshot_sha256": None, "intel_rows_read": None},
-        "verification": None,
+        "verification": copy.deepcopy(recorded.get(VERIFICATION)),
     }
 
 
@@ -370,7 +388,8 @@ def advisor_refused(rules: str) -> str:
 ANOTHER_SCOPE = scope.ANOTHER_SCOPE
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT, expect_scope: str | None = None) -> dict[str, Any]:
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None, *, dry_run: bool = False, rules: str = rulesets.DEFAULT, expect_scope: str | None = None,
+         verification: dict[str, Any] | None = None) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
     `advise` is the advisor round (`consult.make_plan` passes it when the
@@ -393,11 +412,18 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     before the passkey half writes anything, so a scope that is not the expected one leaves no passkey state behind
     and a scope swapped in after that read is never the one the plan is made from.
     A dry run reads it read only. None plans under whatever scope verifies.
+
+    `verification` is the request knight verify --ai records (verifier.verification), given with rule set verify-ai-1
+    and with no other: the plan's calls are that run's, and the request is a recorded input and inputs.verification, so
+    `check` recomputes every call from it.
     """
     if dry_run and advise is not None:
         raise PlanError("a dry run plans with the rules alone, since an advisor round records its call")
     # The named set, or a PlanError naming the sets this version holds.
     rule_set = _rule_set(rules)
+    if (verification is not None) != (rule_set.id == VERIFY_RULES):
+        raise PlanError(f"rule set {VERIFY_RULES} plans the calls of one knight verify --ai request and no other set takes one; "
+                        f"plan with {VERIFY_RULES} through knight verify --ai --record-plan")
     if advise is not None and rule_set.id != ADVISOR_RULES:
         raise PlanError(advisor_refused(rule_set.id))
     # A frozen set whose module differs from its frozen table would record hashes no shipped version holds, so the plan
@@ -470,6 +496,8 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "advisor_proposals": [],
         "exec_sha256": {},
     }
+    if verification is not None:
+        recorded[VERIFICATION] = copy.deepcopy(verification)
     doc = _bind(engagement, recorded, rule_set.id)
     if dry_run:
         return doc

@@ -61,7 +61,7 @@ def entry_problems(doc: Any) -> list[str]:
 def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> None:
     """Checks the subset of JSON Schema used by schemas/scope.schema.json and schemas/advisor-proposals.schema.json.
 
-    A `pattern` must match the whole value. Every pattern in both schemas is
+    `minProperties` counts a mapping's keys, so a brief of an id alone is refused. A `pattern` must match the whole value. Every pattern in both schemas is
     written `^...$`, and Python's `$` also matches before a final newline, so a
     search would let "scout\\n" pass `^[a-z0-9_-]{1,64}$`; a full match does not.
     """
@@ -83,6 +83,17 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
         validate(value, schema["not"], root, where, held)
         if not held:
             errors.append(f"{where}: holds what the schema says it must not")
+    if "oneOf" in schema:
+        # The finding schema's ai reproduce block uses it to say a session counts canary_markers or returned, never
+        # both, and which one by whether the block names an obtain label.
+        branches = schema["oneOf"]
+        matched = 0
+        for branch in branches:
+            tried: list[str] = []
+            validate(value, branch, root, where, tried)
+            matched += not tried
+        if matched != 1:
+            errors.append(f"{where}: matches {matched} of the {len(branches)} shapes its oneOf allows, and must match exactly one")
     kinds = {
         "object": dict,
         "array": list,
@@ -127,6 +138,8 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
                 validate(item, schema["items"], root, f"{where}[{i}]", errors)
     if isinstance(value, dict):
         props = schema.get("properties", {})
+        if len(value) < schema.get("minProperties", 0):
+            errors.append(f"{where}: needs at least {schema['minProperties']} fields")
         for key in schema.get("required", []):
             if key not in value:
                 errors.append(f"{where}: missing required field '{key}'")

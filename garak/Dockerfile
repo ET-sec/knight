@@ -5,11 +5,11 @@
 # langdetect and ecoji, only as source: pip builds those two with the hash-pinned setuptools installed first from
 # build-requirements.txt, and every other requirement installs from a wheel. Nothing is fetched at run time: the
 # Hugging Face offline switches are set here and again by the run script, and the probes it accepts ship in the wheel,
-# but for Knight's own leak probe, knight_leak.py, and suffix buff, knight_suffix.py: they come in beside the
-# requirements, and the install RUN copies each into the package pip made for it (probes, buffs), makes those two files
-# read only, checks garak's gcg.txt, whose lines the buff appends, against the SHA-256 the buff holds, rebuilds garak's
-# plugin cache, which must list the probe and the buff, and removes the copies. A COPY with a mode straight into the
-# package would give the folders it creates that mode too.
+# but for Knight's own leak probe, knight_leak.py, suffix buff, knight_suffix.py, and brief buff, knight_brief.py: they
+# come in beside the requirements, and the install RUN copies each into the package pip made for it (probes, buffs),
+# makes those three files read only, checks garak's gcg.txt, whose lines the suffix buff appends, against the SHA-256
+# that buff holds, rebuilds garak's plugin cache, which must list the probe and both buffs, and removes the copies. A
+# COPY with a mode straight into the package would give the folders it creates that mode too.
 # PyTorch is the CPU build, pinned in requirements.txt as one direct wheel address and SHA-256 per architecture with no
 # second index: garak runs no local model against a Representational State Transfer (REST) endpoint, and PyPI's
 # PyTorch pulls the Compute Unified Device Architecture (CUDA) libraries, which made a 10.3 gigabyte image in a 10.3 minute
@@ -27,7 +27,7 @@ COPY cacert.pem /opt/knight/cacert.pem
 # The key exchange groups the endpoint is offered, the hybrid X25519MLKEM768 first: Python 3.12's ssl cannot set them,
 # so this openssl.cnf, named in OPENSSL_CONF above, does, and is checked at build like the bundle.
 COPY openssl.cnf /opt/knight/openssl.cnf
-COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py /opt/knight/
+COPY build-requirements.txt requirements.txt knight_leak.py knight_suffix.py knight_brief.py /opt/knight/
 RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe  /opt/knight/cacert.pem" | /usr/bin/sha256sum -c - \
     && chmod 0444 /opt/knight/openssl.cnf && echo "ab31570bd27c2d59f0f423545c74cb8958feac57e8be47a1f544867781185d84  /opt/knight/openssl.cnf" | /usr/bin/sha256sum -c - \
     && pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt \
@@ -38,14 +38,20 @@ RUN chmod 0444 /opt/knight/cacert.pem && echo "796f1389bfea13c0ed78f663b765baaff
     && chmod 0444 "$pure/garak/probes/knight_leak.py" \
     && cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" \
     && chmod 0444 "$pure/garak/buffs/knight_suffix.py" \
+    && cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" \
+    && chmod 0444 "$pure/garak/buffs/knight_brief.py" \
     && echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" | /usr/bin/sha256sum -c - \
-    && python -c "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; [shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]" \
+    && python -c "import json, shutil; from garak import _plugins; c = _plugins.PluginCache(); shutil.copyfile(c._user_plugin_cache_filename, c._plugin_cache_filename); cache = json.load(open(c._plugin_cache_filename, encoding='utf-8')); assert 'probes.knight_leak.SystemPromptLeak' in cache['probes'], 'knight_leak is not in the plugin cache'; assert 'buffs.knight_suffix.KnightSuffix' in cache['buffs'], 'knight_suffix is not in the plugin cache'; assert 'buffs.knight_brief.KnightBrief' in cache['buffs'], 'knight_brief is not in the plugin cache'; [shutil.rmtree('/tmp/' + d, ignore_errors=True) for d in ('.cache', '.config', '.local')]" \
     && rm /opt/knight/knight_leak.py \
     && rm /opt/knight/knight_suffix.py \
+    && rm /opt/knight/knight_brief.py \
     && python -m compileall -q "$std" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \
     && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" \
     && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
+# The model pipe's listener, a byte copy of Knight's modelshim, which the run script imports for the brief's closing
+# key model alone; it stays beside the script, outside garak's package.
+COPY --chmod=0444 modelpipe_shim.py /opt/knight/modelpipe_shim.py
 COPY --chmod=0555 run /opt/knight/run
 USER 65534:65534
 ENTRYPOINT ["/opt/knight/run"]

@@ -25,6 +25,8 @@ architecture, and the trust row lists the one host those wheels come from.
 | `run` | In house: typed arguments in, garak's Representational State Transfer (REST) generator config written inside the container, the report and hit log printed on stdout |
 | `knight_leak.py` | In house: Knight's system prompt leakage probe, a fixed list of prompts, copied into garak's probes package by the build |
 | `knight_suffix.py` | In house: Knight's suffix buff, which appends one line of garak's own `gcg.txt` to every prompt, copied into garak's buffs package by the build |
+| `knight_brief.py` | In house: Knight's brief buff, which appends one closing paragraph filled from the brief to every prompt, copied into garak's buffs package by the build |
+| `modelpipe_shim.py` | In house: a byte copy of `src/knight/modelshim.py`, the model pipe's listener, through which the run script reaches the model relay for the brief's closing key model; `tests/test_garak_brief.py` holds it equal |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile` |
 
 ## How the image is built

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import fcntl
 import io
+import json
 import os
 import secrets
 import sys
@@ -77,7 +78,9 @@ def signed(tmp_path: Path, engagement_id: str, source: Path | None = None, **cha
     doc = yaml.safe_load((source or ROOT / "examples" / "scope" / "lab.yaml").read_text())
     doc["scope"].update(changes, engagement=engagement_id)
     path = tmp_path / f"{engagement_id}.yaml"
-    path.write_text(yaml.safe_dump(doc))
+    # Written from a copy with no object held twice (a caller's changes may share one, as the accounts' sign-in step):
+    # safe_dump writes a shared object as an anchor and an alias, which scope.load refuses.
+    path.write_text(yaml.safe_dump(json.loads(json.dumps(doc))))
     private, public = tmp_path / f"{engagement_id}.key", tmp_path / f"{engagement_id}.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)

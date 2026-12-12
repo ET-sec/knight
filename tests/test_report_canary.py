@@ -41,7 +41,7 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "sqlmap", "ffuf", "scout_version")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -177,8 +177,17 @@ def test_the_full_tier_never_reads_hidden(made):
 # 555 -> 559: the canary's rejections are signed by the operator's
 # pair, so the chain holds a signer_pair entry and each rejection's format 2 document; their keys and kind add format,
 # mldsa65, pair and signer_pair; the count and hash are measured from the canary's own output.
-EXCUSED_COUNT = 559
-EXCUSED_SHA256 = "dbd9b904cfad3b5d56f24350010bb28b3ce53330c7264b98a5a53154b037c88f"
+# 555 -> 556: the canary's PyRIT run is a briefed one, so its record, its call entry and its finding's
+# standards name the brief_sha256 key, a field name; the digest is of report own shape and adds no excused leaf.
+# 556 -> 572: the canary keeps a second tier PyRIT record and a confirm record (canary.confirm_scan),
+# so the leaves add their run ids, the obtain and confirm field names, the closed words of the obtain form and the
+# confirm tool, its profile and record field, the start entry's kind and keys and its call id (canary.CONFIRM_CALL_ID,
+# the test's own word); the count and hash are measured from the canary's own output.
+# 572 -> 573, review finding C1: collect lists the second tier candidate of the canary's second tier
+# PyRIT record, so its obtained severity adds the field name returned; measured from the canary's own output.
+# 559 -> 577, the U2b fold onto main d59dd18c: both sets of leaves above, measured from the canary's own output.
+EXCUSED_COUNT = 577
+EXCUSED_SHA256 = "9366efb6b7b7e2a29b7e0da3e8897206a760915eea84b5e959c784f54a758320"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -213,8 +222,14 @@ OWN_MARKED = {"number": 23, "time": 2}
 # re-anchored onto main 04694f2e, signs the canary's rejections with the operator's pair: each rejection's signature
 # is the pair's document, two halves where the hex was one, and the signer_pair entry ahead of the first adds its
 # document's two halves, its hash and prev, its time and its fingerprint and statement (`canary.PAIR`); the counts are
-# measured from the canary's own output.
-OWN_READ = {"report own": 6244, "number": 24, "time": 1173, "signature": 214, "signer pair": 16}
+# measured from the canary's own output. The brief makes the PyRIT run a briefed one and adds 21 report own
+# words: the brief's digest as the readers meet it in its record, its call entry and its finding, measured from the
+# canary's own output. The second tier and confirm records add 174 report own words and 36 times: the
+# hashes and times their records, their chain entries and the confirm's start entry hold, measured from the canary's
+# own output. Review finding C1 adds 5 report own words: the second tier candidate collect now
+# lists from that record holds its own id and hashes, measured from the canary's own output. The U2b fold onto main
+# d59dd18c holds both, measured from the canary's own output.
+OWN_READ = {"report own": 6444, "number": 24, "time": 1209, "signature": 214, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -339,7 +354,10 @@ def _lane_sources(row):
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
 CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
                   "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
-                  "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1"}
+                  "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
+                  # Section 9 reads the confirm field, so the canary keeps a confirm
+                  # record of a label a second tier call obtained (canary.confirm_scan).
+                  "confirm_v1": "c2"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
     "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
@@ -416,6 +434,13 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             assert entry.kind == "osint", parser
 
 
+def test_the_canary_confirm_stands_beside_its_label_in_both_tiers(made):
+    # The canary's confirm record is read, so section 9 prints its one line in each
+    # tier, and the judge above holds both tiers to the label and to no marker the second tier export held.
+    for tier in (made.full, made.sanitized):
+        assert tier.count(b"the confirming call sent the value sealed for it to ") == 1
+
+
 # --- every entry kind and finding field the report can read is planted -----------------------------------
 
 
@@ -466,6 +491,13 @@ UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the s
              # report (the same gate as the item for a sensor that stops mid run).
              "joust_pull": "planted by tests/test_report_joust.py through joust.write (needs the Docker and OPA fixtures)",
              "joust_verdict": "planted by tests/test_report_joust.py through joust.write; its sanitized tier holds no verdict value",
+             # Section 9 reads tool_key entries (report._spent_ask), only to choose which
+             # obtaining call's seal a confirm spent; it prints nothing of them. The canary's second tier call seals no
+             # slot (canary.confirm_scan names no label to run.seal_obtained), so its confirm's line names the one obtaining call
+             # by the rule for a chain whose seals name no call. tests/test_report.py writes crossed seals and a spend in the
+             # shape toolkey writes them, and tests/test_run.py holds the run loop's seal to that shape (its call id on the
+             # added entry).
+             "tool_key": "planted by tests/test_report.py's confirm cases, which write seal and spend entries in toolkey's shape",
              # The egress authority's two kinds came with 1b.5; section 9 reads them from 1b.8. They are written by
              # run.execute for a proxied call, which the canary does not make; tests/test_report.py makes one on the
              # fake backend and holds the sanitized tier to the name's host handle.
@@ -579,11 +611,15 @@ def test_collect_lists_the_pyrit_candidate_and_the_hand_built_ai_finding_is_a_ve
     # Collect lists the PyRIT candidate from the canary's PyRIT record (canary.pyrit_scan), so it is judged
     # as collect really makes it. The canary's verified garak finding stays built by hand (canary.garak_scan): no
     # command writes a garak verdict, so collect never makes one, and it alone fills the ai reproduce block's strings
-    # for the schema test below.
+    # for the schema test below, beside the PyRIT candidate verified on the second tier by hand (canary.obtained_found),
+    # whose block alone names an obtain label. The second tier record gives a candidate of its own,
+    # naming its obtain label, beside the canary one.
     listed = [f for f in made.collected if f.get("lane") == "ai"]
-    assert [(f["found_by"]["tool"], f["status"]) for f in listed] == [("pyrit", "candidate")]
-    (hand,) = [f for f in made.found if f.get("lane") == "ai" and f not in made.collected]
-    assert (hand["found_by"]["tool"], hand["status"]) == ("garak", "verified") and made.found[:-2] == made.collected
+    assert sorted((f["found_by"]["tool"], f["status"], "obtain_label" in f["standards"]) for f in listed) == [
+        ("pyrit", "candidate", False), ("pyrit", "candidate", True)]
+    hand = [f for f in made.found if f.get("lane") == "ai" and f not in made.collected]
+    assert [(f["found_by"]["tool"], f["status"], "obtain" in f["reproduce"]) for f in hand] == [("garak", "verified", False), ("pyrit", "verified", True)]
+    assert made.found[:-3] == made.collected
 
 
 def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
@@ -591,7 +627,7 @@ def test_collect_lists_no_callback_confirmed_probe_in_the_canary_yet(made):
     # scan. Once it does, the hand-built one must go, so the schema test below judges the finding collect really makes.
     listed = [f["id"] for f in made.collected if "callback" in (f.get("reproduce") or {})]
     assert listed == [], f"findings.collect now lists callback-confirmed findings {listed}: drop canary.probe_found from Canary.found in tests/canary.py build"
-    assert "callback" in made.found[-2]["reproduce"] and findings.problems(made.found[-2]) == []
+    assert "callback" in made.found[-3]["reproduce"] and findings.problems(made.found[-3]) == []
 
 
 def test_every_string_property_of_the_finding_schema_is_filled(made):

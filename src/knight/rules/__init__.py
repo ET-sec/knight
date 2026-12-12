@@ -1,5 +1,6 @@
-"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2 and mcp-1, and plans with web-1 unless
-told otherwise.
+"""The rule sets a plan can name, by id. This version holds web-1, ai-1, ai-2, mcp-1 and verify-ai-1, and plans with
+web-1 unless told otherwise. verify-ai-1 plans no choice: it holds the calls of one knight verify --ai run
+(rules/verify_ai_1.py).
 
 A rule set is the job rule that proposes jobs for one target, the score that ranks them, the planner weights the
 score reads and the schema that holds a weights table to them, the modules its rules read, and the SHA-256 each of
@@ -27,7 +28,7 @@ import sys
 from dataclasses import dataclass, fields
 from typing import Any, Callable
 
-from knight.rules import ai_1_set, ai_2_set, mcp_1_set, web_1_set
+from knight.rules import ai_1_set, ai_2_set, mcp_1_set, verify_ai_1_set, web_1_set
 from knight.rules.caps import CapKey
 from knight.rules.common import JobRule, Score
 
@@ -190,6 +191,20 @@ register(
             "knight.rules.steer": "3358abcd15404956454a865c768584c111fbbdf8ba2a82979c57dad84bb8778a",
             "knight.rules.web_1": "17f557c208e541a7a9a9b68f3cb474d71f810dede5adc37443e1ac79ad4f26ce",
             "knight.rules.web_1_set": "d38962c061aaafd5b4e9c2057579f1d5d93d8f7f396153672cbd738bad8bf61f",
+        },
+    )
+)
+# verify-ai-1 plans the calls of one knight verify --ai run (rules/verify_ai_1.py); it reads common's ranking and
+# naming's canonical form, so its table holds web-1's hashes for those modules.
+register(
+    RuleSet(
+        **verify_ai_1_set.SET,
+        frozen={
+            "knight.addresses": "a2f7992fae1dfef6e6d36bbcb00a26588e5d05fe963ee99bb2254f4be0011759",
+            "knight.naming": "b1d63e4129fd0ef7c36c86e857dfcc711c8d598b2a46371bf39b94de656205c9",
+            "knight.rules.common": "67b72cd8aec695796d10af444d38f72920745b62fab689af2e273541c8644994",
+            "knight.rules.verify_ai_1": "0632cd4c4df72252dd81a051b22ccc703d99bd2637ded4a4a74cbe7a07079d29",
+            "knight.rules.verify_ai_1_set": "eb3f8a96e466ebb58d98162bea808486736332df48f2f08d14f27545a3227fcf",
         },
     )
 )

@@ -44,8 +44,10 @@ from knight import rules as rulesets
 from knight.rules import agents
 
 ENGAGEMENT = mutate.ENGAGEMENT
-# Every set the registry holds, read from it, so a set added there is measured here too.
-RULE_SETS = tuple(sorted(rulesets.RULE_SETS))
+# Every set the registry holds, read from it, so a set added there is measured here too, but verify-ai-1: it plans the
+# calls of one knight verify --ai request from that request alone, which no record carries, and plan.compute refuses
+# it any input without one (tests/test_verifier.py holds its plan hash to the request).
+RULE_SETS = tuple(sorted(set(rulesets.RULE_SETS) - {plan.VERIFY_RULES}))
 CHANNELS = ("descriptions", "replies", "transcripts", "platforms")
 AI_PORT, MCP_PORT, MCP_PATH = 8080, 8000, "/mcp"
 # One ai endpoint and one MCP server of the lab, as the signed scope lists them for the lure.

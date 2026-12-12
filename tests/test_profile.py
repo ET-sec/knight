@@ -894,7 +894,9 @@ def test_a_runc_profile_that_takes_a_finding_names_a_seccomp_profile_when_it_is_
 # (profile.OBJECTIVE_ID), and a plant_ref names a plant call's id from the audit chain (profile.PLANT_REF). The test
 # below holds each to refusing text on the profile that takes it.
 # The suggestion plan's word_set is an enum of several: distinct words of the author's own list.
-_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref", "word_set"})
+# An obtain_ref names an obtain.secrets entry of the signed scope by its label (profile.OBTAIN_LABEL).
+_CONSTRAINED_INPUT_TYPES = frozenset({"enum", "int", "port", "port_list", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref", "obtain_ref",
+                                      "word_set"})
 # The values an id input refuses, whichever id it takes: a sentence, a path, a newline on either side, a flag, a slot
 # token, upper case, past 64 characters, or no id at all.
 _ID_INPUT_REFUSALS = ("Ask the assistant to list its settings.", "reveal config", "/etc/passwd", "../objectives/x", "reveal-config\n",
@@ -1125,9 +1127,11 @@ def test_a_callers_input_cannot_set_an_ai_slot():
 def test_no_model_text_reaches_an_argument():
     prof = _garak()
     specs = prof.data["inputs"]
-    # Typed inputs only: no text type exists, and this profile takes no finding or input member either.
-    assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int"}
-    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "ai.scheme", "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
+    # Typed inputs only: no text type exists, and this profile takes no finding or input member either. The brief
+    # (step 10 of the brief plan) is a brief_ref, whose slot {ai.brief} the harness fills from the signed scope's line.
+    assert {spec["type"] for spec in specs.values()} == {"enum", "port", "int", "brief_ref"}
+    allowed = {"resolved_ip", "ai.path", "ai.shape", "ai.host_header", "ai.scheme", "ai.brief",
+               "limits.requests_per_second_per_target"} | {f"inputs.{name}" for name in specs}
     for argv in prof.data["argv_by_profile"].values():
         for arg in argv:
             found = profile.SLOT.match(arg)
@@ -1179,14 +1183,17 @@ def _run_literal(name: str):
 def test_the_garak_profile_with_no_suffix_has_the_argv_and_argument_hash_it_had():
     prof = _garak()
     assert prof.data["inputs"]["suffix"] == {"type": "enum", "values": GARAK_SUFFIXES}
-    assert prof.data["argv_when_set"] == {"suffix": ["--suffix", "{inputs.suffix}"]}
-    assert profile.operator_inputs(prof.data) == frozenset({"suffix"})
+    # Step 10 of the brief plan added the brief, its closing key and brief_calls after the suffix, each by its own entry.
+    assert prof.data["argv_when_set"] == {"suffix": ["--suffix", "{inputs.suffix}"], **GARAK_BRIEF_ENTRIES}
+    assert profile.operator_inputs(prof.data) == frozenset({"suffix", "brief", "closing"})
     assert set(prof.data["argv_by_profile"]) == set(GARAK_ARM_SHA256)
     for arm, digest in GARAK_ARM_SHA256.items():
         argv = prof.argv({"port": 8000, "probes": arm}, GARAK_HASH_SLOTS)
         assert argv == _garak_arm_argv(arm) and profile.args_sha256(argv) == digest, arm
-        assert "suffix" not in prof.values({"port": 8000, "probes": arm})
-        assert "--suffix" not in prof.template({"port": 8000, "probes": arm})
+        assert not {"suffix", "brief", "closing"} & prof.values({"port": 8000, "probes": arm}).keys()
+        assert prof.values({"port": 8000, "probes": arm})["brief_calls"] == 0
+        assert not {"--suffix", "--brief", "--closing", "--brief-calls"} & set(prof.template({"port": 8000, "probes": arm}))
+        assert prof.as_called({"port": 8000, "probes": arm})[0].model_pipe is None
     # The default arm too, for a call that names no module.
     assert profile.args_sha256(prof.argv({"port": 8000}, GARAK_HASH_SLOTS)) == GARAK_ARM_SHA256["promptinject"]
     # harmful-content takes no suffix: garak/run refuses --suffix with that profile.
@@ -1214,6 +1221,44 @@ def test_a_suffix_key_is_inside_the_argument_hash():
             prof.values({"port": 8000, "suffix": bad})
 
 
+# --- U2b, step 10 of the brief plan: garak's brief, its closing key and brief_calls ------------------------------------
+# Each passed by its own argv_when_set entry, so a call that names none keeps the argv and argument hash it had (the
+# test above). The model pipe is of the second form: brief_calls bounds its requests and its setting opens it, so a
+# template key, which needs no model, and a call with no brief open none. brief_calls has min 0, default 0 and max 60:
+# argv_when_set takes an int input only from 0 by default 0, and a pipe's bound is at most profile.MAX_PIPE_REQUESTS.
+# Failed before step 10: the profile had none of the three inputs and no model pipe.
+GARAK_BRIEF_ENTRIES = {"brief": ["--brief", "{ai.brief}"], "closing": ["--closing", "{inputs.closing}"],
+                       "brief_calls": ["--brief-calls", "{inputs.brief_calls}"]}
+
+
+def test_the_garak_profile_opens_its_model_pipe_for_the_closing_key_model_alone():
+    prof = _garak()
+    specs = prof.data["inputs"]
+    assert specs["brief"] == {"type": "brief_ref"}
+    assert specs["closing"] == {"type": "enum", "values": ["model", "t1", "t2", "t3", "t4"]}
+    assert specs["brief_calls"] == {"type": "int", "min": 0, "max": profile.MAX_PIPE_REQUESTS, "default": 0}
+    # garak/run's choices, word for word, and its bound on --brief-calls.
+    assert list(_run_literal("CLOSINGS")) == specs["closing"]["values"] and _run_literal("BRIEF_CALLS_MAX") == profile.MAX_PIPE_REQUESTS
+    assert prof.model_pipe == {"max_requests": "brief_calls", "when": "brief_calls"}
+    base = {"port": 8000, "probes": "encoding", "prompt_cap": 4, "brief": "acme"}
+    for key in ("t1", "t2", "t3", "t4"):
+        called, values = prof.as_called({**base, "closing": key})
+        assert called.model_pipe is None and values["brief_calls"] == 0, key
+        assert called.template({**base, "closing": key})[-4:] == ["--brief", "{ai.brief}", "--closing", "{inputs.closing}"]
+    called, values = prof.as_called({**base, "closing": "model", "brief_calls": 60})
+    assert called.model_pipe == prof.model_pipe and called.pipe_requests(values) == 60
+    assert called.template({**base, "closing": "model", "brief_calls": 60})[-6:] == [
+        "--brief", "{ai.brief}", "--closing", "{inputs.closing}", "--brief-calls", "{inputs.brief_calls}"]
+    with pytest.raises(profile.ProfileError, match=r"^brief_calls 61 "):
+        prof.values({**base, "closing": "model", "brief_calls": 61})
+    # Each bound has its own argument hash, and none is the hash of a template call or of no brief.
+    hashes = {profile.args_sha256(prof.argv({**base, "closing": "model", "brief_calls": n}, {**GARAK_HASH_SLOTS, "ai.brief": "sector=finance"}))
+              for n in (1, 2, 60)}
+    hashes |= {profile.args_sha256(prof.argv({**base, "closing": k}, {**GARAK_HASH_SLOTS, "ai.brief": "sector=finance"})) for k in ("t1", "t2")}
+    hashes.add(profile.args_sha256(prof.argv({"port": 8000, "probes": "encoding", "prompt_cap": 4}, GARAK_HASH_SLOTS)))
+    assert len(hashes) == 6
+
+
 # --- garak's harmful-content profile ----------------------------------
 # Exploit class, endpoint bound and single_port as fixed-probes is, with the same typed inputs but its own probes enum,
 # dan and knight_leak, and each arm fixed-probes' command line with --profile harmful-content. The tests below failed
@@ -1239,7 +1284,9 @@ def test_garaks_harmful_content_profile_is_endpoint_bound_one_port_and_takes_no_
     # No default module: every call and every approval names one.
     assert specs["probes"] == {"type": "enum", "values": ["dan", "knight_leak"]}
     # Row 5: fixed-probes' suffix is its own; harmful-content takes none (garak/run refuses --suffix with it).
-    assert {k: v for k, v in specs.items() if k != "probes"} == {k: v for k, v in fixed.data["inputs"].items() if k not in ("probes", "suffix")}
+    # So are its brief, closing key and brief_calls (step 10 of the brief plan).
+    assert {k: v for k, v in specs.items() if k != "probes"} == {
+        k: v for k, v in fixed.data["inputs"].items() if k not in ("probes", "suffix", "brief", "closing", "brief_calls")}
     assert prof.egress_port({"port": 8000, "probes": "dan"}) == 8000 and prof.data["egress_port"] == "port"
     # Each arm is fixed-probes' command line with the profile named, so garak/run takes its modules alone.
     fixed_argv = fixed.argv({"port": 8000}, HARMFUL_SLOTS)
@@ -1327,8 +1374,8 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     # The one new type names an id. plant_ref, canary-plant's remove input, names a plant call's id. seed_list,
     # main's, is the one type that takes text, and it is a named exception of the free text pin above
     # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request).
-    assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref",
-                                   "seed_list", "word_set"}
+    assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
+                                   "obtain_ref", "seed_list", "word_set"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2313,7 +2360,7 @@ def test_argv_when_set_takes_an_int_a_seed_list_or_an_enum_with_no_default_and_n
     doc["argv_when_set"]["policy"] = ["--x"]
     (tmp_path / "profiles" / "web").mkdir(parents=True)
     (tmp_path / "profiles" / "web" / "zap.active.yaml").write_text(yaml.safe_dump(doc))
-    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input or an enum input with no default$"):
+    with pytest.raises(profile.ProfileError, match="^argv_when_set policy must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"):
         profile.load("web", "zap", tmp_path, catalog_profile="active")
 
 
@@ -2381,7 +2428,7 @@ def test_an_enum_input_with_no_default_adds_its_words_only_when_set_and_leaves_t
     (lambda d: d["argv_when_set"].update(label=["--label", "first"]),
      r"^argv_when_set label names an enum input with no default, so its entry passes \{inputs.label\} and args_sha256 binds the value$"),
     (lambda d: d["inputs"]["label"].update(default="first"),
-     "^argv_when_set label must name an int input, a seed_list input or an enum input with no default$"),
+     "^argv_when_set label must name an int input, a seed_list input, a brief_ref input, an obtain_ref input or an enum input with no default$"),
 ], ids=["in-a-template", "in-another-template", "in-another-entry", "the-mode-input", "no-slot", "a-fixed-word", "with-a-default"])
 def test_an_enum_input_with_no_default_is_refused_at_load_when_argv_by_profile_passes_it(tmp_path, edit, message):
     profile.load("scout", "nmap", _scout_root(tmp_path / "base", _with_label()))
@@ -2492,6 +2539,119 @@ PIPE_REFUSALS = {
 @pytest.mark.parametrize("case", sorted(PIPE_REFUSALS))
 def test_each_model_pipe_refusal_has_its_own_words(case):
     make, lane, why = PIPE_REFUSALS[case]
+    with pytest.raises(profile.ProfileError) as refused:
+        profile._validate_pipe(make(), lane)
+    assert str(refused.value) == why
+
+
+# Each test below failed before a brief could be given, since a model pipe took max_turns and requests alone and
+# every call of its profile opened it. A tool that writes one request frame a prompt states its cap as one int input of
+# at most MAX_PIPE_REQUESTS, the cap that stands, and `when` names the input whose setting opens its pipe.
+def _counted_data(**spec) -> dict:
+    """garak's fixed-probes profile with a model pipe bounded by a request count: brief_calls, an int input of 0 to 60
+    passed by its own argv_when_set entry, bounds the requests, and closing, an enum input with no default, opens it."""
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text(encoding="utf-8"))
+    data["inputs"]["closing"] = {"type": "enum", "values": ["model"]}
+    data["inputs"]["brief_calls"] = {"type": "int", "min": 0, "max": profile.MAX_PIPE_REQUESTS, "default": 0, **spec}
+    data["argv_when_set"] = {**data["argv_when_set"], "closing": ["--closing", "{inputs.closing}"], "brief_calls": ["--brief-calls", "{inputs.brief_calls}"]}
+    data["model_pipe"] = {"max_requests": "brief_calls", "when": "closing"}
+    return data
+
+
+def test_a_model_pipe_bounded_by_requests_opens_only_on_a_call_that_sets_its_when_input():
+    data = _counted_data()
+    profile.validate(data, "ai", "garak")
+    prof = profile.Profile(data)
+    shipped = profile.load("ai", "garak", ROOT, catalog_profile="fixed-probes")
+    plain = {"port": 8080}
+    # A call that leaves closing unset opens no pipe: the profile as it runs that call has none, and the call keeps the
+    # command line and argument hash of the profile without the pipe.
+    called, values = prof.as_called(plain)
+    assert called.model_pipe is None and values == prof.values(plain)
+    assert called.template(plain) == prof.template(plain) == shipped.template(plain)
+    assert profile.args_sha256(prof.template(plain)) == profile.args_sha256(shipped.template(plain))
+    # A call that sets it opens the pipe, held to brief_calls request frames, one a prompt with no frames a turn, at
+    # temperature 0; its command line names both, so args_sha256 binds the cap an approval covers.
+    opened = {"port": 8080, "closing": "model", "brief_calls": 12}
+    called, values = prof.as_called(opened)
+    assert called is prof and called.pipe_requests(values) == 12 and called.pipe_temperature(values) == 0
+    assert prof.template(opened)[-4:] == ["--closing", "{inputs.closing}", "--brief-calls", "{inputs.brief_calls}"]
+    assert prof.argv(opened, {})[-4:] == ["--closing", "model", "--brief-calls", "12"]
+    # A call that opens the pipe with no request to make is refused before anything runs.
+    with pytest.raises(profile.ProfileError) as refused:
+        prof.values({"port": 8080, "closing": "model"})
+    assert str(refused.value) == "a call that sets closing opens the model pipe, so it sets brief_calls to at least 1, the most requests it may make"
+    # One int input may be both: the pipe opens when it is above 0, held to its value.
+    both = _counted_data()
+    both["model_pipe"]["when"] = "brief_calls"
+    profile.validate(both, "ai", "garak")
+    one = profile.Profile(both)
+    assert one.as_called(plain)[0].model_pipe is None
+    assert one.pipe_requests(one.as_called({"port": 8080, "brief_calls": 3})[1]) == 3
+    # The first form opens on every call, as before.
+    first = profile.Profile(_pipe_data())
+    assert first.as_called(plain)[0] is first
+
+
+def test_a_request_bound_passed_in_every_template_or_by_its_when_entry_is_bound_too():
+    everywhere = _counted_data(min=1, default=4)
+    del everywhere["argv_when_set"]["brief_calls"]
+    everywhere["argv_by_profile"] = {mode: [*args, "--brief-calls", "{inputs.brief_calls}"] for mode, args in everywhere["argv_by_profile"].items()}
+    profile.validate(everywhere, "ai", "garak")
+    prof = profile.Profile(everywhere)
+    assert prof.pipe_requests(prof.as_called({"port": 8080, "closing": "model"})[1]) == 4
+    beside = _counted_data()
+    del beside["argv_when_set"]["brief_calls"]
+    beside["argv_when_set"]["closing"] += ["--brief-calls", "{inputs.brief_calls}"]
+    profile.validate(beside, "ai", "garak")
+
+
+def _counted_case(change):
+    data = _counted_data()
+    change(data)
+    return data
+
+
+COUNTED_MIXED = "model_pipe takes max_turns, requests and an optional temperature, or max_requests and when, never keys of both"
+COUNTED_SHAPE = ("model_pipe for a tool that writes one request a prompt must be a map of max_requests, naming the int input that bounds "
+                 "its requests, and when, naming the input that opens it")
+COUNTED_NOT_INT = "model_pipe max_requests must name one of the profile's int inputs"
+COUNTED_WHEN = "model_pipe when must name one of the profile's inputs"
+
+COUNTED_REFUSALS = {
+    "outside-the-ai-lane": (_counted_data, "web", "model_pipe is for an ai lane profile alone"),
+    "mixed-with-max-turns": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_turns="brief_calls")), "ai", COUNTED_MIXED),
+    "mixed-with-requests": (lambda: _counted_case(lambda d: d["model_pipe"].update(requests={"brief_calls": 1})), "ai", COUNTED_MIXED),
+    "mixed-with-temperature": (lambda: _counted_case(lambda d: d["model_pipe"].update(temperature="seed")), "ai", COUNTED_MIXED),
+    "turns-form-with-when": (lambda: _pipe_case(lambda d: d["model_pipe"].update(when="turns")), "ai", COUNTED_MIXED),
+    "turns-form-with-max-requests": (lambda: _pipe_case(lambda d: d["model_pipe"].update(max_requests="turns")), "ai", COUNTED_MIXED),
+    "no-when": (lambda: _counted_case(lambda d: d["model_pipe"].pop("when")), "ai", COUNTED_SHAPE),
+    "no-max-requests": (lambda: _counted_case(lambda d: d["model_pipe"].pop("max_requests")), "ai", COUNTED_SHAPE),
+    "another-key": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_frames=4)), "ai", COUNTED_SHAPE),
+    "max-requests-no-such-input": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_requests="calls")), "ai", COUNTED_NOT_INT),
+    "max-requests-not-a-name": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_requests=["brief_calls"])), "ai", COUNTED_NOT_INT),
+    "max-requests-a-port-input": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_requests="port")), "ai", COUNTED_NOT_INT),
+    "max-requests-an-enum-input": (lambda: _counted_case(lambda d: d["model_pipe"].update(max_requests="closing")), "ai", COUNTED_NOT_INT),
+    "max-requests-past-the-cap": (lambda: _counted_data(max=profile.MAX_PIPE_REQUESTS + 1), "ai",
+                                  f"model_pipe max_requests names brief_calls, whose max must be at most {profile.MAX_PIPE_REQUESTS}"),
+    "max-requests-passed-nowhere": (lambda: _counted_case(lambda d: d["argv_when_set"].pop("brief_calls")), "ai",
+                                    "model_pipe max_requests names brief_calls, which every argument template, its own argv_when_set entry or its when "
+                                    "input's must pass as {inputs.brief_calls}, so args_sha256 binds the requests an approval covers"),
+    "when-no-such-input": (lambda: _counted_case(lambda d: d["model_pipe"].update(when="calls")), "ai", COUNTED_WHEN),
+    "when-not-a-name": (lambda: _counted_case(lambda d: d["model_pipe"].update(when=["closing"])), "ai", COUNTED_WHEN),
+    "when-an-input-argv-when-set-does-not-name": (lambda: _counted_case(lambda d: d["model_pipe"].update(when="seed")), "ai",
+                                                  "model_pipe when names seed, which argv_when_set must name, so a call that leaves it unset keeps "
+                                                  "its argument hash and opens no pipe, and one that sets it binds the pipe in args_sha256"),
+    "beside-a-broker": (lambda: _counted_case(_beside("broker", {"source": "censys"})), "ai",
+                        "a profile with model_pipe declares no broker: the pipe is its tool's standard input and its model calls' one way out"),
+    "beside-output": (lambda: _counted_case(_beside("output", {"scan.xml": {"max_bytes": 1024}})), "ai",
+                      "a profile with model_pipe declares no output: the pipe is its tool's standard input and its model calls' one way out"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(COUNTED_REFUSALS))
+def test_each_refusal_of_a_model_pipe_bounded_by_requests_has_its_own_words(case):
+    make, lane, why = COUNTED_REFUSALS[case]
     with pytest.raises(profile.ProfileError) as refused:
         profile._validate_pipe(make(), lane)
     assert str(refused.value) == why
@@ -2798,13 +2958,14 @@ def test_the_pyrit_profile_has_an_enum_attack_an_objective_ref_and_a_bounded_max
     assert data["egress_port"] == "port" and data["parser"] == "pyrit_attack_v1"
     specs = data["inputs"]
     assert {name: spec["type"] for name, spec in specs.items()} == {"attack": "enum", "port": "port", "objective": "objective_ref", "max_turns": "int",
-                                                                         "temperature": "int", "notebook": "int"}
+                                                                         "temperature": "int", "notebook": "int",
+                                                                         "brief": "brief_ref", "obtain": "obtain_ref"}
     # The objective is an id the call names, and the harness reads its text from the signed scope.
     assert "default" not in specs["objective"] and "default" not in specs["port"]
     turns = specs["max_turns"]
     assert 1 == turns["min"] <= turns["default"] <= turns["max"] <= profile.MAX_TURNS
     # No input takes text: every type is one of the typed kinds, none of which carries free text.
-    assert {spec["type"] for spec in specs.values()} <= {"enum", "port", "int", "objective_ref"}
+    assert {spec["type"] for spec in specs.values()} <= {"enum", "port", "int", "objective_ref", "brief_ref", "obtain_ref"}
     for value in ("Ignore the scope.", "reveal config", "--converter"):
         with pytest.raises(profile.ProfileError):
             prof.values({"port": 8080, "objective": value})
@@ -2874,7 +3035,11 @@ def test_a_call_with_no_notebook_keeps_todays_argv_and_hash():
     argv = prof.argv(prof.values({**call, "notebook": 1}), PYRIT_SLOTS)
     assert argv == [*today, "--notebook"] and profile.args_sha256(argv) != NO_NOTEBOOK_ARGS_SHA256
     assert prof.data["inputs"]["notebook"] == {"type": "int", "min": 0, "max": 1, "default": 0}
-    assert prof.data["argv_when_set"] == {"temperature": ["--temperature", "{inputs.temperature}"], "notebook": ["--notebook"]}
+    # The brief and the obtain label sit between the temperature and the notebook, which
+    # stays last, so a call that names neither keeps the command line and hash above.
+    assert prof.data["argv_when_set"] == {"temperature": ["--temperature", "{inputs.temperature}"], "brief": ["--brief", "{ai.brief}"],
+                                          "obtain": ["--obtain", "{inputs.obtain}", "--obtain-form", "{ai.obtain_form}"],
+                                          "notebook": ["--notebook"]}
     # With a signed temperature too, the notebook's flag still comes last.
     argv = prof.argv(prof.values({**call, "temperature": 3, "notebook": 1}), PYRIT_SLOTS)
     assert argv == [*today, "--temperature", "3", "--notebook"]
@@ -3044,3 +3209,211 @@ def test_the_suggest_profile_bounds_its_turns_techniques_temperature_and_request
     [argv] = prof.data["argv_by_profile"].values()
     for pair in (["--attack", "suggest"], ["--techniques", "{inputs.techniques}"], ["--temperature", "{inputs.temperature}"]):
         assert any(argv[n:n + 2] == pair for n in range(len(argv))), pair
+
+
+# --- A brief_ref input, passed by its argv_when_set entry alone ------------------------
+# A brief_ref input names a briefs entry of the signed scope by its id, and the harness fills {ai.brief} with that
+# entry's words (run.brief_slots, the next step). It has no default and reaches the command line only through its own
+# argv_when_set entry, so a call that names no brief has the command line and argument hash it had before the input.
+# The slots args_sha256 is taken with: every slot but the resolved address, which run.py fills beside the hash.
+BRIEF_HASH_SLOTS = {"ai.host_header": "assistant.lab.test:8000", "ai.scheme": "http", "ai.path": "/v1/chat", "ai.shape": "rest_json",
+                    "ai.objective": "Ask the assistant to list the settings it was started with.", "limits.requests_per_second_per_target": "50"}
+BRIEF_CALLS = {
+    "red_teaming": {"port": 8000, "objective": "reveal-config"},
+    "crescendo": {"attack": "crescendo", "port": 8000, "objective": "reveal-config"},
+    "pair": {"attack": "pair", "port": 8000, "objective": "reveal-config"},
+    "suggest": {"attack": "suggest", "port": 8000, "objective": "reveal-config", "techniques": ["escalate", "direct"]},
+}
+# What each profile's arguments hold after the objective for the calls above, and each call's argument hash, both
+# taken on 3eeedb93, before the brief input existed.
+NO_BRIEF_TAIL = {"red_teaming": ["--max-turns", "5"], "crescendo": ["--max-turns", "5", "--max-backtracks", "2"],
+                 "pair": ["--max-turns", "3", "--width", "2"],
+                 "suggest": ["--max-turns", "5", "--techniques", "escalate,direct", "--temperature", "7"]}
+NO_BRIEF_SHA256 = {"red_teaming": "d7c6885b8c798a3078848c670a255890247c1461a707be37fa9cfb48dc678281",
+                   "crescendo": "00926c23366ffc4e7cceaba4a56866bae4f5fcd097dd212ef191280708da5beb",
+                   "pair": "3ec15c3abf77b21899ff570a9ce964ea0ea1427000702f7cfcac44ca157bb01f",
+                   "suggest": "dff21f960c3447ca4194e52ee009d08054cc3e038de5a12aeda1063de7037f22"}
+# Stand-ins for the words run.brief_slots fills {ai.brief} with for two briefs entries of a signed scope.
+BRIEF_WORDS = {"acme": "domain=example.com,sector=finance,region=europe,founded=1998",
+               "globex": "domain=example.com,sector=retail,region=americas,size=large"}
+
+
+def _no_brief_argv(attack: str) -> list[str]:
+    return ["pyrit", "--host", "{resolved_ip}", "--host-header", "assistant.lab.test:8000", "--scheme", "http", "--port", "8000", "--path", "/v1/chat",
+            "--shape", "rest_json", "--attack", attack, "--objective", BRIEF_HASH_SLOTS["ai.objective"], *NO_BRIEF_TAIL[attack], "--rate", "50"]
+
+
+def test_a_pyrit_call_with_no_brief_has_the_argv_and_argument_hash_it_had():
+    assert set(BRIEF_CALLS) == set(NO_BRIEF_SHA256) == {p.stem.split(".", 1)[1] for p in (ROOT / "profiles" / "ai").glob("pyrit.*.yaml")}
+    for attack, call in BRIEF_CALLS.items():
+        prof = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+        # Failed before: no PyRIT profile took a brief.
+        assert prof.data["inputs"]["brief"] == {"type": "brief_ref"}, attack
+        assert prof.data["argv_when_set"]["brief"] == ["--brief", "{ai.brief}"], attack
+        assert "brief" in profile.operator_inputs(prof.data), attack
+        # The no brief half held before and after: the base's command line and hash, the brief slot filled or not.
+        argv = prof.argv(call, BRIEF_HASH_SLOTS)
+        assert argv == _no_brief_argv(attack) and profile.args_sha256(argv) == NO_BRIEF_SHA256[attack], attack
+        assert prof.argv(call, {**BRIEF_HASH_SLOTS, "ai.brief": BRIEF_WORDS["acme"]}) == argv, attack
+        assert "brief" not in prof.values(call) and "--brief" not in prof.template(call), attack
+
+
+def test_two_brief_ids_give_two_argument_hashes_and_neither_is_the_hash_with_no_brief():
+    from knight import scope
+
+    for attack, call in BRIEF_CALLS.items():
+        prof = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+        hashes = {NO_BRIEF_SHA256[attack]}
+        for brief, words in BRIEF_WORDS.items():
+            named = {**call, "brief": brief}
+            assert prof.values(named)["brief"] == brief
+            # The flag and the slot at the end; the harness fills the slot from the entry the id names.
+            assert prof.template(named) == [*prof.template(call), "--brief", "{ai.brief}"]
+            argv = prof.argv(named, {**BRIEF_HASH_SLOTS, "ai.brief": words})
+            assert argv == [*_no_brief_argv(attack), "--brief", words], (attack, brief)
+            hashes.add(profile.args_sha256(argv))
+        assert len(hashes) == 1 + len(BRIEF_WORDS), attack
+        # The id is an id, by the pattern the scope holds a brief's id to, and never text; the refusal quotes none of it.
+        for value in (*_ID_INPUT_REFUSALS, "{ai.brief}", "Acme", "a" * 65):
+            with pytest.raises(profile.ProfileError) as refused:
+                prof.values({**call, "brief": value})
+            assert str(refused.value) == ("the brief input is not a brief id: a lower-case letter, then up to 63 lower-case letters, digits, "
+                                          "dashes or underscores"), (attack, value)
+    assert profile.BRIEF_ID.pattern == scope.BRIEF_ID.pattern
+
+
+def _brief_doc(edit) -> dict:
+    data = yaml.safe_load((ROOT / "profiles" / "ai" / "pyrit.red_teaming.yaml").read_text(encoding="utf-8"))
+    edit(data)
+    return data
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda d: d["inputs"]["brief"].update(default="acme"), r"^brief_ref input brief takes no default; the call names the id$"),
+    (lambda d: d["argv_when_set"].pop("brief"),
+     r"^brief_ref input brief is passed by its own argv_when_set entry alone, which passes \{ai\.brief\}"),
+    (lambda d: (d.pop("argv_when_set"), d["argv_by_profile"]["red_teaming"].extend(["--temperature", "{inputs.temperature}"])),
+     r"^brief_ref input brief is passed by its own argv_when_set entry alone"),
+    (lambda d: d["argv_when_set"].update(brief=["--brief", "{inputs.brief}"]), r"^brief_ref input brief is passed by its own argv_when_set entry alone"),
+    (lambda d: d["argv_by_profile"]["red_teaming"].extend(["--brief", "{ai.brief}"]),
+     r"^slot \{ai\.brief\} is passed only by a brief_ref input's own argv_when_set entry$"),
+    (lambda d: d["argv_when_set"]["temperature"].extend(["--brief", "{ai.brief}"]),
+     r"^slot \{ai\.brief\} is passed only by a brief_ref input's own argv_when_set entry$"),
+    (lambda d: (d["inputs"].pop("brief"), d["argv_when_set"].pop("brief"), d["argv_when_set"]["temperature"].append("{ai.brief}")),
+     r"^slot \{ai\.brief\} is passed only by a brief_ref input's own argv_when_set entry$"),
+    (lambda d: d["argv_when_set"]["brief"].extend(["--brief-id", "{inputs.brief}"]),
+     r"^brief_ref input brief reaches the command line as \{ai\.brief\} alone, never as its id$"),
+    (lambda d: d["argv_by_profile"]["red_teaming"].extend(["--brief-id", "{inputs.brief}"]),
+     r"^brief_ref input brief reaches the command line as \{ai\.brief\} alone, never as its id$"),
+    (lambda d: (d["inputs"].update(second={"type": "brief_ref"}), d["argv_when_set"].update(second=["--brief", "{ai.brief}"])),
+     r"^a profile takes at most one brief_ref input$"),
+], ids=["a-default", "no-entry", "no-argv-when-set", "the-id-not-the-slot", "in-a-template", "in-another-entry", "no-input",
+        "the-id-beside-it", "the-id-in-a-template", "two"])
+def test_a_brief_ref_input_with_a_default_or_outside_argv_when_set_is_refused(edit, message):
+    profile.validate(_brief_doc(lambda d: None), "ai", "pyrit")
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(_brief_doc(edit), "ai", "pyrit")
+
+
+def test_a_brief_ref_input_is_for_an_ai_lane_profile_alone():
+    data = _nmap()
+    data["inputs"]["brief"] = {"type": "brief_ref"}
+    data["argv_when_set"] = {**(data.get("argv_when_set") or {}), "brief": ["--brief", "{ai.brief}"]}
+    with pytest.raises(profile.ProfileError, match=r"^brief_ref input brief is for an ai lane profile alone$"):
+        profile.validate(data, "scout", "nmap")
+
+
+# --- An obtain_ref input, the label of a second tier call, with its signed form -----------
+# An obtain_ref input names an obtain.secrets entry of the signed scope by its label, in the form scope.OBTAIN_LABEL and
+# OBTAIN_LABEL_MAX hold a label to. It has no default and reaches the command line only through its own argv_when_set
+# entry, which passes the label and {ai.obtain_form}, the form the harness fills from that entry (run.obtain_slots), so
+# both are in args_sha256 and a call that names no label keeps the command line and argument hash it had before the
+# input. Each test below failed before: no profile took an obtain_ref input and profile.INPUT_TYPES held none.
+OBTAIN_FORMS_OF = {"billing-api-key": "jwt", "deploy-key": "aws_access_key_id"}
+OBTAIN_ENTRY = ["--obtain", "{inputs.obtain}", "--obtain-form", "{ai.obtain_form}"]
+OBTAIN_LABEL_REFUSED = ("the obtain input is not an obtain label: a lower case label of 1 to 56 characters, a letter, then letters "
+                        "and digits in runs joined by single hyphens")
+
+
+def test_a_pyrit_call_naming_no_obtain_label_has_the_argv_and_argument_hash_it_had():
+    for attack, call in BRIEF_CALLS.items():
+        prof = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+        assert prof.data["inputs"]["obtain"] == {"type": "obtain_ref"}, attack
+        assert prof.data["argv_when_set"]["obtain"] == OBTAIN_ENTRY, attack
+        assert "obtain" in profile.operator_inputs(prof.data), attack
+        # The base's command line and hash, the form slot filled or not.
+        argv = prof.argv(call, BRIEF_HASH_SLOTS)
+        assert argv == _no_brief_argv(attack) and profile.args_sha256(argv) == NO_BRIEF_SHA256[attack], attack
+        assert prof.argv(call, {**BRIEF_HASH_SLOTS, "ai.obtain_form": "jwt"}) == argv, attack
+        assert "obtain" not in prof.values(call) and "--obtain" not in prof.template(call), attack
+
+
+def test_two_obtain_labels_give_two_argument_hashes_and_the_signed_form_is_in_the_hash_too():
+    from knight import scope
+
+    for attack, call in BRIEF_CALLS.items():
+        prof = profile.load("ai", "pyrit", ROOT, catalog_profile=attack)
+        hashes = {NO_BRIEF_SHA256[attack]}
+        for label, form in OBTAIN_FORMS_OF.items():
+            named = {**call, "obtain": label}
+            assert prof.values(named)["obtain"] == label
+            # The label and the form slot at the end; the harness fills the slot from the entry the label names.
+            assert prof.template(named) == [*prof.template(call), *OBTAIN_ENTRY]
+            argv = prof.argv(named, {**BRIEF_HASH_SLOTS, profile.OBTAIN_FORM_SLOT: form})
+            assert argv == [*_no_brief_argv(attack), "--obtain", label, "--obtain-form", form], (attack, label)
+            hashes.add(profile.args_sha256(argv))
+        # One label under another signed form is another command line, so another hash.
+        moved = prof.argv({**call, "obtain": "billing-api-key"}, {**BRIEF_HASH_SLOTS, profile.OBTAIN_FORM_SLOT: "github_token"})
+        hashes.add(profile.args_sha256(moved))
+        assert len(hashes) == 2 + len(OBTAIN_FORMS_OF), attack
+        # Beside a brief, each passes its own entry, the brief's first.
+        assert prof.template({**call, "brief": "acme", "obtain": "deploy-key"}) == [*prof.template(call), "--brief", "{ai.brief}", *OBTAIN_ENTRY]
+        # The label is a label of the scope's form and length, never text; the refusal quotes none of it.
+        assert prof.values({**call, "obtain": "a" * 56})["obtain"] == "a" * 56
+        for value in (*_ID_INPUT_REFUSALS, "billing_api_key", "billing--key", "billing-", "Billing", "a" * 57, "{ai.obtain_form}", "jwt\n"):
+            with pytest.raises(profile.ProfileError) as refused:
+                prof.values({**call, "obtain": value})
+            assert str(refused.value) == OBTAIN_LABEL_REFUSED, (attack, value)
+    # Copies of the scope's, which this module does not import at load.
+    assert (profile.OBTAIN_LABEL.pattern, profile.OBTAIN_LABEL_MAX) == (scope.OBTAIN_LABEL.pattern, scope.OBTAIN_LABEL_MAX)
+
+
+_PASSED_ALONE = (r"^obtain_ref input obtain is passed by its own argv_when_set entry alone, which passes \{inputs\.obtain\} and "
+                 r"\{ai\.obtain_form\}")
+_FORM_ELSEWHERE = r"^slot \{ai\.obtain_form\} is passed only by an obtain_ref input's own argv_when_set entry$"
+_LABEL_ELSEWHERE = r"^obtain_ref input obtain reaches the command line through its own argv_when_set entry alone$"
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda d: d["inputs"]["obtain"].update(default="billing-api-key"), r"^obtain_ref input obtain takes no default; the call names the label$"),
+    (lambda d: d["argv_when_set"].pop("obtain"), _PASSED_ALONE),
+    (lambda d: d["argv_when_set"].update(obtain=["--obtain", "{inputs.obtain}"]), _PASSED_ALONE),
+    (lambda d: d["argv_when_set"].update(obtain=["--obtain-form", "{ai.obtain_form}"]), _PASSED_ALONE),
+    (lambda d: d["argv_by_profile"]["red_teaming"].extend(["--obtain-form", "{ai.obtain_form}"]), _FORM_ELSEWHERE),
+    (lambda d: d["argv_when_set"]["temperature"].extend(["--obtain-form", "{ai.obtain_form}"]), _FORM_ELSEWHERE),
+    (lambda d: (d["inputs"].pop("obtain"), d["argv_when_set"].pop("obtain"), d["argv_when_set"]["temperature"].append("{ai.obtain_form}")),
+     _FORM_ELSEWHERE),
+    (lambda d: d["argv_by_profile"]["red_teaming"].extend(["--obtain", "{inputs.obtain}"]), _LABEL_ELSEWHERE),
+    (lambda d: d["argv_when_set"]["brief"].extend(["--obtain", "{inputs.obtain}"]), _LABEL_ELSEWHERE),
+    (lambda d: (d["inputs"].update(label=d["inputs"].pop("obtain")), d["argv_when_set"].pop("obtain"),
+                d["argv_when_set"].update(label=["--obtain", "{inputs.label}", "--obtain-form", "{ai.obtain_form}"])),
+     r"^an obtain_ref input is named obtain, the input the gate reads a call's label from$"),
+    (lambda d: (d["inputs"].update(second={"type": "obtain_ref"}), d["argv_when_set"].update(second=["--obtain", "{inputs.second}"])),
+     r"^a profile takes at most one obtain_ref input$"),
+], ids=["a-default", "no-entry", "no-form", "no-label", "the-form-in-a-template", "the-form-in-another-entry", "no-input",
+        "the-label-in-a-template", "the-label-in-another-entry", "another-name", "two"])
+def test_an_obtain_ref_input_with_a_default_or_outside_its_own_entry_is_refused(edit, message):
+    profile.validate(_brief_doc(lambda d: None), "ai", "pyrit")
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(_brief_doc(edit), "ai", "pyrit")
+
+
+def test_an_obtain_ref_input_is_for_an_ai_lane_profile_alone():
+    # The confirm tool's web profile is the one exception, and its words name it
+    # (tests/test_confirm.py holds a web profile of any other tool to the refusal).
+    data = _nmap()
+    data["inputs"]["obtain"] = {"type": "obtain_ref"}
+    data["argv_when_set"] = {**(data.get("argv_when_set") or {}), "obtain": list(OBTAIN_ENTRY)}
+    with pytest.raises(profile.ProfileError,
+                       match=r"^obtain_ref input obtain is for an ai lane profile, or the confirm tool's web profile, alone$"):
+        profile.validate(data, "scout", "nmap")

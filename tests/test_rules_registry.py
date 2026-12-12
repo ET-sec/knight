@@ -19,20 +19,21 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "knight"
 FORBIDDEN = {"knight.plan", "knight.graph", "knight.records", "knight.run"}
 
 
-def test_web_1_ai_1_ai_2_and_mcp_1_are_the_registered_rule_sets():
+def test_web_1_ai_1_ai_2_mcp_1_and_verify_ai_1_are_the_registered_rule_sets():
     from knight import rules
 
-    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "web-1"}
+    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"}
     assert rules.DEFAULT == "web-1"
     web_1 = rules.get("web-1")
     assert web_1.id == "web-1"
     assert web_1.modules == ("knight.rules.web_1_set", "knight.rules.web_1", "knight.rules.common", "knight.naming", "knight.addresses")
+    assert rules.get("verify-ai-1").modules == ("knight.rules.verify_ai_1_set", "knight.rules.verify_ai_1", "knight.rules.common", "knight.naming", "knight.addresses")
 
 
 def test_an_unknown_rule_set_id_is_a_plain_error():
     from knight import rules
 
-    with pytest.raises(rules.RuleSetError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, web-1$"):
+    with pytest.raises(rules.RuleSetError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1$"):
         rules.get("scout-1")
 
 
@@ -51,7 +52,7 @@ def test_registering_a_second_rule_set_under_one_id_is_refused(monkeypatch):
         with pytest.raises(rules.RuleSetError, match="rule set 'web-1' is already registered"):
             rules.register(dataclasses.replace(stand_in, id="web-1"))
         assert rules.get("stand-in-1") is stand_in
-    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "web-1"}
+    assert set(rules.RULE_SETS) == {"ai-1", "ai-2", "mcp-1", "verify-ai-1", "web-1"}
 
 
 def _imports(path: Path) -> set[str]:
@@ -106,7 +107,7 @@ def test_records_graph_and_naming_refuse_a_target_with_one_sentence(target, text
 def test_a_plan_from_a_rule_set_this_version_does_not_hold_is_a_plan_error():
     from knight import plan
 
-    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, web-1$"):
+    with pytest.raises(plan.PlanError, match=r"^no rule set 'scout-1' is registered; this version holds ai-1, ai-2, mcp-1, verify-ai-1, web-1$"):
         plan.compute({}, rules="scout-1")
 
 

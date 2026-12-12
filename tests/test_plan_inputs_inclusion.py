@@ -49,8 +49,9 @@ from test_rules_registry import _imports
 from test_run import EXAMPLE, ROOT, SCAN, TEST_TAG, docker, home  # noqa: F401 - fixtures
 
 ENGAGEMENT = "lab-001"
-# Every set the registry holds, read from it.
-RULE_SETS = tuple(sorted(rules.RULE_SETS))
+# Every set the registry holds that plans from the chain, read from it. verify-ai-1 plans the calls one knight verify --ai
+# request names, and plan.make refuses it without one (tests/test_verifier.py holds its inputs).
+RULE_SETS = tuple(sorted(r for r in rules.RULE_SETS if r != "verify-ai-1"))
 SRC = ROOT / "src" / "knight"
 # The modules no planner module may import directly: the writers of a verdict or a pull (joust), a Navigator layer or an
 # activity log (defender), a report, the other exports (knight ci, Static Analysis Results Interchange Format (SARIF),

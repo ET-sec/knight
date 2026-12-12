@@ -886,14 +886,22 @@ PIPE_TOKENS = PIPE_CALLS * (64 * 1024 + 64 + 512)
 BUDGET = {"model_calls_max": 100, "tokens_max": 1_000_000}
 
 
-def pipe_repo(tmp_path, toml=PIPE_ON):
+def pipe_repo(tmp_path, toml=PIPE_ON, counted=False):
     """A copy of the profiles and catalog in which garak's fixed-probes profile declares a model pipe bounded by a turns
-    input, and config/knight.toml holding `toml`, or none when it is None."""
+    input, and config/knight.toml holding `toml`, or none when it is None. When `counted`, the pipe is the second form
+    instead: bounded by brief_calls, an int input of 0 to MAX_PIPE_REQUESTS, and opened by closing, an enum input with
+    no default, both passed by argv_when_set."""
     root = a_repo(tmp_path)
     data = yaml.safe_load((root / "profiles" / "ai" / "garak.fixed-probes.yaml").read_text())
-    data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2}
-    data["model_pipe"] = {"max_turns": "turns", "requests": {"turns": 4}}
-    data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
+    if counted:
+        data["inputs"]["closing"] = {"type": "enum", "values": ["model"]}
+        data["inputs"]["brief_calls"] = {"type": "int", "min": 0, "max": profile.MAX_PIPE_REQUESTS, "default": 0}
+        data["argv_when_set"] = {**data["argv_when_set"], "closing": ["--closing", "{inputs.closing}"], "brief_calls": ["--brief-calls", "{inputs.brief_calls}"]}
+        data["model_pipe"] = {"max_requests": "brief_calls", "when": "closing"}
+    else:
+        data["inputs"]["turns"] = {"type": "int", "min": 1, "max": profile.MAX_TURNS, "default": 2}
+        data["model_pipe"] = {"max_turns": "turns", "requests": {"turns": 4}}
+        data["argv_by_profile"] = {mode: [*argv, "--max-turns", "{inputs.turns}"] for mode, argv in data["argv_by_profile"].items()}
     (root / "profiles" / "ai" / "garak.fixed-probes.yaml").write_text(yaml.safe_dump(data))
     if toml is not None:
         (root / "config").mkdir()
@@ -1018,6 +1026,25 @@ def test_the_model_request_window_counts_advisor_and_model_pipe_calls_together(t
 # A refused model pipe job keeps its own figures, but its line said "at most 12
 # calls" beside the plan's "0 calls", as if it counted. Its line now says it is left out. Failed before: the line began
 # "model pipe at most 12 calls".
+# Failed before, since a model pipe took max_turns alone and every call of its profile opened it.
+# A job of a pipe bounded by a request count is estimated at one frame a request, and a job that leaves the pipe's
+# `when` input unset opens no pipe, so it has no model pipe figures and the plan reads no [model_pipe] for it.
+def test_a_pipe_bounded_by_requests_is_estimated_at_one_frame_a_request_and_only_for_a_job_that_sets_its_when_input(tmp_path):
+    root = pipe_repo(tmp_path, counted=True)
+    opened = candidate(6, "ai", "garak", {"port": 8080, "closing": "model", "brief_calls": 5}, "fixed-probes")
+    est = estimate.summarize(doc_with([NMAP, opened], limits=BUDGET), root=root)
+    assert est["jobs"][1]["model_pipe"] == {
+        "max_requests_input": "brief_calls", "max_requests": 5, "model_calls_at_most": 5,
+        "request_bytes_at_most": 65536, "framing_tokens": 64, "max_tokens": 512, "tokens_at_most": 5 * (65536 + 64 + 512), "refused_before_start": None,
+    }
+    assert est["model_pipe"]["jobs"] == [6] and est["model_pipe"]["model_calls_at_most"] == 5
+    assert ("    model pipe at most 5 calls (5 requests of brief_calls, one frame each), at most 330560 tokens (65536 request bytes, "
+            "64 framing and 512 output tokens a call)") in estimate.lines(est)
+    shut = candidate(6, "ai", "garak", {"port": 8080, "brief_calls": 5}, "fixed-probes")
+    est = estimate.summarize(doc_with([NMAP, shut], limits=BUDGET), root=root)
+    assert "model_pipe" not in est and "model_pipe" not in est["jobs"][1] and "model_pipe_config_sha256" not in est["inputs"]
+
+
 def test_a_refused_model_pipe_jobs_own_line_says_it_is_left_out(tmp_path):
     root = pipe_repo(tmp_path)
     est = estimate.summarize(doc_with([NMAP, GARAK_PIPE], limits={"wall_clock_max": "1h"}), root=root)

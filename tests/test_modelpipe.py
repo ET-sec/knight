@@ -1791,14 +1791,27 @@ def garak_report():
         return a.read() + b.read()
 
 
-def relay_profile(tmp_path, monkeypatch, config=CONFIG, declare=True, extra=(), requests=None):
+def relay_profile(tmp_path, monkeypatch, config=CONFIG, declare=True, extra=(), requests=None, counted=False):
     """garak's fixed-probes profile with its parser named and, when `declare`, a model pipe bounded by a turns input,
     read from a copy; the pipe's configuration is `config`, and `extra` is passed after every template. `requests` is the
-    pipe's request weights, FRAMES_PER_TURN a turn when none is given; a weight for backtracks adds that input, 0 to 5."""
+    pipe's request weights, FRAMES_PER_TURN a turn when none is given; a weight for backtracks adds that input, 0 to 5.
+    When `counted`, the pipe is the second form instead: brief_calls, an int input of 0 to MAX_PIPE_REQUESTS, bounds its
+    request frames, and opener, an enum input with no default, opens it; argv_when_set passes both. The copy drops the
+    real profile's own pipe and its brief and closing inputs, whose pairing run.closing_refusal checks, so each form
+    here is the run loop's alone."""
     data = copy.deepcopy(profile.load("ai", "garak", catalog_profile="fixed-probes").data)
     data["parser"] = "garak_report_v1"
     data["argv_by_profile"] = {mode: [*argv, *extra] for mode, argv in data["argv_by_profile"].items()}
-    if declare:
+    data.pop("model_pipe", None)
+    for name in ("brief", "closing", "brief_calls"):
+        data["inputs"].pop(name, None)
+        data["argv_when_set"].pop(name, None)
+    if counted:
+        data["inputs"]["opener"] = {"type": "enum", "values": ["model"]}
+        data["inputs"]["brief_calls"] = {"type": "int", "min": 0, "max": profile.MAX_PIPE_REQUESTS, "default": 0}
+        data["argv_when_set"] = {**data["argv_when_set"], "opener": ["--opener", "{inputs.opener}"], "brief_calls": ["--brief-calls", "{inputs.brief_calls}"]}
+        data["model_pipe"] = {"max_requests": "brief_calls", "when": "opener"}
+    elif declare:
         data["inputs"]["turns"] = {"type": "int", "min": 1, "max": 15, "default": 2}
         data["model_pipe"] = {"max_turns": "turns", "requests": requests or {"turns": modelpipe.FRAMES_PER_TURN}}
         if "backtracks" in (requests or {}):
@@ -1970,6 +1983,41 @@ def test_a_call_is_cut_at_the_request_cap_its_profile_states_for_its_inputs(veri
     p = pipe(requests=7)
     consumed(p, request() * 8 + report())
     assert p.error == modelpipe.FRAMES_CAP
+
+
+# Failed before, since a model pipe took max_turns and requests alone and opened on every call of
+# its profile. A pipe of the second form opens only on a call that sets its `when` input, and holds that call to the
+# request frames its max_requests input names, one frame a prompt, refusing the next with FRAMES_CAP.
+@needs_opa
+def test_a_pipe_bounded_by_requests_cuts_the_call_past_its_count_and_a_call_leaving_when_unset_opens_none(verified, home, docker, tmp_path, monkeypatch, model):
+    relay_profile(tmp_path, monkeypatch, counted=True)
+    made = []
+    real = modelpipe.Pipe
+
+    def spy(*args, **kwargs):
+        made.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(modelpipe, "Pipe", spy)
+    # opener left unset: no pipe, so no model budget is asked of the scope, the tool's stdout is its report, and the
+    # chain holds no model entry.
+    docker.stdout = garak_report()
+    result = run.execute(dict(CALL, run_id="g0", inputs={"port": 8080, "brief_calls": 3}), signed(verified, None), verified[2])
+    assert result.status == "done", result.reasons
+    assert made == [] and model.chats == [] and kinds(modelpipe.CALL) == []
+    stream = [request() * 4 + report(garak_report())]
+    monkeypatch.setattr(run.container, "_capture", two_way(lambda i, o, e: speak(i, o, stream[0]), {}))
+    opened = {"port": 8080, "opener": "model", "brief_calls": 3}
+    result = run.execute(dict(CALL, run_id="g1", inputs=opened), signed(verified), verified[2])
+    assert made[0][4] == 3 and result.status == "failed" and result.reasons == [run.MODEL_PIPE_REASON, modelpipe.FRAMES_CAP]
+    assert len(model.chats) == 3 and len(kinds(modelpipe.CALL)) == 3
+    stream[0] = request() * 3 + report(garak_report())
+    result = run.execute(dict(CALL, run_id="g2", inputs=opened), signed(verified), verified[2])
+    assert made[1][4] == 3 and result.status == "done", result.reasons
+    # A call that opens the pipe with no request to make is refused before anything runs.
+    result = run.execute(dict(CALL, run_id="g3", inputs={"port": 8080, "opener": "model"}), signed(verified), verified[2])
+    assert result.status == "refused" and len(made) == 2
+    assert result.reasons == ["a call that sets opener opens the model pipe, so it sets brief_calls to at least 1, the most requests it may make"]
 
 
 @needs_opa

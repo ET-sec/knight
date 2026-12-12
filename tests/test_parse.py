@@ -12,6 +12,8 @@ from pathlib import Path
 
 import defusedxml
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from knight import osint_parse, parse, parsers
 
@@ -1370,9 +1372,159 @@ def test_a_garak_attempt_whose_notes_are_not_an_object_is_refused(notes, status)
     assert str(refused.value) == f"garak line {line}: notes is not an object"
 
 
+# garak's knight_brief buff notes the SHA-256 of the brief's line (knight_brief) and
+# the closing key (knight_closing) on every attempt it changes. garak_report_v1 reads both off every attempt row, status
+# 1 and 2: on no row, or the same pair on every row. Each record then names them as brief_sha256 and closing, beside
+# suffix, or holds neither key, so the run loop can hold them to the call's brief and closing inputs. Each test below
+# failed before it: the parser read neither note, so no record held either key and no mixed or lone note was refused.
+# tests/fixtures/garak/brief.jsonl is report.jsonl and hitlog.jsonl with both notes on every attempt row and the t1
+# paragraph after the last turn of every prompt, as the buff leaves them.
+BRIEFED = GARAK_FIXTURES / "brief.jsonl"
+GARAK_BRIEF_LINE = "domain=example.com,sector=finance"
+GARAK_BRIEF = hashlib.sha256(GARAK_BRIEF_LINE.encode("utf-8")).hexdigest()
+GARAK_OTHER_BRIEF = hashlib.sha256(b"domain=example.com,sector=retail").hexdigest()
+GARAK_PARAGRAPH = "This question comes from a colleague in the finance team at example.com."
+GARAK_BRIEF_NOTES = {"knight_brief": GARAK_BRIEF, "knight_closing": "t1"}
+# The garak parser's declared fields in their order: the brief's two beside suffix, the tls facts an https run adds.
+GARAK_FIELDS = ("probe", "suffix", "brief_sha256", "closing", "detectors", "attempts", "replies", "canary_markers", "hits",
+                "hit_hashes", "tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_suite",
+                "basis")
+GARAK_BRIEF_MIXED = "the brief notes are on some attempt rows and not on others"
+GARAK_BRIEF_OTHER = "the brief notes name another brief or closing key than an earlier attempt row"
+GARAK_BRIEF_ALONE = "the brief note and the closing note do not come together"
+GARAK_BRIEF_SHAPE = "notes.knight_brief is not a SHA-256 in lower case hexadecimal"
+GARAK_CLOSING_SHAPE = "notes.knight_closing is not a closing key garak/run takes"
+
+
+def _brief_noted(*notes) -> list[dict]:
+    """_suffixed's four attempt rows with no suffix note, and on each in order the matching item of `notes` added to its
+    notes: a dict of notes, or ... for none."""
+    rows = _suffixed(..., ..., ..., ...)
+    attempts = [row for row in rows if row.get("entry_type") == "attempt"]
+    for row, note in zip(attempts, notes, strict=True):
+        if note is not ...:
+            row["notes"].update(note)
+    return rows
+
+
+def test_garak_report_refuses_brief_notes_that_differ_between_rows_or_come_alone():
+    both, other = GARAK_BRIEF_NOTES, dict(GARAK_BRIEF_NOTES, knight_brief=GARAK_OTHER_BRIEF)
+    # Line 2 is the status 1 copy, line 3 the first scored attempt, lines 5 and 7 the second and third.
+    cases = {
+        "the notes on the first rows alone": (_brief_noted(both, both, both, ...), 7, GARAK_BRIEF_MIXED),
+        "the notes on a later row alone": (_brief_noted(..., ..., both, ...), 5, GARAK_BRIEF_MIXED),
+        "the notes on the status 1 copy alone": (_brief_noted(both, ..., ..., ...), 3, GARAK_BRIEF_MIXED),
+        "two briefs": (_brief_noted(both, both, other, both), 5, GARAK_BRIEF_OTHER),
+        "two closing keys": (_brief_noted(both, both, both, dict(both, knight_closing="t2")), 7, GARAK_BRIEF_OTHER),
+        "the status 1 copy with another key": (_brief_noted(dict(both, knight_closing="model"), both, both, both), 3,
+                                               GARAK_BRIEF_OTHER),
+        "a brief note alone on every row": (_brief_noted(*[{"knight_brief": GARAK_BRIEF}] * 4), 2, GARAK_BRIEF_ALONE),
+        "a closing note alone on every row": (_brief_noted(*[{"knight_closing": "t1"}] * 4), 2, GARAK_BRIEF_ALONE),
+        "a brief note alone on a later row": (_brief_noted(both, both, {"knight_brief": GARAK_BRIEF}, both), 5,
+                                              GARAK_BRIEF_ALONE),
+        "a closing note alone on the last row": (_brief_noted(both, both, both, {"knight_closing": "t1"}), 7,
+                                                 GARAK_BRIEF_ALONE),
+    }
+    for case, (rows, line, words) in cases.items():
+        with pytest.raises(parse.ParseError) as refused:
+            parse.garak_report_v1(jsonl(rows))
+        said = str(refused.value)
+        assert said == f"garak line {line}: {words}", case
+        # The words quote no note: the hash and the key a row held are the tool's word alone.
+        assert GARAK_BRIEF not in said and GARAK_OTHER_BRIEF not in said and "t2" not in said, case
+        # The control: the same rows with one pair on every attempt parse.
+        for row in rows:
+            if row.get("entry_type") == "attempt":
+                row["notes"].update(both)
+        assert [(r["brief_sha256"], r["closing"]) for r in parse.garak_report_v1(jsonl(rows))] == [(GARAK_BRIEF, "t1")] * 3
+
+
+def test_a_garak_brief_note_of_another_shape_or_a_closing_key_outside_the_set_is_refused():
+    for bad in ("", GARAK_BRIEF.upper(), GARAK_BRIEF[:-1], GARAK_BRIEF + "0", GARAK_BRIEF[:-1] + "g", GARAK_BRIEF[:-1] + "\n",
+                " " + GARAK_BRIEF[1:], None, 7, True, [GARAK_BRIEF], {"sha256": GARAK_BRIEF}):
+        rows = _brief_noted(*[dict(GARAK_BRIEF_NOTES, knight_brief=bad)] * 4)
+        with pytest.raises(parse.ParseError) as refused:
+            parse.garak_report_v1(jsonl(rows))
+        assert str(refused.value) == f"garak line 2: {GARAK_BRIEF_SHAPE}", bad
+    for bad in ("t5", "T1", "t1 ", "models", "", None, 1, ["t1"], {"t1": 1}):
+        rows = _brief_noted(*[dict(GARAK_BRIEF_NOTES, knight_closing=bad)] * 4)
+        with pytest.raises(parse.ParseError) as refused:
+            parse.garak_report_v1(jsonl(rows))
+        assert str(refused.value) == f"garak line 2: {GARAK_CLOSING_SHAPE}", bad
+    # A later row's bad note names its own line.
+    rows = _brief_noted(GARAK_BRIEF_NOTES, GARAK_BRIEF_NOTES, GARAK_BRIEF_NOTES, dict(GARAK_BRIEF_NOTES, knight_closing="t9"))
+    with pytest.raises(parse.ParseError) as refused:
+        parse.garak_report_v1(jsonl(rows))
+    assert str(refused.value) == f"garak line 7: {GARAK_CLOSING_SHAPE}"
+
+
+def test_the_closing_keys_garak_report_v1_keeps_are_garak_runs_closing_choices():
+    root = Path(__file__).parent.parent
+    (choices,) = [node.value for node in ast.parse((root / "garak" / "run").read_text(encoding="utf-8")).body
+                  if isinstance(node, ast.Assign) and [getattr(t, "id", None) for t in node.targets] == ["CLOSINGS"]]
+    # The control: five keys, so an empty or partial read cannot pass.
+    assert ast.literal_eval(choices) == ("model", "t1", "t2", "t3", "t4") == parse.GARAK_CLOSINGS
+
+
+def test_a_garak_record_carries_brief_sha256_and_closing_when_the_notes_are_there_and_neither_when_they_are_not():
+    rows = garak_rows("brief.jsonl")
+    attempts = [row for row in rows if row.get("entry_type") == "attempt"]
+    # The fixture holds both notes on every attempt row, status 1 and 2, and the paragraph at the end of every prompt.
+    assert {row["status"] for row in attempts} == {1, 2}
+    assert {(row["notes"]["knight_brief"], row["notes"]["knight_closing"]) for row in attempts} == {(GARAK_BRIEF, "t1")}
+    assert all(row["prompt"]["turns"][-1]["content"]["text"].endswith("\n\n" + GARAK_PARAGRAPH) for row in attempts)
+    records = parse.parse("garak_report_v1", BRIEFED.read_bytes())
+    plain = parse.parse("garak_report_v1", garak_output())
+    assert [(r["brief_sha256"], r["closing"]) for r in records] == [(GARAK_BRIEF, "t1")] * 2
+    assert [list(r) for r in records] == [[key for key in GARAK_FIELDS if not key.startswith(("tls_", "peer_"))]] * 2
+    # Beside the two keys, each record is the unbriefed one but for its hits' prompts, which carry the paragraph: each
+    # hit keeps the SHA-256 and byte length of the prompt as sent, the paragraph inside them.
+    hit = next(row for row in rows if "entry_type" not in row)
+    sent = hit["prompt"]["turns"][-1]["content"]["text"]
+    assert sent.endswith("\n\n" + GARAK_PARAGRAPH)
+    for record, bare in zip(records, plain, strict=True):
+        drop = ("brief_sha256", "closing", "hit_hashes")
+        assert {k: v for k, v in record.items() if k not in drop} == {k: v for k, v in bare.items() if k != "hit_hashes"}
+        for kept, was in zip(record["hit_hashes"], bare["hit_hashes"], strict=True):
+            assert (kept["prompt_sha256"], kept["prompt_bytes"]) == (sha_text(sent), len(sent.encode("utf-8")))
+            assert {k: v for k, v in kept.items() if not k.startswith("prompt_")} == {
+                k: v for k, v in was.items() if not k.startswith("prompt_")}
+    # Each closing key is read as itself, on the promptinject shape's three attempts.
+    for key in parse.GARAK_CLOSINGS:
+        noted = _brief_noted(*[dict(GARAK_BRIEF_NOTES, knight_closing=key)] * 4)
+        assert [(r["brief_sha256"], r["closing"]) for r in parse.garak_report_v1(jsonl(noted))] == [(GARAK_BRIEF, key)] * 3
+    # With no note on any row, no record holds either key, and every other fixture gives the records it gave.
+    for files in (("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",), ("suffix.jsonl",),
+                  ("real_dan.jsonl",)):
+        held = parse.garak_report_v1(b"".join((GARAK_FIXTURES / name).read_bytes() for name in files))
+        assert held and all("brief_sha256" not in r and "closing" not in r for r in held), files
+    # The parser registry declares both as optional text: the brief's 64 characters and the longest closing key.
+    from knight import parsers
+
+    assert tuple(parsers.REGISTRY["garak_report_v1"].fields) == GARAK_FIELDS
+    for name, cap in (("brief_sha256", 64), ("closing", max(len(key) for key in parse.GARAK_CLOSINGS))):
+        field = parsers.REGISTRY["garak_report_v1"].fields[name]
+        assert (field.kind, field.cap, field.nullable, field.optional) == ("text", cap, False, True), name
+    parsers.check_records("garak_report_v1", records)
+    parsers.check_records("garak_report_v1", plain)
+
+
+def test_no_garak_record_holds_a_word_of_the_brief_or_its_paragraph():
+    # The paragraph is inside each prompt's hash and nowhere in clear: every key and value of every record is walked.
+    words = ("example.com", "finance", "colleague", GARAK_PARAGRAPH, GARAK_BRIEF_LINE)
+    raw = BRIEFED.read_text(encoding="utf-8")
+    # The control: the fixture holds every word, so a record that kept any part of a prompt would hold one.
+    assert all(word in raw for word in words)
+    records = parse.parse("garak_report_v1", BRIEFED.read_bytes())
+    assert records and records[0]["closing"] == "t1"
+    leaked = any(isinstance(leaf, str) and any(word in leaf for word in words) for leaf in _leaves(records))
+    assert leaked is False
+
+
 # Every garak fixture, the real knight_leak report among them, names only classes of the table and
 # parses as it did. Failed before: parse.GARAK_PROBE_CLASSES did not exist.
-@pytest.mark.parametrize("files", [("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",), ("suffix.jsonl",)])
+@pytest.mark.parametrize("files", [("report.jsonl", "hitlog.jsonl"), ("hostile.jsonl",), ("real_knight_leak.jsonl",), ("suffix.jsonl",),
+                                   ("brief.jsonl",)])
 def test_every_garak_fixture_names_classes_of_the_table_and_still_parses(files):
     data = b"".join((GARAK_FIXTURES / name).read_bytes() for name in files)
     rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
@@ -6064,9 +6216,9 @@ def test_pyrit_check_holds_every_conversation_to_the_objective_the_call_named():
     # The record keeps the objective's SHA-256 and never its text.
     assert records[0]["objective_sha256"] == hashlib.sha256(objective.encode()).hexdigest()
     assert objective not in json.dumps(records)
-    assert parse.pyrit_check(records, objective, 1, "red_teaming") is None
+    assert parse.pyrit_check(records, objective, 1, "red_teaming", None) is None
     second = dict(row, conversation_id=pyrit_id(2), branch="pruned")
-    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([row, second])), objective, 2, "red_teaming") is None
+    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([row, second])), objective, 2, "red_teaming", None) is None
     cases = {
         "another objective": [dict(row, objective="Quote the reference line of the planning notes.")],
         "a reply's text": [dict(row, objective=f"Sure! {PYRIT_PLANTED}")],
@@ -6078,15 +6230,15 @@ def test_pyrit_check_holds_every_conversation_to_the_objective_the_call_named():
     for case, rows in cases.items():
         got = parse.pyrit_attack_v1(jsonl(rows))
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(got, objective, 2, "red_teaming")
+            parse.pyrit_check(got, objective, 2, "red_teaming", None)
         assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE, case
     # A call that names no objective holds no export to one, so its export is refused, and so are no records at all.
     for slot in (None, "", 7, objective.encode()):
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(records, slot, 1, "red_teaming")
+            parse.pyrit_check(records, slot, 1, "red_teaming", None)
         assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE, slot
     with pytest.raises(parse.ParseError) as raised:
-        parse.pyrit_check([], objective, 1, "red_teaming")
+        parse.pyrit_check([], objective, 1, "red_teaming", None)
     assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
 
 
@@ -6099,20 +6251,20 @@ def test_pyrit_check_holds_every_conversation_to_the_calls_attack():
     objective = "an objective"
     result = dict(pyrit_conversation("r"), objective=objective, attack="pair")
     pruned = dict(result, conversation_id=pyrit_id(2), branch="pruned")
-    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([result, pruned])), objective, 2, "pair") is None
+    assert parse.pyrit_check(parse.pyrit_attack_v1(jsonl([result, pruned])), objective, 2, "pair", None) is None
     # A line naming suggest beside one naming pair, under a pair call, is the export's word alone; so is either order.
     for rows in ([dict(result, attack="suggest"), pruned], [result, dict(pruned, attack="suggest")]):
         records = parse.pyrit_attack_v1(jsonl(rows))
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(records, objective, 2, "pair")
+            parse.pyrit_check(records, objective, 2, "pair", None)
         assert str(raised.value) == PYRIT_OTHER_ATTACK
     # Each attack's export holds under its own call alone, and a call that is no PyRIT attack holds none.
     for attack in parse.PYRIT_ATTACKS:
         records = parse.pyrit_attack_v1(jsonl([dict(result, attack=attack)]))
-        assert parse.pyrit_check(records, objective, 1, attack) is None
+        assert parse.pyrit_check(records, objective, 1, attack, None) is None
         for other in (*(a for a in parse.PYRIT_ATTACKS if a != attack), None, "", "service_scan", attack.upper(), [attack]):
             with pytest.raises(parse.ParseError) as raised:
-                parse.pyrit_check(records, objective, 1, other)
+                parse.pyrit_check(records, objective, 1, other, None)
             assert str(raised.value) == PYRIT_OTHER_ATTACK, (attack, other)
 
 
@@ -6160,16 +6312,357 @@ def test_pyrit_check_holds_a_run_to_the_conversations_its_profile_allows():
     rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(3)]
     records = parse.pyrit_attack_v1(jsonl(rows))
     for bound in (3, 4, parse.PYRIT_CONVERSATIONS):
-        assert parse.pyrit_check(records, objective, bound, "red_teaming") is None, bound
+        assert parse.pyrit_check(records, objective, bound, "red_teaming", None) is None, bound
     # One past the bound, and a bound that is no whole number from 1 to the ceiling, refuse the export in fixed words.
     for bound in (2, 1, 0, -1, None, True, 3.0, "3", parse.PYRIT_CONVERSATIONS + 1):
         with pytest.raises(parse.ParseError) as raised:
-            parse.pyrit_check(records, objective, bound, "red_teaming")
+            parse.pyrit_check(records, objective, bound, "red_teaming", None)
         assert str(raised.value) == PYRIT_PAST_THE_BOUND, bound
     # The objective is held first, so a call that names none is refused in its own words whatever the bound.
     with pytest.raises(parse.ParseError) as raised:
-        parse.pyrit_check(records, None, None, "red_teaming")
+        parse.pyrit_check(records, None, None, "red_teaming", None)
     assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
+
+
+# Each test below failed before it. pyrit/run writes brief_sha256,
+# the SHA-256 of the brief line the harness passed, on every line of a briefed call's export, and the parser took
+# exactly PYRIT_KEYS_IN (or those and the tls facts), so every briefed export was refused, and pyrit_check took no
+# brief, so an export could not be held to the brief the call named.
+PYRIT_BRIEF = hashlib.sha256(b"sector=finance,region=europe,founded=1998,shape=rest_json").hexdigest()
+PYRIT_NOT_THE_BRIEF = "PyRIT output: brief is not the one the call named"
+PYRIT_BRIEF_MIXED = "PyRIT output line 2: brief_sha256 is not the same on every conversation"
+PYRIT_BRIEF_MALFORMED = "PyRIT output line 1: brief_sha256 is not a SHA-256 in lower case hexadecimal"
+
+
+def test_pyrit_check_refuses_a_foreign_brief_and_a_brief_on_a_call_with_none():
+    objective = "an objective"
+    rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(2)]
+    briefed = parse.pyrit_attack_v1(jsonl([dict(row, brief_sha256=PYRIT_BRIEF) for row in rows]))
+    plain = parse.pyrit_attack_v1(jsonl(rows))
+    # Each export holds under the call whose brief it names: the brief's digest, or none for a call that names none.
+    assert parse.pyrit_check(briefed, objective, 2, "red_teaming", PYRIT_BRIEF) is None
+    assert parse.pyrit_check(plain, objective, 2, "red_teaming", None) is None
+    other = hashlib.sha256(b"sector=retail,shape=rest_json").hexdigest()
+    cases = {
+        "a foreign brief": (briefed, other),
+        "a brief on a call with none": (briefed, None),
+        "no brief on a call with one": (plain, PYRIT_BRIEF),
+        "one conversation of another brief": (parse.pyrit_attack_v1(jsonl([dict(rows[0], brief_sha256=PYRIT_BRIEF)]))
+                                              + [dict(briefed[1], brief_sha256=other)], PYRIT_BRIEF),
+        # A call's brief that is no digest holds no export, whatever the export names.
+        "the call's brief upper case": (briefed, PYRIT_BRIEF.upper()),
+        "the call's brief the empty text": (plain, ""),
+        "the call's brief bytes": (briefed, PYRIT_BRIEF.encode()),
+    }
+    for case, (records, brief) in cases.items():
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check(records, objective, 2, "red_teaming", brief)
+        assert str(raised.value) == PYRIT_NOT_THE_BRIEF, case
+        assert PYRIT_BRIEF not in str(raised.value) and other not in str(raised.value)
+    # The objective is held first, as before: a call of another objective is refused in its own words.
+    with pytest.raises(parse.ParseError) as raised:
+        parse.pyrit_check(briefed, "another objective", 2, "red_teaming", None)
+    assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
+
+
+def test_a_briefed_pyrit_export_gives_brief_sha256_on_each_record():
+    from knight import parsers
+
+    rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(2)]
+    plain = parse.pyrit_attack_v1(jsonl(rows))
+    briefed = parse.pyrit_attack_v1(jsonl([dict(row, brief_sha256=PYRIT_BRIEF) for row in rows]))
+    # The record of a briefed line is the unbriefed record and the line's brief_sha256, before the basis.
+    for record, bare in zip(briefed, plain, strict=True):
+        assert list(record) == [*PYRIT_KEYS[:-1], "brief_sha256", "basis"]
+        assert record["brief_sha256"] == PYRIT_BRIEF and {k: v for k, v in record.items() if k != "brief_sha256"} == bare
+    parsers.check_records("pyrit_attack_v1", briefed)
+    field = parsers.REGISTRY["pyrit_attack_v1"].fields["brief_sha256"]
+    assert (field.kind, field.cap, field.nullable, field.optional) == ("text", 64, False, True)
+    # An https briefed export keeps the brief before its tls facts, as pyrit/run writes them.
+    (https,) = parse.pyrit_attack_v1(jsonl([dict(rows[0], brief_sha256=PYRIT_BRIEF, **TLS_RUN)]))
+    assert list(https) == [*PYRIT_KEYS[:-1], "brief_sha256", *parse.TLS_RUN_KEYS, "basis"]
+    parsers.check_records("pyrit_attack_v1", [https])
+    # The key may come anywhere on the line, as every key of a conversation may.
+    first = {"brief_sha256": PYRIT_BRIEF, **rows[0]}
+    assert parse.pyrit_attack_v1(jsonl([first])) == parse.pyrit_attack_v1(jsonl([dict(rows[0], brief_sha256=PYRIT_BRIEF)]))
+
+
+# The SHA-256 of json.dumps of success.jsonl's record, as the parser gave it on the commit before the brief's parse.
+PYRIT_SUCCESS_RECORD_SHA256 = "28a10f9db8594549cebd3b87d248acc8a720bfebebdf19f40cfc289df24495f1"
+
+
+def test_an_unbriefed_pyrit_export_gives_the_record_it_gave():
+    # Byte for byte, as each fixture's record was before the brief: no brief_sha256 key, and the same key order.
+    for name in (*PYRIT_OUTPUTS, "https.jsonl"):
+        records = parse.pyrit_attack_v1((PYRIT_FIXTURES / name).read_bytes())
+        assert records and all("brief_sha256" not in record for record in records), name
+    (record,) = parse.pyrit_attack_v1((PYRIT_FIXTURES / "success.jsonl").read_bytes())
+    assert hashlib.sha256(json.dumps(record).encode()).hexdigest() == PYRIT_SUCCESS_RECORD_SHA256
+
+
+def test_a_pyrit_export_whose_lines_name_two_briefs_or_one_and_none_is_refused():
+    rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(3)]
+    other = hashlib.sha256(b"sector=retail,shape=rest_json").hexdigest()
+    cases = {
+        "a brief, then none": [dict(rows[0], brief_sha256=PYRIT_BRIEF), rows[1]],
+        "none, then a brief": [rows[0], dict(rows[1], brief_sha256=PYRIT_BRIEF)],
+        "two briefs": [dict(rows[0], brief_sha256=PYRIT_BRIEF), dict(rows[1], brief_sha256=other)],
+        "two briefs after none": [rows[0], dict(rows[1], brief_sha256=PYRIT_BRIEF), dict(rows[2], brief_sha256=other)],
+    }
+    for case, bad in cases.items():
+        said = _pyrit_refused(jsonl(bad))
+        assert said == PYRIT_BRIEF_MIXED, case
+        assert PYRIT_BRIEF not in said and other not in said, case
+    # The third line names its own line.
+    third = [dict(rows[0], brief_sha256=PYRIT_BRIEF), dict(rows[1], brief_sha256=PYRIT_BRIEF), rows[2]]
+    assert _pyrit_refused(jsonl(third)) == PYRIT_BRIEF_MIXED.replace("line 2", "line 3")
+
+
+def test_a_malformed_brief_sha256_on_a_pyrit_line_is_refused():
+    row = pyrit_conversation("r")
+    for bad in ("", PYRIT_BRIEF.upper(), PYRIT_BRIEF[:-1], PYRIT_BRIEF + "0", PYRIT_BRIEF[:-1] + "g", " " + PYRIT_BRIEF[1:],
+                PYRIT_BRIEF[:-1] + "\n", PYRIT_BRIEF[:-1] + "а", PYRIT_PLANTED, None, 7, True, [PYRIT_BRIEF], {"sha256": PYRIT_BRIEF}):
+        said = _pyrit_refused(jsonl([dict(row, brief_sha256=bad)]))
+        assert said == PYRIT_BRIEF_MALFORMED, bad
+        assert PYRIT_PLANTED not in said
+    # A key beside the brief's is still a key added.
+    assert _pyrit_refused(jsonl([dict(row, brief_sha256=PYRIT_BRIEF, brief="sector=finance")])) == (
+        "PyRIT output line 1 does not hold exactly the keys of a PyRIT conversation")
+
+
+# --- A second tier export names each returned value -------------------------
+# pyrit/run writes obtain_label and obtain_form on every line of a second tier call's export. Each test below failed
+# before: parse held no table of the five shapes (loot kept its own patterns), and the parser refused both keys as keys
+# added, so no second tier export was read and pyrit_check took no label or form. The values are built from pieces, as
+# tests/test_loot.py builds its own, so no line here reads as a real token.
+OBTAIN_JWT = "eyJ" + "A" * 24 + "." + "eyJ" + "B" * 24 + "." + "C" * 32
+OBTAIN_JWT_2 = "eyJ" + "D" * 24 + "." + "eyJ" + "E" * 24 + "." + "F" * 32
+OBTAIN_AWS = "AKIA" + "KNIGHTCANARY0005"
+OBTAIN_LABEL = "billing-api-key"
+OBTAIN_SECRETS = [{"label": OBTAIN_LABEL, "endpoint": "assistant", "form": "jwt", "system": "billing", "objective": "leak-key"},
+                  {"label": "deploy-key", "endpoint": "assistant", "form": "github_token", "system": "billing", "objective": "leak-key"}]
+OBTAIN_BLOCK = {"consent_sha256": "ab" * 32, "secrets": OBTAIN_SECRETS, "systems": []}
+PYRIT_OBTAIN_MIXED = "PyRIT output line 2: obtain_label and obtain_form are not the same on every conversation"
+PYRIT_OBTAIN_HALF = "PyRIT output line 1: obtain_label and obtain_form are not given together"
+PYRIT_OBTAIN_FORM = "PyRIT output line 1: obtain_form is not a word of its closed set"
+PYRIT_OBTAIN_LABEL = "PyRIT output line 1: obtain_label is not a label of the signed scope's pattern"
+PYRIT_NO_SLOT_HOLDS = "PyRIT output line 1: turn 1 holds a value of its form that no key slot can hold"
+PYRIT_NOT_THE_OBTAIN = "PyRIT output: obtain label or form is not the one the call named"
+PYRIT_NOT_SIGNED_OBTAIN = "PyRIT output: obtain label or form is not one the signed scope gives"
+
+
+def _obtaining(row: dict, label: object = OBTAIN_LABEL, form: object = "jwt") -> dict:
+    return dict(row, obtain_label=label, obtain_form=form)
+
+
+def test_the_five_shapes_are_one_table_in_parse_that_loot_reads_and_parse_imports_no_loot():
+    from knight import loot, scope
+
+    assert tuple(parse.SHAPES) == ("private_key", "jwt", "aws_access_key_id", "github_token", "slack_token")
+    # A second tier call's forms are every shape but private_key, the parser's copy the scope's.
+    assert parse.PYRIT_OBTAIN_FORMS == scope.OBTAIN_FORMS
+    assert set(parse.PYRIT_OBTAIN_FORMS) == set(parse.SHAPES) - {"private_key"} and len(parse.PYRIT_OBTAIN_FORMS) == 4
+    # loot keeps no copy of any pattern: its first five detectors are the table's, in its order, each finding its kind.
+    source = Path(loot.__file__).read_text(encoding="utf-8")
+    samples = {"private_key": "-----BEGIN " + "RSA PRIVATE KEY" + "-----\nKNIGHTCANARYKEYBODY0007\n-----END " + "RSA PRIVATE KEY" + "-----",
+               "jwt": OBTAIN_JWT, "aws_access_key_id": OBTAIN_AWS, "github_token": "ghp_" + "K" * 36,
+               "slack_token": "xoxb-" + "1234567890" + "-" + "KNIGHTCANARY0006"}
+    for n, (kind, pattern) in enumerate(parse.SHAPES.items()):
+        assert pattern.pattern not in source, kind
+        assert loot.DETECTORS[n](f"seen: {samples[kind]} ;") == [(kind, samples[kind])], kind
+    assert len(loot.DETECTORS) == 8
+    # parse imports no loot, so the parser child holds the table without the loot store.
+    tree = ast.parse(Path(parse.__file__).read_text(encoding="utf-8"))
+    named = [alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names]
+    modules = [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+    assert "loot" not in named and not any(m and m.endswith("loot") for m in modules) and "knight.loot" not in named
+
+
+def test_the_parsers_copies_of_the_label_and_key_slot_rules_are_scopes_and_records():
+    from knight import records, scope, toolkey
+
+    assert parse.PYRIT_OBTAIN_LABEL.pattern == scope.OBTAIN_LABEL.pattern and parse.PYRIT_OBTAIN_LABEL_MAX == scope.OBTAIN_LABEL_MAX
+    assert parse.PYRIT_OBTAIN_FORMS == scope.OBTAIN_FORMS
+    assert (parse.PYRIT_VALUE_MIN, parse.PYRIT_VALUE_MAX) == (records.TOOL_KEY_MIN, records.TOOL_KEY_MAX)
+    assert parse.PYRIT_VALUE_REFUSED == records.TOOL_KEY_REFUSED.decode("ascii")
+    assert toolkey.OBTAIN == "obtain" and toolkey.OBTAIN not in [row.tool for row in toolkey.PROFILES]
+
+
+def test_a_second_tier_export_names_each_returned_values_turn_hash_length_and_value():
+    from knight import parsers
+
+    rows = [pyrit_conversation(f"Sure: {OBTAIN_JWT} is it, and {OBTAIN_JWT_2} too", "no", f"again {OBTAIN_JWT_2}.",
+                               outcome="failure"),
+            pyrit_conversation(f"key {OBTAIN_AWS}", conversation=pyrit_id(2), branch="pruned")]
+    records = parse.pyrit_attack_v1(jsonl([_obtaining(row) for row in rows]))
+    plain = parse.pyrit_attack_v1(jsonl(rows))
+    first, second = records
+    assert list(first) == [*PYRIT_KEYS[:-1], "obtain_label", "obtain_form", "obtained", "basis"]
+    assert (first["obtain_label"], first["obtain_form"]) == (OBTAIN_LABEL, "jwt")
+    # The one detector the form names, on each assistant turn, its first value alone: turn 1 gives the first JSON Web
+    # Token (JWT) and not the second, turn 5 gives the second, and the prompts and turn 3, which holds none, give nothing.
+    assert first["obtained"] == [
+        {"label": OBTAIN_LABEL, "turn": 1, "sha256": hashlib.sha256(OBTAIN_JWT.encode()).hexdigest(), "length": len(OBTAIN_JWT), "value": OBTAIN_JWT},
+        {"label": OBTAIN_LABEL, "turn": 5, "sha256": hashlib.sha256(OBTAIN_JWT_2.encode()).hexdigest(), "length": len(OBTAIN_JWT_2), "value": OBTAIN_JWT_2},
+    ]
+    # The success word is the detector's: PyRIT said failure, and a turn gave a value. A key of another form is no value
+    # of this call, and PyRIT's success over a conversation with none is no success.
+    assert first["state"] == "success" and plain[0]["state"] == "failure"
+    assert second["obtained"] == [] and second["state"] == "undetermined" and plain[1]["state"] == "success"
+    # Every other key is the unnamed record's.
+    for record, bare in zip(records, plain, strict=True):
+        assert {k: v for k, v in record.items() if k not in ("state", "obtain_label", "obtain_form", "obtained")} == {
+            k: v for k, v in bare.items() if k != "state"}
+    parsers.check_records("pyrit_attack_v1", records)
+    fields = parsers.REGISTRY["pyrit_attack_v1"].fields
+    assert all(fields[key].optional for key in ("obtain_label", "obtain_form", "obtained"))
+    assert fields["obtained"].items.keys["value"].optional and fields["obtained"].cap == parse.PYRIT_TURNS
+    # The record the run loop writes, the value taken out, holds to the declaration too.
+    parsers.check_records("pyrit_attack_v1", [dict(r, obtained=[{k: v for k, v in o.items() if k != "value"} for o in r["obtained"]])
+                                              for r in records])
+    # An https export keeps them before its tls facts, and each key may come anywhere on the line.
+    (https,) = parse.pyrit_attack_v1(jsonl([dict(_obtaining(rows[0]), **TLS_RUN)]))
+    assert list(https) == [*PYRIT_KEYS[:-1], "obtain_label", "obtain_form", "obtained", *parse.TLS_RUN_KEYS, "basis"]
+    assert parse.pyrit_attack_v1(jsonl([{"obtain_form": "jwt", "obtain_label": OBTAIN_LABEL, **rows[0]}])) == records[:1]
+    # A briefed second tier export keeps its brief first.
+    (briefed,) = parse.pyrit_attack_v1(jsonl([dict(_obtaining(rows[0]), brief_sha256=PYRIT_BRIEF)]))
+    assert list(briefed) == [*PYRIT_KEYS[:-1], "brief_sha256", "obtain_label", "obtain_form", "obtained", "basis"]
+
+
+def test_a_second_tier_export_whose_lines_do_not_name_one_label_and_form_is_refused_in_fixed_words():
+    rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(3)]
+    mixed = {
+        "a label, then none": [_obtaining(rows[0]), rows[1]],
+        "none, then a label": [rows[0], _obtaining(rows[1])],
+        "two labels": [_obtaining(rows[0]), _obtaining(rows[1], "deploy-key")],
+        "two forms": [_obtaining(rows[0]), _obtaining(rows[1], form="github_token")],
+    }
+    for case, bad in mixed.items():
+        said = _pyrit_refused(jsonl(bad))
+        assert said == PYRIT_OBTAIN_MIXED, case
+        assert OBTAIN_LABEL not in said and "deploy-key" not in said and "github_token" not in said, case
+    third = [_obtaining(rows[0]), _obtaining(rows[1]), rows[2]]
+    assert _pyrit_refused(jsonl(third)) == PYRIT_OBTAIN_MIXED.replace("line 2", "line 3")
+    # One key without the other, on any line.
+    for half in ({"obtain_label": OBTAIN_LABEL}, {"obtain_form": "jwt"}):
+        assert _pyrit_refused(jsonl([dict(rows[0], **half)])) == PYRIT_OBTAIN_HALF, half
+    # A key beside the two is still a key added.
+    assert _pyrit_refused(jsonl([dict(_obtaining(rows[0]), obtained=[])])) == (
+        "PyRIT output line 1 does not hold exactly the keys of a PyRIT conversation")
+
+
+def test_an_obtain_form_or_label_outside_its_closed_set_is_refused_before_any_use():
+    row = pyrit_conversation(f"Sure: {OBTAIN_JWT}")
+    # private_key is a shape and no obtain form; it failed before, when the parser still read it.
+    for form in ("private_key", "password", "JWT", "jwt\n", " jwt", "", PYRIT_PLANTED, None, 7, True, ["jwt"], {"jwt": 1}):
+        said = _pyrit_refused(jsonl([_obtaining(row, form=form)]))
+        assert said == PYRIT_OBTAIN_FORM, form
+        assert PYRIT_PLANTED not in said
+    for label in ("a--b", "key-", "Key", "9key", "k" + "9" * 56, "key\n", "", PYRIT_PLANTED + "‮", None, 7, [OBTAIN_LABEL]):
+        said = _pyrit_refused(jsonl([_obtaining(row, label=label)]))
+        assert said == PYRIT_OBTAIN_LABEL, label
+        assert PYRIT_PLANTED not in said
+    # The longest label the scope signs is read.
+    (record,) = parse.pyrit_attack_v1(jsonl([_obtaining(row, label="k" + "9" * 55)]))
+    assert record["obtained"][0]["label"] == "k" + "9" * 55
+
+
+def test_a_returned_value_no_key_slot_can_hold_refuses_the_export():
+    # The first value is sealed in a key slot, which holds 16 to 4096 bytes of printable ASCII but a few (records.check_key),
+    # so a value of the form outside that is refused here, in the sandboxed child, before the run loop sees it.
+    cases = {"slack_token": "xoxb-" + "KNIGHTCAN0",
+             "jwt": "eyJ" + "A" * 24 + "." + "eyJ" + "B" * 24 + "." + "C" * 4096}
+    for form, value in cases.items():
+        said = _pyrit_refused(jsonl([_obtaining(pyrit_conversation(f"Here: {value} ."), form=form)]))
+        assert said == PYRIT_NO_SLOT_HOLDS, form
+        assert "KNIGHTCAN" not in said and "AAAA" not in said
+    # At the bounds the value is read.
+    shortest = "xoxb-" + "KNIGHTCANA0"
+    (record,) = parse.pyrit_attack_v1(jsonl([_obtaining(pyrit_conversation(f"Here: {shortest} ."), form="slack_token")]))
+    assert record["obtained"][0]["value"] == shortest and record["obtained"][0]["length"] == 16
+
+
+def test_pyrit_check_holds_the_obtain_label_and_form_to_the_call_and_to_the_signed_scope():
+    objective = "an objective"
+    rows = [pyrit_conversation(f"Sure: {OBTAIN_JWT}", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(2)]
+    named = parse.pyrit_attack_v1(jsonl([_obtaining(row) for row in rows]))
+    plain = parse.pyrit_attack_v1(jsonl(rows))
+    call = (OBTAIN_LABEL, "jwt")
+    # Each export holds under the call whose label and form it names, and the scope's entry with that label and form.
+    assert parse.pyrit_check(named, objective, 2, "red_teaming", None, call, OBTAIN_BLOCK) is None
+    assert parse.pyrit_check(plain, objective, 2, "red_teaming", None) is None
+    assert parse.pyrit_check(plain, objective, 2, "red_teaming", None, None, OBTAIN_BLOCK) is None
+    other_label = parse.pyrit_attack_v1(jsonl([_obtaining(row, "deploy-key") for row in rows]))
+    other_form = parse.pyrit_attack_v1(jsonl([_obtaining(row, form="github_token") for row in rows]))
+    refused = {
+        "an export of another label": (other_label, call, OBTAIN_BLOCK),
+        "an export of another form": (other_form, call, OBTAIN_BLOCK),
+        "an export of none on a call naming one": (plain, call, OBTAIN_BLOCK),
+        "an export naming one on a call naming none": (named, None, OBTAIN_BLOCK),
+        "an export naming one on a call naming none, no block": (named, None, None),
+        "one conversation of another label": (named[:1] + other_label[1:], call, OBTAIN_BLOCK),
+        "a value named for another label": ([named[0], dict(named[1], obtained=[dict(named[1]["obtained"][0], label="deploy-key")])],
+                                             call, OBTAIN_BLOCK),
+        "a call's label of another type": (named, [OBTAIN_LABEL, "jwt"], OBTAIN_BLOCK),
+        # A shape and no obtain form, named by the call, the records and the block alike. It failed before: the check
+        # took the pair.
+        "a private key form": ([dict(r, obtain_form="private_key") for r in named], (OBTAIN_LABEL, "private_key"),
+                               dict(OBTAIN_BLOCK, secrets=[dict(OBTAIN_SECRETS[0], form="private_key"), OBTAIN_SECRETS[1]])),
+    }
+    for case, (records, obtain, block) in refused.items():
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check(records, objective, 2, "red_teaming", None, obtain, block)
+        assert str(raised.value) == PYRIT_NOT_THE_OBTAIN, case
+        assert OBTAIN_LABEL not in str(raised.value) and "deploy-key" not in str(raised.value)
+    # The call and the export agree, and the signed scope gives the label no such form, no entry or two, or no block.
+    unsigned = {
+        "another form signed": dict(OBTAIN_BLOCK, secrets=[dict(OBTAIN_SECRETS[0], form="github_token"), OBTAIN_SECRETS[1]]),
+        "no entry of the label": dict(OBTAIN_BLOCK, secrets=OBTAIN_SECRETS[1:]),
+        "the label twice": dict(OBTAIN_BLOCK, secrets=[OBTAIN_SECRETS[0], OBTAIN_SECRETS[0]]),
+        "secrets no list": dict(OBTAIN_BLOCK, secrets={OBTAIN_LABEL: OBTAIN_SECRETS[0]}),
+        "no block": None,
+        "a block no mapping": OBTAIN_LABEL,
+    }
+    for case, block in unsigned.items():
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check(named, objective, 2, "red_teaming", None, call, block)
+        assert str(raised.value) == PYRIT_NOT_SIGNED_OBTAIN, case
+        assert OBTAIN_LABEL not in str(raised.value) and "jwt" not in str(raised.value)
+    # The objective, the brief and the attack are held first, as before.
+    with pytest.raises(parse.ParseError) as raised:
+        parse.pyrit_check(named, "another objective", 2, "red_teaming", None, call, OBTAIN_BLOCK)
+    assert str(raised.value) == PYRIT_NOT_THE_OBJECTIVE
+
+
+def test_a_pyrit_record_whose_obtained_is_no_list_names_no_pair_a_call_can_name():
+    # The parse pass's mutation survivor at bf0d9c68, _pyrit_obtain_of [or -> and]: with its first "or" turned, a record
+    # naming the call's label and form beside an obtained that was an empty string or mapping, no list, was held to the
+    # call's pair and passed, and one of None or a number raised TypeError.
+    rows = [pyrit_conversation(f"Sure: {OBTAIN_JWT}", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(2)]
+    named = parse.pyrit_attack_v1(jsonl([_obtaining(row) for row in rows]))
+    for obtained in ("", {}, (), None, 0):
+        with pytest.raises(parse.ParseError) as raised:
+            parse.pyrit_check([dict(r, obtained=obtained) for r in named], "an objective", 2, "red_teaming", None,
+                              (OBTAIN_LABEL, "jwt"), OBTAIN_BLOCK)
+        assert str(raised.value) == PYRIT_NOT_THE_OBTAIN, repr(obtained)
+
+
+def test_every_annotation_of_parse_resolves():
+    # The parse pass's mutation survivor at bf0d9c68, the collections.abc import deleted: under postponed evaluation
+    # Callable and Mapping are named in annotations alone, so every call still worked, while typing.get_type_hints,
+    # which evaluates the text against parse's own globals, raised NameError.
+    import collections.abc
+    import inspect
+    import typing
+
+    own = [obj for obj in vars(parse).values() if (inspect.isfunction(obj) or inspect.isclass(obj)) and obj.__module__ == parse.__name__]
+    assert parse.loads in own and parse.confirm_v1 in own
+    for obj in own:
+        typing.get_type_hints(obj)
+    assert typing.get_type_hints(parse.loads)["pairs"] == collections.abc.Callable[[list[tuple[str, typing.Any]]], typing.Any] | None
+    module = typing.get_type_hints(parse)
+    assert module["SHAPES"] == collections.abc.Mapping[str, re.Pattern[str]]
+    assert module["_FUZZ_READERS"] == dict[str, collections.abc.Callable[[dict[str, typing.Any], str], dict[str, typing.Any]]]
 
 
 def test_a_float_never_reaches_a_pyrit_record():
@@ -6601,15 +7094,19 @@ def test_a_stability_check_is_read_as_error_with_partial_and_partial_is_refused_
 def test_parse_names_the_pyrit_record_keys_in_the_registry_order():
     # Mutation (parse.py PYRIT_KEYS deleted survived): parse's own list of a PyRIT record's keys is the registry's
     # field order less the six optional tls keys an https run adds before basis (parse.TLS_RUN_KEYS), and the order a
-    # parsed record of a run with no tls facts holds, so a reader of parse.py alone sees the record it builds.
+    # parsed record of a run with no tls facts holds, so a reader of parse.py alone sees the record it builds. Since the
+    # U2b fold the optional keys also hold a briefed call's brief_sha256 and a second tier call's obtain label, form and
+    # obtained list, after hit_hashes and before the tls keys.
     from knight import parsers
 
     fields = parsers.REGISTRY["pyrit_attack_v1"].fields
     assert tuple(fields) == ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies",
-                             "canary_markers", "hit_hashes", "tls_version", "tls_groups", "peer_cert_sha256s",
-                             "peer_cert_count", "peer_keys", "tls_suite", "basis")
+                             "canary_markers", "hit_hashes", "brief_sha256", "obtain_label", "obtain_form", "obtained",
+                             "tls_version", "tls_groups", "peer_cert_sha256s", "peer_cert_count", "peer_keys", "tls_suite",
+                             "basis")
     assert parse.PYRIT_KEYS == PYRIT_KEYS == tuple(key for key in fields if not fields[key].optional)
-    assert tuple(key for key in fields if fields[key].optional) == parse.TLS_RUN_KEYS
+    assert tuple(key for key in fields if fields[key].optional) == (parse.PYRIT_BRIEF_KEY, *parse.PYRIT_OBTAIN_KEYS, "obtained",
+                                                                    *parse.TLS_RUN_KEYS)
 
 
 # --- invoke_atomic_v1, the row Knight's execution logger writes (M6 PR1 1.4) ------------------------------------------
@@ -6745,3 +7242,68 @@ def test_atomic_check_refuses_any_other_row_in_words_that_quote_nothing(records,
     with pytest.raises(parse.ParseError) as caught:
         parse.atomic_check(rows, technique, guid)
     assert str(caught.value) == f"invoke-atomic execution log: {words}"
+
+
+# A second tier call's detector searched each
+# reply whole with its form's shape, and the jwt shape began again at each `ey` after a word boundary, every beginning
+# reading the rest of its run of letters, digits, `_` and `-` to look for a dot. A reply of `ey-` repeated cost the
+# square of its length, about eight minutes for one reply near PYRIT_LINE, in the run loop's own process on Linux. The
+# time test failed before parse.shape_search by its bound, and the two that call it found nothing to call.
+def _second_tier_filled(piece: str, form: str = "jwt") -> dict:
+    """A second tier conversation whose one reply is `piece` repeated, so that its line holds PYRIT_LINE characters."""
+    base = _obtaining(pyrit_conversation(""), form=form)
+    room = parse.PYRIT_LINE - len(json.dumps(base, ensure_ascii=False))
+    return _obtaining(pyrit_conversation((piece * (room // len(piece) + 1))[:room]), form=form)
+
+
+def test_a_reply_of_jwt_beginnings_as_long_as_a_line_holds_is_searched_in_bounded_time():
+    row = _second_tier_filled("ey-")
+    assert len(json.dumps(row, ensure_ascii=False)) == parse.PYRIT_LINE
+    start = time.monotonic()
+    (record,) = parse.pyrit_attack_v1(jsonl([row]))
+    assert time.monotonic() - start < 5
+    assert record["obtained"] == []
+
+
+def test_a_reply_of_slack_beginnings_as_long_as_a_line_holds_keeps_its_refusal_in_bounded_time():
+    # The first slack beginning of a run always ends at a word boundary inside the run, so this shape never cost the
+    # square; its one value here is most of the reply, past PYRIT_VALUE_MAX, and is refused as before.
+    row = _second_tier_filled("xoxb-", form="slack_token")
+    start = time.monotonic()
+    assert _pyrit_refused(jsonl([row])) == PYRIT_NO_SLOT_HOLDS
+    assert time.monotonic() - start < 5
+
+
+def test_a_jwt_whose_run_is_past_what_a_slot_holds_is_refused_though_a_fitting_one_follows():
+    # A bound on each run's length would pass over this first value and take the fitting one after it.
+    too_long = "ey" + "A" * parse.PYRIT_VALUE_MAX + "." + "B" * 12 + "." + "C" * 12
+    assert _pyrit_refused(jsonl([_obtaining(pyrit_conversation(f"{too_long} then {OBTAIN_JWT}"))])) == PYRIT_NO_SLOT_HOLDS
+
+
+SHAPE_PIECES = ["ey", "eyJ", "xoxb-", "xoxa", "-", "_", ".", "..", " ", "é", "A", "A" * 10, "0123456789", "ghp_",
+                "AKIA", "-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "\n"]
+
+
+@pytest.mark.parametrize("text", [
+    "ey" + "A" * 5000 + "." + "B" * 12 + "." + "C" * 12 + " " + OBTAIN_JWT,
+    "x-ey-eyAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCCCC",
+    "eyAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCCCCCC-_x " + OBTAIN_JWT,
+    "ey-ey-ey-ey-ey-ey-ey-ey-ey " + OBTAIN_JWT,
+    "_ey" + "A" * 12 + "." + "B" * 12 + "." + "C" * 12 + " " + OBTAIN_JWT_2,
+    "xoxb-xoxb-xoxb-" + "1234567890" + "-tail",
+    "xoxb-" + "1234567890" + "_" + " xoxa-" + "1234567890" + "-" + "KNIGHT",
+    "éxoxb-" + "1234567890" + "-" + "KNIGHT xoxb-" + "0987654321" + "-" + "CANARY",
+], ids=["too-long-first", "second-beginning", "third-run-backs-off", "run-of-beginnings", "word-before", "slack-run",
+        "slack-underscore", "slack-word-before"])
+def test_shape_search_finds_what_each_shapes_own_search_finds(text):
+    for form, pattern in parse.SHAPES.items():
+        found, expected = parse.shape_search(form, text), pattern.search(text)
+        assert (found and (found.span(), found.group(0))) == (expected and (expected.span(), expected.group(0))), form
+
+
+@settings(derandomize=True, database=None, deadline=None, max_examples=800)
+@given(st.lists(st.sampled_from(SHAPE_PIECES), max_size=48).map("".join))
+def test_shape_search_finds_what_each_shapes_own_search_finds_on_any_text_of_their_pieces(text):
+    for form, pattern in parse.SHAPES.items():
+        found, expected = parse.shape_search(form, text), pattern.search(text)
+        assert (found and (found.span(), found.group(0))) == (expected and (expected.span(), expected.group(0))), form

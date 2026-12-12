@@ -151,7 +151,7 @@ catalog:
       single_port: [baseline, active, api]
       oast: [active]
       last_reviewed: 2026-10-16
-      notes: Knight runs ZAP 2.17.0 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's. The api profile, from the same image, reads one API definition the signed scope pins by its SHA-256, builds the requests it names on the one origin and runs the same scanner on each, under the in-image wrapper; it is exploit class too
+      notes: Knight runs ZAP 2.17.1 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's. The api profile, from the same image, reads one API definition the signed scope pins by its SHA-256, builds the requests it names on the one origin and runs the same scanner on each, under the in-image wrapper; it is exploit class too
     playwright:
       lanes: [web, ai, identity]
       class: scan
@@ -509,6 +509,21 @@ catalog:
         dir: exploit
       last_reviewed: 2026-11-17
       notes: content discovery by guessing paths on one origin; the gate refuses it because its status is proposed, and no profile, image or pin exists yet. The dir profile is classed exploit, so every call needs a signed approval. Parser ffuf_json_v1 reads the file ffuf writes with -of json
+    confirm:
+      lanes: [web]
+      class: exploit
+      status: proposed
+      origin: in_house
+      code: confirm/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        bearer: exploit
+      profile_never_auto:
+        bearer: [credential_use]
+      single_port: [bearer]
+      last_reviewed: 2026-12-06
+      notes: Knight's own confirm tool in confirm/, standard library only, as canary/ is. The bearer profile makes one attempt with a value a second tier call sealed into its slot, one plain http GET of the path the signed scope's obtain.systems entry names for the value's label, at that system's target and port, with the value as a bearer token in the Authorization header, and reports one of four closed words (accepted for a 2xx, refused for 401 or 403, no_answer for no status, other for any other status, with its code). It follows no redirect, keeps no cookie, and keeps only the reply body's SHA-256 and length. The value reaches the tool only as one frame on its standard input, never in its arguments. The run loop opens the label's slot to write that frame only for a confirm profile that names that delivery, which the bearer profile does not yet, so every call to it is refused before the gate; a label is confirmed at most once. Parser confirm_v1. The gate refuses the tool because its status is proposed. The bearer profile is exploit class web work with the never-auto effect credential_use, so once promoted it runs only on its own signed approval and only on knight-net
     bloodhound:
       lanes: [identity]
       class: analyze

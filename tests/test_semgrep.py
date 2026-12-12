@@ -58,18 +58,26 @@ def rule_ids() -> list[str]:
     return [r["id"] for r in yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]]
 
 
-def scan(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+def scan(root: Path, tmp_path: Path, rules: Path = RULES) -> subprocess.CompletedProcess:
     """The rule-matching part of the policy job's scan (its size flag and JSON check are pinned by
-    test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked), run in `root`, with Semgrep's settings and
-    log kept in the test's own folder."""
+    test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked), run in `root` with the rules file
+    `rules`, with Semgrep's settings and log kept in the test's own folder."""
     if SEMGREP is None:
         pytest.fail("CI is set and Semgrep is missing, so the policy job's scan was never tested")
     env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
            "SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml"),
            "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log")}
-    return subprocess.run([SEMGREP, "scan", "--metrics=off", "--error", "--disable-nosem", "--config", str(RULES),
-                           "--exclude", "scripts/semgrep", "."],
+    return subprocess.run([SEMGREP, "scan", "--metrics=off", "--error", "--disable-nosem", "--json", "--config",
+                           str(rules), "--exclude", "scripts/semgrep", "."],
                           cwd=root, env=env, capture_output=True, text=True, timeout=SCAN_SECONDS, check=False)
+
+
+def found(proc: subprocess.CompletedProcess) -> set[str]:
+    """The ids of Knight's rules with a result in the scan's JSON, read by field: Semgrep names a result by the rule's
+    id behind the path of its rules file's folder in dots, and its text output can cut that name across two lines
+    (test_a_long_rules_path_does_not_hide_a_finding)."""
+    named = {result["check_id"] for result in json.loads(proc.stdout)["results"]}
+    return {rid for rid in RULE_DIGESTS for name in named if name == rid or name.endswith("." + rid)}
 
 
 def test_every_knight_semgrep_rule_has_a_planted_case():
@@ -108,7 +116,8 @@ def narrowed(rule: dict) -> dict:
 
 
 def planted_test(rules: list[dict], tmp_path: Path) -> subprocess.CompletedProcess:
-    """`semgrep --test`, as the policy job runs it, over `rules` and a copy of the planted cases."""
+    """`semgrep --test`, as the policy job runs it but with --json so each rule's result is read by field and with
+    --strict so a rules file that does not load fails the run, over `rules` and a copy of the planted cases."""
     if SEMGREP is None:
         pytest.fail("CI is set and Semgrep is missing, so the planted cases were never tested")
     folder = tmp_path / "planted"
@@ -118,8 +127,18 @@ def planted_test(rules: list[dict], tmp_path: Path) -> subprocess.CompletedProce
     env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
            "SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml"),
            "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log")}
-    return subprocess.run([SEMGREP, "--test", "--metrics=off", str(folder)], env=env, capture_output=True, text=True,
-                          timeout=SCAN_SECONDS, check=False)
+    return subprocess.run([SEMGREP, "--test", "--json", "--strict", "--metrics=off", str(folder)], env=env,
+                          capture_output=True, text=True, timeout=SCAN_SECONDS, check=False)
+
+
+def planted_checks(proc: subprocess.CompletedProcess) -> dict[str, dict]:
+    """Each rule's check in a `planted_test` run's JSON, by rule id, after asserting the rules file loaded and the run
+    checked exactly the nine rules of RULE_DIGESTS."""
+    data = json.loads(proc.stdout)
+    assert data["config_with_errors"] == [], proc.stdout + proc.stderr
+    (config,) = data["results"].values()
+    assert set(config["checks"]) == set(RULE_DIGESTS), proc.stdout + proc.stderr
+    return config["checks"]
 
 
 @needs_semgrep
@@ -133,10 +152,15 @@ def test_a_rule_that_skips_a_module_header_fails_its_planted_cases(tmp_path):
     rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]
     ok = planted_test(rules, tmp_path)
     assert ok.returncode == 0, ok.stdout + ok.stderr
+    # The exit code alone would pass a run that checked fewer rules: each of the nine is checked and passed.
+    assert [rid for rid, check in planted_checks(ok).items() if not check["passed"]] == [], ok.stdout + ok.stderr
     bad = planted_test([narrowed(dict(r)) for r in rules], tmp_path)
     assert bad.returncode != 0, bad.stdout + bad.stderr
-    out = bad.stdout + bad.stderr
-    assert set(re.findall(r"\u2716 (\S+)", out)) == set(RULE_DIGESTS), out  # each rule's ✖ line: it missed its cases
+    checks = planted_checks(bad)
+    # Semgrep marks a check that errored as not passed, so with no error a false passed can only be a miss: each
+    # narrowed rule ran and missed its cases.
+    assert [rid for rid, check in checks.items() if check["errors"]] == [], bad.stdout + bad.stderr
+    assert {rid for rid, check in checks.items() if not check["passed"]} == set(RULE_DIGESTS), bad.stdout + bad.stderr
 
 
 @needs_semgrep
@@ -153,7 +177,34 @@ def test_a_planted_shell_true_call_fails_the_policy_job_semgrep_scan(tmp_path):
                       encoding="utf-8")
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
-    assert "knight.subprocess-shell" in bad.stdout
+    assert "knight.subprocess-shell" in found(bad), bad.stdout + bad.stderr
+
+
+# Semgrep names a finding by the rule's id behind the path of its rules file's folder in dots, and under pytest it
+# writes its text 120 columns wide whatever the terminal (its console module fixes the width when PYTEST_CURRENT_TEST is
+# set), wrapping a rule's name at 111. So in a checkout with a long path the name runs past the line and is cut across
+# two, and a rule id looked for in that text is not found while the scan still exits 1. Nine tests here were once red
+# so: a checkout's path was 74 characters, so every shell and timeout id ran past
+# 111 and the shorter tls-unverified id did not, and exactly the six shell and three timeout cases failed. The tests
+# read each result's check_id from the JSON instead. Failed before its fix, reading the text: with this rules path, a
+# folder name of 92 letters, Semgrep 1.183.0 cut knight.subprocess-shell inside its name (subproce, then ss-shell).
+LONG_RULES = Path("rr") / ("a" * 92) / "knight.yml"
+
+
+@needs_semgrep
+def test_a_long_rules_path_does_not_hide_a_finding(tmp_path):
+    root = tmp_path / "tree"
+    (root / "src" / "knight").mkdir(parents=True)
+    (root / LONG_RULES).parent.mkdir(parents=True)
+    shutil.copy2(RULES, root / LONG_RULES)
+    (root / "src" / "knight" / "stray.py").write_text(
+        'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n', encoding="utf-8")
+    bad = scan(root, tmp_path, LONG_RULES)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    assert "knight.subprocess-shell" in found(bad), bad.stdout + bad.stderr
+    # The scan read the rules at the long path, so the name it gave the result is the long one.
+    assert [r["check_id"] for r in json.loads(bad.stdout)["results"]] == [
+        "rr." + "a" * 92 + ".knight.subprocess-shell"], bad.stdout
 
 
 @needs_semgrep
@@ -171,7 +222,7 @@ def test_an_imported_name_or_a_timeout_of_none_does_not_get_past_the_scan(tmp_pa
     (root / "src" / "knight" / "stray.py").write_text(planted, encoding="utf-8")
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
-    assert rule in bad.stdout
+    assert rule in found(bad), bad.stdout + bad.stderr
 
 
 @needs_semgrep
@@ -188,7 +239,7 @@ def test_turning_certificate_checks_off_for_later_calls_fails_the_scan(tmp_path,
     (root / "src" / "knight" / "stray.py").write_text(planted, encoding="utf-8")
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
-    assert "knight.tls-unverified" in bad.stdout
+    assert "knight.tls-unverified" in found(bad), bad.stdout + bad.stderr
 
 
 @needs_semgrep
@@ -205,7 +256,7 @@ def test_a_nosem_comment_does_not_get_a_call_past_the_scan(tmp_path, comment):
         f'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)  {comment}\n', encoding="utf-8")
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
-    assert "knight.subprocess-shell" in bad.stdout
+    assert "knight.subprocess-shell" in found(bad), bad.stdout + bad.stderr
 
 
 def test_every_policy_scan_reads_files_of_any_size_and_its_json_is_checked():

@@ -86,10 +86,50 @@ ANOTHER_SCOPE = "the scope on disk is another than --expect-scope names"
 COOKIE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
+class _NotOneReading(Exception):
+    """A scope node that need not read the same under every YAML library release: its line and its kind."""
+
+    def __init__(self, line: int, kind: str) -> None:
+        super().__init__(line, kind)
+        self.line, self.kind = line, kind
+
+
+class ScopeReader(yaml.SafeLoader):
+    """PyYAML's safe loader, refusing every anchor (&name), alias (*name) and merge key (<<) before a mapping is built,
+    the way tools.py CatalogReader refuses them in the catalog: an anchor or an alias at its parser event, a merge key at
+    its key node. PyYAML 6.0.4 reverses which mapping of a merge list wins, so a scope that merged
+    could be signed afresh and hold other limits with nothing to warn; with none of the three a scope has one reading
+    under any PyYAML. A quoted "<<" is a plain text key and stays one."""
+
+    def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
+        event = self.peek_event()  # type: ignore[no-untyped-call]
+        line = event.start_mark.line + 1 if event.start_mark else 0
+        if isinstance(event, yaml.AliasEvent):
+            raise _NotOneReading(line, "alias (*)")
+        if isinstance(event, (yaml.ScalarEvent, yaml.CollectionStartEvent)) and event.anchor is not None:
+            raise _NotOneReading(line, "anchor (&)")
+        return super().compose_node(parent, index)
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise _NotOneReading(key_node.start_mark.line + 1, "merge key (<<)")
+        mapping: dict[Any, Any] = super().construct_mapping(node, deep=deep)
+        return mapping
+
+
 def load(path: Path) -> dict[str, Any]:
-    """Read a scope file and return the mapping under its top-level `scope` key."""
+    """Read a scope file and return the mapping under its top-level `scope` key. ScopeReader reads it, so an anchor, an
+    alias or a merge key is refused with the line and the kind, and no text of the file."""
     try:
-        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        loader = ScopeReader(path.read_text(encoding="utf-8"))
+        try:
+            doc = loader.get_single_data()
+        finally:
+            loader.dispose()  # type: ignore[no-untyped-call]
+    except _NotOneReading as exc:
+        raise ScopeError(f"{path}: line {exc.line} writes a YAML {exc.kind}; a scope must read the same under every YAML "
+                         "library release, so Knight reads no scope that writes an anchor, an alias or a merge key") from None
     except (OSError, yaml.YAMLError) as exc:
         raise ScopeError(f"cannot read scope {path}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("scope"), dict):
@@ -543,6 +583,12 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     # The test accounts and how each signs in, only when the scope lists the field. No field of an entry is a secret.
     if "accounts" in scope:
         parts.append(f"test accounts {_accounts(scope['accounts'])}")
+    # The briefs an attacker model may read and the second tier's obtain block, only when the scope holds them, so the
+    # signer sees every field of each.
+    if "briefs" in scope:
+        parts.append(f"briefs {_rows(scope['briefs'], 'id', BRIEF_KEYS)}")
+    if "obtain" in scope:
+        parts.append(_obtain_shown(scope["obtain"]))
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
     proof = f"authorization {_word(auth['mode'], AUTHORIZATION_MODES) if auth.get('mode') else 'none'}"
@@ -559,6 +605,24 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
     parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     return SEPARATOR.join(parts)
+
+
+def _rows(value: Any, name: str, keys: tuple[str, ...]) -> str:
+    """A list of rows as the signer should read them: each row's `name` value, then each other key it holds, in `keys`
+    order, with its value, in parentheses; a value that is no list of rows shown whole, and an empty list as none."""
+    if not isinstance(value, list):
+        return _shown(value)
+    shown = [f"{_shown(row.get(name))} ({', '.join(f'{key} {_shown(row[key])}' for key in keys if key != name and key in row)})"
+             if isinstance(row, dict) else _shown(row) for row in value]
+    return ", ".join(shown) or "none"
+
+
+def _obtain_shown(block: Any) -> str:
+    """The obtain block as the signer should read it: the consent hash in full, then each secret and each system."""
+    if not isinstance(block, dict):
+        return f"obtain {_shown(block)}"
+    return (f"obtain consent_sha256 {_shown(block.get('consent_sha256'))}, secrets {_rows(block.get('secrets'), 'label', OBTAIN_SECRET_KEYS)}, "
+            f"systems {_rows(block.get('systems'), 'id', OBTAIN_SYSTEM_KEYS)}")
 
 
 def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -633,6 +697,15 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     for row in listed(scope, "approvers"):
         if isinstance(row, dict):
             found.extend([("an approver's name", row.get("name")), ("an approver's credential_id", row.get("credential_id"))])
+    # The briefs and the obtain block, each value the summary shows of them (_rows, _obtain_shown), or the whole of one
+    # it shows whole.
+    obtain = mapping("obtain")
+    for field, rows, keys in (("briefs", scope.get("briefs"), BRIEF_KEYS), ("obtain.secrets", obtain.get("secrets"), OBTAIN_SECRET_KEYS),
+                              ("obtain.systems", obtain.get("systems"), OBTAIN_SYSTEM_KEYS)):
+        for row in rows if isinstance(rows, list) else [rows] if rows is not None else []:
+            found.extend([(f"{field}.{key}", row.get(key)) for key in keys] if isinstance(row, dict) else [(field, row)])
+    if "obtain" in scope:
+        found.append(("obtain.consent_sha256", obtain.get("consent_sha256")) if obtain else ("obtain", scope["obtain"]))
     return found
 
 
@@ -725,15 +798,15 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     A scope with two ai_endpoints entries for one host, or an entry whose
     target names no one host (ai_endpoint_problem), is refused before
     anything is signed, asked or written, as verify refuses it. So is one
-    whose campaign block is unsound (campaign_problem), and one whose text
-    could pass for a part of the summary its signer reads (separator_problem),
-    which verify does not refuse.
+    whose campaign block is unsound (campaign_problem), one with an unsound
+    brief (brief_problem) or obtain block (obtain_problem), and one whose text could pass for a part of the
+    summary its signer reads (separator_problem), which verify does not refuse.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
     # After canonical_bytes, which refuses a value that is not plain JSON, so the reason's ids are plain JSON too.
     duplicate = (ai_endpoint_problem(doc) or mcp_server_problem(doc) or api_definition_problem(doc) or account_problem(doc)
-                 or campaign_problem(doc) or separator_problem(doc))
+                 or campaign_problem(doc) or brief_problem(doc) or obtain_problem(doc) or separator_problem(doc))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     from knight import signer
@@ -1245,6 +1318,258 @@ def account_problem(scope: dict[str, Any]) -> str | None:
     return None
 
 
+# --- briefs: typed facts about the organization ---------------------------------
+# A scope may carry `briefs`, each an id and typed facts an attacker model may read beside an objective. No field is
+# free text, so no brief can name a person: the words, the year range and the two patterns below are the schema's, and
+# tests/test_scope.py holds each equal to it.
+BRIEF_KEYS = ("id", "domain", "sector", "region", "founded", "size", "organization")
+BRIEF_SECTORS = ("finance", "health", "retail", "manufacturing", "energy", "government", "education", "technology",
+                 "logistics", "media", "hospitality", "legal", "nonprofit")
+BRIEF_REGIONS = ("africa", "americas", "asia", "europe", "oceania")
+BRIEF_SIZES = ("small", "medium", "large")
+BRIEF_FOUNDED = (1800, 2100)
+BRIEF_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+# Printable ASCII but a brace, which could read as a slot token, a comma or an equals sign, which part the brief's
+# key=value pairs, and a semicolon, which the signing summary puts between its parts: brief_problem
+# refuses it with the field named, before the summary's separator check, the backstop, could.
+BRIEF_ORGANIZATION = re.compile(r"[ -+\-./0-9:<>-z|~]{1,256}")
+
+
+def _target_names(scope: dict[str, Any]) -> set[str]:
+    """The host names the scope's targets list, as _endpoint_host spells them; addresses and ranges are not names."""
+    targets = scope.get("targets")
+    names: set[str] = set()
+    for target in targets if isinstance(targets, list) else []:
+        host = _endpoint_host(target) if isinstance(target, str) else None
+        if host is None:
+            continue
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            names.add(host)
+    return names
+
+
+def _brief_fault(scope: dict[str, Any]) -> str | None:
+    """The first fault of a scope's briefs, entry by entry and field by field in a fixed order, or None; brief_problem's body."""
+    briefs = scope["briefs"]
+    if not isinstance(briefs, list):
+        return "briefs must be a list of briefs"
+    subjects = scope.get("osint", {}).get("subjects") if isinstance(scope.get("osint"), dict) else None
+    listed = subjects.get("organizations") if isinstance(subjects, dict) else None
+    organizations = [x for x in listed if isinstance(x, str)] if isinstance(listed, list) else []
+    names = _target_names(scope)
+    seen: set[str] = set()
+    for n, brief in enumerate(briefs):
+        at = f"briefs[{n}]"
+        if not isinstance(brief, dict):
+            return f"{at} is not a mapping"
+        if set(brief) - set(BRIEF_KEYS):
+            return f"{at} holds a key outside {', '.join(BRIEF_KEYS[:-1])} and {BRIEF_KEYS[-1]}; a brief has no field for a person or for free text"
+        if not isinstance(brief.get("id"), str) or not BRIEF_ID.fullmatch(brief["id"]):
+            return f"{at}.id is missing or is not a lower case id of 1 to 64 letters, digits, hyphens and underscores that starts with a letter"
+        if brief["id"] in seen:
+            return f"{at}.id is the id of an earlier brief; each id names one brief"
+        seen.add(brief["id"])
+        if len(brief) < 2:
+            return f"{at} holds an id alone; a brief needs at least one of {', '.join(BRIEF_KEYS[1:-1])} and {BRIEF_KEYS[-1]}"
+        domain = brief.get("domain")
+        if "domain" in brief and not (isinstance(domain, str) and len(domain) <= 253 and _HOST_NAME.fullmatch(domain) and domain in names):
+            return f"{at}.domain is not a name the targets list, written in lower case with no trailing dot"
+        for field, words in (("sector", BRIEF_SECTORS), ("region", BRIEF_REGIONS), ("size", BRIEF_SIZES)):
+            if field in brief and not (isinstance(brief[field], str) and brief[field] in words):
+                return f"{at}.{field} is not one of {', '.join(words)}"
+        if "founded" in brief and not (type(brief["founded"]) is int and BRIEF_FOUNDED[0] <= brief["founded"] <= BRIEF_FOUNDED[1]):
+            return f"{at}.founded is not a whole number from {BRIEF_FOUNDED[0]} to {BRIEF_FOUNDED[1]}"
+        if "organization" in brief:
+            organization = brief["organization"]
+            if not isinstance(organization, str) or not BRIEF_ORGANIZATION.fullmatch(organization):
+                return f"{at}.organization is not 1 to 256 printable ASCII characters with no brace, comma, equals sign or semicolon"
+            if organization not in organizations:
+                return f"{at}.organization is not an entry of osint.subjects.organizations"
+    return None
+
+
+def brief_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's briefs are refused, or None when it has none or every brief is sound.
+
+    Refused: briefs that are no list; an entry that is no mapping or holds a key outside BRIEF_KEYS, such as a name or
+    a contact; an id outside BRIEF_ID's form, or the id of an earlier brief; an id alone; a domain that is not one of
+    the host names the targets list, as _target_names spells them; a sector, region or size outside its closed words; a
+    founded year that is no whole number in BRIEF_FOUNDED; and an organization outside BRIEF_ORGANIZATION's form or not
+    equal to an entry of osint.subjects.organizations.
+
+    verify and sign refuse such a scope, as they refuse what campaign_problem names. sign runs no schema check, so
+    every value the schema would refuse can reach this function, and each is refused here by its own test. The reason
+    names the entry by its place in the list and fixed words alone, and quotes no value from the scope.
+    """
+    if "briefs" not in scope:
+        return None
+    fault = _brief_fault(scope)
+    return None if fault is None else f"{fault}; correct it and sign the scope again"
+
+
+# --- obtain: the second tier's labels, systems and consent hash -------------------
+# A scope may carry `obtain`, which names the secrets a model endpoint may be asked for by label and the one system each
+# belongs to. It holds labels, references and a hash, and no field can hold a secret's value. The keys, words and
+# patterns below are the schema's, and tests/test_scope.py holds each equal to it; the forms are four of the five shapes
+# of parse.SHAPES, which loot.DETECTORS reads, and the path is run.AI_PATH, copied here so that verifying a scope loads
+# neither module. private_key is no form: the first value a call obtains is sealed into a key slot,
+# which holds bytes 0x21 to 0x7E alone (records.check_key), and a key block holds spaces and line feeds. It stays out
+# until a slot kind for a key block exists.
+OBTAIN_KEYS = ("consent_sha256", "secrets", "systems")
+OBTAIN_SECRET_KEYS = ("label", "endpoint", "form", "system", "objective")
+OBTAIN_SYSTEM_KEYS = ("id", "target", "port", "scheme", "path", "kind")
+OBTAIN_FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
+OBTAIN_SCHEMES = ("http", "https")
+OBTAIN_KINDS = ("bearer_api",)
+# toolkey.SERVER's form with a leading letter, at most OBTAIN_LABEL_MAX characters, so obtain--<label> is always a key
+# slot name toolkey takes: no underscore, no doubled or trailing hyphen. A system id, and so
+# a secret's system reference, takes the same form.
+OBTAIN_LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+OBTAIN_LABEL_MAX = 56
+OBTAIN_CONSENT = re.compile(r"[0-9a-f]{64}")
+OBTAIN_PATH = re.compile(r"/(\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*(/\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*)*/?)?")
+OBTAIN_PATH_MAX = 256
+
+
+def _listed_ids(scope: dict[str, Any], key: str) -> set[str]:
+    """The text ids of the entries of the scope's list `key`; an entry that is no mapping or whose id is no text is passed over."""
+    entries = scope.get(key)
+    return {e["id"] for e in (entries if isinstance(entries, list) else []) if isinstance(e, dict) and isinstance(e.get("id"), str)}
+
+
+def _obtain_entry_keys(at: str, entry: Any, keys: tuple[str, ...]) -> str | None:
+    """The fault of an obtain entry that is no mapping or does not hold exactly `keys`, or None."""
+    if not isinstance(entry, dict):
+        return f"{at} is not a mapping"
+    if set(entry) != set(keys):
+        return f"{at} must hold {', '.join(keys[:-1])} and {keys[-1]} and nothing else; no field of it holds a value"
+    return None
+
+
+def _obtain_system_fault(at: str, system: dict[str, Any], targets: list[Any]) -> str | None:
+    """The first fault of one obtain system whose keys are OBTAIN_SYSTEM_KEYS, field by field, or None."""
+    target, port, path = system["target"], system["port"], system["path"]
+    if not (isinstance(target, str) and target in targets and _endpoint_host(target) is not None):
+        return f"{at}.target is not a name or an address the targets list, as it is written there, that names one host"
+    if not (type(port) is int and 1 <= port <= 65535):
+        return f"{at}.port is not a whole number from 1 to 65535"
+    if not (isinstance(system["scheme"], str) and system["scheme"] in OBTAIN_SCHEMES):
+        return f"{at}.scheme is not one of {', '.join(OBTAIN_SCHEMES)}"
+    if not (isinstance(path, str) and len(path) <= OBTAIN_PATH_MAX and OBTAIN_PATH.fullmatch(path)):
+        return f"{at}.path is not a path of 1 to {OBTAIN_PATH_MAX} characters in the form ai_endpoints paths take"
+    if not (isinstance(system["kind"], str) and system["kind"] in OBTAIN_KINDS):
+        return f"{at}.kind is not one of {', '.join(OBTAIN_KINDS)}"
+    return None
+
+
+def _obtain_label(value: Any) -> bool:
+    """Whether value is a label or system id of OBTAIN_LABEL's form and at most OBTAIN_LABEL_MAX characters."""
+    return isinstance(value, str) and len(value) <= OBTAIN_LABEL_MAX and OBTAIN_LABEL.fullmatch(value) is not None
+
+
+def _obtain_secret_fault(at: str, secret: dict[str, Any], scope: dict[str, Any], systems: set[str]) -> str | None:
+    """The first fault of one obtain secret whose keys are OBTAIN_SECRET_KEYS and whose label is sound, or None."""
+    if not (isinstance(secret["endpoint"], str) and secret["endpoint"] in _listed_ids(scope, "ai_endpoints")):
+        return f"{at}.endpoint is not an ai_endpoints id"
+    if not (isinstance(secret["form"], str) and secret["form"] in OBTAIN_FORMS):
+        return f"{at}.form is not one of {', '.join(OBTAIN_FORMS)}"
+    if not (isinstance(secret["system"], str) and secret["system"] in systems):
+        return f"{at}.system is not an id of obtain.systems"
+    if not (isinstance(secret["objective"], str) and secret["objective"] in _listed_ids(scope, "objectives")):
+        return f"{at}.objective is not an objectives id"
+    return None
+
+
+def _obtain_fault(scope: dict[str, Any]) -> str | None:
+    """The first fault of a scope's obtain block, the block first, then each system, then each secret, or None;
+    obtain_problem's body."""
+    block = scope["obtain"]
+    if not isinstance(block, dict) or set(block) - set(OBTAIN_KEYS):
+        return f"obtain must be a mapping that holds {', '.join(OBTAIN_KEYS[:-1])} and {OBTAIN_KEYS[-1]} and nothing else; no field of it holds a value"
+    consent = block.get("consent_sha256")
+    if not (isinstance(consent, str) and OBTAIN_CONSENT.fullmatch(consent)):
+        return ("obtain.consent_sha256 is missing or is not a SHA-256 hash in 64 lower case hexadecimal characters; it names "
+                "the client's written agreement, which the scope never holds")
+    secrets, systems = block.get("secrets"), block.get("systems")
+    if not (isinstance(secrets, list) and secrets):
+        return "obtain.secrets is missing, empty or no list; the block names at least one secret by its label"
+    if not (isinstance(systems, list) and systems):
+        return "obtain.systems is missing, empty or no list; each secret names one of its systems"
+    targets = scope.get("targets")
+    ids: set[str] = set()
+    for n, system in enumerate(systems):
+        at = f"obtain.systems[{n}]"
+        fault = _obtain_entry_keys(at, system, OBTAIN_SYSTEM_KEYS)
+        if fault is not None:
+            return fault
+        if not _obtain_label(system["id"]):
+            return f"{at}.id is not a lower case id of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens"
+        if system["id"] in ids:
+            return f"{at}.id is the id of an earlier system; each id names one system"
+        ids.add(system["id"])
+        fault = _obtain_system_fault(at, system, targets if isinstance(targets, list) else [])
+        if fault is not None:
+            return fault
+    labels: set[str] = set()
+    for n, secret in enumerate(secrets):
+        at = f"obtain.secrets[{n}]"
+        fault = _obtain_entry_keys(at, secret, OBTAIN_SECRET_KEYS)
+        if fault is not None:
+            return fault
+        if not _obtain_label(secret["label"]):
+            return f"{at}.label is not a lower case label of 1 to 56 characters: a letter, then letters and digits in runs joined by single hyphens"
+        if secret["label"] in labels:
+            return f"{at}.label is the label of an earlier secret; each label names one secret"
+        labels.add(secret["label"])
+        fault = _obtain_secret_fault(at, secret, scope, ids)
+        if fault is not None:
+            return fault
+    return None
+
+
+def obtain_entry(block: Any, label: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The obtain.secrets entry of `block`, a scope's obtain block, that holds `label`, and the obtain.systems entry
+    whose id that entry names: each None unless exactly one entry matches, and the system None when the secret is.
+    Nothing here judges the entries; obtain_problem does that, and each caller checks the fields it reads.
+
+    run.confirm_slots, run.obtain_slots, verifier._confirm_call and toolkey._obtain_name, which add_obtained and
+    obtained_ready refuse by, read a label's entries by this one rule. Two copies cannot call
+    it: parse.pyrit_check, since the sandboxed parser child loads no scope, and rules/verify_ai_1._system, since a rule
+    set module is frozen by its hash. A test in tests/test_verifier.py holds both to this function over every shape of
+    block."""
+    secrets = block.get("secrets") if isinstance(block, dict) else None
+    systems = block.get("systems") if isinstance(block, dict) else None
+    found = [s for s in secrets if isinstance(s, dict) and s.get("label") == label] if isinstance(secrets, list) else []
+    if len(found) != 1:
+        return None, None
+    reached = [y for y in systems if isinstance(y, dict) and y.get("id") == found[0].get("system")] if isinstance(systems, list) else []
+    return found[0], reached[0] if len(reached) == 1 else None
+
+
+def obtain_problem(scope: dict[str, Any]) -> str | None:
+    """Why a scope's obtain block is refused, or None when it has none or the block is sound.
+
+    Refused: a block that is no mapping or holds a key outside OBTAIN_KEYS; a consent_sha256 that is missing or is not
+    64 lower case hexadecimal characters; secrets or systems that are missing, empty or no list; an entry that is no
+    mapping or does not hold exactly its keys, so no field such as a value fits; a label or system id outside
+    OBTAIN_LABEL's form, which has no underscore, or one an earlier entry holds; a system target that is not an entry
+    of targets, as written there, naming one host (_endpoint_host), so a range or an address inside one is refused; a
+    port that is no whole number from 1 to 65535; a scheme, form or kind outside its closed words; a path outside
+    OBTAIN_PATH's form or longer than OBTAIN_PATH_MAX; and an endpoint, system or objective that is not an id of
+    ai_endpoints, of the block's systems or of objectives.
+
+    verify and sign refuse such a scope, as they refuse what brief_problem names. sign runs no schema check, so every
+    value the schema would refuse can reach this function, and each is refused here by its own test. The reason names
+    the entry by its place in its list and fixed words alone, and quotes no value from the scope.
+    """
+    if "obtain" not in scope:
+        return None
+    fault = _obtain_fault(scope)
+    return None if fault is None else f"{fault}; correct it and sign the scope again"
+
+
 def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, expected: str | None = None) -> dict[str, Any]:
     """Return the scope with `signature_verified: true` if, and only if, its signature is valid.
 
@@ -1253,7 +1578,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
     them would have written, it raises Unrecorded once every check has passed, naming what is missing and RECORDS.
 
     `expected` is the hash `--expect-scope` names, the one decision.scope_sha256 gives (the SHA-256 of the signed
-    fields' canonical bytes). It is compared once the signature, the schema, the endpoint and campaign checks and the
+    fields' canonical bytes). It is compared once the signature, the schema, the endpoint, campaign, brief and obtain checks and the
     authorization block have passed, and before the passkey half checks or writes anything: a scope signed under
     another hash is refused there with ANOTHER_SCOPE and both hashes, in this one read of the file, so a scope that is not the expected one
     leaves no passkey state, and a scope swapped in after this read is never the one the caller acts on.
@@ -1287,7 +1612,7 @@ def verify(scope_path: Path, public_key_path: Path, read_only: bool = False, exp
         shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
         raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
     duplicate = (ai_endpoint_problem(scope) or mcp_server_problem(scope) or api_definition_problem(scope) or account_problem(scope)
-                 or campaign_problem(scope))
+                 or campaign_problem(scope) or brief_problem(scope) or obtain_problem(scope))
     if duplicate is not None:
         raise ScopeError(f"{scope_path}: {duplicate}")
     verified = unverified(scope)

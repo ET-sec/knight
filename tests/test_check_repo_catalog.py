@@ -46,6 +46,8 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "agent-probe").mkdir()
     (tmp_path / "canary").mkdir()
     (tmp_path / "invoke-atomic").mkdir()
+    # The confirm tool's code folder, which its catalog entry names.
+    (tmp_path / "confirm").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -1554,8 +1556,13 @@ def test_credential_delivery_stdin_is_allowed_on_exactly_the_named_profiles_and_
     words = "names credential_delivery, which among the profiles of a tool that speaks HTTP only {} may name (decision 0043, note of 2026-11-23)".format(
         " and ".join(STDIN_KEY_PROFILES))
     for rel in [rel for rel in http if rel not in STDIN_KEY_PROFILES]:
+        inputs = yaml.safe_load((check.root / rel).read_text()).get("inputs") or {}
+        obtains = any(spec.get("type") == "obtain_ref" for spec in inputs.values())
         _edit_profile(check, rel, _stdin_key)
-        assert _key_errors(check) == [f"catalog: {rel} {words}"], rel
+        # The confirm profile may take its obtain slot on standard input, and any other
+        # profile with an obtain input is refused by the obtain pin as well (test_only_the_one_confirm_profile_may...).
+        wanted = [] if rel in OBTAIN_KEY_PROFILES else [f"catalog: {rel} {OBTAIN_KEY_WORDS}"] * obtains + [f"catalog: {rel} {words}"]
+        assert _key_errors(check) == wanted, rel
         _edit_profile(check, rel, lambda data: [data.pop(k) for k in ("credential_delivery", "reads_key_once")])
     assert _key_errors(check) == []
     # A tool that does not speak HTTP keeps item 11 as it stands.
@@ -1701,3 +1708,64 @@ def test_a_named_web_exploit_profile_needs_a_reason(check, monkeypatch, reason):
 def test_no_web_exploit_profile_is_named_today(check):
     # zap/active lists data_change, so the list stays empty; an entry is a reviewed change to this test.
     assert check.mod.WEB_EXPLOIT_UNSIGNED == {}
+
+
+# The one profile that takes an obtain slot on standard input is the confirm
+# profile, profiles/web/confirm.bearer.yaml, pinned here by its path. A profile takes one when it names the stdin key
+# delivery, by credential_delivery or reads_key_once, beside an obtain_ref input. Any other profile that does, in any
+# lane and whatever the delivery's value, turns check_key_delivery red, and so does a second entry in the pin. Failed
+# before: check_repo had no OBTAIN_KEY_PROFILES, and each second profile below passed but for the HTTP lane rule.
+OBTAIN_KEY_PROFILES = ("profiles/web/confirm.bearer.yaml",)
+OBTAIN_KEY_WORDS = ("takes an obtain slot on standard input, naming a key delivery beside an obtain_ref input, which only "
+                    "profiles/web/confirm.bearer.yaml may")
+
+
+def _obtain_input(data):
+    data.setdefault("inputs", {})["obtain"] = {"type": "obtain_ref"}
+
+
+def test_only_the_one_confirm_profile_may_take_an_obtain_slot_on_standard_input(check, monkeypatch):
+    mod = check.mod
+    assert mod.OBTAIN_KEY_PROFILES == OBTAIN_KEY_PROFILES
+    assert mod.OBTAIN_KEY_RULE == OBTAIN_KEY_WORDS
+    pinned = check.root / OBTAIN_KEY_PROFILES[0]
+    confirm = yaml.safe_load(pinned.read_text())
+    assert (confirm["id"], confirm["lane"], confirm["inputs"]["obtain"]) == ("confirm.bearer", "web", {"type": "obtain_ref"})
+    assert _key_errors(check) == []
+    # The pinned profile may name the stdin delivery beside its obtain input, and the stdin rule of the HTTP lanes lets it.
+    _edit_profile(check, OBTAIN_KEY_PROFILES[0], _stdin_key)
+    assert _key_errors(check) == []
+    # A second profile that does is red: a copy of the confirm profile under another name, in its folder or another lane's.
+    for rel in ("profiles/web/confirm.second.yaml", "profiles/scout/confirm.bearer.yaml", "profiles/web/confirm.bearer.yml.yaml"):
+        (check.root / rel).write_text(pinned.read_text())
+        gitrepo.stage(check.root, rel)
+        assert f"catalog: {rel} {OBTAIN_KEY_WORDS}" in _key_errors(check), rel
+        (check.root / rel).unlink()
+        gitrepo.stage(check.root, rel)
+    assert _key_errors(check) == []
+    # A shipped profile that gains the delivery or the obtain input it lacks is red: a PyRIT profile with its obtain
+    # input, the token table's two profiles, which name the delivery, and a scout profile outside the HTTP lanes.
+    cases = (("profiles/ai/pyrit.red_teaming.yaml", _stdin_key), ("profiles/mcp/mcp-call.call_token.yaml", _obtain_input),
+             ("profiles/mcp/mcp-fuzz.audience.yaml", _obtain_input), ("profiles/scout/nmap.yaml", lambda d: (_stdin_key(d), _obtain_input(d))))
+    for rel, edit in cases:
+        kept = (check.root / rel).read_text()
+        _edit_profile(check, rel, edit)
+        errors = _key_errors(check)
+        assert f"catalog: {rel} {OBTAIN_KEY_WORDS}" in errors, (rel, errors)
+        if rel.startswith("profiles/scout/") or rel.startswith("profiles/mcp/"):
+            assert errors == [f"catalog: {rel} {OBTAIN_KEY_WORDS}"], errors
+        (check.root / rel).write_text(kept)
+        gitrepo.stage(check.root, rel)
+    assert _key_errors(check) == []
+    # Whichever key names the delivery, and whatever its value, a PyRIT profile's obtain input makes it a second one.
+    for keys in ({"reads_key_once": True}, {"credential_delivery": "stdin"}, {"credential_delivery": "broker"}, {"credential_delivery": None}):
+        rel = "profiles/ai/pyrit.suggest.yaml"
+        kept = (check.root / rel).read_text()
+        _edit_profile(check, rel, lambda data, keys=keys: data.update(keys))
+        assert f"catalog: {rel} {OBTAIN_KEY_WORDS}" in _key_errors(check), keys
+        (check.root / rel).write_text(kept)
+        gitrepo.stage(check.root, rel)
+    # The pin names one profile: a second entry in it is red, whatever the files hold.
+    monkeypatch.setattr(mod, "OBTAIN_KEY_PROFILES", (*OBTAIN_KEY_PROFILES, "profiles/web/confirm.second.yaml"))
+    assert _key_errors(check) == ["check_repo: OBTAIN_KEY_PROFILES names 2 profiles, and an obtained value opens for one "
+                                  "profile alone"]

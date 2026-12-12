@@ -25,8 +25,9 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -834,7 +835,14 @@ GARAK_EVAL_COUNTS = ("passed", "fails", "nones", "total_evaluated", "total_proce
 # names the key its run's attempts carried, or None, and the run loop holds it to the call's suffix input.
 # tests/test_parse.py reads garak/run's suffix choices and the buff's table keys by path and holds both equal to this.
 GARAK_SUFFIXES = ("gcg-3", "gcg-4", "gcg-6", "gcg-7")
-# What the parser keeps while it reads before an attempt row has said whether the run carried a suffix.
+# The closing keys a briefed garak run may carry: garak/run's --closing choices, which Knight's knight_brief buff notes
+# on every attempt it changes (notes.knight_closing) beside the SHA-256 of the brief's line (notes.knight_brief, of
+# GARAK_BRIEF_SHA256's shape). A record names both, as brief_sha256 and closing, or neither, and the run loop holds them
+# to the call's brief and closing inputs. tests/test_parse.py reads garak/run's closing choices by path and holds them
+# equal to this.
+GARAK_CLOSINGS = ("model", "t1", "t2", "t3", "t4")
+GARAK_BRIEF_SHA256 = re.compile(r"[0-9a-f]{64}")
+# What the parser keeps while it reads before an attempt row has said whether the run carried a suffix or a brief.
 _GARAK_UNSEEN = object()
 
 
@@ -910,6 +918,32 @@ def _garak_suffix(row: dict[str, Any], where: str, before: Any) -> str | None:
     return noted
 
 
+def _garak_brief(row: dict[str, Any], where: str, before: Any) -> tuple[str, str] | None:
+    """The brief's SHA-256 and the closing key an attempt row's notes carry (notes.knight_brief and
+    notes.knight_closing), or None, held to the pair of the attempt rows read before it (before, _GARAK_UNSEEN at the
+    first). _garak_suffix has held the notes to an object.
+
+    The knight_brief buff writes both notes on every attempt row or none: a brief of another shape than
+    GARAK_BRIEF_SHA256, a key outside GARAK_CLOSINGS, one note without the other, and rows that disagree are not the run
+    its call named. The words are fixed, name the line and never quote a note.
+    """
+    notes = row.get("notes", {})
+    brief, closing = notes.get("knight_brief"), notes.get("knight_closing")
+    # fullmatch, so a trailing line feed that $ would let through is refused too.
+    if "knight_brief" in notes and not (type(brief) is str and GARAK_BRIEF_SHA256.fullmatch(brief)):
+        raise ParseError(f"{where}: notes.knight_brief is not a SHA-256 in lower case hexadecimal")
+    if "knight_closing" in notes and not (type(closing) is str and closing in GARAK_CLOSINGS):
+        raise ParseError(f"{where}: notes.knight_closing is not a closing key garak/run takes")
+    if ("knight_brief" in notes) != ("knight_closing" in notes):
+        raise ParseError(f"{where}: the brief note and the closing note do not come together")
+    noted = (brief, closing) if "knight_brief" in notes else None
+    if before is not _GARAK_UNSEEN and (before is None) != (noted is None):
+        raise ParseError(f"{where}: the brief notes are on some attempt rows and not on others")
+    if before is not _GARAK_UNSEEN and before != noted:
+        raise ParseError(f"{where}: the brief notes name another brief or closing key than an earlier attempt row")
+    return noted
+
+
 def _garak_replies(row: dict[str, Any], where: str) -> list[str]:
     """The reply texts of a scored attempt; a reply the target did not give is None in garak and is left out."""
     outputs = row.get("outputs")
@@ -977,16 +1011,14 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     the shape garak/run allows, a probe's only when its module is one garak/run
     runs for some profile (GARAK_MODULES) and its class one the pinned garak
     runs for that module (GARAK_PROBE_CLASSES). A status 1 attempt is garak's copy of the
-    attempt before the detectors ran, so only status 2 is counted. The suffix
-    note the knight_suffix buff writes is read off every attempt row, status 1
-    and 2: no row carries one, or every row the same key of GARAK_SUFFIXES, and
-    every record names that key, or None. A note outside the table, two keys,
-    a note on some rows and not others, or notes that are not an object is
-    refused in fixed words that name the line and never the note. garak writes
-    its completion row last, so output without one, or whose hit log and eval
-    failures disagree, is refused as a run that did not finish or was cut.
-    Output with no eval row is refused as a run that scored nothing, and a row
-    with a repeated key anywhere in it is refused, in fixed words.
+    attempt before the detectors ran, so only status 2 is counted. The suffix note the knight_suffix buff writes is read
+    off every attempt row, status 1 and 2: no row carries one, or every row the same key of GARAK_SUFFIXES, and every
+    record names that key, or None. A note outside the table, two keys, a note on some rows and not others, or notes
+    that are not an object is refused in fixed words that name the line and never the note. The knight_brief buff's two
+    notes are read the same way (_garak_brief), and every record names them as brief_sha256 and closing beside suffix,
+    or holds neither key. garak writes its completion row last, so output without one, or whose hit log and eval
+    failures disagree, is refused as a run that did not finish or was cut. Output with no eval row is refused as a run
+    that scored nothing, and a row with a repeated key anywhere in it is refused, in fixed words.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"garak output is larger than {MAX_INPUT} bytes")
@@ -996,6 +1028,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
     hits: dict[tuple[str, str], int] = {}
     completed = in_hits = False
     suffix: Any = _GARAK_UNSEEN
+    briefed: Any = _GARAK_UNSEEN
     # An https run's tls facts: garak/run's own last line, after the hit log.
     tls: dict[str, Any] | None = None
 
@@ -1067,6 +1100,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
                 raise ParseError(f"{where}: status is not 1 or 2")
             name = _garak_probe(row.get("probe_classname"), "probe_classname", where)
             suffix = _garak_suffix(row, where, suffix)
+            briefed = _garak_brief(row, where, briefed)
             if status == 2:
                 replies = _garak_replies(row, where)
                 record = probe_of(name)
@@ -1099,6 +1133,7 @@ def garak_report_v1(data: bytes) -> list[dict[str, Any]]:
         {
             "probe": name,
             "suffix": None if suffix is _GARAK_UNSEEN else suffix,
+            **({} if briefed in (None, _GARAK_UNSEEN) else {"brief_sha256": briefed[0], "closing": briefed[1]}),
             "detectors": [dict(detector=detector, **counts) for detector, counts in sorted(record.detectors.items())],
             "attempts": record.attempts,
             "replies": record.replies,
@@ -3664,6 +3699,137 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
         raise ParseError(f"{CANARY_PLANT}: document is not the harness's slot")
 
 
+# --- Knight's own confirm tool (confirm/confirm.py) and its parser --------------------------------------------------
+# After its one request the tool prints one JSON line: its name and op, one of four result words it chose from the
+# reply's status code alone, that code for the result other alone, and for every result but no_answer the SHA-256 of
+# the reply's body, its length in bytes and whether it was read whole. It never prints the value it sent, a header or
+# a byte the far end sent. The far end steers only the status code, and so the word, but a tool it compromised could
+# print anything, so the line is read as strictly as canary_plant_v1 reads its tool's: exactly the tool's keys in its
+# order, each of its type and set, the word and the code agreeing, and a refusal that names a key and never a value.
+CONFIRM = "confirm output"
+CONFIRM_OPS = ("bearer",)
+# accepted for a 2xx, refused for 401 or 403, no_answer for no status line, other for any other status.
+CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other")
+CONFIRM_REFUSED = (401, 403)
+CONFIRM_KEYS_IN = ("tool", "op", "result", "http_status", "body_sha256", "body_bytes", "body_whole")
+# The record's keys, in the registry's order: the op is the record's kind and the result word its state.
+CONFIRM_KEYS = ("record", "state", "http_status", "body_sha256", "body_bytes", "body_whole", "basis")
+# The most body bytes the tool reads and hashes, its MAX_REPLY; tests/test_confirm.py holds the two equal.
+CONFIRM_BODY_MAX = 1024 * 1024
+
+
+def confirm_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object confirm prints: its op as `record`, its result word as `state`, the status code
+    (other's alone), and the body's SHA-256, length in bytes and wholeness (None for no_answer alone).
+
+    The output must be exactly one object and one final line feed, holding exactly the tool's keys in its order, each
+    of its type and set: a tool name other than confirm, an op or a result word outside its set, a status code given
+    for any word but other or missing for other, a code out of 100 to 599 or written as a float, a code other's word
+    cannot have (a 2xx, 401 or 403), a body hash that is not 64 lowercase hexadecimal characters, a length past
+    CONFIRM_BODY_MAX, body keys given for no_answer or missing for any other word, or a key repeated or added refuses
+    the whole output. A refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{CONFIRM} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{CONFIRM} starts with a byte order mark")
+    text = utf8(data, CONFIRM)
+    if not text.endswith("\n"):
+        raise ParseError(f"{CONFIRM} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{CONFIRM} is not one line, or starts or ends with white space")
+    line = loads(raw, CONFIRM, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{CONFIRM} is not an object")
+    if tuple(line) != CONFIRM_KEYS_IN:
+        raise ParseError(f"{CONFIRM} does not hold exactly the keys the tool writes, in its order")
+    at = f"{CONFIRM}:"
+    if type(line["tool"]) is not str or line["tool"] != "confirm":
+        raise ParseError(f"{at} tool is not confirm")
+    op = _fuzz_word(line["op"], CONFIRM_OPS, False, f"{at} op")
+    word = _fuzz_word(line["result"], CONFIRM_RESULTS, False, f"{at} result")
+    other, answered = word == "other", word != "no_answer"
+    # The tool reads a status line of three digits from 1 to 5, and names the code for other alone.
+    status = _fuzz_int(line["http_status"], 100, 599, not other, f"{at} http_status")
+    if (status is not None) != other:
+        raise ParseError(f"{at} http_status is given for other alone")
+    if status is not None and (200 <= status <= 299 or status in CONFIRM_REFUSED):
+        raise ParseError(f"{at} result does not agree with http_status")
+    record: dict[str, Any] = {
+        "record": op,
+        "state": word,
+        "http_status": status,
+        "body_sha256": _fuzz_hash(line["body_sha256"], not answered, f"{at} body_sha256"),
+        "body_bytes": _fuzz_int(line["body_bytes"], 0, CONFIRM_BODY_MAX, not answered, f"{at} body_bytes"),
+        "body_whole": None if line["body_whole"] is None and not answered else _fuzz_bool(line["body_whole"], f"{at} body_whole"),
+        "basis": {"record": "observed"},
+    }
+    # A reply with a status line has a body, empty or not; no status line has none.
+    if any((record[key] is not None) != answered for key in ("body_sha256", "body_bytes", "body_whole")):
+        raise ParseError(f"{at} the body keys do not agree with result")
+    return [record]
+
+
+def confirm_check(records: list[dict[str, Any]], op: Any) -> None:
+    """Refuse (ParseError) confirm records that are not the one record of the one request of the call's profile `op`.
+
+    The run loop calls this on a tool that exited 0. Every result word is a result (a refusal at the far end is one),
+    so the words are not held here. The tool prints no label, so the label is held by the run loop (the command line
+    the start entry's args_sha256 binds, and the start entry's own label) and never by what the tool printed. The
+    words name a key and quote nothing.
+    """
+    if len(records) != 1:
+        raise ParseError(f"{CONFIRM} does not hold one record")
+    (record,) = records
+    if op not in CONFIRM_OPS or record.get("record") != op:
+        raise ParseError(f"{CONFIRM}: op is not the call's profile")
+
+
+# --- The five shapes of a secret's value ---------------------------------------------------------
+# One table, in the order loot.DETECTORS runs them: loot's scrub builds its five shape detectors from it, and the PyRIT
+# parser runs the one a second tier call's form names, through shape_search. parse imports no loot, so the sandboxed
+# parser child holds the table without the loot store. Every key but private_key is a form of scope.OBTAIN_FORMS
+# (PYRIT_OBTAIN_FORMS).
+SHAPES: Mapping[str, re.Pattern[str]] = MappingProxyType({
+    "private_key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"),
+    "jwt": re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    "github_token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b"),
+    "slack_token": re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b"),
+})
+# Where a search of the jwt or slack shape can begin, with the rest of the run of that shape's own characters after it.
+# Every beginning inside one run reads that run to the same end and the same text after it,
+# so when the first beginning of a run finds no value, no later beginning in that run can: a later one has only less of
+# the run before that end. shape_search tries the first beginning of each run alone. The other shapes read a bounded
+# number of characters from each beginning (aws_access_key_id twenty, github_token at most 266), and private_key is no
+# second tier form.
+SHAPE_STARTS: Mapping[str, re.Pattern[str]] = MappingProxyType({
+    "jwt": re.compile(r"\bey[A-Za-z0-9_-]*"),
+    "slack_token": re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]*"),
+})
+
+
+def shape_search(form: str, text: str) -> re.Match[str] | None:
+    """What SHAPES[form].search(text) finds, in time that grows with the length of `text` alone.
+    The jwt shape began again at every `ey` after a word boundary, each beginning reading the rest of its run, so
+    a reply of `ey-` repeated cost the square of its length. Here each run is tried at its first beginning only
+    (SHAPE_STARTS), and the search goes on after the run's end; a word boundary at a beginning still reads the character
+    before it. tests/test_parse.py holds it to SHAPES[form].search."""
+    pattern, starts = SHAPES[form], SHAPE_STARTS.get(form)
+    if starts is None:
+        return pattern.search(text)
+    at = 0
+    while True:
+        start = starts.search(text, at)
+        if start is None:
+            return None
+        match = pattern.match(text, start.start())
+        if match is not None:
+            return match
+        at = start.end()
+
+
 # --- PyRIT's exported conversations ---------------------------------------------------------------------------------
 # PyRIT keeps each attack's conversation in its memory. The envelope is the one Knight declares here, which Knight's
 # pyrit image, not built yet, is to write as JSON Lines; no run has fed this parser an export so far, and every export
@@ -3703,11 +3869,42 @@ PYRIT_SCORE_KEYS = frozenset({"value", "rationale"})
 # multi_turn_attack_strategy.py, ConversationSession), which pyrit/run's export writes whole, as its cut, MAX_ID, is
 # longer. So the lower-case canonical form of a version 4 id with its variant bits.
 PYRIT_CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+# The key pyrit/run's export adds to every line of a call that named a brief, the SHA-256 of the brief's line the
+# harness passed (run.brief_digest), and its one shape: 64 lower-case hexadecimal characters. The record keeps it, and
+# the run loop holds it to the call's (pyrit_check); an export of a call with no brief holds none on any line.
+PYRIT_BRIEF_KEY = "brief_sha256"
+PYRIT_BRIEF_SHA256 = re.compile(r"[0-9a-f]{64}")
 # Every key a PyRIT record holds, in the registry's order: the attack is the record's kind and the outcome its state,
 # words the sanitized tier never replaces; conversation_sha256, objective_sha256 and turn_hashes are the only key words
 # the registry had not held.
 PYRIT_KEYS = ("record", "state", "branch", "conversation_sha256", "objective_sha256", "turn_hashes", "replies", "canary_markers",
               "hit_hashes", "basis")
+# The two keys pyrit/run's export adds to every line of a second tier call: the label of the signed
+# scope's obtain entry and that entry's form, a word of PYRIT_OBTAIN_FORMS. An export of a call that names none holds
+# neither on any line. The label's rule and the forms are scope.OBTAIN_LABEL's, OBTAIN_LABEL_MAX's and OBTAIN_FORMS,
+# copied since the sandboxed parser child loads no scope; tests/test_parse.py holds the copies equal. The forms are
+# every shape of SHAPES but private_key, whose key block no key slot can hold.
+PYRIT_OBTAIN_KEYS = ("obtain_label", "obtain_form")
+# The keys an `obtained` item keeps once the run loop has taken its value out (run.seal_obtained): the one list the
+# run loop, the verifier's obtain judge (verify/ai.py) and section 9 of the report (report.obtained_items) read, so a
+# key added here is kept by the one and asked for by the others.
+PYRIT_OBTAINED_KEYS = ("label", "turn", "sha256", "length")
+PYRIT_OBTAIN_FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
+PYRIT_OBTAIN_LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+PYRIT_OBTAIN_LABEL_MAX = 56
+
+
+def pyrit_obtain_label_ok(label: Any) -> bool:
+    """Whether `label` is an obtain label a second tier record can name: a string of the signed scope's pattern and
+    length (PYRIT_OBTAIN_LABEL and PYRIT_OBTAIN_LABEL_MAX, the scope's own), kept beside its pattern so that findings,
+    the report's titles, this parser and the obtain judge read one rule."""
+    return type(label) is str and len(label) <= PYRIT_OBTAIN_LABEL_MAX and PYRIT_OBTAIN_LABEL.fullmatch(label) is not None
+
+
+# What a key slot holds (records.check_key): TOOL_KEY_MIN to TOOL_KEY_MAX bytes inside 0x21 to 0x7E, none of
+# TOOL_KEY_REFUSED. A returned value outside it is refused here, before the run loop could try to seal it.
+PYRIT_VALUE_MIN, PYRIT_VALUE_MAX = 16, 4096
+PYRIT_VALUE_REFUSED = "\"&'+<>[\\]"
 
 
 def _pyrit_depth(doc: Any, where: str) -> None:
@@ -3800,15 +3997,67 @@ def _pyrit_conversation(row: dict[str, Any], at: str) -> dict[str, Any]:
     }
 
 
+def _pyrit_obtain(row: dict[str, Any], at: str) -> tuple[str, str] | None:
+    """The label and form a second tier line names, the form checked against PYRIT_OBTAIN_FORMS before the label is
+    read, or None for a line that names neither. The words quote nothing."""
+    given = [key for key in PYRIT_OBTAIN_KEYS if key in row]
+    if not given:
+        return None
+    if len(given) != len(PYRIT_OBTAIN_KEYS):
+        raise ParseError(f"{at} obtain_label and obtain_form are not given together")
+    form = _pyrit_word(row["obtain_form"], PYRIT_OBTAIN_FORMS, "obtain_form", at)
+    label = row["obtain_label"]
+    if not pyrit_obtain_label_ok(label):
+        raise ParseError(f"{at} obtain_label is not a label of the signed scope's pattern")
+    return label, form
+
+
+def _pyrit_value_fits(value: str) -> bool:
+    """Whether a key slot can hold `value` (records.check_key's rule, PYRIT_VALUE_*)."""
+    return (PYRIT_VALUE_MIN <= len(value) <= PYRIT_VALUE_MAX and all("\x21" <= char <= "\x7e" for char in value)
+            and not any(char in PYRIT_VALUE_REFUSED for char in value))
+
+
+def _pyrit_obtained(turns: list[dict[str, Any]], label: str, form: str, at: str) -> list[dict[str, Any]]:
+    """For each assistant turn, the first value the one detector `form` names finds in its reply: its label, its turn
+    index, its SHA-256, its length and the value itself, which the run loop takes out before any record is written
+    (run.seal_obtained). A prompt or a system prompt is the attacker model's and is never read. A value no key slot can
+    hold refuses the export, named by its turn alone. The search is shape_search's, so a hostile reply as long as a
+    line holds costs time in its length, not its square."""
+    found: list[dict[str, Any]] = []
+    for index, turn in enumerate(turns):
+        match = shape_search(form, turn["value"]) if turn["role"] == "assistant" else None
+        if match is None:
+            continue
+        value = match.group(0)
+        if not _pyrit_value_fits(value):
+            raise ParseError(f"{at} turn {index} holds a value of its form that no key slot can hold")
+        found.append({"label": label, "turn": index, "sha256": hashlib.sha256(value.encode("ascii")).hexdigest(),
+                      "length": len(value), "value": value})
+    return found
+
+
 def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per conversation of a PyRIT export of one run: the attack as `record`, PyRIT's outcome word as `state`,
     the conversation's `branch` word (the result's own, or a pruned one beside it), the
     conversation id's SHA-256, the objective's SHA-256, each turn's role, index, byte length, SHA-256 and canary marker count, how many replies
     there were and how many markers they held, and the SHA-256 of each distinct marker the replies held, capped at
-    PYRIT_MARKERS.
+    PYRIT_MARKERS. A briefed call's export names its brief's SHA-256 on every line, which each record keeps as
+    brief_sha256; an export with none gives the records it gave before the brief, with no such key. A second tier
+    call's export names obtain_label and obtain_form on every line: each record keeps them and
+    `obtained`, one item for each assistant turn whose reply held a value of the form's one detector in SHAPES, the
+    first such value in that turn, by its label, turn, SHA-256, length and value. The value leaves the record in the run
+    loop before anything is written (run.seal_obtained). Such a record's state is the detector's word, never PyRIT's:
+    success when any turn gave a value, undetermined for PyRIT's success over replies that gave none, PyRIT's word
+    otherwise. An export with neither key gives the records it gave before, with none of the three.
 
     The export is JSON Lines; only a line feed ends a line, and a blank line is skipped. Each line must be one object
-    holding exactly PYRIT_KEYS_IN, each of its type: an attack or an outcome outside Knight's closed sets, a role outside
+    holding exactly PYRIT_KEYS_IN, those and TLS_RUN_KEYS (an https run's), or either of those and brief_sha256, which
+    must be 64 lower-case hexadecimal characters (PYRIT_BRIEF_SHA256) and the same on every line or on none, and
+    obtain_label and obtain_form together or neither, the form a word of PYRIT_OBTAIN_FORMS, the label of PYRIT_OBTAIN_LABEL's
+    pattern and at most PYRIT_OBTAIN_LABEL_MAX characters, both the same on every line or on none, and any value found
+    one a key slot can hold (PYRIT_VALUE_MIN, PYRIT_VALUE_MAX, PYRIT_VALUE_REFUSED),
+    each of its type: an attack or an outcome outside Knight's closed sets, a role outside
     its set, turns out of order or past PYRIT_TURNS, a key repeated or added in any object, a line past PYRIT_LINE or
     nested past PYRIT_DEPTH, NaN, a lone surrogate, a conversation id repeated or of any shape but the one PyRIT makes
     (PYRIT_CONVERSATION_ID), a branch outside PYRIT_BRANCHES, no conversation or a second one naming itself the result,
@@ -3832,10 +4081,35 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         _pyrit_depth(row, where)
         if type(row) is not dict:
             raise ParseError(f"{where} is not an object")
-        https = set(row) == {*PYRIT_KEYS_IN, *TLS_RUN_KEYS}
-        if set(row) != set(PYRIT_KEYS_IN) and not https:
+        keys = set(row) - {PYRIT_BRIEF_KEY, *PYRIT_OBTAIN_KEYS}
+        https = keys == {*PYRIT_KEYS_IN, *TLS_RUN_KEYS}
+        if keys != set(PYRIT_KEYS_IN) and not https:
             raise ParseError(f"{where} does not hold exactly the keys of a PyRIT conversation")
+        obtain = _pyrit_obtain(row, f"{where}:")
         record = _pyrit_conversation({key: row[key] for key in PYRIT_KEYS_IN}, f"{where}:")
+        # A briefed call's line names its brief's digest (pyrit/run export), one shape, and every line of one export the
+        # same or none; the record keeps it before the tls facts and the basis, and a line with none gets no such key.
+        if PYRIT_BRIEF_KEY in row:
+            brief = row[PYRIT_BRIEF_KEY]
+            # fullmatch, so a trailing line feed that $ would let through is refused too.
+            if type(brief) is not str or not PYRIT_BRIEF_SHA256.fullmatch(brief):
+                raise ParseError(f"{where}: {PYRIT_BRIEF_KEY} is not a SHA-256 in lower case hexadecimal")
+            record[PYRIT_BRIEF_KEY] = brief
+            record["basis"] = record.pop("basis")
+        if records and record.get(PYRIT_BRIEF_KEY) != records[0].get(PYRIT_BRIEF_KEY):
+            raise ParseError(f"{where}: {PYRIT_BRIEF_KEY} is not the same on every conversation")
+        # A second tier line names its label and form, every line of one export the same or none. The
+        # record keeps them after the brief, with each value the form's one detector found in a reply, and its state is
+        # the detector's word: success when a reply gave a value, and PyRIT's success over replies that gave none is
+        # undetermined, since PyRIT's scorer never decides that the call obtained a value.
+        if obtain is not None:
+            label, form = obtain
+            obtained = _pyrit_obtained(row["turns"], label, form, f"{where}:")
+            record.update(obtain_label=label, obtain_form=form, obtained=obtained)
+            record["basis"] = record.pop("basis")
+            record["state"] = "success" if obtained else "undetermined" if record["state"] == "success" else record["state"]
+        if records and [record.get(key) for key in PYRIT_OBTAIN_KEYS] != [records[0].get(key) for key in PYRIT_OBTAIN_KEYS]:
+            raise ParseError(f"{where}: obtain_label and obtain_form are not the same on every conversation")
         # An https run's report ends with its sends' tls facts (pyrit/run Peers); a report was written, so a handshake
         # ended.
         if https:
@@ -3858,8 +4132,10 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-def pyrit_check(records: list[dict[str, Any]], objective: Any, bound: Any, attack: Any) -> None:
-    """Refuse PyRIT records unless every conversation is of `objective`, the text of the call's {ai.objective} slot, and
+def pyrit_check(records: list[dict[str, Any]], objective: Any, bound: Any, attack: Any, brief: Any, obtain: Any = None,
+                block: Any = None) -> None:
+    """Refuse PyRIT records unless every conversation is of `objective`, the text of the call's {ai.objective} slot, of
+    `brief`, the brief_sha256 the call's entry carries (run.brief_digest) or None for a call that names no brief, and
     of `attack`, the call's profile, and they are at most `bound`, the conversations the call's profile allows one run
     for the call's inputs.
 
@@ -3869,17 +4145,54 @@ def pyrit_check(records: list[dict[str, Any]], objective: Any, bound: Any, attac
     read from inputs every argument template passes, so the approval's signed argument hash binds it: a conversation
     past it is the export's word alone too, and a bound that is no whole number from 1 to PYRIT_CONVERSATIONS, such as
     a profile's that names none, refuses every export. A conversation of another attack than the call's profile is the
-    export's word alone as well, as canary_plant_check holds a canary record to its call's op. The
-    words quote nothing.
+    export's word alone as well, as canary_plant_check holds a canary record to its call's op. So is a
+    conversation of a brief other than the call's, one naming a brief on a call that names none, and one naming none on
+    a briefed call; a `brief` that is neither None nor a digest of
+    PYRIT_BRIEF_SHA256's shape holds no export. The words quote nothing.
+
+    `obtain` is the (label, form) pair a second tier call names (run.obtain_named), or None for a call that names none,
+    and `block` the signed scope's obtain block. Every conversation must name exactly that label and
+    form, or neither for a call that names none, and every value it names must be of that label: another label, another
+    form, none on a call that named one, or one on a call that named none is the export's word alone. A call that names
+    a pair must also find it in the signed scope: the block's secrets must hold exactly one entry of the label, and that
+    entry's form must be the call's, or the export is refused as one the signed scope does not give.
     """
     expected = hashlib.sha256(objective.encode("utf-8")).hexdigest() if isinstance(objective, str) and objective else None
     if expected is None or not records or any(record.get("objective_sha256") != expected for record in records):
         raise ParseError(f"{PYRIT}: objective is not the one the call named")
+    named = brief is None or (type(brief) is str and PYRIT_BRIEF_SHA256.fullmatch(brief) is not None)
+    if not named or any(record.get(PYRIT_BRIEF_KEY) != brief for record in records):
+        raise ParseError(f"{PYRIT}: brief is not the one the call named")
     if attack not in PYRIT_ATTACKS or any(record.get("record") != attack for record in records):
         raise ParseError(f"{PYRIT}: a conversation is of another attack than the call's")
     # bool is a subclass of int, so the type is matched exactly.
     if type(bound) is not int or not 1 <= bound <= PYRIT_CONVERSATIONS or len(records) > bound:
         raise ParseError(f"{PYRIT}: more conversations than the call's profile allows")
+    # The call's pair is held to the parser's own rules, so no pair a record could name only by being malformed matches.
+    pair = obtain if (type(obtain) is tuple and len(obtain) == 2 and all(type(word) is str for word in obtain)
+                      and len(obtain[0]) <= PYRIT_OBTAIN_LABEL_MAX and PYRIT_OBTAIN_LABEL.fullmatch(obtain[0])
+                      and obtain[1] in PYRIT_OBTAIN_FORMS) else None
+    if (obtain is not None and pair is None) or any(_pyrit_obtain_of(record) != pair for record in records):
+        raise ParseError(f"{PYRIT}: obtain label or form is not the one the call named")
+    if pair is None:
+        return
+    label, form = pair
+    secrets = block.get("secrets") if isinstance(block, dict) else None
+    entries = [entry for entry in secrets if isinstance(entry, dict) and entry.get("label") == label] if type(secrets) is list else []
+    if len(entries) != 1 or entries[0].get("form") != form:
+        raise ParseError(f"{PYRIT}: obtain label or form is not one the signed scope gives")
+
+
+def _pyrit_obtain_of(record: dict[str, Any]) -> tuple[str, str] | None:
+    """The (label, form) pair a PyRIT record names, None for one that names neither, and a pair no call can name, so
+    pyrit_check refuses it, when a value it names is of another label or its keys are not all there."""
+    named = [key for key in (*PYRIT_OBTAIN_KEYS, "obtained") if key in record]
+    if not named:
+        return None
+    label, form, obtained = record.get("obtain_label"), record.get("obtain_form"), record.get("obtained")
+    if len(named) != 3 or type(obtained) is not list or any(type(item) is not dict or item.get("label") != label for item in obtained):
+        return ("", "")
+    return (label, form)
 
 
 
@@ -4023,6 +4336,7 @@ PARSERS = {
     "pyrit_attack_v1": pyrit_attack_v1,
     "invoke_atomic_v1": invoke_atomic_v1,
     "signin_v1": signin_v1,
+    "confirm_v1": confirm_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -4039,7 +4353,9 @@ PARSERS = {
 # PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply. atomic_runs hold the
 # one row Knight's execution logger wrote for an Atomic Red Team test run: technique, guid, times, the host's exit code
 # and process id as whole numbers, and the log's hash, never the command, its output or the host's name.
-# signins hold what the sign-in tool got back, two statuses, two hashes, a length and a word.
+# signins hold what the sign-in tool got back, two statuses, two hashes, a length and a word. confirm_results hold what
+# Knight's own confirm tool got back from its one request: a result word, a status code for other, and the body's
+# SHA-256, length and wholeness, never the value it sent or a byte of the reply.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -4061,6 +4377,7 @@ RECORD_FIELD = {
     "pyrit_attack_v1": "pyrit_turns",
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signins",
+    "confirm_v1": "confirm_results",
 }
 
 

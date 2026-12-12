@@ -128,12 +128,20 @@ class AdvisorError(Exception):
 # --- the menu --------------------------------------------------------------------
 
 
+def operator_named(data: dict[str, Any]) -> frozenset[str]:
+    """The inputs the advisor never proposes: the operator inputs (profile.operator_inputs), such as garak's suffix,
+    brief and closing, and the inputs a model pipe bounded by a request count names, such as garak's brief_calls, which
+    counts only beside the operator's closing key model."""
+    pipe = data.get("model_pipe")
+    counted = {pipe.get("max_requests"), pipe.get("when")} if isinstance(pipe, dict) and "when" in pipe else set()
+    return profile.operator_inputs(data) | frozenset(name for name in counted if isinstance(name, str))
+
+
 def _input_menu(p: profile.Profile) -> dict[str, Any]:
     """Each input the profile takes, with its type and bounds, and for a port list the modes that scan it. An input that
-    is the operator's to name (profile.operator_inputs), such as garak's suffix, is left out: the advisor never
-    proposes one."""
+    is the operator's to name (operator_named), such as garak's suffix, is left out: the advisor never proposes one."""
     mode_input = p.data.get("mode_input", "port_profile")
-    operator = profile.operator_inputs(p.data)
+    operator = operator_named(p.data)
     out: dict[str, Any] = {}
     for name, spec in sorted(p.data["inputs"].items()):
         if name in operator:
@@ -246,7 +254,7 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
     chain entry named, and none when it named none (graph._done_job), so a
     job is read only under its own profile: one of a tool split into catalog
     profiles that names none is left out. A job that names an input the
-    operator alone names (profile.operator_inputs), such as garak's suffix, is
+    operator alone names (operator_named), such as garak's suffix, is
     left out too: that input is off the menu, so the job would be shown as a
     run without it. Anything else in the record stays in the hidden part,
     where the duplicate check reads it.
@@ -264,7 +272,7 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
             loaded.values(declared)
         except (profile.ProfileError, TypeError, ValueError):
             continue
-        if any(name in inputs for name in profile.operator_inputs(loaded.data)):
+        if any(name in inputs for name in operator_named(loaded.data)):
             return None
         return dict(sorted(declared.items()))
     return None
@@ -578,7 +586,7 @@ def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]
                 loaded = profile.load(lane, tool, _root(v), catalog_profile=prof)
                 # An input the operator alone names is refused in fixed words that quote no value; the others are
                 # still checked.
-                operator = sorted(name for name in profile.operator_inputs(loaded.data) if name in item["inputs"])
+                operator = sorted(name for name in operator_named(loaded.data) if name in item["inputs"])
                 problems.extend(f"inputs: proposal {n}: the {name} input is the operator's to name" for name in operator)
                 loaded.values({k: val for k, val in item["inputs"].items() if k not in operator})
             except (profile.ProfileError, TypeError, ValueError) as exc:

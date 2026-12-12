@@ -787,7 +787,7 @@ def pyrit_run(n: int, fixture: str = "success", echo: str | None = None, port: i
         values = prof.values(inputs if inputs is not None else asked)
     except profile.ProfileError:
         values = prof.values(asked)
-    parse.pyrit_check(found, OBJECTIVE_TEXT, run.pyrit_bound(prof, values), attack)
+    parse.pyrit_check(found, OBJECTIVE_TEXT, run.pyrit_bound(prof, values), attack, None)
     found = found if change is None else change(found)
     call = {"engagement": "lab-001", "run_id": f"y{n}", "lane": lane, "tool": tool, "profile": attack, "target": target,
             "inputs": inputs if inputs is not None else asked,

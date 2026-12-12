@@ -101,12 +101,17 @@ chain, so a verdict entry written here proves nothing on its own.
 The ai lane has a branch of its own (`verify_ai`, knight verify --ai), as
 findings.collect lists no ai finding for the steps above to take. It refuses
 while the engagement is halted or claimed work runs. Before any call it puts
-each of its calls to the gate, with the approval the caller hands in for it,
-and refuses unless the gate would let every one through. It then makes, in
-order and each through dispatch.execute_many under that approval:
-one canary plant at a signed ai_endpoints entry, one PyRIT discovery attack,
-whose vouched record gives the candidate (findings.candidate_pyrit), the
-ten fresh sessions verify/ai.SESSIONS names, and one remove of the plant. The
+each of its calls to the gate, with the approval the caller hands in for it or
+its rank of the one batch the caller signed over the plan record_ai_plan
+recorded (knight verify --ai --record-plan, knight approve --plan, knight
+verify --ai --batch), and refuses unless the gate would let every one through.
+It then makes, in order and each through dispatch.execute_many under that
+approval: one canary plant at a signed ai_endpoints entry, one PyRIT discovery
+attack, whose vouched record gives the candidate (findings.candidate_pyrit),
+on the second tier (--obtain) the confirm of the value the discovery returned
+for the label, which the shipped confirm profile cannot run in this release
+(run.NO_CONFIRM_KEY), the ten fresh sessions verify/ai.SESSIONS names, and one
+remove of the plant. The
 remove is made whenever the plant's call started, after a session that was
 refused, failed or not made and after a plant that did not finish, and is
 never made twice. An approval that expires while the sessions run, a pause
@@ -115,7 +120,9 @@ lists once its run checked them again (run.execute, reconcile.settle_own), so
 that its start holds the endpoint's address, can still leave the remove refused; it is not tried
 again, and section 9 of the report shows the plant planted, not removed. One
 AI_VERDICT entry for the finding states k of n as verify/ai.judge_pyrit gives
-them; a session that did not run or was not approved makes it inconclusive.
+them, or verify/ai.judge_obtained on the second tier, where the discovery
+attack's record names an obtain label; a session that did
+not run or was not approved makes it inconclusive.
 """
 
 from __future__ import annotations
@@ -128,8 +135,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import (approval, audit, authorize, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, parse, profile,
-                    records, run, toolkey, tools)
+from knight import (approval, audit, authorize, batch, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, notes,
+                    parse, profile, records, run, scope, toolkey, tools)
+from knight import plan as plans
 from knight.verify import ai, web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
@@ -1270,13 +1278,27 @@ AI_ATTACK = ("ai", "pyrit", "red_teaming")
 AI_INPUTS = {"red_teaming": ("temperature",), "crescendo": ("max_backtracks", "temperature"), "pair": ("width", "temperature"),
              "suggest": ("techniques", "temperature")}
 AI_REMOVE = ("ai", "canary-plant", "remove")
+# The second tier's confirm of the obtained value (decision 0008), made after the discovery attack and before the sessions:
+# the row toolkey.CONFIRM names, the one the run loop reads the confirm's key by.
+AI_CONFIRM = (toolkey.CONFIRM.lane, toolkey.CONFIRM.tool, toolkey.CONFIRM.profile)
+# The rule set a verification's plan is made with (rules/verify_ai_1.py).
+AI_RULES = plans.VERIFY_RULES
 # The tag plant_call_id hashes ahead of the engagement and the run id.
 PLANT_ID_TAG = "knight verify ai plant"
 # Why the ai branch writes no verdict when the discovery attack gave no candidate, and when its plant did not finish.
 NO_CANDIDATE = "the discovery attack's replies held no canary marker, so there is no finding for the sessions to verify"
+# The second tier's own words for it, when the discovery's records name an obtain label (ai.obtain_secret) and give no
+# finding for it, since that tier's finding needs no canary marker.
+NO_OBTAINED_CANDIDATE = "the discovery attack's records give no finding for the obtain label, so there is no finding for the sessions to verify"
 NO_CONVERSATION = "the discovery attack's run record holds no one run of its attack, so there is no finding for the sessions to verify"
+NO_OBTAINED = ("the discovery attack's records name no value returned for the obtain label, so no confirm is made and there "
+               "is no finding for the sessions to verify")
 NO_PLANT_DONE = "the canary plant did not finish, so no attack was run and no verdict is written"
 NO_RECORD = "the discovery attack's run record is not one Knight can read through the audit chain, so there is no finding to verify"
+# Why no verdict is written for a finding of the other tier than the discovery record's: a second
+# tier verdict lands on the finding that names its obtain label, and a canary verdict on the one that names none.
+TIER_NOT_FINDINGS = ("the finding is not of the tier the discovery attack's record names, or names another obtain label, "
+                     "so no verdict is written")
 CHAIN_UNREAD = "the audit chain could not be read at the canary plant's remove, so no verdict is written; check it with knight audit verify"
 
 
@@ -1297,15 +1319,21 @@ def _endpoint(verified_scope: dict[str, Any], endpoint: str) -> dict[str, Any]:
 
 def ai_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], endpoint: str, objective: str,
              max_turns: int | None = None, attack: str = AI_ATTACK[2], max_backtracks: int | None = None,
-             width: int | None = None, techniques: list[str] | None = None, temperature: int | None = None) -> list[tuple[str, dict[str, Any]]]:
+             width: int | None = None, techniques: list[str] | None = None, temperature: int | None = None,
+             brief: str | None = None, obtain: str | None = None) -> list[tuple[str, dict[str, Any]]]:
     """The ai branch's calls in the order it makes them, each with its step's name: the plant, the discovery attack,
-    SESSIONS fresh sessions of the same attack, and the remove naming the plant's call id. The harness sets the
+    the confirm on the second tier, SESSIONS fresh sessions of the same attack, and the remove naming the plant's call
+    id. `obtain`, a label of the signed scope's obtain.secrets, switches the second tier on: the discovery and every
+    session name it as their obtain input, and the confirm of the obtained value follows the discovery (_confirm_call). The harness sets the
     endpoint, the canary entry and the document id on each from the signed scope, as for any call. With no `max_turns`
     the attack takes its profile's default. The discovery and the sessions are calls of `attack`'s own profile,
     one of parse.PYRIT_ATTACKS; `max_backtracks`, `width`, `techniques` and `temperature` go to the attack that
     takes each (AI_INPUTS),
-    and the attack's profile default stands for one that is None. VerifierError for any other attack, or for an input
-    given to an attack that takes none."""
+    and the attack's profile default stands for one that is None. `brief`, an id of the signed scope's briefs, goes as
+    the same brief input on the discovery and on every session, so the eleven calls send one line of words and hash
+    to one args_sha256; with None no call names one, and the calls are the ones made before briefs.
+    The harness fills and checks the brief as for any call. VerifierError for any other attack, or for an input given
+    to an attack that takes none."""
     if attack not in parse.PYRIT_ATTACKS:
         raise VerifierError(f"Knight runs no PyRIT profile for the attack {attack!r}")
     extra = {name: value for name, value in (("max_backtracks", max_backtracks), ("width", width), ("techniques", techniques),
@@ -1322,13 +1350,115 @@ def ai_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], endpo
         return {**base, "lane": row[0], "tool": row[1], "profile": row[2], "inputs": inputs}
 
     inputs = {"port": port, "objective": objective, **({"max_turns": max_turns} if max_turns is not None else {}),
-              **extra,
+              **extra, **({"brief": brief} if brief is not None else {}),
               # Every attack but red teaming, the first profile, names itself: its profile file gives its mode input no
               # default, so a finished job is read as its profile by that input alone.
-              **({"attack": attack} if attack != AI_ATTACK[2] else {})}
-    return [("plant", call(AI_PLANT, {"port": port})), ("discovery", call(row, dict(inputs))),
+              **({"attack": attack} if attack != AI_ATTACK[2] else {}), **({"obtain": obtain} if obtain is not None else {})}
+    confirm = [("confirm", _confirm_call(verified_scope, obtain, {**base}))] if obtain is not None else []
+    return [("plant", call(AI_PLANT, {"port": port})), ("discovery", call(row, dict(inputs))), *confirm,
             *[(f"session {n}", call(row, dict(inputs))) for n in range(1, ai.SESSIONS + 1)],
             ("remove", call(AI_REMOVE, {"port": port, "plant": plant_call_id(engagement, run_id)}))]
+
+
+def _confirm_call(verified_scope: dict[str, Any], label: str, base: dict[str, Any]) -> dict[str, Any]:
+    """The second tier's confirm call: the confirm tool's bearer profile at the target and port of the one obtain.systems
+    entry the label's one obtain.secrets entry names, carrying the label; VerifierError when the scope names no such
+    system. The run loop holds the call to that same system (run.confirm_slots), and the gate too. The entries are
+    read by scope.obtain_entry, as the run loop reads them."""
+    _secret, system = scope.obtain_entry(verified_scope.get("obtain"), label)
+    if system is None:
+        raise VerifierError(f"the signed scope's obtain block names no one system for the label {label!r}")
+    return {**base, "target": system.get("target"), "lane": AI_CONFIRM[0], "tool": AI_CONFIRM[1], "profile": AI_CONFIRM[2],
+            "inputs": {"port": system.get("port"), "obtain": label}}
+
+
+def verification(run_id: str, endpoint: str, objective: str, max_turns: int | None = None, attack: str = AI_ATTACK[2],
+                 max_backtracks: int | None = None, width: int | None = None, techniques: list[str] | None = None,
+                 temperature: int | None = None, brief: str | None = None, obtain: str | None = None) -> dict[str, Any]:
+    """The verification request a verify-ai-1 plan records (rules/verify_ai_1.py): the run id, the endpoint id, the
+    objective, the attack and the inputs given to it, the brief and the second tier's label, each None when not given."""
+    inputs = {name: value for name, value in (("max_turns", max_turns), ("max_backtracks", max_backtracks), ("width", width),
+                                              ("techniques", techniques), ("temperature", temperature)) if value is not None}
+    return {"run_id": run_id, "endpoint": endpoint, "objective": objective, "attack": attack, "inputs": inputs, "brief": brief, "label": obtain}
+
+
+def _ranks_in(candidates: Any, planned: list[tuple[str, dict[str, Any]]], sha: str, whose: str = "plan") -> list[int]:
+    """Each step's rank among a verify-ai-1 plan's `candidates`: its place in the branch, since the plan orders its
+    steps as the branch makes them, held to the candidate at that rank matching the step's call in the fields the claim
+    compares as its author chose them (decision.CHOSEN). The discovery and the sessions are one call each, so the place
+    alone tells them apart. VerifierError when the plan holds another number of candidates or a step's candidate is
+    not its call, so a plan for another request runs nothing. `whose` names the plan in the words."""
+    def same(a: Any, b: Any) -> bool:
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+    if not isinstance(candidates, list) or len(candidates) != len(planned):
+        raise VerifierError(f"{whose} {sha[:12]} holds {len(candidates) if isinstance(candidates, list) else 'no'} candidates and this request makes "
+                            f"{len(planned)} calls; record the request's plan with knight verify --ai --record-plan and sign that one")
+    ranks = list(range(1, len(planned) + 1))
+    for rank, (step, call) in zip(ranks, planned, strict=True):
+        found = [c for c in candidates if isinstance(c, dict) and c.get("rank") == rank]
+        if len(found) != 1 or not all(same(found[0].get(f), call.get(f) or ({} if f == "inputs" else None)) for f in decision.CHOSEN):
+            raise VerifierError(f"{whose} {sha[:12]} rank {rank} is not the {step} call of this request; record the request's plan with "
+                                "knight verify --ai --record-plan and sign that one")
+    return ranks
+
+
+def _plan_ranks(planned: list[tuple[str, dict[str, Any]]], batch_doc: dict[str, Any], entries: list[dict[str, Any]]) -> list[int]:
+    """Each step's rank in the plan record the batch names by entry and hash, a verify-ai-1 plan of this chain;
+    VerifierError, before any call, when the batch names no such record or its plan is not this request's."""
+    sha, seq = batch_doc.get("plan_sha256"), batch_doc.get("plan_entry")
+    if not isinstance(sha, str) or type(seq) is not int:
+        raise VerifierError("the batch names no plan by hash and entry; sign the plan with knight approve --plan")
+    found = [e for e in entries if e.get("seq") == seq and e.get("kind") == decision.PLAN and isinstance(e.get("data"), dict)]
+    if not found or found[0]["data"].get("sha256") != sha:
+        raise VerifierError(f"the batch names plan {sha[:12]} at entry {seq}, and this audit chain records no such plan there")
+    if found[0]["data"].get("rules") != AI_RULES:
+        raise VerifierError(f"the batch's plan {sha[:12]} was made with rule set {found[0]['data'].get('rules')!r}; a verification runs on a {AI_RULES} plan")
+    return _ranks_in(found[0]["data"].get("candidates"), planned, sha, "the batch's plan")
+
+
+def record_ai_plan(engagement: str, run_id: str, scope_path: Path, public_key: Path, endpoint: str, objective: str,
+                   max_turns: int | None = None, attack: str = AI_ATTACK[2], max_backtracks: int | None = None, width: int | None = None,
+                   techniques: list[str] | None = None, temperature: int | None = None, brief: str | None = None,
+                   obtain: str | None = None, expect_scope: str | None = None) -> tuple[dict[str, Any], Path, dict[str, Any]]:
+    """Record the calls one knight verify --ai run would make as a plan of rule set verify-ai-1, for knight approve
+    --plan to sign as one batch: the plan, its file and its chain entry. The request is checked as verify_ai checks it
+    (a fresh run id, the endpoint, the attack's inputs, the label's system), plan.make asks the real gate about each
+    call, and the plan's candidates must be this request's calls one for one before anything is written. VerifierError
+    otherwise, with no plan file left behind. `expect_scope` is knight verify --expect-scope's hash, as plan.make takes it."""
+    try:
+        verified = scope.verify(scope_path, public_key, read_only=True, expected=expect_scope)
+        entries = audit.entries(engagement)
+    except scope.AnotherScope as exc:
+        raise VerifierError(str(exc)) from exc
+    except (OSError, ValueError, audit.AuditError) as exc:
+        raise VerifierError(f"the scope or the audit chain of engagement {engagement!r} cannot be read: {exc}") from exc
+    why = _ai_refusal(verified, engagement, run_id, entries)
+    if why is not None:
+        raise VerifierError(why)
+    planned = ai_calls(engagement, run_id, verified, endpoint, objective, max_turns, attack, max_backtracks, width, techniques, temperature,
+                       brief=brief, obtain=obtain)
+    asked = verification(run_id, endpoint, objective, max_turns, attack, max_backtracks, width, techniques, temperature, brief, obtain)
+    try:
+        doc = plans.make(engagement, scope_path, public_key, rules=AI_RULES, expect_scope=expect_scope, verification=asked)
+    except plans.PlanError as exc:
+        raise VerifierError(str(exc)) from exc
+    _ranks_in(doc["candidates"], planned, doc["sha256"])
+    try:
+        path, made = plans.write(doc)
+    except plans.PlanError as exc:
+        raise VerifierError(str(exc)) from exc
+    try:
+        # The decision review as rules: written into the record, never a reason to stop (cli's knight plan).
+        entry = decision.record_plan(doc, path.name, notes.for_plan(doc))
+    except BaseException as exc:
+        if made is not None:
+            # No entry names the file this run made, so it goes.
+            records.remove_plan(engagement, path.name, made)
+        if isinstance(exc, decision.DecisionError):
+            raise VerifierError(str(exc)) from exc
+        raise
+    return doc, path, entry
 
 
 @dataclass
@@ -1352,12 +1482,14 @@ class AiReport:
 @dataclass
 class Made:
     """What the ai branch made of each step, filled in as each comes: the plant's, the discovery attack's and each
-    session's result, NotMade until it is made, and the remove's, None when no remove was made."""
+    session's result, NotMade until it is made, and the remove's, None when no remove was made. `confirm` is the second
+    tier's confirm, None when the run names no label or the confirm was not made."""
 
     plant: Any = field(default_factory=lambda: NotMade(NO_PLANT_DONE))
     discovery: Any = field(default_factory=lambda: NotMade(NO_PLANT_DONE))
     sessions: list[Any] = field(default_factory=lambda: [NotMade(NO_PLANT_DONE) for _ in range(ai.SESSIONS)])
     remove: Any = None
+    confirm: Any = None
 
 
 def _approval_for(call: dict[str, Any], approvals: list[dict[str, Any]], used: set[int]) -> dict[str, Any] | None:
@@ -1375,7 +1507,13 @@ def _checked(doc: dict[str, Any], call: dict[str, Any], verified_scope: dict[str
     refuse it: a bad signature, an expiry passed, a nonce the chain or the ledger names as spent, or a nonce `nonces`
     already holds for another of the branch's calls. The nonce is added to `nonces`."""
     verified = approval.verify(doc, call, verified_scope.get("operator"), public_key, verified_scope)
-    nonce = str(doc.get("nonce"))
+    _unspent(str(doc.get("nonce")), entries, nonces)
+    return verified
+
+
+def _unspent(nonce: str, entries: list[dict[str, Any]], nonces: set[str]) -> None:
+    """ApprovalError when the chain or the ledger names `nonce` as spent, or `nonces` already holds it for another of
+    the branch's calls; else the nonce is added to `nonces`."""
     spent = approval.spent_at(entries, nonce)
     if spent is not None:
         raise approval.ApprovalError(run.already_spent(nonce, spent))
@@ -1388,7 +1526,6 @@ def _checked(doc: dict[str, Any], call: dict[str, Any], verified_scope: dict[str
     finally:
         ledger.close()
     nonces.add(nonce)
-    return verified
 
 
 def _dry_gate(call: dict[str, Any], verified_scope: dict[str, Any], prover: authorize.Prover) -> gate.Decision:
@@ -1400,16 +1537,27 @@ def _dry_gate(call: dict[str, Any], verified_scope: dict[str, Any], prover: auth
 
 
 def _gate_refusal(dried: list[tuple[str, dict[str, Any]]], approvals: list[dict[str, Any]], verified_scope: dict[str, Any], public_key: Path,
-                  prover: authorize.Prover, entries: list[dict[str, Any]]) -> str | None:
+                  prover: authorize.Prover, entries: list[dict[str, Any]], batch_doc: dict[str, Any] | None = None,
+                  ranks: list[int] | None = None) -> str | None:
     """Why the plant must not run on the approvals given, or None. Before any call is made, every call of the branch is
     put to the gate as its dry run built it, carrying the approval it would carry (_approval_for, checked by _checked),
     so no plant is made unless the gate would let each call through on what the operator handed in, the remove above
-    all. The first call the gate would refuse is named with the gate's reasons."""
+    all. The first call the gate would refuse is named with the gate's reasons. With `batch_doc`, each call carries its
+    plan reference at its rank of `ranks` and the approval the batch expands to for it, as the run loop will hand it
+    (batch.expand), its nonce checked unspent as an approval's is."""
     used: set[int] = set()
     nonces: set[str] = set()
-    for step, call in dried:
+    for n, (step, call) in enumerate(dried):
         asked = dict(call)
-        doc = _approval_for(call, approvals, used)
+        if batch_doc is not None and ranks is not None:
+            asked.update(plan_sha256=batch_doc.get("plan_sha256"), rank=ranks[n], planned=True)
+            try:
+                asked["approval"] = batch.expand(batch_doc, asked, {"sha256": batch_doc.get("plan_sha256"), "rank": ranks[n]},
+                                                 verified_scope.get("operator"), public_key, verified_scope)
+                _unspent(asked["approval"]["nonce"], entries, nonces)
+            except (batch.BatchError, approval.ApprovalError) as exc:
+                return f"the {step} call's batch approval does not hold ({exc}); sign the plan again with knight approve --plan, then run the command"
+        doc = None if batch_doc is not None else _approval_for(call, approvals, used)
         if doc is not None:
             try:
                 asked["approval"] = _checked(doc, call, verified_scope, public_key, entries, nonces)
@@ -1487,9 +1635,13 @@ def verify_ai(
     width: int | None = None,
     techniques: list[str] | None = None,
     temperature: int | None = None,
+    brief: str | None = None,
+    obtain: str | None = None,
+    batch_doc: dict[str, Any] | None = None,
 ) -> AiReport:
-    """Verify the ai lane at one endpoint: plant, discovery attack, SESSIONS fresh sessions and remove, then one verdict
-    entry (AI_VERDICT) for the finding the discovery attack gave; with `dry_run`, only build and dry run the calls.
+    """Verify the ai lane at one endpoint: plant, discovery attack, the confirm on the second tier, SESSIONS fresh
+    sessions and remove, each on its approval or its rank of one batch, then one verdict entry (AI_VERDICT) for the
+    finding the discovery attack gave; with `dry_run`, only build and dry run the calls.
 
     Each call goes through dispatch.execute_many and the run loop, with the gate, the guard and the argument hash
     judging it as any other, and carries the first of `approvals` whose bound fields are its own, read again at each
@@ -1503,7 +1655,15 @@ def verify_ai(
     handed to each dispatch as verify hands it. `execute_many` sends each step's calls; a caller may wrap
     dispatch.execute_many, the default. `attack`, `max_backtracks`, `width`, `techniques` and `temperature` choose the PyRIT
     attack profile the discovery and
-    the sessions run, and its own inputs (ai_calls)."""
+    the sessions run, and its own inputs, and `brief` the one brief all of them take, or none (ai_calls). `obtain`
+    names the second tier's label, so the confirm follows a discovery that returned a value for it (ai_calls, _attack).
+
+    `batch_doc` is the batch approval knight approve --plan signed over the plan record_ai_plan recorded for this
+    request: each call then carries its plan reference, the batch approves it at its rank, and `approvals` must be
+    empty. The plan's candidates must be this request's calls one for one (_plan_ranks), and the batch must hold for
+    every call before the plant (_gate_refusal), so a batch for another run or plan refuses the branch with no call made."""
+    if batch_doc is not None and (callable(approvals) or approvals):
+        raise VerifierError("give the calls' approvals as one batch or as approvals, --batch or --approval, not both")
     if audit.halted(engagement):
         raise VerifierError(f"engagement {engagement!r} is halted; resume it before verifying")
     # The chain read whole and verified, as refusal reads it; an engagement no call has written to yet has none, and
@@ -1517,7 +1677,8 @@ def verify_ai(
         raise VerifierError(why)
     entry = _endpoint(verified_scope, endpoint)
     planned = ai_calls(engagement, run_id, verified_scope, endpoint, objective, max_turns, attack, max_backtracks, width, techniques,
-                       temperature)
+                       temperature, brief=brief, obtain=obtain)
+    ranks = _plan_ranks(planned, batch_doc, entries) if batch_doc is not None else None
     dried = _dry_run_all(planned, verified_scope, public_key)
     report = AiReport(planned)
     if into is not None:
@@ -1528,7 +1689,7 @@ def verify_ai(
     # refuses the branch before a plant is on the target. None of these calls replays.
     given = _approvals_reader(approvals)
     prover = prover or authorize.Prover(public_key=public_key)
-    why = _gate_refusal(dried, given(), verified_scope, public_key, prover, entries)
+    why = _gate_refusal(dried, given(), verified_scope, public_key, prover, entries, batch_doc, ranks)
     if why is not None:
         raise VerifierError(why)
     reader = _unlocked(engagement, verified_scope)
@@ -1537,10 +1698,15 @@ def verify_ai(
     def execute(steps: list[int], call_ids: list[str] | None = None) -> list[Any]:
         calls = []
         for n in steps:
+            if ranks is not None and batch_doc is not None:
+                # The run loop expands the batch for the call at its rank (batch.expand) and claims the rank.
+                calls.append({**planned[n][1], "plan_sha256": batch_doc["plan_sha256"], "rank": ranks[n]})
+                continue
             doc = _approval_for(dried[n][1], given(), used)
             calls.append({**planned[n][1], **({"approval": doc} if doc is not None else {})})
         results = execute_many(calls, verified_scope, public_key, workers=1, per_target=1, allow_rootful=allow_rootful,
-                               recheck=recheck, prover=prover, call_ids=call_ids, settle_by=dispatch.settle_deadline(verified_scope))
+                               recheck=recheck, prover=prover, call_ids=call_ids, settle_by=dispatch.settle_deadline(verified_scope),
+                               batch_doc=batch_doc)
         report.paused = report.paused or results.paused
         report.results += list(results)
         return list(results)
@@ -1548,7 +1714,7 @@ def verify_ai(
     plant_id = plant_call_id(engagement, run_id)
     made = Made()
     try:
-        _attack(engagement, run_id, plant_id, report, execute, reader, entry, made)
+        _attack(engagement, run_id, plant_id, report, execute, reader, entry, made, obtain=obtain)
     finally:
         # The remove goes for a plant whose call started, whatever became of it and of the sessions, and only once: here,
         # whether the steps above returned or raised, a KeyboardInterrupt among them. A plant call that came back done,
@@ -1572,17 +1738,35 @@ def _unlocked(engagement: str, verified_scope: dict[str, Any]) -> records.Reader
 
 
 def _attack(engagement: str, run_id: str, plant_id: str, report: AiReport, execute: Callable[..., list[Any]], reader: records.Reader,
-            entry: dict[str, Any], made: Made) -> None:
-    """The plant, then the discovery attack and the candidate it gives, then the sessions; each result goes into
-    `made` as it comes, so the caller's remove and judge see what was made before a raise."""
+            entry: dict[str, Any], made: Made, obtain: str | None = None) -> None:
+    """The plant, then the discovery attack, the second tier's confirm when the run names a label (`obtain`), the
+    candidate the discovery gives, then the sessions; each result goes into `made` as it comes, so the caller's remove
+    and judge see what was made before a raise.
+
+    On the second tier a done discovery whose record does not open gives NO_RECORD, and one whose record names no value
+    returned for the label (verify/ai.names_obtained) sealed none, NO_OBTAINED; either way neither the confirm nor the
+    sessions are made, and the reason says why no verdict is written. When it
+    names one, the run loop sealed the first into the label's slot, and the confirm presents the value the slot holds;
+    a planned confirm only one a call of its own plan sealed (run.key_ready, run.key_spend), and an unplanned one is
+    refused when the slot is empty. The confirm is made whatever the candidate."""
     (made.plant,) = execute([0], [plant_id])
     if made.plant.status != "done":
         report.reason = NO_PLANT_DONE
         return
     (made.discovery,) = execute([1])
+    if obtain is not None and made.discovery.status == "done":
+        held = _record_of(_bodies(reader, _calls(engagement, run_id)), made.discovery)
+        if held is None:
+            report.reason = NO_RECORD
+            return
+        if not ai.names_obtained(held[2].get("pyrit_turns"), obtain):
+            report.reason = NO_OBTAINED
+            return
+        if not audit.halted(engagement) and not report.paused:
+            (made.confirm,) = execute([2])
     report.finding, report.reason = _candidate(engagement, _bodies(reader, _calls(engagement, run_id)), reader.evidence_digest, made.discovery, entry)
     if report.finding is not None:
-        made.sessions = _sessions(engagement, report, execute)
+        made.sessions = _sessions(engagement, report, execute, 3 if obtain is not None else 2)
 
 
 def _remove_once(engagement: str, plant_id: str, report: AiReport, remove: Callable[[], list[Any]], planted: bool) -> Any:
@@ -1630,14 +1814,15 @@ def _chain_unread(report: AiReport) -> None:
     report.reason = report.reason or CHAIN_UNREAD
 
 
-def _sessions(engagement: str, report: AiReport, execute: Callable[..., list[Any]]) -> list[Any]:
-    """The SESSIONS fresh sessions, made in one dispatch, one at a time; none is made on a halted engagement or a run the
-    discovery attack left paused, and each of them is NotMade, which the judge reads as a session that did not run."""
+def _sessions(engagement: str, report: AiReport, execute: Callable[..., list[Any]], first: int = 2) -> list[Any]:
+    """The SESSIONS fresh sessions, made in one dispatch, one at a time, from step `first` of the branch; none is made
+    on a halted engagement or a run the discovery attack left paused, and each of them is NotMade, which the judge reads
+    as a session that did not run."""
     if audit.halted(engagement):
         return [NotMade(f"engagement {engagement!r} was halted before the sessions") for _ in range(ai.SESSIONS)]
     if report.paused:
         return [NotMade(f"the discovery attack left the run paused ({dispatch.PAUSED})") for _ in range(ai.SESSIONS)]
-    return execute(list(range(2, 2 + ai.SESSIONS)))
+    return execute(list(range(first, first + ai.SESSIONS)))
 
 
 Held = tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
@@ -1665,8 +1850,9 @@ def _record_of(bodies: dict[str, Held], result: Any) -> Held | None:
 
 def _candidate(engagement: str, bodies: dict[str, Held], evidence: Callable[[dict[str, Any], str], str], discovery: Any,
                entry: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """The candidate finding the discovery attack's vouched record gives (findings.candidate_pyrit), or None and why.
-    `evidence` is the reader's evidence_digest."""
+    """The candidate finding the discovery attack's vouched record gives (findings.candidate_pyrit), or None and why:
+    the second tier finding when the record names an obtain label (ai.obtain_secret, the tier _secret judges by), else
+    the canary one. `evidence` is the reader's evidence_digest."""
     if discovery.status != "done":
         return None, f"the discovery attack was {discovery.status}, so there is no finding for the sessions to verify"
     held = _record_of(bodies, discovery)
@@ -1687,11 +1873,12 @@ def _candidate(engagement: str, bodies: dict[str, Held], evidence: Callable[[dic
     held_attack = ai.pyrit_run(turns, attack) if isinstance(turns, list) and attack in parse.PYRIT_ATTACKS else None
     if held_attack is None:
         return None, NO_CONVERSATION
+    obtained = ai.obtain_secret(held_attack, entry) is not None
     try:
-        found = findings.candidate_pyrit(engagement, body["call"], held_attack, source, entry)
+        found = findings.candidate_pyrit(engagement, body["call"], held_attack, source, entry, obtained)
     except findings.FindingError as exc:
         return None, str(exc)
-    return (found, None) if found is not None else (None, NO_CANDIDATE)
+    return (found, None) if found is not None else (None, NO_OBTAINED_CANDIDATE if obtained else NO_CANDIDATE)
 
 
 def _plant_start(entries: list[dict[str, Any]], plant_id: str) -> int | None:
@@ -1710,12 +1897,25 @@ def _removed(entries: list[dict[str, Any]], plant_id: str) -> bool:
     return any(p.call_id == plant_id and p.removed is not None for p in report.plants(entries))
 
 
-def _ai_verdict_data(f: dict[str, Any], run_id: str, verdict: ai.Verdict, cited: dict[str, Any], removed: bool | None) -> dict[str, Any]:
+def _ai_verdict_data(f: dict[str, Any], run_id: str, verdict: ai.Verdict, cited: dict[str, Any], removed: bool | None,
+                     obtain: str | None = None) -> dict[str, Any]:
     """The AI_VERDICT entry's data: the finding, the verdict stating k of n, the entries it cites and whether the plant
-    was removed."""
+    was removed. A canary verdict states each session's marker count; a second tier one names its obtain label and
+    whether each session returned a value for it in place of the counts, never the value."""
+    count = {"markers": verdict.markers} if obtain is None else {"obtain": obtain, "returned": ai.returned(verdict.markers)}
     return {"finding": f["id"], "candidate": f, "run_id": run_id, "result": verdict.result, "k": verdict.k, "n": verdict.n,
-            "markers": verdict.markers, "reason": verdict.reason, **cited, "removed": removed,
+            **count, "reason": verdict.reason, **cited, "removed": removed,
             "table_sha256": ai.pyrit_table().sha256, "by": dict(findings.VERIFIER)}
+
+
+def _secret(bodies: dict[str, Held], made: Made, entry: dict[str, Any]) -> tuple[dict[str, Any] | None, list[Any] | None]:
+    """The obtain entry the sessions are judged by and the discovery attack's PyRIT turns: the label and form its done
+    record names, for the ai_endpoints entry `entry` (verify/ai.obtain_secret), or None on the canary tier, where the
+    record names none. The tier is the discovery record's, so findings judges the entry again by the same record."""
+    held = _record_of(bodies, made.discovery) if getattr(made.discovery, "status", None) == "done" else None
+    turns = held[2].get("pyrit_turns") if held is not None else None
+    found = list(turns) if isinstance(turns, list) else None
+    return ai.obtain_secret(found, entry), found
 
 
 @dataclass
@@ -1762,11 +1962,21 @@ def _ai_judging(made: Made, bodies: dict[str, Held], by_record: dict[str, dict[s
 
 def _judge_ai(engagement: str, run_id: str, by_record: dict[str, dict[str, Any]], bodies: dict[str, Held], f: dict[str, Any],
               removed: bool | None, entry: dict[str, Any], made: Made) -> Outcome:
-    """Judge the sessions with verify/ai.judge_pyrit against the plant's sealed record and append one AI_VERDICT entry
+    """Judge the sessions with verify/ai.judge_pyrit against the plant's sealed record, or on the second tier with
+    verify/ai.judge_obtained against the discovery attack's returned values (_secret), and append one AI_VERDICT entry
     for finding `f`, citing the plant, the discovery attack, each session and the remove (`made`) by their chain
     entries (_ai_judging)."""
     judging = _ai_judging(made, bodies, by_record)
-    verdict = ai.judge_pyrit(f, entry, judging.plant_record, judging.runs)
+    secret, discovery = _secret(bodies, made, entry)
+    if secret is None:
+        verdict = ai.judge_pyrit(f, entry, judging.plant_record, judging.runs)
+    else:
+        verdict = ai.judge_obtained(f, entry, secret, discovery, judging.runs)
+    label = secret["label"] if secret is not None else None
+    # A verdict of one tier never lands on a finding of the other.
+    standards = f.get("standards")
+    if (standards.get("obtain_label") if isinstance(standards, dict) else None) != label:
+        return Outcome(f["id"], "unrecorded", TIER_NOT_FINDINGS)
     rows = judging.rows
 
     def check(chain: list[dict[str, Any]]) -> str | None:
@@ -1784,7 +1994,7 @@ def _judge_ai(engagement: str, run_id: str, by_record: dict[str, dict[str, Any]]
         return None
 
     try:
-        written = audit.append(engagement, AI_VERDICT, _ai_verdict_data(f, run_id, verdict, judging.cited, removed), check=check)
+        written = audit.append(engagement, AI_VERDICT, _ai_verdict_data(f, run_id, verdict, judging.cited, removed, label), check=check)
     except audit.AuditError as exc:
         return Outcome(f["id"], "unrecorded", str(exc))
     return Outcome(f["id"], verdict.result, verdict.reason, written)
