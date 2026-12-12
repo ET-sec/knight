@@ -103,16 +103,19 @@ place, whatever the bound, so a rule sees each plant it must take out; it
 counts the later plants a remove took out. Every plant counts as in place for
 the runs after it until a remove takes it out.
 
-A finished api-map static call's `api_endpoints` add candidates the same way, after every node above, so a chain with
+A finished api-map call's `api_endpoints`, static or browser, add candidates the same way, after every node above, so a chain with
 no API map record gives the graph it gave before they were read. One `api_endpoint` node stands for one method and
 path template at one origin: the call's target, the approved address, the port and the scheme, read from the call's
 inputs as a crawl's are. The template is text a target's script held, so the node's ID holds the hash of the method
-word and the template, and the build holds the template to the parser's own pattern and cap again. A node keeps the
-method word or null, the template, the places its scripts name it (script path, script digest and offset, the first
-MAX_ENDPOINT_SOURCES, the rest counted) and fixed words. One `api_map` node for each origin counts the candidates past
-MAX_ORIGIN_API_ENDPOINTS, the first kept in chain order. A candidate was read out of a script and never requested, so
-no edge names either kind, no rule set reads either and the advisor is shown neither: a candidate is a record, never
-an action.
+word and the template, and the build holds the template to the parser's own pattern and cap again, as the scrub
+leaves it (loot.VALID). A node keeps the method word or null, the template, the places it was seen (a script's path,
+digest and offset, or the page an api-map browser call had open, the first MAX_ENDPOINT_SOURCES, the rest counted),
+the sorted ways it was seen (`via`: static, browser or both), the most its records said of each basis
+key (observed over inferred), a browser candidate's header names (the first parse.MAX_HEADER_NAMES, the rest counted)
+and body words, and fixed words. One `api_map` node for each origin counts the candidates past
+MAX_ORIGIN_API_ENDPOINTS, the first kept in chain order. A candidate was read out of a script, or tried by the app in
+a browser and answered by the mapper itself, and never sent to the server by Knight, so no edge names either kind, no
+rule set reads either and the advisor is shown neither: a candidate is a record, never an action.
 
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
@@ -178,13 +181,16 @@ MAX_ENDPOINT_RUNS = 64
 MAX_ENDPOINT_PLANTS = 64
 # The node kinds that hold facts about an ai endpoint, which no edge names.
 FACT_KINDS = ("pyrit_runs", "canary_plants")
-# The node kinds of the static API mapper: an origin's map and its candidates. A candidate was read out of a script and
-# never requested, so no edge names either kind.
+# The node kinds of the API mapper: an origin's map and its candidates. A candidate was read out of a script or answered
+# in the browser by the mapper itself, and never sent to the server by Knight, so no edge names either kind.
 CANDIDATE_KINDS = ("api_map", "api_endpoint")
 # Candidates one origin keeps across all its maps, the first in chain order; the rest are counted on its api_map node.
 MAX_ORIGIN_API_ENDPOINTS = 1024
-# The places one candidate keeps (script path, script digest, offset), the first in chain order; the rest are counted.
+# The places one candidate keeps (script path, script digest, offset, or the page a browser had open), the first in
+# chain order; the rest are counted.
 MAX_ENDPOINT_SOURCES = 8
+# The basis words a candidate can hold, from the least said to the most: a node seen several ways keeps the most.
+BASIS_RANK = ("inferred", "derived", "observed")
 # The words of a plant row beside planted and removed, the tool's own (parse.CANARY_PLANT_STATES): a plant call that
 # started and then failed, which may have left its document, and a plant whose remove the target answered gone.
 PLANT_FAILED, PLANT_GONE = "failed", "gone"
@@ -893,25 +899,17 @@ def _api_endpoints(kept: list[dict[str, Any]], job: dict[str, Any], name: str, w
                    nodes: dict[str, Any]) -> None:
     """A map call's candidates as api_endpoint nodes, one for each method and path template at the origin (the call's
     target, the approved address, the port and the scheme), under the origin's api_map node, which counts the
-    candidates past MAX_ORIGIN_API_ENDPOINTS. A candidate seen again gains the new places its scripts name it, at most
-    MAX_ENDPOINT_SOURCES, and the evidence hash; nothing it held is replaced."""
+    candidates past MAX_ORIGIN_API_ENDPOINTS. A candidate seen again gains the new places it was seen (a script's path,
+    digest and offset, or the page a browser had open), at most MAX_ENDPOINT_SOURCES, the way it was seen in its sorted
+    `via`, a basis word that says more (observed over inferred), a browser candidate's header names, at most
+    parse.MAX_HEADER_NAMES, and body words, and the evidence hash; nothing it held is replaced."""
     at = f"{job['target']}@{where['address']}:{where['port']}/{scheme}"
     map_id = f"api-map:{at}"
     held = nodes.setdefault(map_id, {"id": map_id, "kind": "api_map", **where, "scheme": scheme, "endpoints_not_kept": 0, "evidence": []})
     held["evidence"] = sorted({*held["evidence"], evidence})
     count = sum(1 for n in nodes.values() if n.get("api_map") == map_id)
     for r in kept:
-        method, template, source, offset = r["method"], r["path_template"], r["source"], r["offset"]
-        # The declaration caps a word's length and no more, so the closed words are held here.
-        if (method is not None and method not in parse.API_METHODS) or r["via"] != "static":
-            raise GraphError(f"record {name} holds a candidate with a method or a via word api_map_v1 does not write")
-        # The record is read after the secret scrub, which writes {loot:<kind>} where a token stood, so the template is
-        # held to the form the scrub leaves (loot.VALID), and the root alone is no template.
-        if template == "/" or not loot.VALID["path_template"](template):
-            raise GraphError(f"record {name} holds a candidate whose path is not a path template of the origin")
-        if (len(source["path"]) > parse.MAX_FIELD or not parse.PATH.fullmatch(source["path"]) or not parse.SHA256_HEX.fullmatch(source["sha256"])
-                or type(offset) is not int or offset < 0):
-            raise GraphError(f"record {name} holds a candidate with a source that is not a script path of the origin, a SHA-256 digest and an offset")
+        method, template, seen = r["method"], r["path_template"], _api_seen(r, name)
         # The template is the target's text, so the ID holds a hash of the method word and the template, as a page's
         # holds its path's: 128 bits, no collision a target can search for.
         word = method or "-"
@@ -924,14 +922,55 @@ def _api_endpoints(kept: list[dict[str, Any]], job: dict[str, Any], name: str, w
             count += 1
             node = nodes[node_id] = {
                 "id": node_id, "kind": "api_endpoint", "api_map": map_id, **where, "scheme": scheme, "method": method, "path_template": template,
-                "template_truncated": False, "via": "static", "sources": [], "sources_not_kept": 0,
-                "basis": {k: v for k, v in sorted(r["basis"].items()) if v in ("observed", "derived", "inferred")}, "evidence": [],
+                "template_truncated": False, "via": [], "sources": [], "sources_not_kept": 0, "header_names": [], "header_names_not_kept": 0,
+                "bodies": [], "basis": {}, "evidence": [],
             }
         node["template_truncated"] = node["template_truncated"] or r["template_truncated"]
-        seen = {"path": source["path"], "sha256": source["sha256"], "offset": offset}
+        node["via"] = sorted({*node["via"], r["via"]})
+        for key, said in r["basis"].items():
+            now = node["basis"].get(key)
+            if said in BASIS_RANK and (now is None or BASIS_RANK.index(said) > BASIS_RANK.index(now)):
+                node["basis"][key] = said
+        node["basis"] = dict(sorted(node["basis"].items()))
         if seen not in node["sources"]:
             if len(node["sources"]) < MAX_ENDPOINT_SOURCES:
                 node["sources"].append(seen)
             else:
                 node["sources_not_kept"] += 1
+        for header in r.get("header_names", []):
+            if header not in node["header_names"]:
+                if len(node["header_names"]) < parse.MAX_HEADER_NAMES:
+                    node["header_names"].append(header)
+                else:
+                    node["header_names_not_kept"] += 1
+        node["header_names"] = sorted(node["header_names"])
+        node["bodies"] = sorted({*node["bodies"], *([r["body"]["kind"]] if "body" in r else [])})
         node["evidence"] = sorted({*node["evidence"], evidence})
+
+
+def _api_seen(r: dict[str, Any], name: str) -> dict[str, Any]:
+    """Where one candidate was seen, after its words and shape are held to what api_map_v1 writes for its via: a script's
+    path, digest and offset for a static candidate, the page with no digest or offset for a browser one, whose header
+    names and body word are held here too. A template or header name may hold the kind the scrub wrote where a secret
+    stood (loot.VALID), and the record is read after the scrub, so each is held to its scrubbed form."""
+    method, template, source, via = r["method"], r["path_template"], r["source"], r["via"]
+    browser = ("header_names" in r, "body" in r, "header_names_dropped" in r, "offset" in r) == (True, True, True, False)
+    static = ("header_names" in r, "body" in r, "header_names_dropped" in r, "offset" in r) == (False, False, False, True)
+    # The declaration caps a word's length and no more, so the closed words are held here, and each via to its keys.
+    if (method is not None and method not in parse.API_METHODS) or not ((via == "static" and static) or (via == "browser" and browser)):
+        raise GraphError(f"record {name} holds a candidate with a method or a via word api_map_v1 does not write")
+    if template == "/" or not loot.VALID["path_template"](template):
+        raise GraphError(f"record {name} holds a candidate whose path is not a path template of the origin")
+    page = len(source["path"]) <= parse.MAX_FIELD and parse.PATH.fullmatch(source["path"]) is not None
+    if via == "browser":
+        if not page or source["sha256"] is not None:
+            raise GraphError(f"record {name} holds a candidate with a source that is not a page path of the origin with no digest")
+        names, body = r["header_names"], r["body"]
+        if (not all(loot.VALID["header_names[]"](h) for h in names) or body["kind"] not in parse.API_BODY_WORDS
+                or type(r["header_names_dropped"]) is not int or r["header_names_dropped"] < 0):
+            raise GraphError(f"record {name} holds a candidate with header names or a body api_map_v1 does not write")
+        return {"path": source["path"], "sha256": None, "offset": None}
+    offset = r["offset"]
+    if not page or not isinstance(source["sha256"], str) or not parse.SHA256_HEX.fullmatch(source["sha256"]) or type(offset) is not int or offset < 0:
+        raise GraphError(f"record {name} holds a candidate with a source that is not a script path of the origin, a SHA-256 digest and an offset")
+    return {"path": source["path"], "sha256": source["sha256"], "offset": offset}

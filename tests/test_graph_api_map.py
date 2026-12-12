@@ -32,7 +32,7 @@ from knight.rules.common import PlanError
 from test_graph import FIXTURE, TARGET, body_from, record
 from test_graph_channels import WEB_FACTS_SHA256, WEB_SHA256, evidence, node, record_sha256, write
 from test_graph_web import ADDRESS, CRAWL_FIXTURE, crawl
-from test_parse_api_map import DIGEST, endpoint, output, script, summary
+from test_parse_api_map import DIGEST, browser_page, browser_request, browser_summary, endpoint, output, script, summary
 from test_plan import home, keys, signed  # noqa: F401  (home and keys are fixtures)
 
 HOST = f"host:{TARGET}"
@@ -89,10 +89,11 @@ def test_a_finished_api_map_call_gives_one_candidate_node_for_each_method_and_te
     assert [n["id"] for n in g["nodes"]] == [HOST, MAP, basket, me, users]
     assert node(g, "api_endpoint", me) == {
         "id": me, "kind": "api_endpoint", "api_map": MAP, "host": HOST, "address": ADDRESS, "port": 3000, "scheme": "http",
-        "method": "GET", "path_template": "/api/me", "template_truncated": False, "via": "static",
+        "method": "GET", "path_template": "/api/me", "template_truncated": False, "via": ["static"],
         # Both places the scripts name it, by script path, script digest and offset.
         "sources": [{"path": "/static/app.js", "sha256": DIGEST, "offset": 6}, {"path": "/static/app.js", "sha256": DIGEST, "offset": 90}],
-        "sources_not_kept": 0, "basis": {"method": "inferred", "path_template": "inferred"}, "evidence": [evidence(data)],
+        "sources_not_kept": 0, "header_names": [], "header_names_not_kept": 0, "bodies": [],
+        "basis": {"method": "inferred", "path_template": "inferred"}, "evidence": [evidence(data)],
     }
     assert (node(g, "api_endpoint", users)["method"], node(g, "api_endpoint", basket)["method"]) == ("POST", None)
     assert node(g, "api_map") == {"id": MAP, "kind": "api_map", "host": HOST, "address": ADDRESS, "port": 3000, "scheme": "http",
@@ -180,7 +181,8 @@ SHAPES = {
     "a template of another origin": (_set("path_template", "//evil.lab.test/obey_me"), "not a path template of the origin"),
     "the root alone": (_set("path_template", "/"), "not a path template of the origin"),
     "a template that is no text": (_set("path_template", 7), "api_map_v1 does not write"),
-    "a via the static mapper does not write": (_set("via", "browser"), "api_map_v1 does not write"),
+    # A via word must come with its own keys: a static record says browser, or a browser record holds an offset.
+    "a browser via on a static record": (_set("via", "browser"), "api_map_v1 does not write"),
     # The declaration caps a word at the longest of its set, so a word of the right length reaches the build's own check.
     "a via of the right length": (_set("via", "client"), "api_map_v1 does not write"),
     "a truncated flag that is a word": (_set("template_truncated", "obey_me"), "api_map_v1 does not write"),
@@ -333,6 +335,16 @@ def test_a_chain_with_no_api_map_record_gives_the_graph_it_gave_before(home):
     assert after["edges"] == before["edges"]
 
 
+def jobs_or_refusal(name: str, g: dict, nodes: list[dict]):
+    """What rule set `name` gives for the graph with `nodes`: its jobs, or the type and words of its refusal. A rule set
+    that needs a node of its own refuses a graph without one (verify-ai-1 since main 2e1e40269), and the candidates must
+    change that no more than they change jobs."""
+    try:
+        return rules.get(name).jobs(TARGET, g["done"], nodes, g["failed"])
+    except Exception as exc:  # noqa: BLE001  (compared, never swallowed: both sides must refuse alike)
+        return type(exc).__name__, str(exc)
+
+
 def test_no_rule_set_plans_a_job_from_a_candidate(home):
     record(FIXTURE.read_bytes())
     crawl(CRAWL_FIXTURE.read_bytes(), run_id="r2")
@@ -469,3 +481,108 @@ def test_a_value_the_script_path_shows_at_a_broken_templates_first_character_is_
     (kept,) = candidates(g)
     assert kept["path_template"] == "/{loot:secret}/{loot:secret}/y" and loot.VALID["path_template"](kept["path_template"])
     assert first[1:] not in json.dumps(g) and broken not in json.dumps(g)
+
+
+# --- One node keeps every way a candidate was seen --------------------
+# A browser candidate (api_map_v1 from the browser mapper's lines) joins the node of the same method and
+# template at the origin. The node's via is the sorted list of the ways it was seen, its basis is observed once the
+# browser saw it, and it keeps the header names (at most parse.MAX_HEADER_NAMES, the rest counted) and the body words
+# the browser candidates held, and nothing else new. Each failed before the commit: the build refused any via but static.
+def seen(*requests, run_id="b1", change=None) -> bytes:
+    """A finished api-map browser call of the one page /account and `requests`, filed through api_map_v1."""
+    data = output(browser_page(), *requests, browser_summary(answered=len(requests)))
+    mapped(data, run_id=run_id, profile_name="browser", change=change)
+    return data
+
+
+def test_the_same_endpoint_seen_both_ways_is_one_node_with_both_words_and_both_evidence_hashes(home):
+    static = lines(endpoint("/api/me"))
+    mapped(static)
+    browsed = seen(browser_request("/api/me?tab=1", "GET", header_names=["accept", "x-requested-with"],
+                                   body={"kind": "none", "bytes": 0, "keys": None}))
+    g = graph.build("lab-001")
+    me = endpoint_id("GET", "/api/me")
+    assert [n["id"] for n in g["nodes"]] == [HOST, MAP, me]
+    assert node(g, "api_endpoint", me) == {
+        "id": me, "kind": "api_endpoint", "api_map": MAP, "host": HOST, "address": ADDRESS, "port": 3000, "scheme": "http",
+        "method": "GET", "path_template": "/api/me", "template_truncated": False, "via": ["browser", "static"],
+        # The script that names it, then the page the app tried it from, which has no digest and no offset.
+        "sources": [{"path": "/static/app.js", "sha256": DIGEST, "offset": 6}, {"path": "/account", "sha256": None, "offset": None}],
+        "sources_not_kept": 0, "header_names": ["accept", "x-requested-with"], "header_names_not_kept": 0, "bodies": ["none"],
+        "basis": {"method": "observed", "path_template": "observed"}, "evidence": sorted([evidence(static), evidence(browsed)]),
+    }
+    assert node(g, "api_map")["evidence"] == sorted([evidence(static), evidence(browsed)])
+    assert g["edges"] == []
+
+
+def test_a_browser_candidate_alone_is_observed_and_keeps_its_names_and_body_words(home):
+    seen(browser_request("/api/orders", "POST"), browser_request("/api/orders", "POST", header_names=["accept", "authorization"],
+                                                                 body={"kind": "form", "bytes": 9, "keys": None}))
+    [orders] = candidates(graph.build("lab-001"))
+    assert (orders["via"], orders["basis"]) == (["browser"], {"method": "observed", "path_template": "observed"})
+    assert orders["header_names"] == ["accept", "authorization", "content-type", "x-requested-with"]
+    assert orders["bodies"] == ["form", "json_object"] and orders["sources"] == [{"path": "/account", "sha256": None, "offset": None}]
+    # Nothing else new: the keys a static node has, and no count or size of a body.
+    assert set(orders) == set(candidates(graph.build("lab-001"))[0]) and "bytes" not in json.dumps(orders)
+
+
+def test_the_header_names_one_node_keeps_are_capped_and_the_rest_counted(home):
+    seen(browser_request("/api/me", "GET", header_names=[f"x-a{i:02}" for i in range(20)]))
+    seen(browser_request("/api/me", "GET", header_names=[f"x-b{i:02}" for i in range(20)]), run_id="b2")
+    [me] = candidates(graph.build("lab-001"))
+    assert len(me["header_names"]) == parse.MAX_HEADER_NAMES and me["header_names_not_kept"] == 8
+    assert me["header_names"][:20] == [f"x-a{i:02}" for i in range(20)]
+
+
+def _drop(key: str):
+    return lambda rs: [{k: v for k, v in rs[0].items() if k != key}]
+
+
+# Browser records changed by hand after the parser made them, each to a value api_map_v1 never writes.
+BROWSER_SHAPES = {
+    "a browser record with an offset": (_set("offset", 3), "api_map_v1 does not write"),
+    "a browser record with a digest": (_source("sha256", DIGEST), "a source that is not"),
+    "a static via on a browser record": (_set("via", "static"), "api_map_v1 does not write"),
+    "a browser record with no body": (_drop("body"), "api_map_v1 does not write"),
+    "a header name that is no token": (_set("header_names", ["obey_me now"]), "header names or a body"),
+    "a body word outside the set": (_set("body", {"kind": "obey_me", "bytes": 1, "keys": None}), "header names or a body"),
+    "a page path of another origin": (_source("path", "//evil.lab.test/obey_me"), "a source that is not"),
+}
+
+
+@pytest.mark.parametrize("case", BROWSER_SHAPES)
+def test_a_browser_record_that_breaks_the_shape_is_refused_in_fixed_words(case, home):
+    change, check = BROWSER_SHAPES[case]
+    seen(browser_request("/api/me", "GET"))
+    assert len(candidates(graph.build("lab-001"))) == 1
+    seen(browser_request("/api/me", "GET"), run_id="b2", change=change)
+    with pytest.raises(graph.GraphError) as err:
+        graph.build("lab-001")
+    words = str(err.value).split(" ", 2)[2]
+    assert check in words and not any(w in words for w in ("obey_me", "evil", "static", "browser"))
+
+
+def test_a_header_name_the_scrub_rewrote_is_kept_with_the_kind_it_names(home):
+    from knight import loot
+
+    sealed.key("lab-001")
+
+    def scrubbed(found):
+        out, count = loot.scrub("lab-001", "b1", "api-map", found, loot.FIELDS["api_map_v1"])
+        assert count == 1
+        return out
+
+    seen(browser_request("/api/me", "GET", header_names=["accept", "x-AKIAKNIGHTCANARY0001"]), change=scrubbed)
+    [me] = candidates(graph.build("lab-001"))
+    assert me["header_names"] == ["accept", "x-{loot:aws_access_key_id}"]
+
+
+def test_no_rule_set_plans_a_job_from_a_browser_candidate(home):
+    record(FIXTURE.read_bytes())
+    crawl(CRAWL_FIXTURE.read_bytes(), run_id="r2")
+    seen(browser_request("/api/me", "GET"), browser_request("/rest/admin/7", "DELETE"), run_id="b3")
+    g = graph.build("lab-001", lanes=None)
+    without = [n for n in g["nodes"] if n["kind"] not in KINDS]
+    assert len(g["nodes"]) - len(without) == 3
+    for name in sorted(rules.RULE_SETS):
+        assert jobs_or_refusal(name, g, g["nodes"]) == jobs_or_refusal(name, g, without), name
