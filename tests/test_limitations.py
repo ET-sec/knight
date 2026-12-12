@@ -8633,3 +8633,93 @@ def test_limitations_says_a_browser_path_keeps_some_values_and_folds_some_names(
     assert parse.api_folded("/api/a%40b.example/2026-12-12") == "/api/{}/{}"
     assert parse.api_folded("/api/ORD-12345/0123456789abcde/42.json") == "/api/ORD-12345/0123456789abcde/42.json"
     assert parse.api_folded("/rest/api/2/issue") == "/rest/api/{}/issue"
+
+
+# --- What the browser half reads, what it never sends, its class and its limits --------
+# Each test below failed before the fix: no row and no section of docs/tools/web.md said these things.
+
+APIMAP_TEXT = ROOT / "browser" / "apimap.py"
+RELAY_TEXT = ROOT / "proxy" / "relay.py"
+
+
+def _api_map_row(gap: str) -> tuple[str, str]:
+    rows = [row for row in _gap_rows() if row[0] == gap]
+    assert len(rows) == 1, rows
+    [(_gap, effect, closed)] = rows
+    assert not PLAIN_WORDS.search(" ".join(rows[0])), PLAIN_WORDS.search(" ".join(rows[0]))
+    return effect, closed
+
+
+def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relay_is_wired():
+    from knight import run
+
+    effect, closed = _api_map_row("The browser API mapper refuses every call until the relay is wired")
+    for phrase in ("`api-map/browser`", "`run.API_MAP_NO_RELAY`", "before the gate", "nothing of the call is started",
+                   "`proxy/relay.py --read-only`", "`proposed`"):
+        assert phrase in effect, phrase
+    assert "the mapper's live test" in closed and "read-only mode" in closed
+    # The fact the row names is the run loop's own refusal.
+    assert "the relay is not yet wired into a call" in run.API_MAP_NO_RELAY
+    assert "nothing of this call was started" in run.API_MAP_NO_RELAY
+
+
+def test_limitations_says_the_browser_api_mapper_still_sends_credential_free_gets():
+    effect, closed = _api_map_row("The browser API mapper still sends a credential-free GET, a page load of an API path included")
+    for phrase in ("page, script, style, image or font load", "`location = \"/api/export\"`", "no cookie, no `Authorization` header",
+                   "the same request any visitor's browser could make", "answered by the mapper itself"):
+        assert phrase in effect, phrase
+    assert "Considered and not taken" in closed and "not taken" in closed
+    text = APIMAP_TEXT.read_text()
+    assert 'PASSED = frozenset({"Document", "Script", "Stylesheet", "Image", "Font"})' in text
+
+
+def test_limitations_says_the_fake_token_is_matched_as_its_bytes_and_once_unescaped():
+    effect, closed = _api_map_row("The fake token is matched as its bytes, and by the mapper once unescaped")
+    for phrase in ("the whole token or one of its three parts", "percent escapes", "base64 a second time", "split across",
+                   "a hash of it", "carries no cookie and no `Authorization` header", "an unsigned token"):
+        assert phrase in effect, phrase
+    assert "None planned" in closed
+    assert "marker in text or marker in unquote(text) for marker in markers()" in APIMAP_TEXT.read_text()
+    assert "any(marker in part for marker in relay.markers for part in head)" in RELAY_TEXT.read_text()
+
+
+def test_limitations_says_a_cookie_written_after_the_jar_is_cleared_rides_one_request():
+    effect, closed = _api_map_row("A cookie written between the jar's clear and the send rides that request out of the browser")
+    for phrase in ("`Storage.clearCookies`", "the Cookie Store API", "`Set-Cookie`", "DevTools pauses a request before",
+                   "the relay's read-only mode refuses any request with a `Cookie` header before it dials"):
+        assert phrase in effect, phrase
+    assert "relay" in closed
+    assert '"Storage.clearCookies"' in APIMAP_TEXT.read_text()
+
+
+def test_limitations_says_the_browser_api_mapper_can_hold_only_http_origins():
+    effect, closed = _api_map_row("Behind the relay, the browser API mapper can hold only an http origin")
+    for phrase in ("reads each request in plain text", "inside a `CONNECT` tunnel", "ends no TLS", "`https` origin"):
+        assert phrase in effect, phrase
+    assert "ending TLS" in closed
+    assert "requests in origin form inside the tunnel" in RELAY_TEXT.read_text()
+
+
+def test_limitations_says_a_browser_map_is_partial():
+    from knight import parse
+
+    effect, closed = _api_map_row("A browser map is what one fake role saw on 16 pages, answered with one empty reply")
+    for phrase in ("`{}` with status 200", "stop early", "one ordinary `user` role", "an admin route",
+                   f"at most {parse.MAX_API_PAGES} pages", "512 requests"):
+        assert phrase in effect, phrase
+    assert "None planned" in closed
+    text = APIMAP_TEXT.read_text()
+    assert 'base64.b64encode(b"{}")' in text and '"role": "user"' in text
+    assert parse.MAX_API_PAGES == 16 and "MAX_REQUESTS = 512" in (ROOT / "browser" / "browse.py").read_text()
+
+
+def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_limits():
+    section = " ".join((ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+                       .split("### API map: endpoints with no account", 1)[1].split("\n### ", 1)[0].split())
+    assert "being built" not in section
+    for phrase in ("[profiles/web/api-map.browser.yaml](../../profiles/web/api-map.browser.yaml)", "gate class `scan`",
+                   "[browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
+                   "`run.API_MAP_NO_RELAY`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
+                   "`alg` `none`", "No cookie is put in the browser's cookie jar", "a page load of an API path",
+                   "no image build and no live run"):
+        assert phrase in section, phrase
