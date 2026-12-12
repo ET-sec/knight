@@ -3,9 +3,10 @@
 
 It opens each page of a list the harness built from crawl records the chain vouches for, in one headless Chromium
 against one origin, with a fixed fake sign-in planted before the page's own scripts run, and writes down the API
-requests the app tries. It never lets one of them reach the target: the mapper answers each itself with one fixed
-empty success. What it prints is api_map_v1's browser lines (src/knight/parse.py): one page line for each listed path,
-then one request line for each request it answered, then one summary line.
+requests the app tries. A request the browser types as anything but a page, script, style, image or font load never
+reaches the target: the mapper answers it itself with one fixed empty success. What it prints is api_map_v1's
+browser lines (src/knight/parse.py): one page line for each listed path, then one request line for each request it
+answered, then one summary line.
 
 It shares browse.py's walls, loaded from the file beside it: the one-origin launch switches and proxy rule, Chromium's
 own sandbox on by name, the target tripwire, the request cap, the watchdog and a fresh context that keeps nothing. It
@@ -14,25 +15,33 @@ adds three things:
 - The fake state (FAKE_TOKEN, STORAGE_KEYS, COOKIE_NAMES): an unsigned token of the usual three-part shape with one
   ordinary user role and a far expiry, written into local and session storage under a fixed list of key names, and a
   cookie the page reads through document.cookie. Every part of it is a constant of this file: nothing comes from the
-  scope, the key store or the target. No cookie is put in the browser's cookie jar: a script planted before the
-  page's own (PLANTED) answers document.cookie from a store inside the page, and a cookie the page writes stays there.
+  scope, the key store or the target. The mapper puts no cookie in the browser's cookie jar: a script planted before
+  the page's own (PLANTED) answers document.cookie from a store inside the page. That script does not cover the
+  Cookie Store API, and a reply the mapper lets through can carry Set-Cookie, so either can fill the real jar; the
+  stub clears it (below).
 - The stub, at the browser's own DevTools session, for every paused request of every target, in this order: one off
   the origin, or past MAX_REQUESTS, is failed and counted, as browse.py fails it; a same-origin GET of one of the
   five PASSED types whose URL and header values hold no part of the fake token and that names no Authorization or
-  Cookie header is let through and counted; anything else on the origin is answered with ANSWER and written as a
-  request line.
+  Cookie header is let through and counted, after the jar of the page's browser context is cleared at that same
+  session (Storage.clearCookies), so no cookie of the jar rides it: with no browser context named by target discovery
+  yet, nothing can be cleared and the request is failed instead; anything else on the origin is answered with ANSWER
+  and written as a request line.
 - What a request line keeps: the method, the path with its query (the parser cuts the query and folds each value it
-  can see), the page the harness had open, the header names as the browser gave them, and the body as one closed
+  can see), the page the harness had open when it was paused, the header names as the browser gave them, and the
+  body as one closed
   word with its byte count and, for a JSON object, its count of keys. Never a header value and never a byte of a body.
 
 What wall 1 cannot see, and what holds it: DevTools pauses a request before the network stack adds the cookie jar's
-cookies, so a cookie the target itself set on a page it let through is not in the paused headers. The relay in front
+cookies, so a cookie in the jar is not in the paused headers; the clear before each continue is what keeps the jar
+empty, and a cookie written between the clear and the send is the race it leaves. The relay in front
 of the browser (proxy/relay.py --read-only, given this file's markers) refuses any request with a Cookie or an
 Authorization header, a body, a method but GET or a fake token's bytes, before it dials. The relay's record is what
 shows that nothing forged left.
 
-A request a page made while its own load had no reply from the target names a page that did not open; it is not
-printed, since the parser takes a request only under a page that opened. The answered count is the lines printed.
+Each page is left for about:blank, which loads nothing, before the next listed page opens, so a request a page's
+timer makes late is paused while that page is still the one open, and is written under it. A request a page made
+while its own load had no reply from the target names a page that did not open; it is not printed, since the parser
+takes a request only under a page that opened. The answered count is the lines printed.
 
 Input: the origin as browse.py takes it, a timeout, and --pages, one JSON array of 1 to MAX_PAGES distinct paths of
 the origin. stdin is never read. Output: the lines on stdout; one summary line on stderr with what was refused. A
@@ -198,7 +207,7 @@ def body_shape(request: dict[str, Any], headers: dict[str, str]) -> dict[str, An
     elif (kind_of == "application/json" or kind_of.endswith("+json")) and len(data) <= MAX_BODY_READ:
         try:
             value = json.loads(data)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):  # RecursionError: nested deeper than the parser goes
             shape["kind"] = "text"
         else:
             if isinstance(value, dict):
@@ -239,6 +248,16 @@ class Mapper(browse.Job):
         self.counts = {"passed": 0, "failed": 0}
         self.capped = False
         self.lines: list[dict[str, Any]] = []
+        # The browser contexts target discovery named for page targets: the jars the stub clears.
+        self.contexts: set[str] = set()
+
+    def target(self, params: Any) -> None:
+        """browse.Job's tripwire, and the browser context of each page target, whose cookie jar the stub clears."""
+        super().target(params)
+        info = params.get("targetInfo") or {}
+        context = info.get("browserContextId")
+        if info.get("type") == "page" and isinstance(context, str) and context:
+            self.contexts.add(context)
 
     def paused(self, session: Any, params: Any) -> None:
         request = params.get("request") or {}
@@ -248,9 +267,14 @@ class Mapper(browse.Job):
             self.capped = self.capped or self.ledger_count > browse.MAX_REQUESTS
             self.counts["failed"] += 1
             session.send("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
-        elif passes(params):
+        elif passes(params) and self.contexts:
+            for context in sorted(self.contexts):
+                session.send("Storage.clearCookies", {"browserContextId": context})
             self.counts["passed"] += 1
             session.send("Fetch.continueRequest", {"requestId": params["requestId"]})
+        elif passes(params):  # no jar it could clear: failed, never sent with the jar's cookies
+            self.counts["failed"] += 1
+            session.send("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
         else:
             self.answered(request, url)
             session.send("Fetch.fulfillRequest", {"requestId": params["requestId"], **ANSWER})
@@ -285,6 +309,17 @@ class Mapper(browse.Job):
                 pass
         return int(answer.status)
 
+    def leave(self) -> None:
+        """Leaves the page open for about:blank, while it is still the current page, so a request its timers make
+        late is written under it, and none is made once the next page opens."""
+        ms = int(min(browse.STEP_SECONDS, self.deadline - browse.clock()) * 1000)
+        if ms < 1:
+            return
+        try:
+            self.page.goto("about:blank", timeout=ms)
+        except Exception:  # a page that will not unload: the next page's goto replaces it
+            pass
+
     def map(self, pages: list[str]) -> tuple[list[dict[str, Any]], str | None]:
         """Runs the page list; every line in the order the parser reads them, and why it stopped early, if it did."""
         status: dict[str, int | None] = dict.fromkeys(pages)
@@ -294,6 +329,7 @@ class Mapper(browse.Job):
                 stopped = "deadline"
                 break
             status[path] = self.open(path)
+            self.leave()
         if self.capped:
             stopped = stopped or "cap"
         opened = {path for path, code in status.items() if code is not None}

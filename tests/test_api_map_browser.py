@@ -69,13 +69,20 @@ class Page:
         self.handlers.setdefault(event, []).append(handler)
 
     def goto(self, url, timeout=None, wait_until=None):
-        path = url[len(ORIGIN):]
+        """Each request the page makes while it loads, paused in turn. A page's `late` requests come while the next
+        load starts, as a timer of a page still alive does; a load of about:blank answers with no response."""
+        path = "about:blank" if url == "about:blank" else url[len(ORIGIN):]
         self.world.opened.append(path)
-        for params in self.world.during.get(path, []):
+        pending, self.world.pending = self.world.pending, self.world.late.get(path, [])
+        for params in [*pending, *self.world.during.get(path, [])]:
             before = len(self.world.session.sent)
             self.world.session.emit("Fetch.requestPaused", params)
-            [(done, sent)] = self.world.session.sent[before:]
-            self.world.answers.append((params["request"]["url"], done, sent))
+            sent = self.world.session.sent[before:]
+            self.world.messages.append([method for method, _ in sent])
+            done, last = sent[-1]
+            self.world.answers.append((params["request"]["url"], done, last))
+        if path == "about:blank":
+            return None
         status = self.world.status.get(path, 200)
         return None if status is None else types.SimpleNamespace(status=status)
 
@@ -104,6 +111,9 @@ class Context:
         pass
 
     def new_page(self):
+        # As the browser reports a new tab to target discovery: a page in this context's own browser context.
+        self.world.session.emit("Target.targetCreated", {"targetInfo": {"type": "page", "targetId": "page-1",
+                                                                        "browserContextId": self.world.context_id}})
         return Page(self.world)
 
     def close(self):
@@ -130,6 +140,7 @@ class World:
     def __init__(self):
         self.session, self.during, self.status = Session(), {}, {}
         self.opened, self.answers, self.settled, self.launched, self.context = [], [], [], None, None
+        self.late, self.pending, self.messages, self.context_id = {}, [], [], "context-1"
 
     def launch(self, **kw):
         self.launched = kw
@@ -290,6 +301,9 @@ def test_the_token_is_planted_in_both_storages_and_no_cookie_goes_in_the_jar(api
     ("text/plain", b"hello", {"kind": "text", "bytes": 5, "keys": None}),
     ("application/octet-stream", b"\xff\xfe\x00", {"kind": "binary", "bytes": 3, "keys": None}),
     ("application/json", [None], {"kind": "binary", "bytes": 0, "keys": None}),
+    # JSON nested deeper than the parser's recursion raised RecursionError, which the
+    # body reader did not catch, so one line of page script stopped the mapper. Failed before.
+    ("application/json", b"[" * 200_000, {"kind": "text", "bytes": 200_000, "keys": None}),
 ])
 def test_a_body_is_kept_as_one_closed_word_and_its_counts(apimap, world, content_type, body, shape):
     headers = {"Content-Type": content_type} if content_type else {}
@@ -384,3 +398,41 @@ def test_the_page_list_is_given_once_and_stdin_is_never_read(apimap, monkeypatch
     with pytest.raises(apimap.browse.Refused, match="more than once"):
         apimap.job_of([*ARGV, "--pages", '["/"]', "--pages", '["/b"]'])
     assert apimap.main([*ARGV, "--pages", "[]"]) == 2
+
+
+# --- the cookie jar, and a late request -----------------------------------------------
+
+
+def test_the_browsers_cookies_are_cleared_before_each_request_it_lets_through(apimap, world):
+    # A page could fill the real cookie jar (the Cookie Store API, or a reply's Set-Cookie), and the pause runs
+    # before the jar's cookies are added to a request. So the jar of the page's browser context is cleared at the
+    # browser's own session before every request the mapper lets through, and before nothing else. Failed before.
+    world.during["/"] = [paused("GET", "/static/app.js", "Script"), paused("GET", "/api/x", "XHR"),
+                         paused("GET", "/x", "XHR", url="http://other.lab.test:3000/x")]
+    run(apimap, world)
+    assert world.messages == [["Storage.clearCookies", "Fetch.continueRequest"], ["Fetch.fulfillRequest"],
+                              ["Fetch.failRequest"]]
+    [clear] = [params for method, params in world.session.sent if method == "Storage.clearCookies"]
+    assert clear == {"browserContextId": "context-1"}
+
+
+def test_with_no_browser_context_known_a_request_is_failed_not_let_through_with_its_cookies(apimap, world, monkeypatch):
+    # The jar to clear is the page's browser context's, which target discovery names. With none named, nothing can
+    # be cleared, so the request is failed and counted, never continued.
+    monkeypatch.setattr(Context, "new_page", lambda self: Page(self.world))
+    world.during["/"] = [paused("GET", "/static/app.js", "Script")]
+    _, lines, _, _ = run(apimap, world)
+    assert world.messages == [["Fetch.failRequest"]]
+    assert lines[-1]["passed"] == 0 and lines[-1]["failed"] == 1
+
+
+def test_a_request_a_page_makes_after_the_next_load_starts_is_written_under_its_own_page(apimap, world):
+    # A request took the page open at the time it was paused, so a timer of /a still running when /b started was
+    # written under /b, and dropped when /b never opened. Each page is now left for about:blank before the next opens,
+    # so its late requests are paused while it is still the page. Failed before.
+    world.late["/a"] = [paused("GET", "/api/poll", "XHR")]
+    world.status["/b"] = None
+    _, lines, _, text = run(apimap, world, pages=("/a", "/b"))
+    assert [(line["page"], line["path"]) for line in lines if line["kind"] == "request"] == [("/a", "/api/poll")]
+    assert world.opened == ["/a", "about:blank", "/b", "about:blank"]
+    assert parse.api_map_v1(text.encode())
