@@ -299,7 +299,7 @@ def test_the_registry_check_takes_browser_records_and_static_ones_unchanged():
 
 @pytest.mark.parametrize("path,kept", [
     ("/api/orders?token=eyJhbGciOiJub25lIn0.knightfake", "/api/orders"), ("/api/orders#top", "/api/orders"),
-    ("/api/orders/7?x=1#y", "/api/orders/7"), ("/api/orders?", "/api/orders"),
+    ("/api/orders/7?x=1#y", "/api/orders/{}"), ("/api/orders?", "/api/orders"),
 ])
 def test_a_request_path_keeps_neither_its_query_nor_its_fragment(path, kept):
     [record] = browser(browser_request(path))
@@ -308,7 +308,7 @@ def test_a_request_path_keeps_neither_its_query_nor_its_fragment(path, kept):
 
 
 @pytest.mark.parametrize("path", ["http://other.example.test/api", "//other.example.test/api", "api/me", "/api me",
-                                  "/café", "/", "?x=1", "/" + "a" * 256, "/api/{name}"])
+                                  "/café", "/", "?x=1", "/" + "g" * 256, "/api/{name}"])
 def test_a_request_path_that_is_not_one_of_the_origin_is_dropped_and_still_counted(path):
     assert browser(browser_request(path)) == []
 
@@ -430,3 +430,50 @@ def test_a_browser_line_that_writes_a_key_twice_or_names_no_word_as_its_kind_ref
     for kind in (["page"], {"a": 1}, 7):
         with pytest.raises(parse.ParseError):
             parse.api_map_v1(output(browser_page(), {**browser_request(), "kind": kind}, browser_summary()))
+
+
+@pytest.mark.parametrize("path,kept", [
+    ("/api/users/42", "/api/users/{}"),
+    ("/api/orders/550e8400-e29b-41d4-a716-446655440000/items", "/api/orders/{}/items"),
+    ("/api/blobs/0123456789abcdef01", "/api/blobs/{}"),
+    ("/api/users/alice@example.test/roles", "/api/users/{}/roles"),
+    ("/api/session/Ab3dEf6hIj9kLm2nOp5q", "/api/session/{}"),
+    ("/api/7/x/8?page=9", "/api/{}/x/{}"),
+    # A value that looks like a word is not seen by a shape, and is kept (LIMITATIONS says so).
+    ("/api/users/alice", "/api/users/alice"),
+    ("/api/v2/items", "/api/v2/items"),
+    ("/api/oauth2/token", "/api/oauth2/token"),
+    ("/api/abcdefghijklmnopqrstu", "/api/abcdefghijklmnopqrstu"),
+])
+def test_a_browser_path_writes_each_segment_that_is_a_value_by_its_shape_as_a_variable(path, kept):
+    # Ruled B: the path as tried held the values in its segments, so a counter filled an origin's room and the same
+    # endpoint from a script and from the browser were two nodes. It failed before: the segment was kept as tried.
+    [record] = browser(browser_request(path))
+    assert record["path_template"] == kept
+
+
+def test_a_static_path_is_not_folded():
+    # The static mapper's tokenizer writes {} for what a script computes; a literal it reads is the script's own text.
+    [record] = one(endpoint("/api/users/42"))
+    assert record["path_template"] == "/api/users/42"
+
+
+@pytest.mark.parametrize("line", [
+    b'{"kind": "page", "path": "/account", "status": 200, "status": 404}',
+    b'{"kind": "page", "kind": "request", "path": "/account", "status": 200}',
+])
+def test_a_line_that_repeats_a_key_refuses_the_output(line):
+    # json keeps the last value of a repeated key, so a line could say one thing to one reader and another to the
+    # next. It failed before: the line was read with its last value.
+    with pytest.raises(parse.ParseError):
+        parse.api_map_v1(line + b"\n" + output(browser_summary(answered=0)))
+
+
+@pytest.mark.parametrize("kind", [["page"], {"page": 1}, ["script"], 7, None])
+@pytest.mark.parametrize("first", [True, False])
+def test_a_kind_that_is_not_text_refuses_the_output_as_the_targets(kind, first):
+    # A list or a mapping as a kind raised TypeError, which is filed as Knight's fault. It failed before for those.
+    odd = {"kind": kind, "path": "/account", "status": 200}
+    lines = [odd, browser_summary(pages=0, opened=0, answered=0)] if first else [script(), odd, summary(1, 1, 0)]
+    with pytest.raises(parse.ParseError):
+        parse.api_map_v1(output(*lines))

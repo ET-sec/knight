@@ -409,11 +409,12 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
     script listed before it that gave bytes, with that script's digest, so a record's source hash is the script's. An
     endpoint path that is not a template of the origin (API_TEMPLATE: a single leading slash, no query, no space, no
     non-ASCII character, `{}` for a variable segment, at most MAX_FIELD characters) is dropped, and a method outside
-    API_METHODS becomes null. The summary comes last and counts the scripts listed, those that answered and every endpoint line, a dropped one included; a mapper
-    stopped at its deadline printed a line only for the scripts it asked for, so then the lines may be fewer than the
-    scripts listed, and every script it read is kept. The browser's lines are read by _api_browser. No record holds a
-    field that can carry a sentence: a method word, a template, a path, a digest, an offset, header names in the token
-    set, counts and fixed words.
+    API_METHODS becomes null. The summary comes last and counts the scripts listed, those that answered and every
+    endpoint line, a dropped one included; a mapper stopped at its deadline printed a line only for the scripts it
+    asked for, so then the lines may be fewer than the scripts listed, and every script it read is kept. The browser's lines are read by _api_browser. No record holds a
+    field with a space in it: a method word, a template, a path, a digest, an offset, counts and fixed words, and a
+    browser candidate's header names, tokens with no space, which can still carry a page's words run together, up to
+    MAX_HEADER_NAMES names of MAX_HEADER_NAME characters each.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
@@ -422,9 +423,34 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
         if raw.strip():
             docs.append((n, loads(raw, f"api map line {n}", unique_keys=True)))
     first = docs[0][1] if docs else None
-    if isinstance(first, dict) and (first.get("kind") in ("page", "request") or tuple(first) == _BROWSER_KEYS["summary"]):
+    if isinstance(first, dict) and (_api_kind(first) in ("page", "request") or tuple(first) == _BROWSER_KEYS["summary"]):
         return _api_browser(docs)
     return _api_static(docs)
+
+
+# A path segment that is a value by its shape, which a browser candidate's path holds as {}: a
+# number, a UUID, sixteen or more hexadecimal digits, an at sign (an address), or twenty or more characters holding a
+# letter and a digit (a token or a key). A value that looks like a word (a user name, a slug) is not seen and is kept.
+API_VALUE_SEGMENT = re.compile(r"[0-9]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{16,}")
+
+
+def _api_kind(doc: Any) -> str | None:
+    """A line's kind when it is text, else None, so a kind that is a list or a mapping is refused as out of shape."""
+    kind = doc.get("kind") if isinstance(doc, dict) else None
+    return kind if isinstance(kind, str) else None
+
+
+def api_folded(path: str) -> str:
+    """`path` with its query and fragment cut and each segment that is a value by its shape (API_VALUE_SEGMENT, an at
+    sign, or twenty or more characters with a letter and a digit) written {}, so the path as the app tried it becomes a
+    template and keeps no value a shape can see."""
+
+    def value(segment: str) -> bool:
+        long = len(segment) >= 20 and any(c.isdigit() for c in segment) and any(c.isalpha() for c in segment)
+        return API_VALUE_SEGMENT.fullmatch(segment) is not None or "@" in segment or long
+
+    head = re.split(r"[?#]", path, maxsplit=1)[0]
+    return "/".join("{}" if segment and value(segment) else segment for segment in head.split("/"))
 
 
 def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
@@ -434,8 +460,8 @@ def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     summary = None
     for n, doc in docs:
-        kind = doc.get("kind") if isinstance(doc, dict) else None
-        if not isinstance(kind, str) or kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
+        kind = _api_kind(doc)
+        if kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
             raise ParseError(f"api map line {n} is not a script, endpoint or summary record in its own keys, or comes "
                              f"after the summary")
         if kind == "summary":
@@ -465,15 +491,16 @@ def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
     loaded with or None; then one request line for each request the app tried that the mapper answered itself, naming
     a page listed before it that opened; then the summary, which counts the pages, those that opened and the request
     lines, a dropped one included, and gives the mapper's own counts of what it let through and what it failed off the
-    origin. A request's path is cut at its query or fragment and then held to API_TEMPLATE, or dropped."""
+    origin. A request's path is cut at its query or fragment, each segment that is a value by its shape is written {}
+    (api_folded: a value that looks like a word is not seen, and is kept), and it is then held to API_TEMPLATE, or
+    dropped."""
     pages: dict[str, bool] = {}
     lines_seen = 0
     records: list[dict[str, Any]] = []
     summary = None
     for n, doc in docs:
-        kind = doc.get("kind") if isinstance(doc, dict) else None
-        if not isinstance(kind, str) or kind not in _BROWSER_KEYS or summary is not None \
-                or tuple(doc) != _BROWSER_KEYS[kind]:
+        kind = _api_kind(doc)
+        if kind not in _BROWSER_KEYS or summary is not None or tuple(doc) != _BROWSER_KEYS[kind]:
             raise ParseError(f"api map line {n} is not a page, request or summary record in its own keys, or comes "
                              f"after the summary")
         if kind == "summary":
@@ -526,7 +553,7 @@ def _api_request(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> dict[st
             (body["kind"] == "json_object" and type(keys) is int and keys >= 0) or (body["kind"] != "json_object" and keys is None)):
         raise ParseError(f"api map line {n}: the body's byte or key count is out of shape")
     path = doc["path"]
-    template = api_template(re.split(r"[?#]", path, maxsplit=1)[0]) if isinstance(path, str) else None
+    template = api_template(api_folded(path)) if isinstance(path, str) else None
     if template is None:
         return None
     method = doc["method"]

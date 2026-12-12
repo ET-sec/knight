@@ -586,3 +586,14 @@ def test_no_rule_set_plans_a_job_from_a_browser_candidate(home):
     assert len(g["nodes"]) - len(without) == 3
     for name in sorted(rules.RULE_SETS):
         assert jobs_or_refusal(name, g, g["nodes"]) == jobs_or_refusal(name, g, without), name
+
+
+def test_a_browser_path_folded_to_a_template_joins_the_scripts_node(home):
+    # The parser writes {} for a segment that is a value by its shape, so the browser's
+    # /api/users/42 and /api/users/43 and the script's /api/users/{} are one node seen both ways, and a counter in the
+    # path no longer fills the origin's room. It failed before that fix: three nodes, the browser's two observed alone.
+    mapped(lines(endpoint("/api/users/{}", "GET")))
+    seen(browser_request("/api/users/42", "GET"), browser_request("/api/users/43?tab=2", "GET"))
+    [users] = candidates(graph.build("lab-001"))
+    assert users["id"] == endpoint_id("GET", "/api/users/{}") and users["via"] == ["browser", "static"]
+    assert users["basis"] == {"method": "observed", "path_template": "observed"} and len(users["sources"]) == 2

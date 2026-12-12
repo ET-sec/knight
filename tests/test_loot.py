@@ -1936,7 +1936,28 @@ def test_a_browser_candidates_header_names_keep_no_token_and_stay_names():
     assert row["header_names_dropped"] == 0 and len(row["header_names"]) == 5
     [out], count = loot.scrub(ENGAGEMENT, "m3", "api-map", [row], loot.FIELDS["api_map_v1"])
     assert count == 4 and not any(secret in json.dumps(out) for secret in API_SECRETS)
-    assert out["header_names"] == ["{loot:aws_access_key_id}", "accept", "{loot:jwt}", "x-{loot:github_token}",
-                                   "x-slack-{loot:slack_token}"]
+    # Sorted again once scrubbed, so a placeholder, whose brace sorts after every letter, comes last.
+    assert out["header_names"] == ["accept", "x-slack-{loot:slack_token}", "x-{loot:github_token}", "{loot:aws_access_key_id}",
+                                   "{loot:jwt}"]
     assert all(loot.VALID["header_names[]"](name) for name in out["header_names"])
     assert not loot.VALID["header_names[]"]("x {loot:jwt}") and not loot.VALID["header_names[]"]("x:{loot:jwt}")
+
+
+def test_a_header_name_the_scrub_must_cut_is_dropped_and_counted_and_the_names_stay_once_and_sorted():
+    # A placeholder is longer than the key it stands for, so a 64 character name ending in an
+    # access key id grew past the cap and came back cut with no mark, and two names that scrub to one placeholder were
+    # both kept, out of order. Each failed before: the cut name and the twin were in the list, unsorted.
+    long_name = "x-" + "a" * 41 + "-AKIAKNIGHTCANARY0003"
+    assert len(long_name) == parse.MAX_HEADER_NAME
+    names = ["accept", "x-AKIAKNIGHTCANARY0001", "x-AKIAKNIGHTCANARY0002", long_name]
+    lines = [{"kind": "page", "path": "/account", "status": 200},
+             {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
+              "body": {"kind": "none", "bytes": 0, "keys": None}},
+             {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]
+    [row] = parse.api_map_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+    [out], count = loot.scrub(ENGAGEMENT, "m4", "api-map", [row], loot.FIELDS["api_map_v1"])
+    assert count == 3 and "KNIGHTCANARY" not in json.dumps(out)
+    assert out["header_names"] == ["accept", "x-{loot:aws_access_key_id}"]
+    # One cut and dropped, one twin folded into its placeholder.
+    assert out["header_names_dropped"] == row["header_names_dropped"] + 2
+    assert loot.CUT_DROP == {"header_names[]": ("header_names", "header_names_dropped")}

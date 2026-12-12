@@ -5605,7 +5605,7 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
     gap, effect, _ = _row_with(_gap_rows(), "Secrets are scrubbed from")
-    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths only", gap
+    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths and header names only", gap
     for phrase in ("sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
                    "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place",
                    # The API mapper's two scrubbed fields and its cut flag.
@@ -5615,7 +5615,9 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
                    # A value replaced inside an escape or a pair leaves its segment as its placeholders alone.
                    "each segment of the template that holds a placeholder is written as its placeholders alone",
                    # That rewrite also hides a value another field showed at the first character.
-                   "a value another field showed at its first character is then hidden too, with the leading `/` kept"):
+                   "a value another field showed at its first character is then hidden too, with the leading `/` kept",
+                   # The browser candidate's header names, and a cut one dropped.
+                   "`header_names`", "dropped and counted in `header_names_dropped`"):
         assert phrase in effect, f"the scrub row does not say {phrase!r}"
     assert effect.endswith("The output of every other tool, and every other sqlmap and ffuf field, is not scrubbed"), effect[-200:]
     doc = (ROOT / "src" / "knight" / "loot.py").read_text().split('"""', 2)[1]
@@ -8605,3 +8607,22 @@ def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
                    "a socket the target's own Origin did not open in every round",
                    "seals one of the accounts the lab seeds"):
         assert phrase in web, phrase
+
+
+def test_limitations_says_a_browser_path_keeps_a_value_that_looks_like_a_word():
+    """The parser writes {} for a segment of a browser path that is a
+    value by its shape, and one row says what a shape cannot see. Failed before its row."""
+    from knight import parse
+
+    rows = [row for row in _gap_rows() if row[0] == "A browser candidate's path keeps a value that looks like a word"]
+    assert len(rows) == 1, rows
+    [(_gap, effect, closed)] = rows
+    for phrase in ("`api_map_v1` writes `{}`", "a number, a universally unique identifier (UUID), sixteen or more hexadecimal digits",
+                   "an at sign", "twenty or more characters holding a letter and a digit", "`parse.api_folded`",
+                   "such as a user name or a slug, is not seen", "The static mapper's paths are not folded"):
+        assert phrase in effect, phrase
+    assert "several values" in closed
+    # The facts the row names are the parser's own.
+    assert parse.api_folded("/api/users/42/alice") == "/api/users/{}/alice"
+    assert parse.api_folded("/api/x/a@b.test/" + "a1" * 10) == "/api/x/{}/{}"
+    assert parse.api_folded("/api/0123456789abcdef/550e8400-e29b-41d4-a716-446655440000") == "/api/{}/{}"

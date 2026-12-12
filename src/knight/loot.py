@@ -178,6 +178,10 @@ CUT_FLAG = {
     "redirect_location": "redirect_location_truncated",
     "path_template": "template_truncated",
 }
+# A list whose items are names a reader compares, each once and sorted: an item the scrub must cut at its cap is no
+# longer the name it was, so it is dropped and counted under the second key, and the list is sorted with each item once
+# again, since two names can scrub to one placeholder.
+CUT_DROP = {"header_names[]": ("header_names", "header_names_dropped")}
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
@@ -688,6 +692,24 @@ def _template_whole(text: str, best: Mapping[int, int], first: int, kept: str, r
     return "/".join("".join(WRITTEN.findall(part)) or part for part in hid.split("/"))
 
 
+def _mark_cut(row: dict[str, Any], field: str, cut: set[Any]) -> None:
+    """What the cap's cut of `field` in `row` leaves to mark, `cut` the slots it cut: the field's flag set when the row
+    holds one (CUT_FLAG), and for a list CUT_DROP names, the list without the items at the indexes in `cut`, each item
+    once and sorted, and the items it lost added to its count when the row holds one."""
+    if cut and CUT_FLAG.get(field) in row:
+        row[CUT_FLAG[field]] = True
+    if field not in CUT_DROP:
+        return
+    name, count = CUT_DROP[field]
+    items = row.get(name)
+    if not isinstance(items, list):
+        return
+    kept = sorted({item for i, item in enumerate(items) if i not in cut})
+    if type(row.get(count)) is int:
+        row[count] += len(items) - len(kept)
+    row[name] = kept
+
+
 class _Places:
     """scrub's places, which its `scope` names: the place of each row of the batch, the places each secret was found
     in, and for each place a scanner of the secrets found there. With no scope the whole batch is one place, and each
@@ -883,11 +905,13 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
             secrets_found = where.scanner(i, secrets_found)
             new = copy.deepcopy(row)
             for field in fields:
+                cut = set()
                 for container, slot, text in _texts(new, field):
                     grown = kind_only(field, text) if field in KIND_ONLY else every_handle(field, text)
                     container[slot] = _cap(fields[field], grown)
-                    if container[slot] != grown and CUT_FLAG.get(field) in new:
-                        new[CUT_FLAG[field]] = True
+                    if container[slot] != grown:
+                        cut.add(slot)
+                _mark_cut(new, field, cut)
             out.append(new)
         return out
 
