@@ -855,3 +855,121 @@ def test_the_program_listens_on_loopback_alone_and_holds_no_abstract_socket(upst
     assert out == b""
     har = json.loads(capture.read_text())
     assert har["log"]["entries"][0]["request"]["url"].endswith("/k5")
+
+
+# A read-only relay refuses, before it dials, any request
+# but a plain GET with no body, no Cookie, no Authorization, no upgrade and no marker bytes in its head, so a page that
+# beats the browser's own wall still sends nothing forged. Each case below failed before the mode was built.
+
+MARKER = "eyJhbGciOiJub25lIn0.knightfake"
+
+
+def read_only(relay_mod, upstream: Upstream, tmp_path: Path, markers: tuple[str, ...] = (MARKER,)) -> Proxy:
+    capture = tmp_path / "capture.har"
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, str(capture), listen_port=0,
+                            read_only=True, markers=markers)
+    relay.start()
+    return Proxy(relay, capture)
+
+
+def k6_cases(port: int) -> list[tuple[str, str, bytes]]:
+    host = f"{NAME}:{port}"
+    url = f"http://{host}"
+    return [
+        ("post", "method", f"POST {url}/api HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n".encode()),
+        ("delete", "method", f"DELETE {url}/api HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("get_with_a_body", "body", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nContent-Length: 2\r\n\r\n{{}}".encode()),
+        ("get_chunked", "body",
+         f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode()),
+        ("cookie", "cookie", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nCookie: session=1\r\n\r\n".encode()),
+        ("authorization", "authorization",
+         f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer x\r\n\r\n".encode()),
+        ("marker_in_the_url", "marker", f"GET {url}/avatar?token={MARKER} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()),
+        ("marker_in_a_header", "marker", f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nX-Token: {MARKER}\r\n\r\n".encode()),
+        ("marker_in_the_content_type", "marker",
+         f"GET {url}/ HTTP/1.1\r\nHost: {host}\r\nContent-Type: text/{MARKER}\r\n\r\n".encode()),
+        # Refused for its method first: the body's type, which the capture keeps, holds the marker too.
+        ("marker_in_the_type_of_a_body", "method", (f"POST {url}/api HTTP/1.1\r\nHost: {host}\r\n"
+                                                   f"Content-Type: text/{MARKER}\r\nContent-Length: 2\r\n\r\n{{}}").encode()),
+        ("websocket", "upgrade", (f"GET {url}/ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
+                                  "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                  "Sec-WebSocket-Version: 13\r\n\r\n").encode()),
+    ]
+
+
+@pytest.mark.parametrize("case", range(11), ids=[c[0] for c in k6_cases(1)])
+def test_a_read_only_relay_refuses_a_forged_or_writing_request_before_it_dials(relay_mod, upstream, tmp_path, case):
+    name, shape, data = k6_cases(upstream.port)[case]
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, data)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
+        "read_only_refused", "knight", shape, "browser"), name
+    assert har["log"]["_proxy"]["failed"] is None and har["log"]["_proxy"]["read_only"] is True
+    # The refusal is kept by its fixed words: the marker's bytes are nowhere in the capture.
+    assert MARKER not in proxy.capture.read_text()
+
+
+def test_a_read_only_relay_refuses_inside_a_tunnel_too(relay_mod, upstream, tmp_path):
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        s = tunnel(proxy, upstream)
+        s.sendall(f"GET /x HTTP/1.1\r\nHost: {NAME}:{upstream.port}\r\nCookie: a=b\r\n\r\n".encode())
+        answer = read_all(s)
+        s.close()
+    finally:
+        har = proxy.har()
+    assert status(answer) == 403
+    assert len(upstream.connections) == 0
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"], refusal["tunnel"]) == ("read_only_refused", "cookie", True)
+
+
+def test_a_plain_get_passes_a_read_only_relay_and_is_captured_as_before(relay_mod, tmp_path):
+    upstream = Upstream([reply(b"page"), reply(b"empty")])
+    try:
+        proxy = read_only(relay_mod, upstream, tmp_path)
+        try:
+            first = talk(proxy.port, get(proxy, upstream, "/app.js"))
+            # A Content-Length of zero carries no body, so it passes.
+            second = talk(proxy.port, get(proxy, upstream, "/style.css", extra=b"Content-Length: 0\r\n"))
+        finally:
+            har = proxy.har()
+    finally:
+        upstream.close()
+    assert status(first) == 200 and status(second) == 200
+    assert [head.split(b" ")[1] for head, _ in upstream.requests] == [b"/app.js", b"/style.css"]
+    assert refusals(har) == []
+    assert [e["request"]["url"].rsplit("/", 1)[1] for e in har["log"]["entries"]] == ["app.js", "style.css"]
+    assert har["log"]["_proxy"]["counts"]["requests_forwarded"] == 2
+
+
+def test_k6_without_read_only_the_relay_passes_what_part_b1_passed(relay_mod, upstream, tmp_path):
+    # The mode is off unless asked for: a POST with a cookie and a body reaches the target as part B1 built it.
+    proxy = start(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}"
+    data = f"POST http://{host}/api HTTP/1.1\r\nHost: {host}\r\nCookie: a=b\r\nContent-Length: 2\r\n\r\n{{}}".encode()
+    try:
+        answer = talk(proxy.port, data)
+    finally:
+        har = proxy.har()
+    assert status(answer) == 200
+    assert len(upstream.connections) == 1 and refusals(har) == []
+    assert har["log"]["_proxy"]["read_only"] is False
+
+
+def test_k6_the_marker_argument_is_taken_only_with_read_only_and_in_its_shape(relay_mod):
+    good = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http", "--capture", "/tmp/x.har"]
+    args = relay_mod.parse_args(good)
+    assert (args.read_only, args.marker) == (False, [])
+    args = relay_mod.parse_args([*good, "--read-only", "--marker", MARKER, "--marker", "knightfake.part2"])
+    assert (args.read_only, args.marker) == (True, [MARKER, "knightfake.part2"])
+    for extra in (["--marker", MARKER], ["--read-only", "--marker", "short"],
+                  ["--read-only", "--marker", "a b c d e f g"], ["--read-only", "--marker", "x" * 513]):
+        with pytest.raises(SystemExit):
+            relay_mod.parse_args([*good, *extra])

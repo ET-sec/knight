@@ -29,6 +29,16 @@ websocket on another method) is refused with upgrade_refused, a `CONNECT` inside
 first byte that cannot start an HTTP method (an upper case ASCII letter) with not_http outside a tunnel and
 tunnel_refused inside one. Nothing is dialled upstream before one whole request head has passed every check.
 
+With --read-only (the browser map's second wall), the relay refuses with 403 and read_only_refused,
+before it dials, every request but a plain GET: one whose method is not GET (shape method), that carries a body, by
+a Transfer-Encoding or a Content-Length above zero (body), a Cookie header (cookie), an Authorization header
+(authorization), an upgrade of any kind, websocket included (upgrade), or the bytes of a --marker anywhere in its
+request target or its header lines (marker). A --marker is the text of a fixed fake value the browser holds, or of
+one of its parts, 8 to 512 characters of letters, digits and . _ ~ -, and is taken only with --read-only. The match is
+on the literal bytes, so a page that encodes or splits the value gets it past this check, though what leaves is then
+not the value. In this mode a marker in a request target or a request's Content-Type is written as [marker] in the
+capture, so the capture holds no marker's bytes. Without --read-only the relay passes what it passed before.
+
 The capture is an HTTP Archive (HAR) 1.2 file written at the stop to --capture, mode 0600, never through a symbolic
 link. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
 length of the bytes of the body the proxy passed on, and each head as the digest of its header lines as written,
@@ -73,6 +83,8 @@ LENGTH_VALUE = re.compile(rb" ?[0-9]+")
 CHUNK_LINE = re.compile(rb"(?:\r\n)?[0-9A-Fa-f]+\r\n")
 HEAD_END = re.compile(rb"\n\r?\n")
 DROPPED = frozenset({b"proxy-connection", b"proxy-authorization"})
+MARKER_RE = re.compile(r"[A-Za-z0-9._~-]{8,512}")
+MARKER_SHOWN = "[marker]"
 COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
           "tunnels", "tunnels_refused", "socket_channels")
 
@@ -302,6 +314,20 @@ def header_lines(head: bytes) -> str:
     return hashlib.sha256(head[head.index(b"\r\n") + 2:]).hexdigest()
 
 
+def upgrade_asked(request: h11.Request) -> bool:
+    """Whether the request asks for an upgrade: an Upgrade header, an upgrade token in Connection, or HTTP2-Settings."""
+    tokens = {token.strip().lower() for name, value in request.headers if name == b"connection"
+              for token in value.split(b",")}
+    return any(name in (b"upgrade", b"http2-settings") for name, _ in request.headers) or b"upgrade" in tokens
+
+
+def shown(text: str, markers: tuple[bytes, ...]) -> str:
+    """`text` with each marker's characters written as [marker], so the capture keeps no marker."""
+    for marker in markers:
+        text = text.replace(marker.decode("ascii"), MARKER_SHOWN)
+    return text
+
+
 def written(conn: h11.Connection, event: h11.Event) -> bytes:
     """The bytes h11 frames for an event; only a ConnectionClosed, which is never sent here, frames none."""
     return conn.send(event) or b""
@@ -461,6 +487,7 @@ class Session:
             self.open_tunnel(request)
             return True
         path = self.path(request)
+        self.read_only(request)
         self.upgrade(request)
         exchange = self.exchange
         assert exchange is not None
@@ -619,15 +646,42 @@ class Session:
         return path
 
     def upgrade(self, request: h11.Request) -> bool:
-        upgrades = [value for name, value in request.headers if name == b"upgrade"]
-        tokens = {token.strip().lower() for name, value in request.headers if name == b"connection"
-                  for token in value.split(b",")}
-        asked = bool(upgrades) or b"upgrade" in tokens or any(name == b"http2-settings" for name, _ in request.headers)
-        if not asked:
+        if not upgrade_asked(request):
             return False
+        upgrades = [value for name, value in request.headers if name == b"upgrade"]
         if request.method == b"GET" and len(upgrades) == 1 and upgrades[0].strip().lower() == b"websocket":
             return True
         raise Refused("upgrade_refused", "knight", "upgrade", "browser", 403)
+
+    def read_only(self, request: h11.Request) -> None:
+        """--read-only's check, before anything is dialled: a request that is not a plain GET is refused with 403 and
+        read_only_refused, its shape naming the first rule it broke. A marker in the request target or its type is
+        written as [marker] in the capture first, whichever rule refuses the request."""
+        relay = self.relay
+        if not relay.read_only:
+            return
+        if self.exchange is not None:
+            self.exchange.url = shown(request.target.decode("latin-1"), relay.markers)[:URL_MAX]
+            kind = next((value for name, value in request.headers if name == b"content-type"), b"")
+            self.exchange.request_mime = shown(kind.decode("latin-1"), relay.markers)[:MIME_MAX]
+        names = [name for name, _ in request.headers]
+        lengths = [value for name, value in request.headers if name == b"content-length"]
+        head = [request.target, *(name + b":" + value for name, value in request.headers.raw_items())]
+        shape = None
+        if request.method != b"GET":
+            shape = "method"
+        elif upgrade_asked(request):
+            shape = "upgrade"
+        elif b"transfer-encoding" in names or any(int(value.strip() or b"0") > 0 for value in lengths):
+            shape = "body"
+        elif b"cookie" in names:
+            shape = "cookie"
+        elif b"authorization" in names:
+            shape = "authorization"
+        elif any(marker in part for marker in relay.markers for part in head):
+            shape = "marker"
+        if shape is not None:
+            raise Refused("read_only_refused", "knight", shape, "browser", 403)
 
     def open_tunnel(self, request: h11.Request) -> None:
         if request.target.lower() != self.relay.origin.authority.encode() or not self.host_ok(request):
@@ -700,8 +754,14 @@ class Session:
 class Relay:
     """The listener, its sessions and the capture they share."""
 
-    def __init__(self, origin: Origin, address: str, capture: str, listen_port: int = DEFAULT_LISTEN_PORT) -> None:
+    def __init__(self, origin: Origin, address: str, capture: str, listen_port: int = DEFAULT_LISTEN_PORT,
+                 read_only: bool = False, markers: Iterable[str] = ()) -> None:
         self.origin = origin
+        self.read_only = read_only
+        texts = tuple(markers)
+        if any(not MARKER_RE.fullmatch(text) for text in texts) or (texts and not read_only):
+            raise ValueError("a marker is 8 to 512 of letters, digits and . _ ~ -, and is taken only with read_only")
+        self.markers = tuple(text.encode("ascii") for text in texts)
         ip = ipaddress.ip_address(address)
         self.address = str(ip)
         self.family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
@@ -838,7 +898,8 @@ class Relay:
             return {"log": {
                 "version": "1.2", "creator": dict(CREATOR), "pages": [], "entries": list(self.entries),
                 "_proxy": {"origin": self.origin.url, "address": self.address, "started": self.started,
-                           "ended": now(), "failed": self.failed, "counts": dict(self.counts),
+                           "ended": now(), "failed": self.failed, "read_only": self.read_only,
+                           "markers": len(self.markers), "counts": dict(self.counts),
                            "refusals": list(self.refusals)}}}
 
     def write(self) -> None:
@@ -880,6 +941,12 @@ def capture_arg(value: str) -> str:
     return value
 
 
+def marker_arg(value: str) -> str:
+    if not MARKER_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("8 to 512 of letters, digits and . _ ~ -")
+    return value
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="relay.py", allow_abbrev=False,
                                      description="Knight's recording proxy for one browse call.")
@@ -889,12 +956,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--scheme", required=True, choices=["http"])
     parser.add_argument("--capture", required=True, type=capture_arg)
     parser.add_argument("--listen-port", type=port_arg(0), default=DEFAULT_LISTEN_PORT)
-    return parser.parse_args(argv)
+    parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--marker", action="append", type=marker_arg)
+    args = parser.parse_args(argv)
+    # No list as the default: argparse would append to that one list on every parse.
+    args.marker = args.marker or []
+    if args.marker and not args.read_only:
+        parser.error("--marker is taken only with --read-only")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.capture, args.listen_port)
+    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.capture, args.listen_port,
+                  read_only=args.read_only, markers=args.marker)
     done = threading.Event()
 
     def stop(signum: int, frame: object) -> None:
