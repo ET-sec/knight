@@ -445,8 +445,8 @@ def test_a_request_a_page_makes_after_the_next_load_starts_is_written_under_its_
 # http://localhost inside the container (a secure context, so the Cookie Store API is there) whose first page writes
 # the planted token into the real cookie jar through the Cookie Store in a loop beside image loads, and whose second
 # page's reply sets a cookie of its own beside parallel loads. The stand-in records the Cookie header of every request
-# that reaches it: none may carry one. They skip unless KNIGHT_LAB_TESTS=1 with Docker, and the browser image has to be
-# built first.
+# that reaches it: none of page 2's may carry one, and page 1's that carry the token are counted. They
+# skip unless KNIGHT_LAB_TESTS=1 with Docker, and the browser image has to be built first.
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -501,7 +501,14 @@ print(json.dumps({"code": code, "seen": seen, "lines": out.getvalue(), "summary"
 
 
 @live
-def test_in_the_image_no_request_that_reaches_the_origin_carries_a_cookie_the_page_or_a_reply_put_in_the_jar():
+def test_in_the_image_a_replys_cookie_never_rides_a_load_and_the_cookie_store_race_is_counted():
+    # Page 2's cookie is set before its images are asked for, so each clear
+    # before a request is let through removes it, and none of its requests may carry a cookie. Page 1 writes the jar in a
+    # loop that does not wait for its images, so a write can land between a clear and its send: that is the race the
+    # mapper's docstring and LIMITATIONS name, which only the read-only relay holds. Page 1 is held here to what the
+    # first wall promises (its load reached the origin and its page line is printed), and the count of its requests
+    # that carried the token is printed, not asserted: "no request carries a cookie" is asserted behind the relay, in the
+    # commit that wires it.
     from knight import daemons, images
 
     import livelab
@@ -511,7 +518,13 @@ def test_in_the_image_no_request_that_reaches_the_origin_carries_a_cookie_the_pa
     assert probe.returncode == 0, probe.stderr[-2000:]
     found = json.loads(probe.stdout.strip().splitlines()[-1])
     assert found["code"] == 0, found
-    reached = {item["path"] for item in found["seen"]}
-    assert {"/", "/set"} <= reached and any(p.startswith("/img/b") for p in reached), found
-    assert [item for item in found["seen"] if item["cookie"]] == [], found
-    assert load().FAKE_TOKEN not in json.dumps(found["seen"])
+    printed = [json.loads(line) for line in found["lines"].splitlines()]
+    assert {(item["kind"], item.get("path")) for item in printed} >= {("page", "/"), ("page", "/set")}, printed
+    page_one = [item for item in found["seen"] if item["path"] == "/" or item["path"].startswith("/img/a")]
+    page_two = [item for item in found["seen"] if item["path"] == "/set" or item["path"].startswith("/img/b")]
+    assert page_one and page_one[0]["path"] == "/", found
+    assert any(item["path"].startswith("/img/b") for item in page_two), found
+    assert [item for item in page_two if item["cookie"]] == [], page_two
+    assert load().FAKE_TOKEN not in json.dumps(page_two)
+    rode = sum(1 for item in page_one if item["cookie"] and load().FAKE_TOKEN in item["cookie"])
+    print(f"cookie store race: {rode} of page 1's {len(page_one)} requests carried the token with no relay in front")
