@@ -8650,23 +8650,31 @@ def _api_map_row(gap: str) -> tuple[str, str]:
     return effect, closed
 
 
-def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relay_is_wired():
+def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_image_is_installed():
     from knight import run
 
-    effect, closed = _api_map_row("The browser API mapper refuses every call until the relay is wired")
-    for phrase in ("`api-map/browser`", "`run.API_MAP_NO_RELAY`", "before the gate", "nothing of the call is started",
-                   "`proxy/relay.py --read-only`", "`proposed`",
-                   # 17B's relay wiring, W3a: the refusals before the page list, in their order.
+    effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
+    for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`proxy/relay.py --read-only`",
+                   "`proposed`",
+                   # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
-                   "a host without the relay's image, which none has yet (`run.RELAY_NOT_INSTALLED`)"):
+                   "a host without the relay's image, which none has yet (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
+                   # The name the relay cannot serve, and the hold's own words.
+                   "a target the relay cannot name (`run.RELAY_NAME_REFUSED`)",
+                   "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it"):
         assert phrase in effect, phrase
-    assert effect.index("`run.RELAY_HTTPS`") < effect.index("`run.RELAY_KNIGHT_NET_UNMEASURED`") < effect.index("`run.RELAY_NOT_INSTALLED`") < effect.index("`run.API_MAP_NO_RELAY`")
-    assert "the mapper's live test" in closed and "read-only mode" in closed
-    # The facts the row names are the run loop's own refusals.
-    assert "the relay is not yet wired into a call" in run.API_MAP_NO_RELAY
+    assert (effect.index("`run.RELAY_HTTPS`") < effect.index("`run.RELAY_NAME_REFUSED`") < effect.index("`run.RELAY_KNIGHT_NET_UNMEASURED`")
+            < effect.index("`run.RELAY_NOT_INSTALLED`"))
+    # What closes the row is what is not built yet: the relay's image, its frames and the live test.
+    assert "the mapper's live test" in closed and "knight tools install" in closed and "W1a" in closed and "W1b" in closed
+    assert "with the mapper's markers in front of the browser" not in closed
+    # The facts the row names are the run loop's own refusals, and the relay wired: no word of a refusal for that.
+    assert not hasattr(run, "API_MAP_NO_RELAY")
     assert "ends no TLS" in run.RELAY_HTTPS and "not yet measured" in run.RELAY_KNIGHT_NET_UNMEASURED
-    assert "not installed" in run.RELAY_NOT_INSTALLED
-    for said in (run.API_MAP_NO_RELAY, run.RELAY_HTTPS, run.RELAY_KNIGHT_NET_UNMEASURED, run.RELAY_NOT_INSTALLED):
+    assert "not installed" in run.RELAY_NOT_INSTALLED and "IPv6 address" in run.RELAY_NAME_REFUSED
+    # The hold's words name what it is measured on, for a Mac's rootless daemon and a remapping one alike.
+    assert "rootful daemon with no user namespace remap" in run.RELAY_KNIGHT_NET_UNMEASURED
+    for said in (run.RELAY_HTTPS, run.RELAY_NAME_REFUSED, run.RELAY_KNIGHT_NET_UNMEASURED, run.RELAY_NOT_INSTALLED):
         assert said.endswith("nothing of this call was started"), said
 
 
@@ -8726,7 +8734,15 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
     assert "being built" not in section
     for phrase in ("[profiles/web/api-map.browser.yaml](../../profiles/web/api-map.browser.yaml)", "gate class `scan`",
                    "[browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
-                   "`run.API_MAP_NO_RELAY`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
+                   "`run.RELAY_NOT_INSTALLED`", "`run.RELAY_INCOMPLETE`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
                    "`alg` `none`", "No cookie is put in the browser's cookie jar", "a page load of an API path",
-                   "no image build and no live run"):
+                   "no image build and no live run",
+                   # Wall 3 as built, the list built before the gate, the name refusal, the hold's own words, and the mode
+                   # the launch leaves to the relay.
+                   "sealed as evidence and never parsed", "Walls 2 and 3 wait for the relay's image and its frames",
+                   "The list is built before the gate", "`run.RELAY_NAME_REFUSED`",
+                   "a knight-net daemon that does not say it runs rootful with no user namespace remap",
+                   "its default once W1b lands, the launch naming no mode"):
         assert phrase in section, phrase
+    for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`"):
+        assert stale not in section, stale

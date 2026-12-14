@@ -457,10 +457,16 @@ def test_identity_asks_its_own_daemon_and_reads_its_id_and_runtime(real_identity
     monkeypatch.setattr(subprocess, "Popen", info)
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     box = container.Docker(daemons.lanes())
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False, "version": "28.5.1", "runtimes": {}, "desktop": False}
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False, "userns": False, "version": "28.5.1", "runtimes": {}, "desktop": False}
     assert info.calls == [(dockerinfo.ARGV, daemons.lanes().env())]
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS)))
     assert box.identity()["rootless"] is True
+    # 17B's relay wiring, W3b: the daemon's own word on a user namespace remap, which
+    # run.relay_held reads; a reply with no list of options, or an empty one, says nothing, which it holds.
+    for said, userns in ((dockerinfo.reply(options=[*dockerinfo.ROOTFUL, "name=userns"]), True), (dockerinfo.reply(options=[]), None),
+                         (dockerinfo.reply(SecurityOptions=None), None)):
+        monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(said))
+        assert box.identity()["userns"] is userns, said
 
 
 @pytest.mark.parametrize("engine_id", ["", "a" * 129, "../../etc/passwd", "id\x1b[31mred", "two words", "id\nsecond line", 42, None, ["x"]])
@@ -526,7 +532,7 @@ def test_both_backends_describe_their_daemon_in_one_shape(backend, real_identity
     # desktop the one the run loop reads for knight-net.
     box, _, _ = backend
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon", Runtimes={"runc": {"path": "runc"}})))
-    want = {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1", "runtimes": {"runc": {"path": "runc", "args": []}}, "desktop": False}
+    want = {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "userns": False, "version": "28.5.1", "runtimes": {"runc": {"path": "runc", "args": []}}, "desktop": False}
     assert box.identity() == want
 
 
@@ -1168,7 +1174,7 @@ def test_both_backends_report_runtimes_in_identity(backend, real_identity, monke
     reports(box, monkeypatch, REPORTED)
     if not isinstance(box, fakebackend.FakeBackend):
         monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon", Runtimes=REPORTED)))
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1", "runtimes": KEPT, "desktop": False}
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "userns": False, "version": "28.5.1", "runtimes": KEPT, "desktop": False}
     # The fake's own daemon registers runc alone, as a host with no gVisor does.
     assert fakebackend.FakeBackend().identity()["runtimes"] == {"runc": {"path": "runc", "args": []}}
 

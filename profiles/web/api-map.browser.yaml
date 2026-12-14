@@ -26,10 +26,13 @@
 #
 # It runs only behind the recording relay's read-only mode, which refuses a
 # credential, a body or any method but GET before it dials (proxy/relay.py,
-# its markers from apimap.markers). The relay is not yet wired into a call, so
-# the run loop refuses every call to this profile before the gate: https
-# (run.RELAY_HTTPS), a Mac's knight-net (run.RELAY_KNIGHT_NET_UNMEASURED),
-# no relay image (run.RELAY_NOT_INSTALLED), then run.API_MAP_NO_RELAY.
+# given run.API_MAP_MARKERS, held equal to apimap.markers). The run loop
+# refuses a call before the gate for https (run.RELAY_HTTPS), a target the
+# relay cannot name (run.RELAY_NAME_REFUSED), a Mac's knight-net
+# (run.RELAY_KNIGHT_NET_UNMEASURED) and no relay image (run.RELAY_NOT_INSTALLED),
+# holds one past the gate on a knight-net daemon that does not say it runs
+# rootful with no user namespace remap (run.relay_held), and runs every
+# other behind its relay.
 id: api-map.browser
 tool: api-map
 lane: web

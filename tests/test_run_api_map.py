@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,9 +18,12 @@ import pytest
 import conftest
 import fakebackend
 import sealed
-from knight import binding, keystore, parse, parsers, profile, records, run, tools
+from knight import audit, binding, guard, keystore, parse, parsers, profile, records, relaycall, run, tools
 from opabin import needs_opa
+from test_parse_api_map import browser_page, browser_request, browser_summary
+from test_parse_api_map import output as map_output
 from test_run import SCAN, docker, home, net_scope, verified  # noqa: F401 (fixtures)
+from test_run_egress import allow
 
 ENGAGEMENT = "lab-001"
 TARGET = "juice-shop.lab.test"
@@ -400,8 +404,8 @@ def test_the_run_loop_scrubs_an_api_map_output_by_script(home, verified, monkeyp
 
 
 # api-map's browser profile, built from browser/, the one extra folder
-# an in_house tool may name; its page list from the same vouched crawls; and its every call refused until the relay is
-# wired into one. Each test failed before 6d: no browser profile, no page list.
+# an in_house tool may name; and its page list from the same vouched crawls. Its calls were refused until the relay was
+# wired into them, which W3b of 17B's relay wiring did (below). Each test failed before 6d: no browser profile, no page list.
 
 BROWSER = dict(MAP, run_id="m2", profile="browser")
 
@@ -474,14 +478,11 @@ def test_a_browser_map_call_is_refused_before_the_gate_while_the_relays_image_is
     assert "api_map_pages" not in result.call and docker.calls == []
 
 
-def test_a_browser_map_call_with_its_relay_installed_is_refused_after_its_page_list_until_the_relay_is_wired(home, verified, installed, monkeypatch):
-    """Until W3b wires the relay into the call, a call that passes the first three refusals is refused once its page
-    list is built, as every browser map was before W3a."""
+def test_a_browser_map_call_with_its_relay_installed_is_no_longer_refused_once_its_page_list_is_built(home, verified, installed):
+    """A call past the first three refusals builds its page list and runs its dry run, refused no more."""
     crawl([page("/"), page("/shop")])
-    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
-    assert result.status == "refused" and result.reasons == [run.API_MAP_NO_RELAY], result.reasons
-    assert result.failure_class == run.failure.POLICY
+    assert result.status == "dry_run", result.reasons
     # The harness built its own list first, and a caller's was dropped.
     assert result.call["api_map_pages"] == ["/", "/shop"]
 
@@ -501,8 +502,10 @@ def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(hom
     assert asked == [] and "api_map_pages" not in alone.call
     reader = run.replay_reader([dict(BROWSER)], ENGAGEMENT)
     assert reader is not None and reader.unlocked and len(asked) == 1
+    # With the reader, the call builds its page list from the sealed crawls and goes on to the gate (W3b).
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: run.gate.Decision(False, ["stub gate says no"]))
     given = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
-    assert given.reasons == [run.API_MAP_NO_RELAY] and len(asked) == 1
+    assert given.reasons == ["stub gate says no"] and given.call["api_map_pages"] and len(asked) == 1
 
 
 # W3a of 17B's relay wiring: a browser map
@@ -518,7 +521,7 @@ def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docke
     assert (https.reasons, https.failure_class) == ([run.RELAY_HTTPS], run.failure.POLICY)
     held = run.execute(dict(BROWSER), scope, public, dry_run=True)
     assert (held.reasons, held.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
-    # Off a Mac the daemon's own word decides, once it is asked after the gate; until W3b the image's refusal comes next.
+    # Off a Mac the daemon's own word decides, once it is asked after the gate (relay_held); the image's refusal is next.
     monkeypatch.setattr(run, "on_macos", lambda: False)
     assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
     monkeypatch.setattr(run, "relay_installed", lambda: True)
@@ -564,3 +567,190 @@ def test_a_real_run_with_no_reader_meets_the_relays_refusal_before_the_reader_ch
     entry = [e["data"] for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("profile") == "browser"][-1]
     assert entry["failure_class"] == run.failure.POLICY and run.failure.counted(entry)
     assert not hasattr(run, "on_mac")
+
+
+# W3b of 17B's relay wiring: the browser map behind its relay. Once a call is past
+# its refusals, the run loop hands the backend a relay for the call's one address, port and name with the browser's
+# fixed markers, puts the page list on the browser's command line, seals what the relay captured, keeps the relay's
+# report in the run record and the call entry, and fails a call whose relay did not say it was done whole. Off macOS,
+# a knight-net daemon is held on its own word. Each failed before W3b: every browser map past its refusals was refused
+# once its page list was built (API_MAP_NO_RELAY).
+
+RELAY_IMAGE = "knight-proxy:test"
+CAPTURE = b'{"log":{"entries":[]}}'
+RELAY_REPORT = relaycall.Report(refused={"read_only_refused:cookie": 2, "authority_refused": 1}, complete=True,
+                                unstopped=False, counts=dict.fromkeys(relaycall.COUNTS, 1), capture=CAPTURE)
+MAPPED = map_output(browser_page("/p0"), browser_request(page="/p0"), browser_summary(pages=1, opened=1, answered=1))
+
+
+def behind_relay(verified, monkeypatch, report=RELAY_REPORT, **fake_set):
+    """A browser map call past its refusals, behind the fake backend, whose relay says `report` at its close; `fake_set`
+    sets attributes of the fake (its daemon, rootless, userns). Returns the fake and the command's reader."""
+    crawl([page("/p0"), page("/p1")])
+    monkeypatch.setattr(run, "relay_installed", lambda: True)
+    monkeypatch.setattr(run, "relay_image", lambda box, engagement: RELAY_IMAGE)
+    allow(monkeypatch)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: "172.18.0.2"}))
+    # The guard let connections out in both families and dropped one, which is no connection.
+    fake.relay_guard = guard.Counts(v4=3, v6=2, dropped4=1, dropped6=0, cb4=0, cb6=0)
+    for key, value in fake_set.items():
+        setattr(fake, key, value)
+    fake.answers["api-map.browser"] = lambda r: MAPPED
+    fake.relay_report = report
+    return fake, run.replay_reader([dict(BROWSER)], ENGAGEMENT)
+
+
+def call_entry() -> dict:
+    return [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == BROWSER["run_id"]][-1]
+
+
+def test_a_browser_map_runs_behind_its_relay_and_its_record_keeps_what_the_relay_said(home, verified, monkeypatch):
+    fake, reader = behind_relay(verified, monkeypatch)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "done", result.reasons
+    [ran] = [r for r in fake.runs if r.profile_id == "api-map.browser"]
+    # The relay dials the call's one address and port for its one name, with the browser's own fixed markers.
+    assert ran.relay_spec == relaycall.Spec("172.18.0.2", 3000, TARGET, run.API_MAP_MARKERS) and ran.relay_image == RELAY_IMAGE
+    # The page list the harness built rides on the browser's command line as one JSON array.
+    assert ran.argv[ran.argv.index("--pages") + 1] == json.dumps(result.call["api_map_pages"], separators=(",", ":"))
+    said = call_entry()["relay"]
+    assert said == {"read_only": True, "markers": 4, "refused": {"read_only_refused:cookie": 2, "authority_refused": 1},
+                    "counts": dict.fromkeys(relaycall.COUNTS, 1), "error": None, "complete": True, "garbled": False,
+                    "unstopped": False, "capture_sha256": hashlib.sha256(CAPTURE).hexdigest(), "guard": {"connections": 5}}
+    # The capture is sealed as the call's evidence, never parsed, and the run record keeps the same report.
+    assert sealed.evidence_bytes(ENGAGEMENT, said["capture_sha256"]) == CAPTURE
+    assert result.record is not None and reader.read_record(call_entry())["relay"] == said
+    # The map itself is kept: the endpoint a relay not done whole never keeps, below.
+    assert reader.read_record(call_entry()).get("api_endpoints")
+
+
+@pytest.mark.parametrize("report", [
+    replace(RELAY_REPORT, complete=False, counts={}),
+    replace(RELAY_REPORT, complete=False, garbled=True, capture=b""),
+    replace(RELAY_REPORT, complete=False, error="call_failed", counts={}),
+], ids=["no-done", "garbled", "error"])
+def test_a_browser_map_whose_relay_did_not_say_it_was_done_whole_fails_and_keeps_no_endpoint(home, verified, monkeypatch, report):
+    """A capture the relay did not close whole cannot say what the browser sent: the map fails, whatever it printed. A
+    garbled report's refusals and counts are not believed, and an empty capture names no hash."""
+    _, reader = behind_relay(verified, monkeypatch, report=report)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "failed" and result.reasons == [run.RELAY_INCOMPLETE], result.reasons
+    said = call_entry()["relay"]
+    assert said["complete"] is False and not reader.read_record(call_entry()).get("api_endpoints")
+    assert (said["refused"], said["counts"]) == ((None, None) if report.garbled else (dict(report.refused), dict(report.counts)))
+    assert said["error"] == report.error and (said["capture_sha256"] is None) is (not report.capture)
+
+
+@pytest.mark.parametrize("left", [None, "docker kill exited with 1, and docker ps still lists it"])
+def test_a_browser_map_whose_relay_did_not_start_is_refused_with_nothing_sent(home, verified, monkeypatch, left):
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.relay_fails, fake.relay_left = "the relay for juice-shop.lab.test did not say it was ready within 15 seconds and was killed", left
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "refused" and result.reasons[0].startswith("the call's recording relay did not start, so no tool ran")
+    assert result.failure_class == run.failure.INFRA_TRANSIENT and not [r for r in fake.runs if r.profile_id == "api-map.browser" and r.tool_box is not None]
+    assert bool(call_entry().get("unstopped")) is (left is not None)
+
+
+@pytest.mark.parametrize("rootless, userns", [(True, False), (False, True), (None, False), (False, None)])
+def test_off_a_mac_a_knight_net_daemon_that_is_not_rootful_holds_a_browser_map_before_any_guard(home, verified, monkeypatch, rootless, userns):
+    """The half off macOS: the daemon's own word, read where the gVisor check reads it, after the
+    gate and before any holder, guard or claim; a userns-remapped daemon is held too (its notes), and so is one that
+    says nothing of a remap, as Docker's reply with no options says it. The hold counts as a
+    policy refusal, as the Mac's does before the gate (the safe side)."""
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    fake, reader = behind_relay(verified, monkeypatch, rootless=rootless, userns=userns,
+                                daemon=run.daemons.Daemon(run.daemons.KNIGHT_NET, conftest.TEST_DAEMON.host))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.reasons, result.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
+    assert run.failure.counted(call_entry()) and not fake.runs and not fake.events
+
+
+def test_past_the_gate_a_relay_image_not_installed_is_refused_in_the_relays_words_and_counts_as_policy(home, verified, monkeypatch):
+    """An earlier decision's L3, past the gate: until W1a's lookup, relay_image refuses as the relay's image not installed,
+    in the words and the class the refusal before the gate has, never as a tool not installed (operator, not counted)."""
+    real = run.relay_image
+    fake, reader = behind_relay(verified, monkeypatch)
+    monkeypatch.setattr(run, "relay_image", real)
+    asked, ask = [], run.gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(a) or ask(*a, **k))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [run.RELAY_NOT_INSTALLED], run.failure.POLICY)
+    # Past the gate: it was asked before the image's refusal.
+    assert asked and run.failure.counted(call_entry()) and not [r for r in fake.runs if r.profile_id == "api-map.browser"]
+
+
+def test_relay_held_reads_the_daemons_own_word_and_holds_knight_net_alone():
+    browser = profile.load("web", "api-map", catalog_profile="browser")
+    static = profile.load("web", "api-map", catalog_profile="static")
+    net = {"name": run.daemons.KNIGHT_NET, "host": "unix:///knight-net.sock", "rootless": False, "userns": False}
+    assert run.relay_held(browser, net) is None and run.relay_held(static, {**net, "rootless": True}) is None
+    for word in ({"rootless": True}, {"userns": True}, {"rootless": None}, {"userns": None}):
+        assert run.relay_held(browser, {**net, **word}) == run.RELAY_KNIGHT_NET_UNMEASURED, word
+    assert run.relay_held(browser, {**net, "name": "lanes", "host": "unix:///var/run/docker.sock", "rootless": True}) is None
+
+
+def test_the_harness_markers_are_the_browser_mappers_own():
+    """The relay refuses on sight what the browser plants: the markers the harness hands it are apimap.markers()."""
+    from test_api_map_browser import load
+    assert run.API_MAP_MARKERS == load().markers() and len(run.API_MAP_MARKERS) == 4
+
+
+def test_a_relay_calls_guard_count_that_was_not_read_is_recorded_as_unread_never_as_zero(home, verified, monkeypatch):
+    """The guard's count is the backend's reading or why there is none, and fails nothing yet. Why
+    can be a line of the daemon's own (guard.counts' error), so the sealed run record keeps it and the call entry in the
+    audit chain says only that the count was unread."""
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.relay_guard = "guard counts unread: docker exec exited with 1"
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "done", result.reasons
+    assert call_entry()["relay"]["guard"] == {"unread": True}
+    assert reader.read_record(call_entry())["relay"]["guard"] == {"unread": "guard counts unread: docker exec exited with 1"}
+
+
+def test_a_browser_map_whose_tool_ran_out_of_time_keeps_what_its_relay_said(home, verified, monkeypatch):
+    """The relay's report is kept on every way out from the run, a tool killed at its timeout
+    (a RunError) too, as a proxied call keeps its proxy's: its capture sealed, its guard's count read."""
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.hang = lambda r: not r.resolving
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "failed" and "did not finish in" in result.reasons[0], result.reasons
+    said = call_entry()["relay"]
+    assert said["capture_sha256"] == hashlib.sha256(CAPTURE).hexdigest() and said["guard"] == {"connections": 5}
+    assert sealed.evidence_bytes(ENGAGEMENT, said["capture_sha256"]) == CAPTURE and reader.read_record(call_entry())["relay"] == said
+
+
+def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
+    """The relay serves the name the gate approved as the browser sends it in a Host header."""
+    launch = run.relay_for(RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")
+    assert launch == relaycall.Launch(relaycall.Spec("172.18.0.2", 3000, "juice-shop.lab.test", run.API_MAP_MARKERS), RELAY_IMAGE)
+
+
+def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_gate(home, net_scope, docker, monkeypatch):
+    """The relay serves one origin by a name its NAME rule takes, which
+    an IPv6 address or a name with another character is not. Such a call is refused before the gate, as policy, in
+    fixed words, where it met the relay's refusal at its start, after the gate, as a transient one."""
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    browser = profile.load("web", "api-map", catalog_profile="browser")
+    for target in ("2001:db8::7", "juice_shop.lab.test", "juice shop.lab.test"):
+        assert run.relay_refusal(browser, {"scheme": "http"}, "web", {}, target) == (run.RELAY_NAME_REFUSED, run.failure.POLICY), target
+        # https comes first, since the relay ends no TLS for any name.
+        assert run.relay_refusal(browser, {"scheme": "https"}, "web", {}, target)[0] == run.RELAY_HTTPS, target
+    for named in ("Juice-Shop.Lab.Test.", "172.18.0.2"):
+        assert run.relay_refusal(browser, {"scheme": "http"}, "web", {}, named) == (run.RELAY_NOT_INSTALLED, run.failure.POLICY), named
+    scope, public = net_scope
+    result = run.execute(dict(BROWSER, target="juice_shop.lab.test"), scope, public, dry_run=True)
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [run.RELAY_NAME_REFUSED], run.failure.POLICY)
+    assert docker.calls == []
+
+
+def test_a_browser_map_held_once_its_guard_is_up_is_handed_back_before_its_relay_starts(home, verified, monkeypatch):
+    """The caller's hold (knightd's pause) is asked at every check up to a browser map's commit, as for any call, so a
+    hold that lands once the tool's guard is up hands the call back with no relay started and no tool run. Failed
+    before its fix: _execute kept relay_held's answer under the hold's own name, so no hold was asked past the
+    daemon's identity, for any call (W3b's named set, the holds of tests/test_run.py)."""
+    fake, reader = behind_relay(verified, monkeypatch)
+    armed = []
+    fake.on_guard_start = lambda r: None if r.resolving else armed.append(r.name)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader, held=lambda: bool(armed))
+    assert result.held_back and result.reasons == [run.HELD_BEFORE_COMMIT], result.reasons
+    assert armed and fake.tools == [] and not [e for e in fake.events if len(e) > 1 and str(e[1]).endswith("-relay")]

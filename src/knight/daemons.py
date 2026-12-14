@@ -338,6 +338,17 @@ def rootless_from_info(info: object) -> bool:
     return isinstance(options, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in options)
 
 
+def userns_from_info(info: object) -> bool | None:
+    """Whether a `docker info --format {{json .}}` reply says its daemon remaps containers into a user namespace
+    (userns-remap): Docker's own `name=userns` entry, read as rootless_from_info reads `name=rootless`, the daemon's own
+    word. None when the reply holds no list of security options to read, or an empty one, which says nothing either,
+    so a caller that needs a no reads it as unsaid (run.relay_held)."""
+    options = info.get("SecurityOptions") if isinstance(info, dict) else None
+    if not isinstance(options, list) or not options:
+        return None
+    return any(isinstance(o, str) and "name=userns" in o.split(",") for o in options)
+
+
 def runtimes_from_info(info: object) -> dict[str, dict[str, Any]]:
     """The runtimes a `docker info --format {{json .}}` reply registers: each name with its path and arguments.
 

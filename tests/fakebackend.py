@@ -595,6 +595,10 @@ class FakeBackend:
         self.relay_fails: str | None = None
         self.relay_left: str | None = None
         self.drop_fails: str | None = None
+        # What the fake daemon says of a user namespace remap (identity), and the connections a relay call's guard let
+        # out as the backend reads them before its drop and removal (guard.Counts), or why they were not read.
+        self.userns: bool | None = False
+        self.relay_guard: guard.Counts | str = guard.Counts(v4=3, v6=0, dropped4=0, dropped6=0, cb4=0, cb6=0)
         # Why the removal of a tool's container was not confirmed, as Docker._discard says it (see the docstring above).
         self.discard_fails: str | None = None
         self.runs: list[Run] = []
@@ -665,7 +669,7 @@ class FakeBackend:
         if self.down is not None:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
         return {
-            "name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "version": self.version,
+            "name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "userns": self.userns, "version": self.version,
             "runtimes": daemons.runtimes_from_info({"Runtimes": self.runtimes}), "desktop": self.desktop,
         }
 
@@ -773,7 +777,7 @@ class FakeBackend:
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         broker_up, report, holder_left = False, None, None
         proxy_up, proxy_report = False, None
-        relay_up, relay_tried, relay_report = False, False, None
+        relay_up, relay_tried, relay_report, relay_guard = False, False, None, None
         try:
             why = ask(True)
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
@@ -907,6 +911,15 @@ class FakeBackend:
             refused = isinstance(failed, krelay.RelayError) and failed.left is None and relay_report is None
             stopped = relay_report is not None and not relay_report.unstopped and discarded is None
             may_run = relay_tried and not (refused or stopped)
+            if relay_up and run.guard_box is not None:
+                # As Docker._relay_counts: a relay call's guard is read for its counts while it still stands, and only
+                # once the relay and the tool are confirmed gone; one that may still run has its guard dropped at once,
+                # which clears the counts, so they are unread. The fake's read is at once and cannot fail: Docker's is a
+                # docker exec of up to guard.COUNTS_SECONDS, and an error of it is unread.
+                if stopped:
+                    with self._lock:
+                        self.events.append(("counts", run.guard_box.name))
+                relay_guard = self.relay_guard if stopped else container.RELAY_COUNTS_DROPPED
             if run.guard_box is not None and may_run:
                 with self._lock:
                     self.events.append(("drop", run.guard_box.name))
@@ -932,10 +945,10 @@ class FakeBackend:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = broker_up
-            exc.egress, exc.relay = proxy_report, relay_report
+            exc.egress, exc.relay, exc.relay_guard = proxy_report, relay_report, relay_guard
             raise
         outcome.closed, outcome.guarded, outcome.broker, outcome.egress = closed, guarded, report, proxy_report
-        outcome.relay = relay_report
+        outcome.relay, outcome.relay_guard = relay_report, relay_guard
         if proc is not None:
             outcome.memory = self.memory(run, proc.returncode)
             # OOM-FC (M1/L2): the parent's count joins Docker's own record, as container.Docker._run attaches it. A name

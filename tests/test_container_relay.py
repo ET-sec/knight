@@ -61,6 +61,8 @@ SPEC = relaycall.Spec(address="172.18.0.2", port=3000, name="juice-shop.lab.test
 COUNTS = dict.fromkeys(relaycall.COUNTS, 0)
 REPORT = relaycall.Report(refused={"read_only_refused:cookie": 1}, complete=True, unstopped=False, counts=COUNTS, capture=b"{}")
 LEFT = "docker kill exited with 1, and docker ps still lists it"
+# The connections a relay call's guard let out, as the fake backend says them by default and the Docker stub reads them.
+COUNTED = guard.Counts(v4=3, v6=0, dropped4=0, dropped6=0, cb4=0, cb6=0)
 NOT_READY = "the relay for juice-shop.lab.test did not say it was ready within 15 seconds and was killed"
 
 
@@ -104,8 +106,15 @@ def stub_relay(box, log, monkeypatch, *, report=REPORT, fails=None, left=None, d
         log.append(("drop", name))
         return drop_fails
 
+    def counts(name, *, daemon, seconds=guard.COUNTS_SECONDS):
+        # Read on the call's own daemon, as the drop is.
+        assert daemon == box.daemon
+        log.append(("counts", name))
+        return COUNTED
+
     monkeypatch.setattr(relaycall, "start", start)
     monkeypatch.setattr(guard, "drop_one", drop_one)
+    monkeypatch.setattr(guard, "counts", counts)
 
     def seen():
         return got[-1][0]
@@ -133,14 +142,14 @@ def test_the_relay_starts_after_the_guard_and_the_commit_and_before_the_tool_and
         middle.append(("kill_name", NAME))
         with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$") as info:
             box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, **run)
-        assert info.value.relay == REPORT and info.value.egress is None and info.value.broker is None
+        assert info.value.relay == REPORT and info.value.egress is None and info.value.broker is None and info.value.relay_guard == COUNTED
     else:
         outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, **run)
-        assert outcome.relay == REPORT and outcome.egress is None and outcome.broker is None
+        assert outcome.relay == REPORT and outcome.egress is None and outcome.broker is None and outcome.relay_guard == COUNTED
         assert outcome.proc.returncode == 0 and not outcome.unstopped
     assert log == [
         ("asked", False), ("start", GUARD_NAME), ("asked", True), ("commit",), ("asked", True), ("start", RELAY_NAME), ("asked", True),
-        *middle, ("ran",), ("close", RELAY_NAME), ("remove", GUARD_NAME),
+        *middle, ("ran",), ("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME),
     ]
     assert seen() == launch
 
@@ -190,8 +199,11 @@ def test_both_backends_mark_a_call_whose_relay_may_still_run_unstopped_and_drop_
     outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
     assert outcome.unstopped and outcome.proc.returncode == 0 and outcome.relay.unstopped
     assert f"the relay {RELAY_NAME} may still run" in outcome.cleanup
+    # No count read stands between a relay that may still run and its guard's drop, which
+    # clears the counts, so they are unread in fixed words, never 0.
     tail = [("close", RELAY_NAME), ("drop", GUARD_NAME), *([("remove", GUARD_NAME)] if drop == "confirmed" else [])]
-    assert log[-len(tail):] == tail
+    assert log[-len(tail):] == tail and ("counts", GUARD_NAME) not in log
+    assert outcome.relay_guard == container.RELAY_COUNTS_DROPPED
     assert (f"the guard {GUARD_NAME} was told to drop all traffic" in outcome.cleanup) is (drop == "unconfirmed")
 
 
@@ -213,7 +225,9 @@ def test_a_tool_whose_removal_is_unconfirmed_beside_the_relay_gets_its_guards_dr
     outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
     assert outcome.proc.returncode == 0 and outcome.unstopped
     assert f"container {NAME} may not have been removed: the daemon did not answer" in outcome.cleanup
-    assert log[-3:] == [("close", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)]
+    # The tool may still run, so its guard is dropped at once, its counts unread.
+    assert log[-3:] == [("close", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)] and ("counts", GUARD_NAME) not in log
+    assert outcome.relay_guard == container.RELAY_COUNTS_DROPPED
 
 
 def test_a_tool_whose_kill_is_unconfirmed_and_removal_confirmed_gets_no_drop_on_either_backend(backend, monkeypatch):
@@ -225,7 +239,7 @@ def test_a_tool_whose_kill_is_unconfirmed_and_removal_confirmed_gets_no_drop_on_
     switch.kill_unconfirmed()
     with pytest.raises(container.UnstoppedError):
         box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, timeout=7, relay=a_relay())
-    assert ("drop", GUARD_NAME) not in log and log[-2:] == [("close", RELAY_NAME), ("remove", GUARD_NAME)]
+    assert ("drop", GUARD_NAME) not in log and log[-3:] == [("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME)]
 
 
 @pytest.mark.parametrize("backend", ["docker"], indirect=True)
@@ -243,9 +257,34 @@ def test_a_relay_whose_close_raised_gets_its_guards_drop_and_the_call_is_marked_
         return handle
 
     monkeypatch.setattr(relaycall, "start", raising)
-    with pytest.raises(container.UnstoppedError, match=f"division by zero.*the relay {RELAY_NAME} may still run"):
+    with pytest.raises(container.UnstoppedError, match=f"division by zero.*the relay {RELAY_NAME} may still run") as info:
         box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
-    assert log[-3:] == [("close", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)]
+    assert log[-3:] == [("close", RELAY_NAME), ("drop", GUARD_NAME), ("remove", GUARD_NAME)] and ("counts", GUARD_NAME) not in log
+    assert info.value.relay_guard == container.RELAY_COUNTS_DROPPED
+
+
+@pytest.mark.parametrize("backend", ["docker"], indirect=True)
+@pytest.mark.parametrize("raised", [UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), KeyboardInterrupt()],
+                         ids=["not-utf-8", "interrupt"])
+def test_a_guard_counts_read_that_raises_never_keeps_the_guard_from_its_removal(monkeypatch, backend, raised):
+    """The read and the guard's end shared one try, so anything the read raised but a
+    GuardError (a reply that is not UTF-8, an interrupt) skipped the guard's drop and removal. An error is unread in
+    fixed words, and an interrupt still goes up, after the guard is removed. Docker alone reads the counts."""
+    box, log, _ = backend
+    stub_relay(box, log, monkeypatch)
+
+    def failing(name, *, daemon, seconds=guard.COUNTS_SECONDS):
+        log.append(("counts", name))
+        raise raised
+
+    monkeypatch.setattr(guard, "counts", failing)
+    if isinstance(raised, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
+    else:
+        outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
+        assert outcome.relay_guard == "guard counts unread: the read raised UnicodeDecodeError" and not outcome.unstopped
+    assert log[-3:] == [("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME)]
 
 
 @pytest.mark.parametrize("backend", ["docker"], indirect=True)
@@ -276,15 +315,17 @@ def test_the_relay_carries_the_calls_id_attempt_and_deadline_so_a_sweep_by_call_
     assert seen.labels() == {"call_id": GUARDED_CALL.call_id, "attempt": GUARDED_CALL.attempt, "deadline": deadline}
 
 
-def test_a_profile_with_no_command_line_table_maps_no_pages_and_runs_as_before(backend):
+def test_a_profile_with_no_command_line_table_maps_no_pages_and_runs_as_before(backend, monkeypatch):
     """Every backend asks check_relay on every call, and a profile built with no
     argv_by_profile, as tests/test_runsc.py and the wrapper's live probe build theirs, maps no pages, where reading the
     table raised KeyError before anything started."""
     box, log, _ = backend
+    # A call with no relay reads no guard counts.
+    monkeypatch.setattr(guard, "counts", lambda *a, **k: pytest.fail("a call with no relay read its guard's counts"))
     bare = profile.Profile({key: value for key, value in UNWRAPPED.data.items() if key != "argv_by_profile"})
     assert not profile.maps_pages(bare)
     outcome = box.run(bare, ARGV, "knight-nmap:test", GUARDED, name=NAME)
-    assert outcome.proc.returncode == 0 and outcome.relay is None
+    assert outcome.proc.returncode == 0 and outcome.relay is None and outcome.relay_guard is None
 
 
 # --- the guard: the one address and port opened to the relay's user alone ---------------------------------------------
@@ -451,3 +492,22 @@ def test_drop_one_that_cannot_start_its_drop_says_so(drops, monkeypatch):
 
     monkeypatch.setattr(guard, "_drops", no_thread)
     assert guard.drop_one(GUARD_NAME, daemon=daemons.lanes()) == "its drop could not start: can't start new thread"
+
+
+def test_a_relay_calls_guard_counts_that_cannot_be_read_say_why_and_never_read_as_zero(backend, monkeypatch):
+    """17B's relay wiring, W3b: the backend reads a relay call's guard counts
+    while it stands, and a read that fails is carried as its reason, which the record names as unread."""
+    box, log, _ = backend
+    stub_relay(box, log, monkeypatch)
+    why = "guard counts unread: docker exec exited with 1"
+    if isinstance(box, fakebackend.FakeBackend):
+        box.relay_guard = why
+    else:
+        def unread(name, *, daemon, seconds=guard.COUNTS_SECONDS):
+            log.append(("counts", name))
+            raise guard.GuardError(why)
+
+        monkeypatch.setattr(guard, "counts", unread)
+    outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
+    assert outcome.relay_guard == why and not outcome.unstopped
+    assert log[-3:] == [("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME)]

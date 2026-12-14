@@ -314,6 +314,7 @@ class RunError(Exception):
     egress: proxies.Report | None = None
     # The call's relay's report, as `egress` holds the proxy's: None for a call handed no relay or that never closed one.
     relay: relaycall.Report | None = None
+    relay_guard: guard.Counts | str | None = None
     # Set by _container when the tool exited but a pipe of its stayed open past daemons.READER_END_SECONDS, or its
     # consumer ran past its time: the exit code, which pipes, and what was read, which is incomplete and never parsed.
     # run.py records the call as output_held.
@@ -645,6 +646,8 @@ class Outcome:
     egress: proxies.Report | None = None
     # The call's relay's report (relaycall.Report): None for a call handed no relay or stopped before it.
     relay: relaycall.Report | None = None
+    # The connections the relay call's guard let out (guard.Counts), read before its drop and removal, or why not.
+    relay_guard: guard.Counts | str | None = None
 
 
 @dataclass(frozen=True)
@@ -886,9 +889,10 @@ class Backend(Protocol):
 
     def identity(self) -> dict[str, Any]:
         """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
-        the Docker Engine `version` it reports, or None, the `runtimes` it registers, each with its path and
-        arguments as daemons.runtimes_from_info keeps them, and `desktop`, whether the reply names Docker Desktop's
-        daemon (docker_desktop).
+        `userns`, whether it says it remaps containers into a user namespace, or None when its reply says nothing of it
+        (daemons.userns_from_info, which run.relay_held reads), the Docker Engine `version` it reports, or None, the
+        `runtimes` it registers, each with its path and arguments as daemons.runtimes_from_info keeps them, and
+        `desktop`, whether the reply names Docker Desktop's daemon (docker_desktop).
 
         Raises daemons.DaemonTimeout, a daemons.DaemonError, when the daemon does not answer within INFO_SECONDS, and
         daemons.DaemonError when it does not answer otherwise or answers with something Knight cannot record.
@@ -1616,6 +1620,12 @@ def egress_left(report: proxies.Report | None, name: str, left: Exception | None
     return both
 
 
+# Why a relay call's guard counts were not read when the relay or the tool beside it may still run: its guard is then
+# told to drop all traffic at once, and the drop clears its counts (Docker._relay_counts).
+RELAY_COUNTS_DROPPED = ("guard counts unread: the relay or the tool beside it may still run, so its guard was told to drop "
+                        "all traffic first, which clears its counts")
+
+
 def relay_left(report: relaycall.Report | None, name: str, left: Exception | None) -> Exception | None:
     """`left`, with the call's relay added when its close did not confirm it gone, as egress_left adds a proxy.
 
@@ -2020,7 +2030,7 @@ class Docker:
         found = info.get("ID")
         if not isinstance(found, str) or not DAEMON_ID.fullmatch(found):
             raise daemons.DaemonError(f"{where} reported an id Knight cannot record")
-        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info),
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "userns": daemons.userns_from_info(info), "version": daemons.engine_version(info),
                 "runtimes": daemons.runtimes_from_info(info), "desktop": docker_desktop(info)}
 
     def _kill(self, name: str) -> str | None:
@@ -2101,6 +2111,25 @@ class Docker:
         except (guard.GuardError, daemons.DaemonError) as exc:
             return exc
         return None
+
+    def _relay_counts(self, guard_name: str, relay_report: relaycall.Report | None, discarded: Exception | None) -> guard.Counts | str:
+        """The connections a relay call's guard let out to the target, read with guard.counts while it still stands,
+        before its removal: what the relay's record names beside the relay's own counts (run.relay_facts), or why they
+        were not read, never 0 for a count that was not read.
+
+        Read only when the relay's close says it stopped and the tool's removal was confirmed, the case _guard_end drops
+        nothing for: a relay or a tool that may still run has its guard told to drop all traffic at once, with no read
+        before it, and the drop clears the counts (guard.sh's drop), so they are unread, RELAY_COUNTS_DROPPED. A read that
+        raises, a GuardError or anything else (a reply that is not UTF-8), is unread too, so the read never keeps the
+        guard from its end."""
+        if relay_report is None or relay_report.unstopped or discarded is not None:
+            return RELAY_COUNTS_DROPPED
+        try:
+            return guard.counts(guard_name, daemon=self.daemon)
+        except guard.GuardError as exc:
+            return str(exc)
+        except Exception as exc:  # noqa: BLE001 - the count is a witness, and the guard's end must still come
+            return f"guard counts unread: the read raised {type(exc).__name__}"
 
     def _guard_end(self, guard_name: str, guarded: bool, relay_tried: bool, relay_report: relaycall.Report | None,
                    failed: Exception | None, discarded: Exception | None) -> Exception | None:
@@ -2231,7 +2260,7 @@ class Docker:
         proxy_handle: proxies.Handle | None = None
         proxy_report: proxies.Report | None = None
         relay_handle: relaycall.Handle | None = None
-        relay_tried = False
+        relay_tried, relay_guard = False, None
         relay_report: relaycall.Report | None = None
         memory: MemoryRecord | None = None
         discarded: Exception | None = None
@@ -2451,7 +2480,10 @@ class Docker:
                         failed = failed or closing
             finally:
                 try:
-                    left = self._guard_end(guard_name, guarded, relay_tried, relay_report, failed, discarded)
+                    try:
+                        relay_guard = self._relay_counts(guard_name, relay_report, discarded) if guarded and relay_handle is not None else None
+                    finally:  # the guard's end comes whatever the read raised, an interrupt too
+                        left = self._guard_end(guard_name, guarded, relay_tried, relay_report, failed, discarded)
                 finally:
                     try:
                         # The holder is removed last, after the tool and the guard, so it holds the parent until the
@@ -2476,7 +2508,7 @@ class Docker:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = handle is not None
-            exc.egress, exc.relay = proxy_report, relay_report
+            exc.egress, exc.relay, exc.relay_guard = proxy_report, relay_report, relay_guard
             raise
         # OOM-FC: the parent's count joins Docker's own record, so the verdict (run.memory_verdict) reads both. A call whose tool
         # never ran keeps memory None, as before; its count is not judged.
@@ -2491,7 +2523,7 @@ class Docker:
                 counted, count_why = None, "the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted"
             memory = replace(memory, counted=counted, count_why=count_why)
         outcome.closed, outcome.guarded, outcome.broker, outcome.memory = closed, guarded, report, memory
-        outcome.egress, outcome.relay = proxy_report, relay_report
+        outcome.egress, outcome.relay, outcome.relay_guard = proxy_report, relay_report, relay_guard
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:

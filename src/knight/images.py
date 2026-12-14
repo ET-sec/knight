@@ -145,7 +145,9 @@ class SourceMoved(ImageError):
 class NotInstalled(ImageError):
     """A third-party folder's image is not the one knight tools install recorded, or its supply state cannot be
     trusted: the message is supply.installed_refusal's reason, which starts with supply.NOT_INSTALLED, supply.ID_MOVED
-    or supply.UNTRUSTED, or names a machine lock Knight refuses after supply.UNTRUSTED. Nothing was built."""
+    or supply.UNTRUSTED, or names a machine lock Knight refuses after supply.UNTRUSTED. Or the recording relay's image
+    is not installed: the message is then run.relay_image's own words, with no reason code, so it counts as a policy
+    refusal. Nothing was built."""
 
 
 def third_party(name: str, root: Path | None = None) -> bool:

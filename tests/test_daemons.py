@@ -1634,3 +1634,14 @@ def test_a_feeder_that_cannot_start_stops_both_readers_and_kills_the_command(mon
     for reader in calls[:2]:
         reader.join(5)
     assert not any(r.is_alive() for r in calls[:2]) and set(closers) == {"stdout", "stderr"}, closers
+
+
+def test_userns_from_info_reads_the_daemons_own_word_and_a_list_that_says_nothing_as_unsaid():
+    """17B's relay wiring, W3b: run.relay_held holds a knight-net daemon unless it says it remaps into no user
+    namespace, and Docker says a remap as its own `name=userns` entry, read as `name=rootless` is (a path that holds
+    the words is no entry). No list of options, or an empty one, says nothing."""
+    assert daemons.userns_from_info({"SecurityOptions": [*dockerinfo.ROOTFUL, "name=userns"]}) is True
+    assert daemons.userns_from_info({"SecurityOptions": dockerinfo.ROOTFUL}) is False
+    assert daemons.userns_from_info({"SecurityOptions": ["name=seccomp,profile=/etc/name=userns"]}) is False
+    for unsaid in ({"SecurityOptions": []}, {}, {"SecurityOptions": "name=userns"}, None, ["name=userns"]):
+        assert daemons.userns_from_info(unsaid) is None, unsaid

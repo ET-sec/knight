@@ -269,7 +269,7 @@ import ipaddress
 
 import yaml
 
-from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
+from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, relaycall, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.verify import VerifyError, access, web
@@ -1837,6 +1837,9 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a proxied call whose proxy ran carries what it said, counts and hashes alone (proxy_facts): the run
             # record keeps it as `proxy`, beside the guard's own `egress`, so every unproxied entry keeps its shape.
             **({"egress": extra["proxy"]} if extra.get("proxy") else {}),
+            # Only a browser map whose relay ran carries what it said: its fixed words, counts and hashes, and that its
+            # guard's count was unread, never why, which the sealed record alone keeps (relay_facts, relay_entry).
+            **({"relay": relay_entry(extra["relay"])} if extra.get("relay") else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
         # recorded once the chain holds engagement_closed, so a call that outlived close cannot extend a closed chain.
@@ -3793,6 +3796,24 @@ def pipe_temperature(prof: profile.Profile, values: dict[str, Any]) -> int:
     return prof.pipe_temperature(values)
 
 
+def model_pipe_for(call: dict[str, Any], call_id: str, prof: profile.Profile, values: dict[str, Any], verified_scope: dict[str, Any],
+                   pipe_config: dict[str, Any] | None, output_cap: int, hard: datetime, note: NoteTake | None,
+                   kept: contextlib.ExitStack, extra: dict[str, Any]) -> modelpipe.Pipe | None:
+    """A model pipe call's pipe, made where _execute made it (moved here as it stood, so _execute keeps its recorded
+    length), or None for a call with no pipe."""
+    if pipe_config is None or prof.model_pipe is None:
+        return None
+    limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
+    # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads; a notebook call takes its slot's note once its tool starts (note_take), and what it took is read once box.run returns (taken).
+    model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard, clock=lambda: credential._now(),
+                                temperature=pipe_temperature(prof, values), take=note)
+    kept.callback(model_pipe.close)
+    # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says where, as
+    # parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own refusal, the tool's exit or the parse.
+    extra["parser_sandbox"] = sandbox.backend()
+    return model_pipe
+
+
 def suggest_prompt(prof: profile.Profile, values: dict[str, Any]) -> dict[str, Any]:
     """For a PyRIT suggest call: the SHA-256 of the lead and the paragraphs of the
     call's technique words from Knight's table pyrit/techniques.yaml in its order, the part of the system prompt prefix
@@ -3874,17 +3895,18 @@ def _api_map_script(page_path: Any, script: Any) -> str | None:
 
 NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from crawl records the engagement's audit chain "
                     "vouches for, and no finished scrapling fetch of this target, port and scheme lists one; run the crawl first")
-# Why every browser API map call is refused today: the browser mapper runs only behind the relay's
-# read-only mode, the second wall, and no call runs behind the relay until it is wired into one.
-API_MAP_NO_RELAY = ("the browser API mapper runs only behind the recording relay's read-only mode, which refuses a "
-                    "credential, a body or any method but GET before it dials, and the relay is not yet wired into a call; "
-                    "nothing of this call was started")
 # A browser map's fixed-words refusals before the gate, in their order: relay_refusal
-# gives the first three, before any sealed record is read and before any docker
-# command, and the page list's (NO_API_MAP_PAGES) comes after them.
+# gives the first four, before any sealed
+# record is read and before any docker command, and the page list's (NO_API_MAP_PAGES) comes after them. Past the gate,
+# relay_held holds a knight-net daemon that does not say it runs rootful with no user namespace remap, and the call
+# then runs behind its relay (the launch _execute hands the backend).
 RELAY_HTTPS = ("the browser API mapper runs over http alone: the recording relay it runs behind ends no TLS, so an https "
                "map is refused; nothing of this call was started")
-RELAY_KNIGHT_NET_UNMEASURED = ("knight-net's rootless daemon is not yet measured for the recording relay's owner rule, so a "
+RELAY_NAME_REFUSED = ("the recording relay serves one origin by a name of letters, digits, hyphens and dots, or by an IPv4 "
+                      "address, and this target is neither (an IPv6 address, or a name with another character), so a browser "
+                      "map of it cannot run behind the relay; nothing of this call was started")
+RELAY_KNIGHT_NET_UNMEASURED = ("knight-net's daemon is not yet measured for the recording relay's owner rule, which is measured on "
+                               "a rootful daemon with no user namespace remap alone, and a Mac's knight-net is rootless, so a "
                                "browser map does not run there until it is; nothing of this call was started")
 RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this host, and a browser map runs only behind the "
                        "relay; nothing of this call was started")
@@ -3905,33 +3927,115 @@ def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str,
     with no reader unlocked for its engagement (NO_READER, NO_MAP_READER): the run loop never unwraps a root or asks
     for a passphrase, so Knight's own setup failed and no run credential counts the refusal (infra_fatal). It stands
     apart from _execute, so _execute stays within its recorded length."""
-    if (relayed := relay_refusal(prof, values, call["lane"], scope)) is not None:
+    if (relayed := relay_refusal(prof, values, call["lane"], scope, call["target"])) is not None:
         return relayed
     if (replays(prof) or maps_origin(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
         return (NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"]), failure.INFRA_FATAL
     return None
 
 
-def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scope: dict[str, Any]) -> tuple[str, str] | None:
-    """The first refusal a browser map meets of the three the harness can judge before the gate, with its failure class:
+def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scope: dict[str, Any],
+                  target: str | None = None) -> tuple[str, str] | None:
+    """The first refusal a browser map meets of the four the harness can judge before the gate, with its failure class:
     None for a profile that maps no pages, and for a browser map that meets none of them.
 
-    https first, since the relay ends no TLS. Then, on macOS (on_macos, the one platform check), a call bound for
-    knight-net (daemons.planned_role, from the signed scope and the lane alone, with no daemon asked), whose rootless
-    daemon is not yet measured for the relay's owner rule. Then the relay's image not installed. Each counts as a
-    policy refusal (the safe side), as every browser map's refusal did before these three: a planner
-    steered to send browser maps meets refusals that count against the run's credential, not an install problem. Off
-    macOS, knight-net's daemon can be judged only on its own word, which a call reads past the gate, and no browser map
-    gets past the gate while the relay's image is not installed."""
+    https first, since the relay ends no TLS. Then a `target` the relay cannot serve, one its name rule
+    (relaycall.NAME, as relay_for gives it the name) takes not: an IPv6 address, or a name with another character,
+    which the relay would refuse at its start, past the gate. Then, on macOS
+    (on_macos, the one platform check), a call bound for knight-net (daemons.planned_role, from the signed scope and the
+    lane alone, with no daemon asked), whose rootless daemon is not yet measured for the relay's owner rule. Then the
+    relay's image not installed. Each counts as a policy refusal (the safe side), as every browser
+    map's refusal did before these: a planner steered to send browser maps meets refusals that count against the run's
+    credential, not an install problem. Off macOS, knight-net's daemon can be judged only on its own word, which a call
+    reads past the gate, and no browser map gets past the gate while the relay's image is not installed."""
     if not maps_pages(prof):
         return None
     if values.get("scheme") == "https":
         return RELAY_HTTPS, failure.POLICY
+    if target is not None and not relaycall.NAME.fullmatch(target.lower().rstrip(".")):
+        return RELAY_NAME_REFUSED, failure.POLICY
     if on_macos() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
         return RELAY_KNIGHT_NET_UNMEASURED, failure.POLICY
     if not relay_installed():
         return RELAY_NOT_INSTALLED, failure.POLICY
     return None
+
+
+def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
+    """RELAY_KNIGHT_NET_UNMEASURED for a browser map on a knight-net daemon whose own word, read once per call where the
+    gVisor check reads it (box.identity), is not that it runs rootful with no user namespace remap: the owner rule the
+    relay's guard writes is measured on a rootful daemon alone (the half off macOS, and its
+    notes). A reply that says nothing is held too. _execute refuses it as a policy refusal, as the Mac's hold before
+    the gate is (the safe side). None for any other call. knight-net's daemon is the one asked, since
+    no browser map runs on another: the gate refuses a browser profile on any daemon but knight-net
+    (policy/gate.rego, browser_call), and the call's daemon is the one its signed scope plans (daemons.for_call), the
+    one the gate was told of."""
+    if not maps_pages(prof) or not daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
+        return None
+    return None if ident.get("rootless") is False and ident.get("userns") is False else RELAY_KNIGHT_NET_UNMEASURED
+
+
+def relay_image(box: container.Backend, engagement: str) -> str:
+    """The recording relay's image on the call's daemon, asked where the call's other images are readied. None can
+    exist until proxy/ ships its build folder, so no call reaches this while relay_installed says no. Until the commit
+    that ships the folder makes this its image lookup, it refuses in the relay's own words (RELAY_NOT_INSTALLED) with
+    no supply code before them, so _execute's images.NotInstalled handler counts it as a policy refusal, as
+    relay_refusal does before the gate, never as a tool not installed (operator). W1a's lookup keeps
+    that class."""
+    raise images.NotInstalled(RELAY_NOT_INSTALLED)
+
+
+def _token_part(value: dict[str, Any] | str) -> str:
+    """One part of browser/apimap.py's fake token, built as it builds one, so no file holds a token literal."""
+    raw = value.encode("utf-8") if isinstance(value, str) else json.dumps(value, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+_TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": "knight-api-map", "role": "user", "exp": 4102444800}),
+                _token_part("knight-api-map-unsigned"))
+# What the browser map plants in every page and its relay refuses on sight (browser/apimap.py's markers, which
+# tests/test_run_api_map.py holds these to): the whole fake token and each of its three parts.
+API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
+# A browser map whose relay did not say it was done, said an error, or said something it never writes: its capture
+# cannot say what the browser sent, so nothing the map printed is kept.
+RELAY_INCOMPLETE = ("the call's recording relay did not say it was done whole, so its capture cannot say what the browser "
+                    "sent; nothing from the map is used")
+
+
+def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> dict[str, Any]:
+    """What a browser map's run record and call entry say of its relay: its mode, how many markers it took, its
+    refusals by word (a read-only one by word and shape), its counts, how it ended, and its capture sealed under the
+    engagement's writer card as the tool's output is, by its plaintext hash alone: never a byte the pages chose.
+    `guard` is the connections the call's guard let out to the target, as the backend read them before the guard's
+    removal, or why they were not read: never 0 for a count that was not read.
+    A garbled report's refusals and counts are not believed, so they are None."""
+    capture = report.capture
+    sealed = records.store_stream(engagement, (capture[at:at + evidence.CHUNK] for at in range(0, len(capture), evidence.CHUNK))) if capture else None
+    guard_said = {"connections": counted.v4 + counted.v6} if isinstance(counted, guard.Counts) else {"unread": str(counted or "the backend read no count")}
+    return {"read_only": True, "markers": len(API_MAP_MARKERS), "refused": None if report.garbled else dict(report.refused),
+            "counts": None if report.garbled else dict(report.counts), "error": report.error, "complete": report.complete,
+            "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said}
+
+
+def relay_record(engagement: str, report: relaycall.Report | None, counted: object) -> dict[str, Any]:
+    """The run record's and the call entry's `relay`, relay_facts, for a call whose relay ran beside its tool and said
+    what it did, on every way out from the run; nothing for any other call, so its entries keep their shape."""
+    return {} if report is None else {"relay": relay_facts(engagement, report, counted)}
+
+
+def relay_entry(facts: dict[str, Any]) -> dict[str, Any]:
+    """The relay's facts as the call entry keeps them: as the sealed run record keeps them (relay_facts), but for why
+    the guard's count was not read, which can be a line of the daemon's own (guard.counts' error, the daemon's word on
+    knight-net), so the audit chain's entry says only that it was unread."""
+    said = facts.get("guard")
+    return {**facts, "guard": {"unread": True}} if isinstance(said, dict) and "unread" in said else facts
+
+
+def relay_for(image: str, address: str, port: int, target: str) -> relaycall.Launch:
+    """The relay a browser map runs behind: the call's one address and port, for the target's one name as the gate
+    approved it, in lower case and with no trailing dot, refusing on sight what the browser plants (API_MAP_MARKERS).
+    A spec the relay would refuse raises relaycall.RelayError, so the call is refused with nothing started."""
+    return relaycall.Launch(relaycall.Spec(address, port, target.lower().rstrip("."), API_MAP_MARKERS), image)
 
 
 def _api_map_page(path: Any) -> str | None:
@@ -4013,18 +4117,17 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
     fields of the call, so the gate's input and the argument hash are as they were.
 
     A profile whose command line names {api_map.pages} (maps_pages), the browser API mapper, gets its page list the
-    same way (api_map_pages, the harness-only field api_map_pages, NO_API_MAP_PAGES when empty), and is then refused in
-    fixed words (API_MAP_NO_RELAY), since it runs only behind the relay and no call runs behind it yet.
-    Its slot, a JSON array, is filled once the relay is wired."""
+    same way (api_map_pages, the harness-only field api_map_pages, NO_API_MAP_PAGES when empty), as its slot's one JSON
+    array; such a call runs only behind its relay (relay_refusal, relay_held, and the launch _execute hands the
+    backend)."""
     if maps_pages(prof):
-        # The browser mapper's page list, built and noted as the script list is; then the call is refused, since no
-        # call runs behind the relay yet (API_MAP_NO_RELAY).
+        # The browser mapper's page list, built and noted as the script list is.
         pages, found = api_map_pages(call, values.get("scheme"), port, reader)
         if not pages:
             raise profile.ProfileError(NO_API_MAP_PAGES)
         call["api_map_pages"] = pages
         noted["api_map"] = {"found": found, "cut": found > len(pages)}
-        raise profile.ProfileError(API_MAP_NO_RELAY)
+        return {profile.API_MAP_PAGES_SLOT: json.dumps(pages, separators=(",", ":"))}
     if not maps_scripts(prof):
         return {}
     scripts, found = api_map_scripts(call, values.get("scheme"), port, reader)
@@ -5141,6 +5244,7 @@ def _execute(
                 holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"])
                 # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
                 egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
+                relay_tag = relay_image(box, call["engagement"]) if maps_pages(prof) else None
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).
@@ -5155,7 +5259,8 @@ def _execute(
             return refuse([str(exc)], failure.POLICY)
         except images.NotInstalled as exc:
             # Classed as the manifest check below classes the same reasons; a machine lock Knight cannot trust, read
-            # again here, is supply.UNTRUSTED and policy, as binding.members refuses it above.
+            # again here, is supply.UNTRUSTED and policy, as binding.members refuses it above, and so is the relay's
+            # image not installed (relay_image), in its own words with no code.
             why = str(exc)
             return refuse([why], failure.OPERATOR if why.startswith(f"{supply.NOT_INSTALLED}: ") else failure.POLICY)
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
@@ -5238,6 +5343,9 @@ def _execute(
             extra["failure"] = "harness"
             unavailable.record = write_record(unavailable, extra, may_run)
             return unavailable
+        # A browser map on knight-net not said rootful with no remap; its own name, since `held` is the caller's hold.
+        if (unmeasured := relay_held(prof, ident)) is not None:
+            return refuse([unmeasured], failure.POLICY)  # counted, as the Mac's hold before the gate is
         # A call on knight-net's daemon, by name or socket, runs only on the basis judged here, inside the call, on the
         # same reply and before the run stop, the claim and the start (decision 0020, as amended). Docker Desktop behind
         # its socket, and knight-net with no confinement under it, are Knight's own state, which no target caused, and
@@ -5748,18 +5856,9 @@ def _execute(
                 return refuse([f"the audit chain cannot take the call's egress authority, so no call runs: {exc}"], failure.of_error(exc, failure.POLICY))
             launch = egress.Launch(spec, issued, upstream_trust, egress_image or "")
         # A model pipe call's pipe: its token in memory alone, zeroed once written and again on every way out; its feed
-        # is the tool's standard input and its consumer reads the tool's stdout (modelpipe.Pipe).
-        model_pipe: modelpipe.Pipe | None = None
+        # is the tool's standard input and its consumer reads the tool's stdout (modelpipe.Pipe; model_pipe_for).
         note = note_take(call, prof, values, signed_scope) if pipe_config is not None else None
-        if pipe_config is not None and prof.model_pipe is not None:
-            limits = verified_scope.get("limits") if isinstance(verified_scope.get("limits"), dict) else {}
-            # Held to the call's hard deadline, the one box.run holds the tool to, on the clock box.run reads; a notebook call takes its slot's note once its tool starts (note_take), and what it took is read once box.run returns (taken).
-            model_pipe = modelpipe.Pipe(call["engagement"], call_id, pipe_config, limits, pipe_requests(prof, values), output_cap, hard, clock=lambda: credential._now(),
-                                        temperature=pipe_temperature(prof, values), take=note)
-            kept.callback(model_pipe.close)
-            # Each request body is decoded as it arrives (modelpipe.decoded), so every record of the call from here says where, as
-            # parser_sandbox, whichever arm ends it: a deadline or a run error, a refusal, the decode's own refusal, the tool's exit or the parse.
-            extra["parser_sandbox"] = sandbox.backend()
+        model_pipe = model_pipe_for(call, call_id, prof, values, verified_scope, pipe_config, output_cap, hard, note, kept, extra)
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
@@ -5769,22 +5868,23 @@ def _execute(
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
-                **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}),
+                **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
             ))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
-        except egress.ProxyError as exc:
-            # The proxy did not say it was ready, so no tool started and nothing went out through it; its text holds no
-            # key and no proxied byte. A proxy whose kill, or a guard whose removal, the daemon did not confirm may
-            # still run (ProxyError.left), so the call's start stays open for a halt or knight reconcile to find.
+        except (egress.ProxyError, relaycall.RelayError) as exc:
+            # The proxy or the relay did not say it was ready, so no tool started and nothing went out through it; its
+            # text holds no key and no byte it carried. One whose kill, or a guard whose removal, the daemon did not
+            # confirm may still run (`left`), so the call's start stays open for a halt or knight reconcile to find.
             if exc.left is not None:
                 extra["unstopped"] = True
-            return refuse([f"the call's egress proxy did not start, so no tool ran: {exc}"], failure.INFRA_TRANSIENT)
+            return refuse([f"the call's {'egress proxy' if isinstance(exc, egress.ProxyError) else 'recording relay'} did not start, so no tool ran: {exc}"], failure.INFRA_TRANSIENT)
         except RunError as exc:
             extra["egress"] = guarded_to
             if launch is not None and getattr(exc, "egress", None) is not None:
                 # The proxy ran beside the tool and said what it exchanged before the run failed: sealed all the same.
                 extra["proxy"] = proxy_facts(call["engagement"], exc.egress, launch.issued)
+            extra.update(relay_record(call["engagement"], getattr(exc, "relay", None), getattr(exc, "relay_guard", None)))  # so is the relay's
             unstopped = isinstance(exc, container.UnstoppedError)
             if unstopped:
                 # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
@@ -5814,6 +5914,7 @@ def _execute(
     report = outcome.egress if launch is not None else None
     if launch is not None and report is not None:
         extra["proxy"] = proxy_facts(call["engagement"], report, launch.issued)
+    extra.update(relay_record(call["engagement"], outcome.relay, outcome.relay_guard))  # the relay's, its capture sealed
     if outcome.stopped and "change_outcome" in extra:
         # The tool never started (container.Outcome; a closed window sets stopped too), so a committed change was not sent.
         extra["change_outcome"]["started"] = False
@@ -5915,6 +6016,8 @@ def _execute(
         # A call with no token keeps the train's order: the stop is filed first, as a bare halt, and the memory verdict
         # is weighed on the done path below (there is no token scan to weigh it before).
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
+    if relay_tag is not None and proc is not None and not (outcome.relay is not None and outcome.relay.complete):
+        return failed_run(RunError(RELAY_INCOMPLETE), argv)  # its capture cannot say what the browser sent
     if watch is not None:
         # A token call the run did not stop goes through the key route's exits in order: the
         # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call

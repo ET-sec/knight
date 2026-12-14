@@ -3012,8 +3012,8 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
                "signin/upgrade shares the value 'https' with account"),
     # api-map's browser profile has the static profile's scheme input. api-map is proposed, so
     # the gate refuses both and the advisor's menu, which takes current tools alone, holds neither; no rule set reads an
-    # api-map job; the run loop refuses every browser call until the relay is wired; and a done job carries its own
-    # profile, as zap's and replay's do.
+    # api-map job; the run loop refuses every browser call until the relay's image is installed; and a done job carries
+    # its own profile, as zap's and replay's do.
     "api-map": ("api-map/browser has a default 'http'", "api-map/browser shares the value 'http' with static",
                 "api-map/browser shares the value 'https' with static"),
 }

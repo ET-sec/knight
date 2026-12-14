@@ -216,7 +216,7 @@ REAL_SANDBOX_BACKEND = sandbox.backend
 REAL_ADMIN_PATH = passkey.admin_path
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
-TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
+TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "userns": False, "version": "28.5.1"}
 LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS", "KNIGHT_NET_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
 LIVE_DNS = "KNIGHT_LIVE_DNS"
