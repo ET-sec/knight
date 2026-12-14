@@ -425,6 +425,7 @@ jobs:
           tests/test_plan_weights.py
           tests/test_pyrit_image.py
           tests/test_reconcile.py
+          tests/test_relaycall.py
           tests/test_replay.py
           tests/test_signin.py
           tests/test_verify_access.py
