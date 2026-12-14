@@ -4325,7 +4325,7 @@ HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
 
 
 def _browser_line(names: list) -> list:
-    return [{"kind": "page", "path": "/account", "status": 200},
+    return [{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0},
             {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
              "body": {"kind": "none", "bytes": 0, "keys": None}},
             {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]

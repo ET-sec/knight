@@ -8793,15 +8793,29 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
     gap = "A browser map of an http origin stops where the browser turns a page into https"
     effect, closed = _api_map_row(gap)
     for phrase in ("`run.RELAY_HTTPS`", "the dead proxy", "`PROXY_RULES` in `browser/browse.py`", "unreached",
+                   "the mapper fails an https request as off the origin", "a wss socket",
                    "a whole top-level name on its preload list", "a domain preloaded with its subdomains",
                    "an origin that redirects to https", "`upgrade-insecure-requests`", "that first document and nothing after it",
-                   "https-first", "W4", "`Strict-Transport-Security`", "RFC 6797 section 8.1", "a fresh browser and context"):
+                   "https-first", "is not expected to", "`chrome-headless-shell`", "Chromium 156.0.8078.4",
+                   # The binary named is the image's, by its hash, and the arm64 build's
+                   # too, and the proof is live.
+                   "whose binary in the image, the same by its SHA-256 as the one read", "no `HttpsUpgrades` feature",
+                   "no https-only preference", "the arm64 build", "its three HTTPS-First features", "W5's live probe",
+                   "Two things cannot turn a page into https",
+                   "`Strict-Transport-Security`", "RFC 6797 section 8.1", "a fresh browser and context"):
         assert phrase in effect, phrase
-    assert "W4 of the relay wiring plan" in closed and "ending TLS" in closed
+    assert "Three things cannot" not in effect
+    assert "W4" not in effect and "`https_unsent`" in closed and "W4 of the relay wiring plan" in closed and "ending TLS" in closed
+    # What the count cannot see.
+    assert "that the mapper saw" in closed and "a WebTransport session" in closed and "a socket opened as the page unloads" in closed
     names = _gap_names()
     assert names.index(gap) == names.index("Behind the relay, the browser API mapper can hold only an http origin") + 1
     # The dead proxy is a name that never resolves (.invalid, RFC 6761).
     assert 'PROXY_RULES = "socks5://ws-sink.invalid:9"' in (ROOT / "browser" / "browse.py").read_text()
+    # The facts the row names are the mapper's: three HTTPS-First names after Playwright's own list, which turns
+    # HttpsUpgrades off, and the count on each page line.
+    mapper = APIMAP_TEXT.read_text()
+    assert mapper.count('"HttpsFirst') == 3 and '"HttpsUpgrades"' in mapper and '"https_unsent"' in mapper
 
 
 def test_limitations_says_the_relays_count_of_requests_for_another_origin_names_no_cause():

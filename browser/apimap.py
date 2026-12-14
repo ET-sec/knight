@@ -5,12 +5,13 @@ It opens each page of a list the harness built from crawl records the chain vouc
 against one origin, with a fixed fake sign-in planted before the page's own scripts run, and writes down the API
 requests the app tries. A request the browser types as anything but a page, script, style, image or font load never
 reaches the target: the mapper answers it itself with one fixed empty success. What it prints is api_map_v1's
-browser lines (src/knight/parse.py): one page line for each listed path, then one request line for each request it
-answered, then one summary line.
+browser lines (src/knight/parse.py): one page line for each listed path, with its count of https and wss URLs that
+never left (below), then one request line for each request it answered, then one summary line.
 
-It shares browse.py's walls, loaded from the file beside it: the one-origin launch switches and proxy rule, Chromium's
-own sandbox on by name, the target tripwire, the request cap, the watchdog and a fresh context that keeps nothing. It
-adds three things:
+It shares browse.py's walls, loaded from the file beside it: its launch switches, with the relay's proxy rule in place
+of browse.py's (launch_args: every http URL to the relay beside the browser, every other scheme to the dead proxy,
+nothing direct, the origin and loopback included), Chromium's own sandbox on by name, the target tripwire, the request
+cap, the watchdog and a fresh context that keeps nothing. It adds three things:
 
 - The fake state (FAKE_TOKEN, STORAGE_KEYS, COOKIE_NAMES): an unsigned token of the usual three-part shape with one
   ordinary user role and a far expiry, written into local and session storage under a fixed list of key names, and a
@@ -37,6 +38,18 @@ empty, and a cookie written between the clear and the send is the race it leaves
 of the browser (proxy/relay.py --read-only, given this file's markers) refuses any request with a Cookie or an
 Authorization header, a body, a method but GET or a fake token's bytes, before it dials. The relay's record is what
 shows that nothing forged left.
+
+What an http call cannot send, and how a page line says so: every https or wss URL is off the origin, so the stub or
+Playwright's route fails an https request, every socket goes to the dead proxy first, and an https hop the browser
+makes after the pause dies there too. Each page line counts the https and wss URLs its page tried that the mapper saw
+(https_unsent), so a map that came back thin says why; a try no handler sees, such as a WebTransport session or a
+socket opened as the page unloads, is not counted. The launch runs Playwright's chrome-headless-shell, which holds no
+HttpsUpgrades feature, and turns off its three HTTPS-First features (HTTPS_FIRST), in one --disable-features list that
+carries Playwright's own whole (PLAYWRIGHT_DISABLED).
+
+The relay answers some requests itself, with a fixed 400, 403, 431 or 502 and no body: one it refuses, and one whose
+target it could not reach. A page whose load got such an answer got nothing from the target, so it did not open, and
+a run in which no page got more is refused as target_unreached.
 
 Each page is left for about:blank, which loads nothing, before the next listed page opens, so a request a page's
 timer makes late is paused while that page is still the one open, and is written under it. A request a page made
@@ -89,6 +102,68 @@ CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})
 # The one answer of every request the mapper keeps from the target: 200 with an empty JSON object.
 ANSWER = {"responseCode": 200, "responseHeaders": [{"name": "Content-Type", "value": "application/json"}],
           "body": base64.b64encode(b"{}").decode("ascii")}
+# The relay beside the browser, in the guard's namespace (proxy/relay.py LISTEN_HOST and relaycall.PORT, which a test
+# holds this equal to; this file cannot import Knight). Every http URL goes to it, and every other scheme, ws and wss
+# first, goes to browse.py's dead proxy (the fallback form), so no scheme goes direct.
+RELAY = "127.0.0.1:3128"
+PROXY_RULES = f"http={RELAY};socks={browse.PROXY_RULES}"
+# Playwright 1.64.0's own --disable-features list, in its order (chromiumSwitches.ts in the wheel browser/tool.lock
+# pins). Playwright puts a launch's switches after its own and Chromium keeps a switch's last value, so the mapper's
+# one list carries this whole, or Playwright's names would be turned back on. HttpsUpgrades is among them.
+PLAYWRIGHT_DISABLED = (
+    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
+    "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding",
+    "ThirdPartyStoragePartitioning", "BlockOriginHeaderModificationOnRedirect", "AvoidCorsURLLoaderRestartOnRedirect",
+    "Translate", "AutoDeElevate", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled",
+    "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
+)
+# The HTTPS-First feature names in the binary this launch runs, Playwright 1.64.0's chrome-headless-shell (Chromium
+# 156.0.8078.4; the image's, by its SHA-256, and the arm64 build hold the same), which holds no HttpsUpgrades feature
+# and no https-only preference: off, so no page should be tried over https first (W5's live probe is the proof).
+HTTPS_FIRST = ("HttpsFirstBalancedModeAutoEnable", "HttpsFirstBalancedModeAutoEnableDesktop",
+               "HttpsFirstModeV2ForTypicallySecureUsers")
+# The schemes of a URL an http call never sends: each one a page tries is counted under that page (https_unsent), up
+# to MAX_UNSENT (parse.MAX_API_UNSENT, browse.py's MAX_REQUESTS), since the page sets how many it tries.
+SECURE = ("https://", "wss://")
+MAX_UNSENT = 512
+# The failure text of a request that died at the dead proxy: Chromium turns any failed connect to a socks proxy into
+# this (net/socket/socks_connect_job.cc). A wall's block or a cancel is not it: the wall counted that try already, and
+# a cancelled one never left.
+DEAD_PROXY = "net::ERR_PROXY_CONNECTION_FAILED"
+# The relay's own fixed answers (proxy/relay.py `answer` and `ANSWERS`, which a test holds this equal to): a status and
+# its reason, with Content-Length 0 and Connection close and no other header. A navigation answered so got nothing from
+# the target, so its page did not open. A target that sends these very bytes reads as unreached, which claims less.
+RELAY_ANSWERS = {400: "Bad Request", 403: "Forbidden", 431: "Request Header Fields Too Large", 502: "Bad Gateway"}
+RELAY_ANSWER_HEADERS = {"content-length": "0", "connection": "close"}
+
+
+def relay_answered(response: Any) -> bool:
+    """Whether a response the browser got is one of the relay's own fixed answers, not a reply from the target."""
+    return RELAY_ANSWERS.get(response.status) == response.status_text and dict(response.headers) == RELAY_ANSWER_HEADERS
+
+
+def launch_args(origin: Any) -> list[str]:
+    """browse.py's switches with the relay's rules in place of its own: every http URL to the relay, every other
+    scheme to the dead proxy, and <-loopback> the bypass list's one entry, so nothing goes direct, the origin and
+    loopback included; the resolver rule's catch-all excludes the relay's own address, which Chromium otherwise maps
+    to nothing as it maps every name; then the one --disable-features list. browse.launch_args is unchanged.
+    A base list without exactly one of each switch the mapper rewrites is refused, so the launch fails
+    rather than run with no proxy rule."""
+    host = RELAY.rpartition(":")[0]
+    mine = {"--proxy-server=": lambda arg: f"--proxy-server={PROXY_RULES}",
+            "--proxy-bypass-list=": lambda arg: "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=": lambda arg: f"{arg}, EXCLUDE {host}"}
+    base = browse.launch_args(origin)
+    if sorted(p for arg in base for p in mine if arg.startswith(p)) != sorted(mine):
+        raise RuntimeError("browse.py's launch switches do not hold one proxy rule, one bypass list and one resolver rule")
+    out = [next((mine[p](arg) for p in mine if arg.startswith(p)), arg) for arg in base]
+    return [*out, "--disable-features=" + ",".join((*PLAYWRIGHT_DISABLED, *HTTPS_FIRST))]
+
+
+def launch(chromium: Any, origin: Any) -> Any:
+    """The one way the mapper starts Chromium: headless with no channel, which is Playwright's chrome-headless-shell,
+    under Chromium's own sandbox, with launch_args."""
+    return chromium.launch(headless=True, chromium_sandbox=True, args=launch_args(origin))
 
 
 def _part(value: dict[str, Any] | str) -> str:
@@ -250,6 +325,48 @@ class Mapper(browse.Job):
         self.lines: list[dict[str, Any]] = []
         # The browser contexts target discovery named for page targets: the jars the stub clears.
         self.contexts: set[str] = set()
+        # Per page path, the https and wss URLs the page tried while it was the one open, none of which left.
+        self.unsent: dict[str, int] = {}
+
+    def _unsent(self, url: str) -> None:
+        """Counts `url` under the page open now when it is an https or wss URL, up to MAX_UNSENT."""
+        if self.current is not None and url.startswith(SECURE):
+            self.unsent[self.current] = min(self.unsent.get(self.current, 0) + 1, MAX_UNSENT)
+
+    def route(self, route: Any) -> None:
+        """browse.Job's route, which fails a request off the origin. The stub and this route each fail such a request,
+        and whichever sees it first is the one that does, so each counts an https URL it fails."""
+        if not self.origin.allows(route.request.url):
+            self._unsent(route.request.url)
+        super().route(route)
+
+    def failed(self, request: Any) -> None:
+        """A request Playwright reports failed. An https one that failed at the dead proxy (DEAD_PROXY) got past both
+        walls, which counted none of it. Any other failure is not counted here: the walls' own block (browse.BLOCKED)
+        was counted by the wall, and a request the page cancelled after a wall counted it fails as aborted."""
+        if str(request.failure or "").startswith(DEAD_PROXY):
+            self._unsent(str(request.url))
+
+    def socket(self, websocket: Any) -> None:
+        """A socket the page opened. Every one goes to the dead proxy first (the fallback form), so none connects; a
+        wss one is counted. Playwright reports a socket only while its page is the one open, so a wss socket opened as
+        the page unloads can go uncounted, as can a try no handler sees, such as a WebTransport session."""
+        self._unsent(str(websocket.url))
+
+    def response(self, response: Any) -> None:
+        """browse.Job's mark of a reply from the target, which one of the relay's own fixed answers is not."""
+        try:
+            if relay_answered(response):
+                return
+        except Exception:  # a response whose fields cannot be read: not one this job can count
+            return
+        super().response(response)
+
+    def wire(self, context: Any) -> None:
+        """browse.Job's wiring, with the two reports of what failed past the interceptors."""
+        super().wire(context)
+        context.on("requestfailed", self.failed)
+        self.page.on("websocket", self.socket)
 
     def target(self, params: Any) -> None:
         """browse.Job's tripwire, and the browser context of each page target, whose cookie jar the stub clears."""
@@ -266,6 +383,7 @@ class Mapper(browse.Job):
         if self.ledger_count > browse.MAX_REQUESTS or not self.origin.allows(url):
             self.capped = self.capped or self.ledger_count > browse.MAX_REQUESTS
             self.counts["failed"] += 1
+            self._unsent(url)
             session.send("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
         elif passes(params) and self.contexts:
             for context in sorted(self.contexts):
@@ -288,12 +406,15 @@ class Mapper(browse.Job):
                            "header_names": [str(name) for name in headers], "body": body_shape(request, headers)})
 
     def open(self, path: str) -> int | None:
-        """Opens one page; its status, or None when the target never answered its load."""
+        """Opens one page; its status, or None when the target never answered its load, the relay's own fixed answer
+        (relay_answered) included."""
         ms = int(min(browse.STEP_SECONDS, self.deadline - browse.clock()) * 1000)
         self.current = path
         self.opening = True
         try:
             answer = self.page.goto(self.origin.url(path), timeout=ms, wait_until="load")
+            if answer is not None and relay_answered(answer):
+                answer = None
         except Exception:  # a load that fails is a page that did not open; the next page still runs
             answer = None
         finally:
@@ -334,7 +455,8 @@ class Mapper(browse.Job):
             stopped = stopped or "cap"
         opened = {path for path, code in status.items() if code is not None}
         requests = [line for line in self.lines if line["page"] in opened]
-        out = [{"kind": "page", "path": path, "status": status[path]} for path in pages]
+        out = [{"kind": "page", "path": path, "status": status[path], "https_unsent": self.unsent.get(path, 0)}
+               for path in pages]
         out += requests
         out.append({"kind": "summary", "pages": len(pages), "opened": len(opened), "passed": self.counts["passed"],
                     "answered": len(requests), "failed": self.counts["failed"], "stopped": stopped})
@@ -363,7 +485,7 @@ def _run(job: Mapper, pages: list[str], out: Any, err: Any) -> int:
 
     with sync_playwright() as playwright:
         try:
-            browser = browse.launch(playwright.chromium, job.origin)
+            browser = launch(playwright.chromium, job.origin)
         except Exception as exc:
             print(json.dumps({"failed": "the browser did not start", "error": type(exc).__name__}), file=err)
             return 3

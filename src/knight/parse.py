@@ -381,11 +381,14 @@ _API_KEYS = {"script": ("kind", "path", "status", "content_type", "sha256", "siz
 # 9110 section 5.6.2 of at most MAX_HEADER_NAME characters, at most MAX_HEADER_NAMES of them, and its body as one closed
 # word with a byte count and, for a JSON object, a key count: never a header value or a byte of the body.
 MAX_API_PAGES = 16
+# The most https and wss tries a browser page line counts: the page sets how many it makes, so the mapper stops there
+# (browser/apimap.py MAX_UNSENT, browse.py's request cap) and a larger count is refused.
+MAX_API_UNSENT = 512
 MAX_HEADER_NAMES = 32
 MAX_HEADER_NAME = 64
 HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 API_BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
-_BROWSER_KEYS = {"page": ("kind", "path", "status"),
+_BROWSER_KEYS = {"page": ("kind", "path", "status", "https_unsent"),
                  "request": ("kind", "page", "method", "path", "header_names", "body"),
                  "summary": ("kind", "pages", "opened", "passed", "answered", "failed", "stopped")}
 _BODY_KEYS = ("kind", "bytes", "keys")
@@ -493,8 +496,9 @@ def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
 
 def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
     """The browser mapper's lines: pages first, each a path of the origin the harness listed, once, with the status it
-    loaded with or None; then one request line for each request the app tried that the mapper answered itself, naming
-    a page listed before it that opened; then the summary, which counts the pages, those that opened and the request
+    loaded with or None and its count of https and wss URLs that never left (https_unsent); then one request line for
+    each request the app tried that the mapper answered itself, naming a page listed before it that opened; then the
+    summary, which counts the pages, those that opened and the request
     lines, a dropped one included, and gives the mapper's own counts of what it let through and what it failed off the
     origin. A request's path is cut at its query or fragment, each segment that is a value by its shape is written {}
     (api_folded: a value its shape cannot show, such as a word or a short identifier, is kept, and some fixed names
@@ -528,12 +532,16 @@ def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
 
 
 def _api_page(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> None:
-    """Check one page record and note under its path whether it opened."""
+    """Check one page record and note under its path whether it opened. Its https_unsent is the mapper's count of the
+    https and wss URLs the page tried, none of which left (an http call sends none): a whole number, kept in the
+    evidence alone, so a thin map says why."""
     path, status = doc["path"], doc["status"]
     if not isinstance(path, str) or len(path) > MAX_FIELD or not PATH.fullmatch(path) or path in pages:
         raise ParseError(f"api map line {n}: the page path is not a printable path of the origin, or repeats")
     if status is not None and (type(status) is not int or not 100 <= status <= 599):
         raise ParseError(f"api map line {n}: status is not an HTTP status")
+    if type(doc["https_unsent"]) is not int or not 0 <= doc["https_unsent"] <= MAX_API_UNSENT:
+        raise ParseError(f"api map line {n}: https_unsent is not a count of at most {MAX_API_UNSENT}")
     if len(pages) >= MAX_API_PAGES:
         raise ParseError(f"api map output holds more than {MAX_API_PAGES} pages")
     pages[path] = status is not None

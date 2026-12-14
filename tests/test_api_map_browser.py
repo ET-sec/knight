@@ -6,6 +6,7 @@ No Docker and no browser: a fake browser emits the requests a page would make, a
 what the mapper told it to do with each.
 """
 
+import ast
 import base64
 import contextlib
 import importlib.util
@@ -49,6 +50,11 @@ def apimap():
 # --- a fake Playwright ----------------------------------------------------------------------------------------------
 
 
+def reply(status, status_text, headers):
+    """A response as Playwright gives one: its status, its reason and its headers, names lower-cased."""
+    return types.SimpleNamespace(status=status, status_text=status_text, headers=headers)
+
+
 class Session:
     def __init__(self):
         self.handlers, self.sent = {}, []
@@ -84,10 +90,19 @@ class Page:
             self.world.messages.append([method for method, _ in sent])
             done, last = sent[-1]
             self.world.answers.append((params["request"]["url"], done, last))
+        # What Playwright then reports of the load: each request that failed, with its error text, and each socket.
+        for url, failure in self.world.failed.get(path, []):
+            for handler in self.world.context.handlers.get("requestfailed", []):
+                handler(types.SimpleNamespace(url=url, failure=failure))
+        for url in self.world.sockets.get(path, []):
+            for handler in self.handlers.get("websocket", []):
+                handler(types.SimpleNamespace(url=url))
         if path == "about:blank":
             return None
+        if path in self.world.replies:
+            return self.world.replies[path]
         status = self.world.status.get(path, 200)
-        return None if status is None else types.SimpleNamespace(status=status)
+        return None if status is None else reply(status, "OK", {"content-type": "text/html", "date": "Mon, 14 Dec 2026"})
 
     def wait_for_load_state(self, state=None, timeout=None):
         self.world.settled.append((state, timeout))
@@ -95,7 +110,7 @@ class Page:
 
 class Context:
     def __init__(self, world, options):
-        self.world, self.options, self.scripts, self.cookies_added = world, options, [], []
+        self.world, self.options, self.scripts, self.cookies_added, self.handlers = world, options, [], [], {}
         world.context = self
 
     def add_init_script(self, script):
@@ -108,7 +123,7 @@ class Context:
         pass
 
     def on(self, event, handler):
-        pass
+        self.handlers.setdefault(event, []).append(handler)
 
     def set_default_timeout(self, ms):
         pass
@@ -144,6 +159,11 @@ class World:
         self.session, self.during, self.status = Session(), {}, {}
         self.opened, self.answers, self.settled, self.launched, self.context = [], [], [], None, None
         self.late, self.pending, self.messages, self.context_id = {}, [], [], "context-1"
+        # Per page path: the (URL, error text) of each request Playwright reports failed, and each socket's URL.
+        self.failed: dict[str, list[tuple[str, str]]] = {}
+        self.sockets: dict[str, list[str]] = {}
+        # Per page path, the response its load gets in place of an ordinary one (reply), such as one of the relay's own.
+        self.replies: dict[str, types.SimpleNamespace] = {}
 
     def launch(self, **kw):
         self.launched = kw
@@ -354,7 +374,7 @@ def test_a_run_in_which_no_page_opened_is_refused_as_unreached_and_still_prints_
     world.status["/"] = None
     code, lines, summary, _ = run(apimap, world)
     assert code == apimap.browse.REFUSED and summary["refusal"] == "target_unreached"
-    assert lines == [{"kind": "page", "path": "/", "status": None},
+    assert lines == [{"kind": "page", "path": "/", "status": None, "https_unsent": 0},
                      {"kind": "summary", "pages": 1, "opened": 0, "passed": 0, "answered": 0, "failed": 0,
                       "stopped": None}]
 
@@ -374,11 +394,200 @@ def test_a_target_the_tripwire_refuses_prints_no_line(apimap, world, monkeypatch
 # --- the walls it shares with browse.py ------------------------------------------------------------------------------
 
 
-def test_chromium_starts_under_its_own_sandbox_with_browse_pys_launch_switches(apimap, world):
+def test_chromium_starts_headless_with_no_channel_under_its_own_sandbox_with_the_mappers_own_switches(apimap, world):
+    # Headless with no channel is Playwright 1.64.0's chromium-headless-shell, whose binary holds no HttpsUpgrades
+    # feature (W4); a channel or a headed launch would run the full Chromium, which has it, and fails here first.
     run(apimap, world)
     origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
-    assert world.launched == {"headless": True, "chromium_sandbox": True, "args": apimap.browse.launch_args(origin)}
+    assert world.launched == {"headless": True, "chromium_sandbox": True, "args": apimap.launch_args(origin)}
     assert ("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}) in world.session.sent
+
+
+# --- Chromium's switches behind the relay -------------------------------
+
+# Playwright 1.64.0's own --disable-features list, in its order: chromiumSwitches.ts in the wheel browser/tool.lock pins.
+PLAYWRIGHT_DISABLED = [
+    "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "DialMediaRouteProvider",
+    "GlobalMediaControls", "HttpsUpgrades", "LensOverlay", "MediaRouter", "PaintHolding",
+    "ThirdPartyStoragePartitioning", "BlockOriginHeaderModificationOnRedirect", "AvoidCorsURLLoaderRestartOnRedirect",
+    "Translate", "AutoDeElevate", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled",
+    "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
+]
+# The HTTPS-First feature names the image's chrome-headless-shell (Chromium 156.0.8078.4) holds.
+HTTPS_FIRST = ["HttpsFirstBalancedModeAutoEnable", "HttpsFirstBalancedModeAutoEnableDesktop",
+               "HttpsFirstModeV2ForTypicallySecureUsers"]
+
+
+def test_every_http_url_goes_to_the_relay_and_every_other_scheme_to_the_dead_proxy_and_nothing_bypasses(apimap):
+    # The fallback form: http to the relay, every other scheme (ws and wss first) to the dead proxy, so no scheme goes
+    # direct; and <-loopback> as the bypass list's one entry, so a page's loopback URL goes to the relay and is refused
+    # there, and the origin is not in the list.
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    proxies = [arg for arg in apimap.launch_args(origin) if arg.startswith("--proxy-")]
+    assert proxies == ["--proxy-server=http=127.0.0.1:3128;socks=socks5://ws-sink.invalid:9",
+                       "--proxy-bypass-list=<-loopback>"]
+
+
+def test_the_resolver_rules_catch_all_leaves_the_relays_own_address_alone(apimap):
+    # Chromium looks a proxy's own host up through the same rules, and the catch-all matches an
+    # address as well as a name (net/base/host_mapping_rules.cc), so without the exclusion the relay at 127.0.0.1
+    # resolves to nothing and no page loads. Every other name still maps to nothing; the browser dials no name of its
+    # own.
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    rules = [arg for arg in apimap.launch_args(origin) if arg.startswith("--host-resolver-rules=")]
+    assert rules == ["--host-resolver-rules=MAP shop.lab.test 10.20.30.40, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"]
+
+
+def test_the_mappers_other_switches_are_browse_pys_and_browse_keeps_its_own(apimap):
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    theirs = apimap.browse.launch_args(origin)
+    rewritten = ("--proxy-", "--host-resolver-rules=")
+    mine = [arg for arg in apimap.launch_args(origin) if not arg.startswith((*rewritten, "--disable-features="))]
+    assert mine == [arg for arg in theirs if not arg.startswith(rewritten)]
+    assert [arg for arg in theirs if arg.startswith(rewritten)] == [
+        "--host-resolver-rules=MAP shop.lab.test 10.20.30.40, MAP * ~NOTFOUND",
+        f"--proxy-server={apimap.browse.PROXY_RULES}", "--proxy-bypass-list=<-loopback>;http://shop.lab.test:3000"]
+    assert not [arg for arg in theirs if arg.startswith("--disable-features")]
+
+
+@pytest.mark.parametrize("switch", ["--proxy-server=", "--proxy-bypass-list=", "--host-resolver-rules="])
+def test_a_base_list_without_one_of_each_switch_the_mapper_rewrites_starts_no_browser(apimap, world, monkeypatch, switch):
+    # The mapper rewrites browse.py's switches in place, so a later browse.py that lost
+    # its proxy rule would leave the mapper with none. A missing or doubled one is refused, and no browser starts.
+    origin, timeout, pages = apimap.job_of([*ARGV, "--pages", '["/"]'])
+    whole = apimap.browse.launch_args(origin)
+    one = next(arg for arg in whole if arg.startswith(switch))
+    for base in ([arg for arg in whole if arg != one], [*whole, one]):
+        monkeypatch.setattr(apimap.browse, "launch_args", lambda _origin, base=base: base)
+        with pytest.raises(RuntimeError):
+            apimap.launch_args(origin)
+        out, err = io.StringIO(), io.StringIO()
+        assert apimap.run(origin, timeout, pages, out, err) == 3 and world.launched is None and out.getvalue() == ""
+
+
+def test_one_feature_switch_carries_playwrights_own_list_whole_and_then_the_https_first_features(apimap):
+    # Playwright puts a launch's switches after its own, and Chromium keeps a switch's last value, so this one list
+    # replaces Playwright's: without its names it would turn them back on. HttpsUpgrades is Playwright's own.
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    switches = [arg for arg in apimap.launch_args(origin) if arg.startswith("--disable-features")]
+    assert switches == ["--disable-features=" + ",".join(PLAYWRIGHT_DISABLED + HTTPS_FIRST)]
+    lock = json.loads((ROOT / "browser" / "tool.lock").read_text(encoding="utf-8"))
+    built_from = (ROOT / "browser" / "Dockerfile").read_text(encoding="utf-8")
+    # The copy is 1.64.0's: a new Playwright needs its chromiumSwitches.ts read again, and the image's Chromium too.
+    assert lock["version"] == "1.64.0" and "mcr.microsoft.com/playwright/python:v1.64.0-noble@" in built_from
+
+
+def test_the_relay_address_is_relaycalls_port_on_the_loopback_address_relay_py_listens_on(apimap):
+    from knight import relaycall
+
+    said = {}
+    for node in ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
+            said.update({target.id: node.value.value for target in node.targets if isinstance(target, ast.Name)})
+    assert apimap.RELAY == f"{said['LISTEN_HOST']}:{relaycall.PORT}" == f"127.0.0.1:{said['DEFAULT_LISTEN_PORT']}"
+
+
+# --- the https and wss a page tried (W4: a thin map says why) --------------------------------
+
+
+def test_each_page_line_counts_the_https_and_wss_its_page_tried_each_unsent_whichever_wall_ended_it(apimap, world):
+    world.during["/"] = [
+        paused("GET", "", "Image", url="https://shop.lab.test/a.png"),  # off the origin by its scheme: the stub fails it
+        paused("GET", "", "Script", url="http://cdn.example.test/x.js"),  # off the origin, but http: not counted
+    ]
+    world.failed["/"] = [
+        ("https://shop.lab.test/b.png", "net::ERR_PROXY_CONNECTION_FAILED"),  # past both interceptors: the dead proxy
+        ("https://shop.lab.test/a.png", "net::ERR_BLOCKED_BY_CLIENT"),  # the stub's own failure, counted once above
+        # One the page cancelled after the stub counted it, and a failure that is not the dead proxy's.
+        ("https://shop.lab.test/a.png", "net::ERR_ABORTED"),
+        ("https://shop.lab.test/d.png", "net::ERR_CONNECTION_RESET"),
+        ("http://shop.lab.test/c.png", "net::ERR_CONNECTION_RESET"),  # an http request: not counted
+    ]
+    world.sockets["/"] = ["wss://shop.lab.test/live", "ws://shop.lab.test/plain"]  # D7 sends both to the dead proxy
+    code, lines, summary, text = run(apimap, world, pages=("/", "/two"))
+    assert [line for line in lines if line["kind"] == "page"] == [
+        {"kind": "page", "path": "/", "status": 200, "https_unsent": 3},
+        {"kind": "page", "path": "/two", "status": 200, "https_unsent": 0}]
+    assert code == 0 and parse.api_map_v1(text.encode()) == []
+
+
+def test_a_page_whose_own_load_went_to_https_says_so_though_it_never_opened(apimap, world):
+    world.during["/"] = [paused("GET", "", "Document", url="https://shop.lab.test/")]
+    world.status["/"] = None
+    code, lines, summary, _ = run(apimap, world)
+    assert code == apimap.browse.REFUSED and lines[0] == {"kind": "page", "path": "/", "status": None, "https_unsent": 1}
+
+
+def test_an_https_url_playwrights_own_route_fails_is_counted_under_the_page_open(apimap):
+    # The stub and Playwright's route each fail an https URL off the origin: whichever sees it first fails it, and the
+    # other never does, so each counts what it fails.
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    job = apimap.Mapper(origin, apimap.browse.clock() + 300)
+    job.current = "/"
+    said = []
+    for url in ("https://shop.lab.test/x", "http://shop.lab.test:3000/y"):
+        job.route(types.SimpleNamespace(request=types.SimpleNamespace(url=url), abort=said.append,
+                                        continue_=lambda: said.append("continued")))
+    assert said == ["blockedbyclient", "continued"] and job.unsent == {"/": 1}
+
+
+def test_the_count_stops_at_the_cap_the_parser_holds_it_to(apimap, world):
+    # The page sets how many sockets it opens, so the count stops at a cap.
+    assert apimap.MAX_UNSENT == parse.MAX_API_UNSENT == apimap.browse.MAX_REQUESTS
+    world.sockets["/"] = [f"wss://shop.lab.test/s{n}" for n in range(apimap.MAX_UNSENT + 5)]
+    code, lines, summary, text = run(apimap, world)
+    assert code == 0 and lines[0]["https_unsent"] == apimap.MAX_UNSENT and parse.api_map_v1(text.encode()) == []
+
+
+# --- what the relay answers itself ------------------------------------------------------
+
+RELAY_SAID = {"content-length": "0", "connection": "close"}
+
+
+def test_a_load_the_relay_answered_itself_is_a_page_that_did_not_open(apimap, world):
+    # Behind the relay a closed port is the relay's own 502, and a refused load its 403; Chromium hands either to the
+    # page as its response. Neither is a reply from the target, so neither page opens and the run is unreached.
+    world.replies["/"] = reply(502, "Bad Gateway", RELAY_SAID)
+    world.replies["/denied"] = reply(403, "Forbidden", RELAY_SAID)
+    code, lines, summary, _ = run(apimap, world, pages=("/", "/denied"))
+    assert code == apimap.browse.REFUSED and summary["refusal"] == "target_unreached"
+    assert [(line["path"], line["status"]) for line in lines if line["kind"] == "page"] == [("/", None), ("/denied", None)]
+
+
+def test_a_targets_own_error_reply_still_opens_its_page(apimap, world):
+    # A target's 502 carries headers of its own. One that copies the relay's bytes exactly reads as unreached, which
+    # claims less, never more.
+    world.replies["/"] = reply(502, "Bad Gateway", {**RELAY_SAID, "server": "nginx"})
+    code, lines, summary, _ = run(apimap, world)
+    assert code == 0 and lines[0] == {"kind": "page", "path": "/", "status": 502, "https_unsent": 0}
+
+
+def test_the_relays_own_answer_never_marks_the_run_reached(apimap):
+    origin = apimap.job_of([*ARGV, "--pages", '["/"]'])[0]
+    job = apimap.Mapper(origin, apimap.browse.clock() + 300)
+    job.page, job.opening = types.SimpleNamespace(main_frame=object()), True
+
+    def navigation(headers):
+        answer = reply(502, "Bad Gateway", headers)
+        answer.frame, answer.url = job.page.main_frame, ORIGIN + "/"
+        answer.request = types.SimpleNamespace(is_navigation_request=lambda: True)
+        return answer
+
+    job.response(navigation(RELAY_SAID))
+    assert job.reached is False
+    job.response(navigation({**RELAY_SAID, "server": "nginx"}))
+    assert job.reached is True
+
+
+def test_the_relays_fixed_answers_are_the_ones_relay_py_writes(apimap):
+    tree = ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8"))
+    [answer] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "answer"]
+    [template] = [node.value for node in ast.walk(answer) if isinstance(node, ast.Constant) and isinstance(node.value, bytes)]
+    assert template == b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    [answers] = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "ANSWERS" for target in node.targets)]
+    assert {key.value: call.args[1].value.decode() for key, call in zip(answers.keys, answers.values, strict=True)} == apimap.RELAY_ANSWERS
+    assert apimap.RELAY_ANSWER_HEADERS == RELAY_SAID
 
 
 @pytest.mark.parametrize("pages,why", [

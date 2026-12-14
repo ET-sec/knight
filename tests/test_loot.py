@@ -1928,7 +1928,7 @@ def test_a_browser_candidates_header_names_keep_no_token_and_stay_names():
     # scrubbed with the kind alone and stays a token of the header grammar, a JSON Web Token (JWT) of 63 characters
     # included. It failed before its fix: loot.FIELDS scrubbed no header name.
     names = ["accept", API_SECRETS[2], f"x-{API_SECRETS[4]}", f"x-slack-{API_SECRETS[5]}", API_SECRETS[3]]
-    lines = [{"kind": "page", "path": "/account", "status": 200},
+    lines = [{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0},
              {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
               "body": {"kind": "none", "bytes": 0, "keys": None}},
              {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]
@@ -1950,7 +1950,7 @@ def test_a_header_name_the_scrub_must_cut_is_dropped_and_counted_and_the_names_s
     long_name = "x-" + "a" * 41 + "-AKIAKNIGHTCANARY0003"
     assert len(long_name) == parse.MAX_HEADER_NAME
     names = ["accept", "x-AKIAKNIGHTCANARY0001", "x-AKIAKNIGHTCANARY0002", long_name]
-    lines = [{"kind": "page", "path": "/account", "status": 200},
+    lines = [{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0},
              {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
               "body": {"kind": "none", "bytes": 0, "keys": None}},
              {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]

@@ -259,8 +259,8 @@ BODY_NONE = {"kind": "none", "bytes": 0, "keys": None}
 BODY_WORDS = ("none", "json_object", "json_array", "json_other", "form", "multipart", "text", "binary")
 
 
-def browser_page(path="/account", status=200):
-    return {"kind": "page", "path": path, "status": status}
+def browser_page(path="/account", status=200, https_unsent=0):
+    return {"kind": "page", "path": path, "status": status, "https_unsent": https_unsent}
 
 
 def browser_request(path="/api/orders", method="POST", page="/account", header_names=None, body=None):
@@ -405,6 +405,28 @@ def test_a_dropped_request_still_counts_and_the_passed_and_failed_counts_are_the
                    stopped="cap") == browser(browser_request())
 
 
+def test_a_page_line_counts_the_https_and_wss_its_page_tried_and_the_count_is_kept_nowhere():
+    # Relay wiring W4: each page line says how many https or wss URLs its page tried, none of which left; the
+    # evidence holds it, and no candidate does.
+    tried = browser(browser_request(), page_lines=[browser_page(https_unsent=3)])
+    assert tried == browser(browser_request()) and "https_unsent" not in json.dumps(tried)
+    # Up to the mapper's cap, and no further: see the refusals below.
+    assert browser(browser_request(), page_lines=[browser_page(https_unsent=parse.MAX_API_UNSENT)]) == tried
+
+
+@pytest.mark.parametrize("https_unsent", [-1, True, 1.0, "2", None, [1], parse.MAX_API_UNSENT + 1])
+def test_a_page_lines_https_count_that_is_not_a_whole_number_refuses_the_output(https_unsent):
+    with pytest.raises(parse.ParseError):
+        browser(browser_request(), page_lines=[browser_page(https_unsent=https_unsent)])
+
+
+def test_a_page_line_without_its_https_count_refuses_the_output():
+    line = browser_page()
+    del line["https_unsent"]
+    with pytest.raises(parse.ParseError):
+        browser(browser_request(), page_lines=[line])
+
+
 def test_browser_output_past_its_caps_is_refused():
     pages = [browser_page(f"/p{i}") for i in range(parse.MAX_API_PAGES + 1)]
     with pytest.raises(parse.ParseError):
@@ -488,8 +510,9 @@ def test_a_static_path_is_not_folded():
 
 
 @pytest.mark.parametrize("line", [
-    b'{"kind": "page", "path": "/account", "status": 200, "status": 404}',
-    b'{"kind": "page", "kind": "request", "path": "/account", "status": 200}',
+    b'{"kind": "page", "path": "/account", "status": 200, "status": 404, "https_unsent": 0}',
+    b'{"kind": "page", "kind": "request", "path": "/account", "status": 200, "https_unsent": 0}',
+    b'{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0, "https_unsent": 2}',
 ])
 def test_a_line_that_repeats_a_key_refuses_the_output(line):
     # json keeps the last value of a repeated key, so a line could say one thing to one reader and another to the
