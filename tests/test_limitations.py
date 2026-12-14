@@ -8716,7 +8716,8 @@ def test_limitations_says_the_browser_api_mapper_can_hold_only_http_origins():
     effect, closed = _api_map_row("Behind the relay, the browser API mapper can hold only an http origin")
     for phrase in ("reads each request in plain text", "inside a `CONNECT` tunnel", "ends no TLS", "`https` origin"):
         assert phrase in effect, phrase
-    assert "ending TLS" in closed
+    # 17B's relay wiring, W3c: the run loop refuses an https map since W3a, so the column names that, not a plan.
+    assert "ending TLS" in closed and "`run.RELAY_HTTPS`" in closed and "the call that wires it" not in closed
     assert "requests in origin form inside the tunnel" in RELAY_TEXT.read_text()
 
 
@@ -8755,3 +8756,93 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
         assert phrase in section, phrase
     for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`"):
         assert stale not in section, stale
+
+
+# --- what the relay leaves open, each in a row of its own, and the relay in the architecture --
+# Decision D6, and a cookie value in a URL. Each test below
+# failed before W3c: no row, column, table row or catalog note said these things.
+
+
+def _gap_names() -> list[str]:
+    return [row[0] for row in _gap_rows()]
+
+
+def test_limitations_says_a_cookie_value_the_target_chose_passes_both_walls_in_a_url():
+    gap = "A cookie value the target chose passes both walls once page script puts it in a URL"
+    effect, closed = _api_map_row(gap)
+    for phrase in ("`Set-Cookie`", "the page's own script", "an image or page URL", "both walls pass",
+                   "the target's own value going back to the target", "no `Cookie` header, no `Authorization` header and no body",
+                   "a limit and not a leak"):
+        assert phrase in effect, phrase
+    assert "None planned" in closed
+    # Beside the fake token's row, which says what the walls match.
+    names = _gap_names()
+    assert names.index(gap) == names.index("The fake token is matched as its bytes, and by the mapper once unescaped") + 1
+    # The walls refuse what the row says: a Cookie header and the token's bytes, in the mapper and in the relay.
+    assert 'CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})' in APIMAP_TEXT.read_text()
+    assert "a Cookie header (cookie)" in RELAY_TEXT.read_text()
+
+
+def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_relay():
+    gap = "A browser map of an http origin stops where the browser turns a page into https"
+    effect, closed = _api_map_row(gap)
+    for phrase in ("`run.RELAY_HTTPS`", "the dead proxy", "`PROXY_RULES` in `browser/browse.py`", "unreached",
+                   "a whole top-level name on its preload list", "a domain preloaded with its subdomains",
+                   "an origin that redirects to https", "`upgrade-insecure-requests`", "that first document and nothing after it",
+                   "https-first", "W4", "`Strict-Transport-Security`", "RFC 6797 section 8.1", "a fresh browser and context"):
+        assert phrase in effect, phrase
+    assert "W4 of the relay wiring plan" in closed and "ending TLS" in closed
+    names = _gap_names()
+    assert names.index(gap) == names.index("Behind the relay, the browser API mapper can hold only an http origin") + 1
+    # The dead proxy is a name that never resolves (.invalid, RFC 6761).
+    assert 'PROXY_RULES = "socks5://ws-sink.invalid:9"' in (ROOT / "browser" / "browse.py").read_text()
+
+
+def test_limitations_says_the_relays_count_of_requests_for_another_origin_names_no_cause():
+    effect, closed = _api_map_row("The relay's count of requests for another origin names no cause")
+    for phrase in ("`authority_refused`", "does not say that the mapper's own check missed one", "the browser makes on its own",
+                   "`sendBeacon`", "`keepalive` fetch", "no switch in this build"):
+        assert phrase in effect, phrase
+    assert "decision D6" in closed
+    from knight import relaycall
+
+    assert "authority_refused" in relaycall.REFUSALS
+    assert "sendBeacon and keepalive fetch, have no switch in this build" in (ROOT / "browser" / "browse.py").read_text()
+
+
+def test_limitations_says_the_relay_leaves_via_out_on_purpose():
+    import ast
+
+    effect, closed = _api_map_row("The relay names itself to no target, against HTTP's rule for a proxy")
+    for phrase in ("`Via`", "RFC 9110 section 7.6.3", "on purpose", "a fingerprint for no gain", "one fixed address",
+                   "no loop to detect"):
+        assert phrase in effect, phrase
+    assert "None planned" in closed and "on purpose" in closed
+    # proxy/relay.py writes no Via header: no string or bytes it holds is that header's name.
+    held = [node.value for node in ast.walk(ast.parse(RELAY_TEXT.read_text()))
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))]
+    words = [(value.decode("latin-1") if isinstance(value, bytes) else value).strip().lower() for value in held]
+    assert not [word for word in words if word == "via" or word.startswith("via:")]
+
+
+def test_the_architecture_says_what_of_the_recording_relay_is_built_and_wired() -> None:
+    arch = (ROOT / "docs" / "architecture.md").read_text()
+    lines = arch.split("### Proxies", 1)[1].split("\n\n", 2)[1].splitlines()
+    [relay] = [line for line in lines if line.startswith("| Recording relay")]
+    for phrase in ("`proxy/relay.py`", "`src/knight/relaycall.py`", "127.0.0.1 port 3128", "to the relay's user alone",
+                   "ends no TLS", "`run.RELAY_HTTPS`", "read-only mode alone", "`run.API_MAP_MARKERS`", "never a body",
+                   "never parsed", "`run.RELAY_NOT_INSTALLED`", "W1a", "W1b", "`api-map/browser`"):
+        assert phrase in relay, phrase
+    # Beside the egress proxy's row, the one other proxy built.
+    assert lines.index(relay) == next(i for i, line in enumerate(lines) if line.startswith("| Egress proxy, built")) + 1
+    from knight import relaycall
+
+    assert relaycall.PORT == 3128 and relaycall.UID.startswith("65531:")
+
+
+def test_the_catalog_says_the_browser_mapper_waits_for_the_relays_image_not_its_wiring():
+    """The api-map notes said every call is refused until the relay is wired into a
+    call, which W3b did; what a call waits for now is the relay's image."""
+    notes = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["api-map"]["notes"]
+    assert "until the recording relay is wired" not in notes
+    assert "until the recording relay's image is installed (run.RELAY_NOT_INSTALLED)" in notes
