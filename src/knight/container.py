@@ -203,7 +203,7 @@ from typing import IO, Any, Protocol
 
 from knight import broker as brokers
 from knight import commit as commits
-from knight import anchor, daemons, frames, guard, images, lab, observe, parse, paths, profile, wire
+from knight import anchor, daemons, frames, guard, images, lab, observe, parse, paths, profile, relaycall, wire
 from knight import egress as proxies
 
 MAX_OUTPUT = 64 * 1024 * 1024
@@ -312,6 +312,8 @@ class RunError(Exception):
     # The call's egress proxy report, as `broker` is the broker's; None when the call had no proxy or its report was
     # not read.
     egress: proxies.Report | None = None
+    # The call's relay's report, as `egress` holds the proxy's: None for a call handed no relay or that never closed one.
+    relay: relaycall.Report | None = None
     # Set by _container when the tool exited but a pipe of its stayed open past daemons.READER_END_SECONDS, or its
     # consumer ran past its time: the exit code, which pipes, and what was read, which is incomplete and never parsed.
     # run.py records the call as output_held.
@@ -641,6 +643,8 @@ class Outcome:
     # What the call's egress proxy said it did, once it was closed, its exchanges' bytes among it; None for a call
     # handed no proxy or stopped before it.
     egress: proxies.Report | None = None
+    # The call's relay's report (relaycall.Report): None for a call handed no relay or stopped before it.
+    relay: relaycall.Report | None = None
 
 
 @dataclass(frozen=True)
@@ -913,6 +917,7 @@ class Backend(Protocol):
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
+        relay: relaycall.Launch | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own, or with no network for a `none` spec.
 
@@ -977,6 +982,16 @@ class Backend(Protocol):
         `model_pipe`, and such a call needs one. The tool runs with `-i` as a key's does, and the feed writes the call's
         token, then each reply, until the tool's stdout ends. check_pipe refuses a pipe beside a key, a broker or an
         egress proxy, and for a wrapped tool. A call handed no pipe runs exactly as it did before.
+
+        `relay`, a relaycall.Launch, starts the call's recording relay (proxy/relay.py) where a broker starts, in the
+        broker's order. A profile that maps pages (profile.maps_pages) needs one and every other profile takes none,
+        and check_relay refuses one beside a broker, an egress proxy, a key or a pipe, or on any spec but a guarded one
+        whose address and one port are the relay's. Its guard is started with the relay's user as its owner, so only
+        the relay reaches the call's address. A relaycall.RelayError it raises ends the call as a BrokerError does, and
+        its report lands on the outcome's `relay`. A relay its close did not confirm gone marks the call unstopped, and
+        when the relay, or the tool beside it, may still run, the guard is told to drop all traffic before its removal
+        (guard.drop_one), and a drop not confirmed leaves it standing, named as left. A call handed no relay runs
+        exactly as it did before.
         """
         ...
 
@@ -1601,6 +1616,86 @@ def egress_left(report: proxies.Report | None, name: str, left: Exception | None
     return both
 
 
+def relay_left(report: relaycall.Report | None, name: str, left: Exception | None) -> Exception | None:
+    """`left`, with the call's relay added when its close did not confirm it gone, as egress_left adds a proxy.
+
+    A relay that may still run holds the guard's network, and with it the rule that opens the destination to its user,
+    so the call is marked unstopped for it.
+    """
+    if report is None or not report.unstopped:
+        return left
+    still = f"the relay {name}-relay may still run"
+    if left is None:
+        return RunError(still)
+    both = RunError(f"{left}; {still}")
+    both.__cause__ = left
+    return both
+
+
+def _relay_close(handle: relaycall.Handle | None) -> tuple[relaycall.Report | None, Exception | None]:
+    """Close the call's relay: its report, and None. When the close raised, a report that
+    says the relay may still run, so the call is marked unstopped for it (relay_left) and its guard is told to drop
+    first (Docker._guard_end), and the error, which the call keeps."""
+    if handle is None:
+        return None, None
+    try:
+        return handle.close(), None
+    except Exception as exc:  # noqa: BLE001 - a relay whose close raised may still run: named as left, its error kept
+        return relaycall.Report(refused={}, complete=False, unstopped=True), exc
+
+
+def _guard_owner(launch: object, proxy: object, relay: object) -> dict[str, Any]:
+    """The guard's owner, for a call that runs a broker, an egress proxy or a relay beside its tool: that one user, the
+    only one the guard opens the destination to, so the tool, another user in the same network, reaches loopback alone.
+    Any other call's guard is started with no owner. The three never run together (check_isolation, check_relay)."""
+    for beside, uid in ((proxy, proxies.UID), (launch, brokers.UID), (relay, relaycall.UID)):
+        if beside is not None:
+            return {"owner": int(uid.split(":")[0])}
+    return {}
+
+
+def _beside_labels(isolation: Isolation) -> dict[str, Any]:
+    """The call's labels as a container started beside its tool takes them, so it is found by call and by engagement."""
+    return {"run_id": isolation.run_id, "engagement": isolation.engagement, "lane": isolation.lane,
+            "call_id": isolation.call_id, "attempt": isolation.attempt, "deadline": isolation.deadline}
+
+
+def check_relay(prof: profile.Profile, isolation: Isolation, relay: object, credential: object = None, broker: object = None,
+                egress: object = None, pipe: object = None) -> None:
+    """Refuse a relay anywhere but a call that maps pages, and such a call with none: every backend calls this just
+    after check_pipe, before anything starts.
+
+    The relay is the one door out of a browser map call, so a profile that maps pages takes one and every other profile
+    none, the second half of the run loop's own rule. Its user is the one the guard opens the destination to, so it runs
+    beside no broker and no egress proxy, takes no key on the tool's standard input and no model pipe, and runs on a
+    guarded spec alone, whose address and one port are the ones it dials; and its launch holds a relaycall.Spec and the
+    name of its image, as check_proxy holds the egress proxy's.
+    """
+    tool = prof.data.get("id")
+    if relay is None:
+        if profile.maps_pages(prof):
+            raise RunError(f"{tool} maps pages, and the call was handed no relay: its browser never runs without one")
+        return
+    if not isinstance(relay, relaycall.Launch) or not isinstance(relay.spec, relaycall.Spec) or not isinstance(relay.image, str) or not relay.image:
+        raise RunError("a call's relay is a relaycall.Launch, holding a relaycall.Spec and the name of its image")
+    if not profile.maps_pages(prof):
+        raise RunError(f"{tool} maps no pages, so the call takes no relay")
+    if broker is not None or egress is not None:
+        raise RunError("a call runs one of a broker, an egress proxy and a relay beside its tool: its guard opens the destination to one user")
+    if credential is not None:
+        raise RunError("a call with a relay takes no key on its tool's standard input")
+    if pipe is not None:
+        raise RunError("a call with a relay takes no model pipe")
+    if isolation.mode != GUARDED:
+        raise RunError(f"a relay runs only beside a guarded call, in its guard's network; a {isolation.mode!r} spec takes none")
+    if relay.spec.address != isolation.allowed:
+        raise RunError(f"the relay would connect to {relay.spec.address}, and the call's guard opens only {isolation.allowed}")
+    if isolation.port is None:
+        raise RunError("a relay runs only behind a guard that opens its one port, and the call's guard names none")
+    if relay.spec.port != isolation.port:
+        raise RunError(f"the relay would connect to port {relay.spec.port}, and the call's guard opens only port {isolation.port}")
+
+
 def both_left(container_left: Exception | None, left: Exception | None) -> Exception | None:
     """`left`, why the guard may still stand, with the tool's container added when its removal was not confirmed.
 
@@ -1621,10 +1716,10 @@ def broker_unstarted(failed: Exception | None, left: Exception | None) -> None:
 
     No tool started beside it and no request went out, so the call stays a broker that did not start, with nothing
     sent, rather than a run error, and BrokerError.left says what may still stand so the call is marked unstopped.
-    An egress proxy that did not start, an egress.ProxyError, is raised the same way. Docker.run and
+    An egress proxy that did not start, an egress.ProxyError, and a relay, a relaycall.RelayError, are raised the same way. Docker.run and
     tests/fakebackend.py both call this before ended(); it returns for any other run.
     """
-    if not isinstance(failed, (brokers.BrokerError, proxies.ProxyError)) or left is None:
+    if not isinstance(failed, (brokers.BrokerError, proxies.ProxyError, relaycall.RelayError)) or left is None:
         return
     failed.left = f"{failed.left}; {left}" if failed.left else str(left)
     failed.args = (f"{failed}; {left}",)
@@ -2007,6 +2102,30 @@ class Docker:
             return exc
         return None
 
+    def _guard_end(self, guard_name: str, guarded: bool, relay_tried: bool, relay_report: relaycall.Report | None,
+                   failed: Exception | None, discarded: Exception | None) -> Exception | None:
+        """Remove the call's guard, as _remove does, after telling this guard alone to drop all traffic when a relay's
+        start was tried and the relay, or the tool beside it, is not confirmed gone.
+        Gone is a start refused with its kill confirmed (a
+        RelayError with no `left`), or a close whose report says the relay stopped while the tool's container's removal
+        was confirmed too. Anything else, a start that raised something else, a kill or close not confirmed, a close
+        that gave no report, or a tool's container whose removal was not confirmed, may leave something in the network.
+
+        The guard's rules outlive its container, and they open the destination to the relay's user. The drop is this
+        guard's alone (guard.drop_one), never guard.drop_all's, which would cut every call of the engagement; after it
+        nothing passes, loopback included. A drop not confirmed leaves the guard standing, named as left, since a
+        standing guard still drops everything at its `until`.
+        """
+        if not guarded:
+            return None
+        refused = isinstance(failed, relaycall.RelayError) and failed.left is None and relay_report is None
+        stopped = relay_report is not None and not relay_report.unstopped and discarded is None
+        if relay_tried and not (refused or stopped):
+            why = guard.drop_one(guard_name, daemon=self.daemon)
+            if why is not None:
+                return RunError(f"the guard {guard_name} was told to drop all traffic and did not confirm it ({why}), so it was left standing")
+        return self._remove(guard_name)
+
     def run(
         self,
         prof: profile.Profile,
@@ -2029,6 +2148,7 @@ class Docker:
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
+        relay: relaycall.Launch | None = None,
     ) -> Outcome:
         # A lab call's bundle: refused off the lab network, then written, 0444, in a folder of its own before
         # any docker command, and removed once the call's containers are gone. Both in this try, so a refused call's key
@@ -2038,7 +2158,7 @@ class Docker:
             check_bundle(isolation, bundle)
             bundled = None if bundle is None else bundle_mount(bundle)
             return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe,
-                             None if bundled is None else bundled[1])
+                             None if bundled is None else bundled[1], relay=relay)
         finally:
             if bundled is not None:
                 shutil.rmtree(bundled[0], ignore_errors=True)
@@ -2074,11 +2194,13 @@ class Docker:
         proxy: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: str | None = None,
+        relay: relaycall.Launch | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation, broker=launch, egress=proxy)
         check_delivery(prof, isolation, credential, launch, proxy)
         check_pipe(prof, isolation, pipe, credential, launch, proxy)
+        check_relay(prof, isolation, relay, credential, launch, proxy, pipe)
         check_runtime(isolation, self.identity)
         # The seccomp file is held to the hash the call bound and copied into the home's owner-only seccomp folder here,
         # before the guard and the commit, so a changed file or a folder others can open refuses a call that has spent
@@ -2092,14 +2214,8 @@ class Docker:
         # A none spec has no network, so no guard: the tool runs on Docker's none network and nothing is removed after it.
         guarded = isolation.mode != NONE
         if guarded:
-            # A brokered call's tool shares the guard's namespace with its broker, and a proxied call's with its egress
-            # proxy, so the guard opens the destination to that user alone. Every other call's guard is started with no
-            # owner, as before.
-            owner: dict[str, Any] = {}
-            if proxy is not None:
-                owner = {"owner": int(proxies.UID.split(":")[0])}
-            elif launch is not None:
-                owner = {"owner": int(brokers.UID.split(":")[0])}
+            # The guard opens the destination to the one user beside the tool that may dial it (_guard_owner).
+            owner = _guard_owner(launch, proxy, relay)
             guard.start(
                 isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
                 port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
@@ -2114,6 +2230,9 @@ class Docker:
         report: brokers.Report | None = None
         proxy_handle: proxies.Handle | None = None
         proxy_report: proxies.Report | None = None
+        relay_handle: relaycall.Handle | None = None
+        relay_tried = False
+        relay_report: relaycall.Report | None = None
         memory: MemoryRecord | None = None
         discarded: Exception | None = None
         # OOM-FC: the tool's own Knight-owned parent cgroup and the holder that keeps it alive. parent is set when the
@@ -2231,24 +2350,20 @@ class Docker:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
                     window_cut, timeout = window_cut or cut < timeout, cut
-            if not why and (launch is not None or proxy is not None):
-                # The broker, or the egress proxy, starts last before the tool, in the guard's network, and returns
-                # only once it says it is ready; a BrokerError or ProxyError lands in `failed` below, so no tool starts
-                # beside one that is not ready. It can take its READY_SECONDS, so a bound call names it as its docker
-                # run in flight, in its start stage.
+            if not why and (launch is not None or proxy is not None or relay is not None):
+                # The broker, the egress proxy or the relay starts last before the tool, in the guard's network, and
+                # returns only once it says it is ready; its error lands in `failed` below, so no tool starts beside one
+                # that is not ready. It can take its READY_SECONDS, so it is named as a docker run in flight.
                 with observe.stage("start"), observe.in_flight("docker run"):
                     if launch is not None:
-                        handle = brokers.start(
-                            launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image, guard_name=guard_name,
-                            run_id=isolation.run_id, engagement=isolation.engagement, lane=isolation.lane,
-                            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                        )
+                        handle = brokers.start(launch.spec, launch.credential, daemon=self.daemon, name=name, image=launch.image,
+                                               guard_name=guard_name, **_beside_labels(isolation))
                     elif proxy is not None:
-                        proxy_handle = proxies.start(
-                            proxy, daemon=self.daemon, name=name, guard_name=guard_name,
-                            run_id=isolation.run_id, engagement=isolation.engagement, lane=isolation.lane,
-                            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
-                        )
+                        proxy_handle = proxies.start(proxy, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
+                    elif relay is not None:
+                        # Set before the start, which may leave the relay's container up whatever it raises (_guard_end).
+                        relay_tried = True
+                        relay_handle = relaycall.start(relay, daemon=self.daemon, name=name, guard_name=guard_name, **_beside_labels(isolation))
                 # Its start can take up to its READY_SECONDS, so a halt or a stop in that time, or the window's end,
                 # still keeps the tool from starting, as for the guard's start.
                 why = stopped(True) if stopped else None
@@ -2327,13 +2442,16 @@ class Docker:
                 if handle is not None:
                     with observe.stage("start"), observe.in_flight("docker run"):
                         report = handle.close()
-                # The egress proxy is closed in the same place, for the same reason, and says what it exchanged.
-                if proxy_handle is not None:
+                # The egress proxy or the relay is closed in the same place, for the same reason, and says what it did; a
+                # relay's close that raised is kept as the call's error, and the relay named as left (_relay_close).
+                if proxy_handle is not None or relay_handle is not None:
                     with observe.stage("start"), observe.in_flight("docker run"):
-                        proxy_report = proxy_handle.close()
+                        proxy_report = None if proxy_handle is None else proxy_handle.close()
+                        relay_report, closing = _relay_close(relay_handle)
+                        failed = failed or closing
             finally:
                 try:
-                    left = self._remove(guard_name) if guarded else None
+                    left = self._guard_end(guard_name, guarded, relay_tried, relay_report, failed, discarded)
                 finally:
                     try:
                         # The holder is removed last, after the tool and the guard, so it holds the parent until the
@@ -2350,7 +2468,7 @@ class Docker:
                             shutil.rmtree(trusted, ignore_errors=True)
         # Every container that may still stand is folded into `left`: the broker or proxy's, the tool's own (discarded),
         # the guard's, and the holder's, so a leftover of either feature reaches reconcile and halt.
-        left = both_left(holder_left, egress_left(proxy_report, name, broker_left(report, name, both_left(discarded, left))))
+        left = both_left(holder_left, relay_left(relay_report, name, egress_left(proxy_report, name, broker_left(report, name, both_left(discarded, left)))))
         broker_unstarted(failed, left)
         try:
             outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
@@ -2358,7 +2476,7 @@ class Docker:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = handle is not None
-            exc.egress = proxy_report
+            exc.egress, exc.relay = proxy_report, relay_report
             raise
         # OOM-FC: the parent's count joins Docker's own record, so the verdict (run.memory_verdict) reads both. A call whose tool
         # never ran keeps memory None, as before; its count is not judged.
@@ -2373,7 +2491,7 @@ class Docker:
                 counted, count_why = None, "the tool ran under a runtime that is not runc, so the call's cgroup count cannot be trusted"
             memory = replace(memory, counted=counted, count_why=count_why)
         outcome.closed, outcome.guarded, outcome.broker, outcome.memory = closed, guarded, report, memory
-        outcome.egress = proxy_report
+        outcome.egress, outcome.relay = proxy_report, relay_report
         return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:

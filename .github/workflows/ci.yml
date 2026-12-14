@@ -209,6 +209,7 @@ jobs:
           tests/test_check_repo_docker.py
           tests/test_confirm.py
           tests/test_container_egress.py
+          tests/test_container_relay.py
           tests/test_credential.py
           tests/test_decide.py
           tests/test_defender_layer.py

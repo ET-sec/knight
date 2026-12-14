@@ -713,6 +713,28 @@ def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
     return dropped
 
 
+def drop_one(name: str, *, daemon: daemons.Daemon) -> str | None:
+    """Tell one call's own guard, the running guard named `name`, to drop all traffic, as drop_all tells each guard of
+    an engagement, and no other guard: None once it confirmed the drop, else why Knight cannot say it did. The call's
+    backend asks it before the guard's removal when something beside the call's tool may still run in its network
+    (container.Docker._guard_end). docker ps reads a name filter as a regular expression, so the name is escaped whole
+    and matches itself alone, and the id reaches `docker exec` only because it is shaped like a container id."""
+    try:
+        ids = daemons.running(daemon, "--filter", f"name=^/?{re.escape(name)}$", "--filter", "label=knight.role=guard")
+    except daemons.DaemonError as exc:
+        return str(exc)
+    if ids.more:
+        return f"docker ps's reply was cut, so it cannot show {name} is one guard"
+    if len(ids) != 1:
+        return f"docker ps lists {len(ids)} running guards named {name}"
+    try:
+        answers = _drops(daemon, list(ids))
+    except RuntimeError as exc:
+        # The host gave no thread for the drop: one never asked is one not confirmed.
+        return f"its drop could not start: {exc}"
+    return answers.get(ids[0], f"its drop did not answer within {DROP_SECONDS:g} seconds")
+
+
 def _drops(daemon: daemons.Daemon, ids: list[str]) -> dict[str, str | None]:
     """Tell each guard in `ids` to drop all traffic, DROP_WORKERS at a time, for at most DROP_SECONDS in all.
 

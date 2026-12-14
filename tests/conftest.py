@@ -12,9 +12,11 @@ key in the developer's shell never reaches a test.
 
 A halt, a lane stop and a revoked proof list and kill containers through
 `audit.sweep`, which a halt calls itself and `audit.stop_containers` calls
-for the other two; a guard drop goes through `guard.drop_all`. All three
-fail the test unless it stubs them, so a unit test that halts cannot kill
-containers on the developer's Docker or on CI's. The stopped pass that
+for the other two; a guard drop goes through `guard.drop_all`, and the drop
+of one call's own guard before its removal (container.Docker._guard_end)
+through `guard.drop_one`. All four fail the test unless it stubs them, so a
+unit test that halts cannot kill containers on the developer's Docker or on
+CI's. The stopped pass that
 follows a sweep (`audit._sweep_stopped`) is not stubbed: it asks only the
 daemons the sweep's rows name, so a stub of `audit.sweep` must return no row
 that names a real socket (the stubs here return no row at all). A test whose halt is about
@@ -22,8 +24,8 @@ the halt file and the chain asks for `idle_daemons`: the real sweep runs,
 and every daemon it reaches answers with nothing running, without a docker
 command. A test that fakes the docker command line under them, or puts
 tests/fakebackend.py behind the backend seam, asks for
-`real_stop_containers` (the sweep with it), `real_sweep` or `real_drop_all`
-to run the real code against its fake.
+`real_stop_containers` (the sweep with it), `real_sweep`, `real_drop_all`
+or `real_drop_one` to run the real code against its fake.
 
 Every docker command names its daemon (src/knight/daemons.py). In unit
 tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
@@ -196,6 +198,7 @@ from knight import sandbox  # noqa: E402
 REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_SWEEP = audit.sweep
 REAL_DROP_ALL = guard.drop_all
+REAL_DROP_ONE = guard.drop_one
 REAL_CONFIGURED = keystore.configured
 REAL_PASSPHRASE_PROMPT = keystore.passphrase_prompt
 TEST_PASSPHRASE = b"knight test passphrase"
@@ -341,6 +344,7 @@ def _no_daemon_reached(request, monkeypatch):
     monkeypatch.setattr(audit, "stop_containers", _unstubbed("audit", "stop_containers"))
     monkeypatch.setattr(audit, "sweep", _unstubbed("audit", "sweep"))
     monkeypatch.setattr(guard, "drop_all", _unstubbed("guard", "drop_all"))
+    monkeypatch.setattr(guard, "drop_one", _unstubbed("guard", "drop_one"))
 
 
 @pytest.fixture(autouse=True)
@@ -572,6 +576,12 @@ def idle_daemons(monkeypatch, real_stop_containers):
 def real_drop_all(monkeypatch):
     """The real guard.drop_all, for a test that fakes the docker command line under it."""
     monkeypatch.setattr(guard, "drop_all", REAL_DROP_ALL)
+
+
+@pytest.fixture
+def real_drop_one(monkeypatch):
+    """The real guard.drop_one, for a test that fakes the docker command line under it."""
+    monkeypatch.setattr(guard, "drop_one", REAL_DROP_ONE)
 
 
 @pytest.fixture

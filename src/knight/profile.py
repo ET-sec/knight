@@ -909,6 +909,16 @@ def seccomp_path(name: str, root: Path | None = None) -> Path:
     return (root or repo_root()) / SECCOMP_FOLDER / f"{name}.json"
 
 
+def maps_pages(prof: Profile) -> bool:
+    """Whether the profile's command line names {api_map.pages} (API_MAP_PAGES_SLOT): a browser map, whose browser
+    reaches its target only through the call's recording relay, so every backend runs it with one and every other
+    profile with none (container.check_relay). run.maps_pages reads the same, and tests/test_container_relay.py holds
+    the two equal over every shipped profile."""
+    slot = "{" + API_MAP_PAGES_SLOT + "}"
+    # A profile built with no command line table, as a test or a live probe builds one, maps no pages.
+    return any(slot in template for template in (prof.data.get("argv_by_profile") or {}).values())
+
+
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
     """The profile for this lane and tool, and for a catalog profile when the call names one."""
     return read(lane, tool, root, catalog_profile)[0]

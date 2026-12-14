@@ -86,7 +86,14 @@ starts, in Docker.run's order: it keeps the proxy's spec, the leaf key's bytes
 and its image (`Run.egress_spec`, `egress_key`, `egress_image`), zeroes the
 leaf's key, raises egress.ProxyError with `egress_fails` set, its `left`
 `egress_left`, and at the close says `egress_report`. The owner its guard is started with is not modelled here;
-tests/test_container_egress.py reads it from guard.start's own words.
+tests/test_container_egress.py reads it from guard.start's own words. A call handed a `relay` (a relaycall.Launch) is
+modelled as the proxy is: `Run.relay_spec` and `relay_image`, relaycall.RelayError with `relay_fails` set, its
+`left` `relay_left`, `relay_report` at the close, and a drop of the guard before its removal (`drop` in events),
+which `drop_fails` leaves unconfirmed and the guard standing. The drop follows Docker's rule (container.Docker._guard_end):
+a relay whose start was tried and that is not confirmed gone, or a tool beside it whose container's removal was not
+confirmed. `discard_fails`, when set, is why that removal was not confirmed, as Docker's `_discard` says it: the
+container stays and is named as left. A tool whose kill was not confirmed (`kill_fails`) is left running for a halt to
+find, but Docker removes such a tool with docker rm -f, so that alone asks no drop here either.
 """
 
 from __future__ import annotations
@@ -115,6 +122,7 @@ from knight import broker as kbroker
 from knight import commit as kcommit
 from knight import container, daemons, frames, guard, images, lab, modelshim, paths, profile, supply, wire
 from knight import egress as kegress
+from knight import relaycall as krelay
 
 REAL_WHICH = shutil.which
 # The address the fake daemon reports for every guard on its network, by family, as guard.source_address reads it.
@@ -188,6 +196,9 @@ class Run:
     egress_spec: kegress.Spec | None = None
     egress_key: bytes | None = None
     egress_image: str | None = None
+    # What the call's relay was handed when it started: its spec and its image.
+    relay_spec: krelay.Spec | None = None
+    relay_image: str | None = None
 
     @property
     def profile_id(self) -> str:
@@ -579,6 +590,13 @@ class FakeBackend:
         self.egress_fails: str | None = None
         self.egress_left: str | None = None
         self.on_egress_start: Callable[[kegress.Launch], Any] | None = None
+        # The same for a call's relay, and whether the drop of its guard, asked when the relay may still run, fails.
+        self.relay_report = krelay.Report(refused={}, complete=True, unstopped=False)
+        self.relay_fails: str | None = None
+        self.relay_left: str | None = None
+        self.drop_fails: str | None = None
+        # Why the removal of a tool's container was not confirmed, as Docker._discard says it (see the docstring above).
+        self.discard_fails: str | None = None
         self.runs: list[Run] = []
         self.boxes: list[Box] = []
         # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
@@ -673,10 +691,11 @@ class FakeBackend:
         egress: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
+        relay: krelay.Launch | None = None,
     ) -> container.Outcome:
         try:
             return self._run(prof, argv, image, isolation, name, timeout, stopped, ran, deadline, clock, commit, step, broker, consume, inputs, credential, egress, pipe,
-                             bundle)
+                             bundle, relay=relay)
         finally:
             # As Docker.run: the launch's key, the proxy leaf's and the tool's own are zeroed on every path, a refused or
             # stopped call's included.
@@ -709,6 +728,7 @@ class FakeBackend:
         proxy: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
+        relay: krelay.Launch | None = None,
     ) -> container.Outcome:
         # Docker.run's own first steps, so a spec or a key it refuses, or a gvisor spec its daemon cannot run, never
         # reaches the fake daemon either.
@@ -716,6 +736,7 @@ class FakeBackend:
         container.check_isolation(isolation, broker=launch, egress=proxy)
         container.check_delivery(prof, isolation, credential, launch, proxy)
         container.check_pipe(prof, isolation, pipe, credential, launch, proxy)
+        container.check_relay(prof, isolation, relay, credential, launch, proxy, pipe)
         container.check_runtime(isolation, self.identity)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout, inputs=list(inputs),
                   bundle=bundle)
@@ -752,6 +773,7 @@ class FakeBackend:
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         broker_up, report, holder_left = False, None, None
         proxy_up, proxy_report = False, None
+        relay_up, relay_tried, relay_report = False, False, None
         try:
             why = ask(True)
             if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
@@ -812,7 +834,7 @@ class FakeBackend:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
                     window_cut, run.timeout = window_cut or cut < run.timeout, cut
-            if not why and (launch is not None or proxy is not None):
+            if not why and (launch is not None or proxy is not None or relay is not None):
                 # As Docker.run: the broker, or the egress proxy, starts last before the tool, takes its key and says it
                 # is ready, or raises with no tool started; then the stop is asked and the timeout cut again.
                 if launch is not None:
@@ -833,6 +855,14 @@ class FakeBackend:
                     if self.egress_fails is not None:
                         raise kegress.ProxyError(self.egress_fails, left=self.egress_left)
                     proxy_up = True
+                elif relay is not None:
+                    relay_tried = True
+                    run.relay_spec, run.relay_image = relay.spec, relay.image
+                    with self._lock:
+                        self.events.append(("start", f"{run.name}-relay"))
+                    if self.relay_fails is not None:
+                        raise krelay.RelayError(self.relay_fails, left=self.relay_left)
+                    relay_up = True
                 why = ask(True)
                 if not why:
                     cut = container.capped(run.timeout, deadline, (clock or container._wall)())
@@ -863,7 +893,27 @@ class FakeBackend:
                 with self._lock:
                     self.events.append(("close", f"{run.name}-egress"))
                 proxy_report = self.egress_report
-            left = self._remove(run.guard_box) if run.guard_box is not None else None
+            if relay_up:
+                # The relay too.
+                with self._lock:
+                    self.events.append(("close", f"{run.name}-relay"))
+                relay_report = self.relay_report
+            # As Docker._discard: the tool's container, its removal not confirmed, is named as left.
+            discarded = container.RunError(f"container {run.name} may not have been removed: {self.discard_fails}") if (
+                self.discard_fails is not None and run.tool_box is not None) else None
+            # As Docker._guard_end: a relay whose start was tried and that is not confirmed gone, or the tool beside it,
+            # has this guard alone told to drop all traffic before its removal, and a guard whose drop is not confirmed
+            # stands, named as left.
+            refused = isinstance(failed, krelay.RelayError) and failed.left is None and relay_report is None
+            stopped = relay_report is not None and not relay_report.unstopped and discarded is None
+            may_run = relay_tried and not (refused or stopped)
+            if run.guard_box is not None and may_run:
+                with self._lock:
+                    self.events.append(("drop", run.guard_box.name))
+            if run.guard_box is not None and may_run and self.drop_fails is not None:
+                left = container.RunError(f"the guard {run.guard_box.name} was told to drop all traffic and did not confirm it ({self.drop_fails}), so it was left standing")
+            else:
+                left = self._remove(run.guard_box) if run.guard_box is not None else None
             # OOM-FC: the holder is removed last, after the tool and the guard, as container.Docker._run removes it; a
             # holder that may still stand folds into `left`, so the call is marked unstopped, as for a guard. Its
             # message is _holder_stop's, naming it a holder, not a guard.
@@ -873,7 +923,8 @@ class FakeBackend:
                     holder_left = container.RunError(f"holder {run.holder_box.name} may not have been removed: {self.remove_fails}")
                 else:
                     run.holder_box.state = "removed"
-        left = container.both_left(holder_left, container.egress_left(proxy_report, run.name, container.broker_left(report, run.name, left)))
+        left = container.both_left(holder_left, container.relay_left(relay_report, run.name, container.egress_left(
+            proxy_report, run.name, container.broker_left(report, run.name, container.both_left(discarded, left)))))
         container.broker_unstarted(failed, left)
         try:
             outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
@@ -881,9 +932,10 @@ class FakeBackend:
             exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
             exc.broker = report
             exc.broker_started = broker_up
-            exc.egress = proxy_report
+            exc.egress, exc.relay = proxy_report, relay_report
             raise
         outcome.closed, outcome.guarded, outcome.broker, outcome.egress = closed, guarded, report, proxy_report
+        outcome.relay = relay_report
         if proc is not None:
             outcome.memory = self.memory(run, proc.returncode)
             # OOM-FC (M1/L2): the parent's count joins Docker's own record, as container.Docker._run attaches it. A name
@@ -1112,9 +1164,10 @@ class FakeBackend:
                 # Docker.run reads the tool container's State and then removes it (docker rm -f, container.Docker._discard),
                 # whether the tool finished or a halt or lane stop killed it mid-run, so once run.execute returns the daemon
                 # no longer lists it (`labelled`). This is the live call's own cleanup the sweep's held-lease skip leaves to
-                # it. A kill the daemon did not confirm (`left_running`) is the one case the container may run on, for a
+                # it. A kill the daemon did not confirm (`left_running`) is one case the container may run on, for a
                 # halt to find.
-                if not left_running and run.tool_box.state in ("running", "exited", "killed"):
+                # A removal the daemon did not confirm (`discard_fails`) leaves the container too.
+                if not left_running and self.discard_fails is None and run.tool_box.state in ("running", "exited", "killed"):
                     run.tool_box.state = "removed"
 
     def _lookup(self, run: Run) -> subprocess.CompletedProcess[bytes]:
