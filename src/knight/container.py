@@ -1645,7 +1645,8 @@ def relay_left(report: relaycall.Report | None, name: str, left: Exception | Non
 def _relay_close(handle: relaycall.Handle | None) -> tuple[relaycall.Report | None, Exception | None]:
     """Close the call's relay: its report, and None. When the close raised, a report that
     says the relay may still run, so the call is marked unstopped for it (relay_left) and its guard is told to drop
-    first (Docker._guard_end), and the error, which the call keeps."""
+    first (Docker._guard_end), and the error, which the call keeps unless it already holds an earlier one; the relay is
+    named as left either way."""
     if handle is None:
         return None, None
     try:

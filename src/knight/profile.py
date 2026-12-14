@@ -917,9 +917,10 @@ def maps_pages(prof: Profile) -> bool:
 
 
 def _names_pages(data: dict[str, Any]) -> bool:
-    """maps_pages on a profile's raw data, as validate reads it before any Profile is made: the slot in any template
-    the profile has, a mode's (argv_by_profile) or one an input adds (argv_when_set), since a page list is a page list
-    wherever the command line takes it."""
+    """maps_pages on a profile's raw data, as validate reads it before any Profile is made: the slot in a mode's
+    template (argv_by_profile) or one an input adds (argv_when_set), since a page list is a page list wherever the
+    command line takes it. A resolve step's template (resolve_argv) is not read: it is
+    filled with the target alone, so a slot there maps no pages."""
     slot = "{" + API_MAP_PAGES_SLOT + "}"
     # A profile built with no command line table, as a test or a live probe builds one, maps no pages.
     templates = [*(data.get("argv_by_profile") or {}).values(), *(data.get("argv_when_set") or {}).values()]

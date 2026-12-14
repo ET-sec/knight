@@ -772,8 +772,9 @@ def argv(
 ) -> list[str]:
     """The docker command line of the proxy of the call whose tool container is `name`, in the network of `guard_name`.
 
-    The broker's flags (broker.argv) with the proxy's own user and memory: every hardening flag the tool gets, small
-    limits, no core dump and no swap beyond its memory, `-i` and no `-d`. The labels are the tool's with
+    The broker's flags (broker.argv) with the proxy's own user and memory: every hardening flag the tool gets but a
+    seccomp file the tool's profile names (the proxy runs under Docker's default profile), small limits, no core dump
+    and no swap beyond its memory, `-i` and no `-d`. The labels are the tool's with
     `knight.role=egress`, so a halt or a sweep by engagement or by call finds it beside the tool and the guard.
     """
     return daemon.argv(

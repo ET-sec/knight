@@ -558,8 +558,8 @@ def test_no_shipped_profile_maps_pages_behind_the_egress_proxy_so_its_knight_net
 def test_a_real_run_with_no_reader_meets_the_relays_refusal_before_the_reader_check_and_counts_it_as_policy(home, verified, monkeypatch):
     """The order holds on a real run, which the reader check is not skipped on, so
     a call with no reader and no relay image is refused as the image's, never as the reader's; and both of the relay's
-    harness refusals count as policy refusals, the safe side, as every browser map's refusal did before W3a. The
-    Mac's hold reads the one tested platform check, run.on_macos."""
+    harness refusals count as policy refusals, the safe side, as the page list's refusal does. The Mac's hold reads
+    the one tested platform check, run.on_macos."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     crawl([page("/"), page("/shop")])
     result = run.execute(dict(BROWSER), verified[0], verified[2])

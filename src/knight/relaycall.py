@@ -12,8 +12,9 @@ It runs read-only unless its command line names the other mode, and this module 
 standard output, in the egress proxy's frames (a four byte length, a kind byte and the body; egress.py): first a ready
 event that names its mode and how many markers it took, which this module holds to its own launch, killing a relay that
 names any other; then a refusal event for each request it refused, naming its word and its shape, the first rule broken;
-and, once its standard input closes, its capture in C frames and a done event with its counts. Its capture is sealed as
-the call's evidence and hashed, and never parsed here: it holds strings the pages chose. Standard error is read and
+and, once its standard input closes, its capture in C frames and a done event with its counts. The run loop seals the
+capture as the call's evidence, named by its hash (run.relay_facts), and nothing parses it: it holds strings the
+pages chose. Standard error is read and
 dropped, and the container keeps no Docker log. The relay's own side of these frames is W1b's, which waits for the
 owner's yes on h11; until it lands no relay says ready, so every call that asks for one is refused before its tool.
 
@@ -36,7 +37,7 @@ from typing import Any
 
 from knight import daemons, guard
 
-UID = "65531:65531"  # proxy/Dockerfile's user (W1a): none of egress's 65532, the broker's 65533 or a tool image's 65534
+UID = "65531:65531"  # the user W1a's proxy/Dockerfile is to name, none yet: not egress's 65532, the broker's 65533 or a tool image's 65534
 PORT = 3128  # proxy/relay.py DEFAULT_LISTEN_PORT: the one port the relay listens on, on 127.0.0.1
 MEMORY = "128m"  # also its --memory-swap, so none of its memory reaches swap
 PIDS = "64"  # the relay runs a thread for each of the browser's connections to it, and a thread it cannot start fails it
@@ -48,7 +49,7 @@ CHUNK = 64 * 1024  # the most bytes of capture in one C frame
 EVENT_MAX = 256  # the most bytes of one event
 READ_CHUNK = 64 * 1024
 MAX_MARKERS = 4  # browser/apimap.py's fixed markers
-MAX_REQUESTS = 4096  # the relay's request cap, refused connections counted too, so its events are bounded
+MAX_REQUESTS = 4096  # the harness's own bound on the refusal events it reads, refused connections counted too; the relay's cap is W1b's
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
 # proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
@@ -62,7 +63,8 @@ REFUSALS = ("authority_refused", "browser_framing_ambiguous", "connect_in_tunnel
 # relay's own words, or one it takes from h11's errors, read as a word and dropped.
 READ_ONLY_SHAPES = ("method", "upgrade", "body", "cookie", "authorization", "marker")
 SHAPE = re.compile(r"[a-z0-9_]{1,64}")
-# What the relay may end with in place of done: each fails the call.
+# What the relay may end with in place of done: one said before its ready event ends the start, and one
+# said after it leaves the report not complete, which fails the call (run.RELAY_INCOMPLETE).
 ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
 # proxy/relay.py COUNTS: what its done event counts.
 COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
@@ -156,8 +158,10 @@ class Report:
 
 
 def relay_args(spec: Spec) -> list[str]:
-    """The words after the image: each of proxy/relay.py's options once, each value its own word, each marker after its
-    own --marker. No word names a mode, so the relay runs read-only."""
+    """The words after the image, as W1b's relay takes them: each option once, each value its own word, each marker
+    after its own --marker. No word names a mode, so the relay runs read-only, its default once W1b lands. Today's
+    proxy/relay.py runs read-only only with --read-only, needs --capture and refuses a --marker without --read-only, so
+    it refuses these words at its start, and no call reaches it before W1b (run.RELAY_NOT_INSTALLED)."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
              "--scheme", spec.scheme]
     for marker in spec.markers:
@@ -181,8 +185,10 @@ def argv(
 ) -> list[str]:
     """The docker command line of the relay of the call whose tool container is `name`, in the network of `guard_name`.
 
-    The egress proxy's flags (egress.argv) with the relay's own user: every hardening flag the tool gets, small limits,
-    no core dump, no swap beyond its memory, no Docker log, `-i` and no `-d`, no port published and nothing mounted.
+    The egress proxy's flags (egress.argv) with the relay's own user: every hardening flag the tool gets but its seccomp
+    file (the relay runs under Docker's default profile, where the browser runs under its own; a file of the relay's
+    own could come with W1a's image), small limits, no core dump, no swap beyond its memory, no Docker log, `-i` and no
+    `-d`, no port published and nothing mounted.
     The labels are the tool's with `knight.role=relay`.
     """
     return daemon.argv(

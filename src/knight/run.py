@@ -3945,10 +3945,13 @@ def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scop
     which the relay would refuse at its start, past the gate. Then, on macOS
     (on_macos, the one platform check), a call bound for knight-net (daemons.planned_role, from the signed scope and the
     lane alone, with no daemon asked), whose rootless daemon is not yet measured for the relay's owner rule. Then the
-    relay's image not installed. Each counts as a policy refusal (the safe side), as every browser
-    map's refusal did before these: a planner steered to send browser maps meets refusals that count against the run's
-    credential, not an install problem. Off macOS, knight-net's daemon can be judged only on its own word, which a call
-    reads past the gate, and no browser map gets past the gate while the relay's image is not installed."""
+    relay's image not installed. Each counts as a policy refusal (the safe side), as the page list's
+    refusal does (NO_API_MAP_PAGES, a profile error): a planner steered to send browser maps meets refusals that count
+    against the run's credential, not an install problem. The reader's refusal (NO_MAP_READER), which a call handed no
+    reader meets after these once a host has the relay's image, stays infra_fatal and uncounted, as for a static map;
+    W1a, which makes it reachable for a browser map, is where its class there is decided.
+    Off macOS, knight-net's daemon can be judged only on its own word, which a call reads past the gate, and no browser
+    map gets past the gate while the relay's image is not installed."""
     if not maps_pages(prof):
         return None
     if values.get("scheme") == "https":

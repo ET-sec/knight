@@ -8661,10 +8661,15 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
                    "a host without the relay's image, which none has yet (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
                    # The name the relay cannot serve, and the hold's own words.
                    "a target the relay cannot name (`run.RELAY_NAME_REFUSED`)",
-                   "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it"):
+                   "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it",
+                   # Past those, the reader's refusal and the
+                   # page list's come before the relay, as for a static map.
+                   "a call handed no reader is refused as a static map is (`run.NO_MAP_READER`)",
+                   "one with no page list (`run.NO_API_MAP_PAGES`)"):
         assert phrase in effect, phrase
     assert (effect.index("`run.RELAY_HTTPS`") < effect.index("`run.RELAY_NAME_REFUSED`") < effect.index("`run.RELAY_KNIGHT_NET_UNMEASURED`")
-            < effect.index("`run.RELAY_NOT_INSTALLED`"))
+            < effect.index("`run.RELAY_NOT_INSTALLED`") < effect.index("`run.NO_MAP_READER`") < effect.index("`run.NO_API_MAP_PAGES`")
+            < effect.index("a call runs behind its relay"))
     # What closes the row is what is not built yet: the relay's image, its frames and the live test.
     assert "the mapper's live test" in closed and "knight tools install" in closed and "W1a" in closed and "W1b" in closed
     assert "with the mapper's markers in front of the browser" not in closed
@@ -8740,9 +8745,13 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    # Wall 3 as built, the list built before the gate, the name refusal, the hold's own words, and the mode
                    # the launch leaves to the relay.
                    "sealed as evidence and never parsed", "Walls 2 and 3 wait for the relay's image and its frames",
-                   "The list is built before the gate", "`run.RELAY_NAME_REFUSED`",
+                   "the list is built before the gate", "`run.RELAY_NAME_REFUSED`",
                    "a knight-net daemon that does not say it runs rootful with no user namespace remap",
-                   "its default once W1b lands, the launch naming no mode"):
+                   "its default once W1b lands, the launch naming no mode",
+                   # No call holds a page list until a host has
+                   # the relay's image, and the reader's refusal comes before the page list's, as for a static map.
+                   "Once a host has the relay's image, which none has yet, the list is built before the gate",
+                   "a call handed no reader is refused as a static map is (`run.NO_MAP_READER`)"):
         assert phrase in section, phrase
     for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`"):
         assert stale not in section, stale
