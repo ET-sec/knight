@@ -2165,9 +2165,9 @@ def maps_scripts(prof: profile.Profile) -> bool:
 
 def maps_pages(prof: profile.Profile) -> bool:
     """Whether the profile's command line names {api_map.pages} (profile.API_MAP_PAGES_SLOT), so a call to it reads its
-    page list from crawl records in the engagement's sealed evidence (api_map_pages)."""
-    slot = "{" + profile.API_MAP_PAGES_SLOT + "}"
-    return any(slot in template for template in prof.data["argv_by_profile"].values())
+    page list from crawl records in the engagement's sealed evidence (api_map_pages): profile.maps_pages, the one
+    reading every backend asks too (container.check_relay)."""
+    return profile.maps_pages(prof)
 
 
 def maps_origin(prof: profile.Profile) -> bool:
@@ -3879,6 +3879,61 @@ NO_API_MAP_PAGES = ("this profile reads the page paths of the call's origin from
 API_MAP_NO_RELAY = ("the browser API mapper runs only behind the recording relay's read-only mode, which refuses a "
                     "credential, a body or any method but GET before it dials, and the relay is not yet wired into a call; "
                     "nothing of this call was started")
+# A browser map's fixed-words refusals before the gate, in their order: relay_refusal
+# gives the first three, before any sealed record is read and before any docker
+# command, and the page list's (NO_API_MAP_PAGES) comes after them.
+RELAY_HTTPS = ("the browser API mapper runs over http alone: the recording relay it runs behind ends no TLS, so an https "
+               "map is refused; nothing of this call was started")
+RELAY_KNIGHT_NET_UNMEASURED = ("knight-net's rootless daemon is not yet measured for the recording relay's owner rule, so a "
+                               "browser map does not run there until it is; nothing of this call was started")
+RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this host, and a browser map runs only behind the "
+                       "relay; nothing of this call was started")
+
+
+def on_mac() -> bool:
+    """Whether the harness runs on macOS, where knight-net is the rootless daemon of the Mac's own VM."""
+    return sys.platform == "darwin"
+
+
+def relay_installed() -> bool:
+    """Whether the recording relay's image is installed on this host. No host can install it until its build folder,
+    proxy/, ships its Dockerfile, lock and trust row, so until then every browser map is refused (RELAY_NOT_INSTALLED);
+    the commit that ships them makes this the install check knight tools install answers."""
+    return False
+
+
+def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], scope: dict[str, Any],
+                  reader: records.Reader | None, dry_run: bool) -> tuple[str, str] | None:
+    """The refusals _execute meets right after a call's key route, before any sealed record is read and any docker
+    command, with each one's failure class; None when there is none. First a browser map's relay refusals
+    (relay_refusal). Then a call that reads a finding, or an API mapper's script or page list, from sealed evidence
+    with no reader unlocked for its engagement (NO_READER, NO_MAP_READER): the run loop never unwraps a root or asks
+    for a passphrase, so Knight's own setup failed and no run credential counts the refusal (infra_fatal). It stands
+    apart from _execute, so _execute stays within its recorded length."""
+    if (relayed := relay_refusal(prof, values, call["lane"], scope)) is not None:
+        return relayed
+    if (replays(prof) or maps_origin(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+        return (NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"]), failure.INFRA_FATAL
+    return None
+
+
+def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scope: dict[str, Any]) -> tuple[str, str] | None:
+    """The first refusal a browser map meets of the three the harness can judge before the gate, with its failure class:
+    None for a profile that maps no pages, and for a browser map that meets none of them.
+
+    https first, since the relay ends no TLS (the call's own ask: policy). Then, on macOS, a call bound for knight-net
+    (daemons.planned_role, from the signed scope and the lane alone, with no daemon asked), whose rootless daemon is
+    not yet measured for the relay's owner rule (Knight's own: infra_fatal). Then the relay's image not installed (the
+    operator's). Off macOS, knight-net's daemon is judged on its own word, which only a call past the gate reads."""
+    if not maps_pages(prof):
+        return None
+    if values.get("scheme") == "https":
+        return RELAY_HTTPS, failure.POLICY
+    if on_mac() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
+        return RELAY_KNIGHT_NET_UNMEASURED, failure.INFRA_FATAL
+    if not relay_installed():
+        return RELAY_NOT_INSTALLED, failure.OPERATOR
+    return None
 
 
 def _api_map_page(path: Any) -> str | None:
@@ -4689,10 +4744,9 @@ def _execute(
         # The first of the two stops for a key call behind the egress proxy (TOKEN_BEHIND_PROXY says why and where).
         if (token_row is not None or account) and prof.proxy is not None:
             raise profile.ProfileError(TOKEN_BEHIND_PROXY)
-        if (replays(prof) or maps_origin(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
-            # The finding, or an API mapper's script or page list, sits in sealed evidence, and the run loop never unwraps a
-            # root or asks for a passphrase: Knight's own setup failed, so no run credential counts the refusal.
-            return recorded(Result("refused", call, reasons=[(NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
+        # A browser map's first refusals, then sealed evidence with no reader, before any docker command (early_refusal).
+        if (early := early_refusal(prof, values, call, signed_scope, reader, dry_run)) is not None:
+            return recorded(Result("refused", call, reasons=[early[0]], failure_class=early[1]))
         replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key, statuses=statuses)
         if replay is not None:
             slots |= replay[0]

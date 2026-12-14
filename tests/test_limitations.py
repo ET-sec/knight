@@ -8655,12 +8655,19 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relay_is_w
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay is wired")
     for phrase in ("`api-map/browser`", "`run.API_MAP_NO_RELAY`", "before the gate", "nothing of the call is started",
-                   "`proxy/relay.py --read-only`", "`proposed`"):
+                   "`proxy/relay.py --read-only`", "`proposed`",
+                   # 17B's relay wiring, W3a: the refusals before the page list, in their order.
+                   "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
+                   "a host without the relay's image, which none has yet (`run.RELAY_NOT_INSTALLED`)"):
         assert phrase in effect, phrase
+    assert effect.index("`run.RELAY_HTTPS`") < effect.index("`run.RELAY_KNIGHT_NET_UNMEASURED`") < effect.index("`run.RELAY_NOT_INSTALLED`") < effect.index("`run.API_MAP_NO_RELAY`")
     assert "the mapper's live test" in closed and "read-only mode" in closed
-    # The fact the row names is the run loop's own refusal.
+    # The facts the row names are the run loop's own refusals.
     assert "the relay is not yet wired into a call" in run.API_MAP_NO_RELAY
-    assert "nothing of this call was started" in run.API_MAP_NO_RELAY
+    assert "ends no TLS" in run.RELAY_HTTPS and "not yet measured" in run.RELAY_KNIGHT_NET_UNMEASURED
+    assert "not installed" in run.RELAY_NOT_INSTALLED
+    for said in (run.API_MAP_NO_RELAY, run.RELAY_HTTPS, run.RELAY_KNIGHT_NET_UNMEASURED, run.RELAY_NOT_INSTALLED):
+        assert said.endswith("nothing of this call was started"), said
 
 
 def test_limitations_says_the_browser_api_mapper_still_sends_credential_free_gets():

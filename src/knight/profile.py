@@ -912,11 +912,15 @@ def seccomp_path(name: str, root: Path | None = None) -> Path:
 def maps_pages(prof: Profile) -> bool:
     """Whether the profile's command line names {api_map.pages} (API_MAP_PAGES_SLOT): a browser map, whose browser
     reaches its target only through the call's recording relay, so every backend runs it with one and every other
-    profile with none (container.check_relay). run.maps_pages reads the same, and tests/test_container_relay.py holds
-    the two equal over every shipped profile."""
+    profile with none (container.check_relay), and the run loop asks the same (run.maps_pages)."""
+    return _names_pages(prof.data)
+
+
+def _names_pages(data: dict[str, Any]) -> bool:
+    """maps_pages on a profile's raw data, as validate reads it before any Profile is made."""
     slot = "{" + API_MAP_PAGES_SLOT + "}"
     # A profile built with no command line table, as a test or a live probe builds one, maps no pages.
-    return any(slot in template for template in (prof.data.get("argv_by_profile") or {}).values())
+    return any(slot in template for template in (data.get("argv_by_profile") or {}).values())
 
 
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
@@ -1034,12 +1038,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
         _validate_delivery(data)
     if "model_pipe" in data:
         _validate_pipe(data, lane)
-    if ("broker" in data or "credential_delivery" in data) and data.get("capabilities"):
-        raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
-    if "proxy" in data and data.get("capabilities"):
-        # `SETUID` or `SETGID` would let the tool become the proxy's user, whose sockets alone its guard lets out.
-        raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
-    slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
+    _refuse_capabilities(data)
+    slots_ok =(KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
                 | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
     for argv in templates:
         if not argv or argv[0] != tool:
@@ -1151,6 +1151,20 @@ def validate(data: Any, lane: str, tool: str) -> None:
     timeout =data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _refuse_capabilities(data: dict[str, Any]) -> None:
+    """A profile adds no capability when its tool is handed a key, by a broker or on its standard input, or reaches its
+    target through the egress proxy or, for a browser map, the recording relay: `SETUID` or `SETGID` would let the tool
+    become the one user its guard lets out, the proxy's or the relay's."""
+    if not data.get("capabilities"):
+        return
+    if "broker" in data or "credential_delivery" in data:
+        raise ProfileError("a profile whose tool is handed a key, by a broker or on its standard input, adds no capability")
+    if "proxy" in data:
+        raise ProfileError("a profile whose tool reaches its target through the egress proxy adds no capability")
+    if _names_pages(data):
+        raise ProfileError("a profile whose browser reaches its target through the recording relay adds no capability")
 
 
 def _refused_account_slots(data: dict[str, Any], lane: str) -> frozenset[str]:

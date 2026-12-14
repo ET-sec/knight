@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -18,7 +19,7 @@ import fakebackend
 import sealed
 from knight import binding, keystore, parse, parsers, profile, records, run, tools
 from opabin import needs_opa
-from test_run import SCAN, docker, home, verified  # noqa: F401 (fixtures)
+from test_run import SCAN, docker, home, net_scope, verified  # noqa: F401 (fixtures)
 
 ENGAGEMENT = "lab-001"
 TARGET = "juice-shop.lab.test"
@@ -456,7 +457,26 @@ def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_coun
     assert listed == [f"/p{i:02}" for i in range(16)] and found == 20
 
 
-def test_a_browser_map_call_is_refused_before_the_gate_until_the_relay_is_wired(home, verified, monkeypatch):
+@pytest.fixture
+def installed(monkeypatch):
+    """The relay's image as installed, which no host has until W1a ships it, so a call reaches its page list."""
+    monkeypatch.setattr(run, "relay_installed", lambda: True)
+
+
+def test_a_browser_map_call_is_refused_before_the_gate_while_the_relays_image_is_not_installed(home, verified, docker, monkeypatch):
+    """Before the gate, before any sealed record is read and before any docker command."""
+    crawl([page("/"), page("/shop")])
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == [run.RELAY_NOT_INSTALLED], result.reasons
+    assert result.failure_class == run.failure.OPERATOR
+    # No page list was read, and a caller's was dropped all the same.
+    assert "api_map_pages" not in result.call and docker.calls == []
+
+
+def test_a_browser_map_call_with_its_relay_installed_is_refused_after_its_page_list_until_the_relay_is_wired(home, verified, installed, monkeypatch):
+    """Until W3b wires the relay into the call, a call that passes the first three refusals is refused once its page
+    list is built, as every browser map was before W3a."""
     crawl([page("/"), page("/shop")])
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
@@ -466,14 +486,14 @@ def test_a_browser_map_call_is_refused_before_the_gate_until_the_relay_is_wired(
     assert result.call["api_map_pages"] == ["/", "/shop"]
 
 
-def test_a_browser_map_call_with_no_vouched_crawl_is_refused_for_its_page_list(home, verified, monkeypatch):
+def test_a_browser_map_call_with_no_vouched_crawl_is_refused_for_its_page_list(home, verified, installed, monkeypatch):
     sealed.key(ENGAGEMENT)
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     result = run.execute(dict(BROWSER), verified[0], verified[2], dry_run=True)
     assert result.status == "refused" and result.reasons == [run.NO_API_MAP_PAGES]
 
 
-def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(home, verified, monkeypatch):
+def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(home, verified, installed, monkeypatch):
     asked = passphrase_custody(verified, monkeypatch)
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     alone = run.execute(dict(BROWSER), verified[0], verified[2])
@@ -483,3 +503,50 @@ def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(hom
     assert reader is not None and reader.unlocked and len(asked) == 1
     given = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
     assert given.reasons == [run.API_MAP_NO_RELAY] and len(asked) == 1
+
+
+# W3a of 17B's relay wiring: a browser map
+# meets its fixed-words refusals in this order, the first three before the gate, before any sealed record is read and
+# before any docker command: https, since the relay ends no TLS; on a Mac, a call bound for knight-net, whose rootless
+# daemon is not yet measured for the relay's owner rule, with no daemon asked; the relay's image not installed; and
+# then its page list, from the sealed crawl records. Failed before W3a: every call was refused after its page list.
+def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docker_command(home, net_scope, docker, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    monkeypatch.setattr(run, "on_mac", lambda: True)
+    scope, public = net_scope
+    https = run.execute(dict(BROWSER, inputs={"scheme": "https", "port": 3000}), scope, public, dry_run=True)
+    assert (https.reasons, https.failure_class) == ([run.RELAY_HTTPS], run.failure.POLICY)
+    held = run.execute(dict(BROWSER), scope, public, dry_run=True)
+    assert (held.reasons, held.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.INFRA_FATAL)
+    # Off a Mac the daemon's own word decides, once it is asked after the gate; until W3b the image's refusal comes next.
+    monkeypatch.setattr(run, "on_mac", lambda: False)
+    assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
+    monkeypatch.setattr(run, "relay_installed", lambda: True)
+    sealed.key(ENGAGEMENT)
+    assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.NO_API_MAP_PAGES]
+    assert docker.calls == []
+
+
+def test_a_mac_holds_only_a_browser_map_bound_for_knight_net(home, verified, monkeypatch):
+    """The Mac's hold is knight-net's alone: a browser map whose scope names the lanes daemon meets the image's refusal
+    next, and a call of another profile meets none of the relay's refusals."""
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    monkeypatch.setattr(run, "on_mac", lambda: True)
+    assert run.execute(dict(BROWSER), verified[0], verified[2], dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
+    for prof in (profile.load("web", "api-map", catalog_profile="static"), profile.load("web", "scrapling", catalog_profile="fetch")):
+        assert run.relay_refusal(prof, {"scheme": "https"}, "web", {"web_daemon": "knight-net"}) is None
+
+
+def test_no_shipped_profile_maps_pages_behind_the_egress_proxy_so_its_knight_net_refusal_never_names_a_relay_call():
+    """PROXY_KNIGHT_NET stays keyed on the egress proxy's trust file, which a relay call has none of; the
+    browser map is the one profile that maps pages, and run.maps_pages reads it as profile.maps_pages does."""
+    root = Path(__file__).resolve().parents[1] / "profiles"
+    mapping = []
+    for path in sorted(root.glob("*/*.yaml")):
+        tool, _, named = path.stem.partition(".")
+        prof = profile.load(path.parent.name, tool, catalog_profile=named or None)
+        assert run.maps_pages(prof) is profile.maps_pages(prof), path.name
+        if profile.maps_pages(prof):
+            mapping.append(path.name)
+            assert prof.proxy is None, path.name
+    assert mapping == ["api-map.browser.yaml"]

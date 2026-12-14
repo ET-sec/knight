@@ -27,7 +27,9 @@
 # It runs only behind the recording relay's read-only mode, which refuses a
 # credential, a body or any method but GET before it dials (proxy/relay.py,
 # its markers from apimap.markers). The relay is not yet wired into a call, so
-# the run loop refuses every call to this profile (run.API_MAP_NO_RELAY).
+# the run loop refuses every call to this profile before the gate: https
+# (run.RELAY_HTTPS), a Mac's knight-net (run.RELAY_KNIGHT_NET_UNMEASURED),
+# no relay image (run.RELAY_NOT_INSTALLED), then run.API_MAP_NO_RELAY.
 id: api-map.browser
 tool: api-map
 lane: web

@@ -2372,6 +2372,16 @@ def test_a_profile_with_the_opt_in_key_and_an_added_capability_is_refused_at_loa
     profile.validate(_proxied(None, capabilities=["CHOWN"]), "web", "replay")
 
 
+def test_a_profile_that_maps_pages_and_adds_a_capability_is_refused_at_load():
+    """W3a of 17B's relay wiring (M2's profile check): the guard lets out the relay's user alone, and `SETUID`
+    or `SETGID` would let the browser become that user, as the egress proxy's rule above says of its own."""
+    data = profile.load("web", "api-map", catalog_profile="browser").data
+    profile.validate(dict(data), "web", "api-map")
+    for caps in (["CHOWN"], ["SETUID"], ["SETGID"], "SETUID"):
+        with pytest.raises(profile.ProfileError, match=r"^a profile whose browser reaches its target through the recording relay adds no capability$"):
+            profile.validate({**data, "capabilities": caps}, "web", "api-map")
+
+
 @pytest.mark.parametrize(
     ("proxy", "extra", "message"),
     [
