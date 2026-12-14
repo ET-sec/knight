@@ -11,7 +11,7 @@ did that holds hashes and lengths, never bodies.
 It runs read-only unless its command line names the other mode, and this module never names it. It says on its
 standard output, in the egress proxy's frames (a four byte length, a kind byte and the body; egress.py): first a ready
 event that names its mode and how many markers it took, which this module holds to its own launch, killing a relay that
-names any other; then a refusal event for each request it refused, by its word and, for a read-only refusal, its shape;
+names any other; then a refusal event for each request it refused, naming its word and its shape, the first rule broken;
 and, once its standard input closes, its capture in C frames and a done event with its counts. Its capture is sealed as
 the call's evidence and hashed, and never parsed here: it holds strings the pages chose. Standard error is read and
 dropped, and the container keeps no Docker log. The relay's own side of these frames is W1b's, which waits for the
@@ -54,17 +54,14 @@ CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 MARKER = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MODE = "read_only"
-# Each word the relay refuses a request with, with the shapes it may name; a word with no shapes names none.
-REFUSALS: dict[str, tuple[str, ...]] = {
-    "authority_refused": (),
-    "read_only_refused": ("cookie", "method", "body", "authorization", "marker", "upgrade"),
-    "not_http": (),
-    "tunnel_refused": (),
-    "request_refused": (),
-    "browser_framing_ambiguous": (),
-    "target_framing_ambiguous": (),
-    "upstream_failed": ("timeout", "proxy_challenge"),
-}
+# Each word the relay refuses a request with: proxy/relay.py's Refused words, held equal by tests/test_relaycall.py.
+REFUSALS = ("authority_refused", "browser_framing_ambiguous", "connect_in_tunnel", "not_http", "read_only_refused",
+            "request_refused", "target_framing_ambiguous", "tunnel_refused", "upgrade_refused", "upstream_failed")
+# Each refusal names its shape too, the first rule the request or the reply broke. A read-only refusal is counted by its
+# shape, one of proxy/relay.py's read_only rules (held equal the same way); any other refusal's shape is one of the
+# relay's own words, or one it takes from h11's errors, read as a word and dropped.
+READ_ONLY_SHAPES = ("method", "upgrade", "body", "cookie", "authorization", "marker")
+SHAPE = re.compile(r"[a-z0-9_]{1,64}")
 # What the relay may end with in place of done: each fails the call.
 ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
 # proxy/relay.py COUNTS: what its done event counts.
@@ -213,7 +210,9 @@ def argv(
 
 def _kill(daemon: daemons.Daemon, name: str) -> str | None:
     """Kill the relay container `name`: None once the daemon confirms it does not run, else why Knight cannot say so.
-    As egress._kill: bounded, its reply never read, and a kill that fails is checked with one docker ps for the name."""
+    As egress._kill: bounded, and its reply never read. A kill that fails is checked with docker ps for the name, the
+    name escaped whole, as a running container and as one created and not yet started, which docker run starts a moment
+    later."""
     try:
         code = subprocess.run(daemon.argv("kill", name), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=KILL_SECONDS, check=False, env=daemon.env()).returncode
@@ -224,11 +223,15 @@ def _kill(daemon: daemons.Daemon, name: str) -> str | None:
         why = f"docker kill could not run: {exc}"
     if why is None:
         return None
+    named = f"name=^/?{re.escape(name)}$"
     try:
-        listed = daemons.running(daemon, "--filter", f"name=^/?{name}$")
+        listed = daemons.running(daemon, "--filter", named)
+        made = daemons.created(daemon, "--filter", named)
     except daemons.DaemonError as exc:
         return f"{why}, and {exc}"
-    return f"{why}, and docker ps still lists it" if listed or listed.more else None
+    if listed or listed.more:
+        return f"{why}, and docker ps still lists it"
+    return f"{why}, and docker ps lists it created, about to start" if made or made.more else None
 
 
 _NOT_KILLED = object()
@@ -288,9 +291,10 @@ class Handle:
 
     @property
     def ready(self) -> bool:
-        """Whether the relay said it was ready, in read-only mode with the call's markers."""
+        """Whether the relay said it was ready, in read-only mode with the call's markers, and has said nothing since
+        that ended it or that it never writes."""
         with self._lock:
-            return self._ready
+            return self._ready and not self._garbled and not self._eof and self._error is None
 
     def _read_out(self) -> None:
         assert self._proc.stdout is not None
@@ -325,8 +329,11 @@ class Handle:
 
     def _take(self, kind: bytes, body: bytes) -> None:
         """Count one frame, or mark the report garbled when it is no frame the relay writes at this point."""
-        with self._lock:
-            ok = self._count(kind, body)
+        try:
+            with self._lock:
+                ok = self._count(kind, body)
+        except Exception:  # noqa: BLE001 - a frame the reader cannot even judge is one the relay never writes
+            ok = False
         if not ok:
             self._garble()
         elif self._ready or self._error is not None:
@@ -359,14 +366,14 @@ class Handle:
                 return True
             return False
         if keys == ["refused", "shape"]:
+            # Each value as the relay writes it, a word, before it is looked up: a list or an object is no word.
             word, shape = said["refused"], said["shape"]
-            if word not in REFUSALS or self._requests >= MAX_REQUESTS or self._capture:
+            if not isinstance(word, str) or word not in REFUSALS or not isinstance(shape, str) or not SHAPE.fullmatch(shape):
                 return False
-            shapes = REFUSALS[word]
-            if (shape is None) is bool(shapes) or (shape is not None and shape not in shapes):
+            if (word == "read_only_refused" and shape not in READ_ONLY_SHAPES) or self._requests >= MAX_REQUESTS or self._capture:
                 return False
             self._requests += 1
-            self._refused[word if shape is None else f"{word}:{shape}"] += 1
+            self._refused[f"{word}:{shape}" if word == "read_only_refused" else word] += 1
             return True
         if keys == ["done", "capture_bytes", *COUNTS] and said["done"] is True:
             if not _whole(said["capture_bytes"], len(self._capture), len(self._capture)):
@@ -411,7 +418,11 @@ class Handle:
 
     def _finish(self, seconds: float) -> str | None:
         """Close standard input, which stops the relay, give it `seconds` to say done and end, kill it by name when it
-        does not, and end the docker command line and both reader threads. Returns why the relay may still run, or None."""
+        does not, and end the docker command line and both reader threads. Returns why the relay may still run, or None.
+
+        A relay is taken as gone without a kill only when it said done or an error, its output ended and its docker
+        command line exited 0 in time: a command line that ended any other way may have
+        lost the daemon while the container lives, so the kill by name and its check decide."""
         end = time.monotonic() + seconds
         stdin = self._proc.stdin
         try:
@@ -421,8 +432,12 @@ class Handle:
             pass
         self._out.join(max(0.0, end - time.monotonic()))
         with self._lock:
-            ended = (self._done or self._error is not None) and self._eof and not self._garbled
-        left = None if ended and self._killed is _NOT_KILLED else self._kill_once()
+            said = (self._done or self._error is not None) and self._eof and not self._garbled
+        try:
+            exited = self._proc.wait(max(0.0, end - time.monotonic())) if said else None
+        except subprocess.TimeoutExpired:
+            exited = None
+        left = None if exited == 0 and self._killed is _NOT_KILLED else self._kill_once()
         try:
             self._proc.wait(max(0.0, end - time.monotonic()))
         except subprocess.TimeoutExpired:
@@ -474,8 +489,8 @@ def start(
 ) -> Handle:
     """Start the relay of the call whose tool container is `name`. Returns once the relay says it is ready, in read-only
     mode with the call's markers. Raises RelayError, with nothing started, when the command cannot run; and, with the
-    relay killed by name, when it ends or says anything else before it is ready or does not say it within
-    READY_SECONDS, with its `left` set when the daemon did not confirm that kill."""
+    relay killed by name, when it ends or says anything else as it starts, does not say it is ready within
+    READY_SECONDS or anything else goes wrong meanwhile, with its `left` set when the daemon did not confirm that kill."""
     if not isinstance(launch, Launch) or not isinstance(launch.spec, Spec) or not isinstance(launch.image, str) or not launch.image:
         raise RelayError("a relay's launch holds a relaycall.Spec and the name of its image")
     shown = f"the relay for {launch.spec.name}"
@@ -491,18 +506,35 @@ def start(
         raise RelayError(f"{shown} could not start: {exc.strerror or type(exc).__name__}") from None
     handle = Handle(proc, f"{name}-relay", daemon, launch.spec)
     handle._begin()
-    if not handle._settled.wait(READY_SECONDS) or not handle.ready:
-        with handle._lock:
-            said, garbled, eof = handle._error, handle._garbled, handle._eof
-        left = handle._finish(0 if said is None else CLOSE_SECONDS)
-        if said is not None:
-            raise RelayError(f"{shown} ended before it was ready: {said}{_still(left, handle.name)}", left=left)
-        if garbled:
-            raise RelayError(f"{shown} said something a relay never writes before it was ready, or named another mode or other markers, and was killed{_still(left, handle.name)}", left=left)
-        if eof:
-            raise RelayError(f"{shown} ended before it was ready{_still(left, handle.name)}", left=left)
-        raise RelayError(f"{shown} did not say it was ready within {READY_SECONDS:g} seconds and was killed{_still(left, handle.name)}", left=left)
+    try:
+        _await_ready(handle, shown)
+    except RelayError:
+        raise
+    except BaseException as exc:
+        # Anything else once the relay's readers run: the relay is killed by name, its
+        # kill's answer kept, before the error goes up, so no start that raised leaves a relay behind unnamed.
+        left = handle._finish(0)
+        if isinstance(exc, Exception):
+            raise RelayError(f"{shown} failed as it started ({type(exc).__name__}) and was killed{_still(left, handle.name)}", left=left) from exc
+        raise
     return handle
+
+
+def _await_ready(handle: Handle, shown: str) -> None:
+    """Return once the relay says it is ready, as start() launched it; else stop it, killed by name unless it ended
+    by itself, and raise RelayError, its `left` set when the daemon did not confirm the kill."""
+    if handle._settled.wait(READY_SECONDS) and handle.ready:
+        return
+    with handle._lock:
+        said, garbled, eof = handle._error, handle._garbled, handle._eof
+    left = handle._finish(0 if said is None else CLOSE_SECONDS)
+    if said is not None:
+        raise RelayError(f"{shown} ended as it started: {said}{_still(left, handle.name)}", left=left)
+    if garbled:
+        raise RelayError(f"{shown} said something a relay never writes as it started, or named another mode or other markers, and was killed{_still(left, handle.name)}", left=left)
+    if eof:
+        raise RelayError(f"{shown} ended as it started{_still(left, handle.name)}", left=left)
+    raise RelayError(f"{shown} did not say it was ready within {READY_SECONDS:g} seconds and was killed{_still(left, handle.name)}", left=left)
 
 
 def _still(left: str | None, name: str) -> str:

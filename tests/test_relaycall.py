@@ -12,13 +12,14 @@ import json
 import os
 import struct
 import sys
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
 import pytest
 
 import conftest
-from knight import egress, relaycall
+from knight import egress, guard, relaycall
 from knight import broker as kbroker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,9 +49,9 @@ def event(**fields):
     frame(b"E", json.dumps(fields, separators=(",", ":")).encode())
 if args[0] == "kill":
     log("kill")
-    sys.exit(1 if flag("kill_fails") else 0)
+    sys.exit(1 if flag("kill_fails") or flag("created") else 0)
 if args[0] == "ps":
-    if flag("kill_fails"):
+    if flag("created" if "status=created" in args else "kill_fails"):
         print("0123456789ab")
     sys.exit(0)
 if args[0] != "run" or "knight.role=relay" not in args:
@@ -64,6 +65,8 @@ if flag("before_ready.bin"):
 if not flag("no_ready"):
     markers = args.count("--marker") + (1 if flag("markers_off") else 0)
     event(ready=True, mode=said("mode").decode() if flag("mode") else "read_only", markers=markers)
+    while flag("after_ready.bin") and not flag("go"):
+        time.sleep(0.01)
     if flag("after_ready.bin"):
         os.write(1, said("after_ready.bin"))
 while os.read(0, 65536):
@@ -79,7 +82,7 @@ elif not flag("no_ready"):
     event(done=True, capture_bytes=len(capture) + (1 if flag("capture_lies") else 0), upstream_connections=1,
           bytes_to_target=10, bytes_from_target=20, requests_forwarded=1, requests_refused=2, tunnels=0,
           tunnels_refused=0, socket_channels=0)
-sys.exit(0)
+sys.exit(int(said("exit_code")) if flag("exit_code") else 0)
 """
 
 
@@ -117,6 +120,15 @@ def said(**fields) -> bytes:
 def start(**over) -> relaycall.Handle:
     return relaycall.start(over.pop("launch", LAUNCH), daemon=conftest.TEST_DAEMON, name="knight-abc",
                            guard_name="knight-abc-guard", run_id="r1", engagement="lab-001", lane="web", **over)
+
+
+def start_then_say(cli) -> relaycall.Report:
+    """Start the relay, and only then let it say after_ready.bin, so what it says comes once start() has returned and is
+    its close's to judge; a relay that garbles before start returns is refused there."""
+    (cli.folder / "go").unlink(missing_ok=True)
+    handle = start()
+    cli.set("go")
+    return handle.close()
 
 
 def assigned(tree: ast.Module, name: str) -> ast.expr:
@@ -199,23 +211,28 @@ def test_the_relay_says_ready_and_at_its_stop_hands_its_capture_and_its_counts(c
 
 def test_its_refusals_are_counted_by_word_and_a_read_only_refusal_by_its_shape_too(cli):
     """The shape beside the word, since a cookie is the known race and every other shape says wall 1 let
-    through what it should have answered itself."""
+    through what it should have answered itself. Every refusal names a shape, and one
+    that is not read-only's, such as an upstream dial that failed, is counted by its word, never garbled."""
     cli.set("after_ready.bin", said(refused="read_only_refused", shape="cookie") * 2
-            + said(refused="read_only_refused", shape="marker") + said(refused="authority_refused", shape=None))
-    report = start().close()
+            + said(refused="read_only_refused", shape="marker") + said(refused="authority_refused", shape="host")
+            + said(refused="upstream_failed", shape="dial") + said(refused="connect_in_tunnel", shape="connect"))
+    report = start_then_say(cli)
     assert report.complete
-    assert report.refused == {"read_only_refused:cookie": 2, "read_only_refused:marker": 1, "authority_refused": 1}
+    assert report.refused == {"read_only_refused:cookie": 2, "read_only_refused:marker": 1, "authority_refused": 1,
+                              "upstream_failed": 1, "connect_in_tunnel": 1}
 
 
 @pytest.mark.parametrize("bad", [
-    said(refused="read_only_refused", shape=None), said(refused="authority_refused", shape="cookie"),
-    said(refused="unheard_of", shape=None), said(refused="read_only_refused", shape="teapot"),
+    said(refused="read_only_refused", shape=None), said(refused="authority_refused", shape="Not a word"),
+    said(refused="unheard_of", shape="dial"), said(refused="read_only_refused", shape="teapot"),
     said(ready=True, mode="read_only", markers=2), said(refused="not_http"), out(b"Q", b"x"),
-    out(b"C", b"x") + said(refused="not_http", shape=None), b"\x00\x00\x00\x00",
+    out(b"C", b"x") + said(refused="not_http", shape="first_byte"), b"\x00\x00\x00\x00",
+    # A word that is a list or an object, which no lookup may hash.
+    said(refused=[], shape="dial"), said(refused={}, shape="dial"), said(refused="not_http", shape=["first_byte"]),
 ])
 def test_a_relay_that_says_what_it_never_writes_after_ready_is_killed_and_its_report_garbled(cli, bad):
     cli.set("after_ready.bin", bad)
-    report = start().close()
+    report = start_then_say(cli)
     assert report.garbled and not report.complete and report.capture == b"" and report.counts == {}
     assert "kill" in cli.names()
 
@@ -272,3 +289,99 @@ def test_a_launch_that_is_no_relay_launch_starts_nothing(cli):
         with pytest.raises(relaycall.RelayError, match="a relaycall.Spec and the name of its image"):
             start(launch=launch)
     assert cli.names() == []
+
+
+def test_the_refusal_words_and_read_only_shapes_are_the_relays_own():
+    """The words proxy/relay.py refuses a request with (each Refused it builds, and
+    not_http's two), and the shapes of its read_only check, read from its source, as the port and counts are."""
+    tree = ast.parse((ROOT / "proxy" / "relay.py").read_text(encoding="utf-8"))
+    words, shapes = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Refused" and node.args:
+            if isinstance(node.args[0], ast.Constant):
+                words.add(node.args[0].value)
+        if isinstance(node, ast.FunctionDef) and node.name == "not_http":
+            words |= {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        if isinstance(node, ast.FunctionDef) and node.name == "read_only":
+            shapes |= {n.value.value for n in ast.walk(node) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                       and [t.id for t in n.targets if isinstance(t, ast.Name)] == ["shape"] and isinstance(n.value.value, str)}
+    assert words == set(relaycall.REFUSALS) and len(relaycall.REFUSALS) == len(words)
+    assert shapes == set(relaycall.READ_ONLY_SHAPES) and len(relaycall.READ_ONLY_SHAPES) == len(shapes)
+
+
+def test_a_capture_of_exactly_its_cap_is_whole_and_a_refusal_past_the_request_cap_garbles(cli, monkeypatch):
+    """Each cap at its edge."""
+    monkeypatch.setattr(relaycall, "CAPTURE_MAX", 8)
+    cli.set("capture.bin", b"x" * 8)
+    report = start().close()
+    assert report.complete and report.capture == b"x" * 8
+    monkeypatch.setattr(relaycall, "MAX_REQUESTS", 2)
+    cli.set("after_ready.bin", said(refused="not_http", shape="first_byte") * 2)
+    assert start_then_say(cli).refused == {"not_http": 2}
+    cli.set("after_ready.bin", said(refused="not_http", shape="first_byte") * 3)
+    assert start_then_say(cli).garbled
+
+
+def test_a_relay_created_and_not_yet_started_at_a_ready_timeout_is_named_as_left(cli, monkeypatch):
+    """docker run makes a container, then starts it; a kill between the two fails, and a
+    docker ps of running containers alone would read the relay as gone just before it starts."""
+    monkeypatch.setattr(relaycall, "READY_SECONDS", 0.5)
+    cli.set("no_ready")
+    cli.set("created")
+    with pytest.raises(relaycall.RelayError) as raised:
+        start()
+    assert raised.value.left == "docker kill exited with 1, and docker ps lists it created, about to start"
+
+
+def test_a_relay_whose_command_line_exits_other_than_0_after_done_is_killed_by_name_and_checked(cli):
+    """A docker command line that ended any other way may have lost the daemon while the
+    container lives, so the relay is gone only once a kill by name, or its check, says so."""
+    cli.set("exit_code", b"3")
+    report = start().close()
+    assert report.complete and not report.unstopped and "kill" in cli.names()
+
+
+def test_a_start_that_fails_any_other_way_kills_the_relay_by_name(cli, monkeypatch):
+    """Whatever goes wrong once the relay's docker command line runs, it is killed by
+    name before the error goes up, as a RelayError that carries the kill's answer."""
+    def broken(handle, shown):
+        raise ValueError("no ready")
+
+    monkeypatch.setattr(relaycall, "_await_ready", broken)
+    with pytest.raises(relaycall.RelayError, match=r"failed as it started \(ValueError\) and was killed$") as raised:
+        start()
+    assert raised.value.left is None and "kill" in cli.names()
+
+
+class Unstarted:
+    """A docker command line that never ran, for a Handle whose frames a test hands it itself."""
+
+    stdin = stdout = stderr = None
+
+    def kill(self):
+        pass
+
+
+@pytest.mark.parametrize("after", [out(b"Q", b"x"), said(error="call_failed"), None])
+def test_a_relay_that_garbles_errs_or_ends_after_its_ready_is_not_ready(cli, after):
+    """Ready holds only while the relay has said nothing since that ended it, so a start
+    that wakes after a garble, an error or the end of the output refuses the relay instead of starting the tool."""
+    handle = relaycall.Handle(Unstarted(), "knight-abc-relay", conftest.TEST_DAEMON, SPEC)
+    handle._take(b"E", said(ready=True, mode="read_only", markers=2)[5:])
+    assert handle.ready
+    if after is None:
+        with handle._lock:
+            handle._eof = True
+    else:
+        handle._take(after[4:5], after[5:])
+    assert not handle.ready
+
+
+def test_the_relays_labels_name_its_call_so_a_sweep_by_call_finds_it():
+    """The call's id, attempt and deadline, as guard.call_labels gives them."""
+    deadline = datetime(2030, 1, 1, tzinfo=UTC)
+    cmd = relaycall.argv(SPEC, daemon=conftest.TEST_DAEMON, name="knight-abc", image=IMAGE, guard_name="knight-abc-guard",
+                         run_id="r1", engagement="lab-001", lane="web", call_id="0123456789abcdef", attempt=2, deadline=deadline)
+    head = cmd[:cmd.index(IMAGE)]
+    labels = guard.call_labels("0123456789abcdef", 2, deadline)
+    assert labels and all(pair in pairwise(head) for pair in zip(labels[::2], labels[1::2], strict=True))
