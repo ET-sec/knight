@@ -3644,3 +3644,13 @@ def test_the_step_token_pattern_is_the_callback_tokens_in_any_case():
 
     assert profile.STEP_TOKEN.pattern == parse.CALLBACK_TOKEN.pattern
     assert profile.STEP_TOKEN.flags & _re.IGNORECASE
+
+
+def test_a_profile_that_names_the_page_slot_only_where_an_input_adds_it_maps_pages_too():
+    """The slot in an argv_when_set entry maps pages as one in a mode's template does, so
+    the relay's refusals, container.check_relay and the capability rule all see it."""
+    data = profile.load("web", "api-map", catalog_profile="static").data
+    added = {**data, "argv_when_set": {"port": ["--pages", "{" + profile.API_MAP_PAGES_SLOT + "}"]}}
+    assert not profile.maps_pages(profile.Profile(data)) and profile.maps_pages(profile.Profile(added))
+    with pytest.raises(profile.ProfileError, match="through the recording relay adds no capability"):
+        profile._refuse_capabilities({**added, "capabilities": ["SETUID"]})

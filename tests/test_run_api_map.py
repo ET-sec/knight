@@ -469,7 +469,7 @@ def test_a_browser_map_call_is_refused_before_the_gate_while_the_relays_image_is
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
     assert result.status == "refused" and result.reasons == [run.RELAY_NOT_INSTALLED], result.reasons
-    assert result.failure_class == run.failure.OPERATOR
+    assert result.failure_class == run.failure.POLICY
     # No page list was read, and a caller's was dropped all the same.
     assert "api_map_pages" not in result.call and docker.calls == []
 
@@ -512,14 +512,14 @@ def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(hom
 # then its page list, from the sealed crawl records. Failed before W3a: every call was refused after its page list.
 def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docker_command(home, net_scope, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
-    monkeypatch.setattr(run, "on_mac", lambda: True)
+    monkeypatch.setattr(run, "on_macos", lambda: True)
     scope, public = net_scope
     https = run.execute(dict(BROWSER, inputs={"scheme": "https", "port": 3000}), scope, public, dry_run=True)
     assert (https.reasons, https.failure_class) == ([run.RELAY_HTTPS], run.failure.POLICY)
     held = run.execute(dict(BROWSER), scope, public, dry_run=True)
-    assert (held.reasons, held.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.INFRA_FATAL)
+    assert (held.reasons, held.failure_class) == ([run.RELAY_KNIGHT_NET_UNMEASURED], run.failure.POLICY)
     # Off a Mac the daemon's own word decides, once it is asked after the gate; until W3b the image's refusal comes next.
-    monkeypatch.setattr(run, "on_mac", lambda: False)
+    monkeypatch.setattr(run, "on_macos", lambda: False)
     assert run.execute(dict(BROWSER), scope, public, dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
     monkeypatch.setattr(run, "relay_installed", lambda: True)
     sealed.key(ENGAGEMENT)
@@ -531,7 +531,7 @@ def test_a_mac_holds_only_a_browser_map_bound_for_knight_net(home, verified, mon
     """The Mac's hold is knight-net's alone: a browser map whose scope names the lanes daemon meets the image's refusal
     next, and a call of another profile meets none of the relay's refusals."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
-    monkeypatch.setattr(run, "on_mac", lambda: True)
+    monkeypatch.setattr(run, "on_macos", lambda: True)
     assert run.execute(dict(BROWSER), verified[0], verified[2], dry_run=True).reasons == [run.RELAY_NOT_INSTALLED]
     for prof in (profile.load("web", "api-map", catalog_profile="static"), profile.load("web", "scrapling", catalog_profile="fetch")):
         assert run.relay_refusal(prof, {"scheme": "https"}, "web", {"web_daemon": "knight-net"}) is None
@@ -550,3 +550,17 @@ def test_no_shipped_profile_maps_pages_behind_the_egress_proxy_so_its_knight_net
             mapping.append(path.name)
             assert prof.proxy is None, path.name
     assert mapping == ["api-map.browser.yaml"]
+
+
+def test_a_real_run_with_no_reader_meets_the_relays_refusal_before_the_reader_check_and_counts_it_as_policy(home, verified, monkeypatch):
+    """The order holds on a real run, which the reader check is not skipped on, so
+    a call with no reader and no relay image is refused as the image's, never as the reader's; and both of the relay's
+    harness refusals count as policy refusals, the safe side, as every browser map's refusal did before W3a. The
+    Mac's hold reads the one tested platform check, run.on_macos."""
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    crawl([page("/"), page("/shop")])
+    result = run.execute(dict(BROWSER), verified[0], verified[2])
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [run.RELAY_NOT_INSTALLED], run.failure.POLICY)
+    entry = [e["data"] for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("profile") == "browser"][-1]
+    assert entry["failure_class"] == run.failure.POLICY and run.failure.counted(entry)
+    assert not hasattr(run, "on_mac")

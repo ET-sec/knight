@@ -917,10 +917,13 @@ def maps_pages(prof: Profile) -> bool:
 
 
 def _names_pages(data: dict[str, Any]) -> bool:
-    """maps_pages on a profile's raw data, as validate reads it before any Profile is made."""
+    """maps_pages on a profile's raw data, as validate reads it before any Profile is made: the slot in any template
+    the profile has, a mode's (argv_by_profile) or one an input adds (argv_when_set), since a page list is a page list
+    wherever the command line takes it."""
     slot = "{" + API_MAP_PAGES_SLOT + "}"
     # A profile built with no command line table, as a test or a live probe builds one, maps no pages.
-    return any(slot in template for template in (data.get("argv_by_profile") or {}).values())
+    templates = [*(data.get("argv_by_profile") or {}).values(), *(data.get("argv_when_set") or {}).values()]
+    return any(isinstance(template, list) and slot in template for template in templates)
 
 
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
@@ -1039,7 +1042,7 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "model_pipe" in data:
         _validate_pipe(data, lane)
     _refuse_capabilities(data)
-    slots_ok =(KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
+    slots_ok = (KNOWN_SLOTS | {f"inputs.{k}" for k in specs} | ({BROKER_SLOT} if "broker" in data else set())
                 | (PROXY_SLOTS if "proxy" in data else set())) - _refused_account_slots(data, lane)
     for argv in templates:
         if not argv or argv[0] != tool:

@@ -3890,11 +3890,6 @@ RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this hos
                        "relay; nothing of this call was started")
 
 
-def on_mac() -> bool:
-    """Whether the harness runs on macOS, where knight-net is the rootless daemon of the Mac's own VM."""
-    return sys.platform == "darwin"
-
-
 def relay_installed() -> bool:
     """Whether the recording relay's image is installed on this host. No host can install it until its build folder,
     proxy/, ships its Dockerfile, lock and trust row, so until then every browser map is refused (RELAY_NOT_INSTALLED);
@@ -3921,18 +3916,21 @@ def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scop
     """The first refusal a browser map meets of the three the harness can judge before the gate, with its failure class:
     None for a profile that maps no pages, and for a browser map that meets none of them.
 
-    https first, since the relay ends no TLS (the call's own ask: policy). Then, on macOS, a call bound for knight-net
-    (daemons.planned_role, from the signed scope and the lane alone, with no daemon asked), whose rootless daemon is
-    not yet measured for the relay's owner rule (Knight's own: infra_fatal). Then the relay's image not installed (the
-    operator's). Off macOS, knight-net's daemon is judged on its own word, which only a call past the gate reads."""
+    https first, since the relay ends no TLS. Then, on macOS (on_macos, the one platform check), a call bound for
+    knight-net (daemons.planned_role, from the signed scope and the lane alone, with no daemon asked), whose rootless
+    daemon is not yet measured for the relay's owner rule. Then the relay's image not installed. Each counts as a
+    policy refusal (the safe side), as every browser map's refusal did before these three: a planner
+    steered to send browser maps meets refusals that count against the run's credential, not an install problem. Off
+    macOS, knight-net's daemon can be judged only on its own word, which a call reads past the gate, and no browser map
+    gets past the gate while the relay's image is not installed."""
     if not maps_pages(prof):
         return None
     if values.get("scheme") == "https":
         return RELAY_HTTPS, failure.POLICY
-    if on_mac() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
-        return RELAY_KNIGHT_NET_UNMEASURED, failure.INFRA_FATAL
+    if on_macos() and daemons.planned_role(lane, scope) == daemons.KNIGHT_NET:
+        return RELAY_KNIGHT_NET_UNMEASURED, failure.POLICY
     if not relay_installed():
-        return RELAY_NOT_INSTALLED, failure.OPERATOR
+        return RELAY_NOT_INSTALLED, failure.POLICY
     return None
 
 
