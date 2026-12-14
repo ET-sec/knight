@@ -8672,6 +8672,8 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
             < effect.index("a call runs behind its relay"))
     # What closes the row is what is not built yet: the relay's image, its frames and the live test.
     assert "the mapper's live test" in closed and "knight tools install" in closed and "W1a" in closed and "W1b" in closed
+    # On a Mac the hold outlives the image, until W6 measures it.
+    assert "for a Mac the measurement of knight-net's rootless daemon" in closed and "(W6)" in closed
     assert "with the mapper's markers in front of the browser" not in closed
     # The facts the row names are the run loop's own refusals, and the relay wired: no word of a refusal for that.
     assert not hasattr(run, "API_MAP_NO_RELAY")
@@ -8772,8 +8774,12 @@ def test_limitations_says_a_cookie_value_the_target_chose_passes_both_walls_in_a
     effect, closed = _api_map_row(gap)
     for phrase in ("`Set-Cookie`", "the page's own script", "an image or page URL", "both walls pass",
                    "the target's own value going back to the target", "no `Cookie` header, no `Authorization` header and no body",
-                   "a limit and not a leak"):
+                   "a limit and not a leak",
+                   # The mapper judges the paused headers, before the jar's cookies are
+                   # added, so it lets no such request through; what it sends is the next row's race.
+                   "The mapper lets through no request that names a `Cookie` header"):
         assert phrase in effect, phrase
+    assert "sends no request" not in effect
     assert "None planned" in closed
     # Beside the fake token's row, which says what the walls match.
     names = _gap_names()
@@ -8801,13 +8807,21 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
 def test_limitations_says_the_relays_count_of_requests_for_another_origin_names_no_cause():
     effect, closed = _api_map_row("The relay's count of requests for another origin names no cause")
     for phrase in ("`authority_refused`", "does not say that the mapper's own check missed one", "the browser makes on its own",
-                   "`sendBeacon`", "`keepalive` fetch", "no switch in this build"):
+                   "`sendBeacon`", "`keepalive` fetch", "no switch in this build",
+                   # relay.py's path and host_ok raise the same word for these too.
+                   "a missing or repeated `Host` header", "a target that holds a fragment", "a path alone outside a tunnel",
+                   "a scheme other than `http://`", "user information before the host"):
         assert phrase in effect, phrase
     assert "decision D6" in closed
     from knight import relaycall
 
     assert "authority_refused" in relaycall.REFUSALS
     assert "sendBeacon and keepalive fetch, have no switch in this build" in (ROOT / "browser" / "browse.py").read_text()
+    # Each cause the row names is a check of relay.py's that raises authority_refused.
+    relay = RELAY_TEXT.read_text()
+    for check in ('return len(hosts) == 1 and self.authority_ok(hosts[0])', 'if b"#" in target:', "if not self.tunnel:",
+                  'if not target.lower().startswith(b"http://"):', 'return b"@" not in value'):
+        assert check in relay, check
 
 
 def test_limitations_says_the_relay_leaves_via_out_on_purpose():
@@ -8831,7 +8845,9 @@ def test_the_architecture_says_what_of_the_recording_relay_is_built_and_wired() 
     [relay] = [line for line in lines if line.startswith("| Recording relay")]
     for phrase in ("`proxy/relay.py`", "`src/knight/relaycall.py`", "127.0.0.1 port 3128", "to the relay's user alone",
                    "ends no TLS", "`run.RELAY_HTTPS`", "read-only mode alone", "`run.API_MAP_MARKERS`", "never a body",
-                   "never parsed", "`run.RELAY_NOT_INSTALLED`", "W1a", "W1b", "`api-map/browser`"):
+                   "never parsed", "`run.RELAY_NOT_INSTALLED`", "W1a", "W1b", "`api-map/browser`",
+                   # The word named is the last of the four, not the only one.
+                   "(`run.RELAY_NOT_INSTALLED`, the last of the four refusals before the gate)"):
         assert phrase in relay, phrase
     # Beside the egress proxy's row, the one other proxy built.
     assert lines.index(relay) == next(i for i, line in enumerate(lines) if line.startswith("| Egress proxy, built")) + 1
@@ -8846,3 +8862,16 @@ def test_the_catalog_says_the_browser_mapper_waits_for_the_relays_image_not_its_
     notes = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["api-map"]["notes"]
     assert "until the recording relay is wired" not in notes
     assert "until the recording relay's image is installed (run.RELAY_NOT_INSTALLED)" in notes
+    # The image is not all a call waits for. run.relay_refusal asks
+    # the Mac's hold before the image, and the gate runs a browser profile on knight-net alone, so on a Mac every call
+    # stays refused once the image is installed, until W6.
+    assert "then runs each behind the relay" not in notes
+    for phrase in ("a call then runs behind the relay unless one of the relay's other refusals stops it first",
+                   "on a Mac one stops every call, ahead of the image's check", "(run.RELAY_KNIGHT_NET_UNMEASURED)", "W6"):
+        assert phrase in notes, phrase
+    import inspect
+
+    from knight import run
+
+    asks = inspect.getsource(run.relay_refusal)
+    assert asks.index("RELAY_KNIGHT_NET_UNMEASURED") < asks.index("RELAY_NOT_INSTALLED")
