@@ -19,6 +19,7 @@ import types
 from pathlib import Path
 
 import pytest
+from livelab import lab_tools  # noqa: F401 (the debut tools in each live lab test's home, as every live module has them)
 
 from knight import parse
 
