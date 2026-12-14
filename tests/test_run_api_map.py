@@ -726,7 +726,7 @@ def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
 
 
 def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_gate(home, net_scope, docker, monkeypatch):
-    """The relay serves one origin by a name its NAME rule takes, which
+    """The relay serves one origin by a name `relaycall.NAME` takes, which
     an IPv6 address or a name with another character is not. Such a call is refused before the gate, as policy, in
     fixed words, where it met the relay's refusal at its start, after the gate, as a transient one."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
