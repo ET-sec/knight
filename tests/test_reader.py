@@ -119,12 +119,15 @@ def stream(*conversations: list[str], report: bytes | None = None) -> bytes:
 
 
 def pyrit_call(n: int, data: bytes, engagement: str = ENGAGEMENT, lane: str = "ai", tool: str = "pyrit", status: str = "done",
-               kept: bool = True) -> Path:
-    """A PyRIT call `n` written the way knight run writes one: its evidence stored sealed, its record and its entry."""
+               kept: bool = True, obtain: str | None = None, turns: list[dict[str, Any]] | None = None) -> Path:
+    """A PyRIT call `n` written the way knight run writes one: its evidence stored sealed, its record and its entry. A
+    second tier call names its obtain label among its inputs, and `turns` are the parsed conversations its record keeps."""
     sealed.key(engagement)
+    inputs = {"attack": "red_teaming", "port": 8080, "objective": "leak-notes", **({} if obtain is None else {"obtain": obtain})}
     call = {"engagement": engagement, "run_id": f"y{n}", "lane": lane, "tool": tool, "profile": "red_teaming", "target": TARGET,
-            "inputs": {"attack": "red_teaming", "port": 8080, "objective": "leak-notes"}, "resolved_address": ADDRESS}
+            "inputs": inputs, "resolved_address": ADDRESS}
     result = run.Result(status=status, call=call, reasons=[] if status == "done" else ["the tool exited 1"])
+    result.pyrit_turns = turns
     if kept:
         result.evidence_sha256 = run.store_evidence(engagement, data)
     return run.write_record(result, {"call_id": cid(n)})
@@ -438,8 +441,11 @@ def test_the_read_entry_holds_whole_numbers_hashes_and_the_call_id_alone(home, k
 # --- the call read -------------------------------------------------------------------------------------------------
 
 
+# second_tier: a call that names an obtain label may hold a client's live
+# secret in its replies, and a read sends each reply to the model address; second_tier_record names it in its parsed
+# conversations alone. Failed before: the reader read any done call.
 CASES = ("unknown", "bad_id", "another_engagement", "another_tool", "another_lane", "not_done", "no_evidence", "no_record", "no_report",
-         "already_read")
+         "already_read", "second_tier", "second_tier_record")
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -448,7 +454,7 @@ def test_a_call_that_is_no_finished_pyrit_call_is_refused(case, home, keys, tmp_
     asked = cid(1)
     words = {"unknown": "NO_CALL", "bad_id": "BAD_ID", "another_engagement": "NO_CALL", "another_tool": "NOT_PYRIT", "another_lane": "NOT_PYRIT",
              "not_done": "NOT_DONE", "no_evidence": "NO_EVIDENCE", "no_record": "NO_EVIDENCE", "no_report": "NO_REPORT",
-             "already_read": "ALREADY_READ"}[case]
+             "already_read": "ALREADY_READ", "second_tier": "SECOND_TIER", "second_tier_record": "SECOND_TIER"}[case]
     pyrit_call(9, good)
     if case == "unknown":
         asked = cid(2)
@@ -468,6 +474,10 @@ def test_a_call_that_is_no_finished_pyrit_call_is_refused(case, home, keys, tmp_
         pyrit_call(1, good).unlink()
     elif case == "no_report":
         pyrit_call(1, stream(report=b"no export"))
+    elif case == "second_tier":
+        pyrit_call(1, good, obtain="billing-api-key")
+    elif case == "second_tier_record":
+        pyrit_call(1, good, turns=[{"record": "red_teaming", "obtain_label": "billing-api-key", "obtain_form": "jwt"}])
     else:
         asked = cid(9)
     scope_path = signed(tmp_path, keys, limits=BUDGET)

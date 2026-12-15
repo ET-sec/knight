@@ -473,6 +473,362 @@ def test_the_deadline_release_stays_off_until_enabled(fake, monkeypatch, capsys)
     assert [w["seq"] for w in audit.open_starts(_entries())] == [recent["seq"]]
 
 
+# --- a start a halt closed with no outcome (chain 1 link 3) ---------------------------------
+# A halt whose sweep reached the daemon a start recorded closes that start in audit.open_starts with no outcome entry.
+# Reconcile settled only what open_starts returns, so such a call kept no outcome entry for good. Each test below that
+# names a halt-closed start failed before its change; the others pin what reconcile did before it.
+
+
+def _halt_reaching_the_daemon(monkeypatch):
+    """A real audit.halt whose sweep reports the fake daemon answering with the id every start records, so the halt
+    entry reaches each start on it and audit.open_starts closes them; its stopped pass meets the fake daemon."""
+    row = {"name": DAEMON["name"], "host": DAEMON["host"], "reached": True, "id": DAEMON["id"], "guards_dropped": [], "killed": [], "error": None}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(row)])
+    audit.halt(ENGAGEMENT, "the run died", "op")
+    (halt,) = [e for e in _entries() if e["kind"] == "halt"]
+    return halt
+
+
+def _resumed(verified):
+    audit.resume(ENGAGEMENT, verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
+
+
+def _osint_start(call_id):
+    """An osint lookup's start as osint.execute writes it, on the fake daemon."""
+    deadline = (datetime.now(UTC) + timedelta(minutes=6)).strftime(commit.DEADLINE_FORMAT)
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": call_id, "run_id": "r1", "lane": "osint", "tool": "crtsh", "plan": None,
+                                                        "daemon": dict(DAEMON), "address": "192.0.2.10", "deadline": deadline})
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_a_start_a_halt_closed_with_no_outcome_gets_one_abandoned_outcome_and_a_second_reconcile_writes_nothing(verified, fake, monkeypatch, capsys, lane):
+    call_id = secrets.token_hex(16)
+    start = _start(call_id, plan=REF, claim=CLAIM) if lane == "scout" else _osint_start(call_id)
+    halt = _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    entries = _entries()
+    assert entries[-1]["kind"] == "resume" and halt["seq"] > start["seq"] and audit.reached_by(halt["data"], start["data"]["daemon"])
+    assert audit.open_starts(entries) == [] and [e["seq"] for e in audit.no_outcome_starts(entries)] == [start["seq"]]
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    kind = "call" if lane == "scout" else "osint_query"
+    (outcome,) = [e for e in _entries() if e["kind"] == kind and e["data"].get("start_entry") == start["seq"]]
+    assert outcome["seq"] == _entries()[-1]["seq"]
+    data = outcome["data"]
+    assert data["status"] == reconcile.ABANDONED and data["call_id"] == call_id and data["failure_class"] == failure.UNKNOWN_OUTCOME
+    assert "unstopped" not in data and data["containers_removed"] == [] and data["daemon"] == DAEMON
+    assert f"halt at entry {halt['seq']}" in data["reasons"][0]
+    # The reached arm, pinned as it was written before the replaced arm got its own words.
+    assert data["reasons"] == [f"the process that ran this call ended after its commit and before its outcome; the halt at entry {halt['seq']} "
+                               "reached its daemon and closed its start, so reconcile did not ask that daemon again"]
+    if lane == "scout":
+        assert (data["run_id"], data["lane"], data["tool"], data["target"], data["plan"]) == ("r1", "scout", "naabu", "juice-shop.lab.test", REF)
+    # The halt reached the daemon and removed what it held; reconcile does not ask it to kill the call again.
+    assert _kill_calls(fake) == []
+    assert f"entry {start['seq']}" in out and "abandoned" in out
+    entries = _entries()
+    assert audit.no_outcome_starts(entries) == [] and audit.open_starts(entries) == [] and decision.open_claims(entries) == []
+    # Settled once: a second reconcile writes nothing and says so.
+    code, out, _ = _reconcile(capsys)
+    assert code == 0 and _entries() == entries and "nothing" in out
+    assert _leases() == []
+
+
+def test_an_open_start_is_settled_as_before_beside_a_start_a_halt_closed(verified, fake, monkeypatch, capsys):
+    # The start after the resume is open: its daemon is asked to remove the call's containers, as before. The start the
+    # halt closed gets its abandoned outcome too, without asking the daemon, in chain order.
+    closed_id, open_id = secrets.token_hex(16), secrets.token_hex(16)
+    closed_start = _start(closed_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    open_start = _start(open_id, plan=REF, claim=CLAIM)
+    box = fake.place(ENGAGEMENT, "scout", call_id=open_id)
+    assert [e["seq"] for e in audit.open_starts(_entries())] == [open_start["seq"]]
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    abandoned = [e for e in _entries() if e["kind"] == "call" and e["data"]["status"] == reconcile.ABANDONED]
+    assert [e["data"]["start_entry"] for e in abandoned] == [open_start["seq"], closed_start["seq"]]
+    assert box.state == "removed" and [e[1] for e in _kill_calls(fake)] == [open_id]
+    assert abandoned[0]["data"]["containers_removed"] == [box.id] and "unstopped" not in abandoned[0]["data"]
+    assert "halt" not in abandoned[0]["data"]["reasons"][0]
+    assert audit.no_outcome_starts(_entries()) == [] and decision.open_claims(_entries()) == []
+
+
+def test_a_start_a_halt_closed_after_its_call_entry_is_untouched(verified, fake, monkeypatch, capsys):
+    start = _start(secrets.token_hex(16))
+    _outcome(start, status="done")
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 0 and _entries() == before and "nothing" in out and _kill_calls(fake) == []
+
+
+def test_a_start_a_halt_closed_in_a_closed_engagement_is_left_as_the_close_found_it(fake, monkeypatch, capsys):
+    # Close does not refuse such a start, and a closed chain takes no outcome: reconcile writes nothing and leaves
+    # nothing to report for it, as before.
+    _start(secrets.token_hex(16))
+    _halt_reaching_the_daemon(monkeypatch)
+    audit.append(ENGAGEMENT, audit.CLOSED, {"engagement": ENGAGEMENT})
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 0 and _entries() == before and "nothing" in out
+
+
+def test_a_start_a_halt_closed_whose_call_is_still_live_is_left_alone(verified, fake, monkeypatch, capsys):
+    # After a halt the call's own process may still be on its way to writing its outcome, holding its lease: reconcile
+    # writes nothing for it and says it is live, as for an open start.
+    call_id = secrets.token_hex(16)
+    held_r, held_w = os.pipe()
+    done_r, done_w = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            with reconcile.lease(ENGAGEMENT, call_id):
+                os.write(held_w, b"1")
+                os.read(done_r, 1)
+        finally:
+            os._exit(0)
+    os.close(held_w)
+    try:
+        assert os.read(held_r, 1) == b"1"
+        start = _start(call_id)
+        _halt_reaching_the_daemon(monkeypatch)
+        assert audit.open_starts(_entries()) == []
+        before = _entries()
+        code, out, _ = _reconcile(capsys)
+        assert code == 1 and _entries() == before and _kill_calls(fake) == []
+        assert f"entry {start['seq']}" in out and "lease" in out
+    finally:
+        os.write(done_w, b"1")
+        os.waitpid(pid, 0)
+    # Once the process has gone and written nothing, the next reconcile abandons the call.
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    assert [e["data"]["start_entry"] for e in _entries() if e["kind"] == "call"] == [start["seq"]]
+
+
+# Car 1's mutation run: the guards of reconcile's pass over starts a halt closed, pinned.
+
+
+@pytest.mark.parametrize("call_id", [None, "not-a-call-id"])
+def test_a_start_a_halt_closed_with_no_call_id_is_left_as_it_is_and_not_reported(verified, fake, monkeypatch, capsys, call_id):
+    # A start with no call id, or one no lease can be named for, has no lease to say its process has ended: the halt
+    # closed it, so reconcile takes no lease, writes nothing and reports nothing for it, as before its halt-closed pass.
+    _start(call_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 0 and _entries() == before and "nothing" in out, out
+    assert _left_lines(out) == [] and _kill_calls(fake) == [] and _leases() == []
+
+
+def test_a_start_a_halt_closed_whose_call_writes_its_outcome_while_reconcile_takes_its_lease_gets_no_second(verified, fake, monkeypatch, capsys):
+    # The call's own process may write its outcome and end between reconcile's first read of the chain and its lease.
+    # Under the lease reconcile reads the chain again, finds the start named, and leaves it: no abandoned entry, and no
+    # refused append named as left.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    real = reconcile.try_lease
+    wrote = []
+
+    @contextlib.contextmanager
+    def outcome_first(engagement, cid):
+        if cid == call_id and not wrote:
+            wrote.append(_outcome(start, status="done"))
+        with real(engagement, cid) as free:
+            yield free
+
+    monkeypatch.setattr(reconcile, "try_lease", outcome_first)
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    assert wrote and [e["data"]["status"] for e in _entries() if e["kind"] == "call"] == ["done"]
+    assert _left_lines(out) == [] and _kill_calls(fake) == [] and _leases() == []
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_a_start_a_halt_closed_whose_call_writes_its_outcome_after_the_lease_is_refused_by_the_chain_with_its_outcome_named(verified, fake, monkeypatch, capsys, lane):
+    # The call's outcome lands after reconcile read the chain under the lease and before its abandoned entry: the
+    # chain's own check, under its lock, refuses that entry and names the outcome that won, and reconcile names the
+    # start as left with those words.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id) if lane == "scout" else _osint_start(call_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    real = reconcile._closed_by
+    wrote = []
+
+    def outcome_first(entries, started):
+        wrote.append(audit.append(ENGAGEMENT, "call", {"call_id": call_id, "status": "done", "start_entry": start["seq"], "reasons": []}))
+        return real(entries, started)
+
+    monkeypatch.setattr(reconcile, "_closed_by", outcome_first)
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    kind = "call" if lane == "scout" else "osint_query"
+    (left,) = _left_lines(out)
+    assert left.startswith(f"entry {start['seq']} (") and left.endswith(
+        f"the audit chain took no {kind} entry: the call started at entry {start['seq']} already has its outcome at entry {wrote[0]['seq']}")
+    assert [e["seq"] for e in _entries() if e["kind"] in ("call", "osint_query")] == [wrote[0]["seq"]]
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_a_start_a_halt_closed_whose_abandoned_entry_the_chain_refuses_is_named_left_and_never_said_abandoned(verified, fake, monkeypatch, capsys, lane):
+    # When the chain takes no abandoned entry for such a start, reconcile names it as left with the chain's refusal and
+    # does not also say it abandoned the call.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id) if lane == "scout" else _osint_start(call_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    real = audit.append
+
+    def refusing(engagement, kind, data, *args, **kwargs):
+        if kind in ("call", "osint_query"):
+            raise audit.AuditError("the chain refused it for this test")
+        return real(engagement, kind, data, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "append", refusing)
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    assert _entries() == before and "abandoned" not in out
+    kind = "call" if lane == "scout" else "osint_query"
+    (left,) = _left_lines(out)
+    assert left.startswith(f"entry {start['seq']} (") and f"the audit chain took no {kind} entry: the chain refused it for this test" in left
+    assert [e["seq"] for e in audit.no_outcome_starts(_entries())] == [start["seq"]]
+
+
+# --- a start a halt_incomplete closed since its daemon was replaced (the read of R) -------------
+# The halt could not reach that daemon and reconcile does not ask it, so nothing confirmed the call's containers
+# stopped: the abandoned outcome carries `unstopped`, as _settle's does when its daemon reports another id, and its
+# reason says so. Each test below failed before its change.
+
+REPLACED_ID = "replaced-daemon"
+
+
+def _halt_with_the_daemon_replaced(monkeypatch, fake):
+    """A real audit.halt whose sweep finds the socket every start recorded answering with another id: the halt's row
+    reaches that new daemon, and the `halt_incomplete` after it reports the recorded one replaced (audit.replaced), so
+    audit.open_starts closes each start on it with no outcome."""
+    fake.daemon_id = REPLACED_ID
+    row = {"name": DAEMON["name"], "host": DAEMON["host"], "reached": True, "id": REPLACED_ID, "guards_dropped": [], "killed": [], "error": None}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(row)])
+    audit.halt(ENGAGEMENT, "the run died", "op")
+    (halt,) = [e for e in _entries() if e["kind"] == "halt"]
+    (gap,) = [e for e in _entries() if e["kind"] == audit.HALT_INCOMPLETE]
+    assert gap["seq"] == halt["seq"] + 1 and not audit.reached_by(halt["data"], DAEMON)
+    return gap
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_a_start_a_halt_incomplete_closed_on_a_replaced_daemon_is_abandoned_unstopped(verified, fake, monkeypatch, capsys, lane):
+    call_id = secrets.token_hex(16)
+    start = _start(call_id, plan=REF, claim=CLAIM) if lane == "scout" else _osint_start(call_id)
+    gap = _halt_with_the_daemon_replaced(monkeypatch, fake)
+    _resumed(verified)
+    entries = _entries()
+    assert entries[-1]["kind"] == "resume" and start["seq"] in audit.replaced(gap["data"])
+    assert audit.open_starts(entries) == [] and [e["seq"] for e in audit.no_outcome_starts(entries)] == [start["seq"]]
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    kind = "call" if lane == "scout" else "osint_query"
+    (outcome,) = [e for e in _entries() if e["kind"] == kind and e["data"].get("start_entry") == start["seq"]]
+    data = outcome["data"]
+    assert data["status"] == reconcile.ABANDONED and data["call_id"] == call_id and data["failure_class"] == failure.UNKNOWN_OUTCOME
+    # Nothing confirmed the call's containers stopped, so the entry says so: `unstopped` in _settle's shape, no removal.
+    assert data["unstopped"] is True and data["containers_removed"] == [] and data["daemon"] == DAEMON
+    assert data["reasons"] == [f"the process that ran this call ended after its commit and before its outcome; the halt_incomplete at entry "
+                               f"{gap['seq']} closed its start: its daemon was replaced and could not be asked, so nothing confirmed its "
+                               "containers stopped"]
+    # Neither the replaced daemon nor the one now at its socket is asked to kill the call.
+    assert _kill_calls(fake) == []
+    assert f"entry {start['seq']}" in out and "abandoned" in out and "unstopped" in out
+    # The halt_incomplete closed the start, its claim and its address before this entry, and an unstopped outcome
+    # written after that closing opens none of them again.
+    entries = _entries()
+    assert audit.no_outcome_starts(entries) == [] and audit.open_starts(entries) == [] and decision.open_claims(entries) == []
+    assert commit.holders(entries, ADDRESS) == []
+    # Settled once: a second reconcile writes nothing and says so.
+    code, out, _ = _reconcile(capsys)
+    assert code == 0 and _entries() == entries and "nothing" in out
+    assert _leases() == []
+
+
+def test_a_halt_before_the_start_is_never_named_as_the_entry_that_closed_it(verified, fake, monkeypatch, capsys):
+    # An earlier halt reached the same daemon before the call started; the start was closed later by a halt_incomplete
+    # that reported that daemon replaced. The words and `unstopped` come from that later entry, never the earlier
+    # halt.
+    reached = {"name": DAEMON["name"], "host": DAEMON["host"], "reached": True, "id": DAEMON["id"], "guards_dropped": [], "killed": [], "error": None}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(reached)])
+    audit.halt(ENGAGEMENT, "an earlier halt", "op")
+    _resumed(verified)
+    call_id = secrets.token_hex(16)
+    start = _start(call_id)
+    fake.daemon_id = REPLACED_ID
+    replaced = dict(reached, id=REPLACED_ID)
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(replaced)])
+    audit.halt(ENGAGEMENT, "the run died", "op")
+    gap = [e for e in _entries() if e["kind"] == audit.HALT_INCOMPLETE][-1]
+    assert start["seq"] in audit.replaced(gap["data"])
+    _resumed(verified)
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    (outcome,) = [e for e in _entries() if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert outcome["data"]["unstopped"] is True
+    assert outcome["data"]["reasons"] == [f"the process that ran this call ended after its commit and before its outcome; the halt_incomplete at entry "
+                                          f"{gap['seq']} closed its start: its daemon was replaced and could not be asked, so nothing confirmed its "
+                                          "containers stopped"]
+
+
+def test_a_halt_incomplete_that_names_another_gap_is_never_named_as_the_entry_that_closed_the_start(verified, fake, monkeypatch, capsys):
+    # A halt that could not reach another daemon writes a halt_incomplete that does not name this start, which stays
+    # open; a later halt reaches its daemon and closes it. The words come from that halt and the entry carries no
+    # `unstopped`, never the words of the halt_incomplete before it.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id)
+    other = {"name": "other", "host": "unix:///knight-test/other.sock", "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": "refused"}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(other)])
+    audit.halt(ENGAGEMENT, "an earlier halt", "op")
+    (gap,) = [e for e in _entries() if e["kind"] == audit.HALT_INCOMPLETE]
+    assert gap["seq"] > start["seq"] and start["seq"] not in audit.replaced(gap["data"])
+    assert [w["seq"] for w in audit.open_starts(_entries())] == [start["seq"]]
+    _resumed(verified)
+    reached = {"name": DAEMON["name"], "host": DAEMON["host"], "reached": True, "id": DAEMON["id"], "guards_dropped": [], "killed": [], "error": None}
+    monkeypatch.setattr(audit, "sweep", lambda *args, **kwargs: [dict(reached)])
+    audit.halt(ENGAGEMENT, "the run died", "op")
+    halt = [e for e in _entries() if e["kind"] == "halt"][-1]
+    _resumed(verified)
+    assert audit.open_starts(_entries()) == [] and [e["seq"] for e in audit.no_outcome_starts(_entries())] == [start["seq"]]
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    (outcome,) = [e for e in _entries() if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert "unstopped" not in outcome["data"]
+    assert outcome["data"]["reasons"] == [f"the process that ran this call ended after its commit and before its outcome; the halt at entry {halt['seq']} "
+                                          "reached its daemon and closed its start, so reconcile did not ask that daemon again"]
+
+
+def test_a_start_no_halt_closed_gets_the_closing_words_of_neither_and_is_unstopped(verified, fake, monkeypatch, capsys):
+    # A start closed with no outcome by neither a halt nor a halt_incomplete: here a slot_release naming it, written by
+    # hand, since reconcile's own is written only after an unstopped outcome. No entry confirmed its containers stopped,
+    # so its abandoned entry says so and carries `unstopped`.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id)
+    audit.append(ENGAGEMENT, audit.SLOT_RELEASE, {"start_entry": start["seq"], "call_id": call_id, "daemon": dict(DAEMON), "how": "deadline_passed",
+                                                  "reason": "written by hand for this test"})
+    assert audit.open_starts(_entries()) == [] and [e["seq"] for e in audit.no_outcome_starts(_entries())] == [start["seq"]]
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    (outcome,) = [e for e in _entries() if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert outcome["data"]["unstopped"] is True and _kill_calls(fake) == []
+    assert outcome["data"]["reasons"] == ["the process that ran this call ended after its commit and before its outcome; its start was closed with no "
+                                          "outcome, and nothing confirmed its containers stopped"]
+
+
 # --- the crash table (map section 3): a child dies at one point, the parent reconciles -----------------------
 
 
@@ -2639,6 +2995,27 @@ def test_a_settle_leaves_a_start_whose_lease_cannot_be_taken_and_settles_the_oth
     assert NOT_TAKEN[kind].format(call_id=bad) in left
     assert left.endswith(CLEARS.format(engagement=ENGAGEMENT, call_id=bad))
     assert _still_there(path, kind) and _leases() == [bad]
+
+
+@pytest.mark.parametrize("kind", sorted(NOT_TAKEN))
+def test_a_start_a_halt_closed_whose_lease_cannot_be_taken_is_left_with_no_outcome_and_named(verified, fake, monkeypatch, capsys, tmp_path, kind):
+    # The pass over starts a halt closed, as the open pass above: the start is named as left with the step that clears
+    # it, nothing is written for it, and what stands at its lease path stays.
+    call_id = secrets.token_hex(16)
+    start = _start(call_id)
+    _halt_reaching_the_daemon(monkeypatch)
+    _resumed(verified)
+    path = _no_lease_can_be_taken_at(call_id, kind, tmp_path)
+    before = _entries()
+    code, out, _ = _reconcile(capsys)
+    assert code == 1, out
+    assert _entries() == before and _kill_calls(fake) == []
+    (left,) = _left_lines(out)
+    assert left.startswith(f"entry {start['seq']} (scout/naabu run r1): its lease could not be taken, so the start a halt closed is left with no outcome: ")
+    assert NOT_TAKEN[kind].format(call_id=call_id) in left
+    assert left.endswith(CLEARS.format(engagement=ENGAGEMENT, call_id=call_id))
+    assert [e["seq"] for e in audit.no_outcome_starts(_entries())] == [start["seq"]]
+    assert _still_there(path, kind)
 
 
 @pytest.mark.parametrize("which", ["settle", "orphans"])

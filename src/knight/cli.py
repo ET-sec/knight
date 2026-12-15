@@ -1328,6 +1328,11 @@ def _authorize_record(args: argparse.Namespace) -> int:
         # The campaign loop's goal and budgets, which the record binds only for a scope that has the block.
         print(f"  campaign: {bound('campaign', '')}")
         print(f"  limits, the loop limits alone: {bound('loop_limits', '')}")
+    if "obtain" in roe:
+        # The second tier's consent, which the record binds only for a scope that has the block or accepts a risk.
+        print(f"  obtain, the second tier's consent: {bound('obtain', '')}")
+    if "provider_risk_accepted" in roe:
+        print(f"  ai_endpoints that accept their provider's risk: {bound('provider_risk_accepted', '')}")
     for entry in sc.get("targets") or []:
         if mode == "internal" and isinstance(entry, str) and ranges.free_entry(entry, admin):
             where = "inside the private ranges" if ranges.free_entry(entry, []) else "on the administrator's list"
@@ -2542,7 +2547,10 @@ def _continue(args: argparse.Namespace) -> int:
 
     After a crash knightd refuses the terminal alone (`passkey_required`), naming the crash entry and its epoch. With
     `--scope`, `--pub` and `--key` the statement naming both is then signed here (`_signed_continue`), with no second
-    question; without them the refusal is printed with the command to run, and nothing changes."""
+    question; without them the refusal is printed with the command to run, and nothing changes. With `--scope` and
+    `--pub` the terminal request names the signed scope and the operator's public key too: knightd counts a crash as
+    answered by a signed continue only when that scope verifies with that key and the key verifies its statement, so a
+    continue after an answered crash names both."""
     engagement = args.engagement
     control.pause_path(engagement)
     if not _at_a_terminal():
@@ -2553,8 +2561,12 @@ def _continue(args: argparse.Namespace) -> int:
         print(f"not continued; {t(engagement)} stays paused")
         return 1
     _start_knightd()
-    answer = _knightd_client().ask(intake.CONTROL_SOCKET, {"verb": "continue", "engagement": engagement,
-                                                           "presence": tokens.TERMINAL}, operator=True)
+    request: dict[str, Any] = {"verb": "continue", "engagement": engagement, "presence": tokens.TERMINAL}
+    if args.scope and args.pub:
+        # The signed scope and the operator's public key, by which knightd reads whether a signed continue already
+        # answered the crash: it takes the key only once the scope verifies with it.
+        request.update({"scope": os.path.abspath(args.scope), "pub": os.path.abspath(args.pub)})
+    answer = _knightd_client().ask(intake.CONTROL_SOCKET, request, operator=True)
     named = _crash_named(answer)
     signer: dict[str, Any] | None = None
     if named is not None and all(getattr(args, attr) for attr, _ in CONTINUE_SIGNS):
@@ -2637,7 +2649,7 @@ def _audit_verify(args: argparse.Namespace) -> int:
     if not path.exists():
         raise audit.AuditError(f"no audit chain for {args.engagement!r}")
     # Read once, so the count and what follows the close describe the same chain.
-    entries = audit.verified_entries(path.read_text(encoding="utf-8"))
+    entries = audit.verified_entries(path.read_text(encoding="utf-8"), args.engagement)
     print(f"chain intact: {len(entries)} entries")
     # What follows the close, if the chain has one: named, never refused, and the exit code stays 0 (X-seal-after-close).
     # A kind is whatever the chain holds, which its hashes do not vouch for, so each line goes through the terminal filter.
@@ -2682,7 +2694,7 @@ def _verified_chain(engagement: str) -> list[dict]:
     text = audit.read_text(engagement)
     if text is None:
         raise audit.AuditError(f"no audit chain for {engagement!r}")
-    return audit.verified_entries(text)
+    return audit.verified_entries(text, engagement)
 
 
 def _plan_ref(d: dict) -> str:
@@ -2748,6 +2760,34 @@ ATTEMPTS_CSV_NEEDS_OUT = "--format csv writes a file, so it needs --out FILE"
 ATTEMPTS_CSV_NOT_JSON = "--json prints the entries; it is not taken with --format csv"
 ATTEMPTS_OUT_NEEDS_CSV = "--out names the file --format csv writes; the text listing prints to the terminal"
 ATTEMPTS_AT_NEEDS_CSV = "--at pins the file --format csv writes; the text listing reads the whole chain"
+# The status word of a started call with no outcome at the head, in the listing and in --json (the activity log writes
+# defender.STARTED_NO_OUTCOME).
+ATTEMPTS_STARTED = "started, no outcome"
+# What the listing prints for a part of an ai lane verdict that is neither text nor a whole number, so a forged entry
+# never prints a nested object's repr.
+ATTEMPTS_NOT_SHOWN = "(not text or a whole number)"
+
+
+def _typed(value: Any) -> str:
+    """One part of an ai lane verdict's line: text through the terminal escapes, a whole number as its digits, and
+    anything else, a bool or a nested object among them, as ATTEMPTS_NOT_SHOWN."""
+    return t(value) if type(value) in (str, int) else ATTEMPTS_NOT_SHOWN
+
+
+def _ai_verdict_line(e: dict[str, Any]) -> str:
+    """The listing's line for the ai lane's verdict (findings.AI_VERDICT): its result, finding and k of n, and its
+    obtain label when it names one. Its candidate, its marker counts or returned flags and its reason are left out, so
+    the line names no finding body, no marker and no value."""
+    d = e["data"] if isinstance(e.get("data"), dict) else {}
+    label = f"  obtain {_typed(d['obtain'])}" if d.get("obtain") is not None else ""
+    return (f"{e['seq']:>4}  {t(e['time'])}  verdict {_typed(d.get('result'))} {_typed(d.get('finding'))}"
+            f" sessions judged {_typed(d.get('k'))} of {_typed(d.get('n'))}{label}")
+
+
+def _started_says(start: dict[str, Any]) -> str:
+    """What the listing and --json say of a started call with no outcome: an OSINT lookup may have reached its public
+    source (audit.is_lookup), and any other tool may have reached the target."""
+    return audit.NO_OUTCOME_LOOKUP_WORDS if audit.is_lookup(start) else audit.NO_OUTCOME_WORDS
 
 
 def _audit_attempts(args: argparse.Namespace) -> int:
@@ -2761,16 +2801,36 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         raise defender.DefenderError(ATTEMPTS_OUT_NEEDS_CSV)
     if args.at is not None:
         raise defender.DefenderError(ATTEMPTS_AT_NEEDS_CSV)
-    # The calls and the verifier's verdicts on them, in chain order; each entry keeps its kind.
-    calls = [e for e in _verified_chain(args.engagement) if e["kind"] == "call" or e["kind"] in findings.VERDICTS]
+    # The calls, the verifier's verdicts on them, the ai lane's verdicts (findings.AI_VERDICT) and each started call with
+    # no outcome at the head (audit.no_outcome_starts), in chain order; each entry keeps its kind.
+    entries = _verified_chain(args.engagement)
+    started = {e["seq"] for e in audit.no_outcome_starts(entries) if isinstance(e.get("data"), dict)}
+    calls = [e for e in entries if e["kind"] in ("call", findings.AI_VERDICT) or e["kind"] in findings.VERDICTS or e["seq"] in started]
     if args.json:
-        print(json.dumps(calls, indent=2, sort_keys=True))
+        print(json.dumps([{**e, "status": ATTEMPTS_STARTED, "says": _started_says(e)} if e["seq"] in started else e for e in calls],
+                         indent=2, sort_keys=True))
         return 0 if calls else 1
     if not calls:
         print("no attempts recorded")
         return 1
     for e in calls:
         d = e["data"]
+        if e["seq"] in started and audit.is_lookup(e):
+            # An OSINT lookup asked the public source its start names as `tool`, at that source's address, and holds
+            # no target.
+            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))} lookup of source {t(d.get('tool'))}  source address {t(d.get('address'))}"
+                  f"  call {t(d.get('call_id'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
+            print(f"{'':>6}- {_started_says(e)}")
+            continue
+        if e["seq"] in started:
+            # Listed, never refused: the tool started and may have reached the target, and no entry says how it ended.
+            print(f"{e['seq']:>4}  {t(e['time'])}  {ATTEMPTS_STARTED}  {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  address {t(d.get('address'))}"
+                  f"  call {t(d.get('call_id'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
+            print(f"{'':>6}- {_started_says(e)}")
+            continue
+        if e["kind"] == findings.AI_VERDICT:
+            print(_ai_verdict_line(e))
+            continue
         if e["kind"] != "call":
             # Each part a known type and value only, so a forged entry prints as itself and nothing more.
             # Named why, not failure: that name is the failure module, which the call rows below read through.
@@ -2802,7 +2862,8 @@ def _audit_attempts(args: argparse.Namespace) -> int:
 
 
 def _audit_attempts_csv(args: argparse.Namespace) -> int:
-    # The activity log: one row per call entry up to the head, read from the verified chain alone, as the listing is.
+    # The activity log: one row per call entry and per started call with no outcome up to the head, but none for an
+    # OSINT lookup's start (defender.log_rows), read from the verified chain alone, as the listing is.
     entries = _verified_chain(args.engagement)
     pinned = defender.head(entries, args.at)
     built = defender.log_rows(entries, pinned)
@@ -3261,7 +3322,9 @@ def _findings(args: argparse.Namespace) -> int:
     if goal and args.since < 0:
         raise findings.FindingError("--since is a chain entry number, 0 or more")
     capped: list[str] = []
-    rows = findings.collect(args.engagement, args.at, capped=capped)
+    unverified: list[int] = []
+    public_key = Path(args.pub) if args.pub else None
+    rows = findings.collect(args.engagement, args.at, capped=capped, public_key=public_key, unverified=unverified)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     # Every finding's lane row is asked before either mode prints, so a finding no row holds prints nothing in either.
@@ -3278,20 +3341,29 @@ def _findings(args: argparse.Namespace) -> int:
     # --json they go to stderr, so stdout stays the finding records alone.
     unjudged = [f"not judged: record {t(name)}: {UNJUDGED[kind]}: {_unjudged_why(kind, key)}" for name, kind, key in findings.unjudged(args.engagement, args.at)]
     unjudged += [f"not judged: record {t(name)}: secrets capped" for name in capped]
+    # One line on stderr per finding rejection the listing did not count (findings.collect's unverified): with no --pub
+    # none is checked, and with it each one whose statement does not verify with the operator's pair.
+    uncounted = [f"audit chain entry {n} is a finding rejection this listing did not count: give --pub to check its signature" if public_key is None
+                 else f"audit chain entry {n} is a finding rejection this listing did not count, whose signature does not hold with the operator's key"
+                 for n in unverified]
     if args.json:
         print(json.dumps(rows, indent=2, sort_keys=True))
-        for line in unjudged:
+        for line in [*unjudged, *uncounted]:
             print(line, file=sys.stderr)
         return 0 if rows else 1
     if not rows:
         print("no findings recorded")
         for line in unjudged:
             print(line)
+        for line in uncounted:
+            print(line, file=sys.stderr)
         return 1
     # Each finding's lane row gives its lines; every line is printed before any.
     lines = [line for f, row in zip(rows, held, strict=True) for line in row.listing(f)]
     for line in [*lines, *unjudged]:
         print(line)
+    for line in uncounted:
+        print(line, file=sys.stderr)
     return 0
 
 
@@ -3340,7 +3412,7 @@ SANITIZED_WARNING = ("knight: the sanitized tier is known to print some target v
 def _report_render(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     notes_file = report.load_notes(Path(args.notes))
-    model = report.build(args.engagement, verified, args.at, notes_file)
+    model = report.build(args.engagement, verified, args.at, notes_file, public_key=Path(args.pub))
     # Both tiers come from the one model and are rendered before either is written, so a tier that fails writes nothing.
     # One refusal is the exception: past the token table's bound, --tier both writes the full tier, refuses only the
     # sanitized one with the bound and the count, and exits 2, since writing neither would discard the operator's own
@@ -3376,7 +3448,7 @@ def _report_sarif(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise report.ReportError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    model = report.build(args.engagement, verified, args.at, report.load_notes(Path(args.notes)))
+    model = report.build(args.engagement, verified, args.at, report.load_notes(Path(args.notes)), public_key=Path(args.pub))
     try:
         sha256 = ci.write(Path(args.out), sarif.document(model, verified))
     except (sarif.SarifError, ci.CiError) as exc:
@@ -4617,6 +4689,8 @@ def build_parser() -> argparse.ArgumentParser:
                               help="with --since: print one JSON object saying whether a finding is verified at or above this ZAP risk "
                                    f"({', '.join(findings.GOAL_SEVERITIES)}), as finding ids and verdict entry numbers alone; exit 0 when one is, 1 when none")
     findings_cmd.add_argument("--since", type=int, metavar="SEQ", help="with --goal-check: count only a verdict entry after this chain entry")
+    findings_cmd.add_argument("--pub", help="the operator's public key: a finding rejection counts only when its signature holds with it, "
+                              "and without it none counts and each is named on stderr")
     _passphrase_option(findings_cmd)
     findings_cmd.set_defaults(func=_findings)
 
@@ -4793,7 +4867,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     continue_cmd = sub.add_parser("continue", help="let knightd start a paused engagement's queued calls again, starting knightd when none runs; needs you at a terminal, and never lifts a halt; after a crash it also needs the operator's key, and a passkey when the scope lists approvers")
     continue_cmd.add_argument("engagement")
-    continue_cmd.add_argument("--scope", help="the engagement's scope, to sign a continue after a crash")
+    continue_cmd.add_argument("--scope", help="the engagement's scope: to sign a continue after a crash, and with --pub to check one signed before")
     continue_cmd.add_argument("--key", help="the operator's private key")
     continue_cmd.add_argument("--pub", help="the operator's public key")
     continue_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
@@ -4821,7 +4895,7 @@ def build_parser() -> argparse.ArgumentParser:
     adec.add_argument("engagement")
     adec.add_argument("--json", action="store_true", help="print the plan entries with each candidate's outcome")
     adec.set_defaults(func=_audit_decisions)
-    att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan, and every replay verdict")
+    att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan, every replay verdict and every ai lane verdict")
     att.add_argument("engagement")
     att.add_argument("--json", action="store_true", help="print the call and verdict entries")
     att.add_argument("--format", choices=("text", "csv"), default="text", help="text lists the attempts (the default); csv writes the "

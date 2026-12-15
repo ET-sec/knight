@@ -854,6 +854,75 @@ def test_a_finding_dropped_on_its_three_replays_is_not_replayed_again(verified, 
 
 
 @needs_opa
+def test_a_finding_the_operator_rejected_is_not_replayed_read_with_the_scopes_key(verified, home, docker, monkeypatch, tmp_path):
+    # Failed before its fix: findings.request read the chain with no key, so it counted no
+    # rejection, and knight run built a replay for a finding the operator had rejected with a valid signature.
+    from knight import signer
+
+    listed = zap_findings(verified, docker, monkeypatch)
+    (f,) = [f for f in listed if f["location"]["path"] == "/ftp"]
+    (g,) = [g for g in listed if g["location"]["path"] == "/" and g["standards"]["zap_plugin_id"] == 10038]
+    other = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(*other)
+    # Failing before it, a rejection signed by another pair counted for nothing
+    # and the replay built. It still moves nothing, but a replay is not sent past a rejection nobody could check, and a
+    # rejection of one finding stops no other's replay.
+    text = json.dumps({"engagement": "lab-001", "reject": "finding", "finding": f["id"], "status": "candidate", "head": {"seq": 0, "hash": "0" * 64},
+                       "reason": "a false positive", "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+    audit.append("lab-001", "finding_rejected", {"finding": f["id"], "reason": "a false positive", "statement": text,
+                                                 "signature": signer.sign("reject", text.encode(), scope.private_pair(other[0])), "signer": {"kind": "pair"}})
+    before = len(docker.calls)
+    unchecked = [f"finding {f['id']}: a rejection names this finding and its signature could not be checked, so it is not replayed"]
+    result = replay(verified, docker, f["id"], dry_run=True)
+    assert result.status == "refused" and "replay_of" not in result.call and result.reasons == unchecked
+    built = replay(verified, docker, g["id"], dry_run=True)
+    assert built.status == "dry_run" and built.call["replay_of"]["finding"] == g["id"]
+    # The operator's own rejection drops its finding for the replay's read, which takes the key the call's scope verified with.
+    findings.reject("lab-001", g["id"], "a false positive", "operator-1", verified[1], verified[2], verified_scope=verified[0])
+    result = replay(verified, docker, g["id"], dry_run=True)
+    assert result.status == "refused" and "replay_of" not in result.call
+    assert result.reasons == [f"finding {g['id']} is dropped, and only a candidate is replayed"]
+    with pytest.raises(findings.FindingError, match="is dropped, and only a candidate is replayed"):
+        findings.request("lab-001", g["id"], "juice-shop.lab.test", None, "http", 3000, public_key=verified[2])
+    # With no key no rejection counts, as findings.collect reads one, and so none is checked: the replay is refused.
+    with pytest.raises(findings.FindingError) as caught:
+        findings.request("lab-001", g["id"], "juice-shop.lab.test", None, "http", 3000)
+    assert str(caught.value) == unchecked[0].replace(f["id"], g["id"])
+    assert len(docker.calls) == before
+
+
+@needs_opa
+def test_a_finding_the_operator_rejected_is_not_replayed_when_the_chains_signer_pair_entry_does_not_hold(verified, home, docker, monkeypatch, tmp_path):
+    # Failing before it, a signer_pair entry that does not hold for the
+    # operator's pair left every rejection uncounted, the operator's own included, so its finding was replayed.
+    import pairfix
+
+    listed = zap_findings(verified, docker, monkeypatch)
+    (f,) = [f for f in listed if f["location"]["path"] == "/ftp"]
+    (g,) = [g for g in listed if g["location"]["path"] == "/" and g["standards"]["zap_plugin_id"] == 10038]
+    other = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(*other)
+    # The chain's first signer_pair entry is another pair's, so audit.place_for gives no place for the operator's, and
+    # knight findings reject refuses to sign into it: the operator's own valid rejection is appended as it is.
+    pairfix.place("lab-001", other[0], other[1], "operator-1")
+    text = json.dumps({"engagement": "lab-001", "reject": "finding", "finding": f["id"], "status": "candidate", "head": {"seq": 0, "hash": "0" * 64},
+                       "reason": "a false positive", "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+    audit.append("lab-001", "finding_rejected", {"finding": f["id"], "reason": "a false positive", "statement": text,
+                                                 "signature": pairfix.pair_signed("reject", text.encode(), verified[1]), "signer": {"kind": "pair"}})
+    unverified: list[int] = []
+    assert [h["status"] for h in findings.collect("lab-001", public_key=verified[2], unverified=unverified) if h["id"] == f["id"]] == ["candidate"]
+    assert len(unverified) == 1
+    before = len(docker.calls)
+    result = replay(verified, docker, f["id"], dry_run=True)
+    assert result.status == "refused" and "replay_of" not in result.call
+    assert result.reasons == [f"finding {f['id']}: a rejection names this finding and its signature could not be checked, so it is not replayed"]
+    # A finding no rejection names is replayed as before.
+    built = replay(verified, docker, g["id"], dry_run=True)
+    assert built.status == "dry_run" and built.call["replay_of"]["finding"] == g["id"]
+    assert len(docker.calls) == before
+
+
+@needs_opa
 def test_a_finding_whose_path_the_parser_cut_is_not_replayed(verified, home, docker, monkeypatch):
     long = "/" + "a" * parse.MAX_URL
     (f,) = zap_findings(verified, docker, monkeypatch, zap_report(("GET", long)))
@@ -22318,7 +22387,8 @@ CONFIRM_CALL = {"engagement": "lab-001", "run_id": "c1", "lane": "web", "tool": 
                 "target": "juice-shop.lab.test", "inputs": {"port": 8080, "obtain": "billing-api-key"}}
 CONFIRM_DEPLOY = "AKIA" + "Q" * 16
 CONFIRM_ACCEPTED = (json.dumps({"tool": "confirm", "op": "bearer", "result": "accepted", "http_status": None,
-                                "body_sha256": hashlib.sha256(b"{}").hexdigest(), "body_bytes": 2, "body_whole": True}) + "\n").encode()
+                                "body_sha256": hashlib.sha256(b"{}").hexdigest(), "body_bytes": 2, "body_whole": True,
+                                "nonce": hashlib.sha256(b"confirm nonce").hexdigest()}) + "\n").encode()
 
 
 _SHIPPED_READ = profile.read

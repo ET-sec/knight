@@ -310,6 +310,28 @@ def test_with_no_waitid_the_grace_looks_at_the_group_without_reaping_its_leader(
         assert len(pauses) == (0 if group == "interrupt" else 2)
 
 
+def test_the_grace_before_the_kill_is_the_dispatchers_settle_bound(monkeypatch):
+    # A run child stopped at a halt or at its time settles its workers for up to dispatch.SETTLE_GRACE_SECONDS after
+    # the interrupt SIGTERM becomes, so a child whose group lives on is sent SIGKILL no sooner than that.
+    events = []
+    clock = Clock(events)
+    kills = []
+
+    def killpg(pid, sig):
+        events.append(("signal", sig))
+        if sig == signal.SIGKILL:
+            kills.append(clock.now)
+
+    monkeypatch.setattr(campaign.os, "killpg", killpg)
+    fake_waitid(monkeypatch, lambda idtype, pid, options: None)
+    monkeypatch.setattr(campaign.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(campaign.time, "sleep", clock.sleep)
+    campaign._stop_group(Proc(events))
+    assert events[0] == ("signal", signal.SIGTERM) and events[-2:] == [("signal", signal.SIGKILL), ("reaped", None)]
+    assert len(kills) == 1
+    assert dispatch.SETTLE_GRACE_SECONDS <= kills[0] < dispatch.SETTLE_GRACE_SECONDS + 0.05 + 1e-6
+
+
 @pytest.mark.parametrize("raises, waitid", [(KeyboardInterrupt(), True), (KeyboardInterrupt(), False), (None, True), (None, False)],
                          ids=["interrupt with waitid", "interrupt without waitid", "time out with waitid", "time out without waitid"])
 def test_a_group_left_with_only_its_ended_leader_still_ends_the_stop_as_it_was_asked(tmp_path, monkeypatch, raises, waitid):

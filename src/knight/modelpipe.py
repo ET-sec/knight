@@ -101,8 +101,11 @@ NOTE_OFF = "the tool wrote a note frame or a note request frame, and its call wa
 NOTE_TWICE = "the tool wrote a second note frame"
 NOTE_ASKED_TWICE = "the tool wrote a second note request frame"
 NOTE_ASKED_LATE = "the tool wrote a note request frame after its note frame"
+# Any other error the frames raised, an answer UTF-8 cannot encode among them: the pipe's own,
+# so it ends the call with an outcome and never leaves consume.
+FAULT = "the harness could not handle a model pipe frame"
 ERRORS = (FRAME_SHORT, FRAME_FORMAT, FRAME_KIND, FRAME_CAP, FRAMES_CAP, BYTES_CAP, REQUEST_REFUSED, AFTER_REPORT, NO_REPORT, CHAIN, PIPELINED,
-          NOTE_OFF, NOTE_TWICE, NOTE_ASKED_TWICE, NOTE_ASKED_LATE)
+          NOTE_OFF, NOTE_TWICE, NOTE_ASKED_TWICE, NOTE_ASKED_LATE, FAULT)
 
 # What the harness answers a request it does not send, fixed words in a refusal frame.
 REFUSED_BUDGET = b"the run's model budget refuses this call"
@@ -479,6 +482,10 @@ class Pipe:
             self.error = str(exc)
             if self.error == CHAIN:
                 self.error_class = failure.of_error(exc, failure.POLICY)
+        except Exception:
+            # An error the frames raised that no arm above names: the pipe's own, in fixed words, so the call ends with
+            # an outcome where it would otherwise end with none.
+            self.error = FAULT
         finally:
             self._queue.put(None)
             # The rest of the stream is evidence too, read to its end under the same limit.

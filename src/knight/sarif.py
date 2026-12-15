@@ -331,9 +331,11 @@ def _coverage(sc: dict[str, Any], line: report.Line, chain: dict[int, Any], desi
     hosts = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind == "host"]
     entry = _named(sc, hosts[0]) if places and hosts else None
     rule = f"knight/coverage/{name}"
-    # An AI endpoint's scope id is a name here, as it was before the report gave it a kind of its own for the sanitized
-    # tier's handle (report.AI_ENDPOINT_KIND), so its fingerprint is the one it was.
-    labels = [p.text for p in line.parts if isinstance(p, report.Value) and p.kind in ("name", report.AI_ENDPOINT_KIND)]
+    # An AI endpoint's scope id, an MCP server's, and a lane, tool or profile the catalog does not hold are names here,
+    # as they were before the report gave each a kind of its own for the sanitized tier's handle (report.AI_ENDPOINT_KIND,
+    # report.MCP_SERVER_KIND, report.UNCATALOGUED_KIND), so each fingerprint is the one it was.
+    labels = [p.text for p in line.parts if isinstance(p, report.Value)
+              and p.kind in ("name", report.AI_ENDPOINT_KIND, report.MCP_SERVER_KIND, report.UNCATALOGUED_KIND)]
     # An AI endpoint's line names its tool in words alone (report._ai_not_judged writes one line per endpoint, target, tool and reason), so the tool
     # of the call entries it rests on joins the names: a garak line and a PyRIT line on one endpoint are two alerts.
     if name == "ai_not_judged":
@@ -420,9 +422,10 @@ def document(model: report.Model, verified_scope: dict[str, Any]) -> dict[str, A
         raise SarifError("the scope is not the one the report model was built under")
     seq = model.head["seq"]
     try:
-        # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
+        # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI), and
+        # with the operator's public key the model was built with, so a rejection moves a finding here as it did there.
         ai = model.renderer not in report.NO_AI
-        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai)}
+        found = {f["id"]: f for f in findings.collect_complete(model.engagement, seq, ai=ai, public_key=model.public_key)}
         life = findings.lifecycle(model.engagement, seq, ai=ai)
         chain = {e["seq"]: e.get("data") for e in audit.entries(model.engagement) if e["seq"] <= seq}
     except (findings.FindingError, records.RecordError, audit.AuditError) as exc:

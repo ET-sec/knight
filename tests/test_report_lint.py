@@ -656,7 +656,7 @@ def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_befor
     import json
 
     from knight import audit
-    from test_report import _stored_signer, render_both
+    from test_report import _stored_signer
 
     path, pub = signed
     lab()
@@ -667,8 +667,15 @@ def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_befor
     old = pairfix.ed25519_hex(said.encode(), keys[0])
     rejected = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": candidate["id"], "reason": "a false positive", "statement": said, "signature": old,
                                                             "signer": _stored_signer(old, said.encode())})
-    full, _clean = render_both(path, pub, tmp_path / "out")
+    # B-L1: before the history marker the hex rejection does not verify, so knight report render refuses the chain; the
+    # report is rendered after the upgrade, pinned at the rejection, before the marker, and the reader takes the place
+    # from the whole chain as rule 5 does.
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "early")]) == 2
     pairfix.place(ENGAGEMENT, keys[0], pub, "operator-1", history=True)
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out),
+                     "--at", str(rejected["seq"])]) == 0
+    (full,) = [p for p in sorted(out.iterdir()) if "-full-" in p.name]
     history: list[int] = []
     problems = report().lint(Path(full), ENGAGEMENT, scope=path, pub=pub, notes=Path(NOTES), history=history)
     assert not any(f"audit chain entry {rejected['seq']}" in p for p in problems), problems
@@ -676,8 +683,8 @@ def test_lint_counts_a_rejection_signed_before_the_pair_in_a_report_pinned_befor
 
 
 def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, tmp_path, keys, signed, capsys):
-    # findings.collect checks a finding_rejected entry's shape only, since it holds no public key; lint and sign hold
-    # the operator's key and the scope, so they verify each rejection's signature and signer.
+    # Lint and sign hold the operator's key and the scope, so they verify each rejection's signature and signer;
+    # findings.collect checks the signature with the key too (B-L1), but not the signer policy.
     import json
 
     from knight import audit, passkey
@@ -706,7 +713,14 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     by_stranger = pairfix.pair_signed("reject", said.encode(), stranger[0])
     forged = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": f["id"], "reason": "dropped by someone else", "statement": said, "signature": by_stranger,
                                                           "signer": {"kind": "pair", "signature_sha256": passkey.digest_json({"pair": by_stranger})}})
-    full, clean = render_both(path, pub, tmp_path / "out")
+    # B-L1: knight report render refuses the chain, since the stranger's rejection does not verify. Lint meets such a
+    # report when it was rendered before that change, when the reader took a rejection on its shape alone: rendered so.
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "now")]) == 2
+    assert f"did not verify with the operator's public key, at audit chain entry {forged['seq']}" in capsys.readouterr().err
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(findings, "_operator_signed", lambda whole, public_key: lambda entry: True)
+        full, clean = render_both(path, pub, tmp_path / "out")
     want = f"the finding_rejected entry at audit chain entry {forged['seq']}: its signature does not verify with the operator's public key"
     for kept in (full, clean):
         assert want in lint(kept, signed), kept.name
@@ -720,7 +734,9 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     unlisted = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": others[0]["id"], "reason": "a passkey nobody enrolled", "statement": statement,
                                                             "signature": pairfix.pair_signed("reject", statement.encode(), keys[0]),
                                                             "signer": {"kind": "webauthn", "credential_id": "not-enrolled", "signature_sha256": "0" * 64}})
-    full, clean = render_both(path, pub, tmp_path / "later")
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(findings, "_operator_signed", lambda whole, public_key: lambda entry: True)
+        full, clean = render_both(path, pub, tmp_path / "later")
     problems = lint(full, signed)
     assert f"the finding_rejected entry at audit chain entry {unlisted['seq']} names a signer the scope's signer policy does not take" in problems
     assert not any(f"entry {unlisted['seq']}: its signature" in p for p in problems)
@@ -984,7 +1000,7 @@ def test_a_report_rendered_with_another_by_design_table_fails(home, signed, monk
     r = report()
     raw = r.render(full, "full")
     with monkeypatch.context() as m:
-        # The table of the renderer new reports take, knight.report/6
+        # The table of the renderer new reports take, BY_DESIGN_6 (from knight.report/6 on).
         m.setattr(r, "BY_DESIGN_6_SHA256", "0" * 64)
         kept = recorded(full, "full", raw)
     assert "the report was rendered with another table of what Knight does not test by design than this version holds" in lint(kept, signed)
@@ -1037,9 +1053,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/6", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/7", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
-                                  "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6)"]
+                                  "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
+                                  "knight.report/7)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)

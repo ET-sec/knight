@@ -115,12 +115,17 @@ class Tokens:
         return token
 
     def kind(self, token: object) -> str | None:
-        """The kind `token` belongs to: viewer for no token, None for a token this epoch never gave out."""
+        """The kind `token` belongs to: viewer for no token, None for a token this epoch never gave out, one that is
+        no text included, and one that cannot be encoded, such as a lone surrogate surrogateescape does not write."""
         if token is None:
             return "viewer"
         if not isinstance(token, str):
             return None
-        given = token.encode("utf-8", "surrogateescape")
+        try:
+            given = token.encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError:
+            # Refused token_unknown, as any token knightd never gave out, so the connection is answered.
+            return None
         with self._lock:
             known = [(self.operator, "operator"), *((t, "loop") for t in self._loops)]
         found = None

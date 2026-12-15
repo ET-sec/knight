@@ -52,7 +52,8 @@ What it checks:
   ed25519 half's signature alone, and passes only when its report_signed entry is history, as below.
 - signed entries: every chain entry that carries a signature is signed by the operator's key over a statement that
   names this engagement and is no signed scope, and an entry of a kind Knight always signs fails when it carries none
-  or when its statement is not one of that kind. From the chain's signer_pair entry on, which names the pair, every
+  or when its statement is not one of that kind. A sched entry is of no such kind, save the one shape Knight always
+  signs: a continue after a crash with presence signed, held as such a kind, its statement signed as a continue. From the chain's signer_pair entry on, which names the pair, every
   such signature is the pair's document. When that entry says history true, an entry before it is history, signed by
   the ed25519 half alone, held to that half and counted on a line of its own. When it says history false, or the
   chain holds no signer_pair entry, nothing is history, and every signature in the chain is the pair's. A
@@ -223,6 +224,12 @@ HEADER = (
 # The entry kinds Knight always writes with a signed statement (decision 0047, item 9).
 ALWAYS_SIGNED = ("resume", "pause_acknowledged", "chain_repair", "legal_hold_released", "authority_check", "engagement_closed", "finding_rejected",
                  "report_signed", "signer_pair")
+# The one shape Knight always signs inside a kind it does not (B-L6): a sched entry, which is a pause, a crash or a
+# continue, is signed only when it is a continue after a crash with presence signed, which keeps its statement and the
+# pair's document. It is named by its kind, op and presence together, a key no text entry kind can equal, so the tables
+# below hold it beside the kinds and a sched entry of any other shape is held to nothing.
+SIGNED_CONTINUE = ("sched", "continue", "signed")
+ALWAYS_SIGNED_SHAPES = (SIGNED_CONTINUE,)
 # The kind of the entry that marks where the operator's signer pair took over a chain (audit.pair_entry in Knight): its
 # statement names the pair's fingerprint and the one its ed25519 half had alone. Every signed entry from it on is the
 # pair's. When it says history true, every one before it is history, signed by the ed25519 half alone; when it says
@@ -239,6 +246,7 @@ STATEMENT_MARKS = {
     "authority_check": ("kind", ("knight.authority_check.v1", "knight.authority_check.v2")),
     "engagement_closed": ("close", (True,)),
     "finding_rejected": ("reject", ("finding",)),
+    SIGNED_CONTINUE: ("continue", ("after_crash",)),
 }
 # A signer_pair entry's statement, the other kind not in STATEMENT_MARKS, names the pair and the key before it, as text,
 # and no purpose.
@@ -246,6 +254,9 @@ PAIR_MARKS = ("before", "signer_pair")
 # The kinds Knight writes a call's outcome under, and the kinds it writes a replay's verdict under: one kind for each
 # verdict, so a replay that did not reproduce is a `finding_dropped` entry.
 CALLS = ("call", "osint_query")
+# The lane of an open source intelligence (OSINT) lookup, as Knight's audit.LOOKUP_LANE spells it: a lookup's start asks
+# a public source and never the client's target, so its count is said apart from the tools' (`say_counts`).
+LOOKUP_LANE = "osint"
 REPLAYS = ("finding_replayed", "finding_dropped", "finding_replay_inconclusive")
 TICKS = re.compile("`+")
 SPACES = re.compile(" {2,}")
@@ -270,7 +281,7 @@ LABEL_KINDS = ("acknowledge", "approval", "batch", "bundle", "callback", "close"
 # named as one this tool cannot check.
 ENTRY_SIGNER = {"resume": "resume", "pause_acknowledged": "acknowledge", "chain_repair": "repair", "legal_hold_released": "release_hold",
                 "authority_check": "callback", "engagement_closed": "close", "finding_rejected": "reject", "report_signed": "report",
-                "signer_pair": "signer_pair"}
+                "signer_pair": "signer_pair", SIGNED_CONTINUE: "continue"}
 # The kind of document each of the bundle's own signature files holds.
 PLACE_SIGNER = {"manifest": "bundle", "scope": "scope", "report": "report"}
 # A signature document of the pair holds these keys, exactly: the format, 2, and each half's signature in base64.
@@ -732,10 +743,35 @@ def data_of(entry: "dict[str, object]") -> "dict[str, object]":
     return data if isinstance(data, dict) else {}
 
 
+def signed_as(entry: "dict[str, object]") -> object:
+    """What an entry is held as among the kinds Knight always signs: SIGNED_CONTINUE for a sched entry of that shape,
+    and the entry's kind for any other."""
+    fields = data_of(entry)
+    shape = (entry.get("kind"), fields.get("op"), fields.get("presence"))
+    return SIGNED_CONTINUE if all(type(part) is str for part in shape) and shape == SIGNED_CONTINUE else entry.get("kind")
+
+
+def always_signed(kind: object) -> bool:
+    """Whether `kind`, as `signed_as` gives it, is a kind or a shape Knight always signs."""
+    return kind in ALWAYS_SIGNED or kind in ALWAYS_SIGNED_SHAPES
+
+
 def seq_of(entry: "dict[str, object]") -> int:
     """The number of an entry of a chain that held, which `read_chain` checked is a whole number."""
     seq = entry.get("seq")
     return seq if type(seq) is int else -1
+
+
+def no_outcome_starts(entries: "list[dict[str, object]]") -> "list[dict[str, object]]":
+    """Knight's audit.no_outcome_starts, kept here so the checker imports nothing of Knight: each `call_started` entry
+    whose seq no call or osint_query entry names as its `start_entry`, in chain order. A halt, a slot release or a
+    halt_incomplete leaves the start listed, since none of them records how the call ended."""
+    named: "set[int]" = set()
+    for entry in entries:
+        start = data_of(entry).get("start_entry")
+        if entry.get("kind") in CALLS and type(start) is int:
+            named.add(start)
+    return [e for e in entries if e.get("kind") == "call_started" and type(e.get("seq")) is int and e.get("seq") not in named]
 
 
 def entry_hash(entry: "dict[str, object]") -> str:
@@ -837,7 +873,10 @@ def _counted(total: int, counts: "dict[str, int]") -> str:
 def say_counts(entries: "list[dict[str, object]]", out: Output) -> None:
     """What a chain that held records, for a reader: calls by status, OSINT queries among them, each refused call
     with its reasons, refused submissions by reason code, counted apart from refused calls, replays by verdict under
-    whichever kind the verdict was written, halts and resumes."""
+    whichever kind the verdict was written, halts and resumes, then the calls that started and have no outcome at
+    the head (`no_outcome_starts`), the tools' starts first and the OSINT lookups' (LOOKUP_LANE) apart, in words of
+    their own, when there is one. Those are named in plain words and fail nothing: a bundle cut while a call runs is
+    true when it says so."""
     statuses: "dict[str, int]" = {}
     codes: "dict[str, int]" = {}
     verdicts: "dict[str, int]" = {}
@@ -890,6 +929,17 @@ def say_counts(entries: "list[dict[str, object]]", out: Output) -> None:
     out.say("- replays: " + _counted(replays, verdicts))
     out.say("- halts: %d" % halts)
     out.say("- resumes: %d" % resumes)
+    unended = no_outcome_starts(entries)
+    lookups = sum(1 for e in unended if data_of(e).get("lane") == LOOKUP_LANE)
+    started = len(unended) - lookups
+    if started:
+        out.say("- calls started with no outcome recorded at this head: %d; each tool started and may have reached the target; "
+                "nothing records how it ended" % started)
+    else:
+        out.say("- calls started with no outcome recorded at this head: 0")
+    if lookups:
+        out.say("- OSINT lookups started with no outcome recorded at this head: %d; each lookup started and may have reached its public "
+                "source; nothing records how it ended" % lookups)
 
 
 # --- ed25519, verify only (RFC 8032, section 5.1) -----------------------------------------------------------------
@@ -1713,7 +1763,7 @@ def of_its_kind(kind: object, said: "dict[str, object]") -> bool:
         return isinstance(said.get("tiers"), dict) and "kind" not in said
     if kind == SIGNER_PAIR:
         return all(isinstance(said.get(name), str) for name in PAIR_MARKS) and "kind" not in said
-    if not isinstance(kind, str) or kind not in STATEMENT_MARKS:
+    if not (isinstance(kind, str) or kind == SIGNED_CONTINUE) or kind not in STATEMENT_MARKS:
         return True
     name, values = STATEMENT_MARKS[kind]
     # The same type as well as the same value: in Python the number one equals true.
@@ -1756,17 +1806,21 @@ def check_signed_entries(manifest: Manifest, key: Pair, entries: "list[dict[str,
     problems: "list[str]" = []
     # Said before the first check: a chain at its cap holds some 166,000 such entries, some twenty minutes of plain
     # Python for both halves, and a reader should not take the lines above a still cursor for the whole answer.
-    ahead = sum(1 for entry in entries if entry.get("kind") in ALWAYS_SIGNED
+    ahead = sum(1 for entry in entries if always_signed(signed_as(entry))
                 or isinstance(data_of(entry).get("statement"), str) and isinstance(data_of(entry).get("signature"), (str, dict)))
     out.say("note: this tool now checks the signatures of %d chain entries, about 8 thousandths of a second each for one the signer pair signed, both "
             "halves, and about 4 for one from before the pair. Until a line below says they held, it is still at work" % ahead)
     for entry in entries:
-        kind, fields = entry.get("kind"), data_of(entry)
+        kind, fields = signed_as(entry), data_of(entry)
         statement, signature = fields.get("statement"), fields.get("signature")
         carries = isinstance(statement, str) and isinstance(signature, (str, dict))
-        if kind not in ALWAYS_SIGNED and not carries:
+        always = always_signed(kind)
+        if not always and not carries:
             continue
-        where = "the %s entry at chain entry %d" % (plain(kind) if isinstance(kind, str) and WORD.fullmatch(kind) else "signed", seq_of(entry))
+        if kind == SIGNED_CONTINUE:
+            where = "the sched entry of a signed continue at chain entry %d" % seq_of(entry)
+        else:
+            where = "the %s entry at chain entry %d" % (plain(kind) if isinstance(kind, str) and WORD.fullmatch(kind) else "signed", seq_of(entry))
         by_pair = seq_of(entry) >= place.at
         text = statement if isinstance(statement, str) else None
         if text is not None and by_pair and classical(signature):
@@ -1777,13 +1831,21 @@ def check_signed_entries(manifest: Manifest, key: Pair, entries: "list[dict[str,
                             "pair" % where)
             continue
         if text is None or not (isinstance(signature, dict) if by_pair else isinstance(signature, str) and HEX128.fullmatch(signature)):
-            if kind in ALWAYS_SIGNED:
+            if always and kind == SIGNED_CONTINUE and "statement" not in fields and "signature" not in fields:
+                # A signed continue as Knight wrote one before the chain kept its statement (B-L6) still fails; its line
+                # says what is seen and what it means: the chain keeps the entry, so its
+                # bundles fail here from now on, and only a new engagement gives a bundle that passes.
+                problems.append("%s holds no statement and no signature, as a signed continue Knight wrote before it kept the statement in the "
+                                "chain does, and every entry of that kind is signed: this chain's bundles fail this check from here on, and a new "
+                                "signed continue does not mend that, though it still answers the crash for knightd; for a bundle that passes, "
+                                "start a new engagement" % where)
+            elif always:
                 problems.append("%s carries no signature, and every entry of that kind is signed" % where)
             else:
                 problems.append("%s carries a signature that is not the operator's key's over its statement" % where)
             continue
         if by_pair:
-            signer = ENTRY_SIGNER.get(kind) if isinstance(kind, str) else None
+            signer = ENTRY_SIGNER.get(kind) if isinstance(kind, str) or kind == SIGNED_CONTINUE else None
             if signer is None:
                 problems.append("%s carries a signature document of the signer pair, and this tool does not know which kind of document an entry of "
                                 "that kind is signed as" % where)
@@ -1810,7 +1872,8 @@ def check_signed_entries(manifest: Manifest, key: Pair, entries: "list[dict[str,
         if kind == SIGNER_PAIR and said.get(SIGNER_PAIR) != key.fingerprint:
             problems.append("%s names another signer pair than the key file holds" % where)
             continue
-        _tally(kinds if by_pair else history, kind, "another kind")
+        # Counted under its entry kind, so a signed continue is counted as sched.
+        _tally(kinds if by_pair else history, entry.get("kind"), "another kind")
     for line in problems[:MAX_LINES]:
         out.fail(line)
     if len(problems) > MAX_LINES:

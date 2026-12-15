@@ -368,14 +368,17 @@ def refusal(engagement: str) -> str | None:
     return decision.claimed_work(entries)
 
 
-def plan(engagement: str, only: list[str] | None = None) -> tuple[list[Group], list[tuple[dict[str, Any], str]]]:
+def plan(engagement: str, only: list[str] | None = None, *,
+         public_key: Path | None = None) -> tuple[list[Group], list[tuple[dict[str, Any], str]]]:
     """The requests to replay, one group per distinct request, and each candidate that is not replayed with the reason.
 
     A lane that gives its row a `replayable` hook must give its findings the web location fields (scheme, host, port,
     method and path, and the param `_append` also reads) that this grouping, `_append` and `Group` read, or route those
     reads through its row first; a finding whose location lacks one of them, or holds one of another type, is refused
-    by name (NO_LOCATION) before any group is made."""
-    candidates = [f for f in findings.collect_complete(engagement) if f["status"] == "candidate"]
+    by name (NO_LOCATION) before any group is made. `public_key` is the operator's public key: a finding rejection
+    moves a finding only when it verifies with that pair, and the candidates are refused when one does not, or when
+    the chain holds one and no key is given (findings.collect_complete), so no rejected finding is replayed."""
+    candidates = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate"]
     if only:
         ids = {f["id"] for f in candidates}
         for fid in only:
@@ -420,10 +423,11 @@ def _by_callback(f: dict[str, Any]) -> bool:
     return f.get("lane") == JUDGED and web.callback_confirmable(f) is None
 
 
-def callbacks(engagement: str, only: list[str] | None = None) -> list[dict[str, Any]]:
+def callbacks(engagement: str, only: list[str] | None = None, *, public_key: Path | None = None) -> list[dict[str, Any]]:
     """The candidates only a callback confirms, ordered by id; with `only`, the ones named. plan leaves them out of its
-    groups and its skips, since no call replays them, and has already refused a name in `only` that is no candidate."""
-    found = [f for f in findings.collect_complete(engagement) if f["status"] == "candidate" and _by_callback(f)]
+    groups and its skips, since no call replays them, and has already refused a name in `only` that is no candidate.
+    `public_key` is plan's."""
+    found = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate" and _by_callback(f)]
     if only:
         found = [f for f in found if f["id"] in set(only)]
     return sorted(found, key=lambda f: str(f["id"]))
@@ -545,7 +549,7 @@ def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], pub
     harness takes for it, from a dry run that sends nothing and records nothing, and `knight verify --approvals` reads
     each signed file back under the same name. A group whose calls cannot be built, its source record unread since the
     plan, is skipped in UNBUILT's words, printed, and no call of it is written (S5-3)."""
-    groups, _skipped = plan(engagement, only)
+    groups, _skipped = plan(engagement, only, public_key=public_key)
     _judged(groups)
     files = []
     unverifiable: list[Group] = []
@@ -594,7 +598,7 @@ def _record_unverifiable(engagement: str, run_id: str, verified_scope: dict[str,
     records nothing, so the report reader names it inconclusive without a call ever running."""
     if not groups:
         return
-    listed = _listed(engagement)
+    listed = _listed(engagement, public_key)
     if isinstance(listed, str):
         raise VerifierError(listed)
     for g in groups:
@@ -638,7 +642,7 @@ def verify(
     why = refusal(engagement)
     if why is not None:
         raise VerifierError(why)
-    groups, skipped = plan(engagement, only)
+    groups, skipped = plan(engagement, only, public_key=public_key)
     _judged(groups)
     groups = _signed(groups, skipped, approvals)
     groups = _keyed(groups, skipped, verified_scope, engagement, run_id)
@@ -653,13 +657,13 @@ def verify(
             continue
         built.append(g)
     groups = built
-    report = Report(groups, skipped, callbacks=callbacks(engagement, only))
+    report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key))
     if dry_run:
         report.skipped += [(f, Why(CALLBACK_DRY, SKIP_CALLBACK_ONLY)) for f in report.callbacks]
         return report
     if not groups:
         # No request to replay; the candidates only a callback confirms are still judged, on one read of the listener.
-        report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks)
+        report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
         return report
     # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
     reader = records.open(engagement).unlock()
@@ -697,9 +701,9 @@ def verify(
                             for group in groups for f in group.findings]
     else:
         for group, three in zip(groups, made, strict=True):
-            report.outcomes += _judge_group(engagement, group, three, by_record, bodies)
+            report.outcomes += _judge_group(engagement, group, three, by_record, bodies, public_key)
     # After the replays, so a halt or a pause they met is already in the chain: a halted engagement reads no listener.
-    report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks)
+    report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
     return report
 
 
@@ -843,7 +847,8 @@ def _signed_text_holds_token(entries: list[dict[str, Any]], bound: int, tokens: 
                and e["data"].get("tool") in SIGNED_TEXT_TOOLS for e in entries)
 
 
-def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any], found: list[dict[str, Any]]) -> list[Outcome]:
+def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any], found: list[dict[str, Any]],
+                     public_key: Path | None = None) -> list[Outcome]:
     """One verdict entry for each candidate only a callback confirms, judged on one read of Knight's listener.
 
     Nothing is sent to the target and no call is made. Each finding is judged against the last scan that reported it:
@@ -860,7 +865,7 @@ def _judge_callbacks(engagement: str, run_id: str, verified_scope: dict[str, Any
     head, entries = records.counted(engagement)
     at = head["seq"] if head is not None else -1
     try:
-        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at)} if head is not None else {}
+        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key)} if head is not None else {}
     except findings.FindingError as exc:
         return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
     reader = records.open(engagement).unlock()
@@ -1021,7 +1026,7 @@ def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], pau
 
 
 def _judge_group(engagement: str, group: Group, results: list[Any], by_record: dict[str, dict[str, Any]],
-                 bodies: dict[str, dict[str, Any]]) -> list[Outcome]:
+                 bodies: dict[str, dict[str, Any]], public_key: Path | None = None) -> list[Outcome]:
     """One verdict entry for each finding of the group, judged by its row's judge on the records of its calls together.
 
     `results` holds the group's calls by ordinal: None for a call not made since the first did not finish, and a
@@ -1040,7 +1045,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
         entries.append(entry)
     # The findings collect lists at the head, read once for the group: a finding listed there stays listed, as the
     # chain only grows, so each verdict below is for a finding the reader can name.
-    listed = _listed(engagement)
+    listed = _listed(engagement, public_key)
     if isinstance(listed, str):
         return [Outcome(f["id"], "unrecorded", listed) for f in group.findings]
     # The calls that reached the chain, in chain order: the verdict names them in that order.
@@ -1078,11 +1083,11 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
     return out
 
 
-def _listed(engagement: str) -> dict[str, dict[str, Any]] | str:
-    """The findings collect lists at the chain's head, by id, or why it lists none."""
+def _listed(engagement: str, public_key: Path | None = None) -> dict[str, dict[str, Any]] | str:
+    """The findings collect lists at the chain's head, by id, read with the operator's public key, or why it lists none."""
     head, _entries = records.counted(engagement)
     try:
-        return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None)}
+        return {f["id"]: f for f in findings.collect_complete(engagement, upto=head["seq"] if head is not None else None, public_key=public_key)}
     except findings.FindingError as exc:
         return f"findings.collect lists no finding at the head, so no verdict is written: {exc}"
 

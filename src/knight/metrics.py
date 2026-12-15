@@ -350,18 +350,21 @@ def score(found: Iterable[dict[str, Any]], services: Iterable[dict[str, Any]], k
     }
 
 
-def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER) -> dict[str, Any]:
+def compute(engagement: str, key: Key, at: int, renderer: str = report.RENDERER, *, public_key: Path | None = None) -> dict[str, Any]:
     """The metrics of `engagement` at audit chain entry `at` against `key`, read from the chain up to that entry and
     no further; the chain is read only.
 
     The findings are read as `report.sign` reads them for a report `renderer` wrote: under a renderer of
     `report.DROPS_FINAL` a verifier's drop stays final when a later scan reports the finding again, and under any other,
-    `report.RENDERER` by default, that scan reopens it as a candidate."""
+    `report.RENDERER` by default, that scan reopens it as a candidate. `public_key` is the operator's public key: a
+    finding rejection moves a finding only when it verifies with that pair, and with none the metrics are refused when
+    the chain holds a rejection (findings.collect_complete)."""
     if type(at) is not int:
         raise MetricsError("the metrics are read at one audit chain entry, named by its whole sequence number")
     try:
         head, entries = records.counted(engagement, at)
-        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI)
+        found = findings.collect_complete(engagement, at, reopen=renderer not in report.DROPS_FINAL, ai=renderer not in report.NO_AI,
+                                          public_key=public_key)
         built = graph.build(engagement, upto=at, lanes=None)
     except (records.RecordError, findings.FindingError, GraphError) as exc:
         raise MetricsError(f"the metrics of {engagement} cannot be read at audit chain entry {at}: {exc}") from exc

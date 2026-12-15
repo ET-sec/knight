@@ -419,7 +419,7 @@ def append(
             length = os.fstat(fh.fileno()).st_size
             if check is not None:
                 _whole(text)
-                verified = verified_entries(text)
+                verified = verified_entries(text, engagement)
                 refused = check(verified)
                 if refused:
                     raise AuditError(refused)
@@ -491,8 +491,14 @@ def verify(path: Path) -> int:
     return len(verified_entries(path.read_text(encoding="utf-8")))
 
 
-def verified_entries(text: str) -> list[dict[str, Any]]:
-    """Parse and check a chain read once, so the entries used are the entries checked."""
+def verified_entries(text: str, engagement: str | None = None) -> list[dict[str, Any]]:
+    """Parse and check a chain read once, so the entries used are the entries checked.
+
+    Given `engagement`, the chain is that engagement's only when every entry names it, as append writes each one: an
+    entry naming another engagement, or none, breaks the chain there, so a chain copied under another engagement's
+    name, which keeps every seq, link and hash, verifies as no one's but its own (the bundle checker holds
+    the same rule). Its words name the engagement asked for and never the value the entry holds. With
+    no engagement, as the tools chain is read, the field is not read."""
     prev = GENESIS
     entries: list[dict[str, Any]] = []
     for n, line in enumerate(text.splitlines()):
@@ -503,6 +509,8 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
             raise AuditError(f"entry {n} does not follow entry {n - 1}")
         if entry.get("hash") != _digest(entry):
             raise AuditError(f"entry {n} was changed after it was written")
+        if engagement is not None and entry.get("engagement") != engagement:
+            raise AuditError(f"entry {n} names another engagement than {engagement!r}")
         prev = entry["hash"]
         entries.append(entry)
     return entries
@@ -527,7 +535,7 @@ def read_text(engagement: str, errors: str = "strict", strict: bool = True) -> s
 def entries(engagement: str) -> list[dict[str, Any]]:
     """The chain's entries, verified, read once under a shared lock; empty when no chain exists. Raises AuditError at the first break."""
     text = read_text(engagement)
-    return [] if text is None else verified_entries(text)
+    return [] if text is None else verified_entries(text, engagement)
 
 
 def whole_lines(text: str) -> tuple[str, str]:
@@ -774,6 +782,40 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(open_.values())
 
 
+# What every reader says of a started call with no outcome (`no_outcome_starts`): it is listed, never refused, since a
+# report cut while a call runs is true when it says so.
+NO_OUTCOME_WORDS = "the tool started and may have reached the target; nothing records how it ended"
+# The lane of an OSINT lookup (osint.LANE, named here since osint imports this module). A lookup's start names its
+# source as `tool`, the source's endpoint as `address` and no target (osint.execute refuses a source the catalog does
+# not list before it writes the start): it asks a public source and never touches the client's target, so every
+# reader names it as a lookup of that source in these words, and the activity log gives it no row (`is_lookup`).
+LOOKUP_LANE = "osint"
+NO_OUTCOME_LOOKUP_WORDS = "the lookup started and may have reached its public source; nothing records how it ended"
+
+
+def is_lookup(start: dict[str, Any]) -> bool:
+    """True when the `call_started` entry `start` is an OSINT lookup's: its data names LOOKUP_LANE as its lane."""
+    data = start.get("data")
+    return isinstance(data, dict) and data.get("lane") == LOOKUP_LANE
+
+
+def no_outcome_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The started calls with no outcome at the head `entries` ends at: each `call_started` entry whose seq no `call`
+    or `osint_query` entry among them names as its `start_entry`, in chain order.
+
+    Only an outcome entry counts. Unlike `open_starts`, a halt that reached the start's daemon, a `slot_release` and a
+    `halt_incomplete` leave the start listed, since none of them records how the call ended, and an `unstopped` call
+    entry takes it off, since that entry is its outcome. The report's section 7, `knight audit attempts` and its
+    activity log list these starts, and the stand-alone checker holds a copy of this rule (checker/knight_check.py).
+    """
+    named: set[int] = set()
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") in ("call", "osint_query") and isinstance(data, dict) and type(data.get("start_entry")) is int:
+            named.add(data["start_entry"])
+    return [e for e in entries if e.get("kind") == CALL_STARTED and type(e.get("seq")) is int and e["seq"] not in named]
+
+
 def open_work(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
     """The chain entry and recorded daemon of every open claim and open call start that names one, oldest first.
 
@@ -804,7 +846,7 @@ def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:
     if text is None:
         return [], None
     try:
-        return verified_entries(text), None
+        return verified_entries(text, engagement), None
     except (AuditError, ValueError, TypeError, RecursionError) as exc:
         broken = str(exc) or type(exc).__name__
     found = []
@@ -1954,7 +1996,7 @@ def _torn_tail(engagement: str, data: bytes) -> tuple[int, dict[str, Any], bytes
     else:
         raise AuditError(f"the audit chain of {engagement!r} cannot be repaired: its last line parses as JSON though it has no newline, and a repair cuts only a fragment that never parsed; the recovery is a new engagement id")
     try:
-        before = verified_entries(data[:cut].decode("utf-8"))
+        before = verified_entries(data[:cut].decode("utf-8"), engagement)
     except (AuditError, UnicodeDecodeError) as exc:
         raise AuditError(f"the audit chain of {engagement!r} cannot be repaired: the chain before its torn tail does not verify ({exc}); the recovery is a new engagement id") from exc
     if not before:
@@ -2017,7 +2059,7 @@ def repair(
     cut, head, fragment = _torn_tail(engagement, data)
     length, sha256 = len(fragment), hashlib.sha256(fragment).hexdigest()
     statement = json.dumps({"engagement": engagement, "repair": "torn_tail", "operator": operator, "head": head, "fragment": {"length": length, "sha256": sha256}, "time": _now()}, sort_keys=True).encode()
-    document, _ = sign_statement("repair", statement, private_key, public_key, chain=verified_entries(data[:cut].decode("utf-8")))
+    document, _ = sign_statement("repair", statement, private_key, public_key, chain=verified_entries(data[:cut].decode("utf-8"), engagement))
     pair_data = pair_entry(engagement, operator, private_key, public_key, follows=head)
     listed = passkey.approvers(verified_scope)
     doc: dict[str, Any] = {"signature": document}
@@ -2048,7 +2090,7 @@ def repair(
             # write, so the pair-signed repair is never read as history (append_signed does the same for append).
             lines: list[dict[str, Any]] = []
             prev, seq = head["hash"], head["seq"] + 1
-            if not any(e.get("kind") == SIGNER_PAIR for e in verified_entries(raw[:cut].decode("utf-8"))):
+            if not any(e.get("kind") == SIGNER_PAIR for e in verified_entries(raw[:cut].decode("utf-8"), engagement)):
                 lines.append(_entry(engagement, SIGNER_PAIR, pair_data, prev, seq))
                 prev, seq = lines[-1]["hash"], seq + 1
             entry = _entry(

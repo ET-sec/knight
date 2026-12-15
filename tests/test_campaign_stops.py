@@ -241,7 +241,8 @@ def test_a_verified_finding_the_goal_child_names_and_the_chain_holds_reaches_the
     sup, stopped, _ = run_loop(path, keys, children)
     goal = [a for a in children.started if a[0] == "findings"]
     started = loop_entries("loop_started")[0]["seq"]
-    assert goal[0] == ["findings", ENGAGEMENT, "--goal-check", "high", "--since", str(started)]
+    # The child is given the operator's key, so a rejection counts toward the goal only when its signature holds (B-L1).
+    assert goal[0] == ["findings", ENGAGEMENT, "--goal-check", "high", "--since", str(started), "--pub", str(keys[1])]
     assert stopped["reason"] == "verified_finding" and stopped["goal"] == children.said["entries"] and len(loop_entries("loop_turn")) == 1
     assert stopped["rules_open"] == 1
 
@@ -268,7 +269,16 @@ def test_a_goal_the_chain_no_longer_shows_is_withdrawn_and_never_the_reason(tmp_
         if found and found[0] == word:
             met.append(found)
             if len(met) == at:
-                audit.append(ENGAGEMENT, "finding_rejected", {"finding": "F-1"})
+                # Signed by the operator's pair as findings.reject signs one: the supervisor counts only
+                # a rejection that verifies, and an unsigned one moves nothing.
+                from knight import scope, signer
+
+                body = {"engagement": ENGAGEMENT, "reject": "finding", "finding": "F-1", "reason": "a false positive",
+                        "operator": "operator-1"}
+                text = json.dumps(body, sort_keys=True)
+                audit.append(ENGAGEMENT, "finding_rejected", {
+                    "finding": "F-1", "reason": "a false positive", "operator": "operator-1", "statement": text,
+                    "signature": signer.sign("reject", text.encode(), scope.private_pair(keys[0])), "signer": {"kind": "pair"}})
         return found
 
     sup.stops = stops

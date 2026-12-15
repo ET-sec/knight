@@ -36,8 +36,8 @@ status, or when this run's own was taken.
 
 The audience check runs first in an authorization call given the id of another in-scope server (fuzz.py's
 --foreign-server). It sends one initialize with no token (no_token_refused), one with a garbage token made here
-(garbage_token_refused, the control), and one with the token read from one frame on standard input, which the
-operator declares was made for that other server (audience_enforced, judged only when the control passed). The frame
+(garbage_token_refused, the control), and, only when the control was refused, one with the token read from one frame
+on standard input, which the operator declares was made for that other server (audience_enforced). The frame
 is read into a buffer (TokenFrame); the audience check zeroes its own garbage token, and fuzz.py zeroes the frame once
 the authorization run that follows has used it for token_in_query_refused, whatever happened. No hash a record holds
 covers a token. The client never connects to the other server: every request goes to the one address.
@@ -683,6 +683,9 @@ NO_TOKEN = "no_token_refused"
 GARBAGE = "garbage_token_refused"
 AUDIENCE = "audience_enforced"
 AUDIENCE_CHECKS = (NO_TOKEN, GARBAGE, AUDIENCE)
+# The detail of an audience_enforced record whose request was never sent, since the garbage-token control was not
+# refused: the word the origin run writes on a check its control left unjudged.
+AUDIENCE_UNSENT = "control"
 # The broker's frame on standard input (decision 0043 item 11): a 4-byte big-endian length, then that many bytes of
 # one bearer token, then nothing. Its cap is the client's own token cap.
 FRAME_HEADER = 4
@@ -764,26 +767,34 @@ def audience(mcp: client.Client, frame: TokenFrame) -> list[dict[str, Any]]:
     which covers a token. Returns the three check records.
 
     no_token_refused passes on 401. garbage_token_refused passes on 401 or 403 and fails as accepted on a 2xx status.
-    audience_enforced is judged only when that control passed, since a server that takes any token shows nothing of
-    the audience; then it passes on 401 or 403 and fails as accepted on a 2xx status, and otherwise it is error. Knight
-    cannot see whom an opaque token was made for, so a pass says the server refused the token the operator named,
-    never that its audience was checked. The garbage token is zeroed once the third request has been sent or failed,
-    whatever happened. The frame's buffer is the caller's to zero: fuzz.py hands its token on to the authorization
-    run's query check and zeroes it after that."""
+    The frame's token is sent only when that control passed, since a server that takes any token shows nothing of the
+    audience; then audience_enforced passes on 401 or 403 and fails as accepted on a 2xx status, and otherwise it is
+    error. When the control did not pass, the frame's token is not sent and audience_enforced is error with
+    AUDIENCE_UNSENT and no status or hash. Knight cannot see whom an opaque token was made for, so a pass says the
+    server refused the token the operator named, never that its audience was checked. The garbage token is zeroed once
+    its request has been sent or failed, whatever happened. The frame's buffer is the caller's to zero: fuzz.py hands
+    its token on to the authorization run's query check only when this check sent it (sent_foreign), and zeroes it
+    after that."""
     garbage = bytearray(secrets.token_hex(GARBAGE_BYTES).encode("ascii"))
     try:
         body = client.message(client.Method.INITIALIZE, 1, client.initialize_params())
         bare = mcp.exchange(body)
         made = mcp.exchange(body, bearer=garbage)
-        foreign = mcp.exchange(body, bearer=frame.token)
     finally:
         garbage[:] = bytes(len(garbage))
     control = _refused(GARBAGE, made, "accepted", (401, 403), ERROR)
+    # The frame's token is the operator's real one: it is sent only when its answer can show something, so a server
+    # that did not refuse the garbage token never sees it.
     if control["result"] == PASS:
-        judged = _refused(AUDIENCE, foreign, "accepted", (401, 403), ERROR)
+        judged = _refused(AUDIENCE, mcp.exchange(body, bearer=frame.token), "accepted", (401, 403), ERROR)
     else:
-        judged = noted(AUDIENCE, ERROR, foreign, None)
+        judged = noted(AUDIENCE, ERROR, None, AUDIENCE_UNSENT)
     return [_refused(NO_TOKEN, bare, "open", (401,), FAIL), control, judged]
+
+
+def sent_foreign(found: list[dict[str, Any]]) -> bool:
+    """Whether the audience check's records `found` say it sent the frame's token: its garbage-token control passed."""
+    return any(r["check"] == GARBAGE and r["result"] == PASS for r in found)
 
 
 # --- The protocol run -----------------------------------------------------------------------------------------------

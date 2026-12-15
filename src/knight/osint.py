@@ -560,7 +560,7 @@ def dkim_selectors(scope: dict[str, Any], subject: str) -> list[str]:
 
 def chain(engagement: str) -> list[dict[str, Any]]:
     text = audit.read_text(engagement)
-    return audit.verified_entries(text) if text else []
+    return audit.verified_entries(text, engagement) if text else []
 
 
 def stopped_by(entries: list[dict[str, Any]], run_id: str, tool: str) -> int | None:

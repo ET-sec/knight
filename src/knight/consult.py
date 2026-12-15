@@ -426,7 +426,7 @@ def base_record(config: dict[str, Any]) -> dict[str, Any]:
 
 def _chain(engagement: str) -> list[dict[str, Any]]:
     text = audit.read_text(engagement)
-    return audit.verified_entries(text) if text else []
+    return audit.verified_entries(text, engagement) if text else []
 
 
 def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], root: Path | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:

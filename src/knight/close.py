@@ -1,7 +1,8 @@
 """knight engagement close: shred a halted engagement's evidence for good, and keep its audit chain.
 
 Close is one way. It is refused unless the engagement is halted (its halt file an ordinary file, `_not_halted`), its verified chain holds no open call start and no
-open claim, no process holds the lease of one of its calls (reconcile.lease), no canary plant that started is left with no
+open claim, no call start that a halt closed is left with no outcome while it names a call id (knight reconcile
+writes that outcome), no process holds the lease of one of its calls (reconcile.lease), no canary plant that started is left with no
 finished remove unless the operator's signed statement keeps it (`keeps_planted`, `--keep-planted`), no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
 is kept under a custody kind that can destroy it. The operator's signer pair signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
@@ -292,6 +293,16 @@ def _live_call(engagement: str) -> str | None:
     return None
 
 
+def _closed_with_no_outcome(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The starts with no outcome (audit.no_outcome_starts) that audit.open_starts no longer returns, since a halt
+    closed them, and that knight reconcile can settle (reconcile._settle_closed): each names a call
+    id, so its lease can tell that its process has ended. A start written before calls had an id is left out: no
+    reconcile can give it an outcome, and the halt reached it."""
+    opened = {w["seq"] for w in audit.open_starts(entries)}
+    return [s for s in audit.no_outcome_starts(entries) if s["seq"] not in opened and isinstance(s.get("data"), dict)
+            and isinstance(s["data"].get("call_id"), str) and daemons.CALL_ID.fullmatch(s["data"]["call_id"])]
+
+
 def _unread(path: Path) -> str | None:
     """None once the ordinary file at `path` opens without following a link and reads to its end, else why not.
 
@@ -393,6 +404,11 @@ def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path, k
     planted = _plant_refusal(engagement, entries, tuple(keep))
     if planted is not None:
         return planted
+    # After the plant check, so a plant a halt closed is still refused in the words that say how to remove it.
+    unsettled = _closed_with_no_outcome(entries)
+    if unsettled:
+        return (f"the call started at audit chain entry {unsettled[0]['seq']} has no outcome, though a halt closed its start; "
+                f"run knight reconcile {engagement}, which writes its abandoned outcome, then close")
     hold = audit.legal_hold(entries, public_key)
     if hold is not None:
         return (f"a legal hold stands on engagement {engagement}, set at audit chain entry {hold.get('seq')} "

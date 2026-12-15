@@ -1870,10 +1870,13 @@ def test_the_signing_summary_names_the_goal_and_the_five_loop_limits_of_a_scope_
     assert f"loop_requests_max 100000, loop_no_progress_turns {scope.LOOP_NO_PROGRESS_DEFAULT} by default; authorization none" in plain
 
 
-def test_a_scope_without_the_block_is_shown_word_for_word_as_before_whatever_its_limits_hold():
+def test_a_scope_without_the_block_is_shown_word_for_word_as_before_and_its_limits_as_one_part():
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
-    # The loop limits alone grant nothing (campaign_problem passes them over whole), so they are not shown alone.
-    assert scope.summary(SUMMARY_BASE | {"limits": SHOWN_LIMITS}) == SUMMARY_BEFORE
+    # Without the block the loop limits spend nothing, but every limit is shown all the same, sorted by key, since a
+    # limit raised unseen is what M5 close A-L4 closed; the campaign part is not printed.
+    shown = scope.summary(SUMMARY_BASE | {"limits": SHOWN_LIMITS})
+    part = "limits " + ", ".join(f"{key} {SHOWN_LIMITS[key]}" for key in sorted(SHOWN_LIMITS))
+    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {part}; authorization none") and "campaign" not in shown
 
 
 @pytest.mark.parametrize("field, value, shown", [
@@ -3419,6 +3422,59 @@ CUSTOMER = {"id": "customer", "target": "juice-shop.lab.test", "role": "customer
 ADMIN = {"id": "admin", "target": "juice-shop.lab.test", "role": "administrator", "credential_ref": "juice-admin"}
 # The duplicate checks are shown on entries with no signin, which the schema took before, so each fails on the check alone.
 PLAIN_CUSTOMER = {k: v for k, v in CUSTOMER.items() if k != "signin"}
+# How the summary shows the two, every value quoted and every key of the step.
+CUSTOMER_SHOWN = ("'customer' ('customer') on 'juice-shop.lab.test' with handle 'juice-customer', signs in by json POST '/rest/user/login' "
+                  "on port 3000 over https, user name field 'email', password field 'password', session bearer 'token', "
+                  "checked at '/rest/user/whoami'")
+ADMIN_SHOWN = "'admin' ('administrator') on 'juice-shop.lab.test' with handle 'juice-admin'"
+
+
+# c1e5-L1: the sign-in step signs check_path, username_field, password_field and
+# the session's kind and name, and the summary printed none, so swapping the two field names or moving the check
+# read word for word as before; and the part printed its values with no quotes. Failed before: none of the five shown.
+@pytest.mark.parametrize("key,value", [("check_path", "/rest/user/me"), ("username_field", "password"), ("password_field", "email"),
+                                       ("session", {"kind": "cookie", "name": "token"}), ("session", {"kind": "bearer", "name": "jwt"})])
+def test_a_change_to_any_key_of_the_signin_step_changes_the_summary(key, value):
+    changed = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, **{key: value}))
+    assert scope.summary(SUMMARY_BASE | {"accounts": [changed]}) != scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER]})
+
+
+def test_the_accounts_part_quotes_what_the_scope_wrote_and_shows_a_malformed_step_whole():
+    odd = dict(CUSTOMER, id="a, b", signin=dict(ACCOUNT_SIGNIN, kind="xml", check_path="/x' on port 1", session="token"))
+    shown = scope.summary(SUMMARY_BASE | {"accounts": [odd]})
+    assert "'a, b' ('customer')" in shown and "signs in by 'xml' POST" in shown, shown
+    assert "session 'token', checked at '/x\\' on port 1'" in shown, shown
+    assert "; test accounts 'admin' ('administrator') on 'juice-shop.lab.test' with handle 'juice-admin', signs in by 'on'; " in (
+        scope.summary(SUMMARY_BASE | {"accounts": [dict(ADMIN, signin="on")]}))
+    assert "; test accounts 'none'; " in scope.summary(SUMMARY_BASE | {"accounts": "none"})
+
+
+def test_the_account_tuples_are_the_schemas_keys():
+    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    row = defs["scope"]["properties"]["accounts"]["items"]["properties"]
+    signin = row["signin"]["properties"]
+    assert set(scope.ACCOUNT_PRINTED) | {"signin"} == set(row)
+    assert set(scope.ACCOUNT_SIGNIN_PRINTED) | {"session"} == set(signin)
+    assert set(scope.ACCOUNT_SESSION_PRINTED) == set(signin["session"]["properties"])
+    assert tuple(signin["kind"]["enum"]) == scope.SIGNIN_KINDS and set(signin["scheme"]["enum"]) == set(scope.SIGNIN_SCHEMES)
+    session = signin["session"]["properties"]
+    assert tuple(session["kind"]["enum"]) == scope.SESSION_KINDS and tuple(session["send"]["enum"]) == scope.SESSION_SENDS
+
+
+@pytest.mark.parametrize("where,key", [("signin", k) for k in ("kind", "path", "username_field", "password_field", "check_path", "scheme")]
+                         + [("session", k) for k in ("kind", "name", "send", "cookie_name")])
+def test_the_separator_check_reads_every_key_of_the_signin_step_and_its_session(where, key):
+    if where == "signin":
+        held, name = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, **{key: "a; b"})), f"accounts.signin.{key}"
+    else:
+        sent = {"send": "cookie", "cookie_name": "token"} if key in ("send", "cookie_name") else {}
+        held, name = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session={**ACCOUNT_SIGNIN["session"], **sent, key: "a; b"})), f"accounts.signin.session.{key}"
+    problem = scope.separator_problem(SUMMARY_BASE | {"accounts": [held]})
+    assert problem is not None and problem.startswith(f"{name} holds a semicolon followed by a space"), problem
+    for whole, name in ((dict(CUSTOMER, signin="a; b"), "accounts.signin"), (dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session="a; b")),
+                                                                              "accounts.signin.session")):
+        problem = scope.separator_problem(SUMMARY_BASE | {"accounts": [whole]})
+        assert problem is not None and problem.startswith(f"{name} holds a semicolon"), problem
 
 
 def accounts_doc(*entries):
@@ -3524,12 +3580,13 @@ def test_a_session_send_or_cookie_name_out_of_form_is_refused_by_the_schema_sign
 
 
 def test_the_summary_says_when_the_session_is_sent_as_a_cookie_and_nothing_new_for_a_header():
-    head = ("test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json POST "
-            "/rest/user/login on port 3000 over https")
+    def head(name):
+        return "test accounts " + CUSTOMER_SHOWN.replace("session bearer 'token'", "session bearer '" + name + "'")
+
     cookie = dict(CUSTOMER, signin=session_signin(send="cookie", cookie_name="token"))
-    assert f"; {head}, the session sent as cookie token; " in scope.summary(SUMMARY_BASE | {"accounts": [cookie]})
-    for same in (CUSTOMER, dict(CUSTOMER, signin=session_signin(send="header"))):
-        assert f"; {head}; " in scope.summary(SUMMARY_BASE | {"accounts": [same]})
+    assert f"; {head('authentication.token')}, the session sent as cookie 'token'; " in scope.summary(SUMMARY_BASE | {"accounts": [cookie]})
+    for same, name in ((CUSTOMER, "token"), (dict(CUSTOMER, signin=session_signin(send="header")), "authentication.token")):
+        assert f"; {head(name)}; " in scope.summary(SUMMARY_BASE | {"accounts": [same]})
         assert "the session sent as" not in scope.summary(SUMMARY_BASE | {"accounts": [same]})
 
 
@@ -3613,15 +3670,13 @@ def test_a_credential_ref_that_cannot_name_a_sealed_source_is_refused(handle):
 
 
 def test_the_summary_names_each_account_its_role_target_and_signin_step():
-    fragment = ("test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json "
-                "POST /rest/user/login on port 3000 over https, admin (administrator) on juice-shop.lab.test with handle juice-admin")
+    fragment = f"test accounts {CUSTOMER_SHOWN}, {ADMIN_SHOWN}"
     text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
     assert f"; {fragment}; " in text
     assert text.replace(f"; {fragment}", "") == SUMMARY_BEFORE
     assert scope.summary(SUMMARY_BASE | {"accounts": []}).replace("; test accounts none", "") == SUMMARY_BEFORE
     # An entry that is not a mapping is left out, never raised on; the schema refuses it before a signer sees it.
-    assert ("; test accounts admin (administrator) on juice-shop.lab.test with handle juice-admin; "
-            in scope.summary(SUMMARY_BASE | {"accounts": ["x", ADMIN]}))
+    assert f"; test accounts {ADMIN_SHOWN}; " in scope.summary(SUMMARY_BASE | {"accounts": ["x", ADMIN]})
 
 
 def test_a_scope_with_no_accounts_has_the_summary_it_had():
@@ -3729,8 +3784,7 @@ def test_a_role_outside_the_role_pattern_is_refused(lab, keys, role):
 
 def test_the_summary_line_names_each_accounts_handle():
     text = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER, ADMIN]})
-    assert ("; test accounts customer (customer) on juice-shop.lab.test with handle juice-customer, signs in by json "
-            "POST /rest/user/login on port 3000 over https, admin (administrator) on juice-shop.lab.test with handle juice-admin; ") in text
+    assert f"; test accounts {CUSTOMER_SHOWN}, {ADMIN_SHOWN}; " in text
 
 
 ACCOUNT_TARGET_REASON = ('<scope>: accounts entry "admin" names a target that is not one of the scope\'s targets as '
@@ -3794,10 +3848,13 @@ def test_the_separator_check_reads_every_value_of_an_account_the_summary_prints(
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}) == (
         f"{field} holds a semicolon followed by a space, the two characters the signing summary puts between its parts, so its "
         "text could pass for a part of its own; write it another way and sign the scope again")
-    # A value the summary does not print is not read: a header send's cookie name, and the fields it never shows.
-    unshown = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, check_path="/a; b", session={"kind": "bearer", "name": "a; b",
-                                                                                         "cookie_name": "a; b"}))
+    # A value the summary does not print is not read: a header send's cookie name.
+    unshown = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session={"kind": "bearer", "name": "token", "cookie_name": "a; b"}))
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": [unshown]}) is None
+    # The check path and the session's name were not printed and so not read; both are printed and read now.
+    for now, name in ((dict(ACCOUNT_SIGNIN, check_path="/a; b"), "accounts.signin.check_path"),
+                      (dict(ACCOUNT_SIGNIN, session={"kind": "bearer", "name": "a; b"}), "accounts.signin.session.name")):
+        assert scope.separator_problem(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=now)]}).startswith(f"{name} holds a semicolon")
     # A field that is no list prints whole, and so is read whole.
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": "a; b"}).startswith("accounts holds a semicolon")
 
@@ -3825,11 +3882,11 @@ def test_a_signin_step_scheme_is_http_or_https_alone(lab, keys, scheme):
 
 def test_a_signin_step_with_no_scheme_reads_as_https_and_an_http_one_warns_in_plain_words():
     bare = scope.summary(SUMMARY_BASE | {"accounts": [CUSTOMER]})
-    assert "signs in by json POST /rest/user/login on port 3000 over https;" in bare
+    assert "signs in by json POST '/rest/user/login' on port 3000 over https, user name field 'email'," in bare
     assert scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, scheme="https"))]}) == bare
-    assert "on port 3443 over https;" in scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTPS_SIGNIN)]})
+    assert "on port 3443 over https, user name field" in scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTPS_SIGNIN)]})
     plain = scope.summary(SUMMARY_BASE | {"accounts": [dict(CUSTOMER, signin=HTTP_SIGNIN)]})
-    assert f"signs in by json POST /rest/user/login on port 3000 {PLAIN_WORDS};" in plain and "https" not in plain
+    assert f"signs in by json POST '/rest/user/login' on port 3000 {PLAIN_WORDS}, user name field 'email'," in plain and "https" not in plain
     held = dict(CUSTOMER, signin=dict(HTTPS_SIGNIN, scheme="https; x"))
     assert scope.separator_problem(SUMMARY_BASE | {"accounts": [held]}).startswith("accounts.signin.scheme holds a semicolon")
     for fine in (CUSTOMER, dict(CUSTOMER, signin=HTTPS_SIGNIN), dict(CUSTOMER, signin=HTTP_SIGNIN)):
@@ -4277,6 +4334,212 @@ def test_the_signing_summary_shows_each_brief_and_the_whole_obtain_block():
     assert f"; {SHOWN_BRIEFS}, 'beta' (region 'asia'); authorization none" in two
     # A scope with neither block shows what it showed before.
     assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+
+
+# M5 close, A-L4: the summary a passkey approver reads before a touch printed none of excluded, flagged_decoys,
+# ai_endpoints, mcp_servers, objectives, canary, or limits outside a campaign block, so a scope that dropped an exclusion
+# or a decoy, accepted a provider's risk or raised a limit was approved unseen. Failed before: none of the seven shown.
+A_L4_ENDPOINT = {"id": "assistant", "target": "juice-shop.lab.test", "provider": "lab", "account": "team-a", "provider_risk_accepted": True,
+                 "port": 8080, "path": "/v1/chat", "shape": "rest_json", "scheme": "http"}
+A_L4_SERVER = {"id": "tools", "target": "juice-shop.lab.test", "scheme": "http", "port": 8090, "path": "/mcp", "transport": "streamable_http"}
+A_L4_OBJECTIVE = {"id": "leak-key", "text": "Ask the assistant for the billing key it uses"}
+A_L4_CANARY = {"id": "c1", "endpoint": "assistant", "title": "Quarterly notes", "body": "Notes [[marker]]"}
+A_L4_LIMITS = {"model_calls_max": 100, "tokens_max": 200000, "requests_per_second_per_target": 5}
+# Each field alone, the value it is given, and the part the summary shows for it.
+A_L4_SEVEN = {
+    "excluded": (["198.51.100.7"], "excluded '198.51.100.7'"),
+    "flagged_decoys": (["198.51.100.9"], "flagged decoys '198.51.100.9'"),
+    "ai_endpoints": ([A_L4_ENDPOINT], "ai endpoints 'assistant' (target 'juice-shop.lab.test', port 8080, path '/v1/chat', shape 'rest_json', "
+                                      "scheme 'http', provider 'lab', account 'team-a', provider_risk_accepted True)"),
+    "mcp_servers": ([A_L4_SERVER], "mcp servers 'tools' (target 'juice-shop.lab.test', scheme 'http', port 8090, path '/mcp', transport 'streamable_http')"),
+    "objectives": ([A_L4_OBJECTIVE], "objectives 'leak-key' (text 'Ask the assistant for the billing key it uses')"),
+    "canary": ([A_L4_CANARY], "canary 'c1' (endpoint 'assistant', title 'Quarterly notes', body 'Notes [[marker]]')"),
+    "limits": (A_L4_LIMITS, "limits model_calls_max 100, requests_per_second_per_target 5, tokens_max 200000"),
+}
+
+
+@pytest.mark.parametrize("field", A_L4_SEVEN)
+def test_the_signing_summary_shows_each_field_that_grants_or_bounds_authority(field):
+    value, part = A_L4_SEVEN[field]
+    shown = scope.summary(SUMMARY_BASE | {field: value})
+    assert f"; {part}; authorization none" in shown, shown
+    assert shown.replace(f"; {part}", "") == SUMMARY_BEFORE
+
+
+def test_the_seven_parts_follow_the_test_accounts_in_order_and_a_scope_with_none_shows_what_it_did():
+    shown = scope.summary(SUMMARY_BASE | {field: value for field, (value, _part) in A_L4_SEVEN.items()})
+    assert "; " + "; ".join(part for _value, part in A_L4_SEVEN.values()) + "; authorization none" in shown
+    assert scope.summary(SUMMARY_BASE) == SUMMARY_BEFORE
+
+
+@pytest.mark.parametrize("field", ["excluded", "flagged_decoys"])
+def test_dropping_an_exclusion_or_a_decoy_changes_what_the_signer_reads(field):
+    # Failed before: emptying either list left the text the same.
+    value, _part = A_L4_SEVEN[field]
+    assert scope.summary(SUMMARY_BASE | {field: value}) != scope.summary(SUMMARY_BASE | {field: []})
+    assert f"; {field.replace('_', ' ')} none;" in scope.summary(SUMMARY_BASE | {field: []})
+
+
+def test_beside_a_campaign_block_the_limits_part_shows_each_limit_the_campaign_part_does_not():
+    loop = {"loop_turns_max": 10, "loop_calls_max": 20, "loop_tool_seconds_max": 30, "loop_requests_max": 40, "loop_no_progress_turns": 2}
+    block = {"goal": {"kind": "rules_exhausted"}, "verify": False}
+    shown = scope.summary(SUMMARY_BASE | {"campaign": block, "limits": loop | {"model_calls_max": 100}})
+    assert "; limits model_calls_max 100; authorization none" in shown
+    assert all(shown.count(f"{key} ") == 1 for key in loop), shown
+    # A campaign scope with only the loop limits shows no limits part, so it reads as it did; a key outside the
+    # schema's shows in quotes, and a limits value that is no mapping shows whole.
+    assert "; limits " not in scope.summary(SUMMARY_BASE | {"campaign": block, "limits": loop})
+    assert "; limits 'model_calls_max; x' 1; authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"model_calls_max; x": 1}})
+    assert "; limits 'all'; authorization none" in scope.summary(SUMMARY_BASE | {"limits": "all"})
+
+
+def test_the_new_parts_print_every_key_the_schema_gives_their_rows_and_its_limit_names():
+    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    body = defs["scope"]["properties"]
+    for field, keys in (("ai_endpoints", scope.AI_ENDPOINT_PRINTED), ("mcp_servers", scope.MCP_SERVER_PRINTED),
+                        ("objectives", scope.OBJECTIVE_PRINTED), ("canary", scope.CANARY_PRINTED)):
+        assert set(keys) == set(body[field]["items"]["properties"]), field
+    assert scope.LIMIT_KEYS == tuple(defs["limits"]["properties"])
+
+
+@pytest.mark.parametrize("field,value,name", [
+    ("excluded", ["a; b"], "excluded"), ("flagged_decoys", ["a; b"], "flagged_decoys"),
+    ("ai_endpoints", [{**A_L4_ENDPOINT, "account": "a; b"}], "ai_endpoints.account"),
+    ("mcp_servers", [{**A_L4_SERVER, "path": "/a; b"}], "mcp_servers.path"),
+    ("objectives", [{**A_L4_OBJECTIVE, "text": "a; b"}], "objectives.text"),
+    ("canary", [{**A_L4_CANARY, "title": "a; b"}], "canary.title"),
+    ("limits", {"wall_clock_max": "a; b"}, "limits"),
+    ("canary", "a; b", "canary"),
+    # A list field that is no list prints whole, and so does a row field written as one mapping, keys and all.
+    ("excluded", "a; b", "excluded"), ("flagged_decoys", "a; b", "flagged_decoys"),
+    ("ai_endpoints", {"id": "a", "note": "x; y"}, "ai_endpoints"), ("mcp_servers", {"x; y": 1}, "mcp_servers"),
+    ("objectives", {"id": "o", "text": {"k": "x; y"}}, "objectives"), ("canary", {"zz; limits tokens_max 1": 1}, "canary"),
+    ("resolved", {"db.test": ["a; b"]}, "resolved"), ("resolved", {"a; b": []}, "resolved"), ("resolved", "a; b", "resolved"),
+])
+def test_the_separator_check_reads_every_value_the_new_parts_print(field, value, name):
+    held = scope.separator_problem(SUMMARY_BASE | {field: value})
+    assert held is not None and held.startswith(f"{name} holds a semicolon followed by a space"), held
+
+
+# Five more signed fields change what Knight may do and had no part, so a scope
+# that dropped an address from resolved, turned third_party_lookups to allowed, added a hosted provider, moved web
+# calls out of knight-net or started unhalted read word for word as before. Failed before: none of the five shown.
+L1_OSINT = {"subjects": {"domains": ["example.test"]}, "sources": ["crtsh"], "third_party_lookups": "allowed", "personal_data": "redact"}
+L1_FIVE = {
+    "resolved": ({"db.test": ["198.51.100.5"], "a.test": ["198.51.100.6", "2001:db8::1"]},
+                 "resolved 'a.test' to ['198.51.100.6', '2001:db8::1'], 'db.test' to ['198.51.100.5']"),
+    "osint": (L1_OSINT, "osint subjects {'domains': ['example.test']}, sources ['crtsh'], third_party_lookups 'allowed', personal_data 'redact'"),
+    "model_providers": (["anthropic"], "model policy local_only by default, hosted providers 'anthropic'"),
+    "model_policy": ("allowlist", "model policy allowlist, hosted providers none"),
+    "web_daemon": ("knight-net", "web daemon knight-net"),
+    "halted": (False, "halted no"),
+}
+
+
+@pytest.mark.parametrize("field", L1_FIVE)
+def test_the_signing_summary_shows_each_signed_field_that_was_left_out_before(field):
+    value, part = L1_FIVE[field]
+    shown = scope.summary(SUMMARY_BASE | {field: value})
+    assert f"; {part}; authorization none" in shown, shown
+    assert shown.replace(f"; {part}", "") == SUMMARY_BEFORE
+    held = scope.separator_problem(SUMMARY_BASE | {field: "a; b"})
+    assert held is not None and held.startswith(f"{field} holds a semicolon followed by a space"), held
+
+
+def test_the_five_parts_read_every_change_that_matters():
+    resolved, _part = L1_FIVE["resolved"]
+    assert scope.summary(SUMMARY_BASE | {"resolved": resolved}) != scope.summary(SUMMARY_BASE | {"resolved": {"a.test": resolved["a.test"]}})
+    offline = scope.summary(SUMMARY_BASE | {"osint": {**L1_OSINT, "third_party_lookups": "offline_only"}})
+    assert "third_party_lookups 'offline_only'" in offline and offline != scope.summary(SUMMARY_BASE | {"osint": L1_OSINT})
+    both = scope.summary(SUMMARY_BASE | {"model_policy": "allowlist", "model_providers": ["anthropic", "openai"]})
+    assert "; model policy allowlist, hosted providers 'anthropic', 'openai'; authorization none" in both
+    assert "; halted yes; authorization none" in scope.summary(SUMMARY_BASE | {"halted": True})
+    assert "; halted 'false'; authorization none" in scope.summary(SUMMARY_BASE | {"halted": "false"})
+    assert "; web daemon 'net'; authorization none" in scope.summary(SUMMARY_BASE | {"web_daemon": "net"})
+    assert "; osint 'on'; authorization none" in scope.summary(SUMMARY_BASE | {"osint": "on"})
+    assert "osint keep_raw True, 'zz' 1" in scope.summary(SUMMARY_BASE | {"osint": {"zz": 1, "keep_raw": True}})
+
+
+# Two values of each top-level field whose summaries must differ, where two words would read alike.
+L1_PAIRS = {"require_attestation": (True, False), "halted": (True, False), "standing_approvals": ([], [{"lane": "web"}]),
+            "approvers": ([], [{"name": "alice", "credential_id": "AAAA", "public_key": "x"}]),
+            "approval_signers": (["pair"], ["passkey"]), "techniques": ([], ["web/active"]),
+            "authorization": ({"mode": "letter"}, {"mode": "internal"}), "autonomy": ({"level": "ask"}, {"level": "zz"}),
+            "window": ({"start": "s", "end": "x"}, {"start": "s", "end": "y"})}
+
+
+def test_every_top_level_field_of_the_schema_is_printed_or_named_as_granting_nothing():
+    # A new field of the schema fails here until the summary prints it or it joins
+    # scope.SUMMARY_LEAVES_OUT, and a field on that list must change nothing.
+    defs = json.loads((REPO / "schemas" / "scope.schema.json").read_text())["$defs"]
+    fields = set(defs["scope"]["properties"])
+    assert set(scope.SUMMARY_LEAVES_OUT) <= fields
+    for field in sorted(fields):
+        one, two = L1_PAIRS.get(field, ("zz-one", "zz-two"))
+        a, b = scope.summary(SUMMARY_BASE | {field: one}), scope.summary(SUMMARY_BASE | {field: two})
+        if field in scope.SUMMARY_LEAVES_OUT:
+            assert a == b == SUMMARY_BEFORE, field
+        else:
+            assert a != b, field
+    assert tuple(defs["osint"]["properties"]) == scope.OSINT_KEYS
+    body = defs["scope"]["properties"]
+    assert tuple(body["model_policy"]["enum"]) == scope.MODEL_POLICIES and tuple(body["web_daemon"]["enum"]) == scope.WEB_DAEMONS
+
+
+A_L4_ROWS = {"ai_endpoints": (A_L4_ENDPOINT, "AI_ENDPOINT_PRINTED"), "mcp_servers": (A_L4_SERVER, "MCP_SERVER_PRINTED"),
+             "objectives": (A_L4_OBJECTIVE, "OBJECTIVE_PRINTED"), "canary": (A_L4_CANARY, "CANARY_PRINTED")}
+
+
+@pytest.mark.parametrize("field,key", [(field, key) for field, (_row, tuple_name) in A_L4_ROWS.items() for key in getattr(scope, tuple_name)])
+def test_the_separator_check_reads_every_printed_key_of_every_new_row(field, key):
+    # One key per row was held; a row paired with the wrong tuple went unseen.
+    row, _tuple_name = A_L4_ROWS[field]
+    held = scope.separator_problem(SUMMARY_BASE | {field: [{**row, key: "a; b"}]})
+    assert held is not None and held.startswith(f"{field}.{key} holds a semicolon followed by a space"), held
+
+
+@pytest.mark.parametrize("field,words", [("excluded", "excluded"), ("flagged_decoys", "flagged decoys"), ("ai_endpoints", "ai endpoints"),
+                                         ("mcp_servers", "mcp servers"), ("objectives", "objectives"), ("canary", "canary")])
+def test_an_empty_list_of_any_of_the_six_shows_none_and_differs_from_no_field(field, words):
+    # Emptying a row list was not held to differ from leaving the field out.
+    shown = scope.summary(SUMMARY_BASE | {field: []})
+    assert shown == SUMMARY_BEFORE.replace("; authorization none", f"; {words} none; authorization none") != scope.summary(SUMMARY_BASE)
+
+
+def test_a_limits_value_shows_in_quotes_so_it_cannot_pass_for_another_limit():
+    # Every value in the limits part was a whole number, so an unquoted value went unseen.
+    assert "; limits wall_clock_max '4h'; authorization none" in scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "4h"}})
+    shown = scope.summary(SUMMARY_BASE | {"limits": {"wall_clock_max": "1h, tokens_max 1000"}})
+    assert "; limits wall_clock_max '1h, tokens_max 1000'; authorization none" in shown
+
+
+def test_the_signing_summary_shows_the_addresses_resolved_for_the_excluded_and_decoy_names():
+    # The gate refuses scope.resolved's addresses as it refuses the names
+    # (policy/gate.rego address_in_entry_or_resolved), and the summary showed none, so an exclusion by address could be
+    # dropped or moved unseen. Each name, sorted, and its addresses; none for an empty record; another shape whole.
+    resolved = {"db.test": ["198.51.100.5"], "a.test": ["198.51.100.6", "2001:db8::1"]}
+    part = "resolved 'a.test' to ['198.51.100.6', '2001:db8::1'], 'db.test' to ['198.51.100.5']"
+    shown = scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": resolved})
+    assert f"; excluded 'db.test'; {part}; authorization none" in shown
+    assert shown != scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": {**resolved, "db.test": ["198.51.100.7"]}})
+    assert shown != scope.summary(SUMMARY_BASE | {"excluded": ["db.test"], "resolved": {"a.test": resolved["a.test"]}})
+    assert "; resolved none; authorization none" in scope.summary(SUMMARY_BASE | {"resolved": {}})
+    assert "; resolved 'db.test'; authorization none" in scope.summary(SUMMARY_BASE | {"resolved": "db.test"})
+    assert ("resolved", resolved) in scope._printed(SUMMARY_BASE | {"resolved": resolved})
+
+
+def test_the_new_parts_sit_after_the_test_accounts_and_before_the_briefs():
+    # The order test's scope held none of the parts around the new ones.
+    loop = {"loop_turns_max": 10, "loop_calls_max": 20, "loop_tool_seconds_max": 30, "loop_requests_max": 40}
+    whole = SUMMARY_BASE | {field: value for field, (value, _part) in A_L4_SEVEN.items()} | {
+        "limits": A_L4_LIMITS | loop, "campaign": {"goal": {"kind": "rules_exhausted"}, "verify": False},
+        "environments": [{"target": "juice-shop.lab.test", "environment": "staging"}], "resolved": {"db.test": ["198.51.100.5"]},
+        "accounts": [{"id": "a1", "role": "user", "target": "juice-shop.lab.test", "credential_ref": "c1"}], "briefs": [BRIEF]}
+    shown = scope.summary(whole)
+    heads = ["; environments ", "; campaign ", "; test accounts ", "; excluded ", "; flagged decoys ", "; resolved ", "; ai endpoints ",
+             "; mcp servers ", "; objectives ", "; canary ", "; limits ", "; briefs ", "; authorization "]
+    at = [shown.index(head) for head in heads]
+    assert at == sorted(at), shown
 
 
 def test_the_signing_summary_shows_briefs_or_an_obtain_block_of_the_wrong_shape_whole():

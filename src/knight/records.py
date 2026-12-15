@@ -1894,7 +1894,7 @@ def chain(engagement: str) -> list[dict[str, Any]]:
     if text is None:
         raise RecordError(f"no audit chain for {engagement!r}")
     try:
-        return audit.verified_entries(text)
+        return audit.verified_entries(text, engagement)
     except audit.AuditError as exc:
         raise RecordError(f"audit chain for {engagement!r} is broken: {exc}") from exc
 

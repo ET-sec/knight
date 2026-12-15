@@ -12,9 +12,10 @@ knightd holds an engagement in memory (`Holds`) while a flag names it. `Control.
 every `knightd.POLL_SECONDS` after, reads the pause folder: each flag holds its engagement, and each flag's pause is
 recorded once, by its nonce, as one `sched` `{"op": "pause", "client", "reason", "nonce"}` entry through the commit
 service. A nonce this knightd already handled, or one the engagement's chain already holds, is not recorded again, so
-a flag written with knightd down is recorded when knightd next starts, and only then. A flag that cannot be read
-still holds its engagement; it is recorded by nobody, and continue clears it as any other. A flag taken away by hand
-lets nothing go: only continue releases a hold.
+a flag written with knightd down is recorded when knightd next starts, and only then. A pause whose entry could not
+be written, its chain not verifying or the commit service failing, is tried again at the next poll. A flag that
+cannot be read still holds its engagement; it is recorded by nobody, and continue clears it as any other. A flag taken
+away by hand lets nothing go: only continue releases a hold.
 
 `run/control.sock` is served by `Control`, on its own threads (`knightd-control`), with its own connection slots, so a
 client the intake is still reading never delays it. A request is read as the intake reads one (intake.py): the peer
@@ -28,26 +29,32 @@ first, then the frame, then the token, the verb and presence (`Tokens.check`). T
 - The lanes a decoy stopped (`LaneHolds`): the pump holds a lane when a batch reaches a decoy in it, before the
   sweep and the `lane_stopped` entry, in memory and in `$KNIGHT_HOME/lanestop/<engagement>.json` (`lane_path`),
   `{"lanes": {lane: why}}`, written as a pause flag is. A knightd reads an engagement's held lanes from that flag and
-  from its chain, each `lane_stopped` entry with no operator continue after it, at start for every engagement with
-  unfinished rows or a lane flag, and before any batch of it runs. Only continue reopens them. `knight status` names
-  each held lane with reason `decoy_stop`.
+  from its chain, each `lane_stopped` entry with no operator continue after it that names its lane (`chain_lanes`),
+  at start for every engagement with unfinished rows or a lane flag, and before any batch of it runs. Only continue
+  reopens them. `knight status` names each held lane with reason `decoy_stop`.
 - `continue`, for the operator present at the terminal: refused while the engagement is halted (a halt is lifted by
   `knight resume` alone) or while its chain does not verify (`knight audit repair` mends it). An engagement whose
   restart could not settle what the last knightd left (`chain_broken`, `reconcile_failed`, knightd.py) has that
   restart run again first, and the continue is refused with its reason while it still fails. When the chain's
   newest `sched` crash entry (a restart that settled calls the dead knightd had taken, knightd.py) has no later
-  signed continue naming it (`unanswered_crash`), the terminal is not enough: the continue is refused
+  signed continue that answers it (`unanswered_crash`), the terminal is not enough: the continue is refused
   `passkey_required`, the answer naming the entry (`crash_entry`, `{"seq", "hash"}`) and this knightd's `epoch`.
-  A continue with presence `signed` then carries `statement`, `signature`, an optional `passkey` assertion and the
-  absolute `scope` and `pub`. The scope verifies read only and names the engagement, the statement is
-  `continue_statement`'s canonical JSON naming that entry, this epoch and the scope's operator, the signature is the
-  signer pair's format 2 document signed as a continue and checks, both halves, with the public pair before anything
-  else, and `passkey.check_document` holds it to the scope's signer policy, as knight resume's
+  A signed continue answers a crash only when the statement and the signer pair's document its entry keeps verify
+  as a continue with the operator's public pair and name that crash's engagement, seq and hash; the pair is read
+  from the request's `pub` only once the request's `scope` verifies read only with it and names the engagement
+  (`operator_scope`, as the signed path holds them), each an absolute path as text, which a continue of either
+  presence may carry, and without both no continue answers a crash. An entry written before the entry kept them
+  answers none. A continue with presence `signed` then carries `statement`, `signature`, an optional `passkey`
+  assertion and the absolute `scope` and `pub`. The scope verifies read only and names the engagement, the statement
+  is `continue_statement`'s canonical JSON naming that entry, this epoch and the scope's operator, the signature is
+  the signer pair's format 2 document signed as a continue and checks, both halves, with the public pair before
+  anything else, and `passkey.check_document` holds it to the scope's signer policy, as knight resume's
   statement is held (`check_signed`); a scope with no approver takes the key file alone. Anything else is refused
   `signature_refused`, naming why. knightd writes no policy record and no counter for it; knight continue does.
   Otherwise the continue is recorded first, `sched` `{"op": "continue", "client", "presence"}`, a signed one with
-  `signer`, `signer_name` for a passkey, `crash_seq` and `signature_sha256`, and with `lanes`, the held lanes it
-  reopens joined by commas, when there are any, then the flag is cleared, the lanes reopened and the hold released,
+  `signer`, `signer_name` for a passkey, `crash_seq`, `signature_sha256`, the `statement` as it was signed and the
+  pair's `signature` document (no passkey assertion), and `lanes`, the held lanes it reopens joined by commas, the
+  empty string when it reopens none, then the flag is cleared, the lanes reopened and the hold released,
   so no call starts because of a continue the chain does not hold. An engagement with a held lane and no pause can
   be continued too. A pause that lands while the continue is being recorded keeps the engagement paused, and a lane
   held after the continue read the lanes stays held.
@@ -135,20 +142,86 @@ def continue_statement(engagement: str, operator: Any, crash_entry: dict[str, An
                        "crash_entry": crash_entry, "epoch": epoch, "time": time})
 
 
-def unanswered_crash(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _answers(entry: dict[str, Any], crash: dict[str, Any], named: dict[str, Any], pair: Any, place: int) -> bool:
+    """Whether the `sched` entry `entry` is a signed continue that answers `crash`, named `{"seq", "hash"}` in `named`:
+    its `crash_seq` is the crash's seq, and its statement verifies as a continue with the operator's `pair` and names
+    the crash's engagement, a continue after a crash and that crash, seq and hash, exactly."""
+    data = entry["data"]
+    if not (entry["seq"] > crash["seq"] and data.get("op") == "continue" and data.get("presence") == tokens.SIGNED
+            and type(data.get("crash_seq")) is int and data["crash_seq"] == crash["seq"]):
+        return False
+    if not audit.statement_signed("continue", entry, pair, place):
+        return False
+    try:
+        said = signer.loads(data["statement"])
+    except signer.SignerError:
+        return False
+    return (isinstance(said, dict) and said.get("engagement") == crash.get("engagement") and said.get("continue") == AFTER_CRASH
+            and _canonical(said.get("crash_entry")) == _canonical(named))
+
+
+def unanswered_crash(entries: list[dict[str, Any]], public_key: Path | None) -> dict[str, Any] | None:
     """The newest `sched` crash entry of a verified chain, as `{"seq", "hash"}`, unless a later `sched` continue
-    answered it: one with presence `signed` whose `crash_seq` is its seq. None when no crash waits for an answer."""
+    answered it (`_answers`): one with presence `signed` whose statement and the signer pair's document it keeps
+    verify with the operator's pair in `public_key` and name that crash. None when no crash waits for an answer.
+
+    Without the key (None, a file that cannot be read, or a chain whose signer_pair entry does not hold) nothing
+    answers a crash, as in audit.paused, and neither does a continue entry written before the entry kept its
+    statement, so the next continue after it needs a statement signed anew."""
     sched = [e for e in entries if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict)]
     crashes = [e for e in sched if e["data"].get("op") == CRASH]
     if not crashes:
         return None
     crash = crashes[-1]
-    for e in sched:
-        data = e["data"]
-        if (e["seq"] > crash["seq"] and data.get("op") == "continue" and data.get("presence") == tokens.SIGNED
-                and data.get("crash_seq") == crash["seq"]):
-            return None
-    return {"seq": crash["seq"], "hash": crash["hash"]}
+    named = {"seq": crash["seq"], "hash": crash["hash"]}
+    place = audit.place_for(entries, public_key)
+    if public_key is None or place is None:
+        return named
+    try:
+        pair = scope.public_pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, as in audit.paused: without the operator's pair no continue answers
+        return named
+    if any(_answers(e, crash, named, pair, place) for e in sched):
+        return None
+    return named
+
+
+def unkept_continue(entries: list[dict[str, Any]], crash: dict[str, Any]) -> int | None:
+    """The seq of the newest `sched` continue after the crash named `{"seq", "hash"}` in `crash` that says presence
+    `signed`, names that crash in `crash_seq` and holds no `statement`, as knightd wrote a signed continue before the
+    chain kept its statement; None when there is none. Such an entry answers nothing (`_answers`), and the
+    refusal that asks for a signed continue names it, so the operator reads why that crash still waits."""
+    seqs = [e["seq"] for e in entries
+            if e.get("kind") == commitsvc.SCHED and isinstance(e.get("data"), dict) and type(e.get("seq")) is int
+            and e["seq"] > crash["seq"] and e["data"].get("op") == "continue"
+            and e["data"].get("presence") == tokens.SIGNED and type(e["data"].get("crash_seq")) is int
+            and e["data"]["crash_seq"] == crash["seq"] and "statement" not in e["data"]]
+    return max(seqs) if seqs else None
+
+
+def operator_scope(request: dict[str, Any], engagement: str) -> tuple[dict[str, Any], Path]:
+    """The scope a continue names, verified read only with the public key it names, and that key's path: the request's
+    `scope` and `pub`, each the absolute path of its file as text, files knightd will read (`admission.files_problem`),
+    and a scope that verifies with the key and names `engagement`. Else ControlError naming why. The signed path
+    (`Control.check_signed`) and the crash reader (`Control.proceed`) hold the operator's pair through it alike, so a
+    public key that no signed scope of this engagement verifies with never answers a crash."""
+    named: list[Path] = []
+    for key in ("scope", "pub"):
+        value = request.get(key)
+        if not (isinstance(value, str) and value and PurePath(value).is_absolute()):
+            raise ControlError(f"{key} is the absolute path of the file, as a string")
+        named.append(Path(value))
+    scope_path, pub_path = named
+    problem = admission.files_problem(scope_path, pub_path, None)
+    if problem is not None:
+        raise ControlError(problem)
+    try:
+        verified = scope.verify(scope_path, pub_path, read_only=True)
+    except (scope.ScopeError, anchor.AnchorError, OSError, ValueError) as exc:
+        raise ControlError(f"the scope does not verify: {exc}") from None
+    if verified.get("engagement") != engagement:
+        raise ControlError(f"the scope is for {verified.get('engagement')!r}, not {engagement!r}")
+    return verified, pub_path
 
 
 def pause_folder() -> Path:
@@ -299,8 +372,13 @@ def write_lanes(engagement: str, lanes: dict[str, str]) -> None:
 
 def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
     """The lanes the chain holds stopped: each with a `lane_stopped` entry, or with a call or lookup outcome that
-    records a reached decoy, after the operator's last continue. The outcome is written before the batch is told, so
-    it holds the lane when neither the lane flag nor the lane_stopped entry was written."""
+    records a reached decoy, after the last operator continue that reopened it. The outcome is written before the
+    batch is told, so it holds the lane when neither the lane flag nor the lane_stopped entry was written.
+
+    An operator continue whose entry holds `lanes` reopens only the lanes it names, joined by commas as `proceed`
+    writes them, so the empty string `proceed` writes when it reopens none reopens none; a `lanes` that is not text
+    reopens none either. Only an entry with no `lanes` field, as a continue written before every continue named its
+    lanes was, reopens them all."""
     held: dict[str, str] = {}
     for e in entries:
         data = e.get("data")
@@ -312,7 +390,11 @@ def chain_lanes(entries: list[dict[str, Any]]) -> dict[str, str]:
         reached = kind == "lane_stopped" or (kind in ("call", osint.QUERY) and data.get("decoy") is True)
         if (kind == commitsvc.SCHED and data.get("op") == "continue" and isinstance(data.get("client"), dict)
                 and data["client"].get("kind") == "operator"):
-            held.clear()
+            if "lanes" not in data:
+                held.clear()
+            elif isinstance(data["lanes"], str):
+                for name in data["lanes"].split(","):
+                    held.pop(name, None)
         elif reached and isinstance(lane, str) and LANE.fullmatch(lane):
             target = data.get("target", data.get("subject"))
             held[lane] = (f"lane {lane} stopped: a decoy was reached ({target}); it stays held ({DECOY_STOP}) until "
@@ -525,9 +607,16 @@ class Control(intake.Intake):
             # A chain that does not verify, a byte in it that is not UTF-8 included, is chain_broken, as at restart.
             self._warn(f"the pause of {engagement} (nonce {nonce}) could not be recorded: its audit chain does not "
                        f"verify ({exc}); mend it with knight audit repair {engagement}")
+            self._unhandle(nonce)
         except (commitsvc.CommitError, queuestore.QueueError, OSError) as exc:
-            # The engagement stays held; the flag is recorded by the next knightd that can.
+            # The engagement stays held; the next poll tries the entry again.
             self._warn(f"the pause of {engagement} (nonce {nonce}) could not be recorded: {exc}")
+            self._unhandle(nonce)
+
+    def _unhandle(self, nonce: str) -> None:
+        """Take `nonce` out of the nonces handled, so the next poll tries its pause entry again."""
+        with self._flags:
+            self._handled.discard(nonce)
 
     # The requests.
 
@@ -656,8 +745,18 @@ class Control(intake.Intake):
         unsettled = self.settle(engagement)
         if unsettled is not None:
             return unsettled
+        # The operator's public key, used only once the signed scope the request names verifies with it and names this
+        # engagement, as check_signed holds them (`operator_scope`): without both no signed continue answers a crash,
+        # so a continue after an answered one names them. A pub alone is any pair's, and on a chain with no
+        # signer_pair entry nothing else would hold it to the operator.
+        key: Path | None
         try:
-            crash = unanswered_crash(audit.entries(engagement))
+            _, key = operator_scope(request, engagement)
+        except ControlError:
+            key = None
+        try:
+            chain = audit.entries(engagement)
+            crash = unanswered_crash(chain, key)
         except (audit.AuditError, ValueError) as exc:
             return refusal("chain_broken", f"the audit chain of {engagement} does not verify ({exc}); mend it with knight "
                            "audit repair, then continue", "continue")
@@ -665,26 +764,39 @@ class Control(intake.Intake):
         if request.get("presence") == tokens.SIGNED:
             if crash is None:
                 return refusal("signature_refused", f"engagement {engagement} has no crash a signed statement could "
-                               "answer; continue it at the terminal", "continue")
+                               f"answer; continue it at the terminal with knight continue {engagement} --scope <the "
+                               "engagement's signed scope> --pub <the operator's public key file>", "continue")
             try:
                 signer = self.check_signed(request, engagement, crash)
             except ControlError as exc:
                 return refusal("signature_refused", f"the signed continue of {engagement} is refused, so it stays "
                                f"paused: {exc}", "continue")
+            # The statement and the pair's document, as check_signed verified them, so the chain holds what answers the
+            # crash and a reader verifies it again. A passkey assertion is not kept.
             data.update({"presence": tokens.SIGNED, "signer": signer.get("kind"), "crash_seq": crash["seq"],
-                         "signature_sha256": signer.get("signature_sha256")})
+                         "signature_sha256": signer.get("signature_sha256"), "statement": request["statement"],
+                         "signature": request["signature"]})
             if isinstance(signer.get("name"), str):
                 data["signer_name"] = signer["name"]
         elif crash is not None:
+            # A signed continue of this crash written before the chain kept its statement answers nothing; the refusal
+            # says so in fixed words.
+            unkept = unkept_continue(chain, crash)
+            older = ("" if unkept is None else f"; the signed continue at audit chain entry {unkept} was written before "
+                     "Knight kept a signed continue's statement in the chain, so it answers nothing, and a new signed "
+                     "continue is needed")
             asked = refusal("passkey_required", f"the restart of {engagement} settled calls the last knightd had taken "
                             f"(sched crash entry {crash['seq']}), so continue needs a statement naming that entry and "
                             f"epoch {self.tokens.epoch}, signed with the operator's key, and with a passkey when the "
-                            "scope lists approvers, as knight resume signs one", "continue")
+                            f"scope lists approvers, as knight resume signs one: run knight continue {engagement} with "
+                            "--scope, --pub and --key. A crash a signed continue already answered counts as answered "
+                            "only for a continue that names the operator's signed scope and public key with --scope "
+                            f"and --pub{older}", "continue")
             asked.update({"crash_entry": crash, "epoch": self.tokens.epoch})
             return asked
-        if lanes:
-            # The lanes this continue reopens, by name; a sched field holds no list.
-            data["lanes"] = ",".join(sorted(lanes))
+        # The lanes this continue reopens, by name, and the empty string when it reopens none, so the chain's rebuild
+        # (`chain_lanes`) never reopens a lane the continue did not name; a sched field holds no list.
+        data["lanes"] = ",".join(sorted(lanes))
         try:
             self.commit.record(engagement, data)
         except (commitsvc.CommitError, audit.AuditError, queuestore.QueueError, OSError) as exc:
@@ -722,22 +834,7 @@ class Control(intake.Intake):
             raise ControlError(f"the statement takes {len(raw)} bytes, and one takes at most {STATEMENT_MAX}")
         if signature is None:
             raise ControlError("a signed continue carries the operator's signature document")
-        named: list[Path] = []
-        for key in ("scope", "pub"):
-            value = request.get(key)
-            if not (isinstance(value, str) and value and PurePath(value).is_absolute()):
-                raise ControlError(f"{key} is the absolute path of the file, as a string")
-            named.append(Path(value))
-        scope_path, pub_path = named
-        problem = admission.files_problem(scope_path, pub_path, None)
-        if problem is not None:
-            raise ControlError(problem)
-        try:
-            verified = scope.verify(scope_path, pub_path, read_only=True)
-        except (scope.ScopeError, anchor.AnchorError, OSError, ValueError) as exc:
-            raise ControlError(f"the scope does not verify: {exc}") from None
-        if verified.get("engagement") != engagement:
-            raise ControlError(f"the scope is for {verified.get('engagement')!r}, not {engagement!r}")
+        verified, pub_path = operator_scope(request, engagement)
         try:
             # signer.loads, as every signed statement is read. What refuses a name twice in one object here
             # is the canonical bytes check below: the canonical text of what was read holds each name once, so it is

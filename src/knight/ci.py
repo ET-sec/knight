@@ -781,17 +781,24 @@ def highest(model: report.Model) -> str | None:
     risk, so a verified finding of any other lane is refused (sarif.WEB_LANE); the document counts such a finding in a
     fail result at error of the rule sarif.OTHER_LANE_RULE, which knight ci reads no risk from. knight ci scores the
     scan, so a record left not judged when its secrets capped at read makes the scan incomplete, and knight ci refuses
-    to attest it rather than pass a job silently. knight ci asks before it writes the file, so a refusal leaves
-    none."""
+    to attest it rather than pass a job silently. A finding rejection that does not verify with the operator's
+    public key the model was built with moves nothing, so knight ci refuses that scan too rather than score a finding
+    a rejection names. knight ci asks before it writes the file, so a refusal leaves none."""
     seq = model.head["seq"]
     capped: list[str] = []
+    unverified: list[int] = []
     # The findings as the model's renderer read them: up to knight.report/5 with no ai finding (report.NO_AI).
-    verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI)
+    verified = [f for f in findings.collect(model.engagement, seq, capped=capped, ai=model.renderer not in report.NO_AI,
+                                            public_key=model.public_key, unverified=unverified)
                 if f["status"] == "verified"]
     if capped:
         # A web record whose secrets pass the cap when scrubbed at read is not judged (findings): its findings are
         # missing, so the scan is incomplete and knight ci refuses to attest it rather than pass a job silently.
         raise CiError(f"knight ci refuses an incomplete scan: {len(capped)} record(s) not judged (secrets capped); run knight findings to see which record")
+    if unverified:
+        past = "" if model.public_key is None else f"; {findings.unverified_past(model.engagement, model.public_key)}"
+        raise CiError(f"knight ci refuses a scan whose finding rejections do not verify with the operator's public key, at audit chain "
+                      f"entr{'y' if len(unverified) == 1 else 'ies'} {', '.join(map(str, unverified))}; run knight findings --pub to see each{past}")
     other = sorted({findings.lane_text(f.get("lane")) for f in verified if f.get("lane") != sarif.WEB_LANE})
     if other:
         raise CiError(f"knight ci reads a ZAP risk only from findings of lane {sarif.WEB_LANE!r}, and a verified finding is of lane {', '.join(other)}")
@@ -1014,7 +1021,7 @@ def _job(scope_path: Path, public_key: Path, sarif_path: Path, verified: dict[st
                 trouble.append(f"{unrecorded} finding verdict{'s' if unrecorded != 1 else ''} could not be recorded")
         if audit.halted(engagement):
             trouble.append(f"engagement {engagement} is halted")
-        model = report.build(engagement, verified, None, note)
+        model = report.build(engagement, verified, None, note, public_key=public_key)
         doc = sarif.document(model, verified)
         # highest refuses before the file is written, so a refused run leaves no SARIF file that looks like a result.
         top = highest(model)

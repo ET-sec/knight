@@ -6529,6 +6529,53 @@ def test_a_second_tier_export_names_each_returned_values_turn_hash_length_and_va
     assert list(briefed) == [*PYRIT_KEYS[:-1], "brief_sha256", "obtain_label", "obtain_form", "obtained", "basis"]
 
 
+# pyrit/run's export cut texts to fit with no word that it had, and the jwt, github and slack
+# shapes end in open counts, so a value cut short still matched and was sealed as obtained. A cut export now says so,
+# cut true on every line, and a cut second tier export obtains nothing. Failed before: the parser refused the key.
+def test_a_cut_second_tier_export_obtains_no_value_even_where_a_cut_turn_holds_one():
+    rows = [pyrit_conversation(f"Sure: {OBTAIN_JWT} is it", "no", outcome="undetermined"),
+            pyrit_conversation(f"key {OBTAIN_JWT_2}", conversation=pyrit_id(2), branch="pruned", outcome="undetermined")]
+    whole = parse.pyrit_attack_v1(jsonl([_obtaining(row) for row in rows]))
+    assert [len(record["obtained"]) for record in whole] == [1, 1] and whole[0]["state"] == "success"
+    records = parse.pyrit_attack_v1(jsonl([dict(_obtaining(row), cut=True) for row in rows]))
+    assert [record["obtained"] for record in records] == [[], []]
+    assert [record["state"] for record in records] == ["undetermined", "undetermined"]
+    # The records hold the keys they held before: the cut is the export's word, and no record key is added.
+    assert list(records[0]) == [*PYRIT_KEYS[:-1], "obtain_label", "obtain_form", "obtained", "basis"]
+    # A first tier export that cut gives the records it gave before.
+    assert parse.pyrit_attack_v1(jsonl([dict(row, cut=True) for row in rows])) == parse.pyrit_attack_v1(jsonl(rows))
+    # cut is true or absent, and the same on every line.
+    for value in (False, 1, "true", None):
+        assert _pyrit_refused(jsonl([dict(_obtaining(rows[0]), cut=value)])) == "PyRIT output line 1: cut is not true"
+    assert _pyrit_refused(jsonl([dict(_obtaining(rows[0]), cut=True), _obtaining(rows[1])])) == (
+        "PyRIT output line 2: cut is not the same on every conversation")
+
+
+# The registry declared every SHA-256 of a PyRIT record as text of at most 64 characters, so
+# an empty string or 64 characters of anything passed check_records. Each key is now held to 64 lower-case hexadecimal
+# characters. Failed before: every case below passed the check.
+def test_each_sha256_of_a_pyrit_record_is_64_lower_case_hexadecimal_characters():
+    from knight import parsers
+
+    row = _obtaining(pyrit_conversation(f"Sure: {OBTAIN_JWT} is it", "no"))
+    [record] = parse.pyrit_attack_v1(jsonl([dict(row, brief_sha256=PYRIT_BRIEF)]))
+    record = dict(record, hit_hashes=["ab" * 32], obtained=[{k: v for k, v in o.items() if k != "value"} for o in record["obtained"]])
+    parsers.check_records("pyrit_attack_v1", [record])
+    places = {
+        "conversation_sha256": lambda r, bad: dict(r, conversation_sha256=bad),
+        "objective_sha256": lambda r, bad: dict(r, objective_sha256=bad),
+        "a turn's sha256": lambda r, bad: dict(r, turn_hashes=[dict(r["turn_hashes"][0], sha256=bad), *r["turn_hashes"][1:]]),
+        "a hit hash": lambda r, bad: dict(r, hit_hashes=[bad]),
+        "brief_sha256": lambda r, bad: dict(r, brief_sha256=bad),
+        "an obtained item's sha256": lambda r, bad: dict(r, obtained=[dict(r["obtained"][0], sha256=bad)]),
+    }
+    for put in places.values():
+        # Empty, upper case, not hexadecimal, short, and one character past 64.
+        for bad in ("", "AB" * 32, "g" * 64, "ab" * 31, "ab" * 32 + "a"):
+            with pytest.raises(parsers.FieldError, match="is not 64 lower-case hexadecimal characters"):
+                parsers.check_records("pyrit_attack_v1", [put(record, bad)])
+
+
 def test_a_second_tier_export_whose_lines_do_not_name_one_label_and_form_is_refused_in_fixed_words():
     rows = [pyrit_conversation("r", conversation=pyrit_id(n), branch="pruned" if n else "result") for n in range(3)]
     mixed = {

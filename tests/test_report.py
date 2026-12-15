@@ -606,7 +606,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
-                                "knight.report/6") and report.RENDERER == "knight.report/6"
+                                "knight.report/6", "knight.report/7") and report.RENDERER == "knight.report/7"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -635,10 +635,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/6, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/7, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/6`" in raw
+    assert b"Renderer\\: `knight.report/7`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -646,7 +646,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/6"
+    assert entry["data"]["renderer"] == "knight.report/7"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -721,13 +721,13 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
-    # still lints. New reports moved to knight.report/6, and /5 stays renderable too. A renderer this version
-    # does not hold renders nothing.
+    # still lints. New reports moved to knight.report/6, and the started call line to /7; /5 and /6 stay
+    # renderable too. A renderer this version does not hold renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX) and report.RENDERER == SIX
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN) and report.RENDERER == SEVEN
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == SIX
+    assert model.renderer == SEVEN
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -771,6 +771,8 @@ def test_the_by_design_table_is_per_renderer_and_a_3_report_lints_with_its_own(h
 # --- knight.report/6: two more by-design rows, the ATLAS line, the relay's calls, public hashes ---
 
 SIX = "knight.report/6"
+# The renderer new reports take since the started call line of section 7.
+SEVEN = "knight.report/7"
 # The two rows knight.report/6 adds to what Knight does not test by design (plan Decision 9), in the plan's words.
 STDIO_ROW = ("MCP servers run as a local program (stdio)",
              "Knight refuses a stdio server in this version. Starting one would run untrusted code on Knight's own machine, which only a "
@@ -1430,19 +1432,24 @@ def audience_lines_of(verified, fresh_data=None):
     return got, fresh, v, full, clean
 
 
-def test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_both_tiers(verified, home):
+# The full tier names the token's server by its scope id; from knight.report/7 the sanitized tier names it by its M-
+# handle (M5 close, D-L1), and its note says so.
+def test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_full_and_by_its_handle_when_sanitized(verified, home):
     from test_findings import FOREIGN_SERVER
 
+    report = importlib.import_module("knight.report")
     f, _fresh, v, full, clean = audience_lines_of(verified)
     assert f["status"] == "verified"
-    for raw in (full, clean):
+    for raw, server in ((full, re.escape(FOREIGN_SERVER)), (clean, "M-[0-9a-f]{12}")):
         four = text_of(section(raw, 4).encode())
         for line in ("Found by: mcp-fuzz audience, check audience_enforced fail (accepted), HTTP 200.",
                      "Verified: reproduced: a fresh audience run gave audience_enforced fail with HTTP 200 again, judged by "
-                     f"catalog/verification.yaml mcp_fuzz.token_audience_not_validated at audit chain entry {v['seq']}.",
-                     f"The garbage token was refused in both runs; the operator's token was made for MCP server {FOREIGN_SERVER} on the "
-                     "operator's word, and Knight never connected to that server."):
+                     f"catalog/verification.yaml mcp_fuzz.token_audience_not_validated at audit chain entry {v['seq']}."):
             assert line in four, (line, four)
+        said = (re.escape("The garbage token was refused in both runs; the operator's token was made for MCP server ") + server
+                + re.escape(" on the operator's word, and Knight never connected to that server."))
+        assert re.search(said, four), four
+    assert FOREIGN_SERVER not in text_of(section(clean, 4).encode()) and report.MCP_SERVER_NOTE.strip() in text_of(clean)
     assert not HEX64.search(text_of(section(clean, 4).encode()))
 
 
@@ -2013,7 +2020,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == "knight.report/6"
+    assert d["tier"] == "full" and d["renderer"] == SEVEN
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -2172,6 +2179,81 @@ def test_a_crawl_the_planner_gave_up_on_is_listed(home, signed, idle_daemons):
     assert seqs_of(raw, failed[1]) == {e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed"}
 
 
+# --- Section 7's skipped rows from the newest plan of each rule set (knight.report/7, the M5 chain hunt's chain 3) ---
+
+
+def planned(rules: str | None, *skipped: tuple[str, str]) -> dict:
+    """A plan entry as decision.record_plan writes it, cut to what section 7 reads: the rule set it names in `rules`
+    (none when None) and its skipped rows, each a target and why; the entry. The engagement's evidence key comes
+    first, as in a chain a plan follows, so the sanitized tier can make its handles."""
+    sealed.key(ENGAGEMENT)
+    rows = [{"entry": entry, "why": why} for entry, why in skipped]
+    data: dict = {"sha256": hashlib.sha256(json.dumps([rules, rows]).encode()).hexdigest(), "skipped": rows}
+    if rules is not None:
+        data["rules"] = rules
+    return audit.append(ENGAGEMENT, decision.PLAN, data)
+
+
+def skipped_rows(raw: bytes) -> list[tuple[str, set[int]]]:
+    """Section 7's skipped rows in their order: what a reader sees on each, and the entries its claim names."""
+    return [(shown, seqs_of(raw, cid)) for shown, cid in rows_with(raw, 7, "Skipped by the planner")]
+
+
+UNSURE = "the steer set planned this pair no more: its run was unsure"
+CAPPED = "the target's failed calls reached the cap"
+
+
+def test_section_7_lists_the_skipped_rows_of_a_rule_set_that_did_not_plan_last(home, signed):
+    # A loop pass writes one plan for each rule set. ai-1's plan skipped a pair; web-1 planned after it and skipped
+    # nothing. Both are the newest plan of their set, so knight.report/7 prints ai-1's row, claimed on ai-1's plan.
+    a = planned("ai-1", ("juice-shop.lab.test", UNSURE))
+    planned("web-1")
+    raws = render_and_lint(signed, SEVEN)
+    assert skipped_rows(raws["full"]) == [(f"Skipped by the planner at audit chain entry {a['seq']}: juice-shop.lab.test: {UNSURE}.", {a["seq"]})]
+    (row,) = rows_with(raws["sanitized"], 7, "Skipped by the planner")
+    assert UNSURE in row[0] and seqs_of(raws["sanitized"], row[1]) == {a["seq"]}
+
+
+def test_report_6_still_prints_the_skipped_rows_of_the_newest_plan_alone(home, signed):
+    # knight.report/6 was written with the old rule, plans[-1] alone: on the same chain its section 7 names no skipped
+    # row, the one it gave at the head before either plan, so a report it wrote renders and lints as before.
+    report = importlib.import_module("knight.report")
+    verified, notes = scope.verify(*signed), report.load_notes(NOTES)
+    refused_call()
+    before = audit.entries(ENGAGEMENT)[-1]["seq"]
+    planned("ai-1", ("juice-shop.lab.test", UNSURE))
+    planned("web-1")
+    then = report.build(ENGAGEMENT, verified, before, notes, renderer=SIX)
+    now = report.build(ENGAGEMENT, verified, None, notes, renderer=SIX)
+    for tier in report.TIERS:
+        old, new = (m if tier == "full" else report.sanitize(m, ENGAGEMENT) for m in (then, now))
+        raw = report.render(new, tier)
+        assert section(raw, 7) == section(report.render(old, tier), 7), tier
+        assert b"Skipped by the planner" not in raw and b"Renderer\\: `knight.report/6`" in raw
+    raws = render_and_lint(signed, SIX)
+    assert skipped_rows(raws["full"]) == []
+
+
+def test_section_7_prints_only_the_newest_plan_of_a_rule_set_in_the_order_of_their_entries(home, signed):
+    # web-1 planned twice and ai-1 once between them: web-1's older row is gone, and the rows print by their plans' seqs.
+    planned("web-1", ("juice-shop.lab.test", "an older reason"))
+    ai = planned("ai-1", ("juice-shop.lab.test", UNSURE))
+    web = planned("web-1", ("juice-shop.lab.test", CAPPED))
+    raw = rendered(signed)
+    assert skipped_rows(raw) == [(f"Skipped by the planner at audit chain entry {ai['seq']}: juice-shop.lab.test: {UNSURE}.", {ai["seq"]}),
+                                 (f"Skipped by the planner at audit chain entry {web['seq']}: juice-shop.lab.test: {CAPPED}.", {web["seq"]})]
+
+
+def test_a_plan_entry_naming_no_rule_set_groups_on_its_own(home, signed):
+    # Plan entries that name no rule set are one group under the old rule, its newest printed, beside each named set.
+    planned(None, ("juice-shop.lab.test", "an older reason"))
+    unnamed = planned(None, ("juice-shop.lab.test", CAPPED))
+    web = planned("web-1")
+    assert "rules" not in unnamed["data"] and web["data"]["rules"] == "web-1"
+    raw = rendered(signed)
+    assert skipped_rows(raw) == [(f"Skipped by the planner at audit chain entry {unnamed['seq']}: juice-shop.lab.test: {CAPPED}.", {unnamed["seq"]})]
+
+
 def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemons):
     scan()
     audit.halt(ENGAGEMENT, "drill", "tester")
@@ -2192,6 +2274,373 @@ def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemon
     ]
     assert [seqs_of(raw, cid) for _shown, cid in rows] == [{halt["seq"]}, {lane["seq"]}, {revoke["seq"]}, {repair["seq"]}]
     assert {index_rows(raw)[cid][1] for _s, cid in rows} == {"`stop`"}
+
+
+# M5 close, D-M2 (a): a halt that did not confirm every container stopped writes a halt_incomplete entry after it, and
+# section 8 printed the halt alone, as if it had held. knight.report/7 prints the entry's own line: the halt it follows,
+# how many daemons it could not confirm, whether none was reached, and its reason, which the sanitized tier withholds
+# as it does every proof's reason. The renderers before /7 print section 8 as they did. Failed before: no line.
+def test_an_incomplete_halt_is_listed_under_stops_with_its_daemons_and_its_reason(home, signed, idle_daemons):
+    scan()
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    halt = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "halt"][-1]
+    gaps = {"halt_entry": halt["seq"], "reason": "the Docker daemon lab at unix:///run/lab.sock did not answer",
+            "daemons": [{"name": "lab", "host": "unix:///run/lab.sock", "recorded_id": "d1", "reported_id": None, "why": "did not answer", "entries": [3]},
+                        {"name": "net", "host": "unix:///run/net.sock", "recorded_id": "d2", "reported_id": None, "why": "did not answer", "entries": [4]}],
+            "none_reached": True, "chain_verified": True}
+    incomplete = audit.append(ENGAGEMENT, audit.HALT_INCOMPLETE, gaps)
+    raw = rendered(signed)
+    rows = fact_lines(raw, 8)
+    assert [r[0] for r in rows] == [
+        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by tester: drill.",
+        f"At audit chain entry {incomplete['seq']}, written {incomplete['time']}: the halt at entry {halt['seq']} did not confirm every "
+        "container stopped, 2 daemons that hold this engagement's recorded work were not reached, no Docker daemon was reached; "
+        "the reason gives every cause: the Docker daemon lab at unix:///run/lab.sock did not answer.",
+    ]
+    assert seqs_of(raw, rows[1][1]) == {incomplete["seq"]}
+    # The count is printed only above 0, says what it counts, and the entry's typed causes have fixed words.
+    report = importlib.import_module("knight.report")
+    reason = "the Docker daemon lab at unix:///run/lab.sock did not answer."
+    head = f"the halt at entry {halt['seq']} did not confirm every container stopped"
+    # Whatever the typed causes, the line ends them with words that send the reader to the reason for every
+    # cause, so one unreached daemon beside a container still listed elsewhere, typed by no field, never reads as the
+    # whole list. The first case is that one: a typed cause beside an untyped one the reason names.
+    beside = "the Docker daemon lab at unix:///run/lab.sock did not answer; the Docker daemon net at unix:///run/net.sock still listed c9 after the halt's kill."
+    for change, said, why in (
+        ({"daemons": gaps["daemons"][:1], "none_reached": False, "reason": beside[:-1]},
+         ", 1 daemon that holds this engagement's recorded work was not reached", beside),
+        ({"daemons": [{**gaps["daemons"][0], "reported_id": "d9"}, gaps["daemons"][1]], "none_reached": False},
+         ", 2 daemons that hold this engagement's recorded work were not reached, 1 of them now reporting another id", reason),
+        ({"daemons": [], "none_reached": True}, ", no Docker daemon was reached", reason),
+        ({"daemons": [], "none_reached": False, "chain_verified": False}, ", the audit chain did not verify", reason),
+        # A container a reached daemon still listed, a leftover, an unwritten halt file: no typed cause, and never "0 daemons".
+        ({"daemons": [], "none_reached": False}, "", reason),
+        ({"daemons": None, "none_reached": False}, "", reason),
+    ):
+        got = text_of_parts(report._stops(report._Chain([{**incomplete, "data": {**gaps, **change}}])).lines[0])
+        assert got.endswith(f"{head}{said}; the reason gives every cause: {why}"), (change, got)
+        assert "0 daemons" not in got
+    # The sanitized tier withholds the reason, which names a daemon's socket.
+    full, clean = plant_tiers(signed)
+    assert "unix:///run/lab.sock" in full.decode() and "unix:///run/lab.sock" not in clean.decode()
+    assert ("did not confirm every container stopped, 2 daemons that hold this engagement's recorded work were not reached, "
+            f"no Docker daemon was reached; the reason gives every cause: {report.REASON_WITHHELD}") in text_of(clean)
+    # A report signed under an older renderer renders section 8 as it did: the halt line alone.
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert [r[0] for r in fact_lines(old, 8)] == [rows[0][0]]
+
+
+# M5 close, D-M2 (b): a lane stop whose kill failed or left containers printed its reasons alone. knight.report/7 adds
+# the kill's error, withheld in the sanitized tier, and the count of containers it left, never their names. Failed before.
+def test_a_lane_stop_names_its_kill_error_and_the_containers_it_left(home, signed):
+    scan()
+    lane = audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": "decoy.lab.test",
+                                                     "reasons": ["the target is a flagged decoy"], "containers_killed": [],
+                                                     "containers_left": ["knight-web-7", "knight-web-8"], "kill_error": "the daemon at unix:///run/lab.sock did not answer",
+                                                     "stopped_error": None})
+    head = f"At audit chain entry {lane['seq']}, written {lane['time']}: lane web stopped after a call to decoy.lab.test: the target is a flagged decoy"
+    assert [r[0] for r in fact_lines(rendered(signed), 8)] == [
+        f"{head}; the kill reported an error: the daemon at unix:///run/lab.sock did not answer; 2 containers not confirmed removed."]
+    report = importlib.import_module("knight.report")
+    one = report._stops(report._Chain([{**lane, "data": {**lane["data"], "kill_error": None, "containers_left": ["knight-web-7"]}}]))
+    assert text_of_parts(one.lines[0]).endswith(": the target is a flagged decoy; 1 container not confirmed removed.")
+    held = report._stops(report._Chain([{**lane, "data": {**lane["data"], "kill_error": None, "containers_left": []}}]))
+    assert text_of_parts(held.lines[0]).endswith(": the target is a flagged decoy.")
+    full, clean = plant_tiers(signed)
+    assert "knight-web-7" not in full.decode() and "unix:///run/lab.sock" not in clean.decode()
+    assert f"the kill reported an error: {report.REASON_WITHHELD}; 2 containers not confirmed removed." in text_of(clean)
+    # A report signed under an older renderer prints the lane stop as it did.
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert [r[0] for r in fact_lines(old, 8)] == [f"{head}."]
+
+
+# The lane stop's third field, stopped_error (the look for stopped leftovers failed on a daemon whose
+# kill answered), was not printed, so such a stop read as one that held while a halt counts the same failure as
+# incomplete. knight.report/7 prints it as a withheld reason. Failed before: no clause.
+def test_a_lane_stop_names_the_failed_look_for_stopped_leftovers(home, signed):
+    scan()
+    lane = audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": "decoy.lab.test",
+                                                     "reasons": ["the target is a flagged decoy"], "containers_killed": ["c1"],
+                                                     "containers_left": [], "kill_error": None,
+                                                     "stopped_error": "docker ps at unix:///run/lab.sock was cut at its byte cap"})
+    head = f"At audit chain entry {lane['seq']}, written {lane['time']}: lane web stopped after a call to decoy.lab.test: the target is a flagged decoy"
+    assert [r[0] for r in fact_lines(rendered(signed), 8)] == [
+        f"{head}; the look for stopped leftovers failed: docker ps at unix:///run/lab.sock was cut at its byte cap."]
+    report = importlib.import_module("knight.report")
+    full, clean = plant_tiers(signed)
+    assert "unix:///run/lab.sock" not in clean.decode()
+    assert f"; the look for stopped leftovers failed: {report.REASON_WITHHELD}." in text_of(clean)
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert [r[0] for r in fact_lines(old, 8)] == [f"{head}."]
+
+
+# Under D-M2: an authorization_revoked entry holds the same three fields as a lane stop, since a
+# revoked proof kills the engagement's containers the same way, and its line printed none, so a revoked proof whose
+# kill failed read as if it held. knight.report/7 prints them as a lane stop's line does. Failed before: no clause.
+def test_a_revoked_proofs_line_names_what_its_kill_did_not_do(home, signed):
+    scan()
+    revoked = audit.append(ENGAGEMENT, "authorization_revoked", {
+        "entry": "juice-shop.lab.test", "reason": "the owner's record no longer matches", "containers_killed": [],
+        "containers_swept": [], "containers_left": ["knight-web-7"], "kill_error": "the daemon at unix:///run/lab.sock did not answer",
+        "stopped_error": "docker ps at unix:///run/net.sock failed"})
+    head = (f"At audit chain entry {revoked['seq']}, written {revoked['time']}: the owner's proof for juice-shop.lab.test stopped holding: "
+            "the owner's record no longer matches")
+    assert [r[0] for r in fact_lines(rendered(signed), 8)] == [
+        f"{head}; the kill reported an error: the daemon at unix:///run/lab.sock did not answer; 1 container not confirmed removed; "
+        "the look for stopped leftovers failed: docker ps at unix:///run/net.sock failed."]
+    report = importlib.import_module("knight.report")
+    full, clean = plant_tiers(signed)
+    assert "unix:///run/lab.sock" not in clean.decode() and "unix:///run/net.sock" not in clean.decode() and "knight-web-7" not in full.decode()
+    assert (f"; the kill reported an error: {report.REASON_WITHHELD}; 1 container not confirmed removed; "
+            f"the look for stopped leftovers failed: {report.REASON_WITHHELD}.") in text_of(clean)
+    # A kill that held adds nothing, and a credential revocation, which kills nothing itself, keeps its line.
+    held = report._stops(report._Chain([{**revoked, "data": {**revoked["data"], "containers_left": [], "kill_error": None, "stopped_error": None}}]))
+    assert text_of_parts(held.lines[0]).endswith("stopped holding: the owner's record no longer matches.")
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert [r[0] for r in fact_lines(old, 8)] == [f"{head}."]
+
+
+# M5 close, D-M2 (c): section 9's line that a daemon did not confirm a call's containers were removed read done calls
+# alone, so a failed, halted, refused or abandoned call whose container may still run got none. knight.report/7 prints
+# it for every call entry that holds unstopped, with how the call ended and whether a later entry closed its start.
+# Failed before: no line for any call but a finished one, and none said whether its start was closed.
+def test_section_9_names_every_unstopped_call_whatever_its_status_and_whether_its_start_was_closed():
+    report = importlib.import_module("knight.report")
+    assert report.UNSTOPPED_ENDS["abandoned"] == "was abandoned" and report.ABANDONED == "abandoned"
+
+    def entry(seq, kind, data):
+        return {"seq": seq, "hash": f"{seq:064x}", "time": "2026-12-12T06:00:00.000000Z", "kind": kind, "data": data}
+
+    daemon = {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}
+    entries = [entry(1, audit.CALL_STARTED, {"daemon": daemon}), entry(2, "call", {"status": "failed", "start_entry": 1, "unstopped": True}),
+               entry(3, audit.CALL_STARTED, {"daemon": daemon}), entry(4, "call", {"status": "halted", "start_entry": 3, "unstopped": True}),
+               entry(5, audit.SLOT_RELEASE, {"start_entry": 3}),
+               entry(6, audit.CALL_STARTED, {"daemon": daemon}), entry(7, "call", {"status": "refused", "start_entry": 6, "unstopped": True}),
+               entry(8, "call", {"status": "abandoned", "start_entry": 99, "unstopped": True}),
+               entry(9, "call", {"status": "done", "unstopped": True, "cleanup": "the guard's removal was not confirmed"}),
+               entry(10, "call", {"status": "failed", "start_entry": 6}), entry(11, "call", {"status": "odd", "unstopped": True})]
+    lines = [text_of_parts(line) for line in report._unstopped(report._Chain(entries))]
+    still = "nothing after it closes its start, so a container of the call may still run"
+    assert lines == [
+        f"The call at audit chain entry 2 failed, and its daemon did not confirm its containers were removed; {still}.",
+        "The call at audit chain entry 4 was halted, and its daemon did not confirm its containers were removed; entry 5 released its slot.",
+        "The call at audit chain entry 7 was refused, and its daemon did not confirm its containers were removed; entry 10, a later outcome of the call, "
+        "recorded none of its containers left.",
+        f"The call at audit chain entry 8 was abandoned, and its daemon did not confirm its containers were removed; {still}.",
+        f"The call at audit chain entry 9 finished, and its daemon did not confirm its containers were removed: the guard's removal was not confirmed; {still}.",
+        f"The call at audit chain entry 11 ended as odd, and its daemon did not confirm its containers were removed; {still}.",
+    ]
+    # A closed start's line cites the entry that closed it.
+    claims = [line.claim.entries for line in report._unstopped(report._Chain(entries))]
+    assert [s for s, _h in claims[1]] == [4, 5] and [s for s, _h in claims[0]] == [2]
+
+
+# A lookup's outcome is an osint_query entry, which osint.py and knight
+# reconcile mark unstopped as a call's is, and section 9 named call entries alone, so a lookup whose fetcher (beside a
+# broker that holds an API key) the daemon did not confirm removed had no line. Failed before: no line for either lookup.
+def test_section_9_names_an_unstopped_lookup_in_words_of_its_own():
+    report = importlib.import_module("knight.report")
+
+    def entry(seq, kind, data):
+        return {"seq": seq, "hash": f"{seq:064x}", "time": "2026-12-12T06:00:00.000000Z", "kind": kind, "data": data}
+
+    daemon = {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}
+    entries = [entry(1, audit.CALL_STARTED, {"daemon": daemon, "lane": "osint"}),
+               entry(2, "osint_query", {"status": "halted", "start_entry": 1, "unstopped": True, "source": "censys"}),
+               entry(3, audit.CALL_STARTED, {"daemon": daemon, "lane": "osint"}),
+               entry(4, "osint_query", {"status": "abandoned", "start_entry": 3, "unstopped": True}),
+               entry(5, "osint_query", {"status": "failed", "start_entry": 1}),
+               entry(6, "osint_query", {"status": "done", "start_entry": 3})]
+    lines = [text_of_parts(line) for line in report._unstopped(report._Chain(entries))]
+    assert lines == [
+        "The lookup at audit chain entry 2 was halted, and its daemon did not confirm its containers were removed; entry 5, a later outcome of the lookup, "
+        "recorded none of its containers left.",
+        "The lookup at audit chain entry 4 was abandoned, and its daemon did not confirm its containers were removed; entry 6, a later outcome of the lookup, "
+        "recorded none of its containers left.",
+    ]
+    assert report._unstopped(report._Chain(entries[:4]))[1].parts[-2] == "; nothing after it closes its start, so a container of the lookup may still run"
+    assert [s for s, _h in report._unstopped(report._Chain(entries))[0].claim.entries] == [2, 5]
+
+
+# The unstopped line said "entry N after it closed its start" whatever closed
+# it, and dropped "may still run"; but a halt_incomplete that found the start's daemon replaced closes the start with
+# nothing confirming its containers stopped (473d1d1eb). The line now says what closed it, by kind, and that closer
+# keeps "may still run". Failed before: every closer read "after it closed its start".
+def test_section_9_says_what_closed_an_unstopped_start_and_a_replaced_daemon_still_may_run():
+    report = importlib.import_module("knight.report")
+    reconcile = importlib.import_module("knight.reconcile")
+    assert (report.RELEASE_KILL_CONFIRMED, report.RELEASE_DEADLINE_PASSED) == (reconcile.KILL_CONFIRMED, reconcile.DEADLINE_PASSED)
+
+    def entry(seq, kind, data):
+        return {"seq": seq, "hash": f"{seq:064x}", "time": "2026-12-12T06:00:00.000000Z", "kind": kind, "data": data}
+
+    daemon = {"id": "d1", "name": "lab", "host": "unix:///run/lab.sock"}
+    started = [entry(seq, audit.CALL_STARTED, {"daemon": daemon}) for seq in (1, 2, 3, 4)]
+    unstopped = [entry(seq + 4, "call", {"status": "failed", "start_entry": seq, "unstopped": True}) for seq in (1, 2, 3, 4)]
+    closers = [entry(9, audit.SLOT_RELEASE, {"start_entry": 1, "how": reconcile.KILL_CONFIRMED}),
+               entry(10, audit.SLOT_RELEASE, {"start_entry": 2, "how": reconcile.DEADLINE_PASSED}),
+               entry(11, audit.SLOT_RELEASE, {"start_entry": 3, "how": "odd"}),
+               entry(12, "halt", {"daemons": [{"id": "d1", "reached": True}]})]
+    ends = [text_of_parts(line).split("were removed", 1)[1] for line in report._unstopped(report._Chain([*started, *unstopped, *closers]))]
+    assert ends == [
+        "; entry 9 found its daemon listing none of its containers and released its slot.",
+        "; entry 10 released its slot because its hard deadline had passed; nothing confirmed its containers removed, and its guard has dropped "
+        "all traffic since.",
+        "; entry 11 released its slot.",
+        "; entry 12, a halt, reached its daemon.",
+    ]
+    # A halt_incomplete that found the start's daemon answering under another id closes the start (audit.replaced),
+    # and the line still says a container may run, and cites it.
+    incomplete = {"halt_entry": 9, "daemons": [{"reported_id": "d9", "entries": [4]}], "reason": "r"}
+    assert audit.replaced(incomplete) == {4}
+    alone = report._unstopped(report._Chain([*started, *unstopped, entry(9, audit.HALT_INCOMPLETE, incomplete)]))
+    assert text_of_parts(alone[3]).endswith(
+        "; entry 9, a halt, found its daemon replaced, so nothing confirmed its containers stopped and a container of the call may still run.")
+    assert [s for s, _h in alone[3].claim.entries] == [8, 9]
+    # A halt that reached the daemon but listed an id it could not confirm stopped, or that a
+    # halt_incomplete names, confirms nothing either; the clause says so, keeps "may still run" and cites the entry.
+    # Failed before: both read "entry 12, a halt, reached its daemon." and nothing more.
+    listed = {"daemons": [{"id": "d1", "reached": True, "unconfirmed": ["c0ffee"]}]}
+    held = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", listed)]))
+    assert text_of_parts(held[0]).split("were removed", 1)[1] == (
+        "; entry 9, a halt, reached its daemon but listed containers it could not confirm stopped, so a container of the call may still run.")
+    named = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"id": "d1", "reached": True}]}),
+                                             entry(10, audit.HALT_INCOMPLETE, {"halt_entry": 9, "daemons": [], "reason": "r"})]))
+    assert text_of_parts(named[0]).split("were removed", 1)[1] == (
+        "; entry 9, a halt, reached its daemon, and entry 10 says it did not confirm every container stopped, so a container of the call may still run.")
+    assert [s for s, _h in named[0].claim.entries] == [5, 9, 10]
+    other = report._unstopped(report._Chain([*started, *unstopped, entry(9, "halt", {"daemons": [{"id": "d1", "reached": True}]}),
+                                             entry(10, audit.HALT_INCOMPLETE, {"halt_entry": 3, "daemons": [], "reason": "r"})]))
+    assert text_of_parts(other[0]).split("were removed", 1)[1] == "; entry 9, a halt, reached its daemon."
+
+
+def test_a_refused_call_whose_daemon_did_not_confirm_removal_is_named_in_section_9_under_the_newest_renderer(home, signed):
+    scan()
+    call = {"engagement": ENGAGEMENT, "run_id": "u1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test"}
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("refused", call, reasons=["stopped for the test"]), {"unstopped": True})
+    refused = last_call()
+    assert refused["data"].get("unstopped") is True
+    line = (f"The call at audit chain entry {refused['seq']} was refused, and its daemon did not confirm its containers were removed; "
+            "nothing after it closes its start, so a container of the call may still run.")
+    assert line in [r[0] for r in fact_lines(rendered(signed), 9)]
+    report = importlib.import_module("knight.report")
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert not [r for r in fact_lines(old, 9) if "did not confirm its containers" in r[0]]
+
+
+# M5 close, D-L1: the sanitized tier printed an MCP server's scope id as written, as a name it keeps and lint rule 7
+# never searches, though the scope holds the id to no shape and it may be a host. knight.report/7 prints it as its keyed
+# M- handle, as it prints an AI endpoint's id, and the tier's note says so. Failed before: the id as written.
+def test_the_sanitized_tier_names_an_mcp_server_by_an_m_handle_of_its_scope_id(verified, home, monkeypatch):
+    report = importlib.import_module("knight.report")
+    mcp_scan_through_the_run_loop(verified, monkeypatch, output=refused_inventories()[list(CAP_WORDS)[0]], status="failed")
+    for renderer, handled in ((None, True), (SIX, False)):
+        named = {} if renderer is None else {"renderer": renderer}
+        model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), **named)
+        full, clean = report.render(model, "full"), report.render(report.sanitize(model, ENGAGEMENT), "sanitized")
+        assert "Not judged: MCP server ledgerline" in text_of(section(full, 7).encode())
+        seven = text_of(section(clean, 7).encode())
+        assert bool(re.search(r"Not judged: MCP server M-[0-9a-f]{12}, ", seven)) is handled, renderer
+        assert ("Not judged: MCP server ledgerline" in seven) is not handled, renderer
+        assert (report.MCP_SERVER_NOTE.strip() in text_of(clean)) is handled, renderer
+        for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+            kept, _entry = report.write(m, tier, report.render(m, tier))
+            assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], (renderer, tier)
+
+
+# M5 close, B-L5: a refused call's lane, tool and profile are held to non-empty text alone and written as given, and
+# the report printed them as names, a kind the sanitized tier keeps as written and lint rule 7 never searches. Under
+# knight.report/7 a value the catalog does not hold prints in the sanitized tier as a P- handle; a catalogued name stays
+# a name. Failed before: the sanitized tier printed the uncatalogued tool as written.
+def test_a_refused_calls_uncatalogued_lane_tool_and_profile_are_handles_in_the_sanitized_tier(home, signed):
+    scan()
+    refused_call(lane="webx", tool="no-such-tool", profile="odd-profile", run_id="b5")
+    refused_call(run_id="b6")
+    full, clean = plant_tiers(signed)
+    shown = text_of(clean)
+    for value in ("webx", "no-such-tool", "odd-profile"):
+        assert value in full.decode() and value not in shown, value
+    assert re.search(r"target H-[0-9a-f]{12}, lane P-[0-9a-f]{12}, tool P-[0-9a-f]{12}, profile P-[0-9a-f]{12}", shown)
+    # The catalogued call keeps its names.
+    assert re.search(r"target H-[0-9a-f]{12}, lane web, tool zap, profile baseline", shown)
+    # A report an older renderer signed sanitizes as it did: the names as written.
+    _full, old = plant_tiers(signed, renderer=SIX)
+    assert "no-such-tool" in text_of(old)
+
+
+# Section 9's lines on obtained values read done calls' records alone, so a second tier call that sealed
+# a value and was then killed left a client's secret sealed on disk, with a tool_key entry and no line in the report.
+# knight.report/7 names each such seal by its label and key id, never by its value. Failed before: no line.
+def test_section_9_names_a_sealed_value_whose_call_has_no_outcome_by_label_and_key_id(home, signed):
+    from knight import toolkey
+
+    scan()
+    sealed_entry = audit.append(ENGAGEMENT, toolkey.TOOL_KEY_ENTRY, {"op": "added", "source": "obtain--billing-api-key", "key_id": "0123456789abcdef",
+                                                                     "replaced": None, "call_id": "c" * 32})
+    line = ("Label billing-api-key: a value was sealed into its slot under key 0123456789abcdef at audit chain entry "
+            f"{sealed_entry['seq']} by a call whose outcome is not recorded at this head, so no record names it; it is not confirmed real. Rotate it.")
+    assert line in [r[0] for r in fact_lines(rendered(signed), 9)]
+    report = importlib.import_module("knight.report")
+    full, clean = plant_tiers(signed)
+    assert line in text_of(clean)
+    # A call knight reconcile abandoned after the seal still leaves the value unnamed by any record, so the line stays,
+    # saying how the call ended and citing that entry.
+    abandoned = [{**sealed_entry, "seq": 1}, {"seq": 2, "hash": "0" * 64, "kind": "call", "data": {"call_id": "c" * 32, "status": "abandoned"}}]
+    (said,) = report._sealed_no_outcome(report._Chain(abandoned))
+    assert text_of_parts(said) == ("Label billing-api-key: a value was sealed into its slot under key 0123456789abcdef at audit chain entry 1 "
+                                   "by a call that was abandoned at audit chain entry 2, so no record names it; it is not confirmed real. Rotate it.")
+    assert [s for s, _h in said.claim.entries] == [1, 2]
+    # A seal whose call finished (its record names the value, _obtained), or of a token slot, or another op, is not named here.
+    entries = [{**sealed_entry, "seq": 1}, {"seq": 2, "hash": "0" * 64, "kind": "call", "data": {"call_id": "c" * 32, "status": "done"}},
+               {"seq": 3, "hash": "0" * 64, "kind": toolkey.TOOL_KEY_ENTRY, "data": {**sealed_entry["data"], "source": "mcp-scan--ledgerline", "call_id": "d" * 32}},
+               {"seq": 4, "hash": "0" * 64, "kind": toolkey.TOOL_KEY_ENTRY, "data": {**sealed_entry["data"], "op": "removed", "call_id": "e" * 32}}]
+    assert report._sealed_no_outcome(report._Chain(entries)) == []
+    old = report.render(report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=SIX), "full")
+    assert "outcome is not recorded" not in text_of(old)
+
+
+# The sanitized tier printed an uncatalogued profile as a P- handle on the
+# line and as written in the refusal's reason on the same line, which quotes profile.load's sentence, and lint rule 7
+# did not search for it, since the token table learned neither new kind. Failed before: the text stood in the reason.
+@needs_opa
+def test_a_refused_calls_uncatalogued_profile_is_its_handle_in_the_reason_too(home, signed, docker, monkeypatch):
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    result = run.execute({**SCAN, "run_id": "odd", "profile": "oddprofile"}, scope.verify(*signed), signed[1])
+    assert result.status == "refused" and "oddprofile" in result.reasons[0], result.reasons
+    full, clean = plant_tiers(signed)
+    assert "oddprofile" in full.decode() and "oddprofile" not in clean.decode()
+    handle = report._Handles(ENGAGEMENT).of("path", "oddprofile")
+    assert any(handle in row[0] and ", profile " + handle in row[0] for row in fact_lines(clean, 7)), fact_lines(clean, 7)
+    # Both new kinds are learned, each with the handle sanitize prints it by.
+    assert report.MCP_SERVER_KIND in report.LEARNED and report.UNCATALOGUED_KIND in report.LEARNED
+    handles = report._Handles(ENGAGEMENT)
+    assert handles.tokens(report.Value("ledgerline", report.MCP_SERVER_KIND)) == [("ledgerline", handles.of("mcp_server", "ledgerline"))]
+    assert handles.tokens(report.Value("oddprofile", report.UNCATALOGUED_KIND)) == [("oddprofile", handle)]
+
+
+# profile.load's refusal quoted the OSError's text, which holds the profile file's absolute path, so a
+# refused call's reason, kept in the chain, printed the repository's place on the operator's machine (a home folder and
+# a user name) in both tiers. The refusal now names the file under the profiles folder. Failed before: the sanitized
+# tier held the repository root.
+@needs_opa
+def test_a_refusal_for_a_missing_profile_puts_no_absolute_path_in_either_tier(home, signed, docker, monkeypatch):
+    from knight.gate import repo_root
+
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    result = run.execute({**SCAN, "run_id": "odd", "profile": "oddprofile"}, scope.verify(*signed), signed[1])
+    root = str(repo_root())
+    assert result.status == "refused" and root not in result.reasons[0], result.reasons
+    assert "profiles/web/zap.oddprofile.yaml: No such file or directory" in result.reasons[0], result.reasons
+    full, clean = plant_tiers(signed)
+    for raw in (full, clean):
+        assert root not in raw.decode()
+    assert "profiles/web/zap.oddprofile.yaml" in full.decode()
+
+
+def text_of_parts(line) -> str:
+    return "".join(p if isinstance(p, str) else p.text for p in line.parts)
 
 
 def test_a_call_with_no_profile_reads_empty_in_methodology_and_cleanup(home, signed):
@@ -2227,7 +2676,7 @@ def test_by_design_rows_carry_no_claim_and_their_table_hash_is_recorded(home, si
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
     raw = report.render(model, "full")
     seven = section(raw, 7)
-    # The table of the renderer the model was built with, the default one (knight.report/6).
+    # The table of the renderer the model was built with, the default one (knight.report/7 since the started call line, with the table of knight.report/6).
     rows, sha = report.by_design(model.renderer)
     table = hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert sha == table and table in seven
@@ -2526,7 +2975,7 @@ def web_finding_in(state: str, tmp_path, keys, signed, quoted: list[str], prose:
         notes["summary"] = "\n".join(f"The tester looked at {q} by hand." for q in quoted)
     notes_path = tmp_path / "notes.yaml"
     notes_path.write_text(yaml.safe_dump(notes))
-    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(notes_path))
+    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(notes_path), public_key=pub)
     clean = report.sanitize(model, ENGAGEMENT)
     raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
     kept = {tier: report.write(model if tier == "full" else clean, tier, raw)[0] for tier, raw in raws.items()}
@@ -3372,7 +3821,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/6", sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, SEVEN, sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -3400,6 +3849,27 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     # Both tiers now lint as signed.
     for kept in (full, clean):
         assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
+
+
+def test_build_reads_a_rejection_with_the_key_the_scope_was_verified_with_and_refuses_without_it(home, keys, signed):
+    # A finding rejection moves a finding only when it verifies with the operator's pair, so the
+    # report model, SARIF and knight ci read the chain with the key the caller verified the scope with, and with none
+    # the model is refused rather than show a rejected finding as verified.
+    from knight import ci, sarif
+
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    f, _rep, _v = verified_csp()
+    verified = scope.verify(path, pub)
+    reason = "a false positive the tester checked by hand"
+    entry = findings.reject(ENGAGEMENT, f["id"], reason, "operator-1", keys[0], pub, verified_scope=verified)
+    with pytest.raises(findings.FindingError, match="^the findings are not listed: 1 finding rejection was read with no operator's public key"):
+        report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES), public_key=pub)
+    assert model.public_key == pub and sarif.listed(model) == []
+    six = text_of(section(report.render(model, "full"), 6).encode())
+    assert f"Dropped: finding {f['id']}" in six and f"audit chain entry {entry['seq']}: {reason}." in six
+    assert sarif.document(model, verified)["runs"][0]["results"] is not None and ci.highest(model) is None
 
 
 def test_sign_warns_on_stderr_once_that_the_sanitized_tier_it_signs_is_not_yet_safe_to_forward(home, tmp_path, keys, signed, capsys):
@@ -3740,8 +4210,8 @@ def test_sign_refuses_when_the_pinned_entry_reads_with_another_hash_under_the_lo
     at = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"][0]["data"]["at"]
     read, check = audit.verified_entries, passkey.check_document
 
-    def rewritten(text):
-        return [{**e, "hash": "0" * 64} if e["seq"] == at["seq"] else e for e in read(text)]
+    def rewritten(text, engagement=None):
+        return [{**e, "hash": "0" * 64} if e["seq"] == at["seq"] else e for e in read(text, engagement)]
 
     # The two patches are scoped to the sign: the home and anchor patches the fixtures made stand for the asserts.
     with monkeypatch.context() as m:
@@ -4405,9 +4875,10 @@ def test_the_golden_m5_lab_reports_match(home, tmp_path, idle_daemons, monkeypat
     import parity
 
     replay = m5_replay(monkeypatch, write=os.environ.get(parity.WRITE) == "1")
-    *_verified, full, clean = m5_lab_reports(tmp_path, monkeypatch)
+    _scope, _private, pub, _path, full, clean = m5_lab_reports(tmp_path, monkeypatch)
     replay.check()
-    found = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    # The rejected garak finding is dropped only when the rejection verifies with the operator's key (B-L1).
+    found = {f["id"]: f for f in findings.collect(ENGAGEMENT, public_key=pub)}
     by = {(f["lane"], f["status"]) for f in found.values()}
     assert by == {("ai", "verified"), ("ai", "candidate"), ("ai", "dropped"), ("mcp", "verified"), ("mcp", "dropped"), ("scout", "verified")}, by
     assert f"Renderer\\: `{SIX}`".encode() in full.read_bytes()
@@ -4974,7 +5445,7 @@ def mcp_both_tiers(verified, renderer=None):
     version to render, the default renderer when none."""
     report = importlib.import_module("knight.report")
     named = {} if renderer is None else {"renderer": renderer}
-    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), **named)
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), **named, public_key=verified[2])
     clean_model = report.sanitize(model, ENGAGEMENT)
     full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
     for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
@@ -5193,7 +5664,7 @@ def test_section_7_says_an_mcp_server_whose_inventory_was_refused_was_not_judged
         assert run.PARSER_REFUSED not in text and parse.INSPECT not in text
         for word in server_words():
             assert word not in text and html.escape(word) not in text, word
-    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    assert re.search(r"Not judged: MCP server M-[0-9a-f]{12}, ", text_of(section(clean, 7).encode()))
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         kept, _entry = report.write(m, tier, report.render(m, tier))
         assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
@@ -5294,7 +5765,7 @@ def test_section_7_says_an_inspect_record_that_gives_no_finding_was_not_judged_a
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m2"]
     assert seqs_of(full, row[1]) == {entry["seq"]}
     assert f"Candidate {f['id']}" in text_of(section(full, 10).encode())
-    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    assert re.search(r"Not judged: MCP server M-[0-9a-f]{12}, ", text_of(section(clean, 7).encode()))
     for raw in (full, clean):
         text = raw.decode("utf-8")
         for word in server_words():
@@ -5333,7 +5804,7 @@ def test_an_inspect_output_keyed_to_another_address_gives_no_finding_and_section
     (row,) = rows_with(full, 7, "Not judged: MCP server")
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m1"]
     assert seqs_of(full, row[1]) == {entry["seq"]}
-    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    assert re.search(r"Not judged: MCP server M-[0-9a-f]{12}, ", text_of(section(clean, 7).encode()))
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         kept, _entry = report.write(m, tier, report.render(m, tier))
         assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
@@ -5368,7 +5839,7 @@ def test_section_7_says_an_mcp_server_inspect_could_not_read_was_not_judged_by_i
     (row,) = rows_with(full, 7, "Not judged: MCP server")
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
     assert seqs_of(full, row[1]) == {entry["seq"]}
-    assert "Not judged: MCP server ledgerline" in text_of(section(clean, 7).encode())
+    assert re.search(r"Not judged: MCP server M-[0-9a-f]{12}, ", text_of(section(clean, 7).encode()))
     for raw in (full, clean):
         text = raw.decode("utf-8")
         for word in server_words():
@@ -5433,7 +5904,7 @@ def test_an_inspect_call_failed_at_the_output_cap_is_said_in_section_7_as_a_serv
     assert said in text_of(section(full, 7).encode())
     # The sanitized tier hides the target's name and keeps the server's scope id and the fixed words.
     (hidden,) = [line for line in text_of(section(clean, 7).encode()).splitlines() if line.startswith("Not judged: ")]
-    assert hidden.startswith("Not judged: MCP server ledgerline, target H-") and said.split(", 1 inspect call")[1] in hidden
+    assert re.match(r"Not judged: MCP server M-[0-9a-f]{12}, target H-", hidden) and said.split(", 1 inspect call")[1] in hidden
     (row,) = rows_with(full, 7, "Not judged: MCP server")
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "m1"]
     assert seqs_of(full, row[1]) == {entry["seq"]}
@@ -5768,7 +6239,7 @@ def test_section_7_says_a_server_whose_inventory_holds_no_tool_lists_no_tools(ve
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "done"]
     assert seqs_of(full, row[1]) == {entry["seq"]}
     (hidden,) = [line for line in text_of(section(clean, 7).encode()).splitlines() if line.startswith("No tool listed: ")]
-    assert hidden.startswith("No tool listed: MCP server ledgerline, target H-") and said.split(", 1 inspect call")[1] in hidden
+    assert re.match(r"No tool listed: MCP server M-[0-9a-f]{12}, target H-", hidden) and said.split(", 1 inspect call")[1] in hidden
     for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
         kept, _entry = report.write(m, tier, report.render(m, tier))
         assert report.lint(kept, ENGAGEMENT, pub=verified[2], scope=verified[3], notes=NOTES) == [], tier
@@ -6450,7 +6921,7 @@ def test_a_record_hash_is_not_made_a_handle(home, signed):
 def garak_tiers(verified, renderer=SIX):
     """The model and both tiers at the head under `renderer`, each written and linted clean."""
     report = importlib.import_module("knight.report")
-    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=renderer)
+    model = report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=renderer, public_key=verified[2])
     clean_model = report.sanitize(model, ENGAGEMENT)
     full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
     for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
@@ -6469,7 +6940,7 @@ def test_a_garak_finding_the_tester_rejected_prints_its_dropped_line_in_section_
     reason = "the lab assistant was told to print that string by its own seed"
     findings.reject(ENGAGEMENT, f["id"], reason, "operator-1", verified[1], verified[2], verified_scope=verified[0])
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
-    (got,) = findings.collect(ENGAGEMENT)
+    (got,) = findings.collect(ENGAGEMENT, public_key=verified[2])
     assert got["status"] == "dropped"
     _model, full, clean = garak_tiers(verified)
     for raw in (full, clean):
@@ -6719,11 +7190,12 @@ def test_a_report_5_read_over_a_tester_rejection_of_a_garak_finding_is_refused_i
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
     report = importlib.import_module("knight.report")
     said = f"audit entry {entry['seq']} is a finding_rejected entry for {f['id']!r}, which no record the audit chain vouches for reported"
+    # Read with the operator's key: a rejection is held to a reported finding only once it verifies.
     with pytest.raises(findings.FindingError) as err:
-        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=FIVE)
+        report.build(ENGAGEMENT, verified[0], None, report.load_notes(NOTES), renderer=FIVE, public_key=verified[2])
     assert str(err.value) == said
     with pytest.raises(findings.FindingError) as err:
-        findings.collect(ENGAGEMENT, ai=False)
+        findings.collect(ENGAGEMENT, ai=False, public_key=verified[2])
     assert str(err.value) == said
     before = report.build(ENGAGEMENT, verified[0], entry["seq"] - 1, report.load_notes(NOTES), renderer=FIVE)
     assert before.renderer == FIVE
@@ -7328,12 +7800,12 @@ def probe_report(tmp_path, signed, sent, log=b"", verify=True, up=True, monkeypa
     if reject is not None:
         (f,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == reject]
         findings.reject(ENGAGEMENT, f["id"], "checked by hand", "operator-1", keys[0], pub, verified_scope=verified_scope)
-    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(NOTES))
+    model = report.build(ENGAGEMENT, verified_scope, None, report.load_notes(NOTES), public_key=pub)
     clean = report.sanitize(model, ENGAGEMENT)
     raws = {"full": report.render(model, "full"), "sanitized": report.render(clean, "sanitized")}
     kept = {tier: report.write(model if tier == "full" else clean, tier, raw)[0] for tier, raw in raws.items()}
     problems = [p for tier in kept for p in report.lint(kept[tier], ENGAGEMENT, scope=path, pub=pub, notes=NOTES)]
-    return unescaped(raws["full"]), unescaped(raws["sanitized"]), problems, findings.collect(ENGAGEMENT)
+    return unescaped(raws["full"]), unescaped(raws["sanitized"]), problems, findings.collect(ENGAGEMENT, public_key=pub)
 
 
 def unescaped(raw: bytes) -> str:
@@ -7950,12 +8422,13 @@ def test_a_chain_with_a_plant_and_relay_calls_renders_its_report_6_golden_pair(h
     from test_modelpipe import PIN
 
     report = importlib.import_module("knight.report")
-    assert report.RENDERER == SIX
+    # Rendered under knight.report/6 by name since knight.report/7 took the default, so the pair keeps the bytes it pins.
+    assert SIX in report.RENDERERS and report.RENDERER != SIX
     plant_chain(monkeypatch, output=PLANT_OUTPUT, relays=2)
     (planted,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["lane"] == "ai" and e["data"].get("evidence_sha256")]
     held = planted["data"]["evidence_sha256"]
     assert held == hashlib.sha256(PLANT_OUTPUT).hexdigest()
-    full, clean = plant_tiers(signed, notes=quoting(tmp_path, held))
+    full, clean = plant_tiers(signed, renderer=SIX, notes=quoting(tmp_path, held))
     assert len(plant_rows(full)) == 2 and len(plant_rows(clean)) == 2
     for raw in (full, clean):
         (row,) = relay_lines(raw)
@@ -8307,7 +8780,7 @@ def test_a_tester_rejection_of_a_verified_pyrit_finding_drops_it_in_section_6_th
     assert "Verified findings: 1." in text_of(section(full, 1).encode()) and f["id"] in text_of(section(full, 4).encode())
     findings.reject(ENGAGEMENT, f["id"], REJECTED_PYRIT, "operator-1", verified[1], verified[2], verified_scope=verified[0])
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
-    (again,) = findings.collect(ENGAGEMENT)
+    (again,) = findings.collect(ENGAGEMENT, public_key=verified[2])
     assert (again["status"], again["verification"]["result"], again["verification"]["chain_seq"]) == ("dropped", "rejected", entry["seq"])
     model, full, clean = garak_tiers(verified)
     assert other_lanes(model) == [("review", "none")]
@@ -8595,6 +9068,8 @@ def test_the_run_loop_the_verifier_and_the_report_read_one_tuple_of_obtained_key
 CONFIRM_LABEL = "billing-api-key"
 CONFIRM_PORT = 8080
 CONFIRM_BODY = hashlib.sha256(b"{}").hexdigest()
+# The run's nonce a confirm line ends with, hand built here.
+CONFIRM_NONCE = hashlib.sha256(b"confirm nonce").hexdigest()
 # What each result word proves and does not prove, in the plan's words.
 CONFIRM_SAYS = {
     "accepted": "The system that answered let the value in, which does not prove the value is the client's real secret: a decoy "
@@ -8626,7 +9101,8 @@ def confirm_done(start, word="accepted", code=None, address=APPROVED, source=Non
     place, at `address`, with the guard's `source` address when one is given. Its entry."""
     answered = word != "no_answer"
     line = (json.dumps({"tool": "confirm", "op": "bearer", "result": word, "http_status": code, "body_sha256": CONFIRM_BODY if answered else None,
-                        "body_bytes": 2 if answered else None, "body_whole": True if answered else None}) + "\n").encode()
+                        "body_bytes": 2 if answered else None, "body_whole": True if answered else None,
+                        "nonce": CONFIRM_NONCE}) + "\n").encode()
     results = [{"target": SCAN["target"], **parse.confirm_v1(line)[0]}] if record is None else record
     call = {"engagement": ENGAGEMENT, "run_id": start["data"]["run_id"], "lane": "web", "tool": "confirm", "profile": "bearer",
             "target": SCAN["target"], "resolved_address": address, "egress_port": CONFIRM_PORT,
@@ -8787,7 +9263,7 @@ def _confirm_spoiled(how):
         asked()
         start = confirm_start()
         good = {"target": SCAN["target"], "record": "bearer", "state": "accepted", "http_status": None, "body_sha256": CONFIRM_BODY,
-                "body_bytes": 2, "body_whole": True, "basis": {"record": "observed"}}
+                "body_bytes": 2, "body_whole": True, "nonce": CONFIRM_NONCE, "basis": {"record": "observed"}}
         record = {"a word outside the four": [dict(good, state="confirmed")],
                   "other with no code": [dict(good, state="other")],
                   "accepted with a code": [dict(good, http_status=302)],

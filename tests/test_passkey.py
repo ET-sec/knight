@@ -682,11 +682,102 @@ def test_counter_warnings():
     assert passkey.note_counter({**signer, "credential_id": "c2", "counter": 0}) is None
     path = passkey.home() / "passkey-counters.json"
     assert json.loads(path.read_text())["c1"] == 6
-    path.write_text("{")
+    # A counter file that cannot be read is named and left as it is. Failed before its change: each of
+    # these read as no counters, so the warning was None and the file was replaced by this one credential's counter.
+    unreadable = "the passkey counter file could not be read, so this signature's counter was not compared or stored"
+    for bad in (b"{", b"[]", b'"c1"', b"\xff\xfe", b"[" * 100_000):
+        path.write_bytes(bad)
+        assert passkey.note_counter(signer) == unreadable, bad[:8]
+        assert path.read_bytes() == bad, bad[:8]
+    # A missing file is the one that reads as no counters.
+    path.unlink()
     assert passkey.note_counter(signer) is None
-    path.write_text("[]")
-    assert passkey.note_counter(signer) is None
+    assert json.loads(path.read_text()) == {"c1": 5}
     assert auth.counter == 0
+
+
+def test_two_writers_of_the_counter_file_keep_both_counters_and_neither_raises(monkeypatch):
+    # Writer A stops after it read the counters and before its file takes the name, and writer B,
+    # another credential's signature in another thread, runs then. Failed before its change: both wrote one fixed
+    # `.tmp` name, so B unlinked A's and A's os.replace raised FileNotFoundError, or A replaced the name with the file B
+    # had just emptied. Now one lock holds each read to its replace, and each writer's temporary file is its own.
+    import threading
+    import time
+
+    path = passkey.home() / "passkey-counters.json"
+    real_dump, real_dumps = json.dump, json.dumps
+    started: list[threading.Thread] = []
+    errors: list[str] = []
+
+    def held(*args, **kwargs):
+        if threading.current_thread() is threading.main_thread() and not started:
+            b = threading.Thread(target=second, name="B")
+            started.append(b)
+            b.start()
+            time.sleep(0.5)  # B runs as far as it can while A sits between its read and its replace
+        return (real_dump if len(args) == 2 else real_dumps)(*args, **kwargs)
+
+    def second():
+        try:
+            passkey.note_counter({"kind": "webauthn", "credential_id": "B", "name": "b", "counter": 7})
+        except BaseException as exc:  # noqa: BLE001 - the test records what B raised
+            errors.append(repr(exc))
+
+    with monkeypatch.context() as m:
+        m.setattr(json, "dump", held)
+        m.setattr(json, "dumps", held)
+        passkey.note_counter({"kind": "webauthn", "credential_id": "A", "name": "a", "counter": 5})
+        started[0].join(10)
+    assert errors == []
+    assert json.loads(path.read_text(encoding="utf-8")) == {"A": 5, "B": 7}
+    assert [p.name for p in path.parent.iterdir() if p.name.startswith(".passkey-counters") or p.name.endswith(".tmp")] == []
+
+
+def test_a_counter_file_lock_another_writer_holds_ends_in_a_lock_timeout_within_its_bound(monkeypatch):
+    # Another writer holds the counter folder's lock and does not let it go. Failed before its change:
+    # note_counter waited on the lock with no bound, so the signed write that stores the counter, under the chain's
+    # lock in a run's commit, waited as long as that writer held it. Now it waits COUNTER_LOCK_SECONDS, then raises
+    # audit.LockTimeout, infra_transient, and the counter file is as it was.
+    import fcntl
+    import threading
+    import time
+
+    from knight import audit, failure
+
+    signer = {"kind": "webauthn", "credential_id": "c1", "name": "key", "counter": 5}
+    assert passkey.note_counter(signer) is None
+    path = passkey.home() / "passkey-counters.json"
+    before = path.read_bytes()
+    bound = getattr(passkey, "COUNTER_LOCK_SECONDS", None)
+    monkeypatch.setattr(passkey, "COUNTER_LOCK_SECONDS", 0.2, raising=False)
+    outcome: list[BaseException | None] = []
+
+    def second() -> None:
+        try:
+            passkey.note_counter({**signer, "counter": 9})
+            outcome.append(None)
+        except BaseException as exc:  # noqa: BLE001 - the test records what the writer raised
+            outcome.append(exc)
+
+    writer = threading.Thread(target=second, name="second writer")
+    holder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        began = time.monotonic()
+        writer.start()
+        writer.join(5)
+        waited = time.monotonic() - began
+        assert not writer.is_alive(), "note_counter still waits on the lock after 5 seconds"
+    finally:
+        os.close(holder)
+        writer.join(10)
+    assert waited < 5
+    (raised,) = outcome
+    assert isinstance(raised, audit.LockTimeout), raised
+    assert failure.of_error(raised, failure.POLICY) == failure.INFRA_TRANSIENT
+    assert "the passkey counter file was still locked by another writer after 0.2 seconds" in str(raised)
+    assert path.read_bytes() == before
+    assert bound == 5
 
 
 

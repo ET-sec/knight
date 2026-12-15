@@ -165,9 +165,9 @@ def test_the_chain_in_the_bundle_is_byte_equal_to_the_chain_that_verified(made, 
     verified: list[str] = []
     real_verify = audit.verified_entries
 
-    def verified_entries(text):
+    def verified_entries(text, engagement=None):
         verified.append(text)
-        got = real_verify(text)
+        got = real_verify(text, engagement)
         if sys._getframe(1).f_globals.get("__name__") == "knight.bundle":
             # The chain grows the moment it verified: a second read in the exporter would see the new entry.
             audit.append(ENGAGEMENT, "note", {"text": "written right after the exporter verified the chain"})
@@ -1797,7 +1797,7 @@ def test_witness_refuses_a_chain_it_cannot_read_and_a_head_that_matches_in_one_k
     # An entry that holds the head's number with another hash, or its hash under another number, is not the head.
     for entry in ({"seq": head["seq"], "hash": "0" * 64}, {"seq": head["seq"] + 1, "hash": head["hash"]}):
         with monkeypatch.context() as m:
-            m.setattr(audit, "verified_entries", lambda text, entry=entry: [entry])
+            m.setattr(audit, "verified_entries", lambda text, engagement=None, entry=entry: [entry])
             with pytest.raises(bundle.BundleError, match=r"is not a bundle of this machine's chain of engagement lab-001"):
                 bundle.witness(exported, sig, pub)
 
@@ -1813,3 +1813,275 @@ def test_a_temporary_file_for_ssh_keygen_that_cannot_be_written_is_said_and_ssh_
     monkeypatch.setattr(Path, "write_bytes", full)
     said = bundle._ssh_verify("ssh-ed25519 AAAA", b"", b"")
     assert said == "a temporary folder for ssh-keygen cannot be made: [Errno 28] No space left on device" and not ran
+
+
+# --- A started call with no outcome at the head is named everywhere ---------------
+# A call commits its call_started entry just before its tool starts, and its outcome is a later call or osint_query
+# entry naming that start. Between the two, or once its process died and before knight reconcile ran, the report, the
+# attempt log, its CSV and the checker named only call entries, so a tool that started against the target was said
+# nowhere. They list such a start in plain words; they refuse nothing.
+
+ORPHAN_CALL = "0f" * 16
+STARTED = "Started\\, no outcome recorded at this head\\:"
+STARTED_WORDS = "the tool started and may have reached the target\\; nothing records how it ended"
+
+
+def _started(run_id: str = "orphan-1", call_id: str = ORPHAN_CALL, daemon: dict | None = None, profile: str = "baseline") -> dict:
+    """A ZAP call's call_started entry as the commit writes it, with no outcome after it. The call's `profile` is
+    baseline unless named; the entry does not record it."""
+    from knight import commit
+    from test_findings import APPROVED, SCAN
+
+    call = {**SCAN, "run_id": run_id, "tool": "zap", "profile": profile}
+    data = commit.entry_data(call, daemon=daemon or {"id": "d-orphan"}, plan=None, address=APPROVED, call_id=call_id)
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, data)
+
+
+def _section7(raw: str) -> list[str]:
+    lines = raw.splitlines()
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("## 7"))
+    return lines[at:next(i for i, ln in enumerate(lines) if ln.startswith("## 8"))]
+
+
+def _attempts(capsys, tmp_path, name: str) -> tuple[str, list, list[dict[str, str]]]:
+    """`knight audit attempts` as text, as JSON and as the CSV activity log, each read whole."""
+    import csv as csv_module
+
+    capsys.readouterr()
+    assert cli.main(["audit", "attempts", ENGAGEMENT]) == 0
+    text = capsys.readouterr().out
+    assert cli.main(["audit", "attempts", ENGAGEMENT, "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    out = tmp_path / f"{name}.csv"
+    assert cli.main(["audit", "attempts", ENGAGEMENT, "--format", "csv", "--out", str(out)]) == 0
+    capsys.readouterr()
+    return text, listed, list(csv_module.DictReader(out.read_text(encoding="utf-8").splitlines()))
+
+
+def test_a_started_call_with_no_outcome_is_named_by_the_report_the_attempt_log_and_the_checker(home, signed, keys, tmp_path, capsys):
+    # Failing first: render, lint, sign and export all succeeded, and no line of either tier,
+    # no row of the attempt log or its CSV and no line of the checker named the start.
+    made = _made(signed, keys)
+    start = _started()
+    entries = audit.entries(ENGAGEMENT)
+    assert [e["seq"] for e in audit.open_starts(entries)] == [start["seq"]]
+    _named_everywhere(start, _made_again(made), tmp_path, capsys)
+
+
+def test_a_start_a_halt_reached_with_no_outcome_is_named_by_the_report_the_attempt_log_and_the_checker(home, signed, keys, tmp_path, capsys,
+                                                                                                         monkeypatch):
+    # A halt whose sweep reached the daemon the start recorded closes the start in audit.open_starts
+    # with no outcome entry. Until reconcile writes its abandoned outcome (_settle_closed), which close waits for,
+    # the call stays unnamed unless every reader works from the starts no call or osint_query names.
+    # Failing first, as the open start above.
+    from test_report import PLANT_DAEMON, sweep_answering
+
+    made = _made(signed, keys)
+    start = _started(daemon=dict(PLANT_DAEMON))
+    sweep_answering(monkeypatch, PLANT_DAEMON["id"])
+    audit.halt(ENGAGEMENT, "the run died", "tester")
+    (halt,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "halt"]
+    assert audit.reached_by(halt["data"], start["data"]["daemon"])
+    verified = scope.verify(made.scope, made.pub)
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    entries = audit.entries(ENGAGEMENT)
+    assert [e["kind"] for e in entries[-2:]] == ["halt", "resume"]
+    assert audit.open_starts(entries) == [] and [e["seq"] for e in audit.no_outcome_starts(entries)] == [start["seq"]]
+    _named_everywhere(start, _made_again(made), tmp_path, capsys)
+
+
+def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
+    """Both tiers of `again`, rendered and signed at a head after `start`, its bundle, the checker's count and the
+    attempt log in its three forms each name the start, in plain words, and nothing is refused."""
+    from knight import defender
+    from test_checker import STARTED_SAYS
+
+    report = importlib.import_module("knight.report")
+    for path in (again.full, again.sanitized):
+        raw = path.read_text(encoding="utf-8")
+        assert "Renderer\\: `knight.report/7`" in raw
+        said = [ln for ln in _section7(raw) if STARTED in ln]
+        assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
+    assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]
+    # The line is a call claim on the start entry alone, in both tiers.
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    for m in (model, report.sanitize(model, ENGAGEMENT)):
+        (line,) = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
+        assert line.claim.kind == "call" and line.claim.entries == ((start["seq"], start["hash"]),) and not line.full_only
+    for path in (again.full, again.sanitized):
+        assert report.lint(path, ENGAGEMENT, pub=again.pub, scope=again.scope, notes=NOTES, signed=True) == [], path
+    out = tmp_path / "bundle"
+    assert cli.main(export_args(again, out)) == 0
+    proc = bundlefix.run_checker(out, checker=out / bundle.CHECKER)
+    said = bundlefix.lines(proc)
+    assert proc.returncode == 0, "\n".join(said)
+    assert STARTED_SAYS % 1 in said and said[-1] == "every check this tool can make held"
+    text, listed, rows = _attempts(capsys, tmp_path, "open")
+    row = next(ln for ln in text.splitlines() if ln.startswith(f"{start['seq']:>4}  "))
+    assert "started, no outcome" in row and "web/zap juice-shop.lab.test" in row and f"call {ORPHAN_CALL}" in row and "run orphan-1" in row
+    assert "address 172.18.0.2" in row
+    following = text.splitlines()[text.splitlines().index(row) + 1]
+    assert following == "      - the tool started and may have reached the target; nothing records how it ended"
+    (opened,) = [e for e in listed if e["kind"] == audit.CALL_STARTED]
+    assert opened["seq"] == start["seq"] and opened["status"] == "started, no outcome" and opened["data"] == start["data"]
+    assert [e["seq"] for e in listed] == sorted(e["seq"] for e in listed)
+    (csv_row,) = [r for r in rows if r["entry"] == str(start["seq"])]
+    assert (csv_row["status"], csv_row["lane"], csv_row["tool"], csv_row["target"], csv_row["resolved_address"]) == \
+        ("started_no_outcome", "web", "zap", "juice-shop.lab.test", "172.18.0.2")
+    assert list(rows[0]) == list(defender.LOG_COLUMNS) and [r["entry"] for r in rows] == sorted((r["entry"] for r in rows), key=int)
+
+
+def test_report_6_on_a_chain_with_a_start_with_no_outcome_prints_what_it_printed(home, signed, keys):
+    # knight.report/6 was written before the line: built at a head that holds the open start, its section 7 is the one
+    # it gives at the head before the start, it prints no new line, and its pair signs and lints as signed.
+    report = importlib.import_module("knight.report")
+    made = _made(signed, keys)
+    verified, notes = scope.verify(made.scope, made.pub), report.load_notes(NOTES)
+    before = audit.entries(ENGAGEMENT)[-1]["seq"]
+    _started()
+    old = report.build(ENGAGEMENT, verified, before, notes, renderer="knight.report/6")
+    new = report.build(ENGAGEMENT, verified, None, notes, renderer="knight.report/6")
+    kept = {}
+    for tier in report.TIERS:
+        then, now = (m if tier == "full" else report.sanitize(m, ENGAGEMENT) for m in (old, new))
+        raw = report.render(now, tier)
+        assert _section7(raw.decode("utf-8")) == _section7(report.render(then, tier).decode("utf-8")), tier
+        assert b"may have reached the target" not in raw and b"Renderer\\: `knight.report/6`" in raw
+        kept[tier], _entry = report.write(now, tier, raw)
+    report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=made.scope, key=made.key, pub=made.pub)
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=made.pub, scope=made.scope, notes=NOTES, signed=True) == [], tier
+
+
+def test_a_start_its_call_entry_names_is_not_listed_as_started(home, signed, keys, tmp_path, capsys):
+    from knight import run
+    from test_findings import APPROVED, SCAN, ZAP_JUICE_SHOP
+    import sealed
+
+    made = _made(signed, keys)
+    start = _started(run_id="z2")
+    sealed.key(ENGAGEMENT)
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    res = run.Result("done", {**SCAN, "run_id": "z2", "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=[])
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}, "start_entry": start["seq"], "call_id": ORPHAN_CALL})
+    assert audit.no_outcome_starts(audit.entries(ENGAGEMENT)) == []
+    again = _made_again(made)
+    for path in (again.full, again.sanitized):
+        assert not [ln for ln in _section7(path.read_text(encoding="utf-8")) if STARTED in ln]
+    text, listed, rows = _attempts(capsys, tmp_path, "closed")
+    assert "started, no outcome" not in text and audit.CALL_STARTED not in [e["kind"] for e in listed]
+    assert "started_no_outcome" not in [r["status"] for r in rows]
+
+
+def test_a_start_reconciled_to_abandoned_is_listed_once_as_abandoned(home, signed, keys, tmp_path, capsys):
+    from knight import reconcile
+
+    made = _made(signed, keys)
+    start = _started()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(reconcile, "_remove", lambda recorded, call_id: (None, []))
+        reconcile.reconcile(ENGAGEMENT)
+    (ended,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert ended["data"]["status"] == "abandoned"
+    again = _made_again(made)
+    for path in (again.full, again.sanitized):
+        seven = _section7(path.read_text(encoding="utf-8"))
+        assert not [ln for ln in seven if STARTED in ln]
+        assert len([ln for ln in seven if "Outcome unknown\\:" in ln and "may have reached the target" in ln]) == 1, seven
+    text, listed, rows = _attempts(capsys, tmp_path, "abandoned")
+    assert "started, no outcome" not in text and len([ln for ln in text.splitlines() if " abandoned " in ln and "web/zap" in ln]) == 1
+    assert audit.CALL_STARTED not in [e["kind"] for e in listed]
+    assert [r["status"] for r in rows if r["entry"] == str(ended["seq"])] == ["abandoned"] and "started_no_outcome" not in [r["status"] for r in rows]
+
+
+# An OSINT lookup's start holds lane osint, its source as `tool`, the source's endpoint as
+# `address` and no target (osint.execute). A lookup asks a public source and never touches the client's target, so
+# each view names it as a lookup of that source, and the activity log keeps it out, as it keeps every lookup out.
+LOOKUP_CALL = "1e" * 16
+LOOKUP_WORDS = "the lookup started and may have reached its public source\\; nothing records how it ended"
+
+
+def _lookup_started(run_id: str = "lookup-1", call_id: str = LOOKUP_CALL) -> dict:
+    """A crt.sh lookup's call_started entry as osint.execute writes it, with no osint_query after it."""
+    from knight import osint
+
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, {
+        "call_id": call_id, "run_id": run_id, "lane": osint.LANE, "tool": "crtsh", "plan": None, "daemon": {"id": "d-lookup"},
+        "address": "2606:2800:220:1::1", "deadline": "2026-10-16T12:05:30Z",
+    })
+
+
+def test_an_osint_lookup_started_with_no_outcome_is_named_as_a_lookup_of_its_source_and_is_no_activity_log_row(home, signed, keys, tmp_path, capsys):
+    # Failing first: each view said the lookup was a tool that may have reached the target, with an empty target, and
+    # the activity log gave it a row whose resolved address was the source's.
+    from knight import defender, osint
+
+    made = _made(signed, keys)
+    start, lookup = _started(), _lookup_started()
+    assert [e["seq"] for e in audit.no_outcome_starts(audit.entries(ENGAGEMENT))] == [start["seq"], lookup["seq"]]
+    again = _made_again(made)
+    for path in (again.full, again.sanitized):
+        said = [ln for ln in _section7(path.read_text(encoding="utf-8")) if STARTED in ln]
+        assert len(said) == 2, said
+        (tool,) = [ln for ln in said if STARTED_WORDS in ln]
+        assert "`zap`" in tool and "1 call\\:" in tool and "lookup" not in tool
+        (looked,) = [ln for ln in said if LOOKUP_WORDS in ln]
+        assert "OSINT lookup of source `crtsh`\\, 1 lookup\\:" in looked and "the target" not in looked and "`zap`" not in looked, looked
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    for m in (model, report.sanitize(model, ENGAGEMENT)):
+        lines = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
+        assert sorted(ln.claim.entries for ln in lines) == [((start["seq"], start["hash"]),), ((lookup["seq"], lookup["hash"]),)]
+        assert all(ln.claim.kind == "call" and not ln.full_only for ln in lines)
+    for path in (again.full, again.sanitized):
+        assert report.lint(path, ENGAGEMENT, pub=again.pub, scope=again.scope, notes=NOTES, signed=True) == [], path
+    text, listed, rows = _attempts(capsys, tmp_path, "lookup")
+    listing = text.splitlines()
+    tool_row = next(ln for ln in listing if ln.startswith(f"{start['seq']:>4}  "))
+    assert "started, no outcome" in tool_row and "web/zap juice-shop.lab.test" in tool_row
+    assert listing[listing.index(tool_row) + 1] == "      - the tool started and may have reached the target; nothing records how it ended"
+    row = next(ln for ln in listing if ln.startswith(f"{lookup['seq']:>4}  "))
+    assert "started, no outcome" in row and f"{osint.LANE} lookup of source crtsh" in row and f"call {LOOKUP_CALL}" in row and "run lookup-1" in row
+    assert "source address 2606:2800:220:1::1" in row
+    assert listing[listing.index(row) + 1] == "      - the lookup started and may have reached its public source; nothing records how it ended"
+    by_seq = {e["seq"]: e for e in listed}
+    assert by_seq[start["seq"]]["says"] == "the tool started and may have reached the target; nothing records how it ended"
+    assert by_seq[lookup["seq"]]["status"] == "started, no outcome" and by_seq[lookup["seq"]]["data"] == lookup["data"]
+    assert by_seq[lookup["seq"]]["says"] == "the lookup started and may have reached its public source; nothing records how it ended"
+    assert str(lookup["seq"]) not in [r["entry"] for r in rows] and "crtsh" not in [r["tool"] for r in rows]
+    (csv_row,) = [r for r in rows if r["entry"] == str(start["seq"])]
+    assert (csv_row["status"], csv_row["lane"], csv_row["tool"], csv_row["target"]) == ("started_no_outcome", "web", "zap", "juice-shop.lab.test")
+    # The command's summary counts what the log lists: the tool's start, and no row for the lookup.
+    entries = audit.entries(ENGAGEMENT)
+    built = defender.log_rows(entries, defender.head(entries, None))
+    assert [r[0] for r in built.rows].count(str(lookup["seq"])) == 0
+    assert " and 1 for started calls with no outcome, whose tool may have reached the target;" in defender.log_summary(built)
+
+
+# A call_started entry records no profile (commit.entry_data), so the Started line names the
+# target, lane and tool alone, and the starts of one tool on one target are one line whatever profiles their calls had.
+
+
+def test_two_starts_of_one_tool_on_one_target_are_one_started_line_that_names_no_profile(home, signed, keys):
+    # Failing first: the line printed "profile (empty)", a field no start records, and the activity log row copied a
+    # profile from the start's data.
+    from knight import defender
+
+    made = _made(signed, keys)
+    first, second = _started(), _started(run_id="orphan-2", call_id="0e" * 16, profile="full")
+    assert "profile" not in first["data"] and "profile" not in second["data"]
+    again = _made_again(made)
+    for path in (again.full, again.sanitized):
+        said = [ln for ln in _section7(path.read_text(encoding="utf-8")) if STARTED in ln]
+        assert len(said) == 1, said
+        assert "profile" not in said[0] and f", lane `web`\\, tool `zap`\\, 2 calls\\: {STARTED_WORDS}\\; " in said[0], said
+    report = importlib.import_module("knight.report")
+    model = report.build(ENGAGEMENT, scope.verify(again.scope, again.pub), None, report.load_notes(NOTES))
+    for m in (model, report.sanitize(model, ENGAGEMENT)):
+        (line,) = [ln for sec in m.sections for ln in sec.lines if ln.parts and str(ln.parts[0]).startswith("Started, no outcome recorded at this head: ")]
+        assert line.claim.kind == "call" and line.claim.entries == ((first["seq"], first["hash"]), (second["seq"], second["hash"]))
+    for path in (again.full, again.sanitized):
+        assert report.lint(path, ENGAGEMENT, pub=again.pub, scope=again.scope, notes=NOTES, signed=True) == [], path
+    # The activity log's row of a start leaves the profile cell empty, even beside a profile key no commit writes.
+    row = defender._started_row(first, {**first["data"], "profile": "baseline"})
+    assert row[defender.LOG_COLUMNS.index("profile")] == "" and row[defender.LOG_COLUMNS.index("tool")] == "zap"

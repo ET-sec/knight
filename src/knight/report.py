@@ -149,11 +149,12 @@ of, or a stability check in error, with no failed check
 (`findings.mcp_fuzz_no_whole`), saying in fixed words (`NO_WHOLE_LIST`)
 that a list was paged, cut or got no answer, or that a check ended in
 error, so Knight never takes the run to show the server's tools stable,
-what the latest plan skipped, the tester's
+what the latest plan skipped (from `knight.report/7` on, what the newest
+plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the table of the report's renderer (`by_design`):
 `knight.report/1` to `knight.report/4` keep `BY_DESIGN_3`, the table they
-printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` prints
+printed, `knight.report/5` prints `BY_DESIGN`, and `knight.report/6` and `/7` print
 `BY_DESIGN_6`, the rows of `BY_DESIGN` and two more: MCP servers run as a
 local program (stdio), and hosted AI models. The rows rest on no entry and
 so carry no claim; the table's SHA-256 is printed and recorded in
@@ -161,7 +162,17 @@ so carry no claim; the table's SHA-256 is printed and recorded in
 report names. From `knight.report/5` on, when any call entry records CI's
 stand-in as its isolation basis, one line after the rows names those calls
 on a claim that rests on them, since the row on exploit class web work says
-it runs in knight-net's virtual machine.
+it runs in knight-net's virtual machine. From `knight.report/7` on, section 7
+also gives a "Started, no outcome recorded at this head" line for each
+target, lane and tool with a `call_started` entry that no `call` or
+`osint_query` entry at the head names (`audit.no_outcome_starts`), on a
+call claim that rests on those starts, in both tiers: the tool started and
+may have reached the target, and nothing records how it ended. A start
+records no profile (`commit.entry_data`), so the line names none. The start
+of an OSINT lookup (`audit.is_lookup`) holds no target, so its line names
+it as an "OSINT lookup of source" its `tool` and says the lookup may have
+reached its public source, one line per source. The
+renderers of `NO_OPEN_STARTS` were written before it and never print it.
 Section 8 lists every halt, resume, lane stop, injection pause, pause
 acknowledgement, credential revocation, revoked authorization, failed
 credential renewal, stopped OSINT source and chain repair, one line each,
@@ -380,7 +391,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/6"
+RENDERER = "knight.report/7"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -396,6 +407,9 @@ BEFORE_THE_BASIS = (*NO_JOUST, "knight.report/4")
 # model rows, and none hands an ai or scout lane hash a keyed handle. findings.collect lists garak findings, and each of
 # these reads the chain with its ai flag off (build, lint and sign), so it lists none and prints the bytes it printed.
 NO_AI = (*BEFORE_THE_BASIS, "knight.report/5")
+# The renderers written before knight.report/7: none names a started call with no outcome at the head (audit.no_outcome_starts)
+# in section 7, so a report one of them wrote renders and lints as it did; knight.report/7 is the first to list one.
+NO_OPEN_STARTS = (*NO_AI, "knight.report/6")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -502,6 +516,9 @@ class Model:
     # The sanitized model only: each SHA-256 of guessable public text (`_public_hashes`) with the handle the sanitized
     # tier prints for it, which the evidence index reads; the full model prints every hash as it is.
     hash_handles: tuple[tuple[str, str], ...] = ()
+    # The full model only: the operator's public key file the findings were read with (findings.collect), so a reader of
+    # the model, such as sarif.document, reads them with the same key.
+    public_key: Path | None = None
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -570,9 +587,13 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes: Notes, renderer: str = RENDERER) -> Model:
+def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes: Notes, renderer: str = RENDERER, *,
+          public_key: Path | None = None) -> Model:
     """The report model for `engagement` at chain entry `at` (the current head when None), from the chain and the records it vouches for,
-    with the lines renderer version `renderer` gives (lint passes the version a report names)."""
+    with the lines renderer version `renderer` gives (lint passes the version a report names). `public_key` is the
+    operator's public key the caller verified the scope with: a finding rejection moves a finding only when it verifies
+    with that pair, and when one does not, or the chain holds one and no key is given, the model is refused
+    (findings.collect_complete)."""
     if renderer not in RENDERERS:
         raise ReportError(f"renderer {renderer!r} is not one this version of Knight renders ({', '.join(RENDERERS)})")
     if not isinstance(verified_scope, dict) or (verified_scope.get("authorization") or {}).get("signature_verified") is not True:
@@ -584,7 +605,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         if head is None:
             raise ReportError(f"the audit chain for {engagement!r} holds no entry to report from")
         seq = head["seq"]
-        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI)
+        found = findings.collect_complete(engagement, seq, reopen=renderer not in DROPS_FINAL, ai=renderer not in NO_AI, public_key=public_key)
         life = findings.lifecycle(engagement, seq, ai=renderer not in NO_AI)
         reader = records.open(engagement)
         read_at, vouched = reader.vouched_records(seq)
@@ -611,7 +632,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     candidates = [f for f in shown if f["status"] == "candidate"]
     six, criteria = _not_verified(chain, shown, life, renderer, probes)
     nine, classes = _cleanup(chain, calls, {entry["seq"]: body.get("failure") for entry, _data, body in failed}, renderer, confirm_records)
-    sections = (
+    sections: tuple[Section, ...] = (
         _summary(chain, calls, verified, candidates, osint, notes, renderer),
         _scope(chain, verified_scope, scope_sha, scope_claim),
         _methodology(chain, calls, renderer),
@@ -619,16 +640,18 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _detection(chain, renderer),
         six,
         _not_tested(chain, verified_scope, calls, failed, notes, renderer),
-        _stops(chain),
+        _stops(chain, renderer),
         nine,
         _machine_only(chain, calls, candidates, osint, renderer),
         _tester(notes),
     )
+    if renderer in NO_OPEN_STARTS:
+        sections = _as_before(sections)
     hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer))
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
                  catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found, renderer)))), renderer=renderer,
                  words=frozenset(_record_words(osint, found)),
-                 titles=_shown_titles(found))
+                 titles=_shown_titles(found), public_key=public_key)
 
 
 # The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it, each a dotted
@@ -1533,16 +1556,96 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     for (tool, prof), group in sorted(groups.items(), key=_by_name):
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Tool ", _v(tool, "name"), ", profile ", _v(prof, "name"),
                            f": risk class {_risk_class(catalog, tool, prof)}, {_plural(len(group), 'run', 'runs')}."))
-    for entry, data, _body in calls:
-        if data.get("unstopped"):
-            lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
-                               _v(data.get("cleanup"), "text"), "."))
+    if renderer in NO_OPEN_STARTS:
+        for entry, data, _body in calls:
+            if data.get("unstopped"):
+                lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
+                                   _v(data.get("cleanup"), "text"), "."))
+    else:
+        lines += _unstopped(chain)
     lines += _plants(chain, failures, renderer)
     lines += _authorities(chain)
     lines += _proxied(chain)
-    lines += _obtained(chain, calls, renderer, confirm_records or {})
+    obtained = _obtained(chain, calls, renderer, confirm_records or {})
+    unsettled = [] if renderer in NO_OPEN_STARTS else _sealed_no_outcome(chain)
+    if unsettled and not obtained:
+        obtained = [Line("heading", (OBTAINED_HEADING,))]
+    lines += obtained + unsettled
     read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
     return Section(9, "Cleanup", tuple(lines)), read
+
+
+# How section 9 names a call's end in its line on a daemon that did not confirm the call's containers were removed.
+# "abandoned" is ABANDONED, which this module defines further down; a test holds the two equal.
+UNSTOPPED_ENDS = {"done": "finished", "failed": "failed", "halted": "was halted", "refused": "was refused", "abandoned": "was abandoned"}
+# The outcome entry kinds that may hold `unstopped`, with the word section 9 names each by: a tool call's `call` entry,
+# and a lookup's `osint_query` entry, which osint.py and knight reconcile mark the same way.
+UNSTOPPED_KINDS = {"call": "call", "osint_query": "lookup"}
+# How a slot_release entry says it was released (reconcile.KILL_CONFIRMED and DEADLINE_PASSED; a test holds the two
+# equal), so section 9 says which one closed an unstopped start.
+RELEASE_KILL_CONFIRMED, RELEASE_DEADLINE_PASSED = "kill_confirmed", "deadline_passed"
+
+
+def _closed_by(chain: _Chain, at: int, what: str, daemon: Any) -> tuple[str, list[int]]:
+    """The clause of an unstopped line that says what the entry `at` did to close the start (closing_entry), in fixed
+    words by its kind, since "closed its start" is the chain's own term, with any later entry the
+    clause cites. Three closers confirm nothing about the containers, so their clauses still say one may run: a
+    halt_incomplete that found the start's daemon replaced (audit.replaced); a halt that reached the daemon (`daemon`,
+    the start's) whose row for it still lists ids it could not confirm stopped, or that a halt_incomplete names, which
+    that entry cites; and a slot release because the hard deadline passed, which listed nothing, though the guard has
+    dropped all traffic since."""
+    entry = chain.by_seq[at]
+    kind = entry.get("kind")
+    data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    may = f"a container of the {what} may still run"
+    if kind == audit.HALT_INCOMPLETE:
+        return f"; entry {at}, a halt, found its daemon replaced, so nothing confirmed its containers stopped and {may}", []
+    if kind == audit.SLOT_RELEASE:
+        how = data.get("how")
+        if how == RELEASE_KILL_CONFIRMED:
+            return f"; entry {at} found its daemon listing none of its containers and released its slot", []
+        if how == RELEASE_DEADLINE_PASSED:
+            return (f"; entry {at} released its slot because its hard deadline had passed; nothing confirmed its containers removed, "
+                    "and its guard has dropped all traffic since"), []
+        return f"; entry {at} released its slot", []
+    if kind == "halt":
+        rows: list[Any] = data["daemons"] if isinstance(data.get("daemons"), list) else []
+        own = isinstance(daemon, dict) and any(
+            isinstance(r, dict) and r.get("id") == daemon.get("id") and r.get("unconfirmed") for r in rows)
+        after = next((e["seq"] for e in chain.entries if e.get("kind") == audit.HALT_INCOMPLETE and isinstance(e.get("data"), dict)
+                      and e["data"].get("halt_entry") == at and type(e.get("seq")) is int), None)
+        if own or after is not None:
+            told = f", and entry {after} says it did not confirm every container stopped" if after is not None else ""
+            return (f"; entry {at}, a halt, reached its daemon but listed containers it could not confirm stopped{told}, so {may}"
+                    if own else f"; entry {at}, a halt, reached its daemon{told}, so {may}"), [after] if after is not None else []
+        return f"; entry {at}, a halt, reached its daemon", []
+    return f"; entry {at}, a later outcome of the {what}, recorded none of its containers left", []
+
+
+def _unstopped(chain: _Chain) -> list[Line]:
+    """Section 9's lines under knight.report/7 and later: one for every call or lookup entry
+    (UNSTOPPED_KINDS) that holds `unstopped`, whatever its status, since a failed, halted, refused or abandoned call's
+    container may still run as a finished one's may, and a lookup's fetcher, beside a broker that holds an API key, as
+    a call's; each says how it ended, the cleanup words a finished call recorded, and whether a later entry closed its
+    start (closing_entry), so a reader sees which of them nothing has settled at this head."""
+    out: list[Line] = []
+    for e in chain.entries:
+        data = e.get("data")
+        if e.get("kind") not in UNSTOPPED_KINDS or not isinstance(data, dict) or data.get("unstopped") is not True:
+            continue
+        what = UNSTOPPED_KINDS[e["kind"]]
+        status = data.get("status")
+        ended: list[Part] = [UNSTOPPED_ENDS[status]] if status in UNSTOPPED_ENDS else ["ended as ", _v(status, "text")]
+        said: list[Part] = [": ", _v(data.get("cleanup"), "text")] if data.get("cleanup") else []
+        start = data.get("start_entry")
+        opened = chain.by_seq.get(start) if type(start) is int else None
+        closed = closing_entry(chain.entries, opened) if opened is not None and opened.get("kind") == audit.CALL_STARTED else None
+        settled, cited = (_closed_by(chain, closed, what, opened["data"].get("daemon")) if closed is not None and opened is not None
+                          else (f"; nothing after it closes its start, so a container of the {what} may still run", []))
+        out.append(_fact(chain.claim("call", [e["seq"], *([closed] if closed is not None else []), *cited], [data.get("record_sha256")]),
+                         f"The {what} at audit chain entry {e['seq']} ", *ended, ", and its daemon did not confirm its containers were removed",
+                         *said, settled, "."))
+    return out
 
 
 # What section 9 says of an egress authority whose make entry has no end entry: the chain cannot show its key was dropped.
@@ -1730,6 +1833,46 @@ def _obtained(chain: _Chain, calls: list[Ran], renderer: str, confirm_records: M
         if i + 1 == len(ordered) or ordered[i + 1][0][0] != label:
             lines += confirms.get(label, [])
     return lines
+
+
+# What section 9 says, from knight.report/7 on, of a value a second tier call sealed into its label's slot when the
+# chain holds no outcome entry of that call: the call was killed or cut after the seal, so no record names
+# the value and _obtained, which reads records, says nothing of it, though the value sits sealed on disk. The line names
+# the label and the seal's key id, never the value, its hash or its length, and says the outcome is not recorded.
+SEALED_NO_OUTCOME = (": a value was sealed into its slot under key ", " by a call whose outcome is not recorded at this head",
+                     ", so no record names it; it is not confirmed real. Rotate it.")
+
+
+def _sealed_no_outcome(chain: _Chain) -> list[Line]:
+    """One line for each added tool_key entry of an obtain slot (toolkey.slot_name) whose call_id no done call entry of
+    the chain names, in chain order, citing the seal's entry: _obtained reads done calls' records alone, so a call that
+    has no outcome, or one that failed, was halted, refused or abandoned (knight reconcile writes the abandoned entry
+    for a call killed after its seal), leaves its value unnamed there. The line says how the call ended, or that its
+    outcome is not recorded, and cites that entry too."""
+    outcome: dict[Any, dict[str, Any]] = {}
+    for e in chain.entries:
+        if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("call_id") not in outcome:
+            outcome[e["data"].get("call_id")] = e
+    prefix = toolkey.slot_name("")
+    out: list[Line] = []
+    for e in chain.entries:
+        d = e.get("data")
+        if e.get("kind") != toolkey.TOOL_KEY_ENTRY or not isinstance(d, dict) or d.get("op") != "added":
+            continue
+        source, call_id = d.get("source"), d.get("call_id")
+        if not (isinstance(source, str) and source.startswith(prefix) and isinstance(call_id, str)):
+            continue
+        ended = outcome.get(call_id)
+        status = ended["data"].get("status") if ended is not None else None
+        if status == "done":
+            continue
+        how: list[Part] = ([SEALED_NO_OUTCOME[1]] if ended is None else
+                           [" by a call that ", *([UNSTOPPED_ENDS[status]] if status in UNSTOPPED_ENDS else ["ended as ", _v(status, "text")]),
+                            f" at audit chain entry {ended['seq']}"])
+        out.append(_fact(chain.claim("call", [e["seq"], *([ended["seq"]] if ended is not None else [])]), "Label ",
+                         _v(source[len(prefix):], OBTAIN_LABEL_KIND), SEALED_NO_OUTCOME[0], _v(d.get("key_id"), "hash"),
+                         f" at audit chain entry {e['seq']}", *how, SEALED_NO_OUTCOME[2]))
+    return out
 
 
 # What section 9 says, from knight.report/6 on, of the one confirming call a label may get: after
@@ -2271,7 +2414,7 @@ UNCLASSIFIED = "unclassified: the entry records no failure class"
 # that rests on no chain entry, so it carries no claim; the table's SHA-256 is in the report and in its
 # `report_rendered` entry. BY_DESIGN_3 is the table knight.report/1 to /4 printed, kept so a report any of them wrote
 # renders and lints as it did; BY_DESIGN is the table knight.report/5 prints, kept for the same reason, and BY_DESIGN_6
-# the table of knight.report/6, RENDERER.
+# the table of knight.report/6 and of knight.report/7, RENDERER, which adds no row.
 BY_DESIGN_3: tuple[tuple[str, str], ...] = (
     ("Denial of service", "No Knight profile floods or exhausts a target."),
     ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
@@ -2307,8 +2450,8 @@ BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, sepa
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
     """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
-    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other, so lint compares a report naming a renderer this
-    version does not hold with the newest."""
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 and /7), so lint compares a report
+    naming a renderer this version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
     if renderer in NO_AI:
@@ -2327,9 +2470,43 @@ def _reasons(data: dict[str, Any]) -> str:
     return "; ".join(str(r) for r in said) if isinstance(said, list) and said else "no reason recorded"
 
 
-def _where(data: dict[str, Any]) -> list[Part]:
-    return ["target ", _v(data.get("target"), "host"), ", lane ", _v(data.get("lane"), "name"), ", tool ", _v(data.get("tool"), "name"), ", profile ",
-            _v(data.get("profile"), "name")]
+# The value kind of a lane, tool or profile a call entry names that Knight's catalog does not hold. The
+# run loop holds a refused call's lane and tool to non-empty text alone and writes them as given, so either may be
+# anything; the sanitized tier prints such a value as a P- handle, as it prints a parameter, and lint rule 7 searches
+# it, since it is not a kept kind. A name the catalog holds stays a name. Under the renderers of NO_OPEN_STARTS such a
+# value is built as a name, as it was (_as_before).
+UNCATALOGUED_KIND = "uncatalogued_name"
+
+
+def _catalog_names() -> tuple[frozenset[str], dict[str, frozenset[str]]]:
+    """Every lane the catalog's tools name, and each tool's catalog profiles and planned profiles, read from the
+    catalog's bytes as they are now, so a catalog that changes is read again."""
+    return _names_of(tools.catalog_path().read_bytes())
+
+
+@functools.lru_cache(maxsize=4)
+def _names_of(raw: bytes) -> tuple[frozenset[str], dict[str, frozenset[str]]]:
+    catalog = tools.parse_catalog(raw)
+    lanes = frozenset(lane for t in catalog.values() if isinstance(t, dict) and isinstance(t.get("lanes"), list)
+                      for lane in t["lanes"] if isinstance(lane, str))
+    profiles = {name: frozenset([*(t["profiles"] if isinstance(t.get("profiles"), dict) else {}),
+                                 *(p for p in t.get("planned_profiles") or [] if isinstance(p, str))])
+                for name, t in catalog.items() if isinstance(t, dict)}
+    return lanes, profiles
+
+
+def _where(data: dict[str, Any], profile: bool = True) -> list[Part]:
+    """The target, lane, tool and profile of a call or query entry; with `profile` false, the first three alone, for a
+    `call_started` entry, which records no profile (commit.entry_data). A lane, tool or profile the catalog does not
+    hold is of UNCATALOGUED_KIND, any other a name."""
+    lanes, profiles = _catalog_names()
+    lane, tool, prof = data.get("lane"), data.get("tool"), data.get("profile")
+    of_tool = profiles.get(tool) if isinstance(tool, str) else None
+    held = (lane is None or (isinstance(lane, str) and lane in lanes), tool is None or of_tool is not None,
+            prof is None or prof == "" or (of_tool is not None and isinstance(prof, str) and prof in of_tool))
+    kinds = ["name" if ok else UNCATALOGUED_KIND for ok in held]
+    named: list[Part] = ["target ", _v(data.get("target"), "host"), ", lane ", _v(lane, kinds[0]), ", tool ", _v(tool, kinds[1])]
+    return [*named, ", profile ", _v(prof, kinds[2])] if profile else named
 
 
 def _covers(entry: str, target: str) -> bool:
@@ -2580,7 +2757,7 @@ def _mcp_fuzz_internal_note(rep: dict[str, Any]) -> list[Part]:
 
 def _mcp_fuzz_audience_note(rep: dict[str, Any]) -> list[Part]:
     # The server is a scope id, printed as the report prints any MCP server's scope id.
-    return ["The garbage token was refused in both runs; the operator's token was made for MCP server ", _v(rep.get("foreign_server"), "name"),
+    return ["The garbage token was refused in both runs; the operator's token was made for MCP server ", _v(rep.get("foreign_server"), MCP_SERVER_KIND),
             " on the operator's word, and Knight never connected to that server."]
 
 
@@ -3182,8 +3359,9 @@ def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
 
 
 def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes, renderer: str) -> Section:
-    """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, what the planner
-    skipped, the tester's own rows, and what Knight does not test by design, from the table of `renderer`."""
+    """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, from
+    knight.report/7 on every started call with no outcome at the head, what the planner skipped (`_newest_plans`), the
+    tester's own rows, and what Knight does not test by design, from the table of `renderer`."""
     lines: list[Line] = [_text("What the scope covered that was not tested, and why, from the audit chain at this head.")]
     calls_at = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
     key: tuple[str, ...]
@@ -3223,6 +3401,21 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
                            *_where(egroup[0]["data"]), f", {_plural(len(egroup), 'call', 'calls')}: the call was abandoned after it may have reached the target; ",
                            *_class(egroup[0]["data"]), "."))
+    if renderer not in NO_OPEN_STARTS:
+        # From knight.report/7 on: each call that committed its start and has no outcome entry at this head, listed
+        # and never refused, whatever else closed its start for a halt. A start records no
+        # profile (commit.entry_data), so its line names the target, lane and tool alone, and groups by those three.
+        started = [e for e in audit.no_outcome_starts(chain.entries) if isinstance(e.get("data"), dict)]
+        for sgroup in _by_place(started, profile=False).values():
+            if audit.is_lookup(sgroup[0]):
+                # An OSINT lookup asked the public source its start names as `tool` and holds no target; the lane is
+                # in the group's key, so its starts never fold with a tool's.
+                lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), "Started, no outcome recorded at this head: OSINT lookup of source ",
+                                   _v(sgroup[0]["data"].get("tool"), "name"), f", {_plural(len(sgroup), 'lookup', 'lookups')}: {audit.NO_OUTCOME_LOOKUP_WORDS}; ",
+                                   *_class(sgroup[0]["data"]), "."))
+                continue
+            lines.append(_fact(chain.claim("call", [e["seq"] for e in sgroup]), "Started, no outcome recorded at this head: ", *_where(sgroup[0]["data"], profile=False),
+                               f", {_plural(len(sgroup), 'call', 'calls')}: {audit.NO_OUTCOME_WORDS}; ", *_class(sgroup[0]["data"]), "."))
     queries: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for e in chain.entries:
         d = e.get("data")
@@ -3234,9 +3427,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
         lines.append(_fact(chain.claim("call", [e["seq"] for e in qgroup]), f"OSINT query {key[0]}: source ", _v(d.get("source"), "name"), ", subject ",
                            _v(d.get("subject_kind"), "name"), " ", _v(d.get("subject"), "host"), f", {_plural(len(qgroup), 'query', 'queries')}: ",
                            _v(_reasons(d), "text"), "; ", *_class(d), "."))
-    plans = [e for e in chain.entries if e.get("kind") == decision.PLAN and isinstance(e.get("data"), dict)]
-    if plans:
-        last = plans[-1]
+    for last in _newest_plans(chain, renderer):
         for note in last["data"].get("skipped") or []:
             if isinstance(note, dict):
                 lines.append(_fact(chain.claim("plan", [last["seq"]]), f"Skipped by the planner at audit chain entry {last['seq']}: ", _v(note.get("entry"), "host"),
@@ -3251,6 +3442,22 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in BEFORE_THE_BASIS:
         lines += _stand_in_calls(chain, calls_at)
     return Section(7, "Not tested and why", tuple(lines))
+
+
+def _newest_plans(chain: _Chain, renderer: str) -> list[dict[str, Any]]:
+    """The plan entries whose skipped rows section 7 prints, in the order of their seqs. A loop pass writes one plan for
+    each rule set, so from knight.report/7 on this is the newest plan entry of each rule set its `rules` field names,
+    and the newest of the entries that name none, which group as one under the rule before. The renderers of
+    NO_OPEN_STARTS keep that rule, the newest plan entry alone, so a report one of them wrote renders as it did (the
+    M5 chain hunt, chain 3)."""
+    plans = [e for e in chain.entries if e.get("kind") == decision.PLAN and isinstance(e.get("data"), dict)]
+    if renderer in NO_OPEN_STARTS:
+        return plans[-1:]
+    newest: dict[str | None, dict[str, Any]] = {}
+    for e in plans:
+        rules = e["data"].get("rules")
+        newest[rules if isinstance(rules, str) else None] = e
+    return sorted(newest.values(), key=lambda e: e["seq"])
 
 
 def _stand_in_calls(chain: _Chain, calls_at: list[dict[str, Any]]) -> list[Line]:
@@ -3457,7 +3664,7 @@ def _not_judged(chain: _Chain, calls: list[Ran], failed: list[Ran]) -> list[Line
     lines: list[Line] = []
     for (server, target, why), group in groups.items():
         d = group[0][1]
-        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        named: list[Part] = ["MCP server ", _v(server, MCP_SERVER_KIND)] if server is not None else ["an MCP server with no scope id"]
         judged = ("that call judged no tool" if len(group) == 1 else "those calls judged no tool") if (server, target) in read \
             else "no tool of that server was judged"
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not judged: ", *named, ", target ",
@@ -3488,7 +3695,7 @@ def _no_tools(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((server if isinstance(server, str) else None, str(d.get("target"))), []).append(c)
     lines: list[Line] = []
     for (server, _target), group in groups.items():
-        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        named: list[Part] = ["MCP server ", _v(server, MCP_SERVER_KIND)] if server is not None else ["an MCP server with no scope id"]
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "No tool listed: ", *named, ", target ",
                            _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'inspect call', 'inspect calls')}: the server lists "
                            "no tools, so Knight had no tool of it to judge."))
@@ -3523,7 +3730,7 @@ def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
             groups.setdefault((server if isinstance(server, str) else None, str(d.get("target")), key), []).append(c)
     lines: list[Line] = []
     for (server, _target, key), group in groups.items():
-        named: list[Part] = ["MCP server ", _v(server, "name")] if server is not None else ["an MCP server with no scope id"]
+        named: list[Part] = ["MCP server ", _v(server, MCP_SERVER_KIND)] if server is not None else ["an MCP server with no scope id"]
         them = "it" if len(group) == 1 else "them"
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not judged: ", *named, ", target ",
                            _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'definitions run', 'definitions runs')}: "
@@ -3531,11 +3738,14 @@ def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
     return lines
 
 
-def _by_place(entries: list[dict[str, Any]]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+def _by_place(entries: list[dict[str, Any]], profile: bool = True) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    """`entries` grouped by target, lane, tool and profile, in first seen order; with `profile` false, by the first
+    three alone, as `_where` names them."""
     out: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     for e in entries:
         d = e["data"]
-        out.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile"))), []).append(e)
+        key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")))
+        out.setdefault((*key, str(d.get("profile"))) if profile else key, []).append(e)
     return out
 
 
@@ -3544,14 +3754,62 @@ STOP_KINDS = ("halt", "resume", "lane_stopped", "injection_suspected", "pause_ac
               "credential_renew_failed", audit.REPAIRED, osint.STOPPED)
 
 
-def _stop_parts(kind: str, d: dict[str, Any]) -> list[Part]:
+# The kinds section 8 lists under knight.report/7 and later besides STOP_KINDS: a halt that did not
+# confirm every container stopped writes a halt_incomplete entry after it (audit.halt), which the renderers of
+# NO_OPEN_STARTS never print, so a report one of them signed renders as it did.
+STOP_KINDS_7 = (audit.HALT_INCOMPLETE,)
+
+
+def _kill_parts(d: dict[str, Any], renderer: str) -> list[Part]:
+    """What a stop's kill (audit.stop_containers) did not do, under knight.report/7 and later:
+    the error the kill reported, how many containers it did not confirm removed, never their names, and the
+    error of the look for stopped leftovers on a daemon whose kill answered. Each error quotes a daemon's words, so the
+    sanitized tier withholds it as a proof's reason (REASON). Nothing for an older renderer or a kill that held."""
+    if renderer in NO_OPEN_STARTS:
+        return []
+    out: list[Part] = []
+    left = d.get("containers_left")
+    if d.get("kill_error"):
+        out += ["; the kill reported an error: ", _v(d.get("kill_error"), REASON)]
+    if isinstance(left, list) and left:
+        out.append(f"; {_plural(len(left), 'container', 'containers')} not confirmed removed")
+    if d.get("stopped_error"):
+        out += ["; the look for stopped leftovers failed: ", _v(d.get("stopped_error"), REASON)]
+    return out
+
+
+def _stop_parts(kind: str, d: dict[str, Any], renderer: str = RENDERER) -> list[Part]:
     """What one stop or incident entry says, in Knight's words around the values it holds."""
+    if kind == audit.HALT_INCOMPLETE:
+        # The halt it follows, then each cause the entry types, in fixed words that name no daemon or socket: the
+        # daemons that hold this engagement's recorded work and were not reached (audit._gaps' groups), how many of
+        # them now report another id, that no daemon was reached, and that the chain did not verify. Any other cause
+        # (a container a reached daemon still listed, a leftover, a skipped sweep, an unwritten halt file, an unread
+        # chain) is in the reason alone, which names daemons and their sockets, so the sanitized tier withholds it as a
+        # proof's reason (REASON); the line never prints a count of 0.
+        daemons = [g for g in d.get("daemons") or [] if isinstance(g, dict)] if isinstance(d.get("daemons"), list) else []
+        replaced = sum(1 for g in daemons if g.get("reported_id") is not None)
+        causes: list[str] = []
+        if daemons:
+            n = len(daemons)
+            causes.append(f"{_plural(n, 'daemon', 'daemons')} that {'holds' if n == 1 else 'hold'} this engagement's recorded work "
+                          f"{'was' if n == 1 else 'were'} not reached" + (f", {replaced} of them now reporting another id" if replaced else ""))
+        if d.get("none_reached") is True:
+            causes.append("no Docker daemon was reached")
+        if d.get("chain_verified") is False:
+            causes.append("the audit chain did not verify")
+        # The typed causes are some of the causes at most (a container a reached daemon still listed, a leftover, an
+        # unwritten halt file are typed by no field), so the line always ends them with words that send the reader to
+        # the reason for every cause, in both tiers.
+        return ["the halt at entry ", _v(d.get("halt_entry"), "text"), " did not confirm every container stopped",
+                "".join(f", {c}" for c in causes), "; the reason gives every cause: ", _v(d.get("reason"), REASON), "."]
     if kind == "halt":
         return ["halt by ", _v(d.get("by"), "name"), ": ", _v(d.get("reason"), "text"), "."]
     if kind == "resume":
         return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
     if kind == "lane_stopped":
-        return ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", _v(d.get("target"), "host"), ": ", _v(_reasons(d), "text"), "."]
+        stopped: list[Part] = ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", _v(d.get("target"), "host"), ": ", _v(_reasons(d), "text")]
+        return [*stopped, *_kill_parts(d, renderer), "."]
     if kind == "injection_suspected":
         seen = d.get("refusals")
         n = len(seen) if isinstance(seen, list) else 0
@@ -3575,16 +3833,20 @@ def _stop_parts(kind: str, d: dict[str, Any]) -> list[Part]:
                 _v(head.get("seq"), "text"), " was cut."]
     if d.get("cause"):
         out += ["; cause ", _v(d.get("cause"), "name")]
-    return [*out, "."]
+    # A revoked proof kills the engagement's containers as a lane stop does (authorize.py, audit.stop_containers), and
+    # its entry holds the same three fields, so its line says what the kill did not do the same way.
+    return [*out, *(_kill_parts(d, renderer) if kind == "authorization_revoked" else []), "."]
 
 
-def _stops(chain: _Chain) -> Section:
-    """Section 8: every halt, resume, lane stop, pause, revocation and chain repair, and the calls a stop's cause or a lost runner ended."""
+def _stops(chain: _Chain, renderer: str = RENDERER) -> Section:
+    """Section 8: every halt, resume, lane stop, pause, revocation and chain repair, and the calls a stop's cause or a lost
+    runner ended; under knight.report/7 and later, each halt that did not confirm every container stopped too."""
     lines: list[Line] = []
+    kinds = STOP_KINDS if renderer in NO_OPEN_STARTS else (*STOP_KINDS, *STOP_KINDS_7)
     for e in chain.entries:
-        if e.get("kind") in STOP_KINDS and isinstance(e.get("data"), dict):
+        if e.get("kind") in kinds and isinstance(e.get("data"), dict):
             lines.append(_fact(chain.claim("stop", [e["seq"]]), f"At audit chain entry {e['seq']}, written ", _v(e.get("time"), "time"), ": ",
-                               *_stop_parts(str(e["kind"]), e["data"])))
+                               *_stop_parts(str(e["kind"]), e["data"], renderer)))
     caused: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     key: tuple[str, ...]
     for e in chain.entries:
@@ -3611,7 +3873,8 @@ def _stops(chain: _Chain) -> Section:
 # key apart from the loot kinds (cookie, url_secret and the rest); a handle is made again at each render and never stored.
 # The prefix of each kind of handle the sanitized tier writes. A garak probe (G-) and an AI endpoint's scope id (E-) each
 # take a kind of their own: a dotted probe name is no host, and neither is a path or a public hash (P-).
-HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-", "ai_endpoint": "E-"}
+# An MCP server's scope id (M-) takes one too, from knight.report/7 on.
+HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-", "garak_probe": "G-", "ai_endpoint": "E-", "mcp_server": "M-"}
 
 # --- a proof's reason in the sanitized tier ---------------
 # A proof's or a revoked proof's reason is free text authorize.py and doh.py build, and many of their raises quote a
@@ -3771,7 +4034,12 @@ LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
 BY_FIELD = ("host", "address", "path", "param", "url")
 # The value kinds the token table learns: those above, and a scanner's evidence excerpt or attack, which no line of
 # the sanitized tier prints but free text can quote; one shorter than `MIN_EXCERPT` is never replaced in free text.
-LEARNED = (*BY_FIELD, "excerpt")
+# From knight.report/7 on, an MCP server's scope id and a lane, tool or profile the catalog does not hold too: a
+# refusal's reason quotes them (profile.load's "no usable profile for <lane>/<tool>/<profile>"), so the handle a line
+# prints them by must stand in the reason as well, and lint rule 7 searches them. Under the renderers of
+# NO_OPEN_STARTS neither kind is built (_as_before), so what those learn is what they learned. The MCP server's kind
+# is written by its value, MCP_SERVER_KIND, which this module defines further down; a test holds the two equal.
+LEARNED = (*BY_FIELD, "excerpt", "mcp_server", UNCATALOGUED_KIND)
 # A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -3795,6 +4063,28 @@ ODD_TOOL_KIND = "tool_name_sha256"
 # tier prints the id as its keyed `E-` handle, a kind of its own, never as written, and its note then
 # says what that handle stands for (AI_ENDPOINT_NOTE). The full tier prints the id as written.
 AI_ENDPOINT_KIND = "ai_endpoint"
+# The value kind of an MCP server's scope id. The schema holds mcp_servers[].id to no shape and
+# profile.MCP_SERVER_ID takes dots, so an id may be a host; the sanitized tier prints it as its keyed M- handle, as it
+# prints an AI endpoint's, and its note says so (MCP_SERVER_NOTE). The full tier prints it as written. Under the
+# renderers of NO_OPEN_STARTS a value of this kind is built as a name, as it was (_as_before).
+MCP_SERVER_KIND = "mcp_server"
+
+
+# The value kinds knight.report/7 added, each with the kind the renderers of NO_OPEN_STARTS built the same value as, so a
+# report one of them signed sanitizes and lints as it did.
+KINDS_BEFORE_7 = {MCP_SERVER_KIND: "name", UNCATALOGUED_KIND: "name"}
+
+
+def _as_before(sections: tuple[Section, ...]) -> tuple[Section, ...]:
+    """`sections` with each value of a kind knight.report/7 added built as the kind it had before (KINDS_BEFORE_7)."""
+
+    def part(p: Part) -> Part:
+        return Value(p.text, KINDS_BEFORE_7[p.kind]) if isinstance(p, Value) and p.kind in KINDS_BEFORE_7 else p
+
+    return tuple(dataclasses.replace(s, lines=tuple(dataclasses.replace(line, parts=tuple(part(p) for p in line.parts)) for line in s.lines))
+                 for s in sections)
+
+
 # The value kind of a SHA-256 of guessable public text: the hash of an mcp tool's description, and of an mcp
 # inventory's whole output, whose bytes a public server's name, tools and an address give. The full tier prints each as
 # it is; the sanitized tier prints its keyed `P-` handle, so "same" or "changed" still reads across two inventories.
@@ -3896,6 +4186,11 @@ class _Handles:
             # A `P-` handle, as for a parameter; a short excerpt, such as one word ZAP kept, would replace that word
             # wherever it stands, so it is left alone (`MIN_EXCERPT`).
             return [(text, self.of("path", text))] if len(text) >= MIN_EXCERPT else []
+        # The handle sanitize prints each by (`clean`), so the reason and the line name the value by one handle.
+        if value.kind == MCP_SERVER_KIND:
+            return [(text, self.of("mcp_server", text))]
+        if value.kind == UNCATALOGUED_KIND:
+            return [(text, self.of("path", text))]
         out = [(text, self.url(text))]
         u = urllib.parse.urlsplit(text)
         if u.scheme and u.netloc:
@@ -4246,6 +4541,8 @@ def sanitize(model: Model, engagement: str) -> Model:
         if part.kind == AI_ENDPOINT_KIND:
             # Before the finding id and Knight's own text checks, so an id of any shape prints as its handle.
             return Value(handles.of("ai_endpoint", part.text), AI_ENDPOINT_KIND)
+        if part.kind == MCP_SERVER_KIND:
+            return Value(handles.of("mcp_server", part.text), MCP_SERVER_KIND)
         if part.kind == TITLE:
             # Knight's own ai or mcp title rebuilt from its template with the name's replacement in the name's place;
             # any other, the catalog's name, the rule id or the fixed line (option (ii)), scrubbed as any text is, so a
@@ -4270,7 +4567,7 @@ def sanitize(model: Model, engagement: str) -> Model:
             return part
         if part.kind in ("host", "address"):
             return Value(handles.host(part.text), part.kind)
-        if part.kind in ("path", "param"):
+        if part.kind in ("path", "param", UNCATALOGUED_KIND):
             return Value(handles.of("path", part.text), part.kind)
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
@@ -4384,6 +4681,8 @@ SANITIZED_NOTE = ("In this tier hosts and addresses are H- and A- handles, and p
 # What the sanitized tier's note adds when a line of it names an AI endpoint by its handle (AI_ENDPOINT_KIND); a tier
 # with no such line says nothing of it, so the note of every other report is the bytes it was.
 AI_ENDPOINT_NOTE = " A section 7 or section 9 line names an AI endpoint by an E- handle of its scope id, made under the same key."
+# What the note adds when a line names an MCP server by its handle (MCP_SERVER_KIND); a tier with none says nothing of it.
+MCP_SERVER_NOTE = " A line that names an MCP server names it by an M- handle of its scope id, made under the same key."
 # What the note adds when a garak finding's title names its probe by a G- handle; a tier with none says nothing of it.
 GARAK_PROBE_NOTE = " A garak finding's title names its probe by a G- handle of the probe's name, made under the same key."
 # The title the sanitized tier writes for a garak finding: findings.AI_TITLE with the probe's G- handle in its place.
@@ -4394,6 +4693,11 @@ def _names_garak_probe(model: Model) -> bool:
     """True when a title of `model` names a garak probe by its G- handle (GARAK_TITLE_SHOWN)."""
     return any(isinstance(p, Value) and p.kind == TITLE and GARAK_TITLE_SHOWN.fullmatch(p.text)
                for sec in model.sections for line in sec.lines for p in line.parts)
+
+
+def _names_kind(model: Model, kind: str) -> bool:
+    """True when a line of `model` holds a value of `kind`."""
+    return any(isinstance(p, Value) and p.kind == kind for sec in model.sections for line in sec.lines for p in line.parts)
 
 
 def _names_ai_endpoint(model: Model) -> bool:
@@ -4415,6 +4719,7 @@ def render(model: Model, tier: str) -> bytes:
         markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(model.renderer) + markdown_text("."),
         "",
         *([markdown_text(SANITIZED_NOTE + (AI_ENDPOINT_NOTE if _names_ai_endpoint(model) else "")
+                         + (MCP_SERVER_NOTE if _names_kind(model, MCP_SERVER_KIND) else "")
                          + (GARAK_PROBE_NOTE if _names_garak_probe(model) else "")), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
         + markdown_text(". That entry was written ") + markdown_code(model.head_time) + markdown_text("."),
@@ -4502,13 +4807,13 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_AI, RENDERER)
+RENDERERS = (*NO_OPEN_STARTS, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
 INDEX_ROW = re.compile(r"\| (c[0-9]+) \| ")
 # The handles the sanitized tier writes, and a loot handle cut to its kind, which it keeps.
-HANDLE = re.compile(r"[HAPGE]-[0-9a-f]{12}")
+HANDLE = re.compile(r"[HAPGEM]-[0-9a-f]{12}")
 KIND_ONLY = re.compile(r"\{loot:[a-z_]+\}")
 # A link whose host is not an H- or A- handle.
 REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
@@ -4764,7 +5069,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         problems.append("the notes file given is not the one the report was rendered with: its SHA-256 differs")
     model: Model | None = None
     try:
-        model = build(engagement, verified, seq, loaded, renderer)
+        model = build(engagement, verified, seq, loaded, renderer, public_key=Path(pub))
         again = render(sanitize(model, engagement) if tier == "sanitized" else model, tier)
     except (ReportError, findings.FindingError, VerifyError) as exc:
         problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")
@@ -4815,11 +5120,13 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
                 problems.append(f"the sanitized tier cannot be rendered again at audit chain entry {seq}: {exc}")
         problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified, not_tested, history=history)
     if model is None:
-        return problems
+        # A rejection that does not verify makes the model refuse (findings.collect_complete), so rule 5 still names
+        # each such entry in its own words (B-L1).
+        return [*problems, *_rejections(entries, Path(pub), verified, history=history, placed=_pair_place(chain, public_pair(Path(pub)), engagement))]
 
     # Rule 5: section 4 holds only findings verified at the head that no rejection names.
     try:
-        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI)
+        found = findings.collect_complete(engagement, seq, ai=renderer not in NO_AI, public_key=Path(pub))
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     # The entries end at the pinned head, which may stand before the chain's signer_pair entry, so the place is the whole
@@ -5732,7 +6039,7 @@ def _rejections(entries: list[dict[str, Any]], pub: Path, verified_scope: dict[s
                 history: list[int] | None = None, placed: tuple[int, str | None] | None = None) -> list[str]:
     """Rule 5: every `finding_rejected` entry up to the head carries a statement the operator signed as a rejection, by
     its place against the chain's signer_pair entry (`audit.statement_signed`), by a signer the scope's signer policy
-    takes. findings.collect checks only its shape, since it holds no public key. Each entry that counts as history,
+    takes. findings.collect checks its statement with the same pair and place, but not the signer policy. Each entry that counts as history,
     before the place, has its sequence number added to `history` when it is given.
 
     `placed`, when given, is what `_pair_place` says of the whole chain, for `entries` that end at a head before its
@@ -5879,7 +6186,8 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     loaded = load_notes(Path(notes))
     try:
         # The findings as the pair's renderer read them, so the lists signed are the ones the report shows.
-        found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL, ai=one.get("renderer") not in NO_AI)
+        found = findings.collect_complete(engagement, seq, reopen=one.get("renderer") not in DROPS_FINAL, ai=one.get("renderer") not in NO_AI,
+                                          public_key=Path(pub))
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc

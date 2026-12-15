@@ -710,7 +710,7 @@ def confirm_scan(ledger: Ledger, origin: dict[str, Any]) -> tuple[str, list[dict
                                                           "tool": "confirm", "profile": "bearer", "target": TARGET, "address": APPROVED,
                                                           "confirm": {"label": label}})
     line = {"tool": "confirm", "op": "bearer", "result": "accepted", "http_status": None, "body_sha256": hashlib.sha256(b"{}").hexdigest(),
-            "body_bytes": 2, "body_whole": True}
+            "body_bytes": 2, "body_whole": True, "nonce": hashlib.sha256(b"confirm nonce").hexdigest()}
     keep_record(ledger, "confirm_v1", (json.dumps(line) + "\n").encode(),
                 {"engagement": ENGAGEMENT, "run_id": "c2", "lane": "web", "tool": "confirm", "profile": "bearer", "target": TARGET,
                  "resolved_address": APPROVED, "egress_port": CONFIRM_PORT, "inputs": {"port": CONFIRM_PORT, "obtain": label}},
@@ -1017,7 +1017,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
              "not_tested": [{"area": ledger.issue("T", "notes", "prose"), "reason": ledger.issue("T", "notes", "prose")}]}
 
     seen: list[tuple[str, Any]] = []
-    walked = spied_build(report, monkeypatch, verified, notes, tmp_path / "unquoted.yaml", seen)
+    walked = spied_build(report, monkeypatch, verified, notes, tmp_path / "unquoted.yaml", seen, public_key=pub)
 
     # The quoting step: every S marker into a halt reason, the notes and a signed rejection reason.
     rejected = [(f["vrej"], ledger.issue("T", "rejection", "text")), (f["crej"], ledger.issue("T", "rejection", "text"))]
@@ -1042,7 +1042,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     notes_path = tmp_path / "notes.yaml"
 
     seen = []
-    read = spied_build(report, monkeypatch, verified, notes, notes_path, seen)
+    read = spied_build(report, monkeypatch, verified, notes, notes_path, seen, public_key=pub)
     model = seen[-1][1]
     clean = report.sanitize(model, ENGAGEMENT)
     full, sanitized = report.render(model, "full"), report.render(clean, "sanitized")
@@ -1057,7 +1057,7 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     written = {p.name: p.read_bytes() for p in sorted(out.iterdir()) if p.name != kept["full"].name}
     written["new chain entries"] = json.dumps([e for e in audit.entries(ENGAGEMENT) if e["seq"] not in before]).encode()
     bodies = [body for name, got in seen if name == "records.Reader.vouched_records" for _e, _d, body in got]
-    collected = findings.collect(ENGAGEMENT)
+    collected = findings.collect(ENGAGEMENT, public_key=pub)
     return Canary(ledger, full, sanitized, walked, read, lint, report.render(dataclasses.replace(model, hidden=()), "full"),
                   [*collected, probe_found(), ai_found, obtained_found(collected, origin, obtained)], audit.entries(ENGAGEMENT), bodies, len(clean.hidden),
                   tuple(v.text for v in model.hidden), len(report._token_table(model, report._Handles(ENGAGEMENT))[0]), written,
@@ -1065,14 +1065,15 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
 
 
 def spied_build(report: Any, monkeypatch: Any, verified: dict[str, Any], notes: dict[str, Any], notes_path: Path,
-                seen: list[tuple[str, Any]]) -> list[tuple[str, str, str]]:
+                seen: list[tuple[str, Any]], *, public_key: Path | None = None) -> list[tuple[str, str, str]]:
     """Build the report with its readers spied on; every string it was handed, with the reader and path. The model
-    built is the last item of `seen`, under the name `model`."""
+    built is the last item of `seen`, under the name `model`. `public_key` is report.build's: the canary's rejections
+    move their findings only when the build reads them with the operator's key (B-L1)."""
     notes_path.write_text(yaml.safe_dump(notes, sort_keys=False, width=10**6))
     with monkeypatch.context() as m:
         spy(m, seen)
         loaded = report.load_notes(notes_path)
-        model = report.build(ENGAGEMENT, verified, None, loaded)
+        model = report.build(ENGAGEMENT, verified, None, loaded, public_key=public_key)
     walked = [(name, at, leaf) for name, got in seen for at, leaf in walk(got)]
     walked += [("build.verified_scope", at, leaf) for at, leaf in walk(verified)]
     walked += [("build.notes", at, leaf) for at, leaf in walk(loaded.data)]

@@ -847,7 +847,7 @@ def test_a_signed_rejection_drops_the_finding_with_its_reason(tmp_path, home, ke
     said = json.loads(data["statement"])
     assert (said["engagement"], said["finding"], said["reason"], said["operator"]) == (ENGAGEMENT, other["id"], REASON, "operator-1")
     signer.verify("reject", data["statement"].encode(), data["signature"], scope.public_pair(keys[1]))
-    got = by_id(other["id"])
+    got = by_id_at(other["id"], public_key=keys[1])
     assert got["status"] == "dropped" and got["reproduce"] == {} and findings.problems(got) == []
     assert got["verification"] == {"result": "rejected", "by": {"kind": "tester", "name": "operator-1"}, "time": entry["time"],
                                    "chain_seq": entry["seq"], "evidence_sha256": None, "reason": REASON}
@@ -860,7 +860,7 @@ def test_a_signed_rejection_drops_the_finding_with_its_reason(tmp_path, home, ke
     v = verdict("finding_replayed", f, rep)
     assert cli.main(reject_args(path, keys, f["id"])) == 0
     second = rejections()[-1]
-    got = by_id(f["id"])
+    got = by_id_at(f["id"], public_key=keys[1])
     assert got["status"] == "dropped" and got["verification"]["result"] == "rejected" and got["verification"]["by"]["kind"] == "tester"
     assert got["reproduce"]["chain_seq"] == rep["seq"] and findings.problems(got) == []
     assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [rep["seq"], v["seq"], second["seq"]]
@@ -872,11 +872,12 @@ def test_a_signed_rejection_drops_the_finding_with_its_reason(tmp_path, home, ke
     assert "no finding" in capsys.readouterr().err
     assert cli.main(reject_args(path, keys, other["id"], reason=" ")) == 2
     assert len(rejections()) == 2
-    # A rejection entry whose statement names another finding than the entry does stops the listing.
-    third = next(g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate")
+    # A rejection entry whose statement names another finding than the entry does stops the listing read with the key:
+    # its statement verifies, so its shape is read (one that does not verify is named before it).
+    third = next(g for g in findings.collect(ENGAGEMENT, public_key=keys[1]) if g["status"] == "candidate")
     audit.append(ENGAGEMENT, "finding_rejected", {**data, "finding": third["id"]})
     with pytest.raises(findings.FindingError, match="statement"):
-        findings.collect(ENGAGEMENT)
+        findings.collect(ENGAGEMENT, public_key=keys[1])
 
 
 def test_a_rejection_with_the_key_file_alone_is_refused_when_approvers_are_pinned(tmp_path, home, keys, monkeypatch, capsys):
@@ -900,7 +901,7 @@ def test_a_rejection_with_the_key_file_alone_is_refused_when_approvers_are_pinne
     signer = entry["data"]["signer"]
     assert signer["kind"] == "webauthn" and signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
     assert "passkey" not in entry["data"] and "authenticator_data" not in json.dumps(entry["data"])
-    assert by_id(f["id"])["status"] == "dropped"
+    assert by_id_at(f["id"], public_key=keys[1])["status"] == "dropped"
 
 
 def test_a_rejection_stales_plans_made_before_it(tmp_path, home, keys):
@@ -960,7 +961,7 @@ def test_a_rejection_on_a_fresh_chain_carries_the_signer_pair_entry_and_stores_t
     document = entry["data"]["signature"]
     assert isinstance(document, dict) and document["format"] == 2
     signer.verify("reject", entry["data"]["statement"].encode(), document, pair)
-    assert by_id(f["id"])["status"] == "dropped"
+    assert by_id_at(f["id"], public_key=keys[1])["status"] == "dropped"
 
 
 @pytest.mark.parametrize("forged", ["a key file whose ML-DSA half is another pair's", "a document with its ML-DSA half stripped"])
@@ -1005,7 +1006,8 @@ def test_a_rejection_whose_ml_dsa_half_does_not_hold_is_refused_before_the_passk
 
 def test_a_rejection_entry_holds_hex_history_or_a_document_and_nothing_else(tmp_path, home, keys):
     # Failing before W2: the reader took a stored signature only as a string, so a rejection holding the pair's
-    # document stopped the listing. The reader has no key: it holds the stored value to the two forms Knight writes.
+    # document stopped the listing. A stored value of either form Knight writes verifies at its place, and one of
+    # neither form never verifies.
     signed(tmp_path, keys)
     scan()
     listed = findings.collect(ENGAGEMENT)
@@ -1020,10 +1022,300 @@ def test_a_rejection_entry_holds_hex_history_or_a_document_and_nothing_else(tmp_
     rejection(first, lambda text: pairfix.ed25519_hex(text, keys[0]))
     pairfix.place(ENGAGEMENT, keys[0], keys[1], "operator-1")
     rejection(second, lambda text: pairfix.pair_signed("reject", text, keys[0]))
-    assert [by_id(f["id"])["status"] for f in (first, second)] == ["dropped", "dropped"]
-    rejection(third, lambda text: [pairfix.ed25519_hex(text, keys[0])])
-    with pytest.raises(findings.FindingError, match="carries no signature and signer"):
-        findings.collect(ENGAGEMENT)
+    assert [by_id_at(f["id"], public_key=keys[1])["status"] for f in (first, second)] == ["dropped", "dropped"]
+    # A stored value of neither form verifies with no pair, so it is named and moves nothing before its
+    # shape is read; it stopped the listing with "carries no signature and signer" before.
+    late = rejection(third, lambda text: [pairfix.ed25519_hex(text, keys[0])])
+    for pub in (None, keys[1]):
+        unverified: list[int] = []
+        listed = {g["id"]: g for g in findings.collect(ENGAGEMENT, public_key=pub, unverified=unverified)}
+        assert listed[third["id"]]["status"] == "candidate" and unverified[-1] == late["seq"]
+
+
+# --- A finding rejection moves a finding only when its statement verifies with the operator's pair -
+
+
+def appended_rejection(f, signature, signer=None):
+    """A `finding_rejected` entry for candidate `f` in the shape Knight writes, its stored signature `signature` (a
+    function of the statement's bytes, or a value), appended with plain audit.append as a forger with write access would."""
+    text = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": f["id"], "status": "candidate", "head": {"seq": 0, "hash": "0" * 64},
+                       "reason": REASON, "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+    stored = signature(text.encode()) if callable(signature) else signature
+    return audit.append(ENGAGEMENT, "finding_rejected", {"finding": f["id"], "reason": REASON, "statement": text, "signature": stored,
+                                                         "signer": signer or {"kind": "ed25519"}})
+
+
+def test_a_rejection_whose_signature_is_junk_moves_nothing_and_is_named(tmp_path, home, keys):
+    # Before the fix a signature "x" beside a signer of kind ed25519
+    # dropped the finding, since the reader checked only the signature's type and the signer's kind.
+    signed(tmp_path, keys)
+    scan()
+    f = findings.collect(ENGAGEMENT)[0]
+    entry = appended_rejection(f, "x")
+    assert by_id(f["id"])["status"] == "candidate"
+    unverified: list[int] = []
+    (got,) = [g for g in findings.collect(ENGAGEMENT, public_key=keys[1], unverified=unverified) if g["id"] == f["id"]]
+    assert got["status"] == "candidate" and got["verification"] is None and unverified == [entry["seq"]]
+    # The entry was named, so it is still in the finding's life.
+    assert findings.lifecycle(ENGAGEMENT)[f["id"]] == [entry]
+    # A signed or scored reader refuses rather than list a finding a rejection names as a candidate.
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect_complete(ENGAGEMENT, public_key=keys[1])
+    assert str(caught.value) == (f"the findings are not listed: 1 finding rejection did not verify with the operator's public key, at audit "
+                                 f"chain entry {entry['seq']}, so it moves nothing; knight findings --pub names each; "
+                                 f"{findings.UNVERIFIED_STANDS}")
+
+
+def test_a_rejection_that_does_not_verify_is_named_before_its_shape_or_its_finding_is_read(tmp_path, home, keys):
+    # Failing before the fix: the reader held a rejection to its shape and to a
+    # reported finding before it asked whether the operator signed it, so an unsigned one with no reason, or one naming
+    # a finding nobody reported, raised FindingError and stopped the listing.
+    signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    no_reason = audit.append(ENGAGEMENT, "finding_rejected", {"finding": f["id"], "statement": "{}", "signature": "x", "signer": {"kind": "ed25519"}})
+    nobody = appended_rejection({"id": "F-" + "0" * 16}, "x")
+    for pub in (None, keys[1]):
+        unverified: list[int] = []
+        listed = {g["id"]: g for g in findings.collect(ENGAGEMENT, public_key=pub, unverified=unverified)}
+        assert listed[f["id"]]["status"] == "candidate" and unverified == [no_reason["seq"], nobody["seq"]]
+    # The one naming a reported finding is in its life; the one naming none is in no life.
+    assert findings.lifecycle(ENGAGEMENT)[f["id"]] == [no_reason]
+    # The signed and scored readers still refuse (collect_complete is unchanged here).
+    with pytest.raises(findings.FindingError, match=f"^the findings are not listed: 2 finding rejections did not verify with the operator's public "
+                                                    f"key, at audit chain entries {no_reason['seq']}, {nobody['seq']},"):
+        findings.collect_complete(ENGAGEMENT, public_key=keys[1])
+    # One the operator's pair did sign is held to its shape as before: a signed statement that states no reason stops the read.
+    text = json.dumps({"engagement": ENGAGEMENT, "reject": "finding", "finding": f["id"], "status": "candidate", "head": {"seq": 0, "hash": "0" * 64},
+                       "operator": "operator-1", "time": "2026-12-04T00:00:00Z"}, sort_keys=True)
+    audit.append(ENGAGEMENT, "finding_rejected", {"finding": f["id"], "statement": text, "signature": pairfix.pair_signed("reject", text.encode(), keys[0]),
+                                                  "signer": {"kind": "pair"}})
+    with pytest.raises(findings.FindingError, match="states no reason or no operator"):
+        findings.collect(ENGAGEMENT, public_key=keys[1])
+    # Read with no key, nothing is checked as signed, so it too is only named.
+    unverified = []
+    findings.collect(ENGAGEMENT, unverified=unverified)
+    assert len(unverified) == 3
+
+
+def test_a_real_rejection_drops_the_finding_with_the_key_and_moves_nothing_without_it(tmp_path, home, keys):
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    assert by_id(f["id"])["status"] == "candidate"
+    unverified: list[int] = []
+    (bare,) = [g for g in findings.collect(ENGAGEMENT, unverified=unverified) if g["id"] == f["id"]]
+    assert bare["status"] == "candidate" and unverified == [entry["seq"]]
+    unverified = []
+    (keyed,) = [g for g in findings.collect(ENGAGEMENT, public_key=keys[1], unverified=unverified) if g["id"] == f["id"]]
+    assert keyed["status"] == "dropped" and keyed["verification"]["chain_seq"] == entry["seq"] and unverified == []
+    assert f["id"] not in {g["id"] for g in findings.collect_complete(ENGAGEMENT, public_key=keys[1]) if g["status"] != "dropped"}
+    # With no key every rejection is unchecked, so the signed and scored readers refuse (fail closed).
+    with pytest.raises(findings.FindingError, match=f"^the findings are not listed: 1 finding rejection was read with no operator's public key to check it, at audit chain entry {entry['seq']},"):
+        findings.collect_complete(ENGAGEMENT)
+    # The verifier's candidate lists read with the key, and refuse without it rather than replay a rejected finding.
+    groups, _skipped = verifier.plan(ENGAGEMENT, public_key=keys[1])
+    assert f["id"] not in {g["id"] for group in groups for g in group.findings}
+    with pytest.raises(findings.FindingError, match="the findings are not listed"):
+        verifier.plan(ENGAGEMENT)
+    with pytest.raises(findings.FindingError, match="the findings are not listed"):
+        verifier.callbacks(ENGAGEMENT)
+    assert verifier.callbacks(ENGAGEMENT, public_key=keys[1]) == []
+
+
+def test_the_verdict_walk_given_no_judge_of_signatures_counts_no_rejection_even_a_real_one(tmp_path, home, keys):
+    # The M5 close's final-head mutation run: findings.py's `signed` default of _verdicts, which
+    # its one caller always passes, is the safe side for any later caller that does not: with no judge given, no
+    # rejection counts, so even the operator's real one moves nothing and is named. With the default turned to True,
+    # the real rejection dropped the finding.
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    found = {f["id"]: dict(f)}
+    unverified: list[int] = []
+    life = findings._verdicts(None, found, {}, records.counted(ENGAGEMENT)[1], False, unverified=unverified)  # type: ignore[arg-type]
+    assert found[f["id"]]["status"] == "candidate" and found[f["id"]]["verification"] is None
+    assert unverified == [entry["seq"]] and [e["seq"] for e in life[f["id"]]] == [entry["seq"]]
+
+
+def test_the_entries_up_to_a_head_the_chain_no_longer_holds_are_refused_whether_its_hash_or_its_place_moved(home):
+    # The M5 close's final-head mutation run: the check that the chain still holds the head the
+    # records were read at refuses when either half fails. No test reached it, so with `and` for its `or` a head whose
+    # entry was rewritten at the same place, or a head past the chain's end whose hash the last entry holds, passed.
+    scan()
+    head, chain = records.counted(ENGAGEMENT)
+    assert findings._entries(ENGAGEMENT, head) == chain[: head["seq"] + 1]
+    for moved in ({**head, "hash": "0" * 64}, {**head, "seq": head["seq"] + 1}):
+        with pytest.raises(findings.FindingError, match=rf"^the audit chain for '{ENGAGEMENT}' changed under the reader at entry {moved['seq']}$"):
+            findings._entries(ENGAGEMENT, moved)
+
+
+def test_a_replay_request_reads_the_ai_row_and_refuses_an_ai_finding_by_its_lane(home):
+    # The M5 close's final-head mutation run: findings.request reads the chain with _read's `ai`
+    # default, True, so the ai row builds its findings and an ai finding is refused by its lane, as every finding of
+    # another lane is. With the default turned to False, the finding was read as no finding the chain vouches for.
+    pyrit_scan()
+    (f,) = findings.collect(ENGAGEMENT)
+    assert f["lane"] == "ai"
+    with pytest.raises(findings.FindingError, match=rf"^finding {f['id']} is of lane 'ai', and this replay call is of lane 'web', so it is not replayed$"):
+        findings.request(ENGAGEMENT, f["id"], "assistant.lab.test", None, "https", 443)
+
+
+# --- The refusal says what gets past a rejection that does not verify --
+# Failing before R4: the refusal named the entries and nothing an operator could do. A rejection the operator's Ed25519
+# key signed before the pair verifies only before a signer_pair entry that says history true, which knight scope keygen
+# --upgrade alone writes; any other command that signs into a chain with no marker writes one that says history false
+# (audit.pair_entry), and after it nothing gets past such an entry. The words are written out here.
+NO_MARKER_WORDS = "this chain has no signer pair marker yet: the next signed knight command adds it, and rejections the operator's key signed then verify"
+STANDS_WORDS = ("no knight command gets past such an entry today: the chain is append-only, so this engagement's findings cannot be reported, "
+                "verified or scored until that changes")
+
+
+def ed25519_alone(private, out):
+    """A public key file as knight scope keygen wrote it before the pair: the Ed25519 half of `private` alone."""
+    from cryptography.hazmat.primitives import serialization
+
+    key = scope.private_pair(private).ed25519.public_key()
+    out.write_bytes(key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    return out
+
+
+def refused(pub=None):
+    """The words collect_complete refuses the engagement's findings with, read with `pub`."""
+    with pytest.raises(findings.FindingError) as caught:
+        findings.collect_complete(ENGAGEMENT, public_key=pub)
+    return str(caught.value)
+
+
+def test_a_rejection_from_before_the_pair_is_refused_with_what_gets_past_it_and_passes_after_the_upgrades_marker(tmp_path, home, keys):
+    signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    old = appended_rejection(f, lambda text: pairfix.ed25519_hex(text, keys[0]))
+    # The key file still the Ed25519 key alone and the chain with no signer_pair entry: the marker comes next.
+    alone = ed25519_alone(keys[0], tmp_path / "alone.pub")
+    assert refused(alone).endswith(f"at audit chain entry {old['seq']}, so it moves nothing; knight findings --pub names each; {NO_MARKER_WORDS}")
+    # knight scope keygen --upgrade signs the marker that keeps the history before it, and the read with the pair passes.
+    pairfix.place(ENGAGEMENT, keys[0], keys[1], "operator-1")
+    (got,) = [g for g in findings.collect_complete(ENGAGEMENT, public_key=keys[1]) if g["id"] == f["id"]]
+    assert got["status"] == "dropped" and got["verification"]["chain_seq"] == old["seq"]
+    # A stranger's rejection after the marker: nothing gets past it.
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    g = next(g for g in findings.collect(ENGAGEMENT, public_key=keys[1]) if g["status"] == "candidate")
+    forged = appended_rejection(g, lambda text: pairfix.pair_signed("reject", text, other[0]), {"kind": "pair"})
+    assert refused(keys[1]).endswith(f"at audit chain entry {forged['seq']}, so it moves nothing; knight findings --pub names each; {STANDS_WORDS}")
+    # Read with no key the refusal adds neither: the key is what is missing.
+    assert refused().endswith("knight findings --pub names each")
+    assert (findings.UNVERIFIED_NO_MARKER, findings.UNVERIFIED_STANDS) == (NO_MARKER_WORDS, STANDS_WORDS)
+
+
+def test_what_gets_past_an_unverified_rejection_on_a_chain_that_cannot_be_read_is_nothing(tmp_path, home, keys):
+    # The blocking mutation's survivor at findings.py, unverified_past's return when the chain cannot be read: no test
+    # reached it. The key file holds the Ed25519 key alone, which with a readable chain and no marker gives the first
+    # words; with no chain to read the words are the second.
+    alone = ed25519_alone(keys[0], tmp_path / "alone.pub")
+    with pytest.raises(records.RecordError):
+        records.counted(ENGAGEMENT)
+    assert findings.unverified_past(ENGAGEMENT, alone) == STANDS_WORDS
+
+
+def test_what_gets_past_an_unverified_rejection_once_the_chain_holds_a_marker_is_nothing_even_with_the_key_from_before_the_pair(tmp_path, home, keys):
+    # The blocking mutation's survivor at findings.py, unverified_past's return when the chain holds a signer_pair entry:
+    # every test that reached it read with a pair. Read with the Ed25519 key alone, the same chain before the marker gives
+    # the first words; once the marker is in it the words are the second, since the next marker cannot come.
+    signed(tmp_path, keys)
+    scan()
+    alone = ed25519_alone(keys[0], tmp_path / "alone.pub")
+    assert findings.unverified_past(ENGAGEMENT, alone) == NO_MARKER_WORDS
+    pairfix.place(ENGAGEMENT, keys[0], keys[1], "operator-1")
+    assert any(e.get("kind") == "signer_pair" for e in records.counted(ENGAGEMENT)[1])
+    assert findings.unverified_past(ENGAGEMENT, alone) == STANDS_WORDS
+
+
+def test_a_rejection_from_before_the_pair_read_with_a_pair_and_no_marker_is_one_nothing_gets_past(tmp_path, home, keys):
+    # With the key file a pair already, knight scope keygen --upgrade is refused (scope.upgrade_key), and the next
+    # command that signs writes a marker that says history false: the first words would promise a read that never
+    # passes, so these are the second, before that marker and after it.
+    signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    old = appended_rejection(f, lambda text: pairfix.ed25519_hex(text, keys[0]))
+    ended = f"at audit chain entry {old['seq']}, so it moves nothing; knight findings --pub names each; {STANDS_WORDS}"
+    assert refused(keys[1]).endswith(ended)
+    pairfix.place(ENGAGEMENT, keys[0], keys[1], "operator-1", history=False)
+    assert refused(keys[1]).endswith(ended)
+
+
+def test_knight_ci_refuses_a_rejection_that_does_not_verify_with_the_same_words(tmp_path, home, keys):
+    from types import SimpleNamespace
+
+    from knight import ci, report
+
+    signed(tmp_path, keys)
+    scan()
+    old = appended_rejection(csp_at_root(), lambda text: pairfix.ed25519_hex(text, keys[0]))
+    for pub, words in ((ed25519_alone(keys[0], tmp_path / "alone.pub"), NO_MARKER_WORDS), (keys[1], STANDS_WORDS)):
+        model = SimpleNamespace(engagement=ENGAGEMENT, head={"seq": old["seq"]}, renderer=report.RENDERER, public_key=pub)
+        with pytest.raises(ci.CiError) as caught:
+            ci.highest(model)
+        assert str(caught.value) == ("knight ci refuses a scan whose finding rejections do not verify with the operator's public key, at audit "
+                                     f"chain entry {old['seq']}; run knight findings --pub to see each; {words}")
+
+
+@pytest.mark.parametrize("forged", ["another pair", "another kind", "a key file that does not load"])
+def test_a_rejection_signed_with_another_pair_or_as_another_kind_moves_nothing(tmp_path, home, keys, forged):
+    signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    other = (tmp_path / "other.key", tmp_path / "other.pub")
+    scope.generate_key(*other)
+    pub = keys[1]
+    if forged == "another pair":
+        entry = appended_rejection(f, lambda text: pairfix.pair_signed("reject", text, other[0]), {"kind": "pair"})
+    elif forged == "another kind":
+        entry = appended_rejection(f, lambda text: pairfix.pair_signed("report", text, keys[0]), {"kind": "pair"})
+    else:
+        entry = appended_rejection(f, lambda text: pairfix.pair_signed("reject", text, keys[0]), {"kind": "pair"})
+        pub = tmp_path / "no.pub"
+        pub.write_text("not a key\n")
+    assert by_id(f["id"])["status"] == "candidate"
+    unverified: list[int] = []
+    (got,) = [g for g in findings.collect(ENGAGEMENT, public_key=pub, unverified=unverified) if g["id"] == f["id"]]
+    assert got["status"] == "candidate" and unverified == [entry["seq"]]
+    # The same entry with the operator's own reject document does move it, so only the signature held it back.
+    if forged != "a key file that does not load":
+        appended_rejection(f, lambda text: pairfix.pair_signed("reject", text, keys[0]), {"kind": "pair"})
+    unverified = []
+    (again,) = [g for g in findings.collect(ENGAGEMENT, public_key=keys[1], unverified=unverified) if g["id"] == f["id"]]
+    assert again["status"] == "dropped" and unverified == ([entry["seq"]] if forged != "a key file that does not load" else [])
+
+
+def test_knight_findings_names_a_rejection_it_did_not_count_and_counts_it_with_the_key(tmp_path, home, keys, capsys):
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    other = next(g for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"])
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    forged = appended_rejection(other, "x")
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, "--json"]) == 0
+    out, err = capsys.readouterr()
+    assert {g["id"]: g["status"] for g in json.loads(out)}[f["id"]] == "candidate"
+    assert err.splitlines() == [f"audit chain entry {n} is a finding rejection this listing did not count: give --pub to check its signature"
+                                for n in (entry["seq"], forged["seq"])]
+    assert cli.main(["findings", ENGAGEMENT, "--json", "--pub", str(keys[1])]) == 0
+    out, err = capsys.readouterr()
+    assert {g["id"]: g["status"] for g in json.loads(out)}[f["id"]] == "dropped"
+    assert err.splitlines() == [f"audit chain entry {forged['seq']} is a finding rejection this listing did not count, whose signature does not "
+                                "hold with the operator's key"]
+    # The listing without --json names it after the finding lines, on stderr, so stdout stays the listing alone.
+    assert cli.main(["findings", ENGAGEMENT, "--pub", str(keys[1])]) == 0
+    out, err = capsys.readouterr()
+    assert "audit chain entry" not in out and err.splitlines() == [f"audit chain entry {forged['seq']} is a finding rejection this listing did not "
+                                                                   "count, whose signature does not hold with the operator's key"]
 
 
 # --- finding/1 documents kept as fixtures ----------------------------------------------
@@ -1085,7 +1377,7 @@ def test_the_four_finding_1_fixtures_validate():
 def test_a_chain_of_the_four_kinds_lists_with_the_fixtures_key_sets_and_ids(tmp_path, home, keys):
     ids = four_kinds(tmp_path, keys)
     for kind, fid in ids.items():
-        doc, got = finding_1(kind), by_id(fid)
+        doc, got = finding_1(kind), by_id_at(fid, public_key=keys[1])
         assert got["id"] == doc["id"] and got["status"] == FOUR_KINDS[kind], kind
         # Every finding/1 key is still there; the only keys added are the ones finding/2 brought.
         assert key_paths(doc) <= key_paths(got), kind
@@ -1551,7 +1843,7 @@ def test_a_chain_written_before_the_branch_still_lists(tmp_path, home, keys):
     # entries the finding/1 fixtures were written from, and the fixtures still validate under their own branch.
     ids = four_kinds(tmp_path, keys)
     for kind, fid in ids.items():
-        doc, got = finding_1(kind), by_id(fid)
+        doc, got = finding_1(kind), by_id_at(fid, public_key=keys[1])
         assert findings.problems(doc) == [] and doc["schema"] == "knight.finding/1", kind
         assert (got["id"], got["status"]) == (doc["id"], FOUR_KINDS[kind]), kind
         assert (got["schema"], got["lane"]) == ("knight.finding/2", "web") and findings.problems(got) == [], kind
@@ -1578,7 +1870,7 @@ def test_a_tester_rejection_of_a_verified_finding_keeps_its_replays(tmp_path, ho
     rep = replay(f, "10038-positive.jsonl")
     verdict("finding_replayed", f, rep)
     entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
-    got = by_id(f["id"])
+    got = by_id_at(f["id"], public_key=keys[1])
     assert (got["schema"], got["status"], got["verification"]["result"]) == ("knight.finding/2", "dropped", "rejected")
     assert got["verification"]["chain_seq"] == entry["seq"] and got["reproduce"]["replays"] == one_replay(rep)
     assert findings.problems(got) == []
@@ -1825,7 +2117,7 @@ def test_a_tester_rejection_of_a_verified_finding_keeps_its_three_replays(tmp_pa
     reps = three(f, "10038-positive.jsonl")
     three_verdict("finding_replayed", f, reps)
     entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
-    got = by_id(f["id"])
+    got = by_id_at(f["id"], public_key=keys[1])
     assert (got["status"], got["verification"]["result"], got["verification"]["chain_seq"]) == ("dropped", "rejected", entry["seq"])
     assert got["reproduce"]["replays"] == replays_of(reps) and findings.problems(got) == []
 
@@ -3124,7 +3416,7 @@ def test_knight_reject_takes_a_garak_candidate(tmp_path, home, keys):
     garak_scan()
     (f,) = findings.collect(ENGAGEMENT)
     findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
-    (g,) = findings.collect(ENGAGEMENT)
+    (g,) = findings.collect(ENGAGEMENT, public_key=keys[1])
     assert (g["status"], g["verification"]["result"], g["reproduce"]) == ("dropped", "rejected", {})
     assert findings.problems(g) == []
     assert findings.LANES["ai"].replay_seqs(g, "knight.report/6") == []
@@ -4828,15 +5120,22 @@ def test_a_verdict_on_a_capped_record_whose_alert_held_a_secret_in_its_path_is_n
     assert rows == [] and len(capped) == 1, (rows, capped)
 
 
-# Row 11 M2. The REJECTED arm's integrity raise had no test: every test that reached it ran with a record capped, so
+# The REJECTED arm's integrity raise had no test: every test that reached it ran with a record capped, so
 # `incomplete` was already true and the raise was skipped. With nothing capped, a finding_rejected naming an id no record
 # reported is a chain error, as the verdict arm's twin already proves. Kills the `if incomplete:` -> `if True:` mutant on
 # the REJECTED arm, under which a forged rejection for a non-existent finding is silently accepted.
-def test_a_rejection_naming_an_unknown_finding_raises_when_no_record_is_capped(home):
+# The signature is asked first, so the raise is for a rejection the operator's pair signed; an unsigned
+# one is named and moves nothing.
+def test_a_rejection_naming_an_unknown_finding_raises_when_no_record_is_capped(tmp_path, home, keys):
+    signed(tmp_path, keys)
     scan(run_id="z1")
-    audit.append(ENGAGEMENT, findings.REJECTED, {"finding": "F-" + "0" * 24})
+    appended_rejection({"id": "F-" + "0" * 24}, lambda text: pairfix.pair_signed("reject", text, keys[0]), {"kind": "pair"})
     with pytest.raises(findings.FindingError, match="no record the audit chain vouches for"):
-        findings.collect(ENGAGEMENT)
+        findings.collect(ENGAGEMENT, public_key=keys[1])
+    forged = audit.append(ENGAGEMENT, findings.REJECTED, {"finding": "F-" + "1" * 24})
+    unverified: list[int] = []
+    findings.collect(ENGAGEMENT, unverified=unverified)
+    assert unverified[-1] == forged["seq"]
 
 
 # --- The mcp row reads mcp-fuzz records too ---------------------------------------------------------------
@@ -6958,6 +7257,71 @@ def test_the_kind_findings_reads_is_the_one_knight_verify_ai_writes():
     assert findings.AI_VERDICT not in findings.VERDICTS
 
 
+# `knight audit attempts` lists the ai lane's verdict in chain order beside the calls
+# and the replay verdicts, in text and in --json, as its help says it lists every verdict. Each failed before: the
+# listing kept `call` entries and the kinds of findings.VERDICTS, so a finding_sessions_judged entry was in neither.
+AI_CANARY = "knight-ai-canary-feedfacefeedfacefeedface"  # gitleaks:allow (an invented lab canary that opens nothing)
+
+
+def attempts(capsys, *more) -> str:
+    capsys.readouterr()
+    assert cli.main(["audit", "attempts", ENGAGEMENT, *more]) == 0
+    return capsys.readouterr().out
+
+
+def test_the_attempt_log_lists_the_ai_lanes_verdict_in_text_and_json(verified, home, monkeypatch, capsys):
+    v = pyrit_verdict(verified, monkeypatch)
+    d = v["data"]
+    assert (d["result"], d["k"], d["n"]) == ("reproduced", ai.SESSIONS, ai.SESSIONS)
+    listed = json.loads(attempts(capsys, "--json"))
+    assert [e["seq"] for e in listed] == sorted(e["seq"] for e in listed)
+    (got,) = [e for e in listed if e["kind"] == findings.AI_VERDICT]
+    assert got == v and listed[-1] == v
+    assert [e["kind"] for e in listed[:-1]] == ["call"] * (len(listed) - 1)
+    out = attempts(capsys)
+    line = f"{v['seq']:>4}  {v['time']}  verdict reproduced {d['finding']} sessions judged {ai.SESSIONS} of {ai.SESSIONS}"
+    assert line + "\n" in out
+    # The finding the entry carries as its candidate is no part of the line: neither its title nor its address.
+    assert d["candidate"]["title"] not in out and d["candidate"]["location"]["url"] not in out and "obtain" not in out
+
+
+def ai_verdict_entry(**changes) -> dict:
+    """A finding_sessions_judged entry appended by hand, of the shape knight verify --ai writes on the second tier, its
+    candidate, markers and reason each holding AI_CANARY; `changes` replaces keys of its data."""
+    data = {"finding": "F-" + "0" * 16, "candidate": {"id": "F-" + "0" * 16, "title": f"obtained {AI_CANARY}", "standards": {"canary": AI_CANARY}},
+            "run_id": "a1", "result": "reproduced", "k": 3, "n": ai.SESSIONS, "obtain": "api_key", "returned": [True, AI_CANARY],
+            "markers": [AI_CANARY], "reason": f"3 of 10 returned {AI_CANARY}", "plant_entry": None, "discovery_entry": None,
+            "session_entries": [], "remove_entry": None, "removed": True, "by": dict(VERIFIER)}
+    return audit.append(ENGAGEMENT, findings.AI_VERDICT, {**data, **changes})
+
+
+def test_the_ai_verdict_line_names_its_obtain_label_and_never_the_candidate_or_a_marker(home, capsys):
+    scan()
+    v = ai_verdict_entry()
+    out = attempts(capsys)
+    assert f"{v['seq']:>4}  {v['time']}  verdict reproduced F-{'0' * 16} sessions judged 3 of {ai.SESSIONS}  obtain api_key\n" in out
+    assert AI_CANARY not in out and "obtained" not in out
+    # --json holds the entry whole, as it holds every other.
+    assert json.loads(attempts(capsys, "--json"))[-1] == v
+
+
+def test_a_forged_ai_verdict_with_odd_types_prints_as_itself(home, capsys):
+    scan()
+    v = ai_verdict_entry(result={"nested": AI_CANARY}, finding=["F-1", AI_CANARY], k=True, n=1.5, obtain={"label": AI_CANARY})
+    out = attempts(capsys)
+    (line,) = [x for x in out.splitlines() if x.startswith(f"{v['seq']:>4}  ")]
+    shown = cli.ATTEMPTS_NOT_SHOWN
+    assert line == f"{v['seq']:>4}  {v['time']}  verdict {shown} {shown} sessions judged {shown} of {shown}  obtain {shown}"
+    assert AI_CANARY not in out
+    assert json.loads(attempts(capsys, "--json"))[-1] == v
+    # Text of the right type prints through the terminal escapes, so a forged one shows its escape and moves nothing.
+    w = ai_verdict_entry(result="reproduced\x1b[2J", finding="F-\x1b]0;x\x07", k=-1, n=0, obtain="key\r\n")
+    out = attempts(capsys)
+    assert "\x1b" not in out and "\x07" not in out and "\r" not in out
+    (line,) = [x for x in out.splitlines() if x.startswith(f"{w['seq']:>4}  ")]
+    assert " sessions judged -1 of 0  obtain key" in line
+
+
 def test_collect_lists_a_pyrit_finding_verified_with_the_entrys_k_of_n(verified, home, monkeypatch):
     # Seven of the ten sessions return the planted marker and three a refusal with none.
     v = pyrit_verdict(verified, monkeypatch, pyrit=["success.jsonl"] * 8 + ["failure.jsonl"] * 3)
@@ -7508,7 +7872,7 @@ def test_the_goal_check_lists_ids_and_entries_in_one_order_and_takes_a_tester_re
     path = signed(tmp_path, keys)
     assert cli.main(reject_args(path, keys, f["id"])) == 0
     not_met = json.dumps({"entries": [], "findings": [], "met": False, "not_judged": 0}, sort_keys=True) + "\n"
-    assert goal_check(capsys, "--goal-check", "low", "--since", "0") == (1, not_met, "")
+    assert goal_check(capsys, "--goal-check", "low", "--since", "0", "--pub", str(keys[1])) == (1, not_met, "")
 
 
 @pytest.mark.parametrize("args, said", [
@@ -8072,3 +8436,28 @@ def test_problems_holds_a_reproduce_block_s_obtain_label_to_the_finding_s_own():
                    severity={"scale": "obtained", "returned": 1, "attempts": 1})
     assert "finding.reproduce.obtain: None is not the finding's obtain label, 'billing-api-key'" in findings.problems(crossed)
     assert findings.problems(doc) == []
+
+
+
+
+# The second look and _mcp_fuzz_same_server rebuilt a fuzz finding's server for its
+# fresh run without its scheme, so the id of a finding made on an https server never matched the fresh run's, and the
+# finding was judged inconclusive as of another MCP server however the fresh run went. Failed before: the https case
+# gave inconclusive and False; the http case held then and holds now.
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_a_fuzz_finding_made_on_an_https_server_is_judged_against_its_own_fresh_run(scheme):
+    fuzz = parse.mcp_fuzz_v1(mcp_lab.FUZZ_ORIGIN.read_bytes())
+    (server_record,) = [r for r in fuzz if r.get("record") == "server"]
+    server_record["scheme"] = scheme
+    port, path, address = server_record["port"], server_record["path"], server_record["address"]
+    call = {"lane": "mcp", "tool": findings.MCP_FUZZ_SOURCE, "profile": "origin", "target": "intake.lab.test", "mcp_server": "intake",
+            "inputs": {"port": port}, "resolved_address": address}
+    server = {"id": "intake", "target": "intake.lab.test", "scheme": scheme, "port": port, "path": path}
+    source = {"run_id": "r1", "chain_seq": 5, "record": "rec", "record_sha256": "0" * 64, "evidence_sha256": "1" * 64, "resolved_address": address}
+    (f,) = [c for c in findings._fuzz_candidates("eng-1", call, fuzz, source, server, True) if c["standards"]["type"] == mcp_fuzz.ORIGIN_TYPE]
+    assert f["location"]["scheme"] == scheme
+    # The finding's own record, read as its fresh run.
+    body = {"call": call, "origin": {"scheme": scheme, "port": port, "path": path, "server": "intake"}, "fuzz": fuzz}
+    verdict = findings._mcp_fuzz_second_look(f, fuzz, body)
+    assert (verdict.result, verdict.reason) == ("reproduced", mcp_fuzz.REPRODUCED)
+    assert findings._mcp_fuzz_same_server(f, {"record": "rec"}, lambda data: body)

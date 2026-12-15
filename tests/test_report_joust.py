@@ -607,14 +607,14 @@ def test_the_golden_lab_joust_reports_match(home, tmp_path, keys, signed, docker
     assert not set(JOUST_GOLDEN.values()) & MAIN_RENDERS
     path, pub, _before, written = joust_lab(tmp_path, keys, signed, docker, monkeypatch)
     # The committed pair is the default renderer's, since knight report render (test below) names no renderer: that is
-    # knight.report/6, which lists the Joust's verdicts in section 5 as knight.report/4 does and adds no
-    # isolation basis line over a chain with no knight-net call.
+    # knight.report/7 since the started call line (knight.report/6 from M5 part 9), which lists the Joust's verdicts in
+    # section 5 as knight.report/4 does and adds no isolation basis line over a chain with no knight-net call.
     full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / "out")
     golden(JOUST_GOLDEN["full"], full.read_bytes())
     golden(JOUST_GOLDEN["sanitized"], clean.read_bytes())
     full, clean = full.read_bytes(), clean.read_bytes()
     for raw in (full, clean):
-        assert b"Renderer\\: `knight.report/6`" in raw
+        assert b"Renderer\\: `knight.report/7`" in raw
         joust_section(raw, written)
     assert [cid for _shown, cid in fact_lines(clean, 5)] == [cid for _shown, cid in fact_lines(full, 5)]
     # The sanitized tier names no target or address a verdict holds, and no tier holds text an alert carried.

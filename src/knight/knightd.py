@@ -59,8 +59,8 @@ What this module holds:
   held as halted, until its purge takes them; one whose chain does not verify keeps them until the knight continue
   that settles it, which withdraws them the same way (`withdraw_unsealed_of`) before its pause lifts.
 - The lanes a decoy stopped (`rebuild_lanes`, control.LaneHolds), once the restart is done: held again from each lane
-  flag and each chain's `lane_stopped` entries with no operator continue after them, so neither a restart nor a crash
-  reopens a lane.
+  flag and each chain's `lane_stopped` entries, each held until an operator continue names its lane
+  (control.chain_lanes), so neither a restart nor a crash reopens a lane.
 - The epoch's tokens (tokens.py): the operator's is written to `run/operator.token` once the epoch is known.
 - The purge knight close asks for (`purge_closed_engagement`): while a knightd holds the lock it is asked on
   control.sock with the operator's token; while none does, the lock is taken for the purge alone and the rows go

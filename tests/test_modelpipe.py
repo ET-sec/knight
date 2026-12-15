@@ -281,6 +281,17 @@ def test_a_malformed_or_truncated_frame_ends_the_call_and_never_reaches_the_mode
     assert bytes(p.stream) == MALFORMED[name]
 
 
+def test_an_error_the_pipe_does_not_name_ends_the_call_as_the_pipes_own_and_never_leaves_consume(home, model, monkeypatch):
+    # An answer holding a lone surrogate made the pipe's encode raise UnicodeEncodeError, which
+    # consume let out past the bounded runner, so the started call had no outcome. ollama_chat now refuses such an
+    # answer, and consume turns any error _frames raises that it does not name into FAULT, the pipe's own. Failed
+    # before: consume raised UnicodeEncodeError.
+    monkeypatch.setattr(providers, "ollama_chat", lambda *args: providers.Reply(status="answered", text="ok \ud800", input_tokens=1, output_tokens=1))
+    p = pipe()
+    consumed(p, request() + report())
+    assert p.error == modelpipe.FAULT and p.error in modelpipe.ERRORS
+
+
 @pytest.mark.parametrize("extra", [{"model": "llama3:8b"}, {"url": "http://10.0.0.9:11434"}, {"base_url": "http://10.0.0.9"}, {"provider": "anthropic"}])
 def test_a_request_cannot_name_a_model_a_url_or_a_provider(home, model, extra):
     p = pipe()

@@ -36,6 +36,13 @@ Reconcile reads a chain that verifies, and refuses a torn tail, naming knight au
    RELEASE_MARGIN_SECONDS a `slot_release` with `how: deadline_passed` would release a slot the daemon cannot
    confirm, on the strength of the guard's drop of all traffic at its deadline (guard.py). It is built and stays
    off (DEADLINE_RELEASE) until the live test of that drop passes on the lab job.
+   A start that a halt closed with no outcome (in audit.no_outcome_starts and not in audit.open_starts) gets the
+   same `abandoned` outcome once its lease is free, with no removal (`_settle_closed`). When the
+   halt's sweep reached the daemon the start recorded, the entry has no `unstopped`, since that halt removed what the
+   daemon held. When a `halt_incomplete` reported that daemon replaced, neither the halt nor reconcile could ask it,
+   so the entry carries `unstopped` and says nothing confirmed the call's containers stopped; the
+   start, its claim and its address stay closed, since the `halt_incomplete` closed them first. Before this pass such
+   a call kept no outcome entry for good.
 2. Every container of the engagement, on each daemon Knight knows (the lanes daemon, knight-re, and each daemon a
    start recorded), whose knight.call label names a call with no open start and a free lease, is an orphan: what a
    process that died before its commit left, or a container of a call already closed. Reconcile removes them and
@@ -219,7 +226,8 @@ def _drop(path: Path, fd: int) -> None:
 
 
 def reconcile(engagement: str, clock: Callable[[], datetime] | None = None) -> dict[str, Any]:
-    """Settle the engagement's open calls and orphans (module docstring); returns the Report as a dict.
+    """Settle the engagement's open calls, the starts a halt closed with no outcome, and orphans (module docstring);
+    returns the Report as a dict.
 
     Raises ReconcileError, having acted on nothing, when the engagement cannot name a folder or its chain does not verify.
     """
@@ -227,8 +235,15 @@ def reconcile(engagement: str, clock: Callable[[], datetime] | None = None) -> d
         raise ReconcileError(f"engagement {engagement!r} must be letters, digits, dot, dash or underscore")
     now = (clock or _now)()
     report = Report(engagement)
-    for start in audit.open_starts(_chain(engagement)):
+    entries = _chain(engagement)
+    starts = audit.open_starts(entries)
+    for start in starts:
         _settle(engagement, start, now, report)
+    opened = {w["seq"] for w in starts}
+    # A closed engagement's chain takes no outcome, so its starts with none are left as the close found them.
+    for start in audit.no_outcome_starts(entries) if audit.closed_entry(entries) is None else []:
+        if start["seq"] not in opened:
+            _settle_closed(engagement, start, report)
     _orphans(engagement, report)
     return report.as_dict()
 
@@ -276,22 +291,8 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
         gone = f"removed {len(removed)} of its containers and " if removed else ""
         if _outcome(entries, seq) is None:
             said = f"its daemon {gone}lists none of them" if why is None else f"Knight could not confirm its containers are gone: {why}"
-            abandoned = {
-                "call_id": call_id,
-                "status": ABANDONED,
-                "run_id": data.get("run_id"),
-                "lane": data.get("lane"),
-                "tool": data.get("tool"),
-                "target": data.get("target"),
-                "plan": data.get("plan"),
-                "daemon": recorded,
-                "start_entry": seq,
-                "reasons": [f"the process that ran this call ended after its commit and before its outcome; {said}"],
-                "containers_removed": removed,
-                "failure_class": failure.UNKNOWN_OUTCOME,
-                # Only an abandoned call whose kill was not confirmed: its start, claim and address stay held.
-                **({"unstopped": True} if why is not None else {}),
-            }
+            # Only an abandoned call whose kill was not confirmed is unstopped: its start, claim and address stay held.
+            abandoned = _abandoned(start, call_id, said, removed, unstopped=why is not None)
             if data.get("lane") == OSINT_LANE:
                 if _abandon_osint(engagement, start, abandoned, what, report) is None:
                     return
@@ -306,6 +307,92 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
             _release(engagement, seq, call_id, recorded, DEADLINE_PASSED, f"its hard deadline {data.get('deadline')} passed more than {RELEASE_MARGIN_SECONDS} seconds ago; {why}", what, report)
         else:
             report.left.append(f"{what}: call {call_id} still holds its claim and its address: {why}")
+
+
+def _abandoned(start: dict[str, Any], call_id: str, said: str, removed: list[str], *, unstopped: bool) -> dict[str, Any]:
+    """The data of the `abandoned` outcome of a start no outcome names; `said` ends its reason."""
+    data = start["data"] if isinstance(start.get("data"), dict) else {}
+    return {
+        "call_id": call_id,
+        "status": ABANDONED,
+        "run_id": data.get("run_id"),
+        "lane": data.get("lane"),
+        "tool": data.get("tool"),
+        "target": data.get("target"),
+        "plan": data.get("plan"),
+        "daemon": data.get("daemon"),
+        "start_entry": start["seq"],
+        "reasons": [f"the process that ran this call ended after its commit and before its outcome; {said}"],
+        "containers_removed": removed,
+        "failure_class": failure.UNKNOWN_OUTCOME,
+        **({"unstopped": True} if unstopped else {}),
+    }
+
+
+def _settle_closed(engagement: str, start: dict[str, Any], report: Report) -> None:
+    """Abandon one start that a halt closed with no outcome, once its lease is free.
+
+    Such a start is in audit.no_outcome_starts and not in audit.open_starts: a halt whose sweep reached the daemon it
+    recorded, or a `halt_incomplete` that reported that daemon replaced, closed it, and no `call` or `osint_query`
+    entry names it. It gets the `abandoned` outcome `_settle` writes, with no removal. When a halt reached the call's
+    daemon, the entry has no `unstopped`: that halt removed what the daemon held, so reconcile does not ask that daemon
+    again, and the orphan pass sweeps any container still labelled with the call. When the `halt_incomplete` reported
+    the daemon replaced, the halt could not reach it and reconcile cannot ask it, so nothing confirmed the call's
+    containers stopped: the entry carries `unstopped`, as `_settle`'s does for a kill its daemon did not confirm, and
+    its reason says so. It holds nothing open again, since the `halt_incomplete` before it already
+    closed the start, its claim and its address. A call whose process still holds its lease may yet write its own outcome
+    and is left alone, as an open start is. A start with no call id has no lease to say its process has ended; the
+    halt closed it, so it is left as it is and not reported, as before this pass.
+    """
+    seq = start["seq"]
+    data = start["data"] if isinstance(start.get("data"), dict) else {}
+    what = f"entry {seq} ({data.get('lane')}/{data.get('tool')} run {data.get('run_id')})"
+    call_id = data.get("call_id")
+    if not isinstance(call_id, str) or not daemons.CALL_ID.fullmatch(call_id):
+        return
+    with contextlib.ExitStack() as held:
+        try:
+            free = held.enter_context(try_lease(engagement, call_id))
+        except (ReconcileError, OSError) as exc:
+            # A halt closed this start, so it is in `left` alone and never in `unreached`, which holds open starts.
+            report.left.append(f"{what}: its lease could not be taken, so the start a halt closed is left with no outcome: {_not_taken(exc, engagement, call_id)}")
+            return
+        if not free:
+            report.left.append(f"{what}: call {call_id} is live, its process holds its lease; left alone")
+            return
+        entries = _chain(engagement)
+        if seq not in {w["seq"] for w in audit.no_outcome_starts(entries)} or _open(entries, seq):
+            return
+        said, reached = _closed_by(entries, start)
+        # Only a halt that reached the call's daemon confirmed its containers stopped; any other closing leaves it unstopped.
+        abandoned = _abandoned(start, call_id, said, [], unstopped=not reached)
+        if data.get("lane") == OSINT_LANE:
+            if _abandon_osint(engagement, start, abandoned, what, report, check=_closed_no_outcome(seq)) is None:
+                return
+        elif _append(engagement, "call", abandoned, _closed_no_outcome(seq), what, report) is None:
+            return
+        report.done.append(f"{what}: call {call_id} abandoned; a halt had closed its start with no outcome"
+                           + ("" if reached else f", unstopped: {UNCONFIRMED}"))
+
+
+# Why an abandoned call whose start no reached halt closed is `unstopped`: no daemon said its containers are gone.
+UNCONFIRMED = "nothing confirmed its containers stopped"
+
+
+def _closed_by(entries: list[dict[str, Any]], start: dict[str, Any]) -> tuple[str, bool]:
+    """The words naming the entry after `start` that closed it in audit.open_starts with no outcome, and whether that
+    entry confirmed the call's containers stopped: only a halt whose sweep reached the daemon the start recorded did.
+    A `halt_incomplete` that reported that daemon replaced closed the start because no one can reach that daemon, so
+    neither the halt nor reconcile asked it."""
+    recorded = start["data"].get("daemon") if isinstance(start.get("data"), dict) else None
+    for e in entries:
+        if type(e.get("seq")) is not int or e["seq"] <= start["seq"] or not isinstance(e.get("data"), dict):
+            continue
+        if e.get("kind") == "halt" and audit.reached_by(e["data"], recorded):
+            return f"the halt at entry {e['seq']} reached its daemon and closed its start, so reconcile did not ask that daemon again", True
+        if e.get("kind") == audit.HALT_INCOMPLETE and start["seq"] in audit.replaced(e["data"]):
+            return f"the halt_incomplete at entry {e['seq']} closed its start: its daemon was replaced and could not be asked, so {UNCONFIRMED}", False
+    return f"its start was closed with no outcome, and {UNCONFIRMED}", False
 
 
 def settle_own(engagement: str, call_id: str, start_entry: int | None) -> tuple[int | None, str | None]:
@@ -396,15 +483,17 @@ def _remove(recorded: Any, call_id: str, engagement: str | None = None, deadline
     return None, removed
 
 
-def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, Any], what: str, report: Report) -> dict[str, Any] | None:
-    """Abandon an osint start no query names: an `osint_query` (osint.abandon) carrying the same reasons and kill."""
+def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, Any], what: str, report: Report,
+                   check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> dict[str, Any] | None:
+    """Abandon an osint start no query names: an `osint_query` (osint.abandon) carrying the same reasons and kill.
+    `check` runs under the chain's lock; an open start's (`_no_outcome`) when none is given."""
     # osint imports this module for its lease, so the lane is imported here, when reconcile first meets one of its starts.
     from knight import osint
 
     try:
         entry = osint.abandon(
             engagement, start, reasons=abandoned["reasons"], removed=abandoned["containers_removed"], unstopped=abandoned.get("unstopped") is True,
-            check=_no_outcome(start["seq"]),
+            check=check or _no_outcome(start["seq"]),
         )
     except audit.AuditError as exc:
         report.left.append(f"{what}: the audit chain took no {OSINT_QUERY} entry: {exc}")
@@ -455,6 +544,18 @@ def _no_outcome(seq: int) -> Callable[[list[dict[str, Any]]], str | None]:
             return f"the call started at entry {seq} is no longer open"
         done = _outcome(entries, seq)
         return f"the call started at entry {seq} already has its outcome at entry {done['seq']}" if done is not None else None
+
+    return check
+
+
+def _closed_no_outcome(seq: int) -> Callable[[list[dict[str, Any]]], str | None]:
+    """The check for the `abandoned` entry of a start a halt closed: still no `call` or `osint_query` entry names it."""
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        if seq in {w["seq"] for w in audit.no_outcome_starts(entries)}:
+            return None
+        done = _outcome(entries, seq)
+        return f"the call started at entry {seq} already has its outcome at entry {done['seq']}" if done is not None else f"entry {seq} is no call start"
 
     return check
 

@@ -794,10 +794,12 @@ def live_call(engagement):
         os.waitpid(pid, 0)
 
 
-def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_daemons):
+def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_daemons, monkeypatch):
     # Failed before its fix: a halt that reached the daemon closes the call's start in the chain while
     # the knight run process still holds the call's lease and is about to write its record, so close shredded the store
     # and that process put it back with a call entry after engagement_closed.
+    from knight import reconcile
+
     verified = signed(tmp_path, keys)[1]
     scanned(ENGAGEMENT, verified)
     with live_call(ENGAGEMENT) as call_id:
@@ -809,7 +811,10 @@ def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_d
                                                    "process, which holds its lease; wait for it to return"):
             closed(ENGAGEMENT, keys, verified)
         assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
-    # Once that process has returned, its lease is free and close goes on.
+    # Once that process has returned, its lease is free; reconcile writes the outcome it never wrote, and
+    # close goes on. The orphan pass asks real daemons for labelled containers; it is not what this test is about.
+    monkeypatch.setattr(reconcile, "_orphans", lambda engagement, report: None)
+    assert reconcile.reconcile(ENGAGEMENT)["left"] == []
     assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
 
 
@@ -839,6 +844,70 @@ def test_close_goes_on_past_a_lease_file_a_killed_process_left_and_removes_it(ho
     assert not left.exists()
 
 
+def test_close_refuses_a_start_a_halt_closed_with_no_outcome_until_reconcile_writes_it(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # Failing first: a halt that reached the start's daemon closed it in audit.open_starts with no
+    # outcome entry, so close went on and the call kept no outcome for good. Close now refuses and names knight
+    # reconcile, which writes the abandoned outcome; then close goes on.
+    from knight import reconcile
+
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    # A start that names no daemon is reached by every halt (audit.reached_by).
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": secrets.token_hex(16), "run_id": "r2", "lane": "scout", "tool": "nmap", "target": TARGET})
+    halted(ENGAGEMENT)
+    audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
+    halted(ENGAGEMENT)
+    entries = audit.entries(ENGAGEMENT)
+    assert audit.open_starts(entries) == [] and [e["seq"] for e in audit.no_outcome_starts(entries)] == [start["seq"]]
+    refused_unchanged(keys, verified, f"the call started at audit chain entry {start['seq']} has no outcome, though a halt closed its "
+                                      f"start; run knight reconcile {ENGAGEMENT}, which writes its abandoned outcome, then close")
+    # The orphan pass asks real daemons for labelled containers; it is not what this test is about.
+    monkeypatch.setattr(reconcile, "_orphans", lambda engagement, report: None)
+    assert reconcile.reconcile(ENGAGEMENT)["left"] == []
+    (ended,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert ended["data"]["status"] == reconcile.ABANDONED
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
+def test_close_refuses_a_start_a_halt_incomplete_closed_on_a_replaced_daemon_until_reconcile_writes_it_unstopped(home, tmp_path, keys, idle_daemons, monkeypatch):
+    # Failing first: the start recorded a daemon whose socket now answers with another id, so the
+    # halt's `halt_incomplete` reports it replaced and closes the start with no outcome. Close refuses until reconcile
+    # writes the abandoned outcome, which carries `unstopped` since nothing confirmed the call's containers stopped;
+    # close reads that mark through audit.open_starts and decision.open_claims, where the earlier halt_incomplete has
+    # already closed the start, so it goes on.
+    from knight import reconcile
+
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    gone = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "a-daemon-since-replaced"}
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": secrets.token_hex(16), "run_id": "r2", "lane": "scout", "tool": "nmap",
+                                                          "target": TARGET, "daemon": gone})
+    halted(ENGAGEMENT)
+    entries = audit.entries(ENGAGEMENT)
+    (gap,) = [e for e in entries if e["kind"] == audit.HALT_INCOMPLETE]
+    assert start["seq"] in audit.replaced(gap["data"])
+    assert audit.open_starts(entries) == [] and [e["seq"] for e in audit.no_outcome_starts(entries)] == [start["seq"]]
+    refused_unchanged(keys, verified, f"the call started at audit chain entry {start['seq']} has no outcome, though a halt closed its "
+                                      f"start; run knight reconcile {ENGAGEMENT}, which writes its abandoned outcome, then close")
+    # The orphan pass asks real daemons for labelled containers; it is not what this test is about.
+    monkeypatch.setattr(reconcile, "_orphans", lambda engagement, report: None)
+    assert reconcile.reconcile(ENGAGEMENT)["left"] == []
+    (ended,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("start_entry") == start["seq"]]
+    assert ended["data"]["status"] == reconcile.ABANDONED and ended["data"]["unstopped"] is True
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
+def test_close_goes_on_past_a_start_a_halt_closed_that_names_no_call_id(home, tmp_path, keys, idle_daemons):
+    # A pin, passing before a start written before calls had an id has no lease to show its process ended,
+    # so reconcile cannot settle it and close does not wait on it; the halt reached it.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"run_id": "r0", "lane": "scout", "tool": "nmap"})
+    halted(ENGAGEMENT)
+    assert [e["seq"] for e in audit.no_outcome_starts(audit.entries(ENGAGEMENT))] == [start["seq"]]
+    assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
 def test_a_writer_holding_a_card_from_before_close_writes_nothing_after_it(two, keys):
     # Failed before its fix: a knight run in another process passes keystore.ensure after the halt,
     # which caches the writer card, and is refused as halted after close. Its write_record recreated the purged store
@@ -855,15 +924,19 @@ def test_a_writer_holding_a_card_from_before_close_writes_nothing_after_it(two, 
 
 
 @pytest.mark.parametrize("started", [True, False])
-def test_the_chain_takes_no_call_or_query_after_engagement_closed(two, keys, started):
+def test_the_chain_takes_no_call_or_query_after_engagement_closed(two, keys, started, monkeypatch):
     # Failed before its fix: one_outcome refused only a second outcome, and a call with no start was
     # appended with no check at all, so a call that outlived close extended a closed chain. The closed marker is
     # deleted, as in the moment between the entry and the marker, so only the chain can refuse.
-    from knight import osint
+    from knight import osint, reconcile
 
     start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": "b" * 32, "run_id": "r2", "lane": "scout", "tool": "nmap"})
     # A halt that reached the daemon closes the start in the chain, while its process may still be on its way.
     audit.halt(ENGAGEMENT, "again", "operator")
+    # Close waits for that start's outcome; with no lease held, reconcile writes it as abandoned. The
+    # chain's closed check comes first, so a late call naming the start is still refused as after close.
+    monkeypatch.setattr(reconcile, "_orphans", lambda engagement, report: None)
+    assert reconcile.reconcile(ENGAGEMENT)["left"] == []
     entry = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
     audit.closed_path(ENGAGEMENT).unlink(missing_ok=True)
     before = audit.chain_path(ENGAGEMENT).read_bytes()
@@ -1468,9 +1541,11 @@ def test_close_refuses_a_finished_plant_whose_remove_found_no_document_unless_th
     assert entry["kind"] == audit.CLOSED and json.loads(entry["data"]["statement"])["keeps_planted"] == [t.PLANT_CALL_ID]
 
 
-def test_close_passes_for_a_plant_whose_start_a_halt_closed_with_no_call_entry_once_a_remove_after_the_resume_finished(home, tmp_path, keys, idle_daemons):
+def test_close_passes_for_a_plant_whose_start_a_halt_closed_with_no_call_entry_once_a_remove_after_the_resume_finished(home, tmp_path, keys, idle_daemons, monkeypatch):
     # Failed before its fix: with no call entry for the plant, every remove read as started before the
     # plant's call ended, so close refused the engagement though the remove ran after the halt that closed the plant.
+    from knight import reconcile, report
+
     t = _plants()
     verified = signed(tmp_path, keys)[1]
     scanned(ENGAGEMENT, verified)
@@ -1480,6 +1555,12 @@ def test_close_passes_for_a_plant_whose_start_a_halt_closed_with_no_call_entry_o
     audit.resume(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified)
     t.removed_by(start)
     halted(ENGAGEMENT)
+    # Close waits for the plant's outcome. Reconcile writes it as abandoned after the remove; the plant's
+    # call still ended at the halt that closed its start (report.closing_entry), so the remove still counts.
+    monkeypatch.setattr(reconcile, "_orphans", lambda engagement, report: None)
+    assert reconcile.reconcile(ENGAGEMENT)["left"] == []
+    (plant,) = report.plants(audit.entries(ENGAGEMENT))
+    assert plant.outcome is not None and plant.outcome["data"]["status"] == reconcile.ABANDONED and plant.removed is not None
     entry = closed(ENGAGEMENT, keys, verified).entry
     assert entry["kind"] == audit.CLOSED and "keeps_planted" not in json.loads(entry["data"]["statement"])
 

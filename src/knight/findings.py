@@ -2381,7 +2381,8 @@ def _web_candidates(engagement: str, reader: records.Reader, entry: dict[str, An
 
 
 def collect(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
-            capped: list[str] | None = None, ai: bool = True) -> list[dict[str, Any]]:
+            capped: list[str] | None = None, ai: bool = True, *, public_key: Path | None = None,
+            unverified: list[int] | None = None) -> list[dict[str, Any]]:
     """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
 
     With `upto`, only chain entries up to and including that sequence number
@@ -2397,31 +2398,79 @@ def collect(engagement: str, upto: int | None = None, reader: records.Reader | N
     reaches here, and it is listed rather than failing the whole read. With
     `ai` False the ai row builds no finding, as before collect listed garak
     findings: the report renderers up to knight.report/5 (report.NO_AI) read
-    the chain so, and print the bytes they printed.
+    the chain so, and print the bytes they printed. `public_key` is the
+    operator's public key file: a `finding_rejected` entry moves its finding
+    only when its statement verifies with that pair as a reject document
+    (`audit.statement_signed`, at the place `audit.place_for` gives for the
+    whole chain), and with no key, or one that does not load, no rejection
+    moves anything. When a list is given for `unverified`, it is extended, in
+    chain order, with the sequence number of each rejection that moved nothing
+    so, whatever its shape and whether or not its finding was reported; the
+    entry is still in the life of a finding that was.
     """
-    found, _life, cap = _read(engagement, upto, reader, reopen, ai)
+    found, _life, cap = _read(engagement, upto, reader, reopen, ai, public_key=public_key, unverified=unverified)
     if capped is not None:
         capped.extend(cap)
     return [found[k] for k in sorted(found)]
 
 
 def collect_complete(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
-                     ai: bool = True) -> list[dict[str, Any]]:
+                     ai: bool = True, *, public_key: Path | None = None) -> list[dict[str, Any]]:
     """`collect`, but refuses an incomplete scan: a FindingError when any record was left not judged (a reading's build
     returned None at read, as a web record's does when its secrets pass the cap on the scrub). The signed and scored
     readers (report, the results file, ci, metrics, verify) use this, so a
     capped record never silently drops from an attested artifact; `knight findings` uses `collect` with a `capped` list
     and lists the record instead, so the one interactive listing still shows the findings it can and names what it cannot.
-    `ai` is collect's.
+    `ai` and `public_key` are collect's. It refuses too, naming the entries, when any finding rejection did not verify
+    with the operator's pair or was read with no key, so no signed or scored reader shows a finding a rejection names
+    as a candidate or verified; read with a key, it adds what gets past such an entry (unverified_past).
     """
     capped: list[str] = []
-    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai)
+    unverified: list[int] = []
+    found = collect(engagement, upto=upto, reader=reader, reopen=reopen, capped=capped, ai=ai, public_key=public_key, unverified=unverified)
     if capped:
         raise FindingError(
             f"the scan is incomplete: {len(capped)} record(s) not judged at read; "
             f"run knight findings to see which record"
         )
+    if unverified:
+        one = len(unverified) == 1
+        shown = ", ".join(map(str, unverified[:3])) + (f" and {len(unverified) - 3} more" if len(unverified) > 3 else "")
+        how = (f"{'was' if one else 'were'} read with no operator's public key to check {'it' if one else 'them'}" if public_key is None
+               else "did not verify with the operator's public key")
+        past = "" if public_key is None else f"; {unverified_past(engagement, public_key)}"
+        raise FindingError(f"the findings are not listed: {len(unverified)} finding rejection{'' if one else 's'} {how}, at audit chain "
+                           f"entr{'y' if one else 'ies'} {shown}, so {'it moves' if one else 'they move'} nothing; knight findings --pub names each{past}")
     return found
+
+
+# What the refusal over a finding rejection that did not verify adds, in fixed words.
+UNVERIFIED_NO_MARKER = ("this chain has no signer pair marker yet: the next signed knight command adds it, and rejections the operator's key "
+                        "signed then verify")
+UNVERIFIED_STANDS = ("no knight command gets past such an entry today: the chain is append-only, so this engagement's findings cannot be "
+                     "reported, verified or scored until that changes")
+
+
+def unverified_past(engagement: str, public_key: Path) -> str:
+    """What gets past a finding rejection that did not verify with the operator's key in `public_key`: UNVERIFIED_NO_MARKER
+    while the engagement's chain holds no signer_pair entry and the key file holds no pair yet, as an Ed25519 key from
+    before the pair does, since the next command that signs is then knight scope keygen --upgrade, whose marker keeps
+    the history before it. UNVERIFIED_STANDS otherwise: with a pair, any command that signs into a chain with no
+    marker writes one that says history false (audit.pair_entry), so a rejection that did not verify never will.
+    A chain that cannot be read gives UNVERIFIED_STANDS too."""
+    from knight import audit, scope
+
+    try:
+        _head, chain = records.counted(engagement)
+    except records.RecordError:
+        return UNVERIFIED_STANDS
+    if any(e.get("kind") == audit.SIGNER_PAIR for e in chain):
+        return UNVERIFIED_STANDS
+    try:
+        scope.read_public_pair(public_key)
+    except (scope.ScopeError, OSError):
+        return UNVERIFIED_NO_MARKER
+    return UNVERIFIED_STANDS
 
 
 # The word unjudged gives a server error whose category is none of parse.SCAN_ERRORS, which the parser never keeps.
@@ -2533,11 +2582,13 @@ def goal_check(rows: list[dict[str, Any]], severity: str, since: int) -> dict[st
 
 
 def _read(engagement: str, upto: int | None = None, reader: records.Reader | None = None, reopen: bool = True,
-          ai: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
+          ai: bool = True, *, public_key: Path | None = None,
+          unverified: list[int] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], list[str]]:
     """The findings by id, each moved by the verdicts that hold, the entries that named each, and the records left not
     judged (any reading whose build returns None at read, as a web record does when its secrets pass the cap on the
     scrub), from one read of the chain. With `ai` False the ai row's reading builds nothing, and every check before it
-    holds as it did."""
+    holds as it did. `public_key` and `unverified` are collect's: the operator's pair and the place are worked out
+    once, over the whole chain this read verified, never the slice up to `upto`."""
     found: dict[str, dict[str, Any]] = {}
     capped: list[str] = []
     # The finished replay calls the chain vouches for, by the row whose replay call each is and then by sequence number,
@@ -2608,7 +2659,10 @@ def _read(engagement: str, upto: int | None = None, reader: records.Reader | Non
                 for fid in [fid for fid, f in found.items() if f.get("lane") == name and not reading.stands(f)]:
                     del found[fid]
         # Every source is merged in before a verdict is read, so a drop a later scan reports again can reopen on that source.
-        life = _verdicts(reader, found, replays, _entries(engagement, head), reopen, bool(capped), moved, ai)
+        whole: list[dict[str, Any]] = []
+        entries = _entries(engagement, head, whole)
+        life = _verdicts(reader, found, replays, entries, reopen, bool(capped), moved, ai,
+                         signed=_operator_signed(whole, public_key), unverified=unverified)
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -2633,25 +2687,52 @@ def _has_row(f: dict[str, Any]) -> bool:
         return False
 
 
-def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The chain entries up to the head the records were read at, and no further, so verdicts and records come from one chain."""
+def _entries(engagement: str, head: dict[str, Any] | None, whole: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The chain entries up to the head the records were read at, and no further, so verdicts and records come from one chain.
+    When a list is given for `whole`, it is extended with every entry of that same verified read."""
     if head is None:
         return []
-    _head, entries = records.counted(engagement, head["seq"])
-    if entries[-1]["hash"] != head["hash"]:
+    _head, chain = records.counted(engagement)
+    entries = chain[: head["seq"] + 1]
+    if len(entries) != head["seq"] + 1 or entries[-1]["hash"] != head["hash"]:
         raise FindingError(f"the audit chain for {engagement!r} changed under the reader at entry {head['seq']}")
+    if whole is not None:
+        whole.extend(chain)
     return entries
+
+
+def _operator_signed(whole: list[dict[str, Any]], public_key: Path | None) -> Callable[[dict[str, Any]], bool]:
+    """Whether a `finding_rejected` entry's statement is signed by the operator as a reject document, judged with the pair
+    in `public_key` at the place `audit.place_for` gives for `whole`, the whole verified chain. With no key, a key file
+    that does not load, or no place (a signer_pair entry that does not hold), nothing is signed, as `audit.paused`
+    reads an acknowledgement."""
+    from knight import audit, scope
+
+    if public_key is None:
+        return lambda entry: False
+    try:
+        pair = scope.public_pair(public_key)
+    except Exception:  # noqa: BLE001 - loading the key, as in audit.paused: without the operator's pair no rejection counts
+        return lambda entry: False
+    place = audit.place_for(whole, public_key)
+    if place is None:
+        return lambda entry: False
+    return lambda entry: audit.statement_signed("reject", entry, pair, place)
 
 
 def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[str, dict[int, tuple[dict[str, Any], dict[str, Any]]]],
               entries: list[dict[str, Any]], reopen: bool, incomplete: bool = False,
-              moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True) -> dict[str, list[dict[str, Any]]]:
+              moved: dict[str, tuple[tuple[Any, Any], int]] | None = None, ai: bool = True, *,
+              signed: Callable[[dict[str, Any]], bool] = lambda entry: False,
+              unverified: list[int] | None = None) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS.
     A verdict is judged again by its finding's row, on that row's replays alone (`replays[row.name]`). With `reopen`
     False no scan reopens a drop. `moved` holds, for a finding whose found_by a later source took, the work it named
     before and that source's chain entry (_read). With `ai` True an AI_VERDICT entry is read too, its result moving
     the finding by the TRANSITIONS row of the verdict kind that states it (AI_VERDICT_KINDS); with `ai` False it is
-    not read, as the ai row builds no finding then."""
+    not read, as the ai row builds no finding then. A rejection moves its finding only when `signed` holds for it
+    (_operator_signed); one that does not moves nothing and its sequence number goes to `unverified`, before its shape
+    or its finding is read."""
     moved = moved or {}
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
@@ -2700,6 +2781,14 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             continue
         if kind == REJECTED:
             f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
+            # The statement is asked first: one that does not verify with the operator's pair moves
+            # nothing and is named, whatever its shape and whether or not its finding was reported; it never raises.
+            if not signed(entry):
+                if f is not None:
+                    life[f["id"]].append(entry)
+                if unverified is not None:
+                    unverified.append(entry["seq"])
+                continue
             if f is None:
                 # With a record capped at read, a rejection naming a finding no judged record reports is not judged, not
                 # a chain error: the capped record's findings could not be computed, and its scrubbed id cannot be
@@ -2755,11 +2844,13 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
 def _rejection(f: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     """The verification block a `finding_rejected` entry gives once it holds; FindingError says why it does not.
 
-    The reader has no public key, so it checks what it can from the chain:
-    the entry's statement, which the operator signed, names this engagement,
-    this finding and the same reason, and the entry carries a signature and a
-    signer. The rejection has no evidence of its own, so the block's evidence
-    is null, and a verified finding keeps the reproduce block of its replay.
+    It checks the entry's shape: the statement names this engagement, this
+    finding and the same reason, and the entry carries a signature and a
+    signer. Whether the operator signed the statement is checked before it,
+    with the operator's pair (_operator_signed), so only a signed entry is
+    held to this shape. The rejection has no evidence
+    of its own, so the block's evidence is null, and a verified finding keeps
+    the reproduce block of its replay.
     """
     seq, data = entry["seq"], entry["data"]
     where = f"audit entry {seq}, a {REJECTED} entry for finding {f['id']},"
@@ -2816,7 +2907,7 @@ def reject(
     if not reason.strip() or len(reason) > REASON_MAX:
         raise FindingError(f"a rejection needs a reason of 1 to {REASON_MAX} characters")
     chain = audit.entries(engagement)
-    f = next((g for g in collect(engagement, chain[-1]["seq"]) if g["id"] == finding_id), None) if chain else None
+    f = next((g for g in collect(engagement, chain[-1]["seq"], public_key=public_key) if g["id"] == finding_id), None) if chain else None
     if f is None:
         raise FindingError(f"no finding {finding_id} is recorded for {engagement!r}")
     if f["status"] == "dropped":
@@ -3241,7 +3332,8 @@ def request_bytes(method: str, path: str, host: str, content_type: str | None = 
 
 
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
-            reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS) -> dict[str, Any]:
+            reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS,
+            *, public_key: Path | None = None) -> dict[str, Any]:
     """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
 
     `target` is the call's target as the gate judges it and `approved` the
@@ -3253,12 +3345,19 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     found_by is read. `methods` are the methods the caller resends: GET and
     HEAD unless named, and the four that change state (web.STATE_METHODS) for
     the send profile alone (run.replay_request); a finding seen with any
-    other is refused.
+    other is refused. The chain is read with `public_key`, as for `collect`:
+    a rejection the operator's pair signed drops its finding, which is then
+    not replayed. One that does not verify, and every one when no key is
+    given, is not counted (fail closed), so none drops a finding on its word
+    alone; but a finding such a rejection names is not replayed either.
     """
-    found = {f["id"]: f for f in collect(engagement, reader=reader)}
+    unverified: list[int] = []
+    found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified)
     f = found.get(finding_id)
     if f is None:
         raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")
+    if any(e["seq"] in unverified for e in life.get(finding_id, [])):
+        raise FindingError(f"finding {finding_id}: a rejection names this finding and its signature could not be checked, so it is not replayed")
     if f.get("lane") != lane:
         raise FindingError(f"finding {finding_id} is of lane {f.get('lane')!r}, and this replay call is of lane {lane!r}, so it is not replayed")
     if f["status"] != "candidate":
@@ -4035,9 +4134,9 @@ def _mcp_fuzz_second_look(f: dict[str, Any], first: Any, body: dict[str, Any], f
         target = records.canonical_target(str(body["call"].get("target")))
     except records.RecordError:
         return _mcp_fuzz_inconclusive(f, MCP_FUZZ_OTHER_SERVER_OF.format(run=run_))
-    server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+    server = {"id": origin["server"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
     kind = str((f.get("standards") or {}).get("type"))
-    # The id hashes the target, server, port and path, so a record of another target or server gives another id.
+    # The id hashes the target, server, port, path and an https scheme, so a record of another target or server gives another id.
     if origin["scheme"] != (f.get("location") or {}).get("scheme") or mcp_fuzz_finding_id(str(f.get("engagement")), target, server, kind) != f.get("id"):
         return _mcp_fuzz_inconclusive(f, MCP_FUZZ_OTHER_SERVER_OF.format(run=run_))
     if kind != mcp_fuzz.AUDIENCE_TYPE:
@@ -4318,11 +4417,11 @@ MCP_FUZZ_CALLS = tuple(("mcp", MCP_FUZZ_SOURCE, profile) for profile in ("defini
 
 def _mcp_fuzz_same_server(f: dict[str, Any], data: dict[str, Any], read: Callable[[dict[str, Any]], dict[str, Any]]) -> bool:
     """Whether the run record chain entry `data` names is a run of fuzz finding `f`'s server: the id mcp_fuzz_finding_id
-    gives the finding's type on the server, port and path the record's origin names is the finding's own. A record that
+    gives the finding's type on the server, scheme, port and path the record's origin names is the finding's own. A record that
     cannot be read, or that names no origin, counts as one, so a later run is never missed."""
     try:
         origin = _mcp_origin(read(data), str(data.get("record")))
-        server = {"id": origin["server"], "port": origin["port"], "path": origin["path"]}
+        server = {"id": origin["server"], "scheme": origin["scheme"], "port": origin["port"], "path": origin["path"]}
         kind = str((f.get("standards") or {}).get("type"))
         return mcp_fuzz_finding_id(str(f.get("engagement")), str(f.get("target")), server, kind) == f.get("id")
     except (records.RecordError, FindingError):

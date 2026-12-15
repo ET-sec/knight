@@ -96,7 +96,7 @@ def test_the_members_name_what_runs_and_never_the_address(root):
     # endpoint_bound, so its projection has no such key; garak's holds it.
     assert set(members["catalog"]) == CATALOG_KEYS
     garak = binding.members("ai", "garak", "fixed-probes", inputs_for("ai", "garak", "fixed-probes"))
-    assert set(garak["catalog"]) == CATALOG_KEYS | OPTIONAL_CATALOG_KEYS and garak["catalog"]["endpoint_bound"] is True
+    assert set(garak["catalog"]) == CATALOG_KEYS | {"endpoint_bound"} and garak["catalog"]["endpoint_bound"] is True
     # A many-port profile opens the whole address, which the gate approves later and the hash never holds.
     assert binding.members("scout", "nmap", None, {}, root=root)["network_mode"] == {"kind": "guarded", "port": None}
     # The resolver a lab name is looked up with: the scout lane's nmap profile and its image, for a profile with no
@@ -112,7 +112,8 @@ def test_the_members_name_what_runs_and_never_the_address(root):
 CATALOG_KEYS = {"class", "status", "lanes", "isolation_min", "capabilities_allowed", "single_port", "never_auto", "profile_never_auto", "egress_port"}
 # Keys the projection holds only for an entry that sets them: endpoint_bound appears only when the entry holds the
 # boolean true, the one value the gate's endpoint_bound_ai_call reads, so every other tool's hash keeps its value.
-OPTIONAL_CATALOG_KEYS = {"endpoint_bound"}
+# staging_only appears whenever the entry holds it and it is not null, the test the gate's staging_only_call makes.
+OPTIONAL_CATALOG_KEYS = {"endpoint_bound", "staging_only"}
 
 EDITS = {
     "profile_byte": lambda root, mp: append(root / "profiles" / "web" / "zap.baseline.yaml", "# a comment\n"),
@@ -143,6 +144,8 @@ EDITS = {
     # zap's entry has no endpoint_bound key, so this edit takes its projection from the shape without the key to the
     # shape with it.
     "catalog_endpoint_bound": lambda root, mp: set_entry(root, "zap", "endpoint_bound", True),
+    # Nor has it a staging_only key: with one, the gate runs zap only against a target the scope marks staging.
+    "catalog_staging_only": lambda root, mp: set_entry(root, "zap", "staging_only", {"reason": "a test edit"}),
 }
 
 
@@ -169,7 +172,7 @@ def test_garaks_projection_holds_endpoint_bound_only_while_its_entry_sets_it_tru
     unbound = binding.projection("garak", {k: v for k, v in entry.items() if k != "endpoint_bound"}, "fixed-probes")
     assert bound != unbound
     assert bound == {**unbound, "endpoint_bound": True}
-    assert set(unbound) == CATALOG_KEYS and set(bound) == CATALOG_KEYS | OPTIONAL_CATALOG_KEYS
+    assert set(unbound) == CATALOG_KEYS and set(bound) == CATALOG_KEYS | {"endpoint_bound"}
     # Only the boolean true binds the gate's rule, so any other value leaves the key out, as an absent key does.
     for value in (False, None, 1, "true", [True]):
         assert binding.projection("garak", dict(entry, endpoint_bound=value), "fixed-probes") == unbound, value
@@ -190,6 +193,39 @@ def test_changing_a_profiles_never_auto_effect_changes_its_exec_sha256():
     # sign the other.
     members = {"format": binding.FORMAT, "catalog": held}
     assert binding.digest(members) != binding.digest({**members, "catalog": lifted})
+
+
+# The gate reads a tool's staging_only key at call time whenever it is not null (gate.rego
+# staging_only_call), and a call it covers runs only against a target the signed scope marks staging. The projection left
+# it out, so a catalog edit that dropped the key turned a standing entry or an approval live against production under
+# the same exec_sha256. Each test below failed before: the projection held no such key.
+STAGING = {"reason": "request smuggling can poison the requests of other users of a shared front end"}
+
+
+def test_the_projection_holds_staging_only_as_written_whenever_the_gate_reads_it():
+    entry = {k: v for k, v in tools.catalog()["smugglex"].items() if k != "staging_only"}
+    plain = binding.projection("smugglex", entry, None)
+    assert set(plain) == CATALOG_KEYS
+    for marker in (STAGING, {**STAGING, "profiles": ["fast"]}, {}, "yes", False):
+        held = binding.projection("smugglex", {**entry, "staging_only": marker}, None)
+        assert held == {**plain, "staging_only": marker}, marker
+    # A null key is one the gate does not read, so it joins nothing, as an absent key.
+    assert binding.projection("smugglex", {**entry, "staging_only": None}, None) == plain
+    # The reason and the profiles list each move it, so a key that covers fewer calls is another hash.
+    hashes = {binding.digest({"catalog": binding.projection("smugglex", {**entry, "staging_only": m}, None)})
+              for m in (STAGING, {"reason": "other"}, {**STAGING, "profiles": ["fast"]}, {**STAGING, "profiles": ["slow"]})}
+    assert len(hashes) == 4 and binding.digest({"catalog": plain}) not in hashes
+
+
+def test_staging_only_moves_only_the_rows_of_the_tool_that_gains_it(whole_root):
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    # The two tools that carry the key today have no profile file, so no recorded row holds it and none moves.
+    assert every_hash(whole_root) == recorded
+    set_entry(whole_root, "zap", "staging_only", STAGING)
+    after = every_hash(whole_root)
+    assert {key for key in recorded if recorded[key] != after[key]} == {key for key in recorded if key.startswith("web/zap/")}
+    drop_entry_key(whole_root, "zap", "staging_only")
+    assert every_hash(whole_root) == recorded
 
 
 def test_endpoint_bound_moves_garaks_golden_row_and_no_other(whole_root):
@@ -440,7 +476,7 @@ def test_the_one_port_moves_the_hash(root):
 
 @pytest.mark.parametrize("key,value", [("last_reviewed", "2027-01-01"), ("notes", "reviewed again"), ("license", "MIT"),
                                        ("upstream", "https://example.com/zap"), ("origin", "in_house"), ("wrapper", "zap2/"),
-                                       ("planned_profiles", []), ("staging_only", {"reason": "x"})])
+                                       ("planned_profiles", [])])
 def test_last_reviewed_bump_leaves_the_hash(root, key, value):
     before = zap(root)
     set_entry(root, "zap", key, value)

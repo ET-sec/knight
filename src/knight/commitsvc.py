@@ -29,7 +29,8 @@ checked against that bound before it is written.
 When knightd starts again after it died (knightd.py, the restart), more requests record and settle what the dead one
 left. `crashed` appends one `sched` `{"op": "crash", "taken", "client"}` entry, once per engagement in an epoch, when
 the restart finds calls the dead knightd had taken, before anything settles them; a continue past that entry takes a
-signed statement (control.py). `requeue` appends one `sched` requeue entry, then puts the named leased rows back to queued; `settle` moves a row to
+signed statement (control.py), and its `sched` entry keeps that statement and the signer pair's document, the one
+mapping a `sched` entry holds beside its client. `requeue` appends one `sched` requeue entry, then puts the named leased rows back to queued; `settle` moves a row to
 the final state its outcome in the chain names; `recover_admit` records the admit entry of a submission whose rows
 were written and whose `admit_seq` never was, writing that entry first, marked `"recovered": true`, when the chain
 holds none for it. `requeue` and `recover_admit` write their entry before they change a row, so a knightd that dies
@@ -92,6 +93,9 @@ FINISHED = ("done", "failed", "halted", "refused")
 RESTART = "knightd_restart"
 REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# The keys of the one mapping a sched entry holds beside its client: the signer pair's document a signed continue
+# keeps (control.py), the format first.
+SIGNATURE_KEYS = ("format", "ed25519", "mldsa65")
 
 T = TypeVar("T")
 
@@ -212,13 +216,25 @@ def _ranked(payload: bytes | None) -> bool:
     return isinstance(call, dict) and admission._rank(call) is not None
 
 
+def _signature_document(value: Any) -> bool:
+    """Whether `value` is a signature document of the operator's signer pair as a signed continue keeps it (control.py):
+    a mapping of exactly the format, 2, and each half's signature as text. What it signs is checked by its readers."""
+    return (isinstance(value, dict) and set(value) == set(SIGNATURE_KEYS) and type(value["format"]) is int
+            and value["format"] == 2 and all(isinstance(value[half], str) for half in SIGNATURE_KEYS[1:]))
+
+
 def check_sched(data: dict[str, Any]) -> dict[str, Any]:
-    """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client, and
-    small enough that the whole entry stays under 16 KiB. A field is a string, a whole number, true or false, or None."""
+    """Raise CommitError unless `data` can be a sched entry: a known client, no list or mapping but the client and a
+    signed continue's signature document (`signature`), and small enough that the whole entry stays under 16 KiB. Any
+    other field is a string, a whole number, true or false, or None."""
     out = dict(data)
     out["client"] = check_client(out.get("client"))
     for key, value in out.items():
-        if key != "client" and not (value is None or isinstance(value, str) or type(value) in (int, bool)):
+        if key == "signature" and isinstance(value, dict):
+            if not _signature_document(value):
+                raise CommitError("a sched entry's signature is the pair's document: format 2, an ed25519 half and an "
+                                  "mldsa65 half, each as text, and nothing more")
+        elif key != "client" and not (value is None or isinstance(value, str) or type(value) in (int, bool)):
             raise CommitError(f"the sched field {key!r} is a string, a whole number, a boolean or None; an entry holds "
                               "no list")
     size = len(json.dumps(out, sort_keys=True).encode("utf-8"))

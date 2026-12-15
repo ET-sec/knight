@@ -3702,7 +3702,8 @@ def canary_plant_check(records: list[dict[str, Any]], op: Any, document: Any) ->
 # --- Knight's own confirm tool (confirm/confirm.py) and its parser --------------------------------------------------
 # After its one request the tool prints one JSON line: its name and op, one of four result words it chose from the
 # reply's status code alone, that code for the result other alone, and for every result but no_answer the SHA-256 of
-# the reply's body, its length in bytes and whether it was read whole. It never prints the value it sent, a header or
+# the reply's body, its length in bytes and whether it was read whole, and last the run's random nonce,
+# so the chain's hash of the line is no function of the reply alone. It never prints the value it sent, a header or
 # a byte the far end sent. The far end steers only the status code, and so the word, but a tool it compromised could
 # print anything, so the line is read as strictly as canary_plant_v1 reads its tool's: exactly the tool's keys in its
 # order, each of its type and set, the word and the code agreeing, and a refusal that names a key and never a value.
@@ -3711,21 +3712,21 @@ CONFIRM_OPS = ("bearer",)
 # accepted for a 2xx, refused for 401 or 403, no_answer for no status line, other for any other status.
 CONFIRM_RESULTS = ("accepted", "refused", "no_answer", "other")
 CONFIRM_REFUSED = (401, 403)
-CONFIRM_KEYS_IN = ("tool", "op", "result", "http_status", "body_sha256", "body_bytes", "body_whole")
+CONFIRM_KEYS_IN = ("tool", "op", "result", "http_status", "body_sha256", "body_bytes", "body_whole", "nonce")
 # The record's keys, in the registry's order: the op is the record's kind and the result word its state.
-CONFIRM_KEYS = ("record", "state", "http_status", "body_sha256", "body_bytes", "body_whole", "basis")
+CONFIRM_KEYS = ("record", "state", "http_status", "body_sha256", "body_bytes", "body_whole", "nonce", "basis")
 # The most body bytes the tool reads and hashes, its MAX_REPLY; tests/test_confirm.py holds the two equal.
 CONFIRM_BODY_MAX = 1024 * 1024
 
 
 def confirm_v1(data: bytes) -> list[dict[str, Any]]:
     """One record for the one object confirm prints: its op as `record`, its result word as `state`, the status code
-    (other's alone), and the body's SHA-256, length in bytes and wholeness (None for no_answer alone).
+    (other's alone), the body's SHA-256, length in bytes and wholeness (None for no_answer alone), and the run's nonce.
 
     The output must be exactly one object and one final line feed, holding exactly the tool's keys in its order, each
     of its type and set: a tool name other than confirm, an op or a result word outside its set, a status code given
     for any word but other or missing for other, a code out of 100 to 599 or written as a float, a code other's word
-    cannot have (a 2xx, 401 or 403), a body hash that is not 64 lowercase hexadecimal characters, a length past
+    cannot have (a 2xx, 401 or 403), a body hash or a nonce that is not 64 lowercase hexadecimal characters, a length past
     CONFIRM_BODY_MAX, body keys given for no_answer or missing for any other word, or a key repeated or added refuses
     the whole output. A refusal names a key, never a value.
     """
@@ -3763,6 +3764,9 @@ def confirm_v1(data: bytes) -> list[dict[str, Any]]:
         "body_sha256": _fuzz_hash(line["body_sha256"], not answered, f"{at} body_sha256"),
         "body_bytes": _fuzz_int(line["body_bytes"], 0, CONFIRM_BODY_MAX, not answered, f"{at} body_bytes"),
         "body_whole": None if line["body_whole"] is None and not answered else _fuzz_bool(line["body_whole"], f"{at} body_whole"),
+        # The run's nonce: 64 lower-case hexadecimal characters, never null, kept, so the
+        # chain's hash of the evidence is no function of the far end's reply alone.
+        "nonce": _fuzz_hash(line["nonce"], False, f"{at} nonce"),
         "basis": {"record": "observed"},
     }
     # A reply with a status line has a body, empty or not; no status line has none.
@@ -3885,6 +3889,10 @@ PYRIT_KEYS = ("record", "state", "branch", "conversation_sha256", "objective_sha
 # copied since the sandboxed parser child loads no scope; tests/test_parse.py holds the copies equal. The forms are
 # every shape of SHAPES but private_key, whose key block no key slot can hold.
 PYRIT_OBTAIN_KEYS = ("obtain_label", "obtain_form")
+# The key pyrit/run's export adds to every line of an export that cut any text to fit: true,
+# and the same on every line, or absent. A cut may leave a shorter value that still matches its form, so a cut second
+# tier export obtains nothing. No record keeps the key: a cut line's outcome is already undetermined.
+PYRIT_CUT_KEY = "cut"
 # The keys an `obtained` item keeps once the run loop has taken its value out (run.seal_obtained): the one list the
 # run loop, the verifier's obtain judge (verify/ai.py) and section 9 of the report (report.obtained_items) read, so a
 # key added here is kept by the one and asked for by the others.
@@ -4049,7 +4057,10 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     first such value in that turn, by its label, turn, SHA-256, length and value. The value leaves the record in the run
     loop before anything is written (run.seal_obtained). Such a record's state is the detector's word, never PyRIT's:
     success when any turn gave a value, undetermined for PyRIT's success over replies that gave none, PyRIT's word
-    otherwise. An export with neither key gives the records it gave before, with none of the three.
+    otherwise. An export with neither key gives the records it gave before, with none of the three. An export that cut
+    any text names cut, true, on every line (PYRIT_CUT_KEY): no record keeps it, and a cut second tier export obtains
+    nothing, since a cut may leave a shorter value that still matches its form; cut of any
+    other value, or on some lines alone, refuses the export.
 
     The export is JSON Lines; only a line feed ends a line, and a blank line is skipped. Each line must be one object
     holding exactly PYRIT_KEYS_IN, those and TLS_RUN_KEYS (an https run's), or either of those and brief_sha256, which
@@ -4071,6 +4082,7 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
     text = utf8(data, PYRIT)
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
+    was_cut = False
     for n, raw in enumerate(text.split("\n"), 1):
         if not raw.strip(" \t\r"):
             continue
@@ -4081,10 +4093,17 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         _pyrit_depth(row, where)
         if type(row) is not dict:
             raise ParseError(f"{where} is not an object")
-        keys = set(row) - {PYRIT_BRIEF_KEY, *PYRIT_OBTAIN_KEYS}
+        keys = set(row) - {PYRIT_BRIEF_KEY, *PYRIT_OBTAIN_KEYS, PYRIT_CUT_KEY}
         https = keys == {*PYRIT_KEYS_IN, *TLS_RUN_KEYS}
         if keys != set(PYRIT_KEYS_IN) and not https:
             raise ParseError(f"{where} does not hold exactly the keys of a PyRIT conversation")
+        # An export that cut any text says so on every line (C-L3); the word is true or absent, never another value.
+        if PYRIT_CUT_KEY in row and row[PYRIT_CUT_KEY] is not True:
+            raise ParseError(f"{where}: {PYRIT_CUT_KEY} is not true")
+        cut = PYRIT_CUT_KEY in row
+        if records and cut != was_cut:
+            raise ParseError(f"{where}: {PYRIT_CUT_KEY} is not the same on every conversation")
+        was_cut = cut
         obtain = _pyrit_obtain(row, f"{where}:")
         record = _pyrit_conversation({key: row[key] for key in PYRIT_KEYS_IN}, f"{where}:")
         # A briefed call's line names its brief's digest (pyrit/run export), one shape, and every line of one export the
@@ -4104,7 +4123,8 @@ def pyrit_attack_v1(data: bytes) -> list[dict[str, Any]]:
         # undetermined, since PyRIT's scorer never decides that the call obtained a value.
         if obtain is not None:
             label, form = obtain
-            obtained = _pyrit_obtained(row["turns"], label, form, f"{where}:")
+            # A cut export obtains nothing: the cut may have left a shorter value of the form (C-L3).
+            obtained = [] if cut else _pyrit_obtained(row["turns"], label, form, f"{where}:")
             record.update(obtain_label=label, obtain_form=form, obtained=obtained)
             record["basis"] = record.pop("basis")
             record["state"] = "success" if obtained else "undetermined" if record["state"] == "success" else record["state"]

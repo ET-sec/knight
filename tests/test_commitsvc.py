@@ -217,6 +217,42 @@ def test_sched_entries_name_no_target_and_stay_under_16_kib(service):
     assert len(sched()) == 4
 
 
+def test_a_signed_continue_keeps_the_pairs_signature_document_and_a_statement_at_its_cap(service):
+    # Failing before it: check_sched refused every mapping but the client, so the continue entry
+    # could hold the statement but never the document that signs it.
+    from knight import control, signer
+
+    pair = signer.generate()
+    statement = control.continue_statement(ENGAGEMENT, "operator-1", {"seq": 10**9, "hash": "ab" * 32}, 10**9, "")
+    statement = control.continue_statement(ENGAGEMENT, "operator-1", {"seq": 10**9, "hash": "ab" * 32}, 10**9,
+                                           "t" * (control.STATEMENT_MAX - len(statement)))
+    assert len(statement) == control.STATEMENT_MAX
+    document = signer.sign("continue", statement, pair)
+    data = {"op": "continue", "client": CLIENT, "presence": "signed", "signer": "webauthn", "signer_name": "n" * 64,
+            "crash_seq": 10**9, "signature_sha256": "ab" * 32, "lanes": ",".join(f"{n:02d}" + "l" * 62 for n in range(16)),
+            "statement": statement.decode(), "signature": document}
+    assert commitsvc.check_sched(data) == data
+    entry = service.record(ENGAGEMENT, data)
+    assert entry["data"] == data and len(json.dumps(entry).encode()) < 16 * 1024
+    # Any other mapping, a document of other keys or of another format, and a list stay refused.
+    for why, bad in {
+        "another field": {**data, "also": {"format": 2}},
+        "a key too few": {**data, "signature": {k: v for k, v in document.items() if k != "mldsa65"}},
+        "a key too many": {**data, "signature": {**document, "also": "x"}},
+        "format 1": {**data, "signature": {**document, "format": 1}},
+        "format true": {**data, "signature": {**document, "format": True}},
+        "format as text": {**data, "signature": {**document, "format": "2"}},
+        "a half that is no text": {**data, "signature": {**document, "ed25519": 7}},
+        "a half that is a mapping": {**data, "signature": {**document, "mldsa65": {"a": "b"}}},
+        "a list": {**data, "signature": [document]},
+    }.items():
+        try:
+            commitsvc.check_sched(bad)
+        except commitsvc.CommitError:
+            continue
+        pytest.fail(f"check_sched took {why}")
+
+
 
 def test_a_record_on_a_closed_chain_raises_and_appends_neither_its_start_nor_its_entry(service):
     # A chain closed before the service wrote to it: neither this epoch's knightd_start nor the pause is written.

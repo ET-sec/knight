@@ -2385,14 +2385,15 @@ def test_the_audience_profiles_estimate_floor_and_total_are_what_the_client_send
     # as the other three profiles' are, so knight plan --estimate never under-counts an audience call.
     _, fuzz = mods
     estimate = estimate_of("audience")
-    # The floor: a server that takes a request with no token. The three initialize requests, then the authorization
-    # run's initialize and the one metadata read the first well-known path answers; the query check sends nothing.
+    # The floor: a server that takes any token, so the frame's token is sent to nobody (C-L2). The audience check's two
+    # initialize requests, then the authorization run's initialize and the one metadata read the first well-known path
+    # answers; the query check sends nothing.
     floor = Query(standin, lambda token: True, query=True, open_=True,
                   documents={WELL_KNOWN + "/mcp": http("200 OK", b'{"resource":"x","authorization_servers":[]}')})
     code, out, err = audience_run(fuzz, capsys, monkeypatch, floor.s.port, frame(FOREIGN))
     assert code == 0, err
-    assert estimate["requests_at_least"] == {"authorization": len(floor.s.requests)} == {"authorization": 5}
-    assert json.loads(out.splitlines()[-1])["requests"] == 5
+    assert estimate["requests_at_least"] == {"authorization": len(floor.s.requests)} == {"authorization": 4}
+    assert json.loads(out.splitlines()[-1])["requests"] == 4
     # A server that refuses the foreign token: the query check's header control is sent too, six requests.
     p = Protected(standin)
     p.challenge = fixture_text("www-authenticate.txt", p.port)
@@ -2409,36 +2410,48 @@ def test_the_audience_profiles_estimate_floor_and_total_are_what_the_client_send
         (WELL_KNOWN + "/mcp").encode(), WELL_KNOWN.encode()]
     assert len(most.s.requests) == json.loads(out.splitlines()[-1])["requests"] == 8
     assert estimate["more_when"] == (
-        "the server refuses a request with no token, and the query check sends the token in the header, one request "
-        "more; the server takes it there, and the query check sends it in the query string, one more; the first "
-        "well-known path gives no document, and the client reads the second, one more: eight requests in all")
+        "the server refuses the garbage token, and the audience check sends the frame's token, one request more; the "
+        "server refuses a request with no token too, and the query check sends the token in the header, one more; the "
+        "server takes it there, and the query check sends it in the query string, one more; the first well-known path "
+        "gives no document, and the client reads the second, one more: eight requests in all")
 
 
 def test_a_server_that_accepts_the_garbage_token_gives_a_result_that_marks_the_audience_check_unreliable(
         mods, standin, capsys, monkeypatch):
     _, fuzz = mods
-    # A server that takes any token shows nothing of the audience, whatever it does with the foreign one: the control
-    # failed, so audience_enforced is error, never pass.
+    # A server that takes any token shows nothing of the audience, whatever it would do with the foreign one: the
+    # control failed, so audience_enforced is error with control, never pass, and the operator's real token is never
+    # sent, to the audience check or to the query check, which is skipped with no_token.
     for takes in (lambda token: token is not None, lambda token: token is not None and token != FOREIGN):
         s = Audience(standin, takes)
         code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN))
         assert code == 0, err
         checks = {c["check"]: c for c in audience_checks(out)}
         assert result(checks["garbage_token_refused"]) == ("fail", "accepted")
-        assert checks["audience_enforced"]["result"] == "error" and checks["audience_enforced"]["detail"] is None
-        assert s.seen[2] == FOREIGN
-    # A server that takes no token at all fails the first check as open, and the audience check is error too.
+        assert unsent(checks["audience_enforced"])
+        assert result(query_check(out)) == ("skipped", "no_token")
+        assert FOREIGN not in s.seen and not [r for r in s.s.requests if FOREIGN in r]
+    # A server that takes no token at all fails the first check as open, and the audience check is error unsent too.
     s = Audience(standin, lambda token: True)
     code, out, err = audience_run(fuzz, capsys, monkeypatch, s.s.port, frame(FOREIGN))
     checks = {c["check"]: c for c in audience_checks(out)}
-    assert result(checks["no_token_refused"]) == ("fail", "open") and checks["audience_enforced"]["result"] == "error"
-    # A refused connection gives no answer to judge: each check is error with the client's fault word.
+    assert result(checks["no_token_refused"]) == ("fail", "open") and unsent(checks["audience_enforced"])
+    assert FOREIGN not in s.seen and not [r for r in s.s.requests if FOREIGN in r]
+    # A refused connection gives no answer to judge: the two sent checks are error with the client's fault word, and
+    # the foreign token is not sent.
     s = Audience(standin, strict)
     port = s.s.port
     s.s.close()
     code, out, err = audience_run(fuzz, capsys, monkeypatch, port, frame(FOREIGN))
     checks = {c["check"]: c for c in audience_checks(out)}
-    assert [result(checks[w]) for w in AUDIENCE_CHECKS] == [("error", "connect_failed")] * 2 + [("error", None)]
+    assert [result(checks[w]) for w in AUDIENCE_CHECKS[:2]] == [("error", "connect_failed")] * 2
+    assert unsent(checks["audience_enforced"]) and result(query_check(out)) == ("skipped", "no_token")
+
+
+def unsent(check: dict[str, Any]) -> bool:
+    """An audience_enforced record whose request was never sent: error with control, and no status and no hash."""
+    return (result(check) == ("error", "control")
+            and (check["http_status"], check["request_sha256"], check["response_sha256"]) == (None, None, None))
 
 
 def leaks(token: bytes, out: str, err: str, requests: list[bytes], replies: list[bytes]) -> list[str]:
@@ -2794,14 +2807,24 @@ def test_the_query_probe_is_skipped_when_the_server_refuses_the_token_in_the_hea
     assert result(check) == ("skipped", "token_refused") and check["http_status"] == 401
     assert strict_server.query_lines() == []
     # A server that takes a request with no token at all shows nothing of a token in the query either: skipped with
-    # open, and neither the header control nor the query probe is sent.
-    open_server = Query(standin, lambda token: True, query=True, open_=True)
+    # open, and neither the header control nor the query probe is sent. This one refuses the garbage token, so the
+    # audience check sent the foreign one: two requests carried a token.
+    open_server = Query(standin, lambda token: token == FOREIGN, query=True, open_=True)
     code, out, err = audience_run(fuzz, capsys, monkeypatch, open_server.s.port, frame(FOREIGN))
     assert code == 0, err
     check = query_check(out)
     assert result(check) == ("skipped", "open") and check["http_status"] is None and check["request_sha256"] is None
     assert open_server.query_lines() == []
     assert [BEARER.search(r) is not None for r in open_server.s.requests].count(True) == 2
+    # One that takes the garbage token too was never sent the foreign one (C-L2), so the query check holds no token:
+    # skipped with no_token, and the garbage token's is the one request that carried a token.
+    any_server = Query(standin, lambda token: True, query=True, open_=True)
+    code, out, err = audience_run(fuzz, capsys, monkeypatch, any_server.s.port, frame(FOREIGN))
+    assert code == 0, err
+    check = query_check(out)
+    assert result(check) == ("skipped", "no_token") and check["http_status"] is None and check["request_sha256"] is None
+    assert any_server.query_lines() == [] and not [r for r in any_server.s.requests if FOREIGN in r]
+    assert [BEARER.search(r) is not None for r in any_server.s.requests].count(True) == 1
     # The authorization run alone still holds no token: skipped with no_token, as before.
     code, records, err = run(fuzz, capsys, [*argv(strict_server.s.port), "--run", "authorization"])
     assert code == 0, err

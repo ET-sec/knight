@@ -218,7 +218,31 @@ def one_line(out: str) -> dict[str, Any]:
     record: dict[str, Any] = json.loads(lines[0])
     # Every line the tool writes is one its parser reads.
     assert parse.confirm_v1(out.encode())
-    return record
+    # And ends with the run's nonce, which the comparisons below leave aside: each run makes
+    # its own. The line without it is the one the tests name.
+    assert list(record)[-1] == "nonce" and NONCE.fullmatch(record["nonce"]), record
+    return {k: v for k, v in record.items() if k != "nonce"}
+
+
+NONCE = re.compile(r"[0-9a-f]{64}")
+
+
+def test_each_run_ends_its_line_with_a_nonce_of_its_own(mod, standin, capsys, monkeypatch):
+    # The line held closed words and the body's hash, length and wholeness alone, so the chain's
+    # hash of the evidence was a function of the far end's reply, and a guess of that reply could be tested against it.
+    # Failed before: the line held no nonce.
+    nonces = []
+    for _ in range(2):
+        s = standin(lambda raw: http("200 OK", b"{}"))
+        code, out, err, _ = run(mod, capsys, monkeypatch, args(s.port))
+        assert code == 0 and err == ""
+        [raw] = out.splitlines()
+        nonces.append(json.loads(raw)["nonce"])
+        assert list(json.loads(raw)) == list(parse.CONFIRM_KEYS_IN)
+    assert all(NONCE.fullmatch(n) for n in nonces) and nonces[0] != nonces[1]
+    # The two lines differ by their nonce alone, so the evidence hash the chain keeps differs too.
+    (record,) = parse.confirm_v1(out.encode())
+    assert record["nonce"] == nonces[1] and list(record) == list(parse.CONFIRM_KEYS)
 
 
 def _value_places(out: str, err: str, argv: list[str]) -> list[str]:
@@ -593,9 +617,9 @@ def test_the_tools_copies_are_the_scopes_and_the_parsers():
 # --- the parser --------------------------------------------------------------------------------------------------
 
 ANSWERED = {"tool": "confirm", "op": "bearer", "result": "accepted", "http_status": None,
-            "body_sha256": hashlib.sha256(b"{}").hexdigest(), "body_bytes": 2, "body_whole": True}
+            "body_sha256": hashlib.sha256(b"{}").hexdigest(), "body_bytes": 2, "body_whole": True, "nonce": "5e" * 32}
 UNANSWERED = {"tool": "confirm", "op": "bearer", "result": "no_answer", "http_status": None, "body_sha256": None,
-              "body_bytes": None, "body_whole": None}
+              "body_bytes": None, "body_whole": None, "nonce": "5e" * 32}
 
 
 def line(row: Any) -> bytes:
@@ -604,14 +628,14 @@ def line(row: Any) -> bytes:
 
 @pytest.mark.parametrize("row, record", [
     (ANSWERED, {"record": "bearer", "state": "accepted", "http_status": None, "body_sha256": ANSWERED["body_sha256"],
-                "body_bytes": 2, "body_whole": True, "basis": {"record": "observed"}}),
+                "body_bytes": 2, "body_whole": True, "nonce": "5e" * 32, "basis": {"record": "observed"}}),
     ({**ANSWERED, "result": "refused"}, None),
     ({**ANSWERED, "result": "other", "http_status": 302, "body_whole": False}, None),
     ({**ANSWERED, "result": "other", "http_status": 100, "body_bytes": 0}, None),
     ({**ANSWERED, "result": "other", "http_status": 599}, None),
     ({**ANSWERED, "body_bytes": BODY_MAX}, None),
     (UNANSWERED, {"record": "bearer", "state": "no_answer", "http_status": None, "body_sha256": None, "body_bytes": None,
-                  "body_whole": None, "basis": {"record": "observed"}}),
+                  "body_whole": None, "nonce": "5e" * 32, "basis": {"record": "observed"}}),
 ])
 def test_the_parser_keeps_the_four_words_with_the_code_for_other_alone(row, record):
     records = parse.confirm_v1(line(row))
@@ -645,6 +669,14 @@ def test_the_parser_keeps_the_four_words_with_the_code_for_other_alone(row, reco
     {**ANSWERED, "body_bytes": None},
     {**ANSWERED, "body_whole": None},
     {**ANSWERED, "body_whole": 1},
+    # The run's nonce (C-L1): 64 lower-case hexadecimal characters, never null, always last.
+    {**ANSWERED, "nonce": "5E" * 32},
+    {**ANSWERED, "nonce": "5e" * 31},
+    {**ANSWERED, "nonce": None},
+    {**UNANSWERED, "nonce": None},
+    {**ANSWERED, "nonce": 5},
+    {k: v for k, v in ANSWERED.items() if k != "nonce"},
+    {"nonce": "5e" * 32, **{k: v for k, v in ANSWERED.items() if k != "nonce"}},
     {**UNANSWERED, "body_sha256": ANSWERED["body_sha256"]},
     {**UNANSWERED, "body_bytes": 0},
     {**UNANSWERED, "body_whole": False},

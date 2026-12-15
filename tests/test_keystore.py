@@ -1073,7 +1073,7 @@ def test_a_chain_read_as_no_entries_while_its_file_holds_bytes_refuses(monkeypat
     cut_short(monkeypatch, keystore.FileCustody())
     before = key_files()
     audit.chain_path(ENGAGEMENT).write_bytes(b"what a reader passed over\n")
-    monkeypatch.setattr(audit, "verified_entries", lambda text: [])
+    monkeypatch.setattr(audit, "verified_entries", lambda text, engagement=None: [])
 
     with pytest.raises(keystore.KeystoreError, match="not zero bytes"):
         keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)

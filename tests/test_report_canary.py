@@ -186,8 +186,10 @@ def test_the_full_tier_never_reads_hidden(made):
 # 572 -> 573, review finding C1: collect lists the second tier candidate of the canary's second tier
 # PyRIT record, so its obtained severity adds the field name returned; measured from the canary's own output.
 # 559 -> 577, the U2b fold onto main d59dd18c: both sets of leaves above, measured from the canary's own output.
-EXCUSED_COUNT = 577
-EXCUSED_SHA256 = "9366efb6b7b7e2a29b7e0da3e8897206a760915eea84b5e959c784f54a758320"
+# 577 -> 578, the confirm nonce: the confirm record's field name nonce, measured
+# from the canary's own output.
+EXCUSED_COUNT = 578
+EXCUSED_SHA256 = "4540f3a36c5086f275ae26fd7f366d994af298f1d6f25451cd34f3935afe0e80"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -229,7 +231,9 @@ OWN_MARKED = {"number": 23, "time": 2}
 # own output. Review finding C1 adds 5 report own words: the second tier candidate collect now
 # lists from that record holds its own id and hashes, measured from the canary's own output. The U2b fold onto main
 # d59dd18c holds both, measured from the canary's own output.
-OWN_READ = {"report own": 6444, "number": 24, "time": 1209, "signature": 214, "signer pair": 16}
+# The confirm nonce adds 3 report own words: the nonce of each of the canary's three
+# confirm records, measured from the canary's own output.
+OWN_READ = {"report own": 6447, "number": 24, "time": 1209, "signature": 214, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):

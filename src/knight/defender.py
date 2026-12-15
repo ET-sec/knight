@@ -26,12 +26,16 @@ Navigator shows a technique under every tactic it belongs to. `layer_bytes` give
 so one chain and one head give the same bytes; `knight joust navigator` (cli.py) writes them through ci.write_bytes,
 owner-only and outside the Knight home, and appends nothing to the chain.
 
-`log_rows` reads the same chain up to the same kind of head and gives one row per `call` entry, in chain order, with
+`log_rows` reads the same chain up to the same kind of head and gives one row per `call` entry, and one per started
+call with no outcome at that head (audit.no_outcome_starts) but an OSINT lookup's, in chain order, with
 the LOG_COLUMNS: the entry number, the entry's own Coordinated Universal Time (UTC) time, and the call's lane, tool,
 profile, target, resolved address, source address, technique ids, status and failure class, each read from that
 entry, with the status word of the step's newest `joust_verdict` entry and the counts a status alone would hide from
 the same entry (HIDDEN_COLUMNS: whole numbers and Falco priority names). A replay verdict, an open source
-intelligence (OSINT) lookup and every other entry kind is no row. A value of the wrong type gives an empty cell, an id
+intelligence (OSINT) lookup and every other entry kind but such a start is no row, and the start of an OSINT lookup
+(audit.is_lookup) is no row either, since it asked a public source and never the client's target. The row of a start
+carries what its `call_started` entry records, its `address` as the resolved address, and the status STARTED_NO_OUTCOME; it has no
+profile, technique id, failure class or verdict. A value of the wrong type gives an empty cell, an id
 that does not match ATTACK_ID is left out and counted, an `attack_ids` value that is not a list counts as one, and a
 verdict whose status is outside joust.STATUSES, or that names no judged step, gives no word and no counts. Every cell passes `cell`: the terminal escapes of output.terminal, the same
 escape for half of a surrogate pair (SURROGATE), the parser field cap, then one apostrophe before a cell that starts
@@ -49,7 +53,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from knight import failure, joust, output
+from knight import audit, failure, joust, output
 from knight.parse import FALCO_PRIORITIES, FALCO_RANK, MAX_FIELD
 
 # The Navigator layer format this module writes, and the oldest Navigator release that reads it (the layer format
@@ -235,6 +239,9 @@ LOG_COLUMNS = ("entry", "time_utc", "lane", "tool", "profile", "target", "resolv
 # The call entry keys whose text a row copies, by column.
 LOG_TEXT = {"lane": "lane", "tool": "tool", "profile": "profile", "target": "target", "resolved_address": "resolved_address",
             "source_address": "source_address", "status": "status"}
+# The status of the row of a started call with no outcome at the head: the tool started and may have reached the
+# target, and nothing records how it ended (audit.NO_OUTCOME_WORDS). No call entry writes it.
+STARTED_NO_OUTCOME = "started_no_outcome"
 # A cell a spreadsheet would read as a formula, or as a cell that opens with a tab or a carriage return, starts with
 # one of these; such a cell gets one leading apostrophe.
 FORMULA_STARTS = ("=", "+", "-", "@", "\t", "\r")
@@ -245,7 +252,8 @@ SURROGATE = re.compile("[\ud800-\udfff]")
 
 @dataclass(frozen=True)
 class Log:
-    """The activity log's rows, one per call entry, and the ids left out because they do not match ATTACK_ID."""
+    """The activity log's rows, one per call entry and one per started call with no outcome but an OSINT lookup's, and
+    the ids left out because they do not match ATTACK_ID."""
 
     rows: list[list[str]]
     dropped_ids: int
@@ -283,13 +291,19 @@ def _verdict_words(cut: list[dict[str, Any]]) -> dict[int, dict[str, str]]:
 
 
 def log_rows(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Log:
-    """The activity log of a verified chain at the head `pinned` (`head`): one row per `call` entry, in chain order."""
+    """The activity log of a verified chain at the head `pinned` (`head`): one row per `call` entry and one per started
+    call with no outcome at that head (audit.no_outcome_starts), in chain order. The start of an OSINT lookup
+    (audit.is_lookup) gives no row, as no lookup does."""
     cut = _upto(entries, pinned)
     words = _verdict_words(cut)
+    open_ = {e["seq"] for e in audit.no_outcome_starts(cut) if not audit.is_lookup(e)}
     rows: list[list[str]] = []
     dropped = 0
     for entry in cut:
         data, seq = entry.get("data"), entry.get("seq")
+        if seq in open_ and isinstance(data, dict):
+            rows.append(_started_row(entry, data))
+            continue
         if entry.get("kind") != "call" or not isinstance(data, dict) or type(seq) is not int:
             continue
         named = data.get("attack_ids")
@@ -312,6 +326,22 @@ def log_rows(entries: list[dict[str, Any]], pinned: dict[str, Any]) -> Log:
     return Log(rows, dropped)
 
 
+def _started_row(entry: dict[str, Any], data: dict[str, Any]) -> list[str]:
+    """The row of a started call with no outcome: what its `call_started` entry records, the address it resolved
+    (`address`) and the guard's source address when the commit had one, under the status STARTED_NO_OUTCOME. A start
+    records no profile, technique id or failure class, and no verdict names it, so those cells are empty."""
+    source = data.get("source")
+    by_column = {
+        "entry": str(entry["seq"]),
+        "time_utc": cell(entry.get("time")),
+        **{column: cell(data.get(column)) for column in ("lane", "tool", "target")},
+        "resolved_address": cell(data.get("address")),
+        "source_address": cell(source.get("address") if isinstance(source, dict) else None),
+        "status": STARTED_NO_OUTCOME,
+    }
+    return [by_column.get(column, "") for column in LOG_COLUMNS]
+
+
 def log_csv(rows: list[list[str]]) -> bytes:
     """The activity log's one serialization: a header row of LOG_COLUMNS, then `rows` as given, minimal quoting, each
     line ended by a carriage return and a line feed, UTF-8 with no byte order mark."""
@@ -323,7 +353,11 @@ def log_csv(rows: list[list[str]]) -> bytes:
 
 
 def log_summary(built: Log) -> str:
-    """What went into the log, in fixed words and counts, for the line the command prints."""
+    """What went into the log, in fixed words and counts, for the line the command prints. It counts the rows the log
+    lists and nothing else, so an OSINT lookup's start, which is no row, is in no count."""
     if not built.rows:
         return "no call entry at this head, so the log holds the header row alone"
-    return f"{len(built.rows)} rows, one per call entry; left out {built.dropped_ids} ids that are not technique ids"
+    status = LOG_COLUMNS.index("status")
+    started = sum(row[status] == STARTED_NO_OUTCOME for row in built.rows)
+    also = f" and {started} for started calls with no outcome, whose tool may have reached the target" if started else ""
+    return f"{len(built.rows)} rows, one per call entry{also}; left out {built.dropped_ids} ids that are not technique ids"

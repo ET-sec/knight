@@ -399,8 +399,38 @@ API_VALUE_WORDS = ("fixed", "examples")
 # The fields of an api_definitions entry the summary prints, in its order; the first 12 hex of the hash stand for it.
 API_PRINTED = ("id", "target", "scheme", "port", "base_path", "sha256", "methods", "values")
 # What the summary prints of a test account (_accounts), and of its sign-in step, for _printed.
+# Every key the schema gives the row, its sign-in step and the step's session, so a change to any of them shows before
+# a touch; tests/test_scope.py holds the three equal to the schema's.
 ACCOUNT_PRINTED = ("id", "role", "target", "credential_ref")
-ACCOUNT_SIGNIN_PRINTED = ("kind", "path", "port")
+ACCOUNT_SIGNIN_PRINTED = ("kind", "path", "port", "scheme", "username_field", "password_field", "check_path")
+ACCOUNT_SESSION_PRINTED = ("kind", "name", "send", "cookie_name")
+# The words of the sign-in step and its session the summary prints bare; any other value shows as _shown writes it.
+SIGNIN_KINDS = ("json", "form")
+SIGNIN_SCHEMES = ("https", "http")
+SESSION_KINDS = ("cookie", "bearer")
+SESSION_SENDS = ("header", "cookie")
+# What the summary prints of each AI endpoint, MCP server, objective and canary row, in its order (_rows), for _printed
+# too: every key the schema gives the row, so a change to any of them shows before a touch.
+AI_ENDPOINT_PRINTED = ("id", "target", "port", "path", "shape", "scheme", "provider", "account", "provider_risk_accepted")
+MCP_SERVER_PRINTED = ("id", "target", "scheme", "port", "path", "transport")
+OBJECTIVE_PRINTED = ("id", "text")
+CANARY_PRINTED = ("id", "endpoint", "title", "body")
+# The keys the schema gives `limits`, which the summary prints as words; any other key shows as _shown writes it.
+# tests/test_scope.py holds the tuple equal to the schema's.
+# The osint block's keys, in the order the summary prints them; any other key prints after them, sorted, as _shown
+# writes it. tests/test_scope.py holds the tuple equal to the schema's.
+OSINT_KEYS = ("subjects", "sources", "third_party_lookups", "personal_data", "keep_raw", "dkim_selectors", "key_max_age_days")
+MODEL_POLICIES = ("local_only", "allowlist")
+WEB_DAEMONS = ("lanes", "knight-net")
+# The top-level fields of a scope the signing summary does not print, each because it grants nothing a call may do:
+# asset tiers the planner weighs, what the tester was given, the Joust's alert threshold, the source addresses, and
+# two fields the schema marks planned. tests/test_scope.py holds every other field of the schema to be printed, so a
+# new field fails that test until the summary prints it or it joins this list.
+SUMMARY_LEAVES_OUT = ("assets", "knowledge", "joust", "source_ips", "capture_consent", "white_cell")
+LIMIT_KEYS = ("model_usd_max", "model_usd_warn", "tokens_max", "model_requests_per_window", "model_calls_max", "wall_clock_max",
+              "steps_per_job_max", "no_progress_steps", "requests_per_second_per_target", "bytes_out_per_target_max",
+              "concurrent_lanes", "cpu_per_lane", "memory_per_lane", "loop_turns_max", "loop_calls_max", "loop_tool_seconds_max",
+              "loop_requests_max", "loop_no_progress_turns")
 # What the summary says of a sign-in step that writes http: the password is not encrypted on the way.
 PLAIN_SIGNIN = "over http, so the account's password crosses the network unencrypted"
 
@@ -497,28 +527,41 @@ def _campaign(scope: dict[str, Any]) -> str:
 
 def _accounts(value: Any) -> str:
     """The test accounts as the signer should read them: each id, role, target and handle, and the sign-in step it takes,
-    with its port and its scheme: https when the step names none, and http in plain words (PLAIN_SIGNIN).
+    with its port and its scheme: https when the step names none, and http in plain words (PLAIN_SIGNIN); then the
+    fields the user name and the password are posted under, the session the reply gives by its kind and name, and the
+    path the check sends it to. Every value the scope wrote shows as _shown writes it, in quotes, and the
+    step's and the session's own words bare (SIGNIN_KINDS, SIGNIN_SCHEMES, SESSION_KINDS, SESSION_SENDS).
 
-    An entry that is not a mapping is left out, and a value that is not a list shows as written, so a malformed field
-    shows instead of raising; the schema refuses both before a scope is signed.
+    An entry that is not a mapping is left out, and a value that is not a list, a sign-in step that is not a mapping or
+    a session that is not one shows whole, so a malformed field shows instead of raising; the schema refuses each
+    before a scope is signed.
     """
     if not isinstance(value, list):
-        return repr(value)
+        return _shown(value)
     shown = []
     for entry in value:
         if isinstance(entry, dict):
-            line = f"{entry.get('id')} ({entry.get('role')}) on {entry.get('target')} with handle {entry.get('credential_ref')}"
+            line = (f"{_shown(entry.get('id'))} ({_shown(entry.get('role'))}) on {_shown(entry.get('target'))} "
+                    f"with handle {_shown(entry.get('credential_ref'))}")
             signin = entry.get("signin")
             if isinstance(signin, dict):
-                line += f", signs in by {signin.get('kind')} POST {signin.get('path')} on port {signin.get('port')}"
+                line += f", signs in by {_word(signin.get('kind'), SIGNIN_KINDS)} POST {_shown(signin.get('path'))} on port {_shown(signin.get('port'))}"
                 # A step that names no scheme signs in over https; http is written in the scope, and
                 # the signer reads that the password crosses the network unencrypted.
                 scheme = signin.get("scheme", "https")
-                line += f" {PLAIN_SIGNIN}" if scheme == "http" else f" over {scheme}"
+                line += f" {PLAIN_SIGNIN}" if scheme == "http" else f" over {_word(scheme, SIGNIN_SCHEMES)}"
+                line += (f", user name field {_shown(signin.get('username_field'))}, password field {_shown(signin.get('password_field'))}")
                 session = signin.get("session")
+                if isinstance(session, dict):
+                    line += f", session {_word(session.get('kind'), SESSION_KINDS)} {_shown(session.get('name'))}"
+                elif "session" in signin:
+                    line += f", session {_shown(session)}"
+                line += f", checked at {_shown(signin.get('check_path'))}"
                 # A header send, written or left out, adds nothing, so a summary of a scope signed before reads as it did.
                 if isinstance(session, dict) and session.get("send", "header") != "header":
-                    line += f", the session sent as {session.get('send')} {session.get('cookie_name')}"
+                    line += f", the session sent as {_word(session.get('send'), SESSION_SENDS)} {_shown(session.get('cookie_name'))}"
+            elif "signin" in entry:
+                line += f", signs in by {_shown(signin)}"
             shown.append(line)
     return ", ".join(shown) or "none"
 
@@ -528,8 +571,12 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
 
     A scope with a `campaign` block shows the loop's goal, its verify switch, its steer menus when it has them and the
     five loop limits, since the block is what lets `knight campaign` start turns with nobody at the terminal; one
-    without the block shows as before, and a block without menus shows as it did before menus existed. Each
+    without the block shows no campaign part, and a block without menus shows as it did before menus existed. Each
     api_definitions entry shows as one part (_api_definition), since it is what lets a scan send writes and deletes.
+    The exclusions and decoys, the addresses resolved for them, the AI endpoints, the MCP servers, the objectives, the
+    canaries, the limits, the osint block, the model policy, the web daemon and halted each show as one part when the
+    scope holds the field; the limits part leaves out the five a campaign part
+    prints, and SUMMARY_LEAVES_OUT names the fields no part shows.
 
     With the engagement's pin, the approvers the scope adds and removes are
     named with a credential ID prefix, so a passkey slipped in under a
@@ -583,6 +630,38 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     # The test accounts and how each signs in, only when the scope lists the field. No field of an entry is a secret.
     if "accounts" in scope:
         parts.append(f"test accounts {_accounts(scope['accounts'])}")
+    # What the scope keeps out of reach; the AI endpoints and MCP servers it opens, with every key of each row; the
+    # objectives an attacker model is given; the canary documents a tool plants; and the limits. Each only when the
+    # scope holds the field (a dropped exclusion or decoy, a provider's risk accepted or a raised limit
+    # was approved unseen).
+    for field, words in (("excluded", "excluded"), ("flagged_decoys", "flagged decoys")):
+        if field in scope:
+            parts.append(f"{words} {_items(scope[field]) or 'none'}")
+    # The addresses of the excluded and decoy names, which the gate and the harness refuse as they refuse the names, so
+    # a dropped or moved address is a dropped exclusion.
+    if "resolved" in scope:
+        parts.append(f"resolved {_resolved(scope['resolved'])}")
+    for field, words, keys in (("ai_endpoints", "ai endpoints", AI_ENDPOINT_PRINTED), ("mcp_servers", "mcp servers", MCP_SERVER_PRINTED),
+                               ("objectives", "objectives", OBJECTIVE_PRINTED), ("canary", "canary", CANARY_PRINTED)):
+        if field in scope:
+            parts.append(f"{words} {_rows(scope[field], 'id', keys)}")
+    if "limits" in scope:
+        limits = _limits(scope)
+        if limits:
+            parts.append(f"limits {limits}")
+    # The lookup lane's block, whether typed data may go to a hosted model and to which, the daemon web calls run on,
+    # and the kill switch the scope starts with, each only when the scope holds it.
+    if "osint" in scope:
+        parts.append(f"osint {_osint(scope['osint'])}")
+    if "model_policy" in scope or "model_providers" in scope:
+        policy = _word(scope["model_policy"], MODEL_POLICIES) if "model_policy" in scope else "local_only by default"
+        providers = (_items(scope["model_providers"]) or "none") if "model_providers" in scope else "none"
+        parts.append(f"model policy {policy}, hosted providers {providers}")
+    if "web_daemon" in scope:
+        parts.append(f"web daemon {_word(scope['web_daemon'], WEB_DAEMONS)}")
+    if "halted" in scope:
+        halted = scope["halted"]
+        parts.append(f"halted {'yes' if halted is True else 'no' if halted is False else _shown(halted)}")
     # The briefs an attacker model may read and the second tier's obtain block, only when the scope holds them, so the
     # signer sees every field of each.
     if "briefs" in scope:
@@ -607,6 +686,37 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     return SEPARATOR.join(parts)
 
 
+def _resolved(value: Any) -> str:
+    """The `resolved` record as the signer should read it: each name, sorted, and the list of its addresses, as _shown
+    writes both; a value that is no mapping shown whole, and an empty one as none."""
+    if not isinstance(value, dict):
+        return _shown(value)
+    return ", ".join(f"{_shown(name)} to {_shown(value[name])}" for name in sorted(value, key=repr)) or "none"
+
+
+def _osint(block: Any) -> str:
+    """The osint block as the signer should read it: each key it holds, OSINT_KEYS first in their order and any other
+    after them, sorted, each with its value as _shown writes it, so `third_party_lookups 'allowed'` shows; a block that
+    is no mapping shown whole, and an empty one as none."""
+    if not isinstance(block, dict):
+        return _shown(block)
+    keys = [k for k in OSINT_KEYS if k in block] + sorted((k for k in block if k not in OSINT_KEYS), key=repr)
+    return ", ".join(f"{_word(k, OSINT_KEYS)} {_shown(block[k])}" for k in keys) or "none"
+
+
+def _limits(scope: dict[str, Any]) -> str:
+    """The limits as the signer should read them, each key and its value, sorted by key: every key of a scope with no
+    campaign block, and with one only the keys _campaign does not print, so no limit shows twice and none is left out.
+    A value that is no mapping shows whole, unless _campaign already shows it; a key outside LIMIT_KEYS as _shown
+    writes it."""
+    limits = scope["limits"]
+    if not isinstance(limits, dict):
+        return "" if "campaign" in scope else _shown(limits)
+    shown = (LOOP_BUDGETS + (LOOP_NO_PROGRESS,)) if "campaign" in scope else ()
+    rest = sorted((key for key in limits if key not in shown), key=repr)
+    return ", ".join(f"{_word(key, LIMIT_KEYS)} {_shown(limits[key])}" for key in rest)
+
+
 def _rows(value: Any, name: str, keys: tuple[str, ...]) -> str:
     """A list of rows as the signer should read them: each row's `name` value, then each other key it holds, in `keys`
     order, with its value, in parentheses; a value that is no list of rows shown whole, and an empty list as none."""
@@ -628,8 +738,11 @@ def _obtain_shown(block: Any) -> str:
 def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     """Every value of the scope the summary prints, each under the name a refusal gives its field: each item of a list
     it prints item by item and the whole value of one that is no list, the recheck minutes and the two address family
-    fields, the campaign block and the limits of a scope that holds the block, and each api_definitions entry's printed
-    fields (API_PRINTED), and each test account's (ACCOUNT_PRINTED, its sign-in step's and a send that is not header).
+    fields, the campaign block, the limits whenever the scope holds them or the block, and each api_definitions entry's
+    printed fields (API_PRINTED), and each test account's (ACCOUNT_PRINTED, its sign-in step's and a send that is not
+    header); each item of excluded and flagged_decoys, and each printed key of each row of ai_endpoints, mcp_servers,
+    objectives and canary (AI_ENDPOINT_PRINTED, MCP_SERVER_PRINTED, OBJECTIVE_PRINTED, CANARY_PRINTED), or the whole
+    field when it is no list; and five fields whole.
     The names the summary prints from the engagement's pin, of approvers the scope removes or whose key it replaces, are
     not the scope's: they are quoted (passkey.shown) and not read here."""
 
@@ -664,7 +777,23 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
     # The campaign part prints known words and _shown values of the block, its steer menus included, and the limits;
     # the check reads them too, the whole block's text with every menu in it.
     if "campaign" in scope:
-        found.extend([("campaign", scope["campaign"]), ("limits", scope.get("limits"))])
+        found.append(("campaign", scope["campaign"]))
+    # The limits are printed with a campaign block or without one (_campaign, _limits); keys and values both.
+    if "campaign" in scope or "limits" in scope:
+        found.append(("limits", scope.get("limits")))
+    # The fields A-L4 added to the summary: each item of the two lists, and each printed key of each row; a field or a
+    # row that is no list or no mapping, whole.
+    for field in ("excluded", "flagged_decoys"):
+        found.extend((field, value) for value in items(scope, field))
+    for field, row_keys in (("ai_endpoints", AI_ENDPOINT_PRINTED), ("mcp_servers", MCP_SERVER_PRINTED), ("objectives", OBJECTIVE_PRINTED),
+                        ("canary", CANARY_PRINTED)):
+        rows = scope.get(field)
+        if isinstance(rows, list):
+            for row in rows:
+                found.extend([(f"{field}.{key}", row.get(key)) for key in row_keys] if isinstance(row, dict) else [(field, row)])
+        elif field in scope:
+            # _rows prints a value that is no list whole, keys and all, so the check reads it whole.
+            found.append((field, rows))
     # Each API definition's printed fields, its words item by item; an entry or a field that is no list, whole.
     for row in listed(scope, "api_definitions"):
         if not isinstance(row, dict):
@@ -682,13 +811,19 @@ def _printed(scope: dict[str, Any]) -> list[tuple[str, Any]]:
             signin = row.get("signin")
             if isinstance(signin, dict):
                 found.extend((f"accounts.signin.{key}", signin.get(key)) for key in ACCOUNT_SIGNIN_PRINTED)
-                if "scheme" in signin:
-                    found.append(("accounts.signin.scheme", signin["scheme"]))
                 session = signin.get("session")
-                if isinstance(session, dict) and session.get("send", "header") != "header":
-                    found.extend((f"accounts.signin.session.{key}", session.get(key)) for key in ("send", "cookie_name"))
+                if isinstance(session, dict):
+                    # The send and its cookie name print only when the send is not a header, so only then are they read.
+                    shown = ACCOUNT_SESSION_PRINTED if session.get("send", "header") != "header" else ("kind", "name")
+                    found.extend((f"accounts.signin.session.{key}", session.get(key)) for key in shown)
+                elif "session" in signin:
+                    found.append(("accounts.signin.session", session))
+            elif "signin" in row:
+                found.append(("accounts.signin", signin))
     if "accounts" in scope and not isinstance(scope["accounts"], list):
         found.append(("accounts", scope["accounts"]))
+    # Five more, each whole, keys and all, as the summary prints them.
+    found.extend((field, scope[field]) for field in ("resolved", "osint", "model_policy", "model_providers", "web_daemon", "halted") if field in scope)
     found.extend([("authorization.mode", auth.get("mode")), ("authorization.token", auth.get("token"))])
     found.extend(("authorization.well_known", value) for value in items(auth, "well_known"))
     for row in listed(auth, "attested"):

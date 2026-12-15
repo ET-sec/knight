@@ -180,7 +180,7 @@ def test_the_coverage_gaps_become_coverage_results_from_chain_entries(home, sign
     assert refused["data"]["record_sha256"] in opened[1]["properties"]["sha256"]
     # The by-design table is one not-applicable result per row, from Knight's fixed table and its hash.
     design = [r for r in cover if r["kind"] == "notApplicable"]
-    # The table of the default renderer, the one the model was built with (knight.report/6).
+    # The table of the default renderer, the one the model was built with (knight.report/7, which prints the table of knight.report/6).
     rows, sha = report.by_design(report.RENDERER)
     assert [r["ruleId"] for r in design] == ["knight/coverage/by_design"] * len(rows)
     for r, (area, reason) in zip(design, rows, strict=True):
@@ -216,13 +216,14 @@ def test_sarif_reads_the_by_design_table_of_the_models_renderer(home, signed):
     # per row of the table the model's own renderer printed, with that table's hash: /6's seven rows, /5's five, and the
     # table /1 to /4 printed for a model of one of them.
     scan()
-    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6"):
+    for renderer in ("knight.report/3", "knight.report/5", "knight.report/6", "knight.report/7"):
         model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), renderer=renderer)
         rows, sha = report.by_design(renderer)
         design = [r for r in coverage_results(sarif().document(model, scope.verify(*signed))) if r["kind"] == "notApplicable"]
         assert [r["message"]["text"] for r in design] == [f"Not tested by design: {area}: {reason}" for area, reason in rows], renderer
         assert all(r["properties"] == {"by_design_sha256": sha} for r in design), renderer
     assert len(report.by_design("knight.report/6")[0]) == len(report.BY_DESIGN) + 2
+    assert report.by_design("knight.report/7") == report.by_design("knight.report/6")
 
 
 def coverage_prints(signed, rule="knight/coverage/refused"):

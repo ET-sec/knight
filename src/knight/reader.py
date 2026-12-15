@@ -42,7 +42,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import audit, modelpipe, modelshim, parse, parsers, records, sandbox
+from knight import audit, modelpipe, modelshim, parse, parsers, profile, records, sandbox
 
 CALL, REPLY, READ = "reader_call", "reader_reply", "pyrit_read"
 # The most replies of one run that are read, in turn order in its result conversation.
@@ -77,6 +77,10 @@ BAD_ID = "a call id is 32 lowercase hexadecimal digits"
 NO_CALL = "the engagement's audit chain names no call with that id"
 NOT_PYRIT = "the call is not a PyRIT call of the ai lane"
 NOT_DONE = "the call did not finish done"
+# A second tier call (one whose inputs name an obtain label, profile.OBTAIN_INPUT) may hold a client's live secret in
+# its replies, and a read sends each reply to the model address, which a forwarded port can carry off the machine.
+# Such a call is never read.
+SECOND_TIER = "the call is a second tier call, whose replies may hold a secret the reader never sends to a model"
 NO_EVIDENCE = "the call's sealed record or its evidence cannot be read as its audit chain entry vouches for them"
 NO_REPORT = "the call's evidence holds no PyRIT report the strict decode takes"
 # The parser sandbox stopped the decode's reach for something it denies, which the run loop counts as target caused
@@ -285,10 +289,28 @@ def _replies(engagement: str, data: dict[str, Any]) -> tuple[int, list[str]]:
     reader = records.open(engagement)
     try:
         body = reader.read_record(data)
+    except records.RecordError:
+        raise ReadError(NO_EVIDENCE) from None
+    # Before the evidence is opened: a second tier call is never read (SECOND_TIER).
+    if second_tier(body):
+        raise ReadError(SECOND_TIER)
+    try:
         stream = reader.evidence_bytes(body, data["record"], modelpipe.MAX_CALL_BYTES)
     except records.RecordError:
         raise ReadError(NO_EVIDENCE) from None
     return decoded(report_of(stream))
+
+
+def second_tier(body: dict[str, Any]) -> bool:
+    """Whether the run record `body` is a second tier call's, or one the reader cannot tell is not: its call's inputs
+    name an obtain label (profile.OBTAIN_INPUT), a record of its conversations names one (parse.PYRIT_OBTAIN_KEYS), or
+    its call holds no inputs to read."""
+    call = body.get("call")
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    if not isinstance(inputs, dict) or inputs.get(profile.OBTAIN_INPUT) is not None:
+        return True
+    turns = body.get("pyrit_turns")
+    return isinstance(turns, list) and any(isinstance(r, dict) and any(k in r for k in parse.PYRIT_OBTAIN_KEYS) for r in turns)
 
 
 # --- the model --------------------------------------------------------------------------------------------------

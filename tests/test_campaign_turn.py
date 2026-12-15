@@ -765,6 +765,13 @@ def test_each_child_is_given_the_seconds_the_supervisor_holds_for_it(loop_scope,
     assert campaign.BUILD_SECONDS == images.BUILD_SECONDS
 
 
+def test_a_stopped_child_is_given_the_dispatchers_settle_bound_before_its_kill():
+    # A copy of dispatch.SETTLE_GRACE_SECONDS: a run child stopped at a halt or at its time settles its workers for up
+    # to that long after its interrupt, so the supervisor sends SIGKILL no sooner, or a worker still writing its call's
+    # outcome is killed with its start written and no outcome (the m5 close review, chain 1, link 6).
+    assert campaign.KILL_GRACE_SECONDS == dispatch.SETTLE_GRACE_SECONDS
+
+
 @pytest.mark.parametrize("step", ["plan", "estimate", "run"])
 def test_a_child_stopped_at_its_time_is_the_turns_outcome_and_counts_at_its_reserve(loop_scope, keys, step):  # noqa: F811
     children = Children()

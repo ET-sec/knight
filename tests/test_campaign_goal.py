@@ -9,6 +9,7 @@ import json
 import pytest
 from opabin import needs_opa
 from test_campaign_ledger import Chain
+from test_decision import keys  # noqa: F401 - fixture
 from test_run import docker, home, verified  # noqa: F401 - fixtures
 
 from knight import audit, campaign, cli, findings
@@ -209,7 +210,7 @@ FACTS = {
     "a done lookup": lambda chain: chain.ran("by-hand", 5, "done", kind="osint_query", record="r.json"),
     "a finding verified": lambda chain: chain.add("finding_replayed", finding=FIRST, run_id="L1.t1.verify", severity=dict(MEDIUM)),
     "a finding dropped": lambda chain: chain.add("finding_dropped", finding=FIRST, run_id="L1.t1.verify"),
-    "a finding rejected": lambda chain: chain.add("finding_rejected", finding=FIRST),
+    # A finding rejection reopens the pass only when the operator's pair signed it (the tests after verified_finding's).
     # Each failed before its fix: a call or a lookup whose
     # closing entry names a record may have left facts the graph reads, whatever its status, once its call started
     # (each is written with its call start, as a call that reached its commit is).
@@ -493,7 +494,7 @@ def test_the_entry_must_name_the_finding_the_child_pairs_it_with():
         assert reached(chain, said([FIRST], [verdict["seq"]])) is None, odd
 
 
-@pytest.mark.parametrize("later", ["finding_dropped", "finding_rejected", "finding_replayed"])
+@pytest.mark.parametrize("later", ["finding_dropped", "finding_replayed"])
 def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(later):
     # The child read the finding as verified by this entry. If the chain the supervisor reads holds a later move of
     # the same finding, the two do not agree, and the chain is the one that counts.
@@ -506,6 +507,106 @@ def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(l
     chain.add("finding_replay_inconclusive", finding=FIRST)
     assert reached(chain, said([FIRST], [verdict["seq"]])) is not None
     assert moved["seq"] > verdict["seq"]
+
+
+# --- a finding rejection is a move only when the operator's pair signed it ------------------
+
+
+def rejected(chain, finding, private=None):
+    """A `finding_rejected` entry for `finding`, its statement signed as a reject document by the pair in `private`, as
+    findings.reject signs one, or carrying no signature with None. These chains hold no signer_pair entry, so the
+    pair's format 2 document is the one that verifies."""
+    from knight import scope, signer
+
+    body = {"engagement": "lab-001", "reject": "finding", "finding": finding, "reason": "a false positive", "operator": "operator-1"}
+    text = json.dumps(body, sort_keys=True)
+    signature = signer.sign("reject", text.encode(), scope.private_pair(private)) if private is not None else None
+    return chain.add("finding_rejected", finding=finding, reason="a false positive", operator="operator-1", statement=text,
+                     signature=signature, signer={"kind": "pair"})
+
+
+def stranger(tmp_path):
+    """A pair that is not the operator's: its private and public key files."""
+    from knight import scope
+
+    other = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(*other)
+    return other
+
+
+def test_a_rejection_that_does_not_verify_moves_no_finding_the_goal_rests_on(keys, tmp_path):  # noqa: F811
+    # Failing before its fix: the supervisor read a `finding_rejected` entry as a move by its
+    # kind alone, so one no operator signed held off a goal the goal child, which checks the signature, said was met.
+    other = stranger(tmp_path)
+    chain, verdict = verified_loop()
+    word = said([FIRST], [verdict["seq"]])
+    goal = campaign.Goal("verified_finding", (verdict["seq"],), 0)
+    rejected(chain, FIRST)
+    # With no key no rejection moves anything, as findings.collect reads one.
+    assert reached(chain, word) == goal
+    rejected(chain, FIRST, other[0])
+    assert campaign.verified_finding(chain, word, "medium", public_key=keys[1]) == goal
+    # The operator's own rejection moves the finding, so the goal is not reached, as before.
+    rejected(chain, FIRST, keys[0])
+    assert campaign.verified_finding(chain, word, "medium", public_key=keys[1]) is None
+
+
+def test_only_a_rejection_the_operators_pair_signed_reopens_a_pass(keys, tmp_path):  # noqa: F811
+    # Failing before its fix: any entry of the kind reopened a pass that had run out of rules.
+    other = stranger(tmp_path)
+    chain = loop_of()
+    one = planned_turn(chain, 1, "web-1", close=False)
+    rejected(chain, FIRST)
+    rejected(chain, FIRST, other[0])
+    chain.end(1, outcome="nothing_to_plan")
+    two = planned_turn(chain, 2, "web-2")
+    exhausted = campaign.Goal("rules_exhausted", (one["seq"], two["seq"]), 0)
+    assert campaign.rules_exhausted(chain) == exhausted
+    assert campaign.rules_exhausted(chain, public_key=keys[1]) == exhausted
+    # The operator's own rejection reopens it, as before; once every rule set planned again the pass is proven, and a
+    # signed rejection after its last plan reopens it again.
+    chain = loop_of()
+    planned_turn(chain, 1, "web-1", close=False)
+    rejected(chain, FIRST, keys[0])
+    chain.end(1, outcome="nothing_to_plan")
+    two = planned_turn(chain, 2, "web-2")
+    assert campaign.rules_exhausted(chain, public_key=keys[1]) is None
+    three = planned_turn(chain, 3, "web-1")
+    assert campaign.rules_exhausted(chain, public_key=keys[1]) == campaign.Goal("rules_exhausted", (two["seq"], three["seq"]), 0)
+    rejected(chain, FIRST, keys[0])
+    assert campaign.rules_exhausted(chain, public_key=keys[1]) is None
+    # A pass that only waits for signatures reads the same test.
+    chain = loop_of()
+    planned_turn(chain, 1, "web-1", candidates=[job(1)], needs_signature=[1], close=False)
+    rejected(chain, FIRST, other[0])
+    chain.end(1, outcome="nothing_to_plan")
+    planned_turn(chain, 2, "web-2")
+    assert campaign.waiting_only(chain, public_key=keys[1]) is not None
+    rejected(chain, FIRST, keys[0])
+    assert campaign.waiting_only(chain, public_key=keys[1]) is None
+
+
+def test_the_supervisors_test_of_a_rejection_is_the_goal_childs(keys, tmp_path):  # noqa: F811
+    # campaign may not import findings, so it holds its own copy of findings._operator_signed; the two agree.
+    other = stranger(tmp_path)
+    chain = loop_of()
+    made = [rejected(chain, FIRST, keys[0]), rejected(chain, FIRST, other[0]), rejected(chain, FIRST)]
+    for key in (keys[1], other[1], None, tmp_path / "missing.pub"):
+        ours, theirs = campaign._rejection_signed(chain, key), findings._operator_signed(chain, key)
+        assert [ours(e) for e in made] == [theirs(e) for e in made], key
+    assert [campaign._rejection_signed(chain, keys[1])(e) for e in made] == [True, False, False]
+
+
+def test_a_signer_pair_entry_that_does_not_hold_leaves_every_rejection_unsigned_for_the_supervisor(keys, tmp_path):  # noqa: F811
+    # The blocking mutation's survivor at campaign.py, _rejection_signed's return when audit.place_for gives no place:
+    # no test reached it. A marker that does not verify for the operator's pair refuses every signed entry, so even the
+    # operator's own rejection after it moves nothing, for the supervisor as for the goal child.
+    chain = loop_of()
+    chain.add("signer_pair", signer_pair="planted")
+    made = [rejected(chain, FIRST, keys[0]), rejected(chain, FIRST)]
+    assert audit.place_for(chain, keys[1]) is None
+    ours, theirs = campaign._rejection_signed(chain, keys[1]), findings._operator_signed(chain, keys[1])
+    assert [ours(e) for e in made] == [theirs(e) for e in made] == [False, False]
 
 
 @pytest.mark.parametrize("word", [

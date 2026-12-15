@@ -3791,9 +3791,10 @@ def confirm_rows() -> dict[str, dict[str, Any]]:
     """Two outputs as the tool prints them: an answered request refused with 401, and one that got no status line."""
     return {
         "answered": {"tool": "confirm", "op": "bearer", "result": "refused", "http_status": None,
-                     "body_sha256": hashlib.sha256(b"confirm body").hexdigest(), "body_bytes": 12, "body_whole": True},
+                     "body_sha256": hashlib.sha256(b"confirm body").hexdigest(), "body_bytes": 12, "body_whole": True,
+                     "nonce": hashlib.sha256(b"confirm nonce").hexdigest()},
         "unanswered": {"tool": "confirm", "op": "bearer", "result": "no_answer", "http_status": None, "body_sha256": None,
-                       "body_bytes": None, "body_whole": None},
+                       "body_bytes": None, "body_whole": None, "nonce": hashlib.sha256(b"confirm nonce").hexdigest()},
     }
 
 
@@ -3807,6 +3808,7 @@ CONFIRM_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
     ("op", "answered", "op", lambda value: value == "bearer"),
     ("tool", "answered", "tool", lambda value: value == "confirm"),
     ("body hash", "answered", "body_sha256", lambda value: bool(SHA256.fullmatch(value))),
+    ("nonce", "answered", "nonce", lambda value: bool(SHA256.fullmatch(value))),
     ("reply", "answered", "reply", _never),
     ("location", "answered", "location", _never),
     ("value", "unanswered", "value", _never),

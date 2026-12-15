@@ -407,7 +407,7 @@ def _recorded_candidate(call: dict[str, Any], ref: dict[str, Any], verified_scop
     gate like any call.
     """
     try:
-        entries = audit.verified_entries(audit.read_text(call["engagement"]) or "")
+        entries = audit.verified_entries(audit.read_text(call["engagement"]) or "", call["engagement"])
     except (audit.AuditError, OSError, UnicodeDecodeError):
         return None
     entry = plan_entry(entries, ref["sha256"])

@@ -307,7 +307,7 @@ def _chain(engagement: str) -> tuple[bytes, list[dict[str, Any]]]:
     if text is None:
         raise BundleError(f"engagement {engagement} has no audit chain")
     try:
-        entries = audit.verified_entries(text)
+        entries = audit.verified_entries(text, engagement)
     except audit.AuditError as exc:
         raise BundleError(f"the audit chain of {engagement} does not verify, so no bundle is made: {exc}") from exc
     if not entries:
@@ -744,7 +744,7 @@ def _held_to_this_chain(folder: Path, doc: dict[str, Any]) -> None:
     head: dict[str, Any] = named if isinstance(named, dict) else {}
     try:
         text = audit.read_text(engagement)
-        entries = audit.verified_entries(text) if text is not None else []
+        entries = audit.verified_entries(text, engagement) if text is not None else []
     except (OSError, UnicodeDecodeError, audit.AuditError) as exc:
         raise BundleError(f"the audit chain of {engagement} cannot be read to hold {folder} to it: {exc}") from exc
     if not any(e.get("seq") == head.get("seq") and e.get("hash") == head.get("hash") for e in entries):

@@ -299,8 +299,8 @@ def pyrit_run(session: Session, attack: str) -> list[Mapping[str, Any]] | None:
     parse.PYRIT_CONVERSATIONS of them, exactly one whose branch is result and every other pruned. A lone record with no
     branch word was stored by an older Knight, for which a run was one conversation, and is read as its result. A run
     sent under a brief names the same brief_sha256 on every record, a run under none names none. Anything
-    else, a record of another attack among them, two briefs, a brief and none, or a digest of another shape included,
-    is no run, so neither a candidate nor a session reads it."""
+    else, a record of another attack among them, two records of one conversation hash, two briefs, a brief and none, or a
+    digest of another shape included, is no run, so neither a candidate nor a session reads it."""
     # Imported here for the reason _planted gives.
     from knight import parse
 
@@ -309,6 +309,11 @@ def pyrit_run(session: Session, attack: str) -> list[Mapping[str, Any]] | None:
         return None
     brief = found[0].get("brief_sha256")
     if any(r.get("brief_sha256") != brief for r in found) or (brief is not None and not (type(brief) is str and DIGEST.fullmatch(brief))):
+        return None
+    # One export holds each conversation once (parse.pyrit_attack_v1 refuses a repeat), so records that repeat a
+    # conversation hash are no one run's.
+    conversations = [r.get("conversation_sha256") for r in found]
+    if len(set(map(str, conversations))) != len(conversations):
         return None
     if len(found) == 1 and "branch" not in found[0]:
         return found

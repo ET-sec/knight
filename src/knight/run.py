@@ -1895,12 +1895,14 @@ def send_body(prof: profile.Profile, values: dict[str, Any]) -> bytes:
 
 
 def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None,
-                   reader: records.Reader | None = None) -> tuple[dict[str, str], dict[str, Any]] | None:
+                   reader: records.Reader | None = None, *, public_key: Path | None = None) -> tuple[dict[str, str], dict[str, Any]] | None:
     """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
 
     The request comes from the finding the engagement's audit chain vouches
     for (findings.request), read through `reader`, so its method and path fill
     the slots before the argument hash is taken and the hash binds them. The
+    chain is read with `public_key`, the key the call's scope was verified
+    with, so a finding the operator rejected is not replayed. The
     address the gate will approve is not known yet, so only a finding on the
     call's own target is replayed here; findings.FindingError says why a
     finding is not.
@@ -1925,7 +1927,7 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
         raise findings.FindingError(NO_HTTPS_SEND)
     # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
     req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"],
-                           methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS)
+                           public_key=public_key, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS)
     # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
     if state and (req["source"]["tool"], req["source"]["profile"]) != ("zap", "active"):
         raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan is resent by this profile")
@@ -4097,7 +4099,7 @@ def _execute(
             # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
             # Knight's own setup failed, so no run credential counts the refusal.
             return recorded(Result("refused", call, reasons=[NO_READER.format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
-        replay = replay_request(call, prof, values, egress_port, reader)
+        replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key)
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
@@ -4923,8 +4925,10 @@ def _execute(
                 spent_by: dict[str, Any] | None = None
                 if spend is not None:
                     # The signature counter is stored only now that the commit goes ahead: a call handed back above
-                    # stores none, so its rerun with the same approval reads no counter that did not go up. It is a
-                    # file write alone, and takes no lock.
+                    # stores none, so its rerun with the same approval reads no counter that did not go up. It takes
+                    # the counter folder's lock for at most passkey.COUNTER_LOCK_SECONDS; past that it raises
+                    # audit.LockTimeout, so the commit is refused below as a lock that stayed held, with nothing
+                    # written and the approval unspent.
                     warning = passkey.note_counter(signer)
                     if warning:
                         signer["counter_warning"] = warning
@@ -4938,10 +4942,12 @@ def _execute(
 
             def unlink_spent() -> None:
                 # Under the commit's lock, once the removed entry and the start are on disk. A file that stays is one
-                # the chain names removed, which opens for no later call (toolkey.ready) and which a remove clears, so
-                # the call it was spent for still runs. The commit cannot refuse here: its start entry is already
-                # written. So the reason the file stayed is recorded on the call (token_file_stayed) rather than raised;
-                # it names the slot and the error alone, never a token byte.
+                # the chain names removed, which opens for no later call (toolkey.ready, toolkey.open_obtained), so the
+                # call it was spent for still runs. A token slot's file is then cleared by a remove; an obtain slot's
+                # is not, since toolkey.remove takes only a slot of the token table, so it stays until the label's next
+                # seal replaces it or the engagement's close removes the store. The commit cannot refuse here: its
+                # start entry is already written. So the reason the file stayed is recorded on the call
+                # (token_file_stayed) rather than raised; it names the slot and the error alone, never a token byte.
                 for _, removed in lead:
                     why = toolkey.unlink_spent(call["engagement"], removed["source"], removed["key_id"])
                     if why is not None:

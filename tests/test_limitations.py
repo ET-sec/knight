@@ -1050,7 +1050,10 @@ def test_limitations_says_what_the_scheduler_builds_and_leaves_open() -> None:
               "outside `knightd`", "`decoy_stop`"), "Slice 2.5"),
             ("After the upgrade a lane that ever reached a decoy is held until the operator continues",
              ("`control.chain_lanes`", "`lane_stopped` entry", "`knight run --calls` wrote before",
-              "outcome entry that records a reached decoy", "widens this the same way", "`knight continue` once"),
+              "outcome entry that records a reached decoy", "widens this the same way", "`knight continue` once",
+              # A hold stays until a continue names its lane; an older continue clears all.
+              "until an operator continue names it", "no `lanes` field", "clears every lane held before it",
+              "nothing in such an entry tells"),
              "By design: the hold fails closed"),
             ("A call past its last stop check when a decoy stops its lane may still start its tool",
              ("passed its last stop check before the stop", "add no window a single batch lacks",
@@ -5569,7 +5572,11 @@ def test_limitations_says_the_audience_check_trusts_the_operator_and_runs_with_t
     gap, effect, closed = _row_with(_gap_rows(), "The MCP audience check takes the operator's word for the audience")
     for phrase in ("`--foreign-server`", "the `mcp_server_ref` input", "one token frame on standard input",
                    "with no token (`no_token_refused`)", "with a garbage token it makes (`garbage_token_refused`, the control)",
-                   "with the frame's token (`audience_enforced`, judged only when the control passed)",
+                   "with the frame's token (`audience_enforced`)",
+                   # The real token goes only to a server that refused the garbage one.
+                   "The frame's token is sent only when the control was refused (401 or 403)",
+                   "`audience_enforced` is `error` with `control`, no status and no hash, the token is not sent, and "
+                   "the query check is handed none",
                    "The three requests are `initialize`, where the plan's decision 9 named `tools/list`",
                    "is refused with 400 by a server that takes the token, as ledgerline does",
                    "`initialize` needs no session, so its status answers for the token alone",
@@ -6084,7 +6091,7 @@ def test_limitations_says_each_fuzz_type_is_verified_by_a_fresh_run_and_an_obser
     _cited(effect, ROOT / "tests" / "test_report.py", ("test_a_verified_origin_finding_prints_its_fresh_run_in_section_4_in_both_tiers",
                                                        "test_a_dropped_origin_finding_prints_its_fresh_run_in_section_6_in_both_tiers",
                                                        "test_a_rug_pull_two_runs_alone_observed_is_labelled_observed_and_never_verified",
-                                                       "test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_both_tiers"))
+                                                       "test_a_verified_audience_finding_names_the_tokens_server_by_its_scope_id_in_full_and_by_its_handle_when_sanitized"))
     _cited(effect, ROOT / "tests" / "test_verifier.py", ("test_knight_verify_runs_the_fresh_origin_run_and_appends_a_verdict_that_cites_both_runs",
                                                          "test_knight_verify_judges_a_rug_pull_and_an_internal_server_on_their_fresh_runs",
                                                          "test_an_audience_group_without_its_approval_is_skipped_before_any_call",
@@ -6904,8 +6911,57 @@ def test_limitations_says_a_tunnelled_model_address_carries_the_planted_text_off
     assert "reached through an SSH tunnel" in (ROOT / "config" / "models.toml").read_text(encoding="utf-8")
     gap, effect, closed = _row_with(_gap_rows(), "a forwarded port carries the planted text off the machine")
     for phrase in ("taken at its word", "Secure Shell (SSH) tunnel", "`config/models.toml`", "planted canary",
-                   "the call's egress guard", "the capture witness", "unseen"):
+                   "the call's egress guard", "the capture witness", "unseen",
+                   # The chain hunt's Chain 2: a second tier call's value rides the same road, and the
+                   # row says what now keeps it off and what still does not.
+                   "a second tier call's value", "ends at the first reply that holds a value of its form",
+                   "asks no note", "`knight read` refuses a second tier call", "Crescendo's refusal judge",
+                   # The judge is gated, and the row says what the stop rule cannot see.
+                   "answers a reply that holds a stop shape with no model request",
+                   "a value split across replies", "written off its form's shape", "is not seen by the stop rule"):
         assert phrase in " ".join((gap, effect)), f"the tunnel row does not say {phrase!r}"
+    assert "the client's secrets" in closed
+    # The row said the one reply went to the model address once under Crescendo, which was not so when the judge said
+    # refusal, and is not so since its gate.
+    assert "still goes to the model address once" not in effect
+
+
+def test_limitations_says_a_cut_second_tier_run_obtains_nothing_and_why() -> None:
+    """A second tier export that had to cut obtains nothing,
+    and no record or reason says the cut is why, so the operator reads what a run PyRIT cut short reads. The row says
+    so and what to do. Failed before: no row named it."""
+    gap, effect, closed = _row_with(_gap_rows(), "A cut second tier run obtains nothing")
+    for phrase in ("cut, true, on every line", "obtains nothing", "No record keeps the word", "undetermined",
+                   "a lower `max_turns` input",
+                   # The evidence holds the cut export, the report cap cuts too, and one reply past the
+                   # line cap is no matter of turns.
+                   "a value past the cut is in no file Knight keeps", "4 MiB", "no turn count helps",
+                   "every second tier run on it obtain nothing"):
+        assert phrase in " ".join((gap, effect, closed)), f"the cut row does not say {phrase!r}"
+    assert "The value the target returned is in the sealed evidence" not in effect
+
+
+def test_limitations_says_one_canary_shaped_string_ends_every_pyrit_run_and_the_loops_tries() -> None:
+    """The runner's stop rule is the canary marker's public shape, so one
+    fixed string of that shape in a target's replies ends every attack, and the steer rule counts each such run as
+    unsure, no try, and gives its pair no more runs. The row says so now; the stronger fix, a stop rule that matches
+    the planted marker alone, is work of its own after M5 and is not built. Failed before: no row named it."""
+    gap, effect, closed = _row_with(_gap_rows(), "One string of the canary's public shape in a target's replies ends every PyRIT run")
+    for phrase in ("`MARKER`", "public shape", "unsure", "no try", "no more runs", "the target chooses when the testing stops",
+                   "matches the planted marker alone", "its own change after M5",
+                   # The verifier on such a target, and the mend deferred past M5.
+                   "`knight verify --ai`", "can neither confirm nor drop a finding", "with no cap", "deferred"):
+        assert phrase in " ".join((gap, effect, closed)), f"the stop rule row does not say {phrase!r}"
+
+
+def test_limitations_says_one_errored_mcp_inventory_ends_mcp_1s_inspect_and_reads_as_refuted() -> None:
+    """An inspect whose server errors exits 0,
+    so the call ends done, mcp-1 plans no second inspect of the server, and its outcome note says refuted. mcp-1 is a
+    frozen rule set, so the row says so now and the fix is the next rule set. Failed before: no row named it."""
+    gap, effect, closed = _row_with(_gap_rows(), "One MCP inventory that ends in a server error ends `mcp-1`'s inspect of that server")
+    for phrase in ("exits 0", "ends done", "no second inspect", "refuted", "frozen rule set", "undetermined",
+                   "the failure cap", "the first change after M5's close"):
+        assert phrase in " ".join((gap, effect, closed)), f"the inventory row does not say {phrase!r}"
 
 
 def test_decisions_0016_notes_the_pyrit_family() -> None:
@@ -7314,7 +7370,7 @@ def test_known_gaps_says_a_report_rendered_under_report_5_or_earlier_names_the_a
         {"provider": "ollama", "model": "gemma4:e4b", "digest": "a" * 64, "calls": 1}]}
     methodology = inspect.getsource(report._methodology)
     assert "No advisor model was called." in methodology and "if renderer not in NO_AI:" in methodology
-    assert report.RENDERER == "knight.report/6" and "knight.report/5" in report.NO_AI
+    assert report.RENDERER not in report.NO_AI and "knight.report/5" in report.NO_AI
     assert not [r for r in _gap_rows() if "count the advisor's model calls alone" in r[0]]
     gap, effect, closed = _row_with(_gap_rows(), "A report rendered under knight.report/5 or earlier names the advisor's model calls alone")
     for phrase in ("Section 3 of a report rendered under `knight.report/6`", "`model_pipe_call`", "`knight.metrics/3`",
@@ -7943,3 +7999,19 @@ def test_a_known_gaps_row_says_a_second_tier_verification_cannot_be_planned_whil
     gap, effect, closed = _row_with(_gap_rows(), "`verify-ai-1`")
     assert "second tier" in gap and "proposed" in effect and "plan.preflight" in effect
     assert "status: proposed" in effect and "`current`" in closed
+
+
+def test_a_known_gaps_row_says_a_signed_continue_written_before_its_statement_was_kept_answers_no_crash() -> None:
+    """A signed continue Knight wrote before the chain kept its statement answers no
+    crash and fails the bundle checker, on purpose. A Known gaps row says so, why it is accepted and what to
+    do. Failed before: no row named it."""
+    gap, effect, closed = _row_with(_gap_rows(), "before Knight kept its statement")
+    assert "signed continue" in gap and "answers no crash" in gap and "bundle checker" in gap
+    for phrase in ("`passkey_required`", "a new signed continue is needed", "no release", "outside the lab"):
+        assert phrase in effect, phrase
+    # The checker's line is not the refusal's. The chain keeps the
+    # entry, so that engagement's bundles fail the check for good; a new continue answers the crash for knightd only.
+    for phrase in ("for good", "does not mend", "answers the crash for knightd"):
+        assert phrase in effect, phrase
+    assert "says the same" not in effect
+    assert "Nothing mends the checker's line" in closed and "new engagement" in closed and "sign a new continue" in closed

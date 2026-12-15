@@ -1,1 +1,1 @@
-{"tool":"confirm","op":"bearer","result":"refused","http_status":null,"body_sha256":"748b060c59d268c62647535614b15c995e7a63374db8e63712510ebdaeb03a7e","body_bytes":12,"body_whole":false}
+{"tool":"confirm","op":"bearer","result":"refused","http_status":null,"body_sha256":"748b060c59d268c62647535614b15c995e7a63374db8e63712510ebdaeb03a7e","body_bytes":12,"body_whole":false,"nonce":"73647099029188ba9b8716801ad2e7a900c786a11976c8397332a380aa453437"}

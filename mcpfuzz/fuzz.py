@@ -206,7 +206,9 @@ def main(argv: list[str]) -> int:
                     opened = checks.OPEN
                 elif not bare or any(r["http_status"] is None for r in bare):
                     opened = checks.NO_TOKEN_UNKNOWN
-                token = frame.token
+                # A token the audience check did not send, since the server did not refuse a garbage one, is not sent
+                # by the query check either: the query check is skipped with no_token.
+                token = frame.token if checks.sent_foreign(found) else None
             for record in checks.authorization(mcp, token, opened):
                 emit(record)
         elif target.run == "protocol":

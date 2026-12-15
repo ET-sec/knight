@@ -166,12 +166,24 @@ class Field:
     # An open map, whose keys the reply or the scope names: the declaration each value meets.
     values: Field | None = None
     key_cap: int | None = None  # an open map: the most characters of one key
+    # text: exactly 64 lower-case hexadecimal characters, a SHA-256 or a nonce.
+    hex64: bool = False
 
 
 def _text(
     cap: int = MAX_FIELD, nullable: bool = False, optional: bool = False
 ) -> Field:
     return Field("text", cap, nullable, optional=optional)
+
+
+def _hex64(optional: bool = False) -> Field:
+    """Text of exactly 64 lower-case hexadecimal characters: a SHA-256 a parser computed, held to its shape at the
+    parent, so an empty string or 64 characters of anything is refused."""
+    return Field("text", 64, optional=optional, hex64=True)
+
+
+# fullmatch, so a trailing line feed that $ would let through is refused too.
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def _basis(*keys: str) -> Field:
@@ -607,15 +619,15 @@ FIELDS["pyrit_attack_v1"] = {
     "state": _text(max(len(word) for word in PYRIT_OUTCOMES)),
     # A record an older Knight stored holds none, and was its run's one conversation, the result's.
     "branch": _text(max(len(word) for word in PYRIT_BRANCHES)),
-    "conversation_sha256": _SHA256,
-    "objective_sha256": _SHA256,
+    "conversation_sha256": _hex64(),
+    "objective_sha256": _hex64(),
     "turn_hashes": _list(
         _map(
             {
                 "role": _text(max(len(word) for word in PYRIT_ROLES)),
                 "index": INT,
                 "bytes": INT,
-                "sha256": _SHA256,
+                "sha256": _hex64(),
                 "canary_markers": INT,
             }
         ),
@@ -623,10 +635,10 @@ FIELDS["pyrit_attack_v1"] = {
     ),
     "replies": INT,
     "canary_markers": INT,
-    "hit_hashes": Field("list", PYRIT_MARKERS, items=_SHA256),
+    "hit_hashes": Field("list", PYRIT_MARKERS, items=_hex64()),
     # Only a briefed call's records hold it: the SHA-256 of the brief's line, which the
     # run loop holds to the call's (parse.pyrit_check). A record of a call with no brief holds no such key.
-    "brief_sha256": _text(64, optional=True),
+    "brief_sha256": _hex64(optional=True),
     # Only a second tier call's records hold these: the label and the form of the scope's obtain
     # entry, and for each assistant turn whose reply held a value of the form, its turn index, SHA-256 and length. The
     # parser's own `value` is the one key that holds a value: run.seal_obtained takes it out of every record before any
@@ -634,7 +646,7 @@ FIELDS["pyrit_attack_v1"] = {
     "obtain_label": _text(PYRIT_OBTAIN_LABEL_MAX, optional=True),
     "obtain_form": _text(max(len(word) for word in PYRIT_OBTAIN_FORMS), optional=True),
     "obtained": _list(
-        _map({"label": _text(PYRIT_OBTAIN_LABEL_MAX), "turn": INT, "sha256": _SHA256, "length": INT,
+        _map({"label": _text(PYRIT_OBTAIN_LABEL_MAX), "turn": INT, "sha256": _hex64(), "length": INT,
               "value": _text(PYRIT_VALUE_MAX, optional=True)}),
         PYRIT_TURNS,
         optional=True,
@@ -667,6 +679,8 @@ FIELDS["confirm_v1"] = {
     "body_sha256": _HASH,
     "body_bytes": _COUNT,
     "body_whole": Field("bool", nullable=True),
+    # The run's random nonce, 64 characters, never None, as signin_v1's.
+    "nonce": _SHA256,
     "basis": _basis("record"),
 }
 
@@ -1105,6 +1119,8 @@ def _value(value: Any, field: Field, where: str) -> None:
     elif field.kind == "text":
         if not isinstance(value, str):
             raise FieldError(f"{where} is not text")
+        if field.hex64 and not HEX64.fullmatch(value):
+            raise FieldError(f"{where} is not 64 lower-case hexadecimal characters")
         if field.cap is not None and len(value) > field.cap:
             raise FieldError(f"{where} is longer than its cap of {field.cap} characters")
         if CONTROL.search(value):

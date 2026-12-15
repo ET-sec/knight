@@ -9,11 +9,13 @@ terminal gives it), then whether the verb is built yet.
 from __future__ import annotations
 
 import os
+import socket
 import stat
+from pathlib import Path
 
 import pytest
 
-from knight import paths, tokens
+from knight import control, intake, paths, tokens
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -109,3 +111,37 @@ def test_purge_is_the_operators_alone_and_needs_no_presence():
     assert tok.check(tok.operator, "purge") == "operator"
     for token in (tok.issue("loop"), None):
         assert refusal(tok, token, "purge") == "verb_not_allowed"
+
+
+# --- A token that cannot be encoded is an unknown token, answered as one -------------
+# Failing before it: Tokens.kind encoded the token with surrogateescape, which raises UnicodeEncodeError for a lone
+# surrogate such as \ud800. That is a ValueError, which no handler of _serve catches, so the connection thread ended
+# and the client got no byte, on the intake socket and on the control socket alike.
+
+
+@pytest.mark.parametrize("server", ["intake", "control"])
+def test_a_token_holding_a_lone_surrogate_is_answered_token_unknown_on_each_socket(server):
+    tok = tokens.Tokens(1)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        if server == "intake":
+            serving = intake.Intake(listener, Path("unused.sock"), tok, None)  # type: ignore[arg-type]
+        else:
+            serving = control.Control(listener, Path("unused.sock"), tok, None, control.Holds())  # type: ignore[arg-type]
+        # The frame as a client sends it: the JSON escape of a lone surrogate, which json.loads reads as one.
+        body = b'{"verb": "status", "token": "\\ud800"}'
+        ours.sendall(intake.HEADER.pack(len(body)) + body)
+        # _serve gives back a slot it took when the connection was accepted.
+        serving._slots.acquire()
+        serving._serve(theirs)
+        ours.settimeout(5)
+        found = intake.read_frame(ours)
+    finally:
+        ours.close()
+        theirs.close()
+        listener.close()
+    assert [r["reason_code"] for r in found["refused"]] == ["token_unknown"]
+    assert tok.kind("\ud800") is None and refusal(tok, "\ud800", "status") == "token_unknown"
+    # A token that does encode, the lone surrogates surrogateescape writes as bytes, is unknown as before.
+    assert tok.kind("\udcff") is None

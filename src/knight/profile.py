@@ -772,11 +772,19 @@ def read(lane: str, tool: str, root: Path | None = None, catalog_profile: str | 
         raise ProfileError(f"bad lane, tool or profile name {lane!r}/{tool!r}/{catalog_profile!r}")
     name = f"{tool}.{catalog_profile}.yaml" if catalog_profile else f"{tool}.yaml"
     path = (root or repo_root()) / "profiles" / lane / name
+    # The refusal names the file by its place under the repository root, never by the absolute path an OSError's text
+    # holds: the run loop records the sentence as the call's reason, the chain keeps it, and a report prints it, so an
+    # absolute path would put the operator's home folder in every tier.
+    shown = f"profiles/{lane}/{name}"
+    whose = f"{lane}/{tool}{'/' + catalog_profile if catalog_profile else ''}"
     try:
         raw = path.read_bytes()
         data = yaml.safe_load(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ProfileError(f"no usable profile for {lane}/{tool}{'/' + catalog_profile if catalog_profile else ''}: {exc}") from exc
+    except OSError as exc:
+        raise ProfileError(f"no usable profile for {whose}: {shown}: {exc.strerror or type(exc).__name__}") from exc
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        # Neither names a path: the YAML is parsed from text, which its marks call "<unicode string>".
+        raise ProfileError(f"no usable profile for {whose}: {shown}: {exc}") from exc
     validate(data, lane, tool)
     if data.get("catalog_profile") != catalog_profile:
         raise ProfileError(f"profile file {name} is for catalog profile {data.get('catalog_profile')!r}, not {catalog_profile!r}")

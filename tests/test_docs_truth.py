@@ -1237,8 +1237,9 @@ def test_report_md_describes_knight_report_4():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    # M5 part 9 moved new reports to knight.report/6; the /5 sentences below still hold for /6.
-    assert report.RENDERER == "knight.report/6"
+    # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
+    # below still hold for both.
+    assert report.RENDERER == "knight.report/7"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1247,7 +1248,7 @@ def test_report_md_describes_knight_report_4():
     for phrase in ("From `knight.report/5` on, in both tiers", "\"Isolation basis recorded by the call at audit chain entry N: <basis>.\"",
                    "(`ci_stand_in`)", f"\"{report.STAND_IN}\""):
         assert phrase in section4, phrase
-    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/6` is the renderer new reports take)",
+    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/7` is the renderer new reports take)",
                    "From `knight.report/5` on, each finding listed here also carries the isolation basis lines and the stand-in line"):
         assert phrase in section6, phrase
     assert "the table and its SHA-256 are per renderer" in section7 and "`knight.report/1` to `knight.report/4` keep the table they printed" in section7
@@ -1269,7 +1270,7 @@ def test_report_md_describes_knight_report_6():
     from knight import report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/6"
+    assert "knight.report/6" in report.RENDERERS and report.RENDERER not in report.NO_AI
     assert "`knight.report/5` is the renderer new reports take" not in flat
     assert "(`knight.report/5` is the renderer new reports take)" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
@@ -1293,6 +1294,29 @@ def test_report_md_describes_knight_report_6():
     assert "lists the ai lane's garak and PyRIT findings, which no renderer in `report.NO_AI` lists" in limits
     assert mcp.INVENTORIES == 1
     assert "An MCP finding states no k of n: its verdict rests on one second inventory of the server" in section4
+
+
+def test_report_md_describes_knight_report_7():
+    """knight.report/7 names each started call with no outcome at the head in section 7, and the
+    activity log gives it a row of a status no call entry writes. docs/report.md says both, and that older reports
+    render as before."""
+    from knight import audit, defender, report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERER == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
+    assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
+    assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
+    limits = flat.split("## Limits", 1)[1].split("## SARIF export", 1)[0]
+    assert "`knight.report/7` (2026-12-12) adds the section 7 line" in limits and "byte for byte as before" in limits
+    log = flat.split("**The activity log.**", 1)[1]
+    assert f"`{defender.STARTED_NO_OUTCOME}`, a status no `call` entry writes" in log
+    # An OSINT lookup's start is named as a lookup of its source, and is no row of the log.
+    assert "an \"OSINT lookup of source\" line" in section7 and "may have reached its public source" in audit.NO_OUTCOME_LOOKUP_WORDS
+    assert "the start of an OSINT lookup is no row" in log
+    # A start records no profile, so the line is one for each target, lane and tool.
+    assert "line, in both tiers, for each target, lane and tool with a `call_started` entry" in section7
+    assert "for each target, lane, tool and profile with a `call_started` entry" not in section7
 
 
 def test_no_doc_says_the_m3b_exit_is_met_before_its_exit_test_passes():

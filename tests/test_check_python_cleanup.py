@@ -292,6 +292,19 @@ def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder
     assert " ".join(runs[0].split()) == " ".join(expected.split()), folder
 
 
+# confirm's Dockerfile says its base is the pin the replay tool uses, but it kept an older digest of its own (65a65fc7,
+# Python 3.15.2 of 2026-11-05) when replay's moved, and with it the openssl and libc rows Knight's image scan flags
+# (14 fixable critical or high). It pins the index digest the registry served for
+# python:3.15-slim-trixie on 2026-12-10 (Python 3.15.3, built 2026-12-08), the one replay pins, and only that.
+CONFIRM_BASE = "python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+
+
+def test_confirm_pins_the_newest_python_base_by_digest(check_repo):
+    text = (REPO / "confirm" / "Dockerfile").read_text(encoding="utf-8")
+    froms = [inst for _, inst in check_repo._docker_instructions(text) if inst.split()[0].upper() == "FROM"]
+    assert froms == [f"FROM {CONFIRM_BASE}"]
+
+
 # BuildKit makes each directory a COPY --chmod creates with the mode it was given, so
 # garak's COPY --chmod=0444 into site-packages/garak/probes/, run before pip install, left garak/ and garak/probes/
 # directories no user but root could enter, and the image, which runs as 65534, could import no garak. The directories

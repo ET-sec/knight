@@ -173,7 +173,7 @@ def record(engagement: str, listed: list[str], path: Path | None = None, refused
         return
     digest = sha256(listed)
     # An unterminated last line was never an entry, as passkey.record_policy reads it.
-    entries = audit.verified_entries(audit.whole_lines(text)[0]) if text else []
+    entries = audit.verified_entries(audit.whole_lines(text)[0], engagement) if text else []
     last = next((e for e in reversed(entries) if e["kind"] == KIND), None)
     if last is not None and last["data"].get("sha256") == digest:
         return

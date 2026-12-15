@@ -33,9 +33,12 @@ The result is one of four closed words, from the reply's status code alone:
     other      any other status, a redirect among them, with its code
 
 None of the four says the value is real. Output is one JSON line on stdout: the tool's name, the operation, the result
-word, the status code for other alone, and for every result but no_answer the body's SHA-256, its length and whether
-it was read whole. Never the value, a header or a byte the far end sent. A refused argument list or frame exits 2 in
-fixed words that quote nothing given; a fault exits 1 and names its type only; every result exits 0.
+word, the status code for other alone, for every result but no_answer the body's SHA-256, its length and whether
+it was read whole, and last the run's nonce, 32 random bytes in lower-case hexadecimal made before anything else, new
+each run, so the chain's hash of the line is no function of the far end's reply alone and cannot be tested against
+guesses of it. Never the value, a header or a byte the far end sent. A refused argument
+list or frame exits 2 in fixed words that quote nothing given; a fault exits 1 and names its type only; every result
+exits 0.
 
 Standard library only, so nothing is installed in the image.
 """
@@ -45,6 +48,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import secrets
 import re
 import socket
 import sys
@@ -85,6 +89,8 @@ MAX_LABEL = 56
 FORMS = ("jwt", "aws_access_key_id", "github_token", "slack_token")
 RESULTS = ("accepted", "refused", "no_answer", "other")
 REFUSED_STATUSES = (401, 403)
+# The run's nonce, the line's last key: NONCE_BYTES random bytes in lower-case hexadecimal (the module docstring).
+NONCE_BYTES = 32
 
 SHAPE = ("the image takes bearer, then --host, --host-header, --port, --path, --label and --form, each once, and "
          "nothing else")
@@ -396,14 +402,15 @@ def result_word(status: int | None) -> str:
     return "refused" if status in REFUSED_STATUSES else "other"
 
 
-def line(target: Target, reply: Reply) -> dict[str, Any]:
-    """The one output object: closed words, the status code for other alone, and the body's SHA-256, length and
-    wholeness for every result but no_answer. No byte the far end sent and no part of the value."""
+def line(target: Target, reply: Reply, nonce: str) -> dict[str, Any]:
+    """The one output object: closed words, the status code for other alone, the body's SHA-256, length and wholeness
+    for every result but no_answer, and the run's `nonce` last. No byte the far end sent and no part of the value."""
     word = result_word(reply.status)
     answered = word != "no_answer"
     return {"tool": "confirm", "op": target.op, "result": word, "http_status": reply.status if word == "other" else None,
             "body_sha256": hashlib.sha256(reply.body).hexdigest() if answered else None,
-            "body_bytes": len(reply.body) if answered else None, "body_whole": reply.whole if answered else None}
+            "body_bytes": len(reply.body) if answered else None, "body_whole": reply.whole if answered else None,
+            "nonce": nonce}
 
 
 def emit(record: dict[str, Any]) -> None:
@@ -412,6 +419,12 @@ def emit(record: dict[str, Any]) -> None:
 
 
 def main(argv: list[str]) -> int:
+    # The nonce first, before anything is read or sent: a system with no randomness for it is a fault, and nothing runs.
+    try:
+        nonce = secrets.token_hex(NONCE_BYTES)
+    except Exception as exc:
+        sys.stderr.write(FAILED + type(exc).__name__ + "\n")
+        return 1
     try:
         target = arguments(argv)
     except Refused as refused:
@@ -429,7 +442,7 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(FAILED + type(exc).__name__ + "\n")
         return 1
     try:
-        emit(line(target, attempt(target, value)))
+        emit(line(target, attempt(target, value), nonce))
     except Exception as exc:
         # A fault prints its type only, never a message a reply could have filled.
         sys.stderr.write(FAILED + type(exc).__name__ + "\n")

@@ -189,9 +189,13 @@ class Seen:
         return run.Result("done", dict(c))
 
 
-def proceed() -> dict[str, Any]:
-    return kf.ask({"verb": "continue", "token": kf.operator_token(), "engagement": ENG, "presence": "terminal"},
-                  kf.control_path())
+def proceed(signed: tuple[Path, Path] | None = None) -> dict[str, Any]:
+    """A continue at the terminal, naming the signed scope and the operator's public key in `signed` when given, as
+    knight continue --scope --pub does."""
+    request = {"verb": "continue", "token": kf.operator_token(), "engagement": ENG, "presence": "terminal"}
+    if signed is not None:
+        request.update({"scope": str(signed[0]), "pub": str(signed[1])})
+    return kf.ask(request, kf.control_path())
 
 
 # The tests.
@@ -990,7 +994,9 @@ def test_continue_after_a_crash_needs_a_passkey(tmp_path):
         (entry,) = answered_by(crash)
         assert {k: entry[k] for k in ("presence", "signer", "signer_name", "crash_seq")} == {
             "presence": "signed", "signer": "webauthn", "signer_name": "laptop", "crash_seq": crash["seq"]}
-        assert len(entry["signature_sha256"]) == 64 and "statement" not in entry
+        # The entry keeps the statement and the pair's document, and no passkey assertion (B-L6).
+        assert len(entry["signature_sha256"]) == 64 and isinstance(entry["statement"], str) and "passkey" not in entry
+        assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"}
         wait_for(lambda: counted("done") == 6, what="the six calls to run after the signed continue")
         assert sorted(lines(done_log)) == sorted(ids)
         second.terminate()
@@ -1068,10 +1074,13 @@ def test_a_crash_a_second_restart_leaves_unanswered_still_needs_the_signed_conti
     assert sorted(seen.ids) == sorted(ids)
     assert control.clear_pause(ENG)
     # Answered, the crash asks no more: the third restart holds the queued call for a continue, and the terminal
-    # alone is enough for it, with no crash entry written.
+    # alone is enough for it, with no crash entry written, once it names the signed scope and the operator's public
+    # key, by which the answer is verified. Without them the answer counts for nothing, and the
+    # signed continue is asked.
     with kf.running() as daemon:
         assert daemon.epoch == 4 and daemon.holds.reason(ENG) == "knightd_restart"
-        found = proceed()
+        assert [r["reason_code"] for r in proceed()["refused"]] == ["passkey_required"]
+        found = proceed(signed)
         assert found["refused"] == [] and "crash_entry" not in found
         assert sched("crash") == [crash]
         wait_for(lambda: counted("done") == 4, what="the call the third restart held to run")

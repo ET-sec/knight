@@ -458,7 +458,7 @@ def _replay(bundle: Bundle, home: Path, out: Path, show: Callable[[str], None]) 
         raise DemoError(f"the demo scope is not for engagement {ENGAGEMENT}")
     show("made a throwaway operator key in the temporary home and signed the demo scope with it")
     notes = report.load_notes(notes_path)
-    model = report.build(ENGAGEMENT, verified, head["seq"], notes)
+    model = report.build(ENGAGEMENT, verified, head["seq"], notes, public_key=pub)
     made = [(tier, report.sanitize(model, ENGAGEMENT) if tier == "sanitized" else model) for tier in report.TIERS]
     rendered = [(tier, m, report.render(m, tier)) for tier, m in made]
     tiers = paths.private_dir(work / "tiers")
@@ -476,7 +476,7 @@ def _replay(bundle: Bundle, home: Path, out: Path, show: Callable[[str], None]) 
         show(f"the {tier} report lints as signed: every claim resolves to an audit chain entry and its evidence")
     try:
         key_doc = metrics.load_key(gate.repo_root().joinpath(*ANSWER_KEY))
-        doc = metrics.compute(ENGAGEMENT, key_doc, head["seq"])
+        doc = metrics.compute(ENGAGEMENT, key_doc, head["seq"], public_key=pub)
         raw_metrics = metrics.render(doc)
     except metrics.MetricsError as exc:
         raise DemoError("the demo's metrics cannot be read against the lab answer key") from exc

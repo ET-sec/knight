@@ -1017,11 +1017,12 @@ def test_confirm_values_reach_no_record_as_text(capsys):
     seeds = confirm_corpus()["fields"] + long
     tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=71)
     assert violations(tried) == []
-    # The value kept in no slot, as the answered result word and as the body hash.
+    # The value kept in no slot, as the answered result word, and as the body hash and the nonce, each 64 lower-case
+    # hexadecimal characters.
     named = {
         "refused in every slot": ("kept", ()),
         "the answered result": ("kept", ("result",)),
-        "the body hash": ("kept", ("body hash",)),
+        "the body hash and the nonce": ("kept", ("body hash", "nonce")),
     }
     missing = [name for name, outcome in named.items() if outcome not in archive]
     assert missing == [], f"the confirm pass never reached: {missing}"

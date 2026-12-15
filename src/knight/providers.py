@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 import threading
@@ -113,6 +114,10 @@ ANTHROPIC_UNBILLED: Mapping[int, str] = MappingProxyType(
 OUTPUT_BLOCKED = "output blocked"
 # A provider's error text is shown, cleaned and cut to this length.
 MESSAGE_MAX = 300
+# The one shape a digest Ollama lists is read in, as consult.DIGEST takes a pinned one: sha256: or not, then 64
+# lower-case hexadecimal digits. Anything else is malformed, in words that quote none of it.
+LISTED_DIGEST = re.compile(r"(sha256:)?[0-9a-f]{64}")
+DIGEST_MALFORMED = "malformed: Ollama lists a digest for the model that is not 64 hexadecimal digits"
 
 Send = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, bytes]]
 
@@ -272,8 +277,10 @@ def send(method: str, url: str, headers: dict[str, str], body: bytes | None, tim
 
 
 def _shown(value: Any) -> str:
-    """Provider text for a record or a printout: cleaned, escaped and cut."""
-    return output.terminal(parse.clean(str(value)) or "")[:MESSAGE_MAX]
+    """Provider text for a record or a printout: cleaned, escaped and cut. A lone surrogate, which json.loads makes from
+    its escape and no UTF-8 encode carries, is written as that escape, so no printout or file write of it raises."""
+    text = LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", str(value))
+    return output.terminal(parse.clean(text) or "")[:MESSAGE_MAX]
 
 
 def _json(raw: bytes) -> Any:
@@ -311,6 +318,10 @@ def _failed(status: int, raw: bytes, unbilled: Mapping[int, str] = MappingProxyT
 # --- Ollama -----------------------------------------------------------------------
 
 
+# Half of a surrogate pair standing alone, as parsers.SURROGATE: no UTF-8 encode carries one.
+LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
 def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schema: dict[str, Any] | None, max_tokens: int, timeout: float, transport: Send | None = None,
                 temperature: float = 0, seed: int | None = None) -> Reply:
     """One call to Ollama's /api/chat with thinking off, and with `schema` as `format` when one is given: the advisor
@@ -336,6 +347,11 @@ def ollama_chat(base_url: str, model: str, messages: list[dict[str, str]], schem
     message = doc.get("message") if isinstance(doc, dict) else None
     if not isinstance(message, dict) or not isinstance(message.get("content"), str):
         return Reply(status="error", error="malformed: Ollama's reply holds no message content", reason="malformed")
+    # json.loads makes a lone surrogate from its escape, which no UTF-8 encode of the answer can carry: refused here,
+    # where the reply is first read, so it never reaches the model pipe's encode.
+    if LONE_SURROGATE.search(message["content"]):
+        return Reply(status="error", error="malformed: Ollama's reply content holds a lone surrogate, which UTF-8 cannot encode",
+                     reason="malformed")
     notes = []
     if doc.get("done") is not True:
         notes.append("Ollama did not mark the reply done")
@@ -375,8 +391,10 @@ def ollama_digest_word(base_url: str, model: str, timeout: float, transport: Sen
     for m in models:
         if isinstance(m, dict) and model in (m.get("name"), m.get("model")):
             digest = m.get("digest")
-            if isinstance(digest, str):
+            if isinstance(digest, str) and LISTED_DIGEST.fullmatch(digest.lower()):
                 return Digest(digest.lower(), None, None, None)
+            if isinstance(digest, str):
+                return Digest(None, DIGEST_MALFORMED, "malformed", None)
             return Digest(None, "Ollama lists the model with no digest", "no_digest", None)
     return Digest(None, f"Ollama does not list {model}; pull it first", "unlisted", None)
 
@@ -441,4 +459,9 @@ def anthropic_messages(model: str, messages: list[dict[str, str]], max_tokens: i
     if doc.get("stop_reason") != ANSWERED_STOP:
         return Reply(status="error", error=f"unexpected stop: Anthropic's reply stopped for a reason the advisor does not read ({common['stop'] or 'none given'}), so it was not read", reason="unexpected_stop", **common)
     text = "".join(b["text"] for b in doc["content"] if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    # As ollama_chat's: a lone surrogate no UTF-8 encode can carry is refused where the reply is first read, with its
+    # usage kept, so the call is counted.
+    if LONE_SURROGATE.search(text):
+        return Reply(status="error", error="malformed: Anthropic's reply text holds a lone surrogate, which UTF-8 cannot encode",
+                     reason="malformed", **common)
     return Reply(status="answered", text=text, **common)

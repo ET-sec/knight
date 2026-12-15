@@ -3,11 +3,14 @@
 # for that label as a bearer token read from standard input, at the one
 # address and port the gate approved, and prints one closed result word.
 # Plain http only, so no trust list is copied in. Standard library only, so
-# nothing is installed. Base pinned by digest, the one the replay tool uses,
-# so one pin serves both. Knight builds this locally and tags it by the hash
-# of this folder. pip, ensurepip and every shell are removed, and the build
-# fails if pip or ensurepip is left.
-FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+# nothing is installed. Base pinned by digest: python:3.15-slim-trixie as the
+# registry served it on 2026-12-10 (Python 3.15.3), the digest the replay
+# tool pins too. This pin once stayed on an older digest when replay's moved,
+# so a test holds it to this one by name (tests/test_check_python_cleanup.py).
+# Knight builds this locally and tags it by the hash of this folder. pip,
+# ensurepip and every shell are removed, and the build fails if pip or
+# ensurepip is left.
+FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \

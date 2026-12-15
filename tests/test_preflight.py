@@ -184,7 +184,7 @@ def test_exec_drift_answers_only_a_call_its_plan_chose(home, tmp_path, keys, cap
     entries = audit.read("lab-001")
     for c in next(e for e in entries if e["kind"] == decision.PLAN)["data"]["candidates"]:
         c.pop("exec_sha256")
-    monkeypatch.setattr(audit, "verified_entries", lambda text: entries)
+    monkeypatch.setattr(audit, "verified_entries", lambda text, engagement=None: entries)
     assert "records no exec_sha256, so it was made before plans bound what a call runs: plan again" in decision.exec_drift(call, ref, verified)
 
 
@@ -204,7 +204,7 @@ def test_a_waiting_list_that_is_not_a_list_matches_nothing(home, tmp_path, keys,
     # The control: the record as written lists the rank, so the None below comes from the changed list alone.
     assert "waits for your signature" in decision.awaiting_signature(call, ref, scope.verify(path, keys[1]))
     plan_entry["data"]["needs_signature"] = "1"
-    monkeypatch.setattr(audit, "verified_entries", lambda text: entries)
+    monkeypatch.setattr(audit, "verified_entries", lambda text, engagement=None: entries)
     assert decision.awaiting_signature(call, ref, scope.verify(path, keys[1])) is None
     # Another scope's record matches nothing either.
     other = signed(tmp_path, keys, targets=["juice-shop.lab.test", "other.lab.test"])
@@ -228,12 +228,12 @@ def test_records_of_one_plan_that_disagree_match_nothing(home, tmp_path, keys, c
     # The control: an identical second record still matches, so the None below comes from the disagreement alone.
     same = copy.deepcopy(first)
     same["seq"] = first["seq"] + 100
-    monkeypatch.setattr(audit, "verified_entries", lambda text: [*entries, same])
+    monkeypatch.setattr(audit, "verified_entries", lambda text, engagement=None: [*entries, same])
     assert "waits for your signature" in decision.awaiting_signature(call, ref, scope.verify(path, keys[1]))
     forged = copy.deepcopy(first)
     forged["seq"] = first["seq"] + 100
     forged["data"]["selected"] = "something else"
-    monkeypatch.setattr(audit, "verified_entries", lambda text: [*entries, forged])
+    monkeypatch.setattr(audit, "verified_entries", lambda text, engagement=None: [*entries, forged])
     assert decision.awaiting_signature(call, ref, scope.verify(path, keys[1])) is None
 
 

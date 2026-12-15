@@ -935,7 +935,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         text = audit.read_text(engagement)
         if text is None:
             raise audit.AuditError("the chain disappeared while it was being read")
-        entries = audit.verified_entries(text)
+        entries = audit.verified_entries(text, engagement)
     except (audit.AuditError, OSError, UnicodeDecodeError) as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     if head is None:

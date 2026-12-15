@@ -881,6 +881,42 @@ def test_plan_and_decision_printouts_name_advisor_candidates_and_every_dropped_p
 
 
 @needs_opa
+def test_an_advisor_error_holding_a_lone_surrogate_prints_escaped_in_the_plan_and_its_decisions(tmp_path, keys, capsys, monkeypatch):
+    # An error body's message holding a lone surrogate reached
+    # knight plan's last printout and knight audit decisions, and printing it to a UTF-8 terminal raised
+    # UnicodeEncodeError. It is shown escaped. Failed before: each printout held the surrogate itself.
+    sweep()
+    monkeypatch.setattr(providers, "send", Fake((404, {"error": "model not found \ud800"})))
+    config = tmp_path / "knight.toml"
+    config.write_text((ROOT / "config" / "knight.toml").read_text().replace('\nprovider = "off"', '\n' + 'provider = "ollama"\nmodel = "gemma4:e4b"\nbase_url = "http://127.0.0.1:11435"'))
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--config", str(config)]) == 0
+    planned = capsys.readouterr().out
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    decided = capsys.readouterr().out
+    for out in (planned, decided):
+        assert "model not found \\ud800" in out, out
+        out.encode("utf-8")
+
+
+@needs_opa
+def test_a_listed_digest_holding_a_lone_surrogate_is_printed_in_fixed_words_by_the_plan_and_its_decisions(tmp_path, keys, capsys, monkeypatch):
+    # The digest Ollama lists reached the pin's reason as sent, and
+    # printing a lone surrogate in it raised UnicodeEncodeError in knight plan and knight audit decisions. A digest off
+    # its shape is malformed, in words that quote none of it. Failed before: the plan's printout raised.
+    sweep()
+    monkeypatch.setattr(providers, "send", Fake((200, {"models": [{"name": "gemma4:e4b", "digest": "c" * 63 + "\ud800"}]})))
+    config = tmp_path / "knight.toml"
+    config.write_text((ROOT / "config" / "knight.toml").read_text().replace('\nprovider = "off"', '\n' + 'provider = "ollama"\nmodel = "gemma4:e4b"\nbase_url = "http://127.0.0.1:11435"\ndigest = "' + "d" * 64 + '"'))
+    assert cli.main(["plan", "lab-001", "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]), "--config", str(config)]) == 0
+    planned = capsys.readouterr().out
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    decided = capsys.readouterr().out
+    for out in (planned, decided):
+        assert "malformed: Ollama lists a digest for the model that is not 64 hexadecimal digits" in out, out
+        out.encode("utf-8")
+
+
+@needs_opa
 def test_a_refused_advisor_is_printed_with_its_reason(tmp_path, keys, capsys, monkeypatch):
     sweep()
     config = tmp_path / "knight.toml"

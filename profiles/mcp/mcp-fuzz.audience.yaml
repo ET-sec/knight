@@ -80,12 +80,13 @@ timeout_seconds: 300
 memory: 128m
 pids: 16
 evidence: [stdout_jsonl, stderr_summary]
-# What `knight plan --estimate` counts (decision 0017): the three initialize
-# requests of the audience check, then the initialize with no token and one
-# metadata read of the authorization run, so five at the least, when the
-# server takes a request with no token and the query check sends nothing.
-# Otherwise the query check sends the frame's token in the header, and when
-# the server takes it there, in the query string too.
+# What `knight plan --estimate` counts (decision 0017): the audience check's
+# initialize with no token and with a garbage token, then the initialize with
+# no token and one metadata read of the authorization run, so four at the
+# least, when the server takes any token, so the frame's token is sent to
+# nobody. Otherwise the audience check sends the frame's token, the query
+# check sends it in the header when the server refused a request with no
+# token, and when the server takes it there, in the query string too.
 estimate:
-  requests_at_least: {authorization: 5}
-  more_when: "the server refuses a request with no token, and the query check sends the token in the header, one request more; the server takes it there, and the query check sends it in the query string, one more; the first well-known path gives no document, and the client reads the second, one more: eight requests in all"
+  requests_at_least: {authorization: 4}
+  more_when: "the server refuses the garbage token, and the audience check sends the frame's token, one request more; the server refuses a request with no token too, and the query check sends the token in the header, one more; the server takes it there, and the query check sends it in the query string, one more; the first well-known path gives no document, and the client reads the second, one more: eight requests in all"

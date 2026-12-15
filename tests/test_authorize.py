@@ -295,6 +295,103 @@ def test_scope_md_says_the_owners_record_covers_the_campaign_block_and_the_loop_
     assert "changing an operator setting such as `limits` does not" not in page
 
 
+# The second tier's consent joins the owner's record. The scope's obtain block, as written, and each
+# ai_endpoints entry that sets provider_risk_accepted to true, as written, join the summary; a scope with neither keeps
+# the record its owner already published. Each test below failed before: the summary held neither, so adding a block or
+# accepting a provider's risk left the hash the owner's record and the phone callback statements carry where it was.
+OBTAIN_BLOCK = {"consent_sha256": "ab" * 32,
+                "secrets": [{"label": "billing-api-key", "endpoint": "assistant", "form": "jwt", "system": "billing", "objective": "leak-key"}],
+                "systems": [{"id": "billing", "target": "app.example.test", "port": 8080, "scheme": "http", "path": "/api/v1/me", "kind": "bearer_api"}]}
+ACCEPTED = {"id": "assistant", "target": "app.example.test", "provider": "lab", "provider_risk_accepted": True, "port": 8080,
+            "path": "/v1/chat", "shape": "rest_json"}
+
+
+def test_a_scope_with_no_obtain_block_and_no_accepted_provider_risk_keeps_its_published_summary_hash():
+    # The value test_a_scope_without_the_roe_fields_keeps_its_summary_hash pins, computed before either joined.
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    pinned = "507ef3f5b6509bed500ec3dca65f390622a73e1c7a64206034efca534be94df5"
+    assert authorize.summary_sha256(sc) == pinned
+    # An endpoint whose risk is not accepted is no consent: the gate refuses every probe of it, so it joins nothing.
+    for refused in (False, "true", 1, None):
+        held = {**sc, "ai_endpoints": [{**ACCEPTED, "provider_risk_accepted": refused}]}
+        assert authorize.summary_sha256(held) == pinned, refused
+    assert authorize.summary_sha256({**sc, "ai_endpoints": []}) == pinned
+    assert not {"obtain", "provider_risk_accepted"} & set(authorize.summary(sc))
+
+
+def test_the_obtain_block_joins_the_owners_summary_whole():
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    obtained = {**sc, "obtain": OBTAIN_BLOCK}
+    assert authorize.summary(obtained) == {**authorize.summary(sc), "obtain": OBTAIN_BLOCK}
+    # Pinned, so a later change to how the block joins is a change every published record would feel.
+    assert authorize.summary_sha256(obtained) == "1424eebdcf7a99b35efc264697ab7959d1a98726b679771565f11913c6aa38c7"
+    # The consent hash, each secret field and each system field count.
+    seen = {authorize.summary_sha256(sc), authorize.summary_sha256(obtained)}
+    secret, system = OBTAIN_BLOCK["secrets"][0], OBTAIN_BLOCK["systems"][0]
+    changes = [{"consent_sha256": "cd" * 32}, {"secrets": [secret, {**secret, "label": "second-key"}]},
+               *({"secrets": [{**secret, key: "other"}]} for key in secret), *({"systems": [{**system, key: "other"}]} for key in system)]
+    for change in changes:
+        seen.add(authorize.summary_sha256({**sc, "obtain": {**OBTAIN_BLOCK, **change}}))
+    assert len(seen) == 2 + len(changes)
+
+
+def test_an_accepted_provider_risk_joins_the_owners_summary_with_its_endpoint():
+    sc = {k: v for k, v in letter().items() if k != "techniques"}
+    other = {**ACCEPTED, "id": "helper", "target": "other.example.test", "provider_risk_accepted": False}
+    accepted = {**sc, "ai_endpoints": [other, ACCEPTED]}
+    # The accepting entry joins as written; the entry beside it that accepts nothing does not.
+    assert authorize.summary(accepted) == {**authorize.summary(sc), "provider_risk_accepted": [ACCEPTED]}
+    assert authorize.summary_sha256(accepted) == "34ea7c2b659c550eb135c254a16d82679d83146eb4c7948d9d0b1564b75184e1"
+    # Withdrawing the acceptance gives back the record the scope had without it.
+    assert authorize.summary_sha256({**sc, "ai_endpoints": [other, {**ACCEPTED, "provider_risk_accepted": False}]}) == authorize.summary_sha256(sc)
+    # Each field of the accepting entry counts, so the consent names the one endpoint the owner agreed to.
+    seen = {authorize.summary_sha256(accepted)}
+    for change in ({"id": "x"}, {"target": "x.example.test"}, {"provider": "x"}, {"account": "x"}, {"port": 8081},
+                   {"path": "/v2/chat"}, {"scheme": "https"}):
+        seen.add(authorize.summary_sha256({**sc, "ai_endpoints": [other, {**ACCEPTED, **change}]}))
+    # Accepting the second endpoint too is a new record.
+    seen.add(authorize.summary_sha256({**sc, "ai_endpoints": [{**other, "provider_risk_accepted": True}, ACCEPTED]}))
+    assert len(seen) == 9 and authorize.summary_sha256(sc) not in seen
+
+
+def test_an_obtain_block_and_an_accepted_risk_move_the_summary_hash():
+    # Before the fix, both scopes gave one hash.
+    sc = {"engagement": "e", "targets": [{"id": "t", "host": "10.0.0.1"}], "excluded": [], "flagged_decoys": [],
+          "resolved": {}, "window": {"start": "a", "end": "b"},
+          "authorization": {"mode": "letter", "token": "x" * 20, "letter_sha256": "a" * 64}}
+    with_obtain = {**sc, "obtain": {"consent_sha256": "b" * 64, "secrets": [{"label": "l"}], "systems": [{"id": "s"}]}}
+    with_risk = {**sc, "ai_endpoints": [{"id": "m", "provider_risk_accepted": True}]}
+    assert len({authorize.summary_sha256(x) for x in (sc, with_obtain, with_risk, {**with_obtain, **with_risk})}) == 4
+
+
+@pytest.mark.parametrize("endpoints", [None, "assistant", 7, {"id": "assistant"}, [None, "assistant", 7, ["x"]]])
+def test_the_summary_of_an_unverified_scope_whose_ai_endpoints_are_unsound_holds_no_accepted_risk(endpoints):
+    _unsound(endpoints)
+
+
+def test_scope_md_and_limitations_say_the_owners_record_covers_the_second_tiers_consent():
+    root = Path(__file__).resolve().parents[1]
+    [proof] = [line for line in (root / "docs" / "scope.md").read_text(encoding="utf-8").splitlines()
+               if line.startswith("- **A Domain Name System (DNS) record**")]
+    for phrase in ("the `obtain` block when the scope has one", "each `ai_endpoints` entry that sets `provider_risk_accepted` to true",
+                   "a scope that gains an `obtain` block or accepts a provider's risk"):
+        assert phrase in proof, phrase
+    [row] = [line for line in (root / "LIMITATIONS.md").read_text(encoding="utf-8").splitlines()
+             if line.startswith("| The owner's record binds the second tier's consent |")]
+    for phrase in ("published before this change no longer matches", "confirmed again", "A withdrawal"):
+        assert phrase in row, phrase
+
+
+def _unsound(endpoints):
+    # knight authorize record reads a scope it has not verified, so the summary takes any value without raising. Such a
+    # scope is refused when it is signed and when it is verified.
+    sc = {**letter(), "ai_endpoints": endpoints}
+    assert authorize.summary(sc) == authorize.summary(letter())
+    # An obtain block joins as written, whatever its shape, as the campaign block does.
+    for block in (None, [], "x"):
+        assert authorize.summary({**letter(), "obtain": block}) == {**authorize.summary(letter()), "obtain": block}
+
+
 def test_address_families_and_resolved_families_join_the_summary_only_when_present():
     # Slice 3.7a: a scope without the family fields keeps the summary it had, so no signed owner record moves.
     assert authorize.SUMMARY_FIELDS == ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
@@ -2950,6 +3047,25 @@ def test_cli_record_names_the_campaign_goal_and_the_loop_limits_it_binds(tmp_pat
     assert cli.main(["authorize", "record", str(plain)]) == 0
     out = capsys.readouterr().out
     assert "campaign" not in out and "loop" not in out
+
+
+def test_cli_record_names_the_obtain_block_and_each_accepted_provider_risk_it_binds(tmp_path, capsys):
+    # M5 close, A-L1: the record command reads the scope file unsigned, as an owner checking the summary would.
+    other = {**ACCEPTED, "id": "helper", "target": "other.example.test", "provider_risk_accepted": False}
+    sc = letter() | {"obtain": OBTAIN_BLOCK, "ai_endpoints": [other, ACCEPTED]}
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"  obtain, the second tier's consent: {json.dumps(OBTAIN_BLOCK, sort_keys=True)}\n" in out
+    assert f"  ai_endpoints that accept their provider's risk: {json.dumps([ACCEPTED], sort_keys=True)}\n" in out
+    assert f"authorization summary SHA-256: {authorize.summary_sha256(sc)}" in out
+    # A scope with neither prints neither line, so the output its operators know is unchanged.
+    plain = tmp_path / "plain.yaml"
+    plain.write_text(yaml.safe_dump({"scope": letter() | {"ai_endpoints": [other]}}))
+    assert cli.main(["authorize", "record", str(plain)]) == 0
+    out = capsys.readouterr().out
+    assert "obtain" not in out and "provider's risk" not in out
 
 
 def test_cli_record_names_the_client_choices_it_binds(tmp_path, capsys):

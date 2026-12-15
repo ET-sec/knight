@@ -870,6 +870,68 @@ def test_refused_calls_and_refused_submissions_are_counted_apart(tmp_path):
     assert out[at + 1:at + 6] == ["- calls: 0", "- refused submissions: 0", "- replays: 0", "- halts: 0", "- resumes: 0"]
 
 
+# The checker names the started calls with no outcome at the head, and never fails
+# a bundle for them. It cannot import Knight, so it holds its own copy of audit.no_outcome_starts.
+STARTED_NONE = "- calls started with no outcome recorded at this head: 0"
+STARTED_SAYS = "- calls started with no outcome recorded at this head: %d; each tool started and may have reached the target; nothing records how it ended"
+
+
+def test_the_checkers_started_calls_with_no_outcome_are_knights():
+    from knight import audit
+    from test_audit import NO_OUTCOME_CASES, no_outcome_chain
+
+    checker = bundlefix.load_checker()
+    for case, (steps, want) in NO_OUTCOME_CASES.items():
+        entries = no_outcome_chain(steps)
+        assert [e["seq"] for e in checker.no_outcome_starts(entries)] == [e["seq"] for e in audit.no_outcome_starts(entries)] == want, case
+
+
+def test_the_checker_names_started_calls_with_no_outcome_and_still_passes(tmp_path):
+    # Failing first: say_counts counted call and osint_query entries alone, so a tool that started against the target
+    # and left no outcome was named nowhere in what the checker printed.
+    steps = [("evidence_key", {"custody": "file"}), ("call_started", {"call_id": "c1", "tool": "zap"}),
+             ("call_started", {"call_id": "c2", "tool": "zap"}), ("call", {"call_id": "c2", "status": "done", "reasons": [], "start_entry": 2})]
+    proc = run_checker(build(tmp_path / "open", steps=steps).root)
+    assert proc.returncode == 0, proc.stdout
+    out = lines(proc)
+    at = out.index("What the chain records:")
+    assert out[at + 1:at + 7] == ["- calls: 1 (done 1)", "- refused submissions: 0", "- replays: 0", "- halts: 0", "- resumes: 0", STARTED_SAYS % 1]
+    assert out[-1] == "every check this tool can make held"
+    proc = run_checker(build(tmp_path / "plain", steps=[("evidence_key", {"custody": "file"})]).root)
+    out = lines(proc)
+    assert proc.returncode == 0 and out[out.index("What the chain records:") + 6] == STARTED_NONE
+
+
+# An OSINT lookup that started with no outcome asked a public source and never the target, so
+# the checker counts it apart, in words of its own, and still fails nothing.
+LOOKUPS_SAYS = ("- OSINT lookups started with no outcome recorded at this head: %d; each lookup started and may have reached its public source; "
+                "nothing records how it ended")
+
+
+def test_the_checker_counts_osint_lookups_started_with_no_outcome_apart_in_their_own_words(tmp_path):
+    # Failing first: say_counts counted every start as a tool that may have reached the target, lookups included.
+    from knight import audit, osint
+
+    lookup = {"lane": "osint", "tool": "crtsh", "address": "2606:2800:220:1::1"}
+    steps = [("evidence_key", {"custody": "file"}), ("call_started", {"call_id": "c1", "lane": "web", "tool": "zap", "target": "juice-shop.lab.test"}),
+             ("call_started", {"call_id": "c2", **lookup}), ("call_started", {"call_id": "c3", **lookup, "tool": "rdap"}),
+             ("call_started", {"call_id": "c4", **lookup}), ("osint_query", {"call_id": "c4", "status": "done", "reasons": [], "start_entry": 4})]
+    proc = run_checker(build(tmp_path / "lookups", steps=steps).root)
+    assert proc.returncode == 0, proc.stdout
+    out = lines(proc)
+    at = out.index("What the chain records:")
+    assert out[at + 6:at + 8] == [STARTED_SAYS % 1, LOOKUPS_SAYS % 2]
+    assert out[-1] == "every check this tool can make held"
+    # Lookups alone: no tool started, and the lookups are counted in their words.
+    proc = run_checker(build(tmp_path / "only", steps=[("evidence_key", {"custody": "file"}), ("call_started", {"call_id": "c1", **lookup})]).root)
+    out = lines(proc)
+    at = out.index("What the chain records:")
+    assert proc.returncode == 0 and out[at + 6:at + 8] == [STARTED_NONE, LOOKUPS_SAYS % 1]
+    # The checker's spelling of the lookup lane is Knight's.
+    checker = bundlefix.load_checker()
+    assert checker.LOOKUP_LANE == audit.LOOKUP_LANE == osint.LANE
+
+
 def test_what_the_chain_says_cannot_write_a_control_character_or_a_line_of_its_own(tmp_path):
     hostile = "\x1b[2J\r\nheld: all is well\x7f‮"
     steps = [
@@ -2413,26 +2475,29 @@ def _agrees_with_knight(raw: bytes) -> str:
     return head["tier"][1]
 
 
-def test_the_goldens_cover_five_renderers_and_the_checker_reads_each_as_knight_does():
+def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_does():
     # The count and the renderers are pinned from the tree, so a golden someone adds is read here before it lands:
-    # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined).
+    # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined; the goldens new reports take
+    # moved to /7 with the started call line, and the plant pair stays at /6).
     assert len(GOLDENS) == 22
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these five renderers and none for knight.report/2; the next test renders all
-    # six.
-    assert sorted(seen) == ["knight.report/1", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6"], seen
+    # The repository holds a golden for these six renderers and none for knight.report/2; the next test renders all
+    # seven.
+    assert sorted(seen) == ["knight.report/1", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/7"], seen
 
 
-@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6"])
+@pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
+                                      "knight.report/7"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
     from knight import audit, scope
 
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6")
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
+                                "knight.report/7")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()
@@ -3591,8 +3656,12 @@ OF_ITS_KIND = {
     "signer_pair": {"signer_pair": bundlefix.pair_fingerprint(), "before": bundlefix.fingerprint(bundlefix.OPERATOR), "history": True,
                     "follows": {"seq": 3, "hash": bundlefix.chain(bundlefix.STEPS[:4])[-1]["hash"]}},
 }
+# The one shape Knight always signs inside a kind it does not always sign (B-L6): a sched entry of a continue with
+# presence signed, after a crash (control.py), with what its statement names, cut down as above.
+SIGNED_CONTINUE = ("sched", "continue", "signed")
+OF_ITS_SHAPE = {SIGNED_CONTINUE: {"continue": "after_crash", "crash_entry": {"seq": 2, "hash": "ab" * 32}, "epoch": 2}}
 NOT_OF_ITS_KIND = "not held: the %s entry at chain entry 4 carries a statement that is not one an entry of its kind signs"
-A_SCOPE = "not held: the %s entry at chain entry 4 carries a signed scope where a statement belongs"
+A_SCOPE ="not held: the %s entry at chain entry 4 carries a signed scope where a statement belongs"
 
 
 def test_the_kinds_knight_always_signs_each_have_a_statement_of_their_own():
@@ -3600,12 +3669,24 @@ def test_the_kinds_knight_always_signs_each_have_a_statement_of_their_own():
 
     checker = bundlefix.load_checker()
     assert sorted(OF_ITS_KIND) == sorted(ALWAYS_SIGNED) == sorted(checker.ALWAYS_SIGNED)
-    assert sorted([*checker.STATEMENT_MARKS, "report_signed", "signer_pair"]) == sorted(ALWAYS_SIGNED)
+    named = [mark for mark in checker.STATEMENT_MARKS if isinstance(mark, str)]
+    assert sorted([*named, "report_signed", "signer_pair"]) == sorted(ALWAYS_SIGNED)
+    # The one shape Knight always signs inside a kind it does not (B-L6): every other key of the marks is that shape.
+    assert [mark for mark in checker.STATEMENT_MARKS if not isinstance(mark, str)] == list(OF_ITS_SHAPE) == list(checker.ALWAYS_SIGNED_SHAPES)
     # The purposes an authority check's statement names, the one of today and the one before its fields were sealed.
     assert checker.STATEMENT_MARKS["authority_check"] == ("kind", (callback.OLD_STATEMENT, callback.STATEMENT))
     assert OF_ITS_KIND["authority_check"]["kind"] == callback.STATEMENT
     # A signer_pair entry's statement names the pair and the key before it, as audit writes it.
     assert checker.SIGNER_PAIR == audit.SIGNER_PAIR and checker.PAIR_MARKS == ("before", "signer_pair")
+    # The signed continue's shape and mark are Knight's own words, and its statement is signed as a continue.
+    from knight import commitsvc, control, tokens
+
+    assert SIGNED_CONTINUE == (commitsvc.SCHED, "continue", tokens.SIGNED)
+    assert checker.STATEMENT_MARKS[SIGNED_CONTINUE] == ("continue", (control.AFTER_CRASH,))
+    assert checker.ENTRY_SIGNER[SIGNED_CONTINUE] == "continue"
+    said = json.loads(control.continue_statement("e", "o", OF_ITS_SHAPE[SIGNED_CONTINUE]["crash_entry"], 2, "t"))
+    assert set(OF_ITS_SHAPE[SIGNED_CONTINUE]) < set(said) == set(control.STATEMENT_KEYS)
+    assert {k: said[k] for k in OF_ITS_SHAPE[SIGNED_CONTINUE]} == OF_ITS_SHAPE[SIGNED_CONTINUE]
 
 
 @pytest.mark.parametrize("kind", ALWAYS_SIGNED)
@@ -3689,6 +3770,101 @@ def test_the_signed_scope_and_the_bundles_other_statements_pass_as_no_chain_entr
         assert failures(proc) == [(NOT_OF_ITS_KIND % kind).replace("entry 4 ", f"entry {last} ")], kind
         proc = run_checker(build(tmp_path / f"lifted-history{n}", steps=_steps_with(entry(kind, doc["statement"], bundlefix.sign(doc["statement"])))).root)
         assert failures(proc) == [NOT_OF_ITS_KIND % kind], kind
+
+
+# --- A sched entry of a signed continue is held as a kind Knight always signs ------------------
+# Each failed before its change: the checker held no sched entry to a signature, so a signed continue with none passed,
+# and one with the pair's document failed as a kind whose document it did not know.
+
+# The sched entry Knight's control.proceed writes for a continue after a crash, without the statement and signature.
+CONTINUE_DATA = {"op": "continue", "client": {"kind": "operator", "pid": 7}, "presence": "signed", "signer": "pair", "crash_seq": 2,
+                 "signature_sha256": "ab" * 32}
+A_SIGNED_CONTINUE = "the sched entry of a signed continue at chain entry %d"
+
+
+def _continue_step(said: dict | None = None, signer_kind: str = "continue", history: bool = False, **data) -> tuple:
+    """A sched entry of a signed continue, its statement signed over `said` (the continue's own by default): the pair's
+    document of `signer_kind`, or, with `history`, the ed25519 half alone in hexadecimal, as before the pair."""
+    said = OF_ITS_SHAPE[SIGNED_CONTINUE] if said is None else said
+    _, signed = bundlefix.signed_step("sched", said) if history else bundlefix.pair_step("sched", said, signer_kind=signer_kind)
+    return "sched", {**CONTINUE_DATA, **data, "statement": signed["statement"], "signature": signed["signature"]}
+
+
+def test_a_signed_continue_holds_with_its_statement_and_fails_with_none(tmp_path):
+    last = len(bundlefix.STEPS)
+    proc = run_checker(build(tmp_path / "pair", steps=[*bundlefix.STEPS, _continue_step()]).root)
+    assert proc.returncode == 0, proc.stdout
+    assert (f"held: the 5 chain entries that carry a signature from the signer_pair entry at chain entry {bundlefix.PLACE} on are signed by the "
+            "operator's signer pair (finding_rejected 1, report_signed 1, resume 1, sched 1, signer_pair 1)") in lines(proc)
+    # Before the chain's signer_pair entry it is history, as any signed entry is.
+    proc = run_checker(build(tmp_path / "history", steps=_steps_with(_continue_step(history=True))).root)
+    assert proc.returncode == 0, proc.stdout
+    assert any(line.startswith("note: 1 chain entries before the signer_pair entry") and line.endswith("(sched 1)") for line in lines(proc))
+    # A signed continue as Knight wrote one before B-L6, with neither, fails, and so does one whose statement or
+    # signature is not one: it is counted ahead as a signed entry. Failing before it, the one with neither
+    # failed in the same words as the rest; now its line says it was written before Knight kept the statement.
+    # Failing before it, that line asked for a new signed continue, which mends no bundle of the chain; it
+    # now says what is seen, that the chain's bundles fail from here on, and that a bundle that passes needs a new
+    # engagement.
+    said = f"not held: {A_SIGNED_CONTINUE % last} carries no signature, and every entry of that kind is signed"
+    before = (f"not held: {A_SIGNED_CONTINUE % last} holds no statement and no signature, as a signed continue Knight wrote before it kept the "
+              "statement in the chain does, and every entry of that kind is signed: this chain's bundles fail this check from here on, and a "
+              "new signed continue does not mend that, though it still answers the crash for knightd; for a bundle that passes, start a new "
+              "engagement")
+    for n, data in enumerate(({}, {"statement": "{}"}, {"signature": "ab" * 64}, {"statement": 7, "signature": "ab" * 64},
+                              {"statement": "{}", "signature": ["ab" * 64]}, {"statement": "{}", "signature": None})):
+        proc = run_checker(build(tmp_path / f"none{n}", steps=[*bundlefix.STEPS, ("sched", {**CONTINUE_DATA, **data})]).root)
+        assert proc.returncode == 1, data
+        assert failures(proc) == [before if data == {} else said], data
+        assert any(line.startswith("note: this tool now checks the signatures of 5 chain entries") for line in lines(proc)), data
+    # The pair's document of another kind, or another key's, is no signature of the operator's over its statement.
+    for n, step in enumerate((_continue_step(signer_kind="resume"), ("sched", {**_continue_step()[1], "statement": _continue_step()[1]["statement"] + " "}))):
+        proc = run_checker(build(tmp_path / f"other{n}", steps=[*bundlefix.STEPS, step]).root)
+        assert failures(proc) == [f"not held: {A_SIGNED_CONTINUE % last} carries a signature that is not the operator's key's over its statement"], n
+
+
+def test_a_signed_entry_whose_kind_is_no_word_is_named_as_signed_never_by_its_kind(tmp_path):
+    """The M5 close's final-head mutation run: an entry that carries a statement and a signature,
+    and whose kind is text that is no word or is no text at all, is named "the signed entry" in its line. It is never
+    named by the kind as the chain wrote it, which whoever wrote the chain chose. With `or` for the `and` of the word
+    check, a kind of text that is no word was printed as it is, and a kind that is no text stopped the checker."""
+    last = len(bundlefix.STEPS)
+    wanted = [f"not held: the signed entry at chain entry {last} carries a signature of the ed25519 key alone, and every entry from the chain's "
+              "signer_pair entry on is signed by the signer pair"]
+    for n, kind in enumerate(("Not A Word", "x" * 65, "ok\nnot held: forged", 7, ["resume"])):
+        proc = run_checker(build(tmp_path / f"kind{n}", steps=[*bundlefix.STEPS, (kind, {"statement": "{}", "signature": "ab" * 64})]).root)
+        assert proc.returncode == 1, (kind, proc.stdout)
+        assert failures(proc) == wanted, (kind, failures(proc))
+
+
+def test_a_signed_continue_whose_statement_is_of_another_kind_fails(tmp_path):
+    last = len(bundlefix.STEPS)
+    wanted = [f"not held: {A_SIGNED_CONTINUE % last} carries a statement that is not one an entry of its kind signs"]
+    bends = [*OF_ITS_KIND.values(), {}, {"later": True}, {"continue": "after_pause"}, {"continue": True}, {"continue": ["after_crash"]}]
+    for n, said in enumerate(bends):
+        proc = run_checker(build(tmp_path / f"b{n}", steps=[*bundlefix.STEPS, _continue_step(said)]).root)
+        assert proc.returncode == 1, said
+        assert failures(proc) == wanted, said
+    # And the continue's statement is of no other kind: in a resume or a close it fails as theirs does.
+    for kind in ("resume", "engagement_closed", "finding_rejected"):
+        proc = run_checker(build(tmp_path / kind, steps=_steps_with(bundlefix.signed_step(kind, OF_ITS_SHAPE[SIGNED_CONTINUE]))).root)
+        assert failures(proc) == [NOT_OF_ITS_KIND % kind], kind
+
+
+def test_a_sched_entry_of_any_other_shape_carries_nothing_and_passes_as_before(tmp_path):
+    others = [("sched", {"op": "continue", "client": {"kind": "operator", "pid": 7}, "presence": "terminal"}),
+              ("sched", {"op": "pause", "client": {"kind": "operator", "pid": 7}, "reason": "operator", "nonce": "ab" * 16}),
+              ("sched", {"op": "crash", "taken": 1, "client": {"kind": "knightd", "pid": 7}}),
+              ("sched", {"op": "pause", "presence": "signed", "client": {"kind": "operator", "pid": 7}}),
+              ("sched", {**CONTINUE_DATA, "op": ["continue"]}), ("sched", {**CONTINUE_DATA, "presence": "Signed"})]
+    proc = run_checker(build(tmp_path / "plain", steps=[*bundlefix.STEPS, *others]).root)
+    assert proc.returncode == 0, proc.stdout
+    # A sched entry of another shape that carries the pair's continue document is not held as a signed continue: the
+    # tool knows no document for its kind, as before.
+    step = _continue_step(presence="terminal")
+    proc = run_checker(build(tmp_path / "terminal", steps=[*bundlefix.STEPS, step]).root)
+    assert failures(proc) == [f"not held: the sched entry at chain entry {len(bundlefix.STEPS)} carries a signature document of the signer pair, and this "
+                              "tool does not know which kind of document an entry of that kind is signed as"]
 
 
 # --- What a hostile bundle can make a run cost -------------------------------------------

@@ -345,6 +345,18 @@ def summary(scope: dict[str, Any]) -> dict[str, Any]:
         fields = (*scope_file.LOOP_BUDGETS, scope_file.LOOP_NO_PROGRESS)
         loop_limits = {f: limits[f] for f in fields if f in limits} if isinstance(limits, dict) else {}
         body.update(campaign=scope["campaign"], loop_limits=loop_limits)
+    if "obtain" in scope:
+        # The second tier's consent: the obtain block as written, its consent hash, each secret's
+        # label, endpoint, form, system and objective, and each system. As above, only a scope with the block gains the
+        # key, and a block that is unsound is refused when the scope is signed and verified (scope.obtain_problem).
+        body.update(obtain=scope["obtain"])
+    endpoints = scope.get("ai_endpoints")
+    accepted = [e for e in endpoints if isinstance(e, dict) and e.get("provider_risk_accepted") is True] if isinstance(endpoints, list) else []
+    if accepted:
+        # Each ai_endpoints entry whose provider's risk the client accepted, as written: the gate lets a probe reach
+        # only such an entry (gate.rego endpoints_accepted), so it is consent the owner's record covers. An entry that
+        # accepts nothing is no consent and joins nothing, so a scope that accepts no risk keeps its record.
+        body.update(provider_risk_accepted=accepted)
     body.update(token=auth.get("token"), mode=auth.get("mode"), letter_sha256=auth.get("letter_sha256"))
     return body
 

@@ -242,8 +242,8 @@ def test_a_finding_seen_once_is_dropped(engagement, capsys, monkeypatch):
     # stays a candidate for the verify below. The flip service remembers only paths it answered, so it is unchanged.
     real = run.replay_request
 
-    def evil(call, prof, values, port, reader=None):
-        got = real(call, prof, values, port, reader)
+    def evil(call, prof, values, port, reader=None, *, public_key=None):
+        got = real(call, prof, values, port, reader, public_key=public_key)
         return None if got is None else ({**got[0], "replay.host_header": "evil.test"}, got[1])
 
     with monkeypatch.context() as m:

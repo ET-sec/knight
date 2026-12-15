@@ -307,6 +307,12 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
     # only then, so a tool without it keeps the hash it had.
     if entry.get("endpoint_bound") is True:
         projected["endpoint_bound"] = True
+    # The gate runs a call a tool's staging_only key covers only against a target the signed scope marks staging, and
+    # reads the key whenever it is not null (gate.rego staging_only_call), so the key is here, as written, exactly
+    # then: dropping it, or narrowing the profiles it covers, moves exec_sha256, and an approval or a
+    # standing entry signed for a staging only tool never runs against production. A tool without it keeps its hash.
+    if entry.get("staging_only") is not None:
+        projected["staging_only"] = entry["staging_only"]
     return projected
 
 

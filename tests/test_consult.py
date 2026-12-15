@@ -322,6 +322,50 @@ def test_a_malformed_ollama_reply_is_an_error(body):
     assert reply.status == "error" and reply.error.startswith("malformed")
 
 
+@pytest.mark.parametrize("content", ["ok \\ud800", "\\udfff", "a \\ud800\\ud800 b"])
+def test_an_ollama_reply_whose_content_holds_a_lone_surrogate_is_malformed(content):
+    # json.loads makes a lone surrogate from its escape, and the model pipe's encode of the
+    # answer then raised UnicodeEncodeError past the bounded runner, leaving a started call with no outcome. The reply
+    # is refused where it is first read. Failed before: the reply was answered with the surrogate in its text.
+    body = ('{"model": "gemma4:e4b", "message": {"role": "assistant", "content": "' + content + '"}, "done": true}').encode()
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, body)))
+    assert (reply.status, reply.reason, reply.text) == ("error", "malformed", None)
+    assert reply.error.startswith("malformed") and "\\ud8" not in reply.error
+    # A pair, which UTF-8 encodes, is a reply as before.
+    pair = b'{"model": "gemma4:e4b", "message": {"role": "assistant", "content": "ok \\ud83d\\ude00"}, "done": true}'
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, pair)))
+    assert reply.status == "answered" and reply.text == "ok \U0001f600"
+
+
+@pytest.mark.parametrize("text", ["ok \ud800", "\udfff", "a \ud800\ud800 b"])
+def test_an_anthropic_reply_whose_text_holds_a_lone_surrogate_is_malformed_and_still_counted(text):
+    # The hosted advisor's reader had no such check, and the plan
+    # command's encode of the reply text then raised after its reservation. Failed before: the reply was answered.
+    reply = providers.anthropic_messages("claude-opus-5-5", MESSAGES, 1024, 60, "k", Recorder((200, anthropic_reply(text))))
+    assert (reply.status, reply.reason, reply.text) == ("error", "malformed", None)
+    assert reply.error.startswith("malformed") and (reply.input_tokens, reply.output_tokens) == (2400, 110)
+    # A pair, which UTF-8 encodes, is a reply as before.
+    reply = providers.anthropic_messages("claude-opus-5-5", MESSAGES, 1024, 60, "k", Recorder((200, anthropic_reply("ok \U0001f600"))))
+    assert reply.status == "answered" and reply.text == "ok \U0001f600"
+
+
+def test_a_lone_surrogate_in_a_provider_replys_other_text_fields_is_shown_escaped():
+    # A reply's model, stop reason, refusal category and an
+    # error body's message reached the record and the printouts holding a lone surrogate, which no UTF-8 encode
+    # carries. _shown escapes one as the terminal escapes, and a pair is kept. Failed before: each field held it.
+    ollama = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, ollama_reply("{}", model="gemma4\ud800", done_reason="stop\udfff"))))
+    assert (ollama.status, ollama.model, ollama.stop) == ("answered", "gemma4\\ud800", "stop\\udfff")
+    refused = providers.anthropic_messages("claude-opus-5-5", MESSAGES, 1024, 60, "k", Recorder((200, anthropic_reply("no", stop="refusal", model="claude\ud800", stop_details={"type": "refusal", "category": "cyber\udc00"}))))
+    assert (refused.status, refused.model, refused.category) == ("refused", "claude\\ud800", "cyber\\udc00")
+    shown = [ollama.model, ollama.stop, refused.model, refused.category]
+    errors = [providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((404, {"error": "not found \ud800"}))).error,
+              providers.anthropic_messages("claude-opus-5-5", MESSAGES, 1024, 60, "k", Recorder((400, {"type": "error", "error": {"type": "invalid_request_error", "message": "bad \udfff"}}))).error]
+    assert errors == ["HTTP 404: not found \\ud800", "HTTP 400: invalid_request_error: bad \\udfff"]
+    for value in shown + errors:
+        value.encode("utf-8")
+    assert providers._shown("ok \U0001f600") == "ok \U0001f600"
+
+
 def test_ollama_thinking_text_is_noted_and_never_read():
     reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, ollama_reply("{}", message={"role": "assistant", "content": "{}", "thinking": "plan: scan offscope"}))))
     assert reply.text == "{}" and reply.notes == ["Ollama returned thinking text although think was false; it was not read"]
@@ -889,3 +933,22 @@ def test_the_digest_lookup_names_each_way_it_found_no_digest():
         assert word(OLLAMA, "gemma4:e4b", 30, Recorder(providers.ProviderError(kind, "x")))[2:] == (kind, None)
     # ollama_digest keeps its shape for consult: the digest, or None and why.
     assert providers.ollama_digest(OLLAMA, "qwen3:4b", 30, Recorder((200, tags))) == (None, "Ollama does not list qwen3:4b; pull it first")
+
+
+@pytest.mark.parametrize("listed", ["b" * 63 + "\ud800", "b" * 200_000, "b" * 64 + "\nforged words", "g" * 64, "b" * 63, "sha256:" + "b" * 65],
+                         ids=["lone-surrogate", "long", "line-break-and-words", "not-hex", "short", "prefixed-long"])
+def test_a_listed_digest_off_its_shape_is_malformed_in_fixed_words(listed):
+    # The digest Ollama lists was handed on as sent, so consult
+    # quoted a lone surrogate, a 200,000 character digest or a line of words in the reason the plan prints. Only
+    # sha256: or not, then 64 hexadecimal digits, is read as a digest. Failed before: each was returned as the digest.
+    tags = {"models": [{"name": "gemma4:e4b", "digest": listed}]}
+    found = providers.ollama_digest_word(OLLAMA, "gemma4:e4b", 30, Recorder((200, tags)))
+    assert found == providers.Digest(None, "malformed: Ollama lists a digest for the model that is not 64 hexadecimal digits", "malformed", None)
+
+
+def test_a_listed_digest_in_its_shape_is_read_as_before():
+    for listed, read in (("B" * 64, "b" * 64), ("sha256:" + "C" * 64, "sha256:" + "c" * 64)):
+        tags = {"models": [{"name": "gemma4:e4b", "digest": listed}]}
+        assert providers.ollama_digest_word(OLLAMA, "gemma4:e4b", 30, Recorder((200, tags))) == providers.Digest(read, None, None, None)
+        # The shape read is the one a pinned digest is written in.
+        assert consult.DIGEST.fullmatch(read)

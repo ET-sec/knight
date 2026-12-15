@@ -203,7 +203,9 @@ def test_continue_needs_the_operator_token_and_terminal_presence():
         found = ask(operator("continue", engagement=ENG, presence="terminal"))
         assert codes(found) == [] and found["paused"] is False and found["engagement"] == ENG
         assert not control.paused(ENG) and not daemon.holds.held(ENG)
-        assert scheds()[1] == {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()}, "presence": "terminal"}
+        # No lane was held, so the entry names none.
+        assert scheds()[1] == {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()}, "presence": "terminal",
+                               "lanes": ""}
         # Nothing is left to continue, and nothing more is written.
         assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == ["not_paused"]
         assert len(scheds()) == 2
@@ -642,11 +644,13 @@ def test_a_signed_continue_for_another_engagement_crash_entry_or_epoch_is_refuse
         assert {k: entry[k] for k in ("presence", "signer", "crash_seq")} == {
             "presence": "signed", "signer": "pair", "crash_seq": crash["seq"]}
         assert "signer_name" not in entry and len(entry["signature_sha256"]) == 64
-        # Answered, the crash asks no more: the same statement cannot let a later pause go, and the terminal can.
+        # Answered, the crash asks no more: the same statement cannot let a later pause go, and the terminal can, given
+        # the operator's signed scope and public key to check the answer with.
         assert codes(ask(operator("pause", engagement=ENG))) == []
         wait_for(lambda: daemon.holds.held(ENG) and scheds()[-1]["op"] == "pause")
         assert codes(ask(kf.continue_request(signed, good))) == ["signature_refused"]
-        assert codes(ask(operator("continue", engagement=ENG, presence="terminal"))) == []
+        assert codes(ask(operator("continue", engagement=ENG, presence="terminal", scope=str(signed[0]),
+                                       pub=str(signed[1])))) == []
 
 
 def test_a_signed_continue_takes_the_pairs_continue_document_alone_and_checks_it_before_the_passkey(monkeypatch, tmp_path):
@@ -679,12 +683,15 @@ def test_a_signed_continue_takes_the_pairs_continue_document_alone_and_checks_it
             assert codes(found) == ["signature_refused"], (why, found)
             assert "the signature does not check with the operator's signer pair" in found["refused"][0]["reason"], why
             assert still_held(daemon) and checked == [], why
-        found = ask(kf.continue_request(signed, good))
+        request = kf.continue_request(signed, good)
+        found = ask(request)
         assert codes(found) == [] and found["paused"] is False and len(checked) == 1
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
-        # The sched entry names the signer and the digest of what it signed, never the document.
+        # The sched entry names the signer and the digest of what it signed, and since B-L6 it keeps the statement and
+        # the pair's document exactly as they were checked, so a reader of the chain can check them again.
         assert entry["signer"] == "pair" and len(entry["signature_sha256"]) == 64
-        assert "mldsa65" not in json.dumps(entry) and "signature" not in entry
+        assert entry["statement"] == good.decode("utf-8") and entry["signature"] == request["signature"]
+        assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"} and entry["signature"]["format"] == 2
 
 
 def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continue_after_a_crash(monkeypatch, tmp_path):
@@ -724,6 +731,8 @@ def test_a_scope_whose_signers_leave_out_the_key_file_refuses_a_key_file_continu
         (entry,) = [d for d in scheds() if d["op"] == "continue"]
         assert (entry["presence"], entry["signer"], entry["signer_name"]) == ("signed", "webauthn", "laptop")
         assert entry["crash_seq"] == crashes()[0]["seq"]
+        # The entry keeps the pair's document and never the passkey's assertion (B-L6).
+        assert set(entry["signature"]) == {"format", "ed25519", "mldsa65"} and "passkey" not in entry
 
 
 def test_a_scope_with_no_approver_continues_after_a_crash_on_the_key_file_signature(monkeypatch, tmp_path):
@@ -800,3 +809,291 @@ def test_a_pause_of_an_engagement_whose_closed_marker_is_a_link_to_nowhere_recor
         daemon.poll()
         assert handed == [] and audit.chain_path(ENG).read_bytes() == chain
     assert audit.chain_path(ENG).read_bytes() == chain and marker.is_symlink()
+
+
+# --- A signed continue keeps its statement and signature, and the crash reader checks them -------
+# Each failed before its change: the continue entry held neither, and unanswered_crash took any later sched continue
+# with presence signed and the crash's seq as the answer, checking nothing, and took no key to check with.
+
+
+def crash_chain(folder: Any) -> tuple[dict[str, Any], Any, Any]:
+    """ENG's chain holding a note and then a sched crash entry, and the operator's pair made in `folder`; return the
+    crash entry and the private and public key files."""
+    private, public = folder / "op.key", folder / "op.pub"
+    scope.generate_key(private, public)
+    audit.append(ENG, "note", {"text": "before the crash"})
+    crash = audit.append(ENG, "sched", {"op": "crash", "taken": 1, "client": {"kind": "knightd", "pid": 1}})
+    return crash, private, public
+
+
+def continue_entry(crash: dict[str, Any], statement: bytes, signature: Any, **more: Any) -> dict[str, Any]:
+    """The entry a signed continue of `crash` is, as proceed writes it, standing just after the crash."""
+    data = {"op": "continue", "client": {"kind": "operator", "pid": 1}, "presence": "signed", "signer": "pair",
+            "crash_seq": crash["seq"], "signature_sha256": "ab" * 32, "statement": statement.decode("utf-8"),
+            "signature": signature, **more}
+    return {**crash, "seq": crash["seq"] + 1, "prev": crash["hash"], "hash": "cd" * 32, "data": data}
+
+
+def test_the_crash_reader_counts_a_continue_only_when_its_statement_verifies_with_the_operators_pair_and_names_the_crash(
+        tmp_path):
+    crash, private, public = crash_chain(tmp_path)
+    before = audit.entries(ENG)
+    named, now = {"seq": crash["seq"], "hash": crash["hash"]}, kf.now_stamp()
+    good = control.continue_statement(ENG, "operator-1", named, 2, now)
+    other = tmp_path / "other"
+    other.mkdir()
+    scope.generate_key(other / "op.key", other / "op.pub")
+
+    def answers(entry: dict[str, Any], key: Any = public) -> bool:
+        return control.unanswered_crash([*before, entry], key) is None
+
+    right = continue_entry(crash, good, pairfix.pair_signed("continue", good, private))
+    assert control.unanswered_crash(before, public) == named
+    assert answers(right)
+    # With no key, a key file that cannot be read, or another pair's, nothing answers the crash.
+    assert not answers(right, None)
+    assert not answers(right, tmp_path / "missing.pub")
+    assert not answers(right, other / "op.pub")
+    # An entry as written before B-L6, with neither the statement nor the signature, answers nothing.
+    assert not answers({**right, "data": {k: v for k, v in right["data"].items() if k not in ("statement", "signature")}})
+    # A statement the operator really signed that names another crash, another engagement or another purpose, or that
+    # is no statement at all, answers nothing.
+    body = json.loads(good)
+    wrong = {
+        "an older crash entry": control.continue_statement(ENG, "operator-1", {**named, "seq": crash["seq"] - 1}, 2, now),
+        "another hash": control.continue_statement(ENG, "operator-1", {**named, "hash": "0" * 64}, 2, now),
+        "the seq as text": control.continue_statement(ENG, "operator-1", {**named, "seq": str(crash["seq"])}, 2, now),
+        "a crash entry with a key too many": control.continue_statement(ENG, "operator-1", {**named, "also": 1}, 2, now),
+        "another engagement": control.continue_statement("lab-002", "operator-1", named, 2, now),
+        "another purpose": json.dumps({**body, "continue": "after_pause"}, sort_keys=True, separators=(",", ":")).encode(),
+        "no purpose": json.dumps({k: v for k, v in body.items() if k != "continue"}, sort_keys=True,
+                                 separators=(",", ":")).encode(),
+        "a list": b"[]",
+        "no JSON": b"continue",
+    }
+    for why, statement in wrong.items():
+        assert not answers(continue_entry(crash, statement, pairfix.pair_signed("continue", statement, private))), why
+    # A signature of another kind, over other bytes, of another pair, with a half stripped, or none, answers nothing.
+    signatures = {
+        "signed as a resume": pairfix.pair_signed("resume", good, private),
+        "over other bytes": pairfix.pair_signed("continue", good.replace(b"operator-1", b"operator-2"), private),
+        "of another pair": pairfix.pair_signed("continue", good, other / "op.key"),
+        "the ML-DSA half stripped": pairfix.stripped("continue", good, private),
+        "the Ed25519 half in hexadecimal": pairfix.ed25519_hex(good, private),
+        "none": None,
+    }
+    for why, signature in signatures.items():
+        assert not answers(continue_entry(crash, good, signature)), why
+    # The entry itself must be the signed continue of that crash.
+    for why, more in {"presence terminal": {"presence": "terminal"}, "another crash_seq": {"crash_seq": crash["seq"] - 1},
+                      "a pause": {"op": "pause"}}.items():
+        assert not answers(continue_entry(crash, good, pairfix.pair_signed("continue", good, private), **more)), why
+    # A crash written after the answer is a new crash: the answer names the old one.
+    later = {**crash, "seq": crash["seq"] + 2, "prev": "cd" * 32, "hash": "ef" * 32}
+    assert control.unanswered_crash([*before, right, later], public) == {"seq": later["seq"], "hash": later["hash"]}
+
+
+def test_a_continue_entry_that_holds_no_statement_answers_no_crash(monkeypatch, tmp_path):
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    with kf.running() as daemon:
+        (crash,) = crashes()
+
+        def refused_words() -> str:
+            found = ask(operator("continue", engagement=ENG, presence="terminal", scope=str(signed[0]),
+                                 pub=str(signed[1])))
+            assert codes(found) == ["passkey_required"], found
+            assert found["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]}
+            assert control.paused(ENG) and daemon.holds.held(ENG)
+            return str(found["refused"][0]["reason"])
+
+        # Failing before it, the refusal said nothing of an older signed continue. Now it names the one
+        # that names this crash, and only that one.
+        older = "was written before Knight kept a signed continue's statement in the chain"
+        assert older not in refused_words()
+        old_shape = {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()}, "presence": "signed",
+                     "signer": "pair", "signature_sha256": "ab" * 32}
+        audit.append(ENG, "sched", {**old_shape, "crash_seq": crash["seq"] - 1})
+        assert older not in refused_words()
+        # A continue entry as knightd wrote one before B-L6, or as anyone who can append to the chain can write one: it
+        # names the crash and says signed, and holds nothing to check.
+        entry = audit.append(ENG, "sched", {**old_shape, "crash_seq": crash["seq"]})
+        assert (f"the signed continue at audit chain entry {entry['seq']} {older}, so it answers nothing, and a new "
+                "signed continue is needed") in refused_words()
+        # The signed continue answers it, and the chain holds what it signed.
+        assert codes(kf.signed_continue(signed)) == []
+        assert not control.paused(ENG) and not daemon.holds.held(ENG)
+        entry = [e for e in audit.entries(ENG) if e["kind"] == "sched" and e["data"]["op"] == "continue"][-1]
+        assert json.loads(entry["data"]["statement"])["crash_entry"] == {"seq": crash["seq"], "hash": crash["hash"]}
+        assert audit.statement_signed("continue", entry, scope.public_pair(signed[1]), 0)
+
+
+def test_after_an_answered_crash_the_terminal_continues_with_the_operators_pub_and_without_it_is_asked_to_sign(
+        monkeypatch, tmp_path):
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    with kf.running() as daemon:
+        assert codes(kf.signed_continue(signed)) == []
+        assert codes(ask(operator("pause", engagement=ENG))) == []
+        wait_for(lambda: daemon.holds.held(ENG) and scheds()[-1]["op"] == "pause")
+        # Without the operator's public key no answer can be checked, so the crash still asks, and the words say how.
+        for why, more in {"no pub": {}, "a relative pub": {"pub": "op.pub"}, "a pub that is no text": {"pub": 7}}.items():
+            found = ask(operator("continue", engagement=ENG, presence="terminal", **more))
+            assert codes(found) == ["passkey_required"], why
+            reason = found["refused"][0]["reason"]
+            assert f"knight continue {ENG} with --scope, --pub and --key" in reason, why
+            assert "names the operator's signed scope and public key with --scope and --pub" in reason, why
+            assert daemon.holds.held(ENG) and control.paused(ENG), why
+        # A signed continue carries the scope and pub, finds the crash answered, and is told to continue at the terminal
+        # with both.
+        found = kf.signed_continue(signed)
+        assert codes(found) == ["signature_refused"]
+        assert f"continue it at the terminal with knight continue {ENG} --scope" in found["refused"][0]["reason"]
+        assert daemon.holds.held(ENG) and control.paused(ENG)
+        found = ask(operator("continue", engagement=ENG, presence="terminal", scope=str(signed[0]), pub=str(signed[1])))
+        assert codes(found) == [] and found["paused"] is False
+        assert scheds()[-1]["op"] == "continue" and scheds()[-1]["presence"] == "terminal"
+
+
+# --- The pair that answers a crash is the one the signed scope verifies with --------
+# Failing before it: proceed took the request's pub alone as the operator's pair, so on a chain with no signer_pair
+# entry a continue entry signed by any pair, asked for at the terminal with that pair's public file, answered the crash.
+
+
+def test_a_continue_signed_by_another_pair_answers_no_crash_on_a_chain_with_no_signer_pair_entry(monkeypatch, tmp_path):
+    nothing_runs(monkeypatch)
+    signed = kf.signed_scope(tmp_path)
+    kf.died_holding(signed)
+    other = tmp_path / "other"
+    other.mkdir()
+    scope.generate_key(other / "op.key", other / "op.pub")
+    with kf.running() as daemon:
+        (crash,) = crashes()
+        assert not [e for e in audit.entries(ENG) if e["kind"] == audit.SIGNER_PAIR]
+        named = {"seq": crash["seq"], "hash": crash["hash"]}
+        who = scope.verify(signed[0], signed[1], read_only=True)["operator"]
+        statement = control.continue_statement(ENG, who, named, daemon.epoch, kf.now_stamp())
+
+        def planted(private: Any) -> None:
+            # A continue entry of the signed shape, as anyone who can append to the chain can write one.
+            audit.append(ENG, "sched", {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()},
+                                        "presence": "signed", "signer": "pair", "crash_seq": crash["seq"],
+                                        "signature_sha256": "ab" * 32, "statement": statement.decode("utf-8"),
+                                        "signature": pairfix.pair_signed("continue", statement, private)})
+
+        def still_asks(more: dict[str, Any], why: str) -> None:
+            found = ask(operator("continue", engagement=ENG, presence="terminal", **more))
+            assert codes(found) == ["passkey_required"], (why, found)
+            assert found["crash_entry"] == named, why
+            assert daemon.holds.held(ENG) and control.paused(ENG), why
+
+        planted(other / "op.key")
+        foreign = str(other / "op.pub")
+        for why, more in {
+            "the other pair's pub and no scope": {"pub": foreign},
+            "the other pair's pub and a scope that does not verify with it": {"scope": str(signed[0]), "pub": foreign},
+            "the operator's scope and pub, the entry signed by another pair": {"scope": str(signed[0]),
+                                                                               "pub": str(signed[1])},
+        }.items():
+            still_asks(more, why)
+        # The same entry signed by the operator's pair answers the crash only once the signed scope verifies with the
+        # pub and names this engagement.
+        planted(signed[1].with_name("op.key"))
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        another = elsewhere / "lab.yaml"
+        another.write_text(signed[0].read_text(encoding="utf-8").replace("engagement: lab-001", "engagement: lab-002"),
+                           encoding="utf-8")
+        scope.sign(another, signed[1].with_name("op.key"))
+        assert scope.verify(another, signed[1], read_only=True)["engagement"] == "lab-002"
+        for why, more in {
+            "a scope for another engagement": {"scope": str(another), "pub": str(signed[1])},
+            "the operator's pub and no scope": {"pub": str(signed[1])},
+            "a relative scope": {"scope": "lab.yaml", "pub": str(signed[1])},
+            "a scope that is no text": {"scope": 7, "pub": str(signed[1])},
+            "a scope that is not there": {"scope": str(tmp_path / "missing.yaml"), "pub": str(signed[1])},
+        }.items():
+            still_asks(more, why)
+        found = ask(operator("continue", engagement=ENG, presence="terminal", scope=str(signed[0]), pub=str(signed[1])))
+        assert codes(found) == [] and found["paused"] is False
+        assert scheds()[-1]["op"] == "continue" and scheds()[-1]["presence"] == "terminal"
+
+
+# --- A pause whose chain entry could not be written is tried again -------------------
+# Failing before it: record_pause took the nonce into _handled before the write and never took it out, so a commit
+# service that failed once was never asked again, and the chain could later hold a continue with no pause before it.
+
+
+def test_a_pause_whose_entry_could_not_be_written_is_written_at_the_next_poll(monkeypatch, capsys):
+    with kf.running() as daemon:
+        real = daemon.commit.record
+        asked: list[dict[str, Any]] = []
+
+        def busy_once(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
+            asked.append(data)
+            if len(asked) == 1:
+                raise commitsvc.CommitError("the drill's commit service is busy")
+            return real(engagement, data)
+
+        monkeypatch.setattr(daemon.commit, "record", busy_once)
+        doc = control.write_pause(ENG, "operator", "operator", 4242)
+        daemon.poll()
+        assert len(asked) == 1 and scheds() == [] and daemon.holds.held(ENG)
+        assert "the drill's commit service is busy" in capsys.readouterr().err
+        daemon.poll()
+        assert len(asked) == 2
+        assert scheds() == [{"op": "pause", "client": {"kind": "operator", "pid": 4242}, "reason": "operator",
+                             "nonce": doc["nonce"]}]
+        # Written once, the pause is not asked for again.
+        daemon.poll()
+        assert len(asked) == 2 and len(scheds()) == 1
+
+
+# --- The chain's rebuild of held lanes opens only the lanes a continue names ----------
+# Failing before it: chain_lanes cleared every held lane at any operator continue and never read the entry's `lanes`,
+# which proceed writes, so a continue that named lane osint alone reopened lane web in the rebuild too.
+
+
+def test_the_chain_reopens_only_the_lanes_an_operator_continue_names():
+    def entry(seq: int, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        return {"seq": seq, "kind": kind, "data": data}
+
+    decoy = entry(1, "call", {"lane": "web", "target": "decoy.lab.test", "decoy": True, "status": "halted"})
+    after = {"op": "continue", "client": {"kind": "operator", "pid": 1}, "presence": "terminal"}
+    assert control.chain_lanes([decoy]).keys() == {"web"}
+    for lanes, held in (("osint", {"web"}), ("osint,scout", {"web"}), ("web", set()), ("osint,web", set())):
+        found = control.chain_lanes([decoy, entry(2, commitsvc.SCHED, {**after, "lanes": lanes})])
+        assert found.keys() == held, lanes
+    # A `lanes` field that names no lane, or is not text, reopens nothing: the hold fails closed.
+    for lanes in ("", ["web"], 7, None):
+        assert control.chain_lanes([decoy, entry(2, commitsvc.SCHED, {**after, "lanes": lanes})]).keys() == {"web"}, lanes
+    # A continue with no `lanes` field, as one written before every continue named its lanes, still reopens every lane
+    # the chain holds.
+    assert control.chain_lanes([decoy, entry(2, commitsvc.SCHED, after)]) == {}
+    # A lane stopped again after a continue that reopened it is held again.
+    again = entry(3, "lane_stopped", {"lane": "web", "target": "decoy.lab.test"})
+    assert control.chain_lanes([decoy, entry(2, commitsvc.SCHED, {**after, "lanes": "web"}), again]).keys() == {"web"}
+
+
+# --- Every operator continue names the lanes it reopens, none when it reopens none ---------
+# Failing before it: proceed wrote `lanes` only when this knightd held a lane in memory, so a continue that came while a
+# decoy outcome was in the chain and its hold had not landed wrote no `lanes`, and the rebuild read that as a continue
+# that reopened every lane.
+
+
+def test_a_continue_that_reopens_no_lane_in_memory_leaves_the_chains_decoy_lane_held():
+    with kf.running() as daemon:
+        paused_by_operator()
+        # This knightd has read the engagement's lanes already, so it reads the chain for them no more.
+        daemon.control.lanes.ensure(ENG)
+        assert daemon.control.lanes.lanes(ENG) == {}
+        # The decoy call's outcome is written; its hold has reached neither memory nor the lane flag.
+        audit.append(ENG, "call", {"lane": "web", "target": "decoy.lab.test", "decoy": True, "status": "halted"})
+        assert control.chain_lanes(audit.entries(ENG)).keys() == {"web"}
+        found = ask(operator("continue", engagement=ENG, presence="terminal"))
+        assert codes(found) == [] and found["paused"] is False and "lanes" not in found
+        assert control.chain_lanes(audit.entries(ENG)).keys() == {"web"}
+        assert scheds()[-1] == {"op": "continue", "client": {"kind": "operator", "pid": os.getpid()},
+                                "presence": "terminal", "lanes": ""}

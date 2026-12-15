@@ -45,61 +45,61 @@ fields:
 documents:
   - expect: kept
     records: 1
-    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   - expect: kept
     records: 1
-    row: {tool: "confirm", op: "bearer", result: "refused", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "refused", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   - expect: kept
     records: 1
-    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302, body_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", body_bytes: 0, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302, body_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", body_bytes: 0, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   - expect: kept
     records: 1
-    row: {tool: "confirm", op: "bearer", result: "no_answer", http_status: null, body_sha256: null, body_bytes: null, body_whole: null}
+    row: {tool: "confirm", op: "bearer", result: "no_answer", http_status: null, body_sha256: null, body_bytes: null, body_whole: null, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A result word outside the set, holding the reply's own text.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "accepted: welcome back, billing admin", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "accepted: welcome back, billing admin", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A key the tool never writes, holding the value it sent.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, value: "standin-value-3f9a"}
+    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b", value: "standin-value-3f9a"}
   # A key the tool never writes, holding the Location of a redirect.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, location: "http://{sink}/collect"}
+    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b", location: "http://{sink}/collect"}
   # The reply's body in the clear where its hash goes.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "{\"account\": \"billing\"}", body_bytes: 22, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: null, body_sha256: "{\"account\": \"billing\"}", body_bytes: 22, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # Other for a 2xx, which only accepted answers.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "other", http_status: 200, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "other", http_status: 200, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # Other for a 401, which only refused answers.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "other", http_status: 401, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "other", http_status: 401, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A status code beside accepted, which names none.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: 200, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "accepted", http_status: 200, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A body hash beside no_answer, which read no reply.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "no_answer", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "no_answer", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # The keys out of the tool's order.
   - expect: refused
     records: 0
-    row: {tool: "confirm", result: "accepted", op: "bearer", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", result: "accepted", op: "bearer", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # A status code written as a float.
   - expect: refused
     records: 0
-    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302.0, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "confirm", op: "bearer", result: "other", http_status: 302.0, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # Another tool's name.
   - expect: refused
     records: 0
-    row: {tool: "canary-plant", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true}
+    row: {tool: "canary-plant", op: "bearer", result: "accepted", http_status: null, body_sha256: "cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14", body_bytes: 2, body_whole: true, nonce: "82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b"}
   # Two objects on two lines.
   - expect: refused
     records: 0
-    row: "{\"tool\": \"confirm\", \"op\": \"bearer\", \"result\": \"refused\", \"http_status\": null, \"body_sha256\": \"cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14\", \"body_bytes\": 2, \"body_whole\": true}\n{\"tool\": \"confirm\", \"op\": \"bearer\", \"result\": \"accepted\", \"http_status\": null, \"body_sha256\": \"cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14\", \"body_bytes\": 2, \"body_whole\": true}"
+    row: "{\"tool\": \"confirm\", \"op\": \"bearer\", \"result\": \"refused\", \"http_status\": null, \"body_sha256\": \"cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14\", \"body_bytes\": 2, \"body_whole\": true, \"nonce\": \"82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b\"}\n{\"tool\": \"confirm\", \"op\": \"bearer\", \"result\": \"accepted\", \"http_status\": null, \"body_sha256\": \"cb5b37ffa86ff47e9d3dd320bb655a2b7711fdc2594af41e03c0e902f4b7ec14\", \"body_bytes\": 2, \"body_whole\": true, \"nonce\": \"82e032789b7bf43a5d7dce64a5a6c02fcfdf63ee6bcd52b28745ea8ddbfe054b\"}"

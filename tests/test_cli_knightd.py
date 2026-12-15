@@ -527,6 +527,55 @@ def test_continue_after_a_crash_signs_the_crash_entry_and_epoch_knightd_named(tm
         assert sorted(r.call_id for r in daemon.commit.rows(ENG)) == sorted(ids)
 
 
+def test_continue_after_an_answered_crash_sends_the_pub_and_without_it_is_asked_to_sign(signed, monkeypatch, capsys):
+    # Failing before it: the continue at the terminal carried no pub, and knightd took the crash as
+    # answered by any signed continue entry naming it, checking nothing, so the terminal alone let it go. Failing
+    # before it, the terminal request carried the pub without the scope, and knightd took the pub alone.
+    crash_restart(monkeypatch, signed)
+    at_the_terminal(monkeypatch)
+    no_authenticator(monkeypatch)
+    sent: list[dict[str, Any]] = []
+    ask = intake.Client.ask
+
+    def recorded(self: intake.Client, name: str, request: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if request.get("verb") == "continue":
+            sent.append(dict(request))
+        return ask(self, name, request, *args, **kwargs)
+
+    monkeypatch.setattr(intake.Client, "ask", recorded)
+    pub, held = os.path.abspath(signed[1]), os.path.abspath(signed[0])
+
+    def pair_named() -> list[tuple[str, str | None, str | None]]:
+        return [(r["presence"], r.get("scope"), r.get("pub")) for r in sent]
+
+    with kf.running() as daemon:
+        assert cli.main(["continue", ENG, *signing_flags(signed)]) == 0
+        assert pair_named() == [("terminal", held, pub), ("signed", held, pub)]
+        assert cli.main(["pause", ENG]) == 0
+        wait_for(lambda: daemon.holds.held(ENG))
+        # Without --scope and --pub knightd cannot check the answer, so the crash asks again, and the words say how.
+        capsys.readouterr()
+        sent.clear()
+        assert cli.main(["continue", ENG]) == 2
+        err = capsys.readouterr().err
+        assert "passkey_required" in err
+        assert "names the operator's signed scope and public key with --scope and --pub" in err
+        assert f"knight continue {ENG} --scope SCOPE --pub PUB --key KEY" in err
+        assert pair_named() == [("terminal", None, None)]
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        # With --pub alone the pair is held to no signed scope, so nothing answers the crash.
+        sent.clear()
+        assert cli.main(["continue", ENG, "--pub", str(signed[1])]) == 2
+        assert "passkey_required" in capsys.readouterr().err
+        assert control.paused(ENG) and daemon.holds.held(ENG)
+        # With --scope and --pub the answered crash is checked and the terminal continues.
+        sent.clear()
+        assert cli.main(["continue", ENG, "--scope", str(signed[0]), "--pub", str(signed[1])]) == 0
+        assert pair_named() == [("terminal", held, pub)]
+        assert not control.paused(ENG) and not daemon.holds.held(ENG)
+        assert [e["data"]["presence"] for e in sched_ops("continue")] == ["signed", "terminal"]
+
+
 def test_continue_no_passkey_is_refused_when_the_scope_takes_no_key_file_alone(tmp_path, monkeypatch, capsys):
     from softauth import SoftAuthenticator
 

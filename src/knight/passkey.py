@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import fcntl
 import hashlib
 import itertools
 import json
@@ -785,7 +786,8 @@ def record_policy(engagement: str, current: Settings, force: bool = False) -> No
     `passkey_policy_changed`, so a relaxed setting leaves a trace in any
     engagement that has used passkeys, even after its approvers are gone.
     """
-    # Imported here: audit imports approval, which imports this module.
+    # Imported here, as in every function of this module that reads or writes the chain: a module that imports this one
+    # loads no audit module until it calls one of them (test_campaign_ledger and test_campaign_supervisor hold that).
     from knight import audit
 
     needed = policy_record(engagement, current, force)
@@ -807,7 +809,7 @@ def policy_record(engagement: str, current: Settings, force: bool = False) -> tu
     digest = digest_json(summary)
     # An unterminated last line is set aside for this read: it was never an entry, and a scope verify on a torn chain
     # must reach `knight audit repair`. A record this needs still meets append's refusal of the torn tail.
-    entries = audit.verified_entries(audit.whole_lines(text)[0]) if text else []
+    entries = audit.verified_entries(audit.whole_lines(text)[0], engagement) if text else []
     last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
     if last is not None and last["data"].get("sha256") == digest:
         return None
@@ -968,7 +970,7 @@ def fresh_noted(engagement: str) -> bool:
 
     text = audit.read_text(engagement)
     # An unterminated last line is set aside, as in record_policy.
-    return text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(audit.whole_lines(text)[0]))
+    return text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(audit.whole_lines(text)[0], engagement))
 
 
 def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str = "") -> None:
@@ -1169,35 +1171,58 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     }
 
 
+# How long note_counter waits for another writer's lock on the counter folder before it raises audit.LockTimeout. A
+# run's commit stores the counter inside the audit chain's lock, so an unbounded wait here would hold every commit with
+# it; 5 seconds, as long as any read and replace of the counter file takes, many times over.
+COUNTER_LOCK_SECONDS = 5
+
+# What note_counter says, in place of a counter warning, when the counter file is there and cannot be read as counters.
+COUNTER_UNREADABLE = "the passkey counter file could not be read, so this signature's counter was not compared or stored"
+
+
 def note_counter(signer: dict[str, Any]) -> str | None:
     """Record a credential's signature counter; say so when it did not go up.
 
     Only a warning, never a refusal: synced passkeys always report zero, and
     a counter that goes backwards on a security key may mean a cloned key or
     a reset one, which a person should look at.
+
+    Only a missing file reads as no counters. A file that is there and cannot
+    be read as counters is left as it is, and the warning is COUNTER_UNREADABLE,
+    so one credential's counter never replaces the others'.
     """
     if signer.get("kind") != WEBAUTHN:
         return None
+    from knight import audit
+
     path = home() / "passkey-counters.json"
-    try:
-        seen = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        seen = {}
-    if not isinstance(seen, dict):
-        seen = {}
-    cred, counter = signer["credential_id"], signer["counter"]
-    last = seen.get(cred)
-    warning = None
-    if counter == 0 and (last in (None, 0)):
-        return None
-    if isinstance(last, int) and counter <= last:
-        warning = f"passkey {signer.get('name')!r} counter {counter} did not increase from {last}; check the authenticator was not cloned or reset"
-    seen[cred] = max(counter, last) if isinstance(last, int) else counter
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.unlink(missing_ok=True)
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(seen, fh, sort_keys=True)
-    os.replace(tmp, path)
+    # Two writers, a knight command and knightd's continue say, each read the counters, then replace the file. One lock
+    # on the file's folder holds each read to its own replace, so the second reads what the first wrote and keeps both;
+    # paths.replace_private gives each writer a temporary name of its own, so neither removes the other's or replaces
+    # the name with a file another emptied. The lock is the folder's, so no file is added. The
+    # wait is bounded, as the chain's lock is: a writer that holds the lock past COUNTER_LOCK_SECONDS makes this raise
+    # audit.LockTimeout before anything is read or written, and each caller refuses its signed write.
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        audit.wait_lock(folder, fcntl.LOCK_EX, COUNTER_LOCK_SECONDS, "the passkey counter file")
+        try:
+            seen = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            seen = {}
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return COUNTER_UNREADABLE
+        if not isinstance(seen, dict):
+            return COUNTER_UNREADABLE
+        cred, counter = signer["credential_id"], signer["counter"]
+        last = seen.get(cred)
+        warning = None
+        if counter == 0 and (last in (None, 0)):
+            return None
+        if isinstance(last, int) and counter <= last:
+            warning = f"passkey {signer.get('name')!r} counter {counter} did not increase from {last}; check the authenticator was not cloned or reset"
+        seen[cred] = max(counter, last) if isinstance(last, int) else counter
+        paths.replace_private(path, json.dumps(seen, sort_keys=True).encode("utf-8"))
+    finally:
+        os.close(folder)
     return warning

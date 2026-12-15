@@ -96,8 +96,8 @@ target slots stay as the backstop behind the scheduler's. It hands the dispatche
   taken up later included, refuses each call of that lane it takes, a call handed out or leased before the stop
   included, for the lane and never runs it, as the dispatcher refuses the lane's calls in the batch that stopped it;
   the engagement's other lanes run on. Batches ending release nothing. `_setup` reads the lanes held before this
-  knightd started, from the lane flag and from each `lane_stopped` entry with no operator continue after it, before
-  any call of the engagement runs. A call of another batch reads the hold at each stop check run.py and container.py
+  knightd started, from the lane flag and from each `lane_stopped` entry, held until an operator continue names its
+  lane (control.chain_lanes), before any call of the engagement runs. A call of another batch reads the hold at each stop check run.py and container.py
   make, the last once its guard is up and its commit written, as a call of the stopping batch reads the stop, so
   one that passed that check before the stop has the window a call of one batch has: its tool may start after the
   sweep, inside a guard the sweep killed (LIMITATIONS.md).

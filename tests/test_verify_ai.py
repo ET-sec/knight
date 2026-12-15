@@ -592,6 +592,9 @@ def test_a_session_that_is_not_one_run_of_the_attack_cannot_say():
         "two records with no branch": no_branch,
         "a record of another attack beside the run": [*good, dict(good[1], record="crescendo")],
         "past the parser's ceiling": [good[0], *[dict(good[1], conversation_sha256=f"{n:064x}") for n in range(parse.PYRIT_CONVERSATIONS)]],
+        # The parser refuses a conversation that appears twice in one export, so records that
+        # repeat a conversation hash are no one run's. Failed before: pyrit_run compared no hash.
+        "a conversation hash repeated": [good[0], dict(good[1], conversation_sha256=good[0]["conversation_sha256"])],
     }
     for case, session in odd.items():
         verdict = ai.judge_pyrit(finding, ENDPOINT, PLANT, [*([good] * 9), session])

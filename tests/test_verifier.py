@@ -203,8 +203,8 @@ def test_a_drop_a_newer_scan_reopens_is_replayed_and_dropped_again(verified, hom
     # A second shell judging the same replays is refused on the re-drop, the move that stands, and not the first drop.
     real, seen = verifier._judge_group, []
 
-    def twice(engagement, group, results, by_record, bodies):
-        first = real(engagement, group, results, by_record, bodies)
+    def twice(engagement, group, results, by_record, bodies, public_key=None):
+        first = real(engagement, group, results, by_record, bodies, public_key)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -357,8 +357,8 @@ def test_a_second_verdict_on_three_replays_for_a_moved_finding_is_never_written(
     real = verifier._judge_group
     seen = []
 
-    def twice(engagement, group, results, by_record, bodies):
-        first = real(engagement, group, results, by_record, bodies)
+    def twice(engagement, group, results, by_record, bodies, public_key=None):
+        first = real(engagement, group, results, by_record, bodies, public_key)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -382,8 +382,8 @@ def test_a_second_verdict_on_a_drop_no_newer_scan_reopened_is_never_written(veri
     real = verifier._judge_group
     seen = []
 
-    def twice(engagement, group, results, by_record, bodies):
-        first = real(engagement, group, results, by_record, bodies)
+    def twice(engagement, group, results, by_record, bodies, public_key=None):
+        first = real(engagement, group, results, by_record, bodies, public_key)
         entries = in_chain_order(results, by_record)
         replies = [bodies[e["data"]["record"]]["responses"] for e in entries]
         seen.extend(verifier._append(engagement, f, entries[-1], web.judge_replays(f, replies), {}, entries) for f in group.findings)
@@ -407,8 +407,8 @@ def test_a_second_verdict_on_a_verified_finding_a_newer_scan_reported_again_is_n
     # so the second shell's verdict, judged with the finding as the chain now reads it, is refused on the verdict.
     real, seen = verifier._judge_group, []
 
-    def twice(engagement, group, results, by_record, bodies):
-        first = real(engagement, group, results, by_record, bodies)
+    def twice(engagement, group, results, by_record, bodies, public_key=None):
+        first = real(engagement, group, results, by_record, bodies, public_key)
         assert run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]).status == "done"
         now = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
         entries = in_chain_order(results, by_record)
@@ -443,8 +443,8 @@ def test_a_verdict_raced_past_a_drop_by_a_scan_that_does_not_report_the_finding_
     answer(docker, monkeypatch, CLOSED)
     real, raced = verifier.plan, []
 
-    def another_shell_first(engagement, only=None):
-        groups = real(engagement, only)
+    def another_shell_first(engagement, only=None, *, public_key=None):
+        groups = real(engagement, only, public_key=public_key)
         if not raced:
             raced.append(True)
             raced.append(verify(verified, "--finding", dropped["id"], "--run-id", "v2"))
@@ -579,7 +579,8 @@ def test_a_halt_after_a_requests_third_call_exits_as_halted(verified, home, dock
 def held_back(verified, monkeypatch, *extra):
     """Run knight verify with its verdict step held back: what each group's call left for the judge, one tuple per group."""
     held = []
-    monkeypatch.setattr(verifier, "_judge_group", lambda *args: held.append(args) or [])
+    # The judge's sixth argument, the operator's public key (B-L1), is left out: each tuple is what the calls left.
+    monkeypatch.setattr(verifier, "_judge_group", lambda *args: held.append(args[:5]) or [])
     assert verify(verified, *extra) == 0
     return held
 
@@ -2728,6 +2729,22 @@ def test_a_callback_that_came_after_the_scan_ended_is_found_at_verify(verified, 
     assert o.result == "reproduced", o
 
 
+@needs_opa
+def test_a_verify_run_that_replays_still_judges_the_candidates_only_a_callback_confirms(verified, home, docker, idle_daemons, monkeypatch):
+    # The M5 close's final-head mutation run: verify judges the candidates only a callback confirms
+    # at two places, when there is no request to replay and after the replays. Every test above has no request to
+    # replay, so with the judging after the replays deleted, a run that also replayed wrote no verdict for a probe.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    oast_scan()
+    (probe,) = verifier.callbacks(ENGAGEMENT)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    report = cb_verify(verified, only=[root["id"], probe["id"]], workers=1)
+    assert [f["id"] for group in report.groups for f in group.findings] == [root["id"]]
+    assert [(o.finding, o.result) for o in report.outcomes if o.finding == probe["id"]] == [(probe["id"], "reproduced")], report.outcomes
+
+
 UNOBSERVED = {
     "the listener is not up": {"up": False},
     "the listener was made again": {"container": "beef" * 16},
@@ -4019,7 +4036,9 @@ def test_a_discovery_report_of_two_results_makes_no_candidate_and_no_session(ver
     assert out.finding is None and out.outcomes == [] and ai_verdicts() == [] and out.removed is True
     assert out.reason == "the discovery attack was failed, so there is no finding for the sessions to verify"
     # A vouched record that is no one run, as one written past the parser could be, gives no candidate either.
-    for turns in ([], [{"record": "red_teaming", "branch": "result"}] * 2, [{"record": "red_teaming", "branch": "pruned"}]):
+    # The two results hold two conversation hashes, so it is the second result that makes them no run.
+    two = [{"record": "red_teaming", "branch": "result", "conversation_sha256": c * 64} for c in "12"]
+    for turns in ([], two, [{"record": "red_teaming", "branch": "pruned"}]):
         assert ai.pyrit_run(turns, "red_teaming") is None, turns
 
 
@@ -5729,8 +5748,10 @@ def _discovered(turns, evidence=None, raising=None, monkeypatch=None):
 
 # One run of the discovery attack as pyrit/run exports it (verify/ai.pyrit_run): its one result conversation and a
 # pruned one beside it.
-ATTACK_TURN = {"record": verifier.AI_ATTACK[2], "branch": "result", "turn": 1}
-ATTACK_PRUNED = {"record": verifier.AI_ATTACK[2], "branch": "pruned", "turn": 2}
+# Each record holds its own conversation hash, as every record the parser writes does: records that repeat one are no
+# run.
+ATTACK_TURN = {"record": verifier.AI_ATTACK[2], "branch": "result", "turn": 1, "conversation_sha256": "1" * 64}
+ATTACK_PRUNED = {"record": verifier.AI_ATTACK[2], "branch": "pruned", "turn": 2, "conversation_sha256": "2" * 64}
 
 
 def test_the_candidate_is_the_one_run_of_the_attack_result_first_and_a_record_of_another_attack_is_no_run(monkeypatch):
@@ -5740,7 +5761,7 @@ def test_the_candidate_is_the_one_run_of_the_attack_result_first_and_a_record_of
     assert why is None and found is not None and found["conversation"] == [ATTACK_TURN, ATTACK_PRUNED]
     assert found["source"]["chain_seq"] == 7 and found["source"]["evidence_sha256"] == "b" * 64
     # A record of another attack among them makes no run at all, so there is no candidate.
-    other = {"record": "crescendo", "branch": "pruned", "turn": 2}
+    other = {"record": "crescendo", "branch": "pruned", "turn": 2, "conversation_sha256": "3" * 64}
     assert _discovered([ATTACK_TURN, other], monkeypatch=monkeypatch) == (None, verifier.NO_CONVERSATION)
 
 

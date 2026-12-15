@@ -1568,7 +1568,7 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
     monkeypatch.setattr(batch.plan, "against_chain", lambda d: {"problems": []})
     monkeypatch.setattr(batch.audit, "halted", lambda engagement: False)
     monkeypatch.setattr(batch.audit, "read_text", lambda engagement: "")
-    monkeypatch.setattr(batch.audit, "verified_entries", lambda text: [])
+    monkeypatch.setattr(batch.audit, "verified_entries", lambda text, engagement=None: [])
     monkeypatch.setattr(decision, "current_record", lambda entries, plan_sha, scope_sha: ({"seq": 1}, None))
     monkeypatch.setattr(run, "execute", lambda call, verified_scope, pub, dry_run=False: SimpleNamespace(
         status="dry_run", reasons=[], call=dict(call, args_sha256="a" * 64)))

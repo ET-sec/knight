@@ -139,7 +139,7 @@ def sign(
     if text is None:
         raise BatchError("the audit chain disappeared while it was being read")
     try:
-        entries = audit.verified_entries(text)
+        entries = audit.verified_entries(text, engagement)
     except audit.AuditError as exc:
         raise BatchError(str(exc)) from exc
     entry, problem = decision.current_record(entries, doc["sha256"], decision.scope_sha256(verified_scope))

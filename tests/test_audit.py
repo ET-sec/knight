@@ -1540,6 +1540,44 @@ def test_cli_verify_missing_chain(home, capsys):
     assert "no audit chain" in capsys.readouterr().err
 
 
+# A chain is one engagement's only when every entry names it, as the bundle checker already
+# holds (checker/knight_check.py). A chain copied under another engagement's name keeps every seq, link and hash.
+
+
+def test_a_chain_copied_under_another_engagement_does_not_verify(chain, capsys):
+    shutil.copyfile(chain, audit.chain_path("other-002"))
+    assert cli.main(["audit", "verify", "other-002"]) == 2
+    out = capsys.readouterr()
+    assert "chain intact" not in out.out
+    assert "entry 0 names another engagement than 'other-002'" in out.err
+    with pytest.raises(audit.AuditError, match="entry 0 names another engagement than 'other-002'"):
+        audit.entries("other-002")
+    with pytest.raises(audit.AuditError, match="names another engagement"):
+        audit.append("other-002", "call", {"n": 9}, check=lambda entries: None)
+    assert len(audit.read("other-002")) == 4
+    # The engagement whose chain it is still verifies, and a reader that names no engagement still reads it whole.
+    assert cli.main(["audit", "verify", "lab-001"]) == 0
+    assert len(audit.entries("lab-001")) == 4
+    assert len(audit.verified_entries(chain.read_text(encoding="utf-8"))) == 4
+
+
+def test_one_entry_naming_another_engagement_breaks_the_chain_at_that_entry(home):
+    audit.append("lab-001", "call", {"n": 0})
+    audit.append("lab-002", "call", {"n": 1})
+    first = audit.chain_path("lab-001").read_text(encoding="utf-8")
+    second = audit.chain_path("lab-002").read_text(encoding="utf-8")
+    # A second entry, linked and hashed after the first, whose own engagement field is another's.
+    entry = json.loads(second)
+    entry.update(seq=1, prev=json.loads(first)["hash"])
+    entry["hash"] = audit._digest(entry)
+    text = first + json.dumps(entry) + "\n"
+    assert len(audit.verified_entries(text)) == 2
+    with pytest.raises(audit.AuditError, match="entry 1 names another engagement than 'lab-001'"):
+        audit.verified_entries(text, "lab-001")
+    with pytest.raises(audit.AuditError, match="entry 0 names another engagement than 'lab-002'"):
+        audit.verified_entries(text, "lab-002")
+
+
 # Slice 2.1 pins this: the chain is read without the evidence key, so verify and show work with custody gone.
 
 
@@ -2165,6 +2203,50 @@ def test_a_call_whose_container_may_still_run_keeps_its_start_open(home):
     assert [w["seq"] for w in audit.open_starts(entries)] == [0, 1]
     # The next halt that reaches the daemon closes them, as for any open start.
     assert audit.open_starts([*entries, e(4, "halt", daemons=[{"name": "knight-re", "host": RE, "reached": True, "id": "re-1"}])]) == []
+
+
+# A started call with no outcome at a head is a call_started entry no call or
+# osint_query entry at or before the head names as its start_entry. Only that entry is an outcome: an unstopped call
+# has one, and a halt, a slot_release or a halt_incomplete writes none.
+NO_OUTCOME_CASES = {
+    "a start alone": ([("call_started", {})], [0]),
+    "a call names it": ([("call_started", {}), ("call", {"start_entry": 0})], []),
+    "an osint query names it": ([("call_started", {}), ("osint_query", {"start_entry": 0})], []),
+    "an unstopped call names it": ([("call_started", {}), ("call", {"start_entry": 0, "unstopped": True})], []),
+    "an abandoned call names it": ([("call_started", {}), ("call", {"start_entry": 0, "status": "abandoned"})], []),
+    "a halt reached its daemon": ([("call_started", {"daemon": {"name": "knight-re", "host": "h", "id": "re-1"}}),
+                                   ("halt", {"daemons": [{"name": "knight-re", "host": "h", "reached": True, "id": "re-1"}]})], [0]),
+    "a slot_release names it": ([("call_started", {}), ("slot_release", {"start_entry": 0})], [0]),
+    "a halt_incomplete replaced its daemon": ([("call_started", {}), ("halt_incomplete", {"daemons": [{"reported_id": "re-2", "entries": [0]}]})], [0]),
+    "a call names another start": ([("call_started", {}), ("call_started", {}), ("call", {"start_entry": 1})], [0]),
+    "a start_entry that is no whole number": ([("call_started", {}), ("call", {"start_entry": "0"}), ("call", {"start_entry": True}),
+                                               ("call", {"start_entry": 0.0})], [0]),
+    "data that is no mapping": ([("call_started", {}), ("call", None)], [0]),
+    "a call with no start": ([("call", {"status": "refused"})], []),
+    "a start a later osint query and call both name": ([("call_started", {}), ("osint_query", {"start_entry": 0}), ("call", {"start_entry": 0})], []),
+}
+
+
+def no_outcome_chain(steps):
+    return [{"seq": n, "kind": kind, "data": data} for n, (kind, data) in enumerate(steps)]
+
+
+@pytest.mark.parametrize("case", sorted(NO_OUTCOME_CASES))
+def test_a_started_call_with_no_outcome_is_a_start_no_call_or_osint_query_names(case):
+    # Failing first: audit had open_starts alone, which also keeps an unstopped call open and closes a start at a halt,
+    # so nothing named the starts whose outcome no entry records.
+    steps, want = NO_OUTCOME_CASES[case]
+    assert [e["seq"] for e in audit.no_outcome_starts(no_outcome_chain(steps))] == want
+
+
+def test_a_started_call_with_no_outcome_is_read_at_the_head_given():
+    # The entries handed in are the chain at the head: the start is listed until its outcome is among them.
+    entries = no_outcome_chain([("call_started", {}), ("plan", {}), ("call", {"start_entry": 0})])
+    assert [e["seq"] for e in audit.no_outcome_starts(entries[:2])] == [0]
+    assert audit.no_outcome_starts(entries) == []
+    # An unstopped call is an outcome here, though open_starts keeps its start open for the next halt.
+    unstopped = no_outcome_chain([("call_started", {}), ("call", {"start_entry": 0, "unstopped": True})])
+    assert [e["seq"] for e in audit.open_starts(unstopped)] == [0] and audit.no_outcome_starts(unstopped) == []
 
 
 @pytest.mark.parametrize("step", ["running", "failure"])
