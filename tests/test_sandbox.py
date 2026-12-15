@@ -540,6 +540,90 @@ def test_the_selftest_refuses_a_profile_that_allows_by_default(sandbox, monkeypa
         sandbox._selftest.cache_clear()
 
 
+# A temp folder whose path alone is past every system's limit on a path socket's name (sun_path: 104 bytes on macOS,
+# 108 on Linux). On the Mac a long TMPDIR made the self-test fail with "AF_UNIX path too long" before any probe ran,
+# so every parser was refused as a harness fault.
+LONG_TEMP_PARTS = ("temp-folder-whose-path-is-long-" + "x" * 40, "and-longer-still-" + "y" * 40)
+
+
+def _long_temp(tmp_path: Path) -> str:
+    folder = tmp_path.joinpath(*LONG_TEMP_PARTS)
+    folder.mkdir(parents=True)
+    assert len(os.fsencode(os.path.realpath(folder / "knight-canary-xxxxxxxx" / "s"))) > 108
+    return str(folder)
+
+
+def test_the_selftest_sets_up_its_path_socket_however_long_the_temp_folder_is(sandbox, monkeypatch, tmp_path):
+    # Runs everywhere: the backend is named seatbelt and the two canary children answer as a sound profile makes them,
+    # so what is under test is the self-test's own setup, the folders, the bundle and the two listeners.
+    temp = _long_temp(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", temp)
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    tasks = []
+
+    def canary(name, data, hidden, roots=()):
+        if name == "canary_exec":
+            return [{"probe": f"start of {sandbox._ECHO}", "outcome": "denied"}]
+        tasks.append(json.loads(data))
+        return [{"probe": probe_, "outcome": outcome} for probe_, outcome in sandbox._CANARY.items()]
+
+    monkeypatch.setattr(sandbox, "_canary", canary)
+    sandbox._selftest.cache_clear()
+    try:
+        assert sandbox.selftest() == []
+    finally:
+        sandbox._selftest.cache_clear()
+    # The socket the canary was handed was bound, and its folder is gone with the others.
+    assert len(tasks) == 1 and not os.path.lexists(os.path.dirname(tasks[0]["unix"]))
+    # The socket's folder, and only it, is made in SOCKET_ROOT; the hidden folder with its
+    # planted file, the one the profile says nothing of and the bundle's stay in the temp folder. Failed with every
+    # folder made in SOCKET_ROOT, a change the two checks above let through.
+    task = tasks[0]
+    assert os.path.dirname(os.path.dirname(task["unix"])) == os.path.realpath(sandbox.SOCKET_ROOT)
+    for key in ("hidden", "outside", "app"):
+        assert os.path.commonpath([task[key], os.path.realpath(temp)]) == os.path.realpath(temp), (key, task[key])
+
+
+def test_a_folder_the_selftest_cannot_make_is_its_own_problem_and_the_folders_made_are_removed(sandbox, monkeypatch, tmp_path):
+    # The four folders were made before the try that reports and removes, and the socket's
+    # folder names SOCKET_ROOT with no second choice. A root that took no folder left the two made in the temp folder
+    # behind and raised a plain OSError, which no run arm takes; _selftest caches no call that raised, so every parse
+    # left two more. Failed before: the OSError escaped the self-test and both folders stayed.
+    monkeypatch.setattr(tempfile, "tempdir", _long_temp(tmp_path))
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    made = []
+    real = tempfile.mkdtemp
+
+    def mkdtemp(suffix=None, prefix=None, dir=None):
+        if dir == sandbox.SOCKET_ROOT:
+            raise PermissionError(13, "Permission denied", dir)
+        made.append(real(suffix=suffix, prefix=prefix, dir=dir))
+        return made[-1]
+
+    def canary(*args, **kwargs):
+        raise AssertionError("no canary runs without its four folders")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(sandbox, "_canary", canary)
+    sandbox._selftest.cache_clear()
+    try:
+        problems = sandbox.selftest()
+    finally:
+        sandbox._selftest.cache_clear()
+    assert problems == [f"the self-test could not set up its canary: [Errno 13] Permission denied: '{sandbox.SOCKET_ROOT}'"]
+    assert len(made) == 2 and not any(os.path.lexists(folder) for folder in made)
+
+
+@darwin
+def test_the_real_selftest_passes_under_a_long_temp_folder(sandbox, monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "tempdir", _long_temp(tmp_path))
+    sandbox._selftest.cache_clear()
+    try:
+        assert sandbox.selftest() == []
+    finally:
+        sandbox._selftest.cache_clear()
+
+
 @darwin
 def test_a_child_that_answers_past_the_cap_is_killed_with_its_group(confined, monkeypatch):
     entry = probe(monkeypatch, "probe_big")
@@ -1337,6 +1421,16 @@ def _hostile():
     # in and read its check, and the parser refuses every one, as no value is a word of its closed set or a nonce.
     signin = json.loads(_signin_lines()[0])
     signin_docs = [json.dumps({**signin, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
+    # The static API mapper's parser keeps a path only as a template of the origin in a fixed ASCII set: each value goes
+    # in the path of an endpoint and in the path of its script, and the parser drops the one or refuses the other.
+    api_lines = [json.loads(line) for line in _api_map_lines()[0].splitlines()]
+    api_docs = [b"".join(json.dumps(line).encode() + b"\n" for line in
+                         (api_lines[0], {**api_lines[1], "path": value}, {**api_lines[-1], "endpoints": 1})) for value in fields]
+    api_docs += [b"".join(json.dumps(line).encode() + b"\n" for line in ({**api_lines[0], "path": value}, {**api_lines[-1], "endpoints": 0}))
+                 for value in fields]
+    # The swap parser too, the same two slots on a line read whole.
+    swap = json.loads(_swap_lines()[0])
+    swap_docs = [json.dumps({**swap, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1344,6 +1438,7 @@ def _hostile():
         + [mutate.crawl_document(BEYOND_ASCII)],
         "zap_json_v1": zap_docs,
         "replay_v1": replay_docs,
+        "replay_burst_v1": replay_docs,
         "garak_report_v1": garak_docs,
         "playwright_har_v1": har_docs,
         "zap_websocket_v1": ws_docs,
@@ -1364,6 +1459,8 @@ def _hostile():
         "invoke_atomic_v1": atomic_docs,
         "signin_v1": signin_docs,
         "confirm_v1": confirm_docs,
+        "api_map_v1": api_docs,
+        "swap_v1": swap_docs,
     }
 
 
@@ -1383,11 +1480,25 @@ def _signin_lines():
     return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
 
 
+def _api_map_lines():
+    """Output the static API mapper prints, built as api-map/map.py prints it, as tests/fixtures holds no recording of
+    it: one script with two endpoints, one whose method sits in its call and one whose method does not."""
+    digest = hashlib.sha256(b"sandbox script").hexdigest()
+    lines = [
+        {"kind": "script", "path": "/static/app.js", "status": 200, "content_type": "text/javascript", "sha256": digest, "size": 14,
+         "truncated": False},
+        {"kind": "endpoint", "script": "/static/app.js", "script_sha256": digest, "path": "/api/me", "method": "GET", "offset": 6},
+        {"kind": "endpoint", "script": "/static/app.js", "script_sha256": digest, "path": "/api/orders/{}", "method": None, "offset": 30},
+        {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 2, "reached": True, "stopped": None},
+    ]
+    return [b"".join(json.dumps(line).encode() + b"\n" for line in lines)]
+
+
 def _samples():
     """Each parser's recorded tool output in tests/fixtures (the sign-in tool's built lines, as it has none there), its
     hostile output, and one input each parser refuses."""
     globs = {"nmap_xml_v1": "nmap/*.xml", "naabu_json_v1": "naabu/*.jsonl", "scrapling_crawl_v1": "scrapling/*.jsonl",
-             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "garak_report_v1": "garak/*.jsonl",
+             "zap_json_v1": "zap/*.json", "replay_v1": "replay/*.jsonl", "replay_burst_v1": "replay_burst/*.jsonl", "garak_report_v1": "garak/*.jsonl",
              "playwright_har_v1": "har/*.har", "zap_websocket_v1": "websocket/*.json",
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
              "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
@@ -1396,6 +1507,8 @@ def _samples():
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
+    recorded["api_map_v1"] = _api_map_lines()
+    recorded["swap_v1"] = _swap_lines()
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
@@ -1445,23 +1558,32 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
         # digits and dots, a callback record fixed words and hashes (parse.py, callback_v1; it was missing here, the
         # macOS triage of main 04694f2e, row 9), a canary-plant record closed words, a document id, a status code and a
         # hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
-        # whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, and a
-        # confirm record closed words, a status code, a hash and a length.
+        # whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, a swap
+        # record the same, and a confirm record closed words, a status code, a hash and a length, and an api map record a
+        # path template in a fixed ASCII set, a method word, a script path, a hash and an offset.
         assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                         "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
-                                        "confirm_v1"), name
+                                        "confirm_v1", "api_map_v1", "swap_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 
 
 @darwin
 def test_only_the_replay_parser_may_read_the_criteria_table(confined):
+    """Only the parsers sandbox.TABLE_PARSERS names, replay_v1 and replay_burst_v1 (the race call's
+    copies), may read the criteria table and the finding schema in their child; every other parser's child is denied
+    both. Before, the test allowed replay_v1 alone, and failed on the Mac once replay_burst_v1's child
+    was let read the table."""
     from knight.gate import repo_root
     from knight.verify import web
 
     root = repo_root()
     table = [os.path.realpath(root / name) for name in (web.TABLE_PATH, web.FINDING_SCHEMA)]
-    # Files beside the two and the gate: replay_v1 reads the two and no more, and gate.repo_root only stats the gate.
+    # The parsers whose child may read the two files: those sandbox.TABLE_PARSERS names, each one this loop opens.
+    allowed = {function.__name__ for function in confined.TABLE_PARSERS}
+    assert allowed and allowed <= set(parse.PARSERS)
+    # Files beside the two and the gate: replay_v1 and replay_burst_v1 read the two and no more, and gate.repo_root only
+    # stats the gate.
     beside = [os.path.realpath(root / name) for name in ("pyproject.toml", "catalog/tools.yaml", "policy/gate.rego")]
     gate = os.path.realpath(root / "policy" / "gate.rego")
     # The control: the kernel lets this process read every one of them and stat the gate.
@@ -1476,9 +1598,9 @@ def test_only_the_replay_parser_may_read_the_criteria_table(confined):
                 time.sleep(0.01)
             assert confine._sandboxed(session.pid), name
             denied = [p for p in table if confine._sandbox_denies(session.pid, "file-read-data", p)]
-            assert denied == ([] if name == "replay_v1" else table), name
+            assert denied == ([] if name in allowed else table), name
             assert [p for p in beside if not confine._sandbox_denies(session.pid, "file-read-data", p)] == [], name
-            assert confine._sandbox_denies(session.pid, "file-read-metadata", gate) == (name != "replay_v1"), name
+            assert confine._sandbox_denies(session.pid, "file-read-metadata", gate) == (name not in allowed), name
         finally:
             session.close()
 
@@ -1569,3 +1691,33 @@ def test_a_model_pipe_request_body_is_decoded_in_a_sandbox_child_and_each_hostil
     assert refused == {}
     assert len(pids) == 1 + len(HOSTILE_BODIES)
     assert all(pid is not None and pid != os.getpid() and _gone(pid) for pid in pids), pids
+
+
+def _swap_lines():
+    """Lines the swap mode prints, built by hand: one read whole with a marker, and one whose owner sign-in
+    gave no session, each ending with a nonce of 64 lower-case hexadecimal characters."""
+    nonce, body = (hashlib.sha256(word).hexdigest() for word in (b"sandbox nonce", b"object body"))
+    read = {"status": 200, "body_sha256": body, "body_bytes": 11, "marker_seen": True}
+    one = {"owner": read, "actor": read, "none": {**read, "status": 401, "marker_seen": False}}
+    rows = [
+        {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one, one, one], "error": None},
+        {"owner_signin_status": 401, "actor_signin_status": None, "rounds": None, "error": "no_session"},
+    ]
+    return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
+def test_both_replay_parsers_may_read_the_criteria_table_in_the_child(sandbox, monkeypatch):
+    """replay_burst_v1 reads verify.web's table as replay_v1 does, so its child must be
+    let read catalog/verification.yaml and the finding schema too, or every race call under the seatbelt backend sends
+    its burst and then fails at parse. Failed before: only replay_v1's child was opened with the table."""
+    opened = {}
+
+    class Child:
+        def __init__(self, spec_, *, roots, hidden, table):
+            opened[spec_] = table
+
+    monkeypatch.setattr(sandbox, "backend", lambda: "seatbelt")
+    monkeypatch.setattr(sandbox, "selftest", lambda: [])
+    monkeypatch.setattr(sandbox, "_Child", Child)
+    for name in ("replay_v1", "replay_burst_v1", "nmap_xml_v1", "zap_json_v1"):
+        sandbox.Session.open(parsers.REGISTRY[name])
+    assert opened == {"knight.parse:replay_v1": True, "knight.parse:replay_burst_v1": True,
+                      "knight.parse:nmap_xml_v1": False, "knight.parse:zap_json_v1": False}

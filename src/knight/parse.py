@@ -364,6 +364,121 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+MAX_API_SCRIPTS = 64
+MAX_API_ENDPOINTS = 4096
+API_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+API_STOPPED = ("deadline", "cap")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# A path template of the origin: one leading slash, segments of RFC 3986's unreserved and sub-delims with ':', '@' and
+# percent escapes, and `{}` for a variable segment. No query, fragment, space, backslash, quote or non-ASCII character.
+_API_SEGMENT = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2}|\{\})*"
+API_TEMPLATE = re.compile(rf"/(?!/){_API_SEGMENT}(?:/{_API_SEGMENT})*")
+_API_KEYS = {"script": ("kind", "path", "status", "content_type", "sha256", "size", "truncated"),
+             "endpoint": ("kind", "script", "script_sha256", "path", "method", "offset"),
+             "summary": ("kind", "scripts", "answered", "endpoints", "reached", "stopped")}
+
+
+def api_template(value: Any) -> str | None:
+    """`value` when it is a path template of the origin within MAX_FIELD characters, else None."""
+    if not isinstance(value, str) or len(value) > MAX_FIELD or value == "/" or not API_TEMPLATE.fullmatch(value):
+        return None
+    return value
+
+
+def api_map_v1(data: bytes) -> list[dict[str, Any]]:
+    """One candidate per endpoint Knight's static API mapper (api-map/map.py) found, JSON Lines.
+
+    The output repeats paths a target's scripts hold, so each line is taken by its kind and its exact keys and refused
+    otherwise. A script record names a path of the origin in printable ASCII (PATH), its status, and the digest and
+    size of the bytes the mapper read; an endpoint must name a script listed before it that gave bytes, with that
+    script's digest, so a record's source hash is the script's. An endpoint path that is not a template of the origin
+    (API_TEMPLATE: a single leading slash, no query, no space, no non-ASCII character, `{}` for a variable segment,
+    at most MAX_FIELD characters) is dropped, and a method outside API_METHODS becomes null. The summary comes last
+    and counts the scripts listed, those that answered and every endpoint line, a dropped one included; a mapper
+    stopped at its deadline printed a line only for the scripts it asked for, so then the lines may be fewer than the
+    scripts listed, and every script it read is kept. No record holds a field that can carry a sentence: a method
+    word, a template, a script path, a digest, an offset and fixed words.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
+    scripts: dict[str, str | None] = {}
+    answered = lines_seen = 0
+    records: list[dict[str, Any]] = []
+    summary = None
+    for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
+        if not raw.strip():
+            continue
+        doc = loads(raw, f"api map line {n}")
+        kind = doc.get("kind") if isinstance(doc, dict) else None
+        if kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
+            raise ParseError(f"api map line {n} is not a script, endpoint or summary record in its own keys, or comes "
+                             f"after the summary")
+        if kind == "summary":
+            summary = doc
+        elif kind == "script":
+            answered += _api_script(doc, n, scripts)
+        else:
+            lines_seen += 1
+            if lines_seen > MAX_API_ENDPOINTS:
+                raise ParseError(f"api map output holds more than {MAX_API_ENDPOINTS} endpoints")
+            record = _api_endpoint(doc, n, scripts)
+            if record is not None:
+                records.append(record)
+    if summary is None or any(type(summary[k]) is not int for k in ("scripts", "answered", "endpoints")):
+        raise ParseError("api map output has no summary, or its summary does not count the lines before it")
+    # The summary counts every script listed; a mapper stopped at its deadline printed a line only for those it asked.
+    asked = summary["scripts"]
+    listed = asked == len(scripts) or (summary["stopped"] == "deadline" and len(scripts) < asked <= MAX_API_SCRIPTS)
+    if (not listed or summary["answered"] != answered or summary["endpoints"] != lines_seen
+            or summary["reached"] is not (answered > 0) or summary["stopped"] not in (None, *API_STOPPED)):
+        raise ParseError("api map output has no summary, or its summary does not count the lines before it")
+    return records
+
+
+def _api_script(doc: dict[str, Any], n: int, scripts: dict[str, str | None]) -> int:
+    """Check one script record and note its digest under its path; 1 when it answered, else 0."""
+    path, status, digest, size = doc["path"], doc["status"], doc["sha256"], doc["size"]
+    if not isinstance(path, str) or len(path) > MAX_FIELD or not PATH.fullmatch(path) or path in scripts:
+        raise ParseError(f"api map line {n}: the script path is not a printable path of the origin, or repeats")
+    if status is not None and (type(status) is not int or not 100 <= status <= 599):
+        raise ParseError(f"api map line {n}: status is not an HTTP status")
+    if digest is not None and (not isinstance(digest, str) or not SHA256_HEX.fullmatch(digest)):
+        raise ParseError(f"api map line {n}: sha256 is not a SHA-256 digest")
+    if type(size) is not int or size < 0 or type(doc["truncated"]) is not bool:
+        raise ParseError(f"api map line {n}: size or truncated is out of shape")
+    if doc["content_type"] is not None and not isinstance(doc["content_type"], str):
+        raise ParseError(f"api map line {n}: content_type is not text")
+    if len(scripts) >= MAX_API_SCRIPTS:
+        raise ParseError(f"api map output holds more than {MAX_API_SCRIPTS} scripts")
+    scripts[path] = digest
+    return 0 if status is None else 1
+
+
+def _api_endpoint(doc: dict[str, Any], n: int, scripts: dict[str, str | None]) -> dict[str, Any] | None:
+    """One candidate from an endpoint record, None when its path is not a template of the origin."""
+    source, offset = doc["script"], doc["offset"]
+    if not isinstance(source, str) or source not in scripts or scripts[source] is None:
+        raise ParseError(f"api map line {n}: the endpoint names no script listed before it that gave bytes")
+    if doc["script_sha256"] != scripts[source]:
+        raise ParseError(f"api map line {n}: the endpoint's script digest is not its script's")
+    if type(offset) is not int or offset < 0:
+        raise ParseError(f"api map line {n}: offset is not a whole number")
+    template = api_template(doc["path"])
+    if template is None:
+        return None
+    method = doc["method"]
+    return {
+        "method": method if isinstance(method, str) and method in API_METHODS else None,
+        "path_template": template,
+        # False here: only the scrub sets it, when a placeholder pushes the template past its cap and it is cut (loot.CUT_FLAG).
+        "template_truncated": False,
+        "source": {"path": source, "sha256": scripts[source]},
+        "offset": offset,
+        "via": "static",
+        "basis": {"path_template": "inferred", "method": "inferred"},
+    }
+
+
 MAX_PORTS = 65535 * 2
 
 
@@ -635,6 +750,8 @@ REPLAY_SENDS = 3  # payload lines in one replay's output, one per send
 REPLAY_CONTROLS = 1  # control lines after them: the request with the attacked parameter left empty (replay.py --controls)
 REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
 REPLAY_HEADERS_MAX = 200  # headers in one reply
+# The copies one race call's burst sends (replay/replay.py BURST_MIN and BURST_MAX, profile.BURST_MIN and BURST_MAX).
+REPLAY_BURST_MIN, REPLAY_BURST_MAX = 2, 10
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP token (RFC 9110)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -747,6 +864,31 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError("replay output holds a control line that is not the one last line after the sends")
     if len(records) - len(controls) > REPLAY_SENDS:
         raise ParseError(f"replay output holds more than {REPLAY_SENDS} payload lines")
+    return records
+
+
+def replay_burst_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per copy of one race call's burst, JSON Lines from Knight's replay tool run with --burst.
+
+    Each line is read exactly as a replay_v1 send line is (_replay_line): every field taken by name, typed and capped,
+    header values kept only for the names the criteria read, the body kept only as its hash, length and markers. A
+    burst holds from REPLAY_BURST_MIN to REPLAY_BURST_MAX lines, numbered from 1 in order, and no control line; the
+    lines are counted before any is decoded, and anything else is refused.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"race output is larger than {MAX_INPUT} bytes")
+    lines = [x for x in utf8(data, "race output").splitlines() if x.strip()]
+    if len(lines) > REPLAY_BURST_MAX:
+        raise ParseError(f"race output holds more than {REPLAY_BURST_MAX} lines")
+    if len(lines) < REPLAY_BURST_MIN:
+        raise ParseError(f"race output holds fewer than {REPLAY_BURST_MIN} lines")
+    try:
+        criteria = web.table()
+    except VerifyError as exc:
+        raise ParseError(f"race output cannot be read without its criteria table: {exc}") from exc
+    records = [_replay_line(loads(raw, f"race line {n}"), n, criteria) for n, raw in enumerate(lines, 1)]
+    if any("control" in r for r in records):
+        raise ParseError("race output holds a control line, which no burst sends")
     return records
 
 
@@ -3304,6 +3446,104 @@ def signin_v1(data: bytes) -> list[dict[str, Any]]:
              "check_body_bytes": size, "error": error, "nonce": nonce}]
 
 
+# The sign-in tool's swap mode prints one line: the owner's and the actor's sign-in statuses, then up to
+# three rounds of three reads of one object, as the owner, as the actor and with no session, each a status, the body's
+# hash and length and whether the body held the call's marker, then one word of the sign-in's closed list and the
+# nonce. The parser keeps that line as it is once every value is checked and the values agree, so no header, body or
+# secret a target sent can ride in a record. Its records go to the field swaps.
+SWAP = "swap output"
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SWAP_WHO = ("owner", "actor", "none")
+SWAP_READ_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
+SWAP_ROUNDS = 3  # signin.py ROUNDS
+# signin.py's words the swap can end with: the sign-in's list but check_refused, since the swap sends no check.
+SWAP_ERRORS = tuple(word for word in SIGNIN_ERRORS if word != "check_refused")
+SWAP_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _swap_read(read: Any, at: str) -> dict[str, Any]:
+    if type(read) is not dict or tuple(read) != SWAP_READ_KEYS:
+        raise ParseError(f"{at} does not hold exactly the keys of a read, in the tool's order")
+    status = _fuzz_int(read["status"], 100, 599, False, f"{at} status")
+    digest = _fuzz_hash(read["body_sha256"], False, f"{at} body_sha256")
+    size = _fuzz_int(read["body_bytes"], 0, SIGNIN_BODY_MAX, False, f"{at} body_bytes")
+    seen = read["marker_seen"]
+    if seen is not None and type(seen) is not bool:
+        raise ParseError(f"{at} marker_seen is not true, false or null")
+    if (size == 0) != (digest == SWAP_EMPTY_SHA256):
+        raise ParseError(f"{at} body_sha256 does not agree with body_bytes")
+    return {"status": status, "body_sha256": digest, "body_bytes": size, "marker_seen": seen}
+
+
+def _swap_rounds(value: Any, at: str) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    if type(value) is not list or len(value) > SWAP_ROUNDS:
+        raise ParseError(f"{at} rounds is not a list of at most {SWAP_ROUNDS} rounds")
+    rounds = []
+    for n, one in enumerate(value):
+        if type(one) is not dict or tuple(one) != SWAP_WHO:
+            raise ParseError(f"{at} rounds item {n} does not hold exactly the owner's, the actor's and the sessionless read")
+        rounds.append({who: _swap_read(one[who], f"{at} rounds item {n} {who}") for who in SWAP_WHO})
+    if len({read["marker_seen"] is None for one in rounds for read in one.values()}) > 1:
+        raise ParseError(f"{at} marker_seen is null in some reads and not in others")
+    return rounds
+
+
+def swap_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object the swap mode prints, its five keys kept in the tool's order.
+
+    The output must be exactly one object and one final line feed, holding exactly SWAP_KEYS in order. Each sign-in
+    status is a whole number from 100 to 599 or null; rounds is null or a list of at most SWAP_ROUNDS rounds, each the
+    owner's, the actor's and the sessionless read in that order, each read a status from 100 to 599, a body hash, a
+    byte count from 0 to SIGNIN_BODY_MAX that is 0 exactly when the hash is the empty body's, and marker_seen true,
+    false or null, null in every read or in none; the error is a word of SWAP_ERRORS or null, and the nonce 64
+    lowercase hexadecimal characters. The values must agree: the actor signs in only after the owner's 2xx sign-in,
+    rounds come only after both, no error only with all SWAP_ROUNDS rounds and three rounds only with no error, a
+    refusal before any connection or a fault with nothing else, a session word or a redirect with no rounds and the
+    status of the sign-in it ended, which for a redirect is a 3xx. Anything else refuses the whole output, and a
+    refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{SWAP} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{SWAP} starts with a byte order mark")
+    text = utf8(data, SWAP)
+    if not text.endswith("\n"):
+        raise ParseError(f"{SWAP} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{SWAP} is not one line, or starts or ends with white space")
+    line = loads(raw, SWAP, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{SWAP} is not an object")
+    if tuple(line) != SWAP_KEYS:
+        raise ParseError(f"{SWAP} does not hold exactly the keys the tool writes, in its order")
+    at = f"{SWAP}:"
+    owner = _fuzz_int(line["owner_signin_status"], 100, 599, True, f"{at} owner_signin_status")
+    actor = _fuzz_int(line["actor_signin_status"], 100, 599, True, f"{at} actor_signin_status")
+    rounds = _swap_rounds(line["rounds"], at)
+    error = _fuzz_word(line["error"], SWAP_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not SIGNIN_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    if actor is not None and (owner is None or not 200 <= owner <= 299):
+        raise ParseError(f"{at} actor_signin_status does not agree with owner_signin_status")
+    if rounds is not None and (actor is None or not 200 <= actor <= 299):
+        raise ParseError(f"{at} rounds does not agree with actor_signin_status")
+    if (error is None) != (rounds is not None and len(rounds) == SWAP_ROUNDS):
+        raise ParseError(f"{at} error does not agree with rounds")
+    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, rounds) != (None, None, None):
+        raise ParseError(f"{at} error does not agree with the other keys")
+    ended = actor if actor is not None else owner
+    if error in SIGNIN_SESSION_ERRORS and (rounds is not None or ended is None):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    if error == "redirect" and (rounds is not None or ended is None or not 300 <= ended <= 399):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    return [{"owner_signin_status": owner, "actor_signin_status": actor, "rounds": rounds, "error": error,
+             "nonce": nonce}]
+
+
 # --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
 # AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
 # known by, each with its role, its markers and its version key, from Knight's own table of platforms.
@@ -4341,6 +4581,7 @@ PARSERS = {
     "naabu_json_v1": naabu_json_v1,
     "zap_json_v1": zap_json_v1,
     "replay_v1": replay_v1,
+    "replay_burst_v1": replay_burst_v1,
     "garak_report_v1": garak_report_v1,
     "playwright_har_v1": playwright_har_v1,
     "zap_websocket_v1": zap_websocket_v1,
@@ -4357,6 +4598,8 @@ PARSERS = {
     "invoke_atomic_v1": invoke_atomic_v1,
     "signin_v1": signin_v1,
     "confirm_v1": confirm_v1,
+    "api_map_v1": api_map_v1,
+    "swap_v1": swap_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -4373,15 +4616,18 @@ PARSERS = {
 # PyRIT's outcome word, and each turn's hash, length and marker count, never a prompt or a reply. atomic_runs hold the
 # one row Knight's execution logger wrote for an Atomic Red Team test run: technique, guid, times, the host's exit code
 # and process id as whole numbers, and the log's hash, never the command, its output or the host's name.
-# signins hold what the sign-in tool got back, two statuses, two hashes, a length and a word. confirm_results hold what
-# Knight's own confirm tool got back from its one request: a result word, a status code for other, and the body's
-# SHA-256, length and wholeness, never the value it sent or a byte of the reply.
+# signins hold what the sign-in tool got back, two statuses, two hashes, a length and a word, and swaps what its swap
+# mode got back, two statuses and per read a status, a hash, a length and true, false or null. confirm_results hold
+# what Knight's own confirm tool got back from its one request: a result word, a status code for other, and the body's
+# SHA-256, length and wholeness, never the value it sent or a byte of the reply. api_endpoints hold the static API mapper's candidates: a method
+# word, a path template of the origin, the script's path and digest, an offset.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
     "naabu_json_v1": "assets",
     "zap_json_v1": "alerts",
     "replay_v1": "responses",
+    "replay_burst_v1": "responses",
     "garak_report_v1": "probes",
     "playwright_har_v1": "exchanges",
     "zap_websocket_v1": "frames",
@@ -4398,6 +4644,8 @@ RECORD_FIELD = {
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signins",
     "confirm_v1": "confirm_results",
+    "api_map_v1": "api_endpoints",
+    "swap_v1": "swaps",
 }
 
 

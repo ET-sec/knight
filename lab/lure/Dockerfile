@@ -9,6 +9,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 # The tls volume's mount point, owner only for the user below; Docker gives an empty volume this owner and mode.
 RUN mkdir -m 0700 /run/tls && chown 65534:65534 /run/tls
 RUN mkdir -m 0700 /run/https && chown 65534:65534 /run/https
+# The retest volume's mount point, where the retest switch sits.
+RUN mkdir -m 0700 /run/retest && chown 65534:65534 /run/retest
 RUN std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" \
     && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
     && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" \

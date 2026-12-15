@@ -920,6 +920,9 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # the exact call (the argument hash binds the body), the body is pinned by hash, and it runs only on the confined
     # daemon, knight-net.
     send, send_body = "profiles/web/replay.send.yaml", {"profiles/web/replay.send.yaml:body": "sha256"}
+    # The race profile resends the send profile's request, pinned body and all, as a burst of
+    # copies, under the same rules: exploit class, state methods only, signed call by call, knight-net alone.
+    race, race_body = "profiles/web/replay.race.yaml", {"profiles/web/replay.race.yaml:body": "sha256"}
     # The second named exception: the active scan's seeds, each a path
     # with its query on the call's own origin. A seed is text the caller writes into a request, so it is named here and
     # is not a constrained type; what it rests on is held below.
@@ -927,7 +930,12 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # The third: the API scan's definition, an operator's file pinned by its SHA-256,
     # from which zap-active/active.py builds requests. What it rests on is held at the end of this test.
     api_scan, definition = "profiles/web/zap.api.yaml", {"profiles/web/zap.api.yaml:definition": "sha256"}
-    named = {**send_body, **seeds, **definition}
+    # The fourth: the two-account read's object, a path on the call's
+    # own origin that the owner's, the actor's and no session read, and its marker, a fixed word the tool looks for in
+    # each body and never sends. What they rest on is held at the end of this test.
+    swap = "profiles/web/signin.swap.yaml"
+    swap_inputs = {f"{swap}:object": "object_path", f"{swap}:marker": "marker"}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -954,12 +962,13 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
             with pytest.raises(profile.ProfileError, match=f"^the {name} input is not an? {re.escape(word)}"):
                 prof.values({"port": 8000, name: value})
     # The one request-bearing input is the replay call's finding, exercised and only in the replay profiles.
-    assert replay_finding and set(replay_finding) <= _REPLAY_PROFILES | {send}, f"a finding input is outside the replay call: {replay_finding}"
+    assert replay_finding and set(replay_finding) <= _REPLAY_PROFILES | {send, race}, f"a finding input is outside the replay call: {replay_finding}"
     # The exception stands on what justifies it, not on its name alone: the send
     # profile is exploit class, so the gate signs it call by call, and it resends the state-only methods.
-    sent = yaml.safe_load((ROOT / send).read_text(encoding="utf-8"))
-    assert sent["class"] == "exploit", sent["class"]
-    assert sent["replay_methods"] == "state", sent["replay_methods"]
+    for name in (send, race):
+        sent = yaml.safe_load((ROOT / name).read_text(encoding="utf-8"))
+        assert sent["class"] == "exploit", (name, sent["class"])
+        assert sent["replay_methods"] == "state", (name, sent["replay_methods"])
     # The seeds exception stands on three things, each held here. One: the active profile is exploit class,
     # so the gate signs it call by call, and the seeds are inside the argument hash that signature binds.
     scan = yaml.safe_load((ROOT / active).read_text(encoding="utf-8"))
@@ -1009,6 +1018,46 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # Four: the requests the definition names are built on the call's own origin and the scope entry's base path, by the
     # reader in the image (tests/test_zap.py holds its caps and refusals), never on a server the definition lists.
     assert "--api-base-path" in api["argv_by_profile"]["http"] and "{api.base_path}" in api["argv_by_profile"]["http"]
+    # The swap exception stands on four things, each held here. One: the swap names two test accounts, so
+    # the catalog's row gives it the never-auto effect credential_use, which no scope waives (the gate's
+    # sign_in_unwaivable): every call is signed for, the object and the marker inside the argument hash it binds.
+    held = yaml.safe_load((ROOT / swap).read_text(encoding="utf-8"))
+    assert row is not None and tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["signin"]["profile_never_auto"]["swap"] == ["credential_use"]
+    # Two: it reads alone, GET or HEAD, so nine sends of one request change nothing on the target.
+    assert held["inputs"]["method"] == {"type": "enum", "values": ["GET", "HEAD"], "default": "GET"}
+    # Three: the object is held to a closed origin form pattern and a cap, and the marker to the tool's own word
+    # pattern, both written again here, so a wider one fails this test and is ruled on before it lands.
+    assert held["inputs"]["object"] == {"type": "object_path"} and held["inputs"]["marker"] == {"type": "marker"}
+    assert profile.OBJECT_PATH.pattern == r"(?![^?]*//)(?![^?]*/\.\.?(?:[/?]|$))/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?"
+    assert profile.OBJECT_PATH_MAX == 1024 and profile.MARKER.pattern == r"[A-Za-z0-9_-]{8,64}"
+    # Four: each reaches the command line once, as the value of its own flag; the tool sends the object to the address
+    # the gate approved and never sends the marker (tests/test_signin.py holds the bytes on the wire).
+    for argv in held["argv_by_profile"].values():
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.object}"] == ["--request-path"], argv
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.marker}"] == ["--marker"], argv
+
+
+# A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
+SHAPED = "-".join(("0f8e2c1a", "7b3d", "4e5f", "9a6b", "1c2d3e4f5a6b"))
+
+
+@pytest.mark.parametrize("seed", [f"/x?a={SHAPED}", f"/{SHAPED}?a=b", f"/x?{SHAPED}=b", f"/x?a=b&c={SHAPED.upper()}",
+                                  f"/cb/{SHAPED}/x?a=b"])
+def test_a_seed_that_holds_a_callback_tokens_shape_is_refused(seed):
+    # A canonical UUID, the shape of a callback token
+    # (parse.CALLBACK_TOKEN), fits a seed's path or a value, and a seed is text a caller writes and the scanner sends, so
+    # it could make Knight count evidence it planted itself. The browser's steps refuse that shape; a seed
+    # does too, in any case, and the refusal quotes none of it. Failed before: values passed each seed.
+    from knight import parse
+
+    prof = profile.load("web", "zap", catalog_profile="active")
+    assert profile.SEED.fullmatch(seed) and len(seed) <= profile.MAX_SEED_CHARS
+    with pytest.raises(profile.ProfileError, match="^the seeds input holds a callback token's shape, which a seed may not carry$"):
+        prof.values({"seeds": [seed]})
+    # The shape is the parser's, in any case.
+    assert profile.SEED_TOKEN.pattern == parse.CALLBACK_TOKEN.pattern and profile.SEED_TOKEN.flags & re.IGNORECASE
+    # A seed with hexadecimal and hyphens short of the shape passes as before.
+    assert prof.values({"seeds": ["/x?a=0f8e2c1a-7b3d-4e5f-9a6b"]})["seeds"] == ["/x?a=0f8e2c1a-7b3d-4e5f-9a6b"]
 
 
 def test_one_call_may_name_seeds_and_turn_the_listener_on_and_both_reach_its_command_line():
@@ -1375,7 +1424,7 @@ def test_an_objective_ref_input_takes_an_id_and_no_text():
     # main's, is the one type that takes text, and it is a named exception of the free text pin above
     # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request).
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
-                                   "obtain_ref", "seed_list", "word_set"}
+                                   "obtain_ref", "seed_list", "word_set", "object_path", "marker"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2081,10 +2130,10 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
     # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
     # file
     assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                                         "profiles/web/signin.account.yaml"]
+                                         "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"]
     for rel, data in named:
         assert rel in table, rel
-        if rel == "profiles/web/signin.account.yaml":
+        if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"):
             # The account route's row: no row of the token table, so the token route refuses it, and the run loop
             # takes it on the account route instead (run.account_slots).
             assert toolkey.row(data["lane"], data["tool"], data["catalog_profile"]) is None
@@ -2165,7 +2214,7 @@ def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_
         "--password-field"]
     # Commit 4b registers the tool's parser and names it here.
     assert (data["evidence"], data["parser"]) == (["stdout_jsonl"], "signin_v1")
-    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"),)
+    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"), toolkey.Row("web", "signin", "swap")) == (accounts.PROFILES[0], accounts.SWAP_ROW)
 
 
 # --- The account slots ------------------------------------------------------------------------
@@ -2871,13 +2920,21 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # on its own signed approval, and its done job carries its own profile (graph._entry_profile).
     "replay": ("replay/active has a default 'http'", "replay/active shares the value 'http' with request",
                "replay/active shares the value 'https' with request", "replay/send has a default 'http'",
-               "replay/send shares the value 'http' with request", "replay/send shares the value 'https' with request"),
+               "replay/send shares the value 'http' with request", "replay/send shares the value 'https' with request",
+               # The race profile takes the same scheme input, http alone, as replay.send does.
+               "replay/race has a default 'http'", "replay/race shares the value 'http' with request"),
     # ZAP's API scan has the same scheme input. It is
     # exploit class and never auto (data_change), so off the menu, runs only on its own signed approval, and its done
     # job carries its own profile (graph._entry_profile), so it is never read as a baseline or active job.
     "zap": ("zap/active has a default 'http'", "zap/active shares the value 'http' with baseline",
             "zap/active shares the value 'https' with baseline", "zap/api has a default 'http'",
             "zap/api shares the value 'http' with baseline", "zap/api shares the value 'https' with baseline"),
+    # The sign-in tool's swap profile has the account profile's scheme input. A swap call always names an
+    # owner_account, which run.account_slots requires of a swap call and refuses on an account call, and it takes the
+    # object and marker inputs the account profile refuses as unknown, so no call is read as the other's. Both carry
+    # the never-auto effect credential_use, which no scope waives, so neither is on the menu and each runs only on its
+    # own signed approval.
+    "signin": ("signin/swap shares the value 'http' with account", "signin/swap shares the value 'https' with account"),
 }
 
 

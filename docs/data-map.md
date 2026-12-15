@@ -570,7 +570,7 @@ The check reads the Python modules under `src/knight` and nothing else:
 
 ### sandbox-canaries
 
-- Where: `temp: knight-canary- folders`
+- Where: `temp: knight-canary- folders, and the one that holds the self test's path socket in /tmp`
 - Holds: canary files and an application bundle the parser sandbox self test must not reach
 - Cap: fixed fields
 - Lifetime: removed when the self test ends

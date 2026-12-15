@@ -1,3 +1,4 @@
+import copy
 import json
 import re
 import shutil
@@ -746,3 +747,76 @@ def test_approve_call_with_no_account_prints_what_it_did(lab, keys, tmp_path, ca
     signed = json.loads(out.read_text())
     assert "account" not in signed
     assert capsys.readouterr().out == f"approved zap on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}\n"
+
+
+# --- the owner of a two-account read ---------------------------------------------------------
+# An approval binds the call's owner_account as it binds its account: one signed for owner A, or for no owner, never
+# covers the same call naming another owner or none, the owner is held to the account id pattern, and the signer is
+# shown both accounts. Each test below failed before: approval.BOUND held no owner_account.
+
+SWAP_CALL = dict(CALL, account="other", owner_account="owner")
+
+
+def test_an_approval_binds_the_owner_account():
+    assert "owner_account" in approval.BOUND
+
+
+def test_an_approval_for_one_owner_covers_that_swap_and_no_other(keys):
+    signed = approval.sign(dict(SWAP_CALL), "operator-1", keys[0])
+    assert signed["owner_account"] == "owner"
+    assert approval.verify(signed, dict(SWAP_CALL), "operator-1", keys[1])["owner_account"] == "owner"
+    with pytest.raises(approval.ApprovalError, match="approval owner_account 'owner' does not match the call's 'stepped'"):
+        approval.verify(signed, dict(SWAP_CALL, owner_account="stepped"), "operator-1", keys[1])
+    with pytest.raises(approval.ApprovalError, match="approval owner_account 'owner' does not match the call's None"):
+        approval.verify(signed, dict(CALL, account="other"), "operator-1", keys[1])
+    unowned = approval.sign(dict(CALL, account="other"), "operator-1", keys[0])
+    with pytest.raises(approval.ApprovalError, match="approval owner_account None does not match the call's 'owner'"):
+        approval.verify(unowned, dict(SWAP_CALL), "operator-1", keys[1])
+
+
+@pytest.mark.parametrize("value", BAD_ACCOUNTS, ids=repr)
+def test_an_approval_is_never_signed_for_an_owner_outside_the_id_pattern(keys, value):
+    with pytest.raises(approval.ApprovalError) as refused:
+        approval.sign(dict(SWAP_CALL, owner_account=value), "operator-1", keys[0])
+    assert str(refused.value) == ACCOUNT_REFUSED
+
+
+def test_the_summary_names_the_owner_beside_the_account():
+    assert approval.summary(dict(SUMMARY_FIELDS, account="other", owner_account="owner")) == (
+        "approve infra/metasploit/check on juice-shop.lab.test as account other, reading what account owner owns, "
+        "for run r1 of lab-001, args aaaaaaaaaaaa, exec eeeeeeeeeeee, until 2026-12-01T00:10:00Z"
+    )
+
+
+# knight approve --call prints the owner a two-account read signs for, on its own line after the
+# account. Failed before: the swap profile did not exist and approve printed no owner.
+@pytest.fixture
+def swap_lab(tmp_path, keys):
+    """The example lab scope listing the test accounts deploy and owner on one sign-in step, signed with the test's key."""
+    import yaml
+
+    path = tmp_path / "swap.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["knowledge"] = {"level": "gray_box"}
+    doc["scope"]["accounts"] = [
+        {"id": "deploy", "target": "juice-shop.lab.test", "role": "user", "credential_ref": "deploy", "signin": copy.deepcopy(ACCOUNT_SIGNIN)},
+        {"id": "owner", "target": "juice-shop.lab.test", "role": "owner", "credential_ref": "owner", "signin": copy.deepcopy(ACCOUNT_SIGNIN)},
+    ]
+    # One sign-in step for both, as two deep copies: one object written twice is dumped as a YAML anchor and an alias,
+    # which a scope may not hold (scope.load).
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path
+
+
+def test_approve_call_names_the_owner_account_it_signs(swap_lab, keys, tmp_path, capsys):
+    call, out = tmp_path / "swap.json", tmp_path / "approval.json"
+    swap = dict(SIGNIN_CALL, profile="swap", account="deploy", owner_account="owner",
+                inputs={"scheme": "http", "port": 3000, "method": "GET", "object": "/api/notes/1", "marker": "knight-lab-note-of-owner"})
+    call.write_text(json.dumps(file_call(swap_lab, keys, swap)))
+    assert cli.main(["approve", "--scope", str(swap_lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    assert (signed["account"], signed["owner_account"]) == ("deploy", "owner")
+    assert capsys.readouterr().out.splitlines() == [
+        f"approved signin on juice-shop.lab.test for run r1 until {signed['expires']}; wrote {out}", "  account deploy",
+        "  owner account owner"]

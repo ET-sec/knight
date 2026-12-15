@@ -1102,7 +1102,7 @@ def test_run_and_admission_drop_the_same_harness_fields():
 
     assert run.HARNESS_ONLY == ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy",
                                 "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary",
-                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme")
+                                "api_definition", "api_methods", "api_values", "api_sha256", "api_scheme", "api_map_scripts")
     assert admission.HARNESS_FIELDS == (*run.HARNESS_ONLY, *run.gate.EMBEDDED_FIELDS, *run.EXEC_FIELDS)
     # run._execute's one discard reads the tuple by name and spells out no field of it.
     (dropped,) = [n for n in ast.walk(ast.parse(inspect.getsource(run._execute))) if isinstance(n, ast.DictComp) and ast.unparse(n.generators[0].iter) == "call.items()"]
@@ -3484,11 +3484,13 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # The pyrit_turns arm (M5 PR2 2.6) runs with its real parser in
     # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets, and the atomic_runs arm (M6 PR1 1.4) in
     # test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets. The signins arm
-    # runs with its real parser in tests/test_run_signin.py. The confirm_results arm (plan commits 19
-    # and 20 of the brief plan) runs with its real parser in
-    # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone.
+    # runs with its real parser in tests/test_run_signin.py, and so does the swaps arm. The
+    # confirm_results arm (plan commits 19 and 20 of the brief plan) runs with its real parser in
+    # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
+    # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "confirm_results")
+                                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints")
+    # The swap mode's field is routed, so the refused fields are the two they were.
     assert run.REFUSED_FIELDS == ("exchanges", "frames")
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
@@ -15002,9 +15004,10 @@ def test_an_unmarked_knight_net_daemon_refuses_a_later_knight_run_started_as_a_n
     if more:
         # A batch prints one row a call, its reasons joined.
         assert out[0].split()[:4] == ["0", "refused", "zap", "juice-shop.lab.test"], said
-        assert out[0].endswith(f"juice-shop.lab.test  {'; '.join(entry['reasons'])}"), said
+        assert paths.unplaced(out[0]).endswith(f"juice-shop.lab.test  {'; '.join(entry['reasons'])}"), said
     else:
-        assert out[:3] == ["refused", *[f"  - {r}" for r in entry["reasons"]]], said
+        # The terminal shows the operator's own path; the entry writes the places as fixed words.
+        assert [paths.unplaced(line) for line in out[:3]] == ["refused", *[f"  - {r}" for r in entry["reasons"]]], said
     assert len(net.tools) == 1 and _stamp(home, "net-1")["spent"] is None
 
 
@@ -15307,7 +15310,7 @@ def test_an_unstopped_knight_net_call_says_on_its_terminal_what_may_still_stand_
     assert len(record["reasons"]) == (0 if writable else 1) and all(_could_not_mark(r) for r in record["reasons"])
     lines = out.splitlines()
     shown = len(record["reasons"])
-    assert lines[:1 + shown] == ["done", *[f"  - {r}" for r in record["reasons"]]], out
+    assert [paths.unplaced(line) for line in lines[:1 + shown]] == ["done", *[f"  - {r}" for r in record["reasons"]]], out
     # The record's cleanup text, once, in the terminal's own cleanup lines, then the daemon and in plain words what may
     # still stand and that the daemon takes no further call until it is recreated, with the command.
     assert lines[1 + shown:5 + shown] == [f"  - {line}" for line in [*_cleaned(record["cleanup"]), *_standing(sock)]], out
@@ -16268,6 +16271,13 @@ def test_a_record_knight_cannot_read_fails_the_call_closed(verified, home, docke
     # Knight cannot say whether the memory limit killed a process, so the call fails as Docker's, and nothing the tool
     # wrote is parsed or linked. A framed call that wrote no stderr keeps no evidence; what an unwrapped call and any
     # stderr keep is pinned in the test below.
+    #
+    # The two gate asks run the real OPA, the one wall clock in this otherwise faked path. Under a loaded box an opa
+    # eval that answers in a tenth of a second alone can take longer than gate.ASK_SECONDS, and the gate then refuses
+    # the call "did not answer within 10 seconds": result.status reads "refused", not "failed" (a row 13 load flake,
+    # the sibling of the test just below). With no ASK_SECONDS the gate waits on the condition that OPA answered, not a
+    # wall-clock bound a busy box can outrun; the refusal this test pins is the real one, on the real policy.
+    monkeypatch.setattr(run.gate, "ASK_SECONDS", None)
     _record(docker, shape=shape)
     _unparsed(monkeypatch)
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -16294,6 +16304,15 @@ def test_a_record_knight_cannot_read_keeps_what_the_tool_wrote_as_evidence_and_p
     # verdict, reason, failure class and sealed why are unchanged, and none of it reaches a parser. The
     # early return takes every exit but docker run's own, so the tool's output is kept whatever it exited, 137
     # (a likely memory kill whose record could not be read) and 1 included, and when the backend gave no record at all.
+    #
+    # The two gate asks run the real OPA, the one wall clock left in this otherwise faked path. Under a loaded box
+    # an opa eval that answers in a tenth of a second alone can take longer than gate.ASK_SECONDS, and the gate then
+    # refuses the call "did not answer within 10 seconds": the call never reaches the record this test is about, and
+    # result.status reads "refused", not "failed" (a row 13 load flake, once under a whole suite). The
+    # gate's answer is not what this test pins, so it waits on the condition that OPA answered, not on a wall-clock
+    # bound a busy box can outrun: with no ASK_SECONDS the gate blocks until its eval returns. The verdict it then
+    # gives is the real one, on the real policy, as every needs_opa test's is.
+    monkeypatch.setattr(run.gate, "ASK_SECONDS", None)
     if not framed:
         _without_output(monkeypatch)
     docker.returncode = code
@@ -23390,18 +23409,25 @@ def test_sealed_by_done_refuses_a_seal_whose_call_id_is_no_str_beside_a_done_cal
 # label and not the whole name) and records.canonical_target, and the schema bounds a target's length nowhere; but
 # AI_HOST_HEADER takes a name of 253 characters at most. So a signed scope whose confirm system names a 254 character
 # name reaches that check, and only that check refuses it.
+# scope._endpoint_host now bounds a name at 253 characters, so scope.obtain_problem refuses that
+# scope first and the run loop refuses the call there. The header check stays behind it, and the "header" arm holds
+# it with obtain_problem passing the name, as it did before the bound.
 LONG_SYSTEM_NAME = ".".join(["a" * 63] * 3 + ["b" * 62])
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-def test_a_confirm_system_whose_name_is_past_what_a_host_header_holds_is_refused_before_the_gate(confirm_world, monkeypatch, dry_run):
+@pytest.mark.parametrize("layer", ["scope", "header"])
+def test_a_confirm_system_whose_name_is_past_what_a_host_header_holds_is_refused_before_the_gate(confirm_world, monkeypatch, dry_run, layer):
     world = confirm_world
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked about a confirm call the run loop refuses"))
     assert len(LONG_SYSTEM_NAME) == 254
     signed = dict(world.signed, targets=[*world.signed["targets"], LONG_SYSTEM_NAME],
                   obtain=dict(world.signed["obtain"], systems=[dict(OBTAIN_SYSTEM, target=LONG_SYSTEM_NAME)]))
-    # Every check before the header passes: the scope's obtain block, the canonical form, the built header itself.
-    assert scope.obtain_problem(signed) is None
+    assert scope.obtain_problem(signed) == ("obtain.systems[0].target is not a name or an address the targets list, as it "
+                                            "is written there, that names one host; correct it and sign the scope again")
+    if layer == "header":
+        # Every other check before the header passes: the canonical form and the built header itself.
+        monkeypatch.setattr(scope, "obtain_problem", lambda verified: None)
     assert records.canonical_target(LONG_SYSTEM_NAME) == LONG_SYSTEM_NAME
     header = findings.host_header(LONG_SYSTEM_NAME, "http", 8080)
     assert header == f"{LONG_SYSTEM_NAME}:8080" and not run.AI_HOST_HEADER.fullmatch(header)
@@ -23438,3 +23464,21 @@ def test_seal_obtained_zeroes_the_buffer_it_hands_add_obtained_whether_the_seal_
     ((buffer, then),) = handed
     assert isinstance(buffer, bytearray) and then == OBTAIN_JWT.encode()
     assert len(buffer) == len(OBTAIN_JWT) and buffer == bytearray(len(OBTAIN_JWT))
+
+
+# A call's cleanup words and reasons are written with the
+# places as fixed words in the record and in its chain entry, which agree, while the Result the terminal prints keeps
+# the operator's own words.
+def test_a_records_cleanup_and_reasons_hold_fixed_words_and_the_terminal_keeps_the_real_path(home):
+    from knight import paths
+
+    where = paths.home()
+    call = {"engagement": "lab-001", "run_id": "cl", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test"}
+    sealed.key("lab-001")
+    result = run.Result("refused", call, reasons=[f"cannot read {where}/knight.toml"])
+    path = run.write_record(result, {"cleanup": f"the guard's removal under {where}/guards was not confirmed"})
+    record = json.loads(sealed.text(path))
+    entry = audit.read("lab-001")[-1]["data"]
+    assert record["reasons"] == entry["reasons"] == [f"cannot read {paths.KNIGHT_HOME_WORDS}/knight.toml"]
+    assert record["cleanup"] == entry["cleanup"] == f"the guard's removal under {paths.KNIGHT_HOME_WORDS}/guards was not confirmed"
+    assert result.reasons == [f"cannot read {where}/knight.toml"] and str(where) in result.cleanup

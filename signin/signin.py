@@ -70,6 +70,24 @@ and no session is printed on any path. Every buffer that held the frame, the
 password or the session is zeroed once used, on every path. The harness
 parses the line (src/knight/parse.py, signin_v1).
 
+With --swap as its first argument the tool tests whether one test
+account can read an object another owns. It takes the sign-in flags but
+--check-path, then --request-method (GET or HEAD) and --request-path (origin
+form, at most 1,024 characters, as the replay tool's path), and --marker at
+most once (8 to 64 characters of letters, digits, _ and -, a fixed word that
+is no secret). It reads two frames from standard input, the owner's and then
+the actor's, and no byte after them, and signs in as each by the step above,
+the owner first. Then three times, a second apart, it sends the request as the
+owner, as the actor and with no session: the Host, User-Agent and Accept
+headers above, the session header the step's --session-send gives (none for
+the read with no session), then Connection: close, and no body. It follows no
+redirect. It prints one JSON line, owner_signin_status, actor_signin_status,
+rounds, error and nonce: rounds a list of each round finished, each holding
+owner, actor and none, each of those status, body_sha256, body_bytes and
+marker_seen (whether the body holds the marker, null with no --marker). The
+same rules hold: no header value, body, user name, password or session is
+printed, and every buffer that held a frame, a session or a reply is zeroed.
+
 Standard library only, so nothing is installed in the image.
 """
 
@@ -190,23 +208,25 @@ def _joined(parts: list[bytes | bytearray | memoryview]) -> bytearray:
     return out
 
 
-def signin_arguments(argv: list[str]) -> dict[str, str]:
-    """--signin, then the thirteen flags, each given once with a value, checked. Raises Stop: proxy_refused for any
-    --proxy, then bad_argument for anything else out of form, a first argument that is not --signin too. The name an
-    https certificate is checked for is the Host header's host (server_name), never a value of its own."""
+def signin_arguments(argv: list[str], mode: str = "--signin", flags: tuple[str, ...] = SIGNIN_FLAGS,
+                     optional: tuple[str, ...] = ()) -> dict[str, str]:
+    """`mode`, then each of `flags` given once with a value, and each of `optional` at most once, checked: --signin and
+    the thirteen flags, or the swap mode's (swap_arguments). Raises Stop: proxy_refused for any --proxy, then
+    bad_argument for anything else out of form, a first argument that is not `mode` too. The name an https
+    certificate is checked for is the Host header's host (server_name), never a value of its own."""
     if any(word == "--proxy" or word.startswith("--proxy=") for word in argv):
         raise Stop("proxy_refused")
-    if argv[:1] != ["--signin"]:
+    if argv[:1] != [mode]:
         raise Stop("bad_argument")
     argv = argv[1:]
     if len(argv) % 2:
         raise Stop("bad_argument")
     given: dict[str, str] = {}
     for flag, value in zip(argv[::2], argv[1::2], strict=True):
-        if flag not in SIGNIN_FLAGS or flag in given:
+        if (flag not in flags and flag not in optional) or flag in given:
             raise Stop("bad_argument")
         given[flag] = value
-    if set(given) != set(SIGNIN_FLAGS):
+    if set(given) - set(optional) != set(flags):
         raise Stop("bad_argument")
     a = {flag[2:].replace("-", "_"): value for flag, value in given.items()}
     if a["scheme"] not in ("http", "https") or a["kind"] not in ("json", "form") or a["session_kind"] not in ("cookie", "bearer"):
@@ -214,7 +234,7 @@ def signin_arguments(argv: list[str]) -> dict[str, str]:
     if not PORT.fullmatch(a["port"]) or int(a["port"]) > 65535:
         raise Stop("bad_argument")
     for key in ("path", "check_path"):
-        if len(a[key]) > MAX_SIGNIN_PATH or not SIGNIN_PATH.fullmatch(a[key]):
+        if key in a and (len(a[key]) > MAX_SIGNIN_PATH or not SIGNIN_PATH.fullmatch(a[key])):
             raise Stop("bad_argument")
     if not all(FIELD.fullmatch(a[key]) for key in ("username_field", "password_field", "session_name")):
         raise Stop("bad_argument")
@@ -252,11 +272,12 @@ def signin_arguments(argv: list[str]) -> dict[str, str]:
     return a
 
 
-def read_frame(stream: Any) -> bytearray:
-    """The one frame of `stream`, <user name>:<password>, in a buffer the caller zeroes. Raises Stop("bad_frame") for a
-    short header, a length of 0 or past MAX_FRAME (refused before any byte of it is read), fewer bytes than the
-    length, any byte after them, a byte outside printable ASCII with no space, or no `:` with a byte on each side.
-    Every byte read past the header is zeroed before the refusal."""
+def read_frame(stream: Any, last: bool = True) -> bytearray:
+    """The next frame of `stream`, <user name>:<password>, in a buffer the caller zeroes. Raises Stop("bad_frame") for
+    a short header, a length of 0 or past MAX_FRAME (refused before any byte of it is read), fewer bytes than the
+    length, any byte after them when it is the `last` frame, a byte outside printable ASCII with no space, or no `:`
+    with a byte on each side. Every byte read past the header is zeroed before the refusal. The swap mode reads the
+    owner's frame with `last` False, then the actor's, the last."""
     header = bytearray(FRAME_HEADER)
     if _fill(stream, header) != FRAME_HEADER:
         raise Stop("bad_frame")
@@ -265,7 +286,7 @@ def read_frame(stream: Any) -> bytearray:
         raise Stop("bad_frame")
     data, after = bytearray(length), bytearray(1)
     try:
-        if _fill(stream, data) != length or _fill(stream, after):
+        if _fill(stream, data) != length or (last and _fill(stream, after)):
             raise Stop("bad_frame")
         if any(not 0x21 <= byte <= 0x7E for byte in data) or not 0 < data.find(b":") < length - 1:
             raise Stop("bad_frame")
@@ -406,10 +427,11 @@ def _chunks(buf: bytearray, at: int, end: int) -> list[tuple[int, int]] | None:
             at = stop + 2
 
 
-def receive(sock: socket.socket, deadline: float, reply: Reply) -> None:
+def receive(sock: socket.socket, deadline: float, reply: Reply, head: bool = False) -> None:
     """Read one reply from `sock` into `reply` by its framing: Content-Length, chunked, or to the close. Raises Stop:
     timeout past the deadline, reply_too_large past MAX_REPLY, bad_reply for a reply out of form. The status is kept
-    in `reply` as soon as the head is read, whatever comes after."""
+    in `reply` as soon as the head is read, whatever comes after. With `head` the reply answers a HEAD, so it ends at
+    its head whatever length it names (RFC 9110 section 9.3.2)."""
     buf = reply.buffer
     head_end, need, chunked = -1, None, False
     with memoryview(buf) as view:
@@ -435,7 +457,7 @@ def receive(sock: socket.socket, deadline: float, reply: Reply) -> None:
                     if len(lengths) > 1 or any(LENGTH.fullmatch(v) is None for v in lengths):
                         raise Stop("bad_reply")
                     chunked = bool(codings)
-                    if reply.status in (204, 304):
+                    if reply.status in (204, 304) or head:
                         need = head_end + 4
                     elif lengths:
                         need = head_end + 4 + int(lengths.pop())
@@ -468,7 +490,7 @@ def tls_context() -> ssl.SSLContext:
     return context
 
 
-def exchange(a: dict[str, str], request: bytearray, reply: Reply) -> None:
+def exchange(a: dict[str, str], request: bytearray, reply: Reply, head: bool = False) -> None:
     """Send `request` to --address and --port alone and read the one reply, within DEADLINE_SECONDS. Over https the
     connection is wrapped first, its certificate checked against BUNDLE for server_name, and nothing is written until
     that passes. Raises Stop: refused when no connection is made, tls_failed when the handshake or the check fails,
@@ -491,7 +513,7 @@ def exchange(a: dict[str, str], request: bytearray, reply: Reply) -> None:
             except OSError:
                 raise Stop("tls_failed") from None
         sock.sendall(request)
-        receive(sock, deadline, reply)
+        receive(sock, deadline, reply, head)
     except TimeoutError:
         raise Stop("timeout") from None
     except OSError:
@@ -676,6 +698,47 @@ def _bearer(a: dict[str, str], reply: Reply) -> tuple[int, int]:
     return at + 1, end - 1
 
 
+def signed_session(a: dict[str, str], frame: bytearray, held: list[bytearray], out: dict[str, Any], key: str) -> bytearray:
+    """Sign in with `frame` by the account's step: one POST of --path, its status put in out[key] whatever follows,
+    and the session the reply gives, in a buffer the caller zeroes. Every buffer made here is put in `held` for the
+    caller to zero on every path, and the frame, the body, the request and the reply are zeroed once used."""
+    body = signin_body(a, frame)
+    held.append(body)
+    zero(frame)
+    kind = b"application/json" if a["kind"] == "json" else b"application/x-www-form-urlencoded"
+    post = _joined([request_head(a, "POST", a["path"]), b"Content-Type: ", kind, b"\r\nContent-Length: ",
+                    str(len(body)).encode("ascii"), b"\r\nConnection: close\r\n\r\n", body])
+    held.append(post)
+    zero(body)
+    first = Reply()
+    held.append(first.buffer)
+    try:
+        exchange(a, post, first)
+    finally:
+        zero(post)
+        out[key] = first.status
+    session = take_session(a, first)
+    held.append(session)
+    zero(first.buffer)
+    return session
+
+
+def session_header(a: dict[str, str], session: bytearray) -> bytes:
+    """The start of the header that carries `session`, up to the session itself: `Cookie: <name>=` for a cookie,
+    `Authorization: Bearer ` for a bearer, and `Cookie: <cookie_name>=` with --session-send cookie:<name>."""
+    if a["session_send"] == "header":
+        return (b"Cookie: " + a["session_name"].encode() + b"=") if a["session_kind"] == "cookie" else b"Authorization: Bearer "
+    # Sent as the named cookie whatever its kind, so the session must be a cookie value too, matched here before the
+    # request is built; a bearer session has passed BEARER_VALUE in take_session as well. This match is defence in
+    # depth: every byte BEARER_VALUE takes is a cookie octet, and a cookie session has
+    # passed COOKIE_VALUE in take_session already, so no session that reaches here fails it today. It stays so that a
+    # later change to either pattern cannot put a byte that ends or splits the Cookie header on the wire, and it has
+    # no test, as no session can reach it.
+    if COOKIE_VALUE.fullmatch(session) is None:
+        raise Stop("bad_session")
+    return b"Cookie: " + a["session_send"].partition(":")[2].encode() + b"="
+
+
 def signin(argv: list[str]) -> int:
     """The sign-in mode: print one line of SIGNIN_KEYS and return 0, whatever its word.
 
@@ -691,36 +754,9 @@ def signin(argv: list[str]) -> int:
         a = signin_arguments(argv)
         frame = read_frame(sys.stdin.buffer.raw)
         held.append(frame)
-        body = signin_body(a, frame)
-        held.append(body)
-        zero(frame)
-        kind = b"application/json" if a["kind"] == "json" else b"application/x-www-form-urlencoded"
-        post = _joined([request_head(a, "POST", a["path"]), b"Content-Type: ", kind, b"\r\nContent-Length: ",
-                        str(len(body)).encode("ascii"), b"\r\nConnection: close\r\n\r\n", body])
-        held.append(post)
-        zero(body)
-        first = Reply()
-        held.append(first.buffer)
-        try:
-            exchange(a, post, first)
-        finally:
-            zero(post)
-            out["signin_status"] = first.status
-        session = take_session(a, first)
-        held.append(session)
-        zero(first.buffer)
+        session = signed_session(a, frame, held, out, "signin_status")
         out["session_sha256"] = hashlib.sha256(session).hexdigest()
-        carry = (b"Cookie: " + a["session_name"].encode() + b"=") if a["session_kind"] == "cookie" else b"Authorization: Bearer "
-        if a["session_send"] != "header":
-            # Sent as the named cookie whatever its kind, so the session must be a cookie value too, matched here
-            # before the check request is built; a bearer session has passed BEARER_VALUE in take_session as well.
-            # This match is defence in depth: every byte BEARER_VALUE takes is a cookie
-            # octet, and a cookie session has passed COOKIE_VALUE in take_session already, so no session that reaches
-            # here fails it today. It stays so that a later change to either pattern cannot put a byte that ends or
-            # splits the Cookie header on the wire, and it has no test, as no session can reach it.
-            if COOKIE_VALUE.fullmatch(session) is None:
-                raise Stop("bad_session")
-            carry = b"Cookie: " + a["session_send"].partition(":")[2].encode() + b"="
+        carry = session_header(a, session)
         get = _joined([request_head(a, "GET", a["check_path"]), carry, session, b"\r\nConnection: close\r\n\r\n"])
         held.append(get)
         zero(session)
@@ -754,8 +790,105 @@ def signin(argv: list[str]) -> int:
     return 0
 
 
+# --- swap mode (--swap) -----------------------------------------------------------------------------------------------
+# Sign in as two test accounts of one sign-in step, the owner's frame first and the actor's second, then
+# read one object ROUNDS times in turn as the owner, as the actor and with no session, GAP_SECONDS apart, and print one
+# JSON line: each sign-in's status, each read's status, body hash and length and whether the body holds the call's
+# marker, an error word and the nonce. The module docstring's rules for the sign-in hold here too; nothing in this
+# part prints, logs or raises a header value, a body or a secret.
+
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SEND_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
+SWAP_WHO = ("owner", "actor", "none")
+# The sign-in step's flags but the check path, then the object's method and path; --marker may be left out.
+SWAP_FLAGS = (*(flag for flag in SIGNIN_FLAGS if flag != "--check-path"), "--request-method", "--request-path")
+SWAP_OPTIONAL = ("--marker",)
+SWAP_METHODS = ("GET", "HEAD")  # a read alone: the same request goes out nine times
+ROUNDS = 3
+GAP_SECONDS = 1
+REQUEST_PATH_MAX = 1024
+# Origin form: one leading slash and no second, every character printable ASCII but the backslash and #, so the path
+# can never name another host. The same rule as the replay tool's origin form, held to it by tests/test_signin.py.
+REQUEST_PATH = re.compile(r"/(?!/)[\x21\x22\x24-\x5b\x5d-\x7e]*")
+# A marker is a fixed word from the lab's answer key or the operator, never a secret: no dot, slash or colon, so it
+# can never read as an address, a host name or a path.
+MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
+
+def swap_arguments(argv: list[str]) -> dict[str, str]:
+    """--swap, the sign-in step's flags but --check-path, --request-method and --request-path, each once, and
+    --marker at most once, checked as signin_arguments checks them. Raises Stop as signin_arguments does."""
+    a = signin_arguments(argv, "--swap", SWAP_FLAGS, SWAP_OPTIONAL)
+    if a["request_method"] not in SWAP_METHODS:
+        raise Stop("bad_argument")
+    if len(a["request_path"]) > REQUEST_PATH_MAX or REQUEST_PATH.fullmatch(a["request_path"]) is None:
+        raise Stop("bad_argument")
+    if "marker" in a and MARKER.fullmatch(a["marker"]) is None:
+        raise Stop("bad_argument")
+    return a
+
+
+def swap_read(a: dict[str, str], session: bytearray | None, held: list[bytearray]) -> dict[str, Any]:
+    """One read of the object, with `session` or with none: its status, body hash and length, and whether the body
+    holds the marker (None when the call names none). A redirect is kept as its status and never followed."""
+    head = request_head(a, a["request_method"], a["request_path"])
+    parts: list[bytes | bytearray | memoryview] = [head]
+    if session is not None:
+        parts += [session_header(a, session), session, b"\r\n"]
+    request = _joined([*parts, b"Connection: close\r\n\r\n"])
+    held.append(request)
+    reply = Reply()
+    held.append(reply.buffer)
+    try:
+        exchange(a, request, reply, a["request_method"] == "HEAD")
+    finally:
+        zero(request)
+    with memoryview(reply.buffer) as view:
+        body = _joined([view[start:end] for start, end in reply.body])
+    held.append(body)
+    zero(reply.buffer)
+    seen = body.find(a["marker"].encode("ascii")) >= 0 if "marker" in a else None
+    read = {"status": reply.status, "body_sha256": hashlib.sha256(body).hexdigest(), "body_bytes": len(body),
+            "marker_seen": seen}
+    zero(body)
+    return read
+
+
+def swap(argv: list[str]) -> int:
+    """The swap mode: print one line of SWAP_KEYS and return 0, whatever its word, as signin does. `rounds` holds each
+    round finished before a failure, and is null when the run ended before both sign-ins went through."""
+    nonce = secrets.token_hex(NONCE_BYTES)
+    out: dict[str, Any] = {**dict.fromkeys(SWAP_KEYS), "nonce": nonce}
+    held: list[bytearray] = []
+    try:
+        a = swap_arguments(argv)
+        frames = [read_frame(sys.stdin.buffer.raw, last=False)]
+        held.append(frames[0])
+        frames.append(read_frame(sys.stdin.buffer.raw))
+        held.append(frames[1])
+        owner = signed_session(a, frames[0], held, out, "owner_signin_status")
+        actor = signed_session(a, frames[1], held, out, "actor_signin_status")
+        rounds: list[dict[str, Any]] = []
+        out["rounds"] = rounds
+        for count in range(ROUNDS):
+            if count:
+                time.sleep(GAP_SECONDS)
+            rounds.append(dict(zip(SWAP_WHO, (swap_read(a, owner, held), swap_read(a, actor, held), swap_read(a, None, held)),
+                                   strict=True)))
+    except Stop as stop:
+        out["error"] = stop.word
+    except Exception:
+        out = {**dict.fromkeys(SWAP_KEYS), "error": "fault", "nonce": nonce}
+    finally:
+        for buffer in held:
+            zero(buffer)
+    sys.stdout.write(json.dumps(out, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str]) -> int:
-    return signin(argv)
+    return swap(argv) if argv[:1] == ["--swap"] else signin(argv)
 
 
 if __name__ == "__main__":

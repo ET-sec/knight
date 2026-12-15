@@ -73,6 +73,7 @@ checks_but_approval if {
 	not listener_is_target
 	metadata_reach_ok
 	accounts_ok
+	owner_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -1459,6 +1460,7 @@ signed if {
 	nonempty(a.exec_sha256)
 	a.exec_sha256 == input.exec_sha256
 	object.get(a, "account", null) == object.get(input, "account", null)
+	object.get(a, "owner_account", null) == object.get(input, "owner_account", null)
 	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
 }
 
@@ -2061,6 +2063,55 @@ account_listed if {
 accounts_ok if not account_given
 
 accounts_ok if account_listed
+
+# A two-account read names a second test account, the owner whose
+# object the account reads (owner_account). The owner must be an id the
+# signed scope lists for the call's own target, another id than the account,
+# and sign in by the same step as the account, since the swap signs both in by
+# one; it is named only beside an account. Its effect is the account's own:
+# credential_use, which no scope waives, so only a signed approval runs it,
+# and `signed` holds the approval's owner equal to the call's.
+owner_given if "owner_account" in object.keys(input)
+
+owner_id if {
+	is_string(input.owner_account)
+	regex.match(`^[a-z0-9_-]{1,64}$`, input.owner_account)
+}
+
+owner_entries contains a if {
+	owner_id
+	listed := object.get(data.scope, "accounts", [])
+	is_array(listed)
+	some a in listed
+	a.id == input.owner_account
+	matches(a.target)
+}
+
+account_entries contains a if {
+	account_id
+	listed := object.get(data.scope, "accounts", [])
+	is_array(listed)
+	some a in listed
+	a.id == input.account
+	matches(a.target)
+}
+
+owner_listed if count(owner_entries) > 0
+
+owner_one_step if {
+	some o in owner_entries
+	some a in account_entries
+	object.get(o, "signin", null) == object.get(a, "signin", null)
+}
+
+owner_ok if not owner_given
+
+owner_ok if {
+	owner_listed
+	account_listed
+	input.owner_account != input.account
+	owner_one_step
+}
 
 staging_ok if not staging_only_call
 
@@ -3082,6 +3133,7 @@ osint_checks if {
 	scope_targets_ascii
 	osint_sound
 	osint_subject_ok
+	not "owner_account" in object.keys(input)
 	not osint_subject_excluded
 	not osint_subject_is_decoy
 	osint_source_ok
@@ -3108,6 +3160,8 @@ osint_checks if {
 # The API scan's five fields join them: the
 # harness sets them on a zap.api call alone, from the scope entry that lists the definition for the call's origin, and
 # an osint call scans no API.
+# api_map_scripts joins them: the harness sets it on an api-map call alone, the script paths it
+# listed from crawl records the chain vouches for, and an osint call fetches no script of a target.
 osint_no_listener_fields if {
 	not "callback_address" in object.keys(input)
 	not "callback_port" in object.keys(input)
@@ -3121,6 +3175,7 @@ osint_no_listener_fields if {
 	not "api_values" in object.keys(input)
 	not "api_sha256" in object.keys(input)
 	not "api_scheme" in object.keys(input)
+	not "api_map_scripts" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run
@@ -3393,11 +3448,56 @@ deny contains msg if {
 	msg := sprintf("test account %q is not listed in the signed scope for target %q", [input.account, target])
 }
 
+# The owner of a two-account read, each refusal naming ids and the
+# target alone.
+deny contains msg if {
+	not osint_call
+	owner_given
+	not account_given
+	msg := sprintf("the call for target %q names an owner account and no account to read as, so nothing is compared", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	owner_given
+	not owner_id
+	msg := sprintf("the owner account this call names for target %q is not an id of 1 to 64 lower-case letters, digits, hyphens or underscores, so it names no test account of the signed scope", [target])
+}
+
+deny contains msg if {
+	not osint_call
+	owner_id
+	not owner_listed
+	msg := sprintf("test account %q named as the owner is not listed in the signed scope for target %q", [input.owner_account, target])
+}
+
+deny contains msg if {
+	not osint_call
+	owner_id
+	account_id
+	input.owner_account == input.account
+	msg := sprintf("test account %q is named as both the owner and the account, and a two-account read compares two accounts", [input.account])
+}
+
+deny contains msg if {
+	not osint_call
+	owner_listed
+	account_listed
+	input.owner_account != input.account
+	not owner_one_step
+	msg := sprintf("test accounts %q and %q sign in by different steps in the signed scope, and a two-account read signs both in by one", [input.owner_account, input.account])
+}
+
 # --- OSINT reasons -------------------------------------------------------------
 
 deny contains "an OSINT call names a subject, never a test account; remove account" if {
 	osint_call
 	"account" in object.keys(input)
+}
+
+deny contains "an OSINT call names a subject, never a test account; remove owner_account" if {
+	osint_call
+	"owner_account" in object.keys(input)
 }
 
 deny contains "an OSINT call names a subject, never a target; remove target" if {

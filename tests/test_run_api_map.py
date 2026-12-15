@@ -1,0 +1,344 @@
+"""The run loop's script list for the static API mapper (plan-adds-attack.md section 2).
+
+The api-map static profile's only work list is script paths, and the harness builds it: the same-origin script paths
+of every finished scrapling fetch of the engagement that the audit chain vouches for, for the call's target, port and
+scheme. No operator and no model types a path: the profile has no input for one, and a caller's own harness field is
+dropped before anything reads it. Each test here failed before the fix: no api-map profile and no script list.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import conftest
+import sealed
+from knight import keystore, profile, records, run, tools
+from opabin import needs_opa
+from test_run import docker, home, verified  # noqa: F401 (fixtures)
+
+ENGAGEMENT = "lab-001"
+TARGET = "juice-shop.lab.test"
+MAP = {"engagement": ENGAGEMENT, "run_id": "m1", "lane": "web", "tool": "api-map", "profile": "static", "target": TARGET,
+       "inputs": {"scheme": "http", "port": 3000}}
+
+
+def page(path="/", *scripts):
+    return {"target": TARGET, "path": path, "status": 200, "content_type": "text/html", "server": None, "powered_by": None,
+            "location": None, "title": None, "forms": [], "scripts": list(scripts), "truncated": False,
+            "basis": {"status": "observed"}}
+
+
+def crawl(pages, run_id="c1", output=b"crawl", status="done", **over):
+    """A finished crawl written as run.execute writes one: its evidence kept, its record written and named in the
+    chain. `over` changes the recorded call."""
+    sealed.key(ENGAGEMENT)
+    inputs = {"scheme": over.pop("scheme", "http"), "port": over.get("egress_port", 3000), "max_pages": 50}
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch",
+            "target": TARGET, "egress_port": 3000, "inputs": inputs, **over}
+    result = run.Result(status, call, evidence_sha256=run.store_evidence(ENGAGEMENT, output + run_id.encode()), pages=pages)
+    return run.write_record(result, {})
+
+
+def scripts(call=MAP, scheme="http", port=3000):
+    return run.api_map_scripts(call, scheme, port)[0]
+
+
+# The list.
+
+
+def test_the_list_is_the_same_origin_script_paths_of_vouched_crawls_sorted_once_each(home):
+    crawl([page("/", "/main.js", "runtime.js", "/main.js"), page("/shop/index.html", "js/cart.js?v=3", "../vendor.js")])
+    crawl([page("/admin/", "/main.js", "/admin.js")], run_id="c2")
+    assert scripts() == ["/admin.js", "/main.js", "/runtime.js", "/shop/js/cart.js?v=3", "/vendor.js"]
+
+
+@pytest.mark.parametrize("script", [
+    "http://juice-shop.lab.test:3000/main.js", "https://cdn.example.test/lib.js", "//cdn.example.test/lib.js",
+    "/a b.js", "/a,b.js", "/café.js", "/x\\y.js", "/app.js;jsessionid={loot:url_secret}", "{loot:secret}/app.js",
+    "/" + "a" * 256 + ".js", "javascript:void(0)", "data:text/javascript,alert(1)", "", "?v=1", "#top",
+])
+def test_a_script_that_is_not_a_plain_path_of_the_origin_is_never_listed(home, script):
+    crawl([page("/", script, "/kept.js")])
+    assert scripts() == ["/kept.js"]
+
+
+@pytest.mark.parametrize("over", [{"target": "other.lab.test"}, {"egress_port": 8080}, {"scheme": "https"},
+                                  {"tool": "zap", "profile": "baseline"}, {"lane": "scout"}])
+def test_a_crawl_of_another_origin_tool_or_lane_gives_no_script(home, over):
+    crawl([page("/", "/other.js")], **over)
+    crawl([page("/", "/mine.js")], run_id="c2")
+    assert scripts() == ["/mine.js"]
+
+
+def test_a_failed_crawl_and_a_planted_record_give_no_script(home):
+    crawl([page("/", "/mine.js")])
+    crawl([page("/", "/failed.js")], run_id="c2", status="failed")
+    planted = {"status": "done", "call": {"lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET,
+                                          "egress_port": 3000, "inputs": {"scheme": "http"}},
+               "pages": [page("/", "/planted.js")]}
+    sealed.write(records.run_dir(ENGAGEMENT, "c1") / "20990101T000000000000Z-scrapling-done.json", json.dumps(planted))
+    assert scripts() == ["/mine.js"]
+
+
+def test_a_crawl_record_changed_after_the_call_refuses_the_list(home):
+    path = crawl([page("/", "/mine.js")])
+    sealed.write(path, sealed.text(path).replace("/mine.js", "/evil.js"))
+    with pytest.raises(profile.ProfileError, match="does not match the hash"):
+        scripts()
+
+
+def test_the_list_is_capped_and_an_engagement_with_no_crawl_has_none(home):
+    sealed.key(ENGAGEMENT)
+    assert scripts() == []
+    crawl([page(f"/p{i}", *(f"/s{i}-{j}.js" for j in range(8))) for i in range(12)])
+    got = scripts()
+    assert len(got) == run.parse.MAX_API_SCRIPTS == 64 and got == sorted(got)
+
+
+# The profile and the call.
+
+
+def test_the_profile_is_recon_one_origin_and_takes_no_script_input():
+    prof = profile.load("web", "api-map", catalog_profile="static")
+    entry = tools.catalog()["api-map"]
+    assert prof.tool_class == "recon" and entry["profiles"] == {"static": "recon"} and entry["single_port"] == ["static"]
+    assert (entry["origin"], entry["status"], entry["lanes"], entry["code"]) == ("in_house", "proposed", ["web"], "api-map/")
+    assert sorted(prof.data["inputs"]) == ["port", "scheme"] and prof.data["parser"] == "api_map_v1"
+    for argv in prof.data["argv_by_profile"].values():
+        assert argv[argv.index("--scripts") + 1] == "{api_map.scripts}" and "--method" not in argv
+    for own in ({"scripts": ["/evil.js"]}, {"scripts": "/evil.js"}, {"method": "POST"}, {"paths": "/x"}):
+        with pytest.raises(profile.ProfileError):
+            prof.values({"scheme": "http", "port": 3000, **own})
+    assert "api_map_scripts" in run.HARNESS_ONLY
+
+
+def test_a_call_runs_on_the_harnesss_list_and_a_callers_own_list_is_dropped(home, verified):
+    crawl([page("/", "/main.js", "/vendor.js")])
+    result = run.execute(dict(MAP, api_map_scripts=["/evil.js"]), verified[0], verified[2], dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.argv[result.argv.index("--scripts") + 1] == "/main.js,/vendor.js"
+    assert result.call["api_map_scripts"] == ["/main.js", "/vendor.js"] and "evil" not in json.dumps(result.argv)
+    assert result.argv[:2] == ["api-map", "--address"] and "--rate" in result.argv
+
+
+def test_a_call_that_brings_a_script_input_is_refused_before_the_gate(home, verified, monkeypatch):
+    crawl([page("/", "/main.js")])
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    call = dict(MAP, inputs={"scheme": "http", "port": 3000, "scripts": ["/evil.js"]})
+    result = run.execute(call, verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.failure_class == run.failure.POLICY, result.reasons
+
+
+def test_a_call_with_no_vouched_crawl_of_its_origin_is_refused_before_the_gate(home, verified, monkeypatch):
+    sealed.key(ENGAGEMENT)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    result = run.execute(dict(MAP), verified[0], verified[2], dry_run=True)
+    assert result.status == "refused" and result.reasons == [run.NO_API_MAP_SCRIPTS]
+    assert result.failure_class == run.failure.POLICY
+
+
+def test_the_list_is_inside_the_argument_hash(home, verified):
+    crawl([page("/", "/main.js")])
+    one = run.execute(dict(MAP), verified[0], verified[2], dry_run=True)
+    crawl([page("/", "/later.js")], run_id="c2")
+    two = run.execute(dict(MAP), verified[0], verified[2], dry_run=True)
+    assert one.call["args_sha256"] != two.call["args_sha256"]
+    with pytest.raises(run.RunError, match="args_sha256"):
+        run.execute(dict(MAP, args_sha256=one.call["args_sha256"]), verified[0], verified[2], dry_run=True)
+
+
+
+MAP_READER_WORDS = ("an API map call reads its script list from the engagement's sealed evidence, and this run was given no "
+                    "reader that holds lab-001's key; run it from knight run, which unlocks the key once before the first call")
+
+
+def passphrase_custody(verified, monkeypatch) -> list[str]:
+    """ENGAGEMENT's key under passphrase custody with one crawl of 96 script paths, the process holding no unwrapped
+    key, and a terminal whose every passphrase prompt lands in the list this returns."""
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope=verified[0])
+    crawl([page(f"/p{i}", *(f"/s{i}-{j}.js" for j in range(8))) for i in range(12)])
+    records.forget()
+    asked: list[str] = []
+    monkeypatch.setattr(keystore, "passphrase_prompt", conftest.REAL_PASSPHRASE_PROMPT)
+    monkeypatch.setattr(keystore.getpass, "getpass", lambda prompt: asked.append(prompt) or conftest.TEST_PASSPHRASE.decode())
+    # A terminal is there to ask on, so a run that opened its own reader would reach getpass and show in `asked`.
+    monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: True)
+    return asked
+
+
+def test_a_call_under_passphrase_custody_never_asks_inside_the_run(home, verified, monkeypatch):
+    # Failed before its fix: the list builder opened its own reader, so under passphrase custody the run loop
+    # asked for the passphrase in the middle of the run and then held the evidence key its command never asked for.
+    asked = passphrase_custody(verified, monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    alone = run.execute(dict(MAP), verified[0], verified[2])
+    assert alone.status == "refused" and alone.failure_class == run.failure.INFRA_FATAL, (alone.failure_class, alone.reasons)
+    assert alone.reasons == [MAP_READER_WORDS] == [run.NO_MAP_READER.format(engagement=ENGAGEMENT)]
+    assert asked == [] and not records.open(ENGAGEMENT).unlocked
+    # Refused before the list was read: the call names no script and its record has no count.
+    assert "api_map_scripts" not in alone.call and alone.record is not None
+    # An unlocked reader for another engagement is no reader for this call.
+    sealed.key("lab-002")
+    other = records.open("lab-002").unlock()
+    assert other.unlocked
+    stranger = run.execute(dict(MAP), verified[0], verified[2], reader=other)
+    assert stranger.status == "refused" and stranger.reasons == [MAP_READER_WORDS], stranger.reasons
+    assert stranger.failure_class == run.failure.INFRA_FATAL and asked == [] and not records.open(ENGAGEMENT).unlocked
+
+
+def test_the_command_unlocks_its_reader_once_for_a_batch_that_holds_an_api_map_call(home, verified, monkeypatch):
+    # Failed before its fix: replay_reader gave None for a batch with no replay, so no api-map call had a reader.
+    asked = passphrase_custody(verified, monkeypatch)
+    crawling = {"engagement": ENGAGEMENT, "run_id": "c9", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET,
+                "inputs": {"scheme": "http", "port": 3000}}
+    assert run.replay_reader([crawling], ENGAGEMENT) is None and asked == [] and not records.open(ENGAGEMENT).unlocked
+    reader = run.replay_reader([crawling, dict(MAP)], ENGAGEMENT)
+    assert reader is not None and reader.engagement == ENGAGEMENT and reader.unlocked and len(asked) == 1
+    # The reader the command unlocked serves the list, and the run asks nothing more.
+    noted: dict = {}
+    call = dict(MAP)
+    prof = profile.load("web", "api-map", catalog_profile="static")
+    slots = run.api_map_slots(prof, call, {"scheme": "http"}, 3000, reader, noted)
+    assert slots == {profile.API_MAP_SLOT: ",".join(call["api_map_scripts"])} and len(asked) == 1
+
+
+@needs_opa
+def test_a_call_given_the_commands_reader_reaches_the_gate_and_its_record_counts_the_paths_found(home, verified, docker, monkeypatch):
+    # Failed before the fix: with a reader or without, the run opened its own; and the
+    # record named the 64 paths asked for with nothing to say 96 were found.
+    asked = passphrase_custody(verified, monkeypatch)
+    reader = run.replay_reader([dict(MAP)], ENGAGEMENT)
+    assert len(asked) == 1
+    result = run.execute(dict(MAP), verified[0], verified[2], reader=reader)
+    # The catalog row is proposed, so the gate refuses the call: it got that far, and its record is written.
+    assert result.status == "refused" and any('has status "proposed"' in reason for reason in result.reasons), result.reasons
+    assert result.failure_class != run.failure.INFRA_FATAL and len(asked) == 1 and docker.calls == []
+    (entry,) = [e for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("tool") == "api-map"]
+    body = reader.read_record(entry["data"])
+    assert body["api_map"] == {"found": 96, "cut": True} and len(body["call"]["api_map_scripts"]) == 64
+    assert len(asked) == 1
+
+
+def test_the_slot_notes_how_many_paths_were_found_and_whether_the_cap_cut_the_list(home):
+    # The read's first note, failed before its fix: nothing beside the list said how many paths the crawls named.
+    prof = profile.load("web", "api-map", catalog_profile="static")
+    crawl([page("/", "/a.js", "/b.js", "https://cdn.example.test/lib.js")])
+    noted: dict = {}
+    run.api_map_slots(prof, dict(MAP), {"scheme": "http"}, 3000, None, noted)
+    assert noted == {"api_map": {"found": 2, "cut": False}}
+    crawl([page(f"/p{i}", *(f"/s{i}-{j}.js" for j in range(8))) for i in range(8)], run_id="c2")
+    call, noted = dict(MAP), {}
+    run.api_map_slots(prof, call, {"scheme": "http"}, 3000, None, noted)
+    assert noted == {"api_map": {"found": 66, "cut": True}} and len(call["api_map_scripts"]) == 64
+    # The builder gives the count beside the list it cut.
+    assert run.api_map_scripts(MAP, "http", 3000)[1] == 66
+    # A profile with no script slot notes nothing and reads no record.
+    other, noted = profile.load("web", "scrapling", catalog_profile="fetch"), {}
+    assert run.api_map_slots(other, dict(MAP), {"scheme": "http"}, 3000, None, noted) == {} and noted == {}
+
+
+# --- one pin for each mutant of run.py no test caught ----------------
+
+
+def test_a_page_path_that_is_not_text_gives_no_script_and_stops_nothing(home):
+    # run.py 3152, the first "or" made "and": a page path that is not text went on to startswith and raised.
+    crawl([page("/", "/ok.js"), dict(page("/", "/never.js"), path=None), dict(page("/", "/never.js"), path=7)])
+    assert scripts() == ["/ok.js"]
+
+
+def test_an_empty_script_source_lists_no_script(home):
+    # run.py 3153 deleted: an empty source resolved to the page's own path, which was then listed as a script.
+    crawl([page("/shop/index.html", "", "/ok.js")])
+    assert scripts() == ["/ok.js"]
+
+
+def test_a_script_source_the_url_reader_refuses_lists_no_script_and_stops_nothing(home):
+    # run.py 3157 deleted: a source urlsplit refuses (an unclosed IPv6 bracket) left its parts unset and raised.
+    crawl([page("/", "http://[::1/x.js", "/ok.js")])
+    assert scripts() == ["/ok.js"]
+
+
+def test_the_list_builder_refuses_a_reader_of_another_engagement(home):
+    # run.py 3183 deleted: the builder read through another engagement's reader; only the run loop's own check, before
+    # the builder, refused it.
+    crawl([page("/", "/ok.js")])
+    sealed.key("lab-002")
+    other = records.open("lab-002").unlock()
+    with pytest.raises(profile.ProfileError, match="another engagement"):
+        run.api_map_scripts(MAP, "http", 3000, reader=other)
+
+
+def test_a_chain_entry_that_is_not_a_call_is_never_read_as_a_crawl(home, monkeypatch):
+    # run.py 3189, the first "or" made "and": an entry of another kind whose data held a done crawl was read as one.
+    crawl([page("/", "/mine.js")])
+    crawl([page("/", "/other.js")], run_id="c2", status="failed")
+    real = records.counted
+
+    def counted(engagement, upto=None):
+        head, entries = real(engagement, upto)
+        failed = [e for e in entries if e.get("kind") == "call" and e["data"].get("status") == "failed"]
+        planted = [{**e, "kind": "note", "data": {**e["data"], "status": "done"}} for e in failed]
+        return head, [*entries, *planted]
+
+    monkeypatch.setattr(records, "counted", counted)
+    assert scripts() == ["/mine.js"]
+
+
+@pytest.mark.parametrize(("recorded", "given"), [(3000.0, 3000), (1, True)])
+def test_a_port_that_is_not_a_whole_number_on_either_side_matches_no_crawl(home, recorded, given):
+    # run.py 3196, the first "or" made "and": a port that is not an int on one side went on to compare equal.
+    crawl([page("/", "/other.js")], egress_port=recorded)
+    assert scripts(port=given) == []
+
+
+def test_a_crawl_whose_stored_evidence_is_missing_refuses_the_list(home):
+    # run.py 3200 deleted: a crawl record was listed with no check that the evidence it cites is still stored.
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "c1", "lane": "web", "tool": "scrapling", "profile": "fetch",
+            "target": TARGET, "egress_port": 3000, "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}
+    run.write_record(run.Result("done", call, evidence_sha256="0" * 64, pages=[page("/", "/mine.js")]), {})
+    with pytest.raises(profile.ProfileError, match="is missing"):
+        scripts()
+
+
+def test_a_page_that_is_not_a_record_or_whose_scripts_are_not_a_list_gives_no_script(home):
+    # run.py 3202, "and" made "or": a scripts field that is text was read one character at a time, and a page that is
+    # not a record raised.
+    crawl([page("/", "/ok.js"), dict(page("/shop/index.html"), scripts="app.js")])
+    crawl([page("/", "/ok.js"), "/junk.js"], run_id="c2")
+    assert scripts() == ["/ok.js"]
+
+
+def _refused_record(verified, monkeypatch):
+    """An api-map call on passphrase_custody's crawl of 96 paths, refused after its list is built: the result and its
+    record, read from the chain."""
+    passphrase_custody(verified, monkeypatch)
+    reader = run.replay_reader([dict(MAP)], ENGAGEMENT)
+    result = run.execute(dict(MAP), verified[0], verified[2], reader=reader)
+    entries = [e for e in records.chain(ENGAGEMENT) if e.get("kind") == "call" and e["data"].get("tool") == "api-map"]
+    assert len(entries) == 1, entries
+    return result, reader.read_record(entries[0]["data"])
+
+
+def test_a_call_the_binding_refuses_is_recorded_with_what_its_list_found(home, verified, docker, monkeypatch):
+    # run.py 3600 deleted: a call whose exec hash could not be built was refused with no record, and so with no count of
+    # the paths its list found.
+
+    def refuse(bound):
+        raise run.binding.BindingError("pinned: the binding refuses this call")
+
+    monkeypatch.setattr(run.binding, "output_cap", refuse)
+    result, body = _refused_record(verified, monkeypatch)
+    assert result.status == "refused" and result.reasons == ["pinned: the binding refuses this call"] and docker.calls == []
+    assert body["api_map"] == {"found": 96, "cut": True}
+
+
+def test_a_call_a_control_refuses_is_recorded_with_what_its_list_found(home, verified, docker, monkeypatch):
+    # run.py 3610 deleted: a call a change or control rule refused before the dry run returned had no record, and so no
+    # count of the paths its list found.
+    monkeypatch.setattr(run, "control_refusal", lambda *a, **k: "pinned: a control refuses this call")
+    result, body = _refused_record(verified, monkeypatch)
+    assert result.status == "refused" and result.reasons == ["pinned: a control refuses this call"] and docker.calls == []
+    assert body["api_map"] == {"found": 96, "cut": True}

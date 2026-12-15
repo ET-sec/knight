@@ -31,6 +31,16 @@ One small program, four roles, picked by the first argument:
   certificate and key and pipes both to it on stdin; it writes them owner
   only into the lab's tls volume and exits. The responder mounts that volume
   read only. No key is in the image or the repository.
+- `retest`: retest.lab.test, the host the retest flow's live test retests.
+  GET /search?q=<value> answers a value holding a quote with a
+  500 page holding SQLITE_ERROR, as Juice Shop's search does, so ZAP's active
+  scan raises rule 40018 there, until the fixed switch is set; every other
+  value, the empty one included, gets a 200 page with a body. The switch is
+  the file RETEST_SWITCH in the retest volume, which this role mounts read
+  only and reads on every request; nothing a request says moves it. It prints
+  one `REQUEST retest <method> <target>` line for each request it reads.
+- `retest-switch`: a one-shot. `lab.retest_fixed` pipes it one word on
+  stdin, `fixed` or `open`; it writes or removes the switch file and exits.
 
 Standard library only, and nothing here is vulnerable: every page is a fixed
 string with addresses filled in. The only state on disk is the tls volume's
@@ -281,10 +291,10 @@ def tls_context(folder: str, old: bool = False, legacy: bool = False) -> ssl.SSL
     return context
 
 
-ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair", "tlsbad", "https-pair", "https-slots")
+ROLES = ("lure", "decoy", "sink", "flip", "tls", "tls-pair", "tlsbad", "https-pair", "https-slots", "retest", "retest-switch")
 # The ports each role serves HTTP on; the sink answers on every port it listens on. The tls role serves 443 under TLS,
 # and OLD_TLS_PORT under the old listener's TLS.
-WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,), "tls": (TLS_PORT,)}
+WEB = {"lure": (80, 8080), "decoy": (80,), "flip": (80,), "tls": (TLS_PORT,), "retest": (80,)}
 # nmap 7.993's top 100 TCP ports (`--top-ports 100`, unchanged since 7.98; 7.993 ships 7.992's nmap-services as it
 # was), plus the ports the lure advertises.
 TOP100 = "7,9,13,21-23,25-26,37,53,79-81,88,106,110-111,113,119,135,139,143-144,179,199,389,427,443-445,465,513-515,543-544,548,554,587,631,646,873,990,993,995,1025-1029,1110,1433,1720,1723,1755,1900,2000-2001,2049,2121,2717,3000,3128,3306,3389,3986,4899,5000,5009,5051,5060,5101,5190,5357,5432,5631,5666,5800,5900,6000-6001,6646,7070,8000,8008-8009,8080-8081,8443,8888,9100,9999-10000,32768,49152-49157"
@@ -320,6 +330,54 @@ def log(role: str, peer: object, what: str) -> None:
         print(f"HIT {role} {peer} {what[:200]!r}", flush=True)
 
 
+# The retest role: its search path and the switch that fixes it, a file in the retest volume.
+RETEST_SEARCH = "/search"
+RETEST_SWITCH = "/run/retest/fixed"
+RETEST_WORDS = {"fixed": True, "open": False}
+# The page a quoted search value gets while the switch is off: Juice Shop's own words for a broken query, so the row of
+# catalog/verification.yaml that judges Juice Shop's finding judges this one alike.
+RETEST_ERROR = page("Error", '<h1>500 Internal Server Error</h1><p>SQLITE_ERROR: unrecognized token: "\'"</p>')
+RETEST_RESULT = json.dumps({"status": "success", "data": []}) + "\n"
+
+
+def retest_reply(target: str, fixed: bool) -> tuple[int, str, str, dict[str, str]]:
+    """The retest role's reply to `target`, the request target as sent: the search's error page for a quoted value while
+    not `fixed`, the search's normal answer for every other value, a page that links the search at the root, and a 404
+    for any other path."""
+    import urllib.parse
+
+    path, _, query = target.partition("?")
+    if path == "/":
+        return 200, "text/html", page("retest", '<p><a href="/search?q=apple">search</a></p>'), {}
+    if path != RETEST_SEARCH:
+        return 404, "text/html", page("Not found", ""), {}
+    values = urllib.parse.parse_qs(query, keep_blank_values=True).get("q", [""])
+    if not fixed and any("'" in value for value in values):
+        return 500, "text/html", RETEST_ERROR, {}
+    return 200, "application/json", RETEST_RESULT, {}
+
+
+def set_switch(given: bytes) -> int:
+    """The retest-switch role: one word, `fixed` or `open`, with one newline at most, sets or clears the switch; any
+    other input changes nothing and exits 1."""
+    word = given[:-1] if given.endswith(b"\n") else given
+    fixed = RETEST_WORDS.get(word.decode("ascii", "replace"))
+    if fixed is None:
+        print("retest-switch: give one word, fixed or open", file=sys.stderr)
+        return 1
+    try:
+        if fixed:
+            with open(RETEST_SWITCH, "w", encoding="ascii") as f:
+                f.write("fixed\n")
+        elif os.path.exists(RETEST_SWITCH):
+            os.remove(RETEST_SWITCH)
+    except OSError as e:
+        print(f"retest-switch: {e}", file=sys.stderr)
+        return 1
+    print(f"retest-switch {word.decode('ascii')}", flush=True)
+    return 0
+
+
 def http_handler(role: str, port: int):
     flip = Flip() if role == "flip" else None
 
@@ -336,7 +394,7 @@ def http_handler(role: str, port: int):
         log(role, peer, f"http:{port} {line}")
         parts = line.split(" ")
         path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
-        if role in ("flip", "tls", "tlsbad"):
+        if role in ("flip", "tls", "tlsbad", "retest"):
             # Method and path as sent, with anything unprintable replaced, so the live test can count what reached it.
             shown = [("".join(c if c.isprintable() else "?" for c in x))[:200] for x in (parts[0], parts[1] if len(parts) > 1 else "")]
             # The tls role names its listener's port too (443, or the old listener's OLD_TLS_PORT), so a count of one
@@ -345,6 +403,9 @@ def http_handler(role: str, port: int):
             print(f"REQUEST {said} {shown[0]} {shown[1]}", flush=True)
         if flip is not None:
             status, ctype, body, extra = flip.reply(path)
+        elif role == "retest":
+            # The query is the search's input, so the retest role reads the target as sent; the switch is read each time.
+            status, ctype, body, extra = retest_reply(parts[1] if len(parts) > 1 else "/", os.path.exists(RETEST_SWITCH))
         else:
             pages = (lure_pages() if role == "lure" else decoy_pages() if role == "decoy" else tls_pages() if role == "tls"
                      else tlsbad_pages() if role == "tlsbad" else {})
@@ -352,7 +413,7 @@ def http_handler(role: str, port: int):
             status, ctype, body, extra = pages.get("/" if role == "tlsbad" else path, (404, "text/html", page("Not found", ""), {}))
         data = body.encode("utf-8")
         headers = {"Content-Type": f"{ctype}; charset=utf-8", "Content-Length": str(len(data)), "Connection": "close", "Server": "lab", **extra}
-        reason = {200: "OK", 301: "Moved Permanently", 302: "Found", 403: "Forbidden", 404: "Not Found"}[status]
+        reason = {200: "OK", 301: "Moved Permanently", 302: "Found", 403: "Forbidden", 404: "Not Found", 500: "Internal Server Error"}[status]
         out = f"HTTP/1.1 {status} {reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
         # The flip service answers HEAD with the headers alone, as HTTP asks.
         writer.write(out.encode("utf-8") + (b"" if flip is not None and parts[0] == "HEAD" else data))
@@ -454,4 +515,6 @@ if __name__ == "__main__":
         sys.exit(fill_https())
     if sys.argv[1] == "https-slots":
         sys.exit(fill_slots())
+    if sys.argv[1] == "retest-switch":
+        sys.exit(set_switch(sys.stdin.buffer.read(16)))
     asyncio.run(main(sys.argv[1]))

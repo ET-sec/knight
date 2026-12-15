@@ -407,6 +407,9 @@ def append(
     the environment names (paths.py `home`, strict=False).
     """
     path = chain_path(engagement, strict=not follow_broken_tail)
+    # The places a reason must not name are worked out here, before the lock, so no look at the file system for them
+    # runs while every other writer waits.
+    places = paths.machine_places()
     paths.private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
@@ -433,9 +436,9 @@ def append(
                     prev, seq = _broken_tail(text, exc)
             written = []
             for lead_kind, lead_data in lead or ():
-                written.append(_entry(engagement, lead_kind, lead_data, prev, seq))
+                written.append(_entry(engagement, lead_kind, lead_data, prev, seq, places))
                 prev, seq = written[-1]["hash"], seq + 1
-            entry = _entry(engagement, kind, data, prev, seq)
+            entry = _entry(engagement, kind, data, prev, seq, places)
             written.append(entry)
             line = _lines(written)
             # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
@@ -447,9 +450,48 @@ def append(
     return entry
 
 
-def _entry(engagement: str, kind: str, data: dict[str, Any], prev: str, seq: int) -> dict[str, Any]:
-    # "sync" sits in the hashed body, so the hash vouches that the entry was written with a full flush.
-    entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data, "sync": "full"}
+# The keys of an entry's data whose text is a reason, an error or a cleanup's words: a refusal's or a failure's words,
+# which can quote a place on the operator's machine. Every string under one of them, at any depth, is written with
+# those places as fixed words (paths.unplaced). No other key is touched: a call start's daemon
+# socket can sit in the home folder, and the halt and knight reconcile dial it from the chain.
+# A halt row's `left_why`, a call's `gate_no_answer` and a plan note's `unavailable` hold such words too.
+REASON_KEYS = frozenset({"reason", "reasons", "kill_error", "stopped_error", "cleanup", "error", "why", "left_why", "gate_no_answer",
+                         "unavailable"})
+
+
+def _signed(value: Any) -> bool:
+    """Whether `value` is a signed document: a mapping that holds a non-empty `signature`, at the top of an entry's data
+    or at any depth, or a `statement` beside a `signature`. Its words are what was signed, so it is never rewritten."""
+    return isinstance(value, dict) and bool(value.get("signature")) and (isinstance(value.get("signature"), (str, dict)) or "statement" in value)
+
+
+def _unplaced(data: dict[str, Any], places: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+    """`data` with every string under a key of REASON_KEYS passed through paths.unplaced (`places`, or machine_places
+    when None), a tuple read as a list. A signed document (_signed), the whole data or one inside it, is kept as it is.
+    Data nested past the interpreter's limit raises AuditError, so nothing is written."""
+    if _signed(data):
+        return data
+    found = paths.machine_places() if places is None else places
+
+    def walk(value: Any, under: bool) -> Any:
+        if _signed(value):
+            return value
+        if isinstance(value, dict):
+            return {key: walk(item, under or key in REASON_KEYS) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(item, under) for item in value]
+        return paths.unplaced(value, found) if under and isinstance(value, str) else value
+
+    try:
+        return {key: walk(item, key in REASON_KEYS) for key, item in data.items()}
+    except RecursionError as exc:
+        raise AuditError("the entry's data is nested too deep to write; nothing is written") from exc
+
+
+def _entry(engagement: str, kind: str, data: dict[str, Any], prev: str, seq: int, places: list[tuple[str, str]] | None = None) -> dict[str, Any]:
+    # "sync" sits in the hashed body, so the hash vouches that the entry was written with a full flush. The data is
+    # hashed as written, after a place on this machine in a reason has become fixed words (_unplaced).
+    entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": _unplaced(data, places), "sync": "full"}
     entry["hash"] = _digest(entry)
     return entry
 

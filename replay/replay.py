@@ -26,7 +26,15 @@ else, no cookie, and no body unless the run is handed one (below):
 A request with one of the four STATE_METHODS changes state on the target, so a
 run sends it once: --sends 1, --ordinal 1 and no control, or the run is
 refused. Only the signed send profile names one, and it alone passes --state
-(STATE_FLAG), without which a state method is refused. Three of the four
+(STATE_FLAG), without which a state method is refused. The one exception is
+the race profile, which passes --burst (BURST_FLAG) beside
+--state: --sends then counts copies of the one request, from BURST_MIN to
+BURST_MAX, with ordinal 1 and no control, sent straight to the approved
+address over plain http. Every copy's connection is opened first, each copy is
+written but for its last byte, and then the last bytes go out together, so a
+single-use action on the target can be seen to take more than one (burst). It
+also passes --limit (LIMIT_FLAG), the uses the action allows, from 1 to below
+the copies, which the tool holds and the race judge reads. Three of the four
 (BODY_METHODS) may carry a body, handed over as --body-b64 with its hash in
 --body-sha256 and its type in --content-type, the three flags together or not
 at all. The value of --body-b64 is `b64:` and then the standard base64 of the
@@ -105,6 +113,18 @@ STATE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 BODY_METHODS = STATE_METHODS[:3]  # the three of them that may carry a body
 # The flag only the send profile's templates pass; a state-changing method is refused without it, and any other with it.
 STATE_FLAG = "--state"
+# The flag only the race profile's templates pass: with --state, --sends then counts copies of the one
+# request, from BURST_MIN to BURST_MAX, all opened first and released together by their last byte (burst below).
+BURST_FLAG = "--burst"
+BURST_MIN = 2
+BURST_MAX = 10
+BURST_STATE = f"{BURST_FLAG} sends copies of a state-changing request, with {STATE_FLAG}, and of no other"
+BURST_BOUNDS = f"a burst is from {BURST_MIN} to {BURST_MAX} copies, as --sends gives it, with --ordinal 1 and no control"
+BURST_PLAIN = "a burst goes straight to the approved address over plain http, never through --proxy or over https"
+# The uses the action allows, which the race profile passes beside --burst so the argument hash an approval signs binds
+# it; the tool only holds it from 1 to below the copies, and the race judge reads it.
+LIMIT_FLAG = "--limit"
+BURST_LIMIT = f"a burst names {LIMIT_FLAG}, the uses the action allows, from 1 to below its --sends copies, and no other run names {LIMIT_FLAG}"
 CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
 BODY_MAX = 8192  # bytes of one request body
 BODY_B64_MAX = 4 * ((BODY_MAX + 2) // 3)  # the length of the base64 of a body at the cap, checked before any decoding
@@ -223,17 +243,7 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None, control:
         conn.connect()
         if cut.is_set():
             raise TimeoutError("cut off before the request was sent")
-        conn.putrequest(a.method, target, skip_host=True, skip_accept_encoding=True)
-        conn.putheader("Host", a.host_header)
-        conn.putheader("User-Agent", USER_AGENT)
-        conn.putheader("Accept", "*/*")
-        conn.putheader("Connection", "close")
-        # The two body headers, and the body after the blank line, only when there is a body. The body goes out through
-        # the same Pinned.send as the headers, so the bytes hashed below hold it.
-        if a.body:
-            conn.putheader("Content-Type", a.content_type)
-            conn.putheader("Content-Length", str(len(a.body)))
-        conn.endheaders(a.body or None)
+        write_request(conn, a, target)
         out["request_sha256"] = hashlib.sha256(origin_form(bytes(conn.written), a, control)).hexdigest()
         resp = conn.getresponse()
         out["status"] = resp.status
@@ -263,6 +273,119 @@ def send(n: int, a: argparse.Namespace, context: ssl.SSLContext | None, control:
         out["error"] = f"the reply took longer than the {DEADLINE_SECONDS} second deadline for one send and was cut off"
     out["body_b64"] = base64.b64encode(bytes(data[:MAX_BODY])).decode("ascii")
     return out
+
+
+def write_request(conn: http.client.HTTPConnection, a: argparse.Namespace, target: str) -> None:
+    """Write the one request every send and every copy of a burst writes, through `conn`: the request line, the four
+    fixed headers, and the two body headers and the body only when there is a body."""
+    conn.putrequest(a.method, target, skip_host=True, skip_accept_encoding=True)
+    conn.putheader("Host", a.host_header)
+    conn.putheader("User-Agent", USER_AGENT)
+    conn.putheader("Accept", "*/*")
+    conn.putheader("Connection", "close")
+    # The body goes out through the same send as the headers, so the bytes hashed hold it.
+    if a.body:
+        conn.putheader("Content-Type", a.content_type)
+        conn.putheader("Content-Length", str(len(a.body)))
+    conn.endheaders(a.body or None)
+
+
+class Capture(http.client.HTTPConnection):
+    """A connection that only keeps what it is asked to write: a burst builds its request here once, by the very calls a
+    send makes (write_request), and then writes those bytes on every copy's socket itself."""
+
+    def __init__(self) -> None:
+        super().__init__("127.0.0.1", 1)
+        self.written = bytearray()
+
+    def send(self, data: bytes) -> None:  # type: ignore[override]
+        self.written += data
+
+
+def burst(a: argparse.Namespace) -> list[dict]:
+    """One record per copy of a burst of --sends copies of the request.
+
+    Every connection is opened first. Then each copy is written whole but for its last byte, and only then is the last
+    byte written on every connection, one after another in one loop, so the copies reach the target together: the
+    HTTP/1.1 last-byte synchronization of a race test, with no thread per copy. A connection that cannot be opened, or
+    a copy that cannot be written up to its last byte, ends the burst before the release: every connection is closed
+    with no request whole on it, and every copy's record names the error and carries no request hash. Each reply is
+    then read as one send's is, the whole burst under one DEADLINE_SECONDS watchdog. A copy's record carries the
+    request hash once its last byte is written, so the hash says the request went out whole.
+    """
+    capture = Capture()
+    write_request(capture, a, a.path)
+    request = bytes(capture.written)
+    sha256 = hashlib.sha256(request).hexdigest()
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    records: list[dict] = [{"send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False,
+                            "started": now} for n in range(1, a.sends + 1)]
+    socks: list[socket.socket] = []
+    cut = threading.Event()
+
+    def watchdog() -> None:
+        cut.set()
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    timer = threading.Timer(DEADLINE_SECONDS, watchdog)
+    timer.daemon = True
+    timer.start()
+    try:
+        try:
+            for _ in range(a.sends):
+                sock = socket.create_connection((a.address, a.port), max(0.01, min(SOCKET_SECONDS, deadline - time.monotonic())))
+                sock.settimeout(SOCKET_SECONDS)
+                socks.append(sock)
+            for sock in socks:
+                sock.sendall(request[:-1])
+        except OSError as exc:
+            why = f"the burst was not released, so no copy went out whole: {type(exc).__name__}: {exc}"[:300]
+            for record in records:
+                record["error"] = why
+            return records
+        released = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        for record, sock in zip(records, socks, strict=True):
+            record["started"] = released
+            try:
+                sock.sendall(request[-1:])
+                record["request_sha256"] = sha256
+            except OSError as exc:
+                record["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        for record, sock in zip(records, socks, strict=True):
+            if record["request_sha256"] is not None:
+                _read_reply(sock, record, a.method)
+            # A reply the watchdog ended is named for the deadline, not for the error the shut socket raised.
+            if cut.is_set() and ("error" in record or record["status"] is None):
+                record["error"] = f"the reply took longer than the {DEADLINE_SECONDS} second deadline for the burst and was cut off"
+    finally:
+        timer.cancel()
+        for sock in socks:
+            sock.close()
+    return records
+
+
+def _read_reply(sock: socket.socket, record: dict, method: str) -> None:
+    """Read one copy's reply into `record`, as send reads one: the status, the headers in arrival order and at most
+    MAX_BODY bytes of the body, whatever arrived before an error is kept."""
+    data = bytearray()
+    try:
+        resp = http.client.HTTPResponse(sock, method=method)
+        resp.begin()
+        record["status"] = resp.status
+        record["headers"] = [[k, v] for k, v in resp.getheaders()]
+        while chunk := resp.read1(65536):
+            data += chunk
+            if len(data) > MAX_BODY:
+                record["body_truncated"] = True
+                break
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        record["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    record["body_b64"] = base64.b64encode(bytes(data[:MAX_BODY])).decode("ascii")
 
 
 def origin_form(written: bytes, a: argparse.Namespace, control: bool = False) -> bytes:
@@ -348,13 +471,26 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--body-b64", help="b64: and then the request body in standard base64; b64: alone for a request with no body")
     ap.add_argument("--body-sha256", help="the SHA-256 the decoded body must have, 64 lower-case hex digits")
     ap.add_argument("--content-type", help="the body's Content-Type, one of " + ", ".join(CONTENT_TYPES))
-    ap.add_argument(STATE_FLAG, action="store_true", help="given by the send profile alone, with a state-changing method and no other")
+    ap.add_argument(STATE_FLAG, action="store_true", help="given by the send and race profiles alone, with a state-changing method and no other")
+    ap.add_argument(BURST_FLAG, action="store_true", help="given by the race profile alone: --sends copies of the request, released together")
+    ap.add_argument(LIMIT_FLAG, type=int, help="given by the race profile alone, beside --burst: the uses the action allows, below --sends")
     a = ap.parse_args(argv)
     # The image holds the verify profiles to GET and HEAD itself: their templates never pass STATE_FLAG.
     if (a.method in STATE_METHODS) != a.state:
         ap.error(f"a state-changing method is sent with {STATE_FLAG}, which only the send profile passes, and {STATE_FLAG} with no other method")
+    if a.burst and not a.state:
+        ap.error(BURST_STATE)
     a.body = body(ap, a)
-    if a.method in STATE_METHODS and (a.sends, a.ordinal, a.controls) != (1, 1, 0):
+    if a.burst:
+        if not BURST_MIN <= a.sends <= BURST_MAX or (a.ordinal, a.controls) != (1, 0) or a.control_path is not None:
+            ap.error(BURST_BOUNDS)
+        if a.proxy is not None or a.scheme != "http":
+            ap.error(BURST_PLAIN)
+        if a.limit is None or not 1 <= a.limit < a.sends:
+            ap.error(BURST_LIMIT)
+    elif a.limit is not None:
+        ap.error(BURST_LIMIT)
+    elif a.method in STATE_METHODS and (a.sends, a.ordinal, a.controls) != (1, 1, 0):
         ap.error("a state-changing method is sent once: --sends 1, --ordinal 1 and no control")
     a.proxy_port = None
     if a.proxy is not None:
@@ -374,7 +510,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
         ap.error("--port must be from 1 to 65535")
     if len(a.path) > MAX_PATH or not PATH.fullmatch(a.path):
         ap.error("--path must be in origin form: one leading slash, printable ASCII, no backslash and no #")
-    if not 1 <= a.sends <= MAX_SENDS:
+    if not a.burst and not 1 <= a.sends <= MAX_SENDS:
         ap.error(f"--sends must be from 1 to {MAX_SENDS}")
     if not 0 <= a.gap <= MAX_GAP:
         ap.error(f"--gap must be from 0 to {MAX_GAP} seconds")
@@ -427,6 +563,10 @@ def main(argv: list[str]) -> int:
     except (OSError, ssl.SSLError) as exc:
         print(f"replay.py: cannot load the --trust bundle: {type(exc).__name__}", file=sys.stderr)
         return 2
+    if a.burst:
+        for record in burst(a):
+            print(json.dumps(record), flush=True)
+        return 0
     for n in range(1, a.sends + 1):
         # A later run of a request split into one-send runs waits the gap before its first send too.
         if n > 1 or a.ordinal > 1:

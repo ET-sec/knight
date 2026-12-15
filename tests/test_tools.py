@@ -240,7 +240,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # The API scan needs the hash of its definition, so it hashes only once a call names one.
     assert f"{'':<15} exec_sha256 web/zap/api: none until a call names its inputs (definition None is not a SHA-256: 64 lower-case hex digits)" in lines
     assert rows["zap"]["exec_sha256"] == {"web/zap/active": active, "web/zap/api": None, "web/zap/baseline": zap}
-    assert rows["replay"]["exec_sha256"] == {"web/replay/request": None, "web/replay/active": None, "web/replay/send": None}
+    assert rows["replay"]["exec_sha256"] == {"web/replay/request": None, "web/replay/active": None, "web/replay/send": None, "web/replay/race": None}
     # Each canary-plant profile needs the call's port, and the remove the plant call whose document it deletes, so
     # neither hashes until a call names its inputs.
     assert rows["canary-plant"]["exec_sha256"] == {"ai/canary-plant/plant": None, "ai/canary-plant/remove": None}
@@ -259,7 +259,7 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
-        "web/confirm/bearer"}
+        "web/confirm/bearer", "web/replay/race"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -557,7 +557,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the twenty-four Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the twenty-five Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -574,10 +574,10 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The twenty-four Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The twenty-five Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
 # The images whose cleanup compiles the standard library first (the lab's nine do not).
-COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint",
             "pyrit", "replay", "signin"}
 
 
@@ -589,12 +589,12 @@ def probed(tag: str) -> dict:
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the twenty-four Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
+    """The tag of one of the twenty-five Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
     Agent Scan as the debut install's images (images.ensure), Knight's own eleven by images.ready, and the lab's nine by the
     lab's compose file, as the lab job builds them (Q-B), under compose's own tags."""
     if name in ("agent-scan", "crawler", "garak", "pyrit"):
         return images.ensure(name, daemon=daemons.lanes())
-    if name in ("agent-probe", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
+    if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
     from knight import lab
     service, tag = {"lab/lure": ("sink", "knight-lab-lure:local"), "lab/counter": ("counter", "knight-lab-counter:local"),

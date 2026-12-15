@@ -1,0 +1,56 @@
+# The static API mapper's profile for the web lane: the endpoint paths an
+# application's own scripts name, read with no account. Field reference:
+# docs/tools/web.md.
+#
+# Built by Knight from api-map/ (standard library only, base image by digest).
+# The mapper connects to {resolved_ip}, the address the gate approved, and
+# sends the in-scope name as the Host header. It sends GET alone, with no
+# cookie and no Authorization header, follows no redirect, and asks only for
+# the paths in {api_map.scripts}.
+#
+# That list is the harness's own and the profile has no input for it: the
+# same-origin script paths of every finished scrapling fetch of this
+# engagement that the audit chain vouches for, for this target, port and
+# scheme, each once, sorted, at most 64 (run.api_map_scripts). A call that
+# brings a path of its own is refused as an unknown input, and with no such
+# crawl the call is refused before anything starts, so the crawl comes first.
+# The list is inside args_sha256: a call signed ahead runs only on the list
+# it was signed with.
+#
+# Each script is read with a tokenizer that never evaluates, runs or imports
+# it, and each path found becomes a typed candidate (api_map_v1): a method
+# word or null, a path template of the origin, the script's path and digest.
+# A candidate is a record. Nothing here sends a mapped request.
+id: api-map.static
+tool: api-map
+lane: web
+catalog_profile: static
+class: recon
+build: api-map
+binary: /opt/knight/map.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1594, T1592]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+argv_by_profile:
+  http: [api-map, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}", --scripts, "{api_map.scripts}"]
+  https: [api-map, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}", --scripts, "{api_map.scripts}"]
+forbidden_flags: []
+capabilities: []
+# The mapper stops itself 60 seconds before this (--timeout), prints what it has, and exits.
+timeout_seconds: 900
+# What `knight plan --estimate` counts (decision 0017): one GET for each listed script and a failed request never
+# retried, so at least 1, since an empty list refuses the call, and at most 64, the list's cap. The estimate's forms
+# take a floor or an input that caps the requests; the list is no input, so the floor is what is written.
+estimate:
+  requests_at_least: {http: 1, https: 1}
+memory: 256m
+pids: 32
+parser: api_map_v1
+evidence: [stdout_jsonl]

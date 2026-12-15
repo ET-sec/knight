@@ -1853,7 +1853,7 @@ def test_a_scope_signature_that_is_not_the_pairs_scope_document_fails(tmp_path):
 
 AFTER = "carries a signature of the ed25519 key alone, and every entry from the chain's signer_pair entry on is signed by the signer pair"
 BEFORE = "carries a signature document of the signer pair, and no entry before the chain's signer_pair entry is signed by the pair"
-# Car K2: a signer_pair entry that does not hold, as Knight's audit.pair_place refuses one, counts no signature in the chain.
+# Change K2: a signer_pair entry that does not hold, as Knight's audit.pair_place refuses one, counts no signature in the chain.
 NOT_THE_PAIR = "it is not signed by the operator's signer pair"
 NAMES_ANOTHER = "it names another signer pair or another engagement"
 MARKER_FAILS = "does not hold, since %s, so no signature in the chain counts"
@@ -1930,7 +1930,7 @@ def test_a_chain_with_no_signer_pair_entry_or_one_that_says_history_false_holds_
 
 
 def test_a_report_signed_before_the_pair_is_history_before_a_history_true_signer_pair_entry(tmp_path):
-    # Car K2: a report signed by the ed25519 half alone, its report_signed entry before the history true signer_pair
+    # Change K2: a report signed by the ed25519 half alone, its report_signed entry before the history true signer_pair
     # entry knight scope keygen --upgrade wrote, is history, held to that half and said on a line of its own.
     hexed = [bundlefix.signed_step("resume", {"resume": True, "halt_entry": {"seq": 7}}, operator="operator-1")]
     bundle = build(tmp_path / "history", steps=[*bundlefix.HISTORY, *hexed], report_history=True)
@@ -2478,18 +2478,18 @@ def _agrees_with_knight(raw: bytes) -> str:
 def test_the_goldens_cover_six_renderers_and_the_checker_reads_each_as_knight_does():
     # The count and the renderers are pinned from the tree, so a golden someone adds is read here before it lands:
     # re-pin both when one is added (22 on main 3da1cc93, where the goldens at /6 joined; the goldens new reports take
-    # moved to /7 with the started call line, and the plant pair stays at /6).
+    # moved to /7 with the started call line and to /8 with an earlier decision, and the plant pair stays at /6).
     assert len(GOLDENS) == 22
     seen = {}
     for path in GOLDENS:
         seen.setdefault(_agrees_with_knight(path.read_bytes()), []).append(path.name)
-    # The repository holds a golden for these six renderers and none for knight.report/2; the next test renders all
-    # seven.
-    assert sorted(seen) == ["knight.report/1", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/7"], seen
+    # The repository holds a golden for these six renderers and none for knight.report/2 or /7; the next test renders
+    # all eight.
+    assert sorted(seen) == ["knight.report/1", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6", "knight.report/8"], seen
 
 
 @pytest.mark.parametrize("renderer", ["knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                      "knight.report/7"])
+                                      "knight.report/7", "knight.report/8"])
 def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_does(home, signed, renderer):
     import importlib
 
@@ -2497,7 +2497,7 @@ def test_the_checker_reads_the_header_and_the_index_of_every_renderer_as_knight_
 
     report = importlib.import_module("knight.report")
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5", "knight.report/6",
-                                "knight.report/7")
+                                "knight.report/7", "knight.report/8")
     # A chain Knight's own run path wrote: a scan, three replays of one finding and the verdict that verifies it.
     scan()
     finding = csp_at_root()

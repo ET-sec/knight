@@ -906,6 +906,21 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     naabu = Marker(ledger, "naabu")
     lines = [json.dumps(naabu.json({**json.loads(line), "ip": APPROVED})) for line in (FIXTURES / "naabu" / "connect-scan.jsonl").read_text().splitlines() if line.strip()]
     keep_record(ledger, "naabu_json_v1", ("\n".join(lines) + "\n").encode(), {**scout, "run_id": "n2", "tool": "naabu"}, each={"target": TARGET})
+    # The two-account read: one swap call of the sign-in tool, whose record files one access
+    # candidate. Its two account ids and its object path are the scope's and the call's, issued as hidden values, since the
+    # sanitized tier names no account (plan 3.5) and hides a path as it hides a scan's; the swap line
+    # holds statuses, hashes and the tool's fixed words alone, so no value a target wrote reaches the record. The
+    # call's marker word is a fixed word no finding keeps.
+    actor, owner, thing = ledger.issue("S", "swap_account", "name"), ledger.issue("S", "swap_owner", "name"), ledger.path("swap_object")
+    read = {"status": 200, "body_sha256": "a" * 64, "body_bytes": 40, "marker_seen": True}
+    one = {"owner": read, "actor": read, "none": dict(read, status=401, body_sha256="b" * 64, marker_seen=False)}
+    keep_record(ledger, "swap_v1", json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one] * 3, "error": None,
+                                               "nonce": "c" * 64}).encode() + b"\n",
+                {"engagement": ENGAGEMENT, "run_id": "x9", "lane": "web", "tool": "signin", "profile": "swap", "target": TARGET,
+                 "resolved_address": APPROVED, "account": actor, "owner_account": owner,
+                 "inputs": {"scheme": "http", "port": 3000, "method": "GET", "object": thing,
+                            "marker": "knight-canary-swap-marker"}},
+                {"account": actor, "owner_account": owner}, each={"target": TARGET})
     # sqlmap and ffuf, the proposed web exploit and content-discovery tools, from a recorded hit and run. Every value
     # the parser keeps is a marker (the URL, the parameter, the place, the dbms and the technique's text for sqlmap; the
     # URL, the word, the content type and the redirect target for ffuf); the fields the parser drops keep the recording's

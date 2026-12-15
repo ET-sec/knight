@@ -91,7 +91,11 @@ install_seconds = 421.6
 
 [lab-3.modules]
 "tests/test_m3b_exit.py" = 74.69  # 496.29 s less the install's 421.6 s
-"tests/test_m3b_state_change.py" = 12.422
+# Measured on run 47091893550: 12.422 s. Plus 60 s, projected, for M3b part 15's race tests:
+# apishop removed and started anew once, three calls on knight-net and two bursts by hand; the last and the
+# restart took 38.11 s in a run by hand on the Linux test machine, where the three calls skip. 12.422 + 60. The 60 s is a
+# projection, replaced after lab-3's first run with it.
+"tests/test_m3b_state_change.py" = 72.422
 "tests/live/test_oast_live.py" = 122.61
 "tests/live/test_modelpipe_live.py" = 17.182
 # The test runs once for each attack with a catalog row,
@@ -117,6 +121,13 @@ install_seconds = 421.6
 # 2129 s with it and lab to 2114 s, both under the 2160 s warning line. Replaced with the measured number after
 # lab-3's first run with this module.
 "tests/live/test_accounts_live.py" = 120.0
+# A PROJECTION, not a CI measurement: the lab up with apishop and the seeder's second run for
+# its two accounts in each of two tests, six swap calls of the sign-in image the account test already built (each
+# signs in twice and reads three rounds of three), and one knight verify that sends nothing. It runs beside the account
+# test in lab-3, where that test moved, so the image is built: lab-3's modules then sum to 1180.553 +
+# 150 = 1330.553 s (with part 15's test_m3b_state_change row), so with its setup and install the job comes to 60 + 421.6
+# + 1330.553 = 1812.153 s, under the 2160 s warning line. Replaced with the measured number after lab-3's first run with this module.
+"tests/live/test_swap_live.py" = 150.0
 
 # The fourth lab job: U2b's brief exit test (tests/live/test_m5_brief_exit.py, 101.89 s on U2b's
 # line) brought lab, lab-2 and lab-3 to 6513 s between them, more than three times the 2160 s warning line, so no move
@@ -143,3 +154,13 @@ install_seconds = 450.44
 # the ai profile's services started and removed by its own ai_lab: the module's own run, 101.89 s, measured locally on
 # 2026-12-05, not on CI. It runs here, not in lab; replaced after lab-4's first run with it.
 "tests/live/test_m5_brief_exit.py" = 101.89
+# A projection, not a CI measurement (the retest flow), moved here from lab-2. One
+# approved ZAP active scan of the retest service and three signed replays that verify its finding, taken at
+# tests/test_m3b_exit.py's 74.69 s in lab-3, which runs one such scan and three such replays on the same stand-in,
+# beside two refused calls. Four retests of three replay calls each, 12 calls, each taken at
+# tests/test_m3b_state_change.py's whole 12.422 s in lab-3, which sends one signed replay on the stand-in beside three
+# refused ones: 12 x 12.422 = 149.064. The verify profile's start with the retest service, 15 s, as the compose images
+# of lab-2's tools probe were projected. Four runs of the one-shot retest-switch and two lab ups that
+# start the stopped service again, 5 s each, 30 s. 74.69 + 149.064 + 15 + 30 = 268.754. Replaced with the measured
+# number after lab-4's first run with this module.
+"tests/live/test_m3b_retest.py" = 268.754

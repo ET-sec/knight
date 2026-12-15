@@ -139,6 +139,54 @@ services:
       retries: 3
       start_period: 10s
 
+  # The retest flow's own target (lab/lure/README.md): retest.lab.test answers a quoted search value with
+  # a 500 page holding SQLITE_ERROR, as Juice Shop's search does, until its fixed switch is set, and every other value
+  # with a 200 page. The switch is a file in the retest volume, mounted read only here; only the one-shot retest-switch
+  # below writes it, from the one word lab.retest_fixed pipes it, never from a request. retest starts with the verify
+  # profile, beside flip, under the same image and hardening; retest-switch has its own profile, joins no network and
+  # mounts the volume writable. `knight lab down` removes the volume.
+  retest:
+    profiles: [verify]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [retest]
+    networks:
+      lab:
+        aliases: [retest.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      - retest:/run/retest:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  retest-switch:
+    profiles: [retest-switch]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [retest-switch]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    volumes:
+      - retest:/run/retest
+
   # The lab's TLS responder for Knight's egress proxy: tls.lab.test:443, under a lab certificate that
   # `knight lab up --tls` makes when it starts and that no lane trusts. No key is in the repository or the image. The
   # pair goes in through the one-shot `tls-pair` filler below, which reads it on stdin and writes it owner only into
@@ -675,8 +723,9 @@ services:
   # weak and one clean operation for each methods word and for GraphQL (lab/answers/api.yaml), described by the files in
   # lab/definitions. It starts only with the `api` profile: `knight lab up --api`. Built here from lab/apishop (base
   # pinned by digest, the lure's) and run under the lure's rules: internal network, no published ports, no
-  # capabilities, read-only root, a non-root user. It opens no connection, and each request opens a fresh database in
-  # memory, so it needs no writable layer.
+  # capabilities, read-only root, a non-root user. It opens no connection, each request opens a fresh database in
+  # memory, and which of its single-use codes are used (the race profile's target) is kept in memory until
+  # it starts again, so it needs no writable layer.
   apishop:
     profiles: [api]
     build: apishop
@@ -799,5 +848,7 @@ networks:
 volumes:
   tls-pair:
     name: knight-lab-tls
+  retest:
+    name: knight-lab-retest
   https-pairs:
     name: knight-lab-https

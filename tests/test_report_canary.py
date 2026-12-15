@@ -41,7 +41,8 @@ def made(home, tmp_path, keys, monkeypatch):
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
            "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
-           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version")
+           "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
+           "swap_account", "swap_owner", "swap_object")
 
 
 @pytest.mark.parametrize("source", SOURCES)
@@ -188,8 +189,13 @@ def test_the_full_tier_never_reads_hidden(made):
 # 559 -> 577, the U2b fold onto main d59dd18c: both sets of leaves above, measured from the canary's own output.
 # 577 -> 578, the confirm nonce: the confirm record's field name nonce, measured
 # from the canary's own output.
-EXCUSED_COUNT = 578
-EXCUSED_SHA256 = "4540f3a36c5086f275ae26fd7f366d994af298f1d6f25451cd34f3935afe0e80"
+# 578 -> 600, the two-account read re-anchored on dfa3107a1: the canary's swap call (run
+# x9) and the access candidate collect lists from it add the swap record's field names (swaps, rounds, actor,
+# owner_signin_status, actor_signin_status, marker_seen, body_bytes), the profile's words (signin, swap, swap_v1, the
+# marker input), the finding's type, title, standards and severity words (web.access_control, A01:2021, API1:2023,
+# access, another_account, observed); the count and hash are measured from the canary's own output.
+EXCUSED_COUNT = 600
+EXCUSED_SHA256 = "fa2754978c0ee33394af4d72d35e2a166eb95f858cdff4521d5ac0fcf72c3a9d"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -232,8 +238,10 @@ OWN_MARKED = {"number": 23, "time": 2}
 # lists from that record holds its own id and hashes, measured from the canary's own output. The U2b fold onto main
 # d59dd18c holds both, measured from the canary's own output.
 # The confirm nonce adds 3 report own words: the nonce of each of the canary's three
-# confirm records, measured from the canary's own output.
-OWN_READ = {"report own": 6447, "number": 24, "time": 1209, "signature": 214, "signer pair": 16}
+# confirm records, measured from the canary's own output. The swap call (run x9) adds 102 report own words
+# and 14 times: the hashes its record, its chain entry and its access candidate hold, and the times they carry, measured from
+# the canary's own output.
+OWN_READ = {"report own": 6549, "number": 24, "time": 1223, "signature": 214, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -336,7 +344,7 @@ def test_every_string_leaf_build_reads_is_a_marker_or_knights_vocabulary(made):
 def test_the_excused_vocabulary_is_pinned(made):
     excused, _uncovered = excused_and_uncovered(made)
     got = (len(excused), hashlib.sha256(json.dumps(excused).encode()).hexdigest())
-    assert got == (EXCUSED_COUNT, EXCUSED_SHA256), f"the excused leaves changed: {excused}"
+    assert got == (EXCUSED_COUNT, EXCUSED_SHA256), f"the excused leaves changed to {got}: {excused}"
 
 
 def test_no_template_of_placeholders_alone_is_vocabulary():
@@ -356,7 +364,9 @@ def _lane_sources(row):
 
 
 # The canary's record for each parser it runs: the run id it keeps the parser's output under.
-CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1",
+# replay_burst_v1 fills the field replay_v1 fills, with records of the same shape, so the canary's replay
+# record v1 plants the field the report reads for it.
+CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1": "n1", "naabu_json_v1": "n2", "replay_v1": "v1", "replay_burst_v1": "v1",
                   "garak_report_v1": "g1", "pyrit_attack_v1": "p1", "agent_scan_inspect_v1": "m1", "sqlmap_json_v1": "sq1", "ffuf_json_v1": "ff1",
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
                   # Section 9 reads the confirm field, so the canary keeps a confirm
@@ -387,6 +397,12 @@ LISTED = {
     # canary record of it would plant nothing the report reads. The check below fails once report.py names the field.
     "signin_v1": "the sign-in tool's parser: its records go to the field signins, which the report never reads, and hold "
                  "two statuses, two digests, a byte count, a word from a closed set and a random nonce",
+    "api_map_v1": "the static API mapper's parser: its records go to the field api_endpoints, which the report never reads, "
+                  "and hold a method word, a path template of the origin, a script's path and digest and an offset",
+    # Part 6's swap parser, the same way: no line of report.py names its field, swaps, since the report reads the access
+    # control finding, never the field. The check below fails once report.py names the field.
+    "swap_v1": "the swap mode's parser: its records go to the field swaps, which the report never reads, and hold "
+               "statuses, digests, byte counts, true or false, a word from a closed set and a random nonce",
 }
 
 
@@ -484,6 +500,11 @@ UNREAD_KIND_SITES = {
     ("passkey.py", "*needed"): ("passkey_policy", "passkey_policy_changed"),
     ("reconcile.py", "kind"): ("call", "slot_release", "orphan_killed"),
     ("verifier.py", "KINDS[verdict.result]"): ("finding_replayed", "finding_dropped", "finding_replay_inconclusive"),
+    # _append writes a verdict or, for knight verify --retest, a retest entry: RETEST_KINDS[verdict.result] then.
+    ("verifier.py", "kind"): ("finding_replayed", "finding_dropped", "finding_replay_inconclusive", "finding_retest_reproduced",
+                            "finding_retest_fixed", "finding_retest_cannot_confirm"),
+    # The verdict on an access finding (verifier._append_swap): the same three kinds, by the judge's result word.
+    ("verifier.py", "KINDS[result]"): ("finding_replayed", "finding_dropped", "finding_replay_inconclusive"),
 }
 # An entry kind the report reads that the canary does not plant, with why.
 UNPLANTED = {"report_signed": "build never reads it; lint rule 8 does, and the serialisation test signs a canary report",

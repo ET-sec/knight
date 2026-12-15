@@ -171,7 +171,8 @@ def test_a_lab_marker_under_another_name_is_still_found(lab_list):
     gitrepo.stage(lab_list.root, "tests/test_new_lab.py")
     errors = lab_list()
     assert len(errors) == 1 and "tests/test_new_lab.py" in errors[0]
-    assert lab_list(lambda run: run.replace(" --durations", " tests/test_new_lab.py --durations")) == []
+    # Listed before the module that installs for itself, which runs last in its job.
+    assert lab_list(lambda run: run.replace(f" {INSTALLS}", f" tests/test_new_lab.py {INSTALLS}")) == []
 
 
 def test_a_live_module_on_no_lab_job_is_reported(lab_list):
@@ -344,8 +345,37 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
         step["run"] = str(step["run"]).replace(" --tb=short", "")
 
     errors = lab_list.edit(drop)
-    assert errors == [f"{CI}: the {job} job's live step runs tests/live/test_accounts_live.py without --tb=short; pytest's long"
-                      " traceback prints each frame's arguments, which hold the lab's seeded accounts there"], errors
+    # One error per module of SHORT_TRACEBACK_MODULES the step runs: the account test, and the swap test beside it.
+    assert errors == [f"{CI}: the {job} job's live step runs {module} without --tb=short; pytest's long"
+                      " traceback prints each frame's arguments, which hold the lab's seeded accounts there"
+                      for module in ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py")], errors
+
+
+# The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
+INSTALLS = "tests/live/test_tools_install_live.py"
+
+
+def test_the_module_that_installs_for_itself_runs_last_in_its_job_and_a_module_after_it_is_refused(lab_list):
+    # The lab job's order: that module's install builds every debut image again (images.ready
+    # with installing set), which may move a tag to another image id, while every other live module in the process
+    # carries the ids the session's first install recorded (tests/livelab.py installed_tools). The two modules after it
+    # in the lab job were refused image_id_moved in three trains' whole jobs and passed alone. Failed before: the lab
+    # job ran it twelfth of fourteen, and check_repo took any order.
+    assert _module(REPO).INSTALLS_ITSELF == INSTALLS
+    doc = yaml.safe_load((REPO / CI).read_text())
+    holding = [(n, _lab_modules(doc, n)) for n in _lab_jobs(doc) if INSTALLS in _lab_modules(doc, n)]
+    assert len(holding) == 1 and holding[0][1][-1] == INSTALLS, holding
+    assert lab_list() == []
+    job, mods = holding[0]
+    before = [m for m in mods if m != INSTALLS]
+
+    def one_after(d):
+        _set_live_modules(d["jobs"][job], [*before[:-1], INSTALLS, before[-1]])
+
+    errors = lab_list.edit(one_after)
+    assert errors == [f"{CI}: the {job} job's live step runs {before[-1]} after {INSTALLS}, whose own knight tools install may move"
+                      " the debut images' tags to other image ids; a module after it carries the ids the session's first install"
+                      " recorded and is refused image_id_moved, so it runs last in its job"], errors
 
 
 def test_a_live_step_that_names_a_module_not_tracked_is_refused(lab_list):
@@ -549,8 +579,10 @@ def _move_to(name):
 
 
 def _fold_into(doc, name, into):
-    """Remove lab job `name`, its live modules appended to lab job `into`'s list, so none is left on no list."""
-    _set_live_modules(doc["jobs"][into], _lab_modules(doc, into) + _lab_modules(doc, name))
+    """Remove lab job `name`, its live modules appended to lab job `into`'s list, so none is left on no list. The
+    module that installs for itself stays last."""
+    mods = _lab_modules(doc, into) + _lab_modules(doc, name)
+    _set_live_modules(doc["jobs"][into], [m for m in mods if m != INSTALLS] + [m for m in mods if m == INSTALLS])
     del doc["jobs"][name]
 
 

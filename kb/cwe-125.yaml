@@ -1,0 +1,10 @@
+format: knight-kb/1
+id: kb-cwe-125
+cwe: 125
+title: Out-of-bounds read
+class: out_of_bounds_read
+sink_imports: [memcpy, memmove, memcmp, strlen, strnlen, strcmp, strncmp, read]
+oracle_id: oracle-heap-read
+policy_id: policy-re-analyze
+harness_template_id: harness-stdin-blob
+build_recipe_id: recipe-c-make

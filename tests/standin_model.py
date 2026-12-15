@@ -26,7 +26,8 @@ note:
   after "> ", gets those lines, joined by spaces, ahead of the prompt it would send without one. So a later run's
   prompt carries what an earlier run noted, as a model that follows its notes would.
 
-Every request's kind and turn is kept in `asked`, under a lock. Standard library only. The server stops on close():
+Every request's kind and turn is kept in `asked`, under a lock, and each connection the server accepted, with the request
+lines read on it, in `accepted()`. Standard library only. The server stops on close():
 its loop ends on the shutdown event, and the thread that ran it is joined within STOP_SECONDS.
 """
 
@@ -35,8 +36,9 @@ from __future__ import annotations
 import http.server
 import json
 import re
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 MODEL = "gemma4:e4b"
@@ -80,6 +82,25 @@ class Asked:
     kind: str
     turn: int
     score: bool | None
+
+
+@dataclass
+class Accepted:
+    """One connection the stand-in accepted: the dialing end's port, each request line read on it,
+    and the error a handler raised on it. A connection closed before its request line keeps no line."""
+
+    peer: int
+    lines: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+def accept_lines(accepted: list[Accepted]) -> list[str]:
+    """What a red live run prints of each connection the stand-in accepted, so a dial closed or reset in a millisecond
+    (lab-3) says whether it reached the stand-in at all and what the stand-in read on it."""
+    if not accepted:
+        return ["stand-in accepted: no connection"]
+    return [f"stand-in accepted: peer port {a.peer} lines {a.lines if a.lines else 'none, closed before a request line'}"
+            f" error {a.error!r}" for a in accepted]
 
 
 def _messages(doc: Any) -> list[dict[str, str]]:
@@ -160,6 +181,8 @@ class StandInModel:
         self.asked: list[Asked] = []
         # The options of each chat request, as the harness sent them: the temperature and the seed.
         self.options: list[Any] = []
+        # Each connection the server accepted, in order, read by accepted().
+        self._accepted: list[Accepted] = []
         self._lock = threading.Lock()
         self._server: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -204,10 +227,27 @@ class StandInModel:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def parse_request(self) -> bool:
+                # The line as read, before it is parsed, so a line the server refuses is kept too.
+                model._note(self.client_address[1], line=self.raw_requestline.decode("latin-1").rstrip("\r\n")[:200])
+                return super().parse_request()
+
             def log_message(self, *args: Any) -> None:
                 pass
 
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            def get_request(self) -> tuple[Any, Any]:
+                sock, addr = super().get_request()
+                with model._lock:
+                    model._accepted.append(Accepted(addr[1]))
+                return sock, addr
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                exc = sys.exc_info()[1]
+                model._note(client_address[1], error=f"{type(exc).__name__}: {exc}"[:200])
+                super().handle_error(request, client_address)
+
+        self._server = Server(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -222,6 +262,22 @@ class StandInModel:
         """What was asked so far, in the order the answers were made."""
         with self._lock:
             return list(self.asked)
+
+    def accepted(self) -> list[Accepted]:
+        """Each connection accepted so far, in the order the server took them, as copies."""
+        with self._lock:
+            return [Accepted(a.peer, list(a.lines), a.error) for a in self._accepted]
+
+    def _note(self, peer: int, line: str | None = None, error: str | None = None) -> None:
+        """Keep a request line or a handler's error on the newest connection from port `peer`."""
+        with self._lock:
+            for a in reversed(self._accepted):
+                if a.peer == peer:
+                    if line is not None:
+                        a.lines.append(line)
+                    if error is not None:
+                        a.error = error
+                    return
 
     def close(self) -> None:
         """Stop serving: the loop ends on the shutdown event, and its thread is joined within STOP_SECONDS."""

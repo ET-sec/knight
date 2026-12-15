@@ -1,5 +1,6 @@
 # The api lab profile's practice API (lab/apishop/server.py, standard library only): apishop, the target of ZAP's API
-# scan, with one weak and one clean operation for each methods word and for GraphQL (lab/answers/api.yaml).
+# scan, with one weak and one clean operation for each methods word and for GraphQL, and two single-use redeem actions,
+# the race profile's target (lab/answers/api.yaml).
 # Same base as lab/lure, pinned by digest; Dependabot proposes base updates (.github/dependabot.yml). No package is
 # installed, and pip, ensurepip and every shell are removed (the build fails if pip or ensurepip is left), so a
 # foothold in this container has neither a package manager nor a shell to work with.

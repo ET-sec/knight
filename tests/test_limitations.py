@@ -3066,7 +3066,7 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     stdin = [path.relative_to(ROOT).as_posix() for path in profiles
              if isinstance(data := yaml.safe_load(path.read_text()), dict) and "credential_delivery" in data]
     assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                     "profiles/web/signin.account.yaml"]
+                     "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"]
     adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
     assert "writes its standard output and standard error past no scrub" in adr
     osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
@@ -3666,8 +3666,9 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # added `exploits`, `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull
     # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
     # added `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
-    # twenty-nine; then came `confirm`, so thirty.
-    assert len(corpus) == 30 and "garak" in corpus and families <= set(corpus), corpus
+    # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
+    # M3b part 6 added `swap`, so thirty-two.
+    assert len(corpus) == 32 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4167,8 +4168,10 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # slice, `mcp_fuzz` on M5 PR5, `mcp_call` on M5 PR6, `platforms` on M5 part 7 (7.3) and `channels` on M5 part 8
     # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
     # and 2.6), so twenty six, and `atomic_runs` on M6 PR1 (1.4) and `api_definitions` on M3b part 3 (2026-12-02), so
-    # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty.
-    assert len(corpus) == 30, corpus
+    # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty,
+    # `api_map` on M3b part 17, so thirty one, and `swap` on M3b part 6,
+    # so thirty two.
+    assert len(corpus) == 32, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4317,8 +4320,9 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # `content_discovery`, `mcp_fuzz` and `mcp_call`, M5 part 8 (8.3) added `channels`, and M3b pull request 4 added
     # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
     # `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
-    # twenty-nine; then came `confirm`, so thirty.
-    assert len(corpus) == 30 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
+    # M3b part 6 added `swap`, so thirty-two.
+    assert len(corpus) == 32 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4548,9 +4552,9 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
-    # `atomic_runs`, `api_definitions`, `signin` and `confirm`, so
-    # thirty now.
-    assert len(corpus) == 30 and "falco" in corpus, corpus
+    # `atomic_runs`, `api_definitions`, `signin`, `confirm` and
+    # `api_map`, and `swap`, so thirty-two now.
+    assert len(corpus) == 32 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4584,7 +4588,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 30 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 32 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5097,7 +5101,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "platforms" in corpus, corpus
+    assert len(corpus) == 32 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5281,7 +5285,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "channels" in corpus, corpus
+    assert len(corpus) == 32 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5332,9 +5336,9 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     reads, and the listener's reduction keeps no caller text. The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, and thirty
-    # since `atomic_runs`, `api_definitions`, `signin` and `confirm`; the dated
-    # note keeps the twenty-four it counted.
-    assert len(corpus) == 30 and "callback" in corpus, corpus
+    # since `atomic_runs`, `api_definitions`, `signin` and `confirm`, thirty-one since M3b part 17's `api_map`,
+    # and thirty-two since M3b part 6's `swap`; the dated note keeps the twenty-four it counted.
+    assert len(corpus) == 32 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -5434,9 +5438,17 @@ def test_limitations_names_each_field_the_loot_scrub_reads_and_every_one_it_does
     # The scrub row names the sqlmap and ffuf fields it now reads, and
     # says every other field of those tools, like every other tool's output, is not scrubbed.
     gap, effect, _ = _row_with(_gap_rows(), "Secrets are scrubbed from")
-    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, and ffuf URLs and redirects only", gap
+    assert gap == "Secrets are scrubbed from ZAP alerts, crawl pages, sqlmap payloads and URLs, ffuf URLs and redirects, and API map paths only", gap
     for phrase in ("sqlmap record's `payload` and `url`", "ffuf record's `url` and `redirect_location`", "the full handle `{loot:<kind>:<handle>}`",
-                   "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place"):
+                   "sets `payload_truncated`", "`url_truncated` or `redirect_location_truncated`", "`Cookie` place",
+                   # The API mapper's two scrubbed fields and its cut flag.
+                   "API map record's `path_template`", "`source.path`", "sets `template_truncated`",
+                   # The cut never splits a variable pair or a percent escape.
+                   "or back over a variable pair `{}` or a percent escape the cut would split",
+                   # A value replaced inside an escape or a pair leaves its segment as its placeholders alone.
+                   "each segment of the template that holds a placeholder is written as its placeholders alone",
+                   # That rewrite also hides a value another field showed at the first character.
+                   "a value another field showed at its first character is then hidden too, with the leading `/` kept"):
         assert phrase in effect, f"the scrub row does not say {phrase!r}"
     assert effect.endswith("The output of every other tool, and every other sqlmap and ffuf field, is not scrubbed"), effect[-200:]
     doc = (ROOT / "src" / "knight" / "loot.py").read_text().split('"""', 2)[1]
@@ -6275,7 +6287,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 32 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6298,7 +6310,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 32 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6322,7 +6334,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "pyrit" in corpus, corpus
+    assert len(corpus) == 32 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6420,7 +6432,9 @@ def test_limitations_names_the_mcp_call_limits_and_the_stdin_token_path() -> Non
     M5-key-route K4 off planned_profiles with its file, and the replay client is not built."""
     from knight import approval
 
-    assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
+    # The owner of a two-account read joins after the account.
+    assert approval.BOUND == ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account",
+                              "owner_account")
     rows = _gap_rows()
     gap, effect, closed = _row_with(rows, MCP_CALL_ROWS[0])
     for phrase in ("binds the engagement, run, lane, tool, profile, target, the hash of the filled argument list and "
@@ -6972,8 +6986,9 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since `callback`, and thirty since `atomic_runs`, `api_definitions`,
-    # `signin` and `confirm`; the dated note keeps the twenty-five it counted.
-    assert len(corpus) == 30 and "pyrit" in corpus, corpus
+    # `signin` and `confirm`, thirty-one since M3b part 17's `api_map`, and thirty-two
+    # since M3b part 6's `swap`; the dated note keeps the twenty-five it counted.
+    assert len(corpus) == 32 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -7796,7 +7811,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 30 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 32 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -8015,3 +8030,77 @@ def test_a_known_gaps_row_says_a_signed_continue_written_before_its_statement_wa
         assert phrase in effect, phrase
     assert "says the same" not in effect
     assert "Nothing mends the checker's line" in closed and "new engagement" in closed and "sign a new continue" in closed
+
+
+# LIMITATIONS says what the two-account read leaves open, each row citing tests that exist: two
+# passwords in one container, a marker the tester must know, reads only, and one sign-in step for both accounts.
+# Failed before the fix: none of these rows existed.
+SWAP_ROWS = {
+    "A two-account read holds both test accounts' passwords in one container": [
+        ("tests/test_run_signin.py", "test_a_swap_call_feeds_the_owners_frame_then_the_accounts_and_files_its_swaps"),
+        ("tests/test_run_signin.py", "test_a_swap_whose_output_holds_the_owners_password_is_withheld"),
+    ],
+    "A two-account read's marker is a word the tester must know the owner's object holds": [
+        ("tests/test_verify_access.py", "test_a_generic_page_the_actor_gets_without_the_marker_is_not_reproduced"),
+        ("tests/test_verify_access.py", "test_with_no_marker_another_body_is_inconclusive_since_a_time_or_a_counter_may_differ"),
+    ],
+    "A two-account read reads, and tests no write by the other account": [
+        ("tests/test_run_signin.py", "test_a_swap_naming_any_method_but_get_or_head_is_refused_before_a_password_or_a_container"),
+    ],
+    "Both accounts of a two-account read sign in by one step": [
+        ("tests/test_run_signin.py", "test_a_swap_whose_owner_is_missing_unlisted_the_account_or_on_another_step_fills_no_slot"),
+    ],
+}
+
+
+def test_limitations_says_what_the_two_account_read_leaves_open() -> None:
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
+    for gap, cited in SWAP_ROWS.items():
+        assert gap in rows, gap
+        for path, name in cited:
+            assert (path, name) in _citations(rows[gap]), (gap, path, name)
+            assert f"\ndef {name}(" in (ROOT / path).read_text(encoding="utf-8"), (path, name)
+        assert "Accepted: " in rows[gap], gap
+    two = rows["A two-account read holds both test accounts' passwords in one container"]
+    for phrase in ("owner's frame first", "zeroes", "one signed approval binds both", "`--ulimit core=0`"):
+        assert phrase in two, phrase
+    marker = rows["A two-account read's marker is a word the tester must know the owner's object holds"]
+    for phrase in ("lab/answers/access.yaml", "inconclusive", "a time or a counter"):
+        assert phrase in marker, phrase
+    assert "GET or HEAD" in rows["A two-account read reads, and tests no write by the other account"]
+    assert "the same sign-in step" in rows["Both accounts of a two-account read sign in by one step"]
+    web = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    for phrase in ("**The two-account read's finding and its verdict.**", "`web.access_control`", "with no request sent again",
+                   "the sanitized tier names no account"):
+        assert phrase in web, phrase
+
+
+# The two-account read's verdict and the race call's
+# rest on markers the target itself serves, with no secret canary behind either, so a target can stage either finding or
+# hide either hole; LIMITATIONS says so and cites the tests that show each judge reads the target's words alone. Failed
+# before: the row did not exist.
+SERVED_MARKER_ROW = "The two-account read's and the race call's verdicts rest on markers the target serves"
+SERVED_MARKER_TESTS = [
+    ("tests/test_verify_access.py", "test_the_actor_reading_the_owners_marked_object_in_every_round_is_reproduced"),
+    ("tests/test_verify_access.py", "test_the_actor_refused_in_every_round_is_not_reproduced"),
+    ("tests/test_verify.py", "test_two_successes_with_limit_one_is_a_race"),
+    ("tests/test_verify.py", "test_one_success_and_the_rest_refused_drops_the_finding"),
+]
+
+
+def test_limitations_says_the_swap_and_race_verdicts_rest_on_markers_the_target_serves() -> None:
+    from knight.verify import web
+
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
+    row = rows[SERVED_MARKER_ROW]
+    for path, name in SERVED_MARKER_TESTS:
+        assert (path, name) in _citations(row), (path, name)
+        assert f"\ndef {name}(" in (ROOT / path).read_text(encoding="utf-8"), (path, name)
+    for phrase in ("No secret canary stands behind either verdict", "`signin.swap`", "`replay.race`", "stages a reproduced access finding",
+                   "hides a real hole", "stages a race", "hides one", "an earlier decision"):
+        assert phrase in row, phrase
+    # The marker the row quotes is the one every race row of the table names.
+    markers = {r["success"].get("marker") for r in web.race_table().rows.values()}
+    assert markers == {'"redeemed": true'} and '`"redeemed": true`' in row, markers

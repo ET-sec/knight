@@ -80,9 +80,18 @@ STATE_BODY_MAX = 8192
 STATE_CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
 # The flag a state profile alone passes (replay/replay.py STATE_FLAG), without which the tool refuses a state method.
 STATE_FLAG = "--state"
+# The flag a state profile passes to send a burst (replay/replay.py BURST_FLAG, the race profile): its sends
+# input then counts copies of the one request, from BURST_MIN to BURST_MAX, and its limit input the uses the action allows.
+BURST_FLAG = "--burst"
+BURST_MIN, BURST_MAX = 2, 10
+# The flag that passes a burst's limit input to the tool (replay/replay.py LIMIT_FLAG), so the argument hash an approval
+# signs binds the uses a race verdict is judged by.
+LIMIT_FLAG, LIMIT_SLOT = "--limit", "{inputs.limit}"
+LIMIT_RULE = (f"a profile that passes {BURST_FLAG} passes {LIMIT_FLAG} {LIMIT_SLOT} once in every argument template, and no other profile "
+              f"passes {LIMIT_FLAG}, so args_sha256 binds the limit an approval covers")
 # The replay tool's flags that say how many requests go out, which method, and which body: a replay profile spells each
 # whole, as a word of its own (_held_spelling), since the tool's parser takes an abbreviation or a joined value.
-REPLAY_HELD_FLAGS = (STATE_FLAG, "--sends", "--ordinal", "--controls", "--control-path", "--body-b64", "--body-sha256", "--content-type")
+REPLAY_HELD_FLAGS = (STATE_FLAG, BURST_FLAG, LIMIT_FLAG, "--sends", "--ordinal", "--controls", "--control-path", "--body-b64", "--body-sha256", "--content-type")
 # The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
 # harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
 # (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
@@ -99,6 +108,11 @@ API_SLOTS = frozenset({"api.base_path", "api.kind", "api.format"})
 KNOWN_SLOTS |= API_SLOTS
 # The fields api_fields sets on a web API scan, each harness-only (run.HARNESS_ONLY), so a caller's value is discarded.
 API_FIELDS = ("api_definition", "api_methods", "api_values", "api_sha256", "api_scheme")
+# The static API mapper's slot (run.api_map_slots): the script paths of the call's origin, joined with
+# commas, from the crawl records the engagement's audit chain vouches for. Only the harness fills it, never the call,
+# and the profile has no input a path could come in by.
+API_MAP_SLOT = "api_map.scripts"
+KNOWN_SLOTS |= {API_MAP_SLOT}
 # The out-of-band application security testing (OAST) slots (run.py): Knight's own callback listener's recorded address
 # and port, read from the started listener container on the lab network. Only the harness fills them, never the call,
 # and only for an OAST call (argv_when_set on the active profile's oast input); held outside args_sha256 like
@@ -168,6 +182,12 @@ INPUT_TYPES |= {"seed_list"}
 SEED = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?[/?])/[A-Za-z0-9._~/-]{0,150}\?[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}(&[A-Za-z0-9._~-]{1,40}=[A-Za-z0-9._~-]{1,40}){0,7}")
 MAX_SEEDS = 5
 MAX_SEED_CHARS = 200
+# A callback token's shape, parse.CALLBACK_TOKEN's canonical UUID, in any case and anywhere in a seed, as for the
+# browser's steps: a seed is text a caller writes and the scanner sends, and a token in it
+# could make Knight count evidence it planted itself. Written here, as profile imports no parser module;
+# tests/test_profile.py holds it to parse.CALLBACK_TOKEN.
+SEED_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+SEED_TOKEN_REFUSED = "holds a callback token's shape, which a seed may not carry"
 # A word_set input names one or more distinct words of the profile author's own list, in that list's order:
 # an enum of several, so one set has one spelling and one argument hash. pyrit.suggest
 # names its techniques with one; the command line joins them with commas, and no word holds one.
@@ -195,6 +215,16 @@ INPUT_TYPES |= {"obtain_ref"}
 OBTAIN_INPUT = "obtain"
 OBTAIN_LABEL = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")  # matched in full, so a trailing newline never passes
 OBTAIN_LABEL_MAX = 56
+# A two-account read names the object it reads by an object_path input, a path with an optional query on
+# the call's own origin, and the fixed word its owner's body holds by a marker input. A path spells no scheme, host or
+# port and holds no // and no . or .. segment, so the tool, which sends it to the address the gate approved, reaches no
+# other origin through it, and it is narrower than the sign-in tool's own origin form rule (signin.py REQUEST_PATH). A
+# marker is the tool's own pattern (signin.py MARKER): no dot, slash or colon, so it reads as no address, host or path,
+# and it is a fixed word, never a secret. tests/test_run_signin.py holds both to the tool's.
+INPUT_TYPES |= {"object_path", "marker"}
+OBJECT_PATH = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?(?:[/?]|$))/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?")
+OBJECT_PATH_MAX = 1024
+MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -505,6 +535,8 @@ class Profile:
                     raise ProfileError(f"the {name} input must list at most {spec['max_items']} different paths on the call's own origin, "
                                        f"each at most {MAX_SEED_CHARS} characters: a /, a path of letters, digits and . _ ~ / - with no // and no . or .. segment, then ? "
                                        "and name=value pairs joined by &, each name and value 1 to 40 of letters, digits and . _ ~ -")
+                if any(SEED_TOKEN.search(v) for v in value):
+                    raise ProfileError(f"the {name} input {SEED_TOKEN_REFUSED}")
                 # One spelling for one set of seeds, as for a port list.
                 value = sorted(value)
             if kind == "objective_ref" and not (isinstance(value, str) and OBJECTIVE_ID.fullmatch(value)):
@@ -516,6 +548,12 @@ class Profile:
                                    "then letters and digits in runs joined by single hyphens")
             if kind == "plant_ref" and not (isinstance(value, str) and PLANT_REF.fullmatch(value)):
                 raise ProfileError(f"the {name} input is not a plant call's id: 32 lower-case hex digits")
+            # Fixed words: a path or a marker may be any text a caller wrote, so neither refusal quotes it.
+            if kind == "object_path" and not (isinstance(value, str) and len(value) <= OBJECT_PATH_MAX and OBJECT_PATH.fullmatch(value)):
+                raise ProfileError(f"the {name} input must be a path on the call's own origin: a /, then letters, digits and . _ ~ / - "
+                                   "with no // and no . or .. segment, and an optional ? query of letters, digits and . _ ~ = & -")
+            if kind == "marker" and not (isinstance(value, str) and MARKER.fullmatch(value)):
+                raise ProfileError(f"the {name} input must be a marker of 8 to 64 letters, digits, _ and -")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -1515,6 +1553,32 @@ def _validate_output(output: Any, parsed: bool, tool: str) -> None:
         raise ProfileError("a profile declares exactly one output member: the in-image wrapper fills one member from the tool's stdout")
 
 
+def _validate_burst(specs: dict[str, Any]) -> None:
+    """A state profile that passes BURST_FLAG (the race profile): its sends input counts the copies, a whole
+    number from at least BURST_MIN to at most BURST_MAX; its ordinal is 1 to 1; it has no controls input; and its limit
+    input, the uses the action allows, is a whole number from 1 to below the most copies it may send. run.burst_refusal
+    holds each call's limit below its own copies, and its copies to the scope's rate."""
+    sends, ordinal, limit = (specs.get(name) or {} for name in ("sends", "ordinal", "limit"))
+    ints = all(spec.get("type") == "int" for spec in (sends, ordinal, limit))
+    ok = (ints and BURST_MIN <= sends["min"] <= sends["max"] <= BURST_MAX and (ordinal["min"], ordinal["max"]) == (1, 1)
+          and "controls" not in specs and limit["min"] == 1 and limit["max"] < sends["max"])
+    if not ok:
+        raise ProfileError(f"a profile whose replay_methods is state and that passes {BURST_FLAG} sends from {BURST_MIN} to {BURST_MAX} copies: "
+                           f"its sends input is a whole number from at least {BURST_MIN} to at most {BURST_MAX}, its ordinal from 1 to 1, "
+                           "and its limit input a whole number from 1 to below its sends")
+
+
+def _limit_ok(argvs: list[Any], flag_lists: list[Any], *, bursting: bool) -> bool:
+    """Whether LIMIT_FLAG is passed as LIMIT_RULE says: in a bursting profile, once in every template and followed by
+    LIMIT_SLOT; in any other, nowhere; in a flag list, never."""
+    if any(isinstance(extra, list) and LIMIT_FLAG in extra for extra in flag_lists):
+        return False
+    if not bursting:
+        return not any(isinstance(argv, list) and LIMIT_FLAG in argv for argv in argvs)
+    return all(isinstance(argv, list) and argv.count(LIMIT_FLAG) == 1 and argv[argv.index(LIMIT_FLAG) + 1:argv.index(LIMIT_FLAG) + 2] == [LIMIT_SLOT]
+               and argv.count(LIMIT_SLOT) == 1 for argv in argvs)
+
+
 def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templates: list[list[str]], takes_finding: bool) -> None:
     """The replay_methods key and the body slot. A profile that names `state` resends a request that changes state, so
     it is exploit class, takes a finding, sends once with no control, pins one request body and is not proxied; only
@@ -1534,19 +1598,41 @@ def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templa
     flag_ok = all(argv.count(STATE_FLAG) == (named == "state") for argv in (data.get("argv_by_profile") or {}).values()) and not any(
         STATE_FLAG in extra for extra in [*(data.get("argv_when_set") or {}).values(), *family])
     flag_refused = f"a profile whose replay_methods is state passes {STATE_FLAG} in every argument template, and no other profile passes it"
+    # A state profile passes BURST_FLAG once in every template or in none; no other profile passes it, and
+    # no flag list adds it, so a burst is a property of the profile file the binding hash covers.
+    argvs = list((data.get("argv_by_profile") or {}).values())
+    bursts = [argv.count(BURST_FLAG) for argv in argvs]
+    burst_ok = ((named == "state" and set(bursts) in ({0}, {1})) or not any(bursts)) and not any(
+        BURST_FLAG in extra for extra in [*(data.get("argv_when_set") or {}).values(), *family])
+    if not burst_ok:
+        raise ProfileError(f"a profile whose replay_methods is state passes {BURST_FLAG} once in every argument template or in none, "
+                           "and no other profile passes it")
+    # The limit a race verdict is judged by is signed. A bursting profile passes
+    # LIMIT_FLAG and its limit input's slot together, once, in every template, as the model pipe's temperature is passed;
+    # no other profile and no flag list passes LIMIT_FLAG. Checked after the burst and send-once rules, which name a
+    # profile's shape first.
+    bursting = named == "state" and bool(argvs) and set(bursts) == {1}
+    limit_ok = _limit_ok(argvs, [*(data.get("argv_when_set") or {}).values(), *family], bursting=bursting)
     if named != "state":
         if any(BODY_SLOT in argv for argv in templates):
             raise ProfileError(f"the slot {BODY_SLOT} is filled only for a profile whose replay_methods is state")
         if not flag_ok:
             raise ProfileError(flag_refused)
+        if not limit_ok:
+            raise ProfileError(LIMIT_RULE)
         return
     if data["class"] != "exploit" or not takes_finding:
         raise ProfileError("replay_methods state is for an exploit class profile that takes a finding")
     if not flag_ok:
         raise ProfileError(flag_refused)
-    once = all(specs.get(name, {}).get("type") == "int" and (specs[name]["min"], specs[name]["max"]) == (1, 1) for name in ("sends", "ordinal"))
-    if not once or "controls" in specs:
-        raise ProfileError("a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input")
+    if bursting:
+        _validate_burst(specs)
+    else:
+        once = all(specs.get(name, {}).get("type") == "int" and (specs[name]["min"], specs[name]["max"]) == (1, 1) for name in ("sends", "ordinal"))
+        if not once or "controls" in specs:
+            raise ProfileError("a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input")
+    if not limit_ok:
+        raise ProfileError(LIMIT_RULE)
     if len([name for name, spec in specs.items() if spec["type"] == "sha256"]) != 1:
         raise ProfileError("a profile whose replay_methods is state names exactly one sha256 input, its request body")
     # Without the slot the tool would get no body while the request hash binds one, and only the run's request hash

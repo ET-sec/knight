@@ -1369,11 +1369,12 @@ def test_doctor_names_the_kek_backend(home, real_configured, monkeypatch):
 
 def test_the_custody_row_says_which_runs_ask_and_names_passphrase_keys_under_file_custody(home, real_configured):
     """The passphrase detail said runs never ask, while a run that replays a finding asks once before its
-    first call; and under file custody the row did not name engagements whose keys a passphrase wraps."""
+    first call; and under file custody the row did not name engagements whose keys a passphrase wraps. A
+    run with an API map call in it asks once the same way, and the row says so."""
     row = doctor.custody()
     assert row.status == doctor.OK and "read commands ask for it, runs never do" not in row.detail, row
-    assert ("read commands and a run that replays a finding ask for it (knight run with a replay call and knight verify, "
-            "once before the first call); other runs never do") in row.detail, row
+    assert ("read commands and a run that replays a finding or maps an origin's scripts ask for it (knight run with a replay "
+            "call or an API map call, and knight verify, once before the first call); other runs never do") in row.detail, row
     keystore.create(SEALED_ENGAGEMENT, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope={})
     home.mkdir(exist_ok=True)
     (home / "knight.toml").write_text('[evidence]\ncustody = "file"\n')

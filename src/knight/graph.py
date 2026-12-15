@@ -103,6 +103,17 @@ place, whatever the bound, so a rule sees each plant it must take out; it
 counts the later plants a remove took out. Every plant counts as in place for
 the runs after it until a remove takes it out.
 
+A finished api-map static call's `api_endpoints` add candidates the same way, after every node above, so a chain with
+no API map record gives the graph it gave before they were read. One `api_endpoint` node stands for one method and
+path template at one origin: the call's target, the approved address, the port and the scheme, read from the call's
+inputs as a crawl's are. The template is text a target's script held, so the node's ID holds the hash of the method
+word and the template, and the build holds the template to the parser's own pattern and cap again. A node keeps the
+method word or null, the template, the places its scripts name it (script path, script digest and offset, the first
+MAX_ENDPOINT_SOURCES, the rest counted) and fixed words. One `api_map` node for each origin counts the candidates past
+MAX_ORIGIN_API_ENDPOINTS, the first kept in chain order. A candidate was read out of a script and never requested, so
+no edge names either kind, no rule set reads either and the advisor is shown neither: a candidate is a record, never
+an action.
+
 Jobs that failed are listed too, by job, with how many times each failed and
 why, under `failed` with its own hash `failed_sha256`, so the selector can stop
 proposing a job that keeps failing. `build` lists the web lane's failed jobs
@@ -126,7 +137,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import parse, parsers, profile, records
+from knight import loot, parse, parsers, profile, records
 # The spelling of a target, an address and an origin, and the error a refusal raises, live in naming.py so the planner's
 # rules can read them without this module; every name stays importable from here.
 from knight.naming import SCHEMES, GraphError, _ip, canonical_target, origin
@@ -149,14 +160,16 @@ COUNTED_FAILURES = ("tool_exit", "parser", "secrets_capped")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
-# The run record fields a finished call of the ai, mcp and scout lanes holds: the one lane and tool whose calls write
-# each, and the parser whose declaration the build checks each record against again.
+# The run record fields a finished call of the ai, mcp and scout lanes holds, and the web lane's static API mapper last:
+# the one lane and tool whose calls write each, and the parser whose declaration the build checks each record against
+# again. The order is the order their nodes come in, so a new field goes last.
 CHANNELS = {
     "probes": ("ai", "garak", "garak_report_v1"),
     "inventory": ("mcp", "mcp-scan", "agent_scan_inspect_v1"),
     "platforms": ("scout", "agent-probe", "agent_platform_v1"),
     "pyrit_turns": ("ai", "pyrit", "pyrit_attack_v1"),
     "canary_documents": ("ai", "canary-plant", "canary_plant_v1"),
+    "api_endpoints": ("web", "api-map", "api_map_v1"),
 }
 # Probes one ai endpoint keeps across all its calls, the first seen in chain order; the rest are counted.
 MAX_ENDPOINT_PROBES = 64
@@ -165,6 +178,13 @@ MAX_ENDPOINT_RUNS = 64
 MAX_ENDPOINT_PLANTS = 64
 # The node kinds that hold facts about an ai endpoint, which no edge names.
 FACT_KINDS = ("pyrit_runs", "canary_plants")
+# The node kinds of the static API mapper: an origin's map and its candidates. A candidate was read out of a script and
+# never requested, so no edge names either kind.
+CANDIDATE_KINDS = ("api_map", "api_endpoint")
+# Candidates one origin keeps across all its maps, the first in chain order; the rest are counted on its api_map node.
+MAX_ORIGIN_API_ENDPOINTS = 1024
+# The places one candidate keeps (script path, script digest, offset), the first in chain order; the rest are counted.
+MAX_ENDPOINT_SOURCES = 8
 # The words of a plant row beside planted and removed, the tool's own (parse.CANARY_PLANT_STATES): a plant call that
 # started and then failed, which may have left its document, and a plant whose remove the target answered gone.
 PLANT_FAILED, PLANT_GONE = "failed", "gone"
@@ -456,7 +476,7 @@ def _build(engagement: str, upto: int | None, lanes: tuple[str, ...] | None = ("
     for n in channels["canary_documents"].values():
         _plant_bound(n)
     found = [n for field in CHANNELS for n in sorted(channels[field].values(), key=_channel_order)]
-    reached = [n for n in found if n["kind"] not in FACT_KINDS]
+    reached = [n for n in found if n["kind"] not in FACT_KINDS and n["kind"] not in CANDIDATE_KINDS]
     for n in reached:
         if n["kind"] == "ai_endpoint":
             n["probes"] = [{"probe": probe, **counts} for probe, counts in sorted(n["probes"].items())]
@@ -528,15 +548,17 @@ def _web(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name
         pages[page_id] = {"id": page_id, "kind": "page", "web_app": app_id, **page, "evidence": sorted({*old.get("evidence", []), evidence})}
 
 
-def _channel_order(n: dict[str, Any]) -> tuple[str, str, int, str, str]:
-    return n["host"], n["address"], n["port"], n.get("scheme", ""), n.get("platform", "")
+def _channel_order(n: dict[str, Any]) -> tuple[str, str, int, str, str, str, str]:
+    """By origin, then a platform's id; an origin's api_map node, then its candidates by template and method."""
+    return n["host"], n["address"], n["port"], n.get("scheme", ""), n.get("platform", ""), n.get("path_template", ""), n.get("method") or ""
 
 
 def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name: str, field: str, hosts: dict[str, Any],
              nodes: dict[str, Any], entry: dict[str, Any], ledger: dict[tuple[str, int, str], dict[str, dict[str, Any]]]) -> bool:
-    """A finished ai, mcp or scout call's records as its node, or False when the field holds none. Raises GraphError on
-    any record it cannot trust, in fixed words that quote nothing the records hold. `entry` is the call's chain entry and
-    `ledger` every canary plant so far, which only a PyRIT or canary-plant call reads."""
+    """A finished ai, mcp or scout call's records as its node, or an api-map call's as its candidates, or False when the
+    field holds none. Raises GraphError on any record it cannot trust, in fixed words that quote nothing the records
+    hold. `entry` is the call's chain entry and `ledger` every canary plant so far, which only a PyRIT or canary-plant
+    call reads."""
     found = body[field]
     lane, tool, parser = CHANNELS[field]
     if not isinstance(found, list):
@@ -545,6 +567,8 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         return False
     if (job["lane"], job["tool"]) != (lane, tool):
         raise GraphError(f"record {name} holds {field} from a call of another lane or tool; only lane {lane} with {tool} writes them")
+    if field == "api_endpoints" and len(found) > parse.MAX_API_ENDPOINTS:
+        raise GraphError(f"record {name} holds more than {parse.MAX_API_ENDPOINTS} {field}, which one run never writes")
     call = body["call"]
     # knight run names every record for the call's target (run.py), so a record naming any other is not this call's.
     if any(not isinstance(r, dict) or r.get("target") != call["target"] for r in found):
@@ -559,7 +583,11 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
     except parsers.FieldError:
         # The parser's reason can quote a key the record holds, so the refusal names the parser alone.
         raise GraphError(f"record {name} holds {field} that {parser} does not write") from None
-    port = job["inputs"].get("port")
+    # A map reads one origin, named as a crawl's is, the profile's defaults included (naming.origin).
+    read = origin(job["inputs"]) if field == "api_endpoints" else None
+    if field == "api_endpoints" and read is None:
+        raise GraphError(f"record {name} holds {field} from a call that names no scheme from {list(SCHEMES)} and port")
+    port = read[1] if read is not None else job["inputs"].get("port")
     if type(port) is not int or not 1 <= port <= 65535:
         raise GraphError(f"record {name} holds {field} from a call whose inputs name no port")
     evidence = reader.evidence_digest(body, name)
@@ -579,6 +607,8 @@ def _channel(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], 
         _server(kept, job, name, where, evidence, nodes)
     elif field == "platforms":
         _platforms(kept, body, job, name, where, evidence, nodes)
+    elif read is not None:
+        _api_endpoints(kept, job, name, where, read[0], evidence, nodes)
     else:
         # The ai endpoint node's ID, and the ledger key the plants are kept under: the target, the port and the scope
         # entry the harness sent the call to.
@@ -857,3 +887,51 @@ def _platforms(kept: list[dict[str, Any]], body: dict[str, Any], job: dict[str, 
             "id": node_id, "kind": "agent_platform", **where, "scheme": scheme, "platform": platform, "version": version, "auth_required": auth,
             "evidence": sorted({*old.get("evidence", []), evidence}),
         }
+
+
+def _api_endpoints(kept: list[dict[str, Any]], job: dict[str, Any], name: str, where: dict[str, Any], scheme: str, evidence: str,
+                   nodes: dict[str, Any]) -> None:
+    """A map call's candidates as api_endpoint nodes, one for each method and path template at the origin (the call's
+    target, the approved address, the port and the scheme), under the origin's api_map node, which counts the
+    candidates past MAX_ORIGIN_API_ENDPOINTS. A candidate seen again gains the new places its scripts name it, at most
+    MAX_ENDPOINT_SOURCES, and the evidence hash; nothing it held is replaced."""
+    at = f"{job['target']}@{where['address']}:{where['port']}/{scheme}"
+    map_id = f"api-map:{at}"
+    held = nodes.setdefault(map_id, {"id": map_id, "kind": "api_map", **where, "scheme": scheme, "endpoints_not_kept": 0, "evidence": []})
+    held["evidence"] = sorted({*held["evidence"], evidence})
+    count = sum(1 for n in nodes.values() if n.get("api_map") == map_id)
+    for r in kept:
+        method, template, source, offset = r["method"], r["path_template"], r["source"], r["offset"]
+        # The declaration caps a word's length and no more, so the closed words are held here.
+        if (method is not None and method not in parse.API_METHODS) or r["via"] != "static":
+            raise GraphError(f"record {name} holds a candidate with a method or a via word api_map_v1 does not write")
+        # The record is read after the secret scrub, which writes {loot:<kind>} where a token stood, so the template is
+        # held to the form the scrub leaves (loot.VALID), and the root alone is no template.
+        if template == "/" or not loot.VALID["path_template"](template):
+            raise GraphError(f"record {name} holds a candidate whose path is not a path template of the origin")
+        if (len(source["path"]) > parse.MAX_FIELD or not parse.PATH.fullmatch(source["path"]) or not parse.SHA256_HEX.fullmatch(source["sha256"])
+                or type(offset) is not int or offset < 0):
+            raise GraphError(f"record {name} holds a candidate with a source that is not a script path of the origin, a SHA-256 digest and an offset")
+        # The template is the target's text, so the ID holds a hash of the method word and the template, as a page's
+        # holds its path's: 128 bits, no collision a target can search for.
+        word = method or "-"
+        node_id = f"api:{at}#{hashlib.sha256(f'{word} {template}'.encode()).hexdigest()[:32]}"
+        node = nodes.get(node_id)
+        if node is None:
+            if count >= MAX_ORIGIN_API_ENDPOINTS:
+                held["endpoints_not_kept"] += 1
+                continue
+            count += 1
+            node = nodes[node_id] = {
+                "id": node_id, "kind": "api_endpoint", "api_map": map_id, **where, "scheme": scheme, "method": method, "path_template": template,
+                "template_truncated": False, "via": "static", "sources": [], "sources_not_kept": 0,
+                "basis": {k: v for k, v in sorted(r["basis"].items()) if v in ("observed", "derived", "inferred")}, "evidence": [],
+            }
+        node["template_truncated"] = node["template_truncated"] or r["template_truncated"]
+        seen = {"path": source["path"], "sha256": source["sha256"], "offset": offset}
+        if seen not in node["sources"]:
+            if len(node["sources"]) < MAX_ENDPOINT_SOURCES:
+                node["sources"].append(seen)
+            else:
+                node["sources_not_kept"] += 1
+        node["evidence"] = sorted({*node["evidence"], evidence})

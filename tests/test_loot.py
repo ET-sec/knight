@@ -1817,3 +1817,69 @@ def test_emit_union_resolves_the_clamp_branches_without_quadratic_cost():
     elapsed = time.perf_counter() - began
     assert out.count("{loot:secret}") == k, out[:60]
     assert elapsed < 2.0, elapsed
+
+
+# The static API mapper's records go through the scrub, the script's
+# path and the endpoint's template with the kind alone, and each stays the shape its reader checks. Each test below
+# failed before its fix: loot.FIELDS had no api_map_v1 row.
+API_SECRETS = ("KNIGHTCANARYSESSION0001", "KNIGHTCANARYTOKEN00002", "AKIAKNIGHTCANARY0001",
+               "eyJhbGciOiJub25lIn0.eyJzdWIiOiJrbmlnaHQifQ.S05JR0hUQ0FOQVJZMDAz",  # gitleaks:allow (a stand-in, unsigned)
+               "ghp_KNIGHTCANARY000000000000000000000004",  # gitleaks:allow (a stand-in that opens nothing)
+               "xoxb-KNIGHTCANARY05")  # gitleaks:allow (a stand-in that opens nothing)
+
+
+def api_map_rows():
+    script_path = f"/static/app.js;jsessionid={API_SECRETS[0]}?token={API_SECRETS[1]}"
+    digest = hashlib.sha256(b"app").hexdigest()
+    lines = [{"kind": "script", "path": script_path, "status": 200, "content_type": "text/javascript", "sha256": digest,
+              "size": 3, "truncated": False}]
+    for i, path in enumerate((f"/api/keys/{API_SECRETS[2]}", f"/api/session/{API_SECRETS[3]}/me",
+                              f"/api/hooks/{API_SECRETS[4]}", f"/api/slack/{API_SECRETS[5]}", "/api/orders/{}")):
+        lines.append({"kind": "endpoint", "script": script_path, "script_sha256": digest, "path": path, "method": "GET",
+                      "offset": i})
+    lines.append({"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 5, "reached": True, "stopped": None})
+    return parse.api_map_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+
+
+def test_an_api_map_record_keeps_no_session_or_token_in_its_script_path_or_its_template():
+    rows = api_map_rows()
+    assert len(rows) == 5 and any(API_SECRETS[0] in r["source"]["path"] for r in rows)
+    out, count = loot.scrub(ENGAGEMENT, "m1", "api-map", rows, loot.FIELDS["api_map_v1"])
+    text = json.dumps(out)
+    assert count == len(API_SECRETS) and not any(secret in text for secret in API_SECRETS)
+    assert out[0]["source"]["path"] == "/static/app.js;jsessionid={loot:url_secret}?token={loot:url_secret}"
+    assert [r["path_template"] for r in out] == ["/api/keys/{loot:aws_access_key_id}", "/api/session/{loot:jwt}/me",
+                                                 "/api/hooks/{loot:github_token}", "/api/slack/{loot:slack_token}",
+                                                 "/api/orders/{}"]
+    for row in out:
+        assert loot.VALID["path_template"](row["path_template"]) and loot.VALID["source.path"](row["source"]["path"])
+        assert row["source"]["sha256"] == rows[0]["source"]["sha256"]
+
+
+def test_the_api_map_row_scrubs_both_paths_with_the_kind_alone_within_the_parser_cap():
+    assert loot.FIELDS["api_map_v1"] == {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD}
+    assert {"path_template", "source.path"} <= loot.KIND_ONLY
+    assert loot.VALID["path_template"]("/api/{}/x/{loot:jwt}") and not loot.VALID["path_template"]("/api/{loot:jwt} x")
+    assert not loot.VALID["path_template"]("//other.example.test/api")
+
+
+def test_an_api_map_template_the_scrub_cuts_at_its_cap_says_so():
+    # A placeholder is longer than a short value, so a template near
+    # the cap grows past it and is cut back at the placeholder. The record then says so (template_truncated), where
+    # before the cut was silent. It failed before its fix: the record had no such key.
+    tail = ";jsessionid=CANARY01"
+    template = "/" + "a" * (parse.MAX_FIELD - 1 - len(tail)) + tail
+    assert len(template) == parse.MAX_FIELD and parse.api_template(template) == template
+    digest = hashlib.sha256(b"app").hexdigest()
+    lines = [{"kind": "script", "path": "/app.js", "status": 200, "content_type": "text/javascript", "sha256": digest, "size": 3,
+              "truncated": False},
+             {"kind": "endpoint", "script": "/app.js", "script_sha256": digest, "path": template, "method": None, "offset": 0},
+             {"kind": "endpoint", "script": "/app.js", "script_sha256": digest, "path": "/api/short", "method": None, "offset": 9},
+             {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 2, "reached": True, "stopped": None}]
+    rows = parse.api_map_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+    assert [r["template_truncated"] for r in rows] == [False, False]
+    (cut, short), count = loot.scrub(ENGAGEMENT, "m2", "api-map", rows, loot.FIELDS["api_map_v1"])
+    assert count == 1 and "CANARY01" not in cut["path_template"] and len(cut["path_template"]) <= parse.MAX_FIELD
+    no_cut_placeholder(cut["path_template"])
+    assert cut["template_truncated"] is True and short["template_truncated"] is False
+    assert loot.VALID["path_template"](cut["path_template"])

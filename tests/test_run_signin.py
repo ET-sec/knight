@@ -31,6 +31,7 @@ import childenv
 import fakebackend
 import sealed
 from knight import accounts, approval, audit, broker, container, daemons, failure, parse, parsers, profile, records, run, scope, tools
+from knight.verify import web
 from test_signin import NONCE, SCRIPT, WORD_RUNS, Account, Lab, argv, word_run
 from test_run import _token_places, _tools, _zeroed, home  # noqa: F401 (home is a fixture)
 from test_scope import ACCOUNT_SIGNIN as BARE_SIGNIN, ADMIN, CUSTOMER as BARE_CUSTOMER, accounts_doc
@@ -307,7 +308,9 @@ def test_the_call_entry_carries_the_account_and_the_key_id_and_the_record_alone_
     assert result.status == "done", (result.reasons, result.detail)
     entry = _entry(result)
     assert (entry["account"], entry["credential_key_id"]) == ("customer", world.key_id)
-    assert run.ACCOUNT_ENTRY == ("account", "credential_key_id")
+    # A two-account read's entry names its owner and the owner's key id too; a sign-in call names neither.
+    assert run.ACCOUNT_ENTRY == ("account", "credential_key_id", "owner_account", "owner_credential_key_id")
+    assert "owner_account" not in entry and "owner_credential_key_id" not in entry
     digest = hashlib.sha256(world.session).hexdigest()
     assert "session_sha256" not in entry and "check_body_sha256" not in entry
     assert digest not in audit.chain_path(ENGAGEMENT).read_text(encoding="utf-8")
@@ -1026,3 +1029,289 @@ def test_a_signin_call_with_no_scheme_input_is_refused(world, monkeypatch):
     assert result.status == "refused" and world.opened == [] and _tools(world.fake) == []
     assert profile.load("web", "signin", catalog_profile="account").data["inputs"]["scheme"] == {
         "type": "enum", "values": ["http", "https"]}
+
+
+# --- The swap profile and its owner account ---------------------------------------------------
+# A two-account read names its account and the owner whose object it reads, both listed for the call's target and
+# signing in by one step, and the object by an origin-form path and a marker, each a typed input in the argument hash.
+# Each test below failed before: the sign-in tool had no swap profile, account_slots read no owner_account, and the
+# profile had no object_path or marker input.
+
+OWNER = dict(CUSTOMER, id="owner", role="owner", credential_ref="juice-owner")
+OBJECT_PATH, MARKER = "/api/notes/1", "knight-lab-note-of-owner"
+SWAP = dict(SIGNIN, run_id="w1", profile="swap", owner_account="owner",
+            inputs={"scheme": "http", "port": 3000, "method": "GET", "object": OBJECT_PATH, "marker": MARKER})
+SWAP_ARGV = ["signin", "--swap", "--address", "172.18.0.2", "--host-header", "juice-shop.lab.test:3000", "--target",
+             "juice-shop.lab.test", "--scheme", "http", "--port", "3000", "--kind", "json", "--path", "/rest/user/login",
+             "--username-field", "email", "--password-field", "password", "--session-kind", "bearer", "--session-name",
+             "token", "--session-send", "header", "--request-method", "GET", "--request-path", OBJECT_PATH,
+             "--marker", MARKER]
+
+
+def swap_profile() -> profile.Profile:
+    return profile.load("web", "signin", catalog_profile="swap")
+
+
+def test_a_swap_call_fills_one_steps_slots_and_its_object_into_the_command_line(world, tmp_path):
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swap")
+    result = run.execute(copy.deepcopy(SWAP), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    # A dry run resolves no address, so the address slot stays unfilled; every other word is the profile's with the slots.
+    assert result.argv[:3] == SWAP_ARGV[:3] and result.argv[4:] == SWAP_ARGV[4:]
+    # HEAD too, and the marker and the object are in the argument hash: another of either is another call.
+    head = run.execute(dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], method="HEAD")), signed, public, dry_run=True)
+    assert head.argv[head.argv.index("--request-method") + 1] == "HEAD"
+    hashes = {result.call["args_sha256"], head.call["args_sha256"]}
+    for change in ({"object": "/api/orders/1"}, {"marker": "knight-lab-order-of-owner"}):
+        other = run.execute(dict(copy.deepcopy(SWAP), inputs=dict(SWAP["inputs"], **change)), signed, public, dry_run=True)
+        hashes.add(other.call["args_sha256"])
+    assert len(hashes) == 4
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"owner_account": None}, "NO_OWNER"),
+    ({"owner_account": ""}, "NO_OWNER"),
+    ({"owner_account": "nobody"}, "OWNER_UNLISTED"),
+    ({"owner_account": "customer"}, "OWNER_IS_ACCOUNT"),
+    ({"owner_account": "stepped"}, "OWNER_STEP"),
+])
+def test_a_swap_whose_owner_is_missing_unlisted_the_account_or_on_another_step_fills_no_slot(change, reason):
+    stepped = dict(OWNER, id="stepped", credential_ref="juice-stepped", signin=dict(ACCOUNT_SIGNIN, path="/other"))
+    call = {k: v for k, v in dict(copy.deepcopy(SWAP), **change).items() if v is not None}
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(swap_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER, stepped]})
+    assert str(refused.value) == getattr(run, reason)
+    assert run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, {"accounts": [CUSTOMER, OWNER]})["account.path"] == "/rest/user/login"
+
+
+def test_an_owner_account_on_any_other_profile_is_refused():
+    account = profile.load("web", "signin", catalog_profile="account")
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(account, dict(copy.deepcopy(SIGNIN), owner_account="owner"), 3000, {"accounts": [CUSTOMER, OWNER]})
+    assert str(refused.value) == run.OWNER_NOT_SWAP
+    zap = profile.load("web", "zap", catalog_profile="baseline")
+    call = {"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test", "owner_account": "owner"}
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(zap, call, 3000, {"accounts": [CUSTOMER, OWNER]})
+    assert str(refused.value) == run.ACCOUNT_NOT_SIGNIN
+
+
+@pytest.mark.parametrize("change", [
+    {"object": "api/notes/1"}, {"object": "//elsewhere.lab.test/x"}, {"object": "/api/../admin"}, {"object": "/api/./x"},
+    {"object": "/api/notes/1#x"}, {"object": "http://elsewhere.lab.test/"}, {"object": "/api notes"},
+    {"object": "/" + "a" * 1024}, {"object": 1}, {"marker": "a.b.c.d.e.f"}, {"marker": "short"}, {"marker": "/api/notes"},
+    {"marker": "m" * 65}, {"marker": "knight lab"}, {"method": "POST"}, {"method": "DELETE"},
+])
+def test_a_swap_object_marker_or_method_out_of_form_is_refused_in_words_that_quote_none_of_it(change):
+    # The control: the call's own inputs pass, so each refusal below is the changed value's.
+    assert swap_profile().values(dict(SWAP["inputs"]))["object"] == OBJECT_PATH
+    with pytest.raises(profile.ProfileError) as refused:
+        swap_profile().values(dict(SWAP["inputs"], **change))
+    # A path or a marker is any text a caller wrote, so its refusal quotes none of it; a method is a closed word.
+    value = change.get("object", change.get("marker"))
+    assert not (isinstance(value, str) and len(value) >= 6 and value in str(refused.value))
+
+
+def test_the_object_and_marker_rules_sit_inside_the_tools_own():
+    # The harness's rules are as narrow as the tool's or narrower: every object it takes is an origin form path the tool
+    # takes, and its marker rule is the tool's own pattern.
+    tool = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    consts = {t.id: n.value for n in tool.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+    tool_marker = consts["MARKER"].args[0].value
+    assert profile.MARKER.pattern == tool_marker
+    import re as _re
+    tool_path = _re.compile(consts["REQUEST_PATH"].args[0].value)
+    for good in ("/api/notes/1", "/", "/api/items?name=pear&kind=fruit", "/a-b_c~d.e/f"):
+        assert profile.OBJECT_PATH.fullmatch(good) and tool_path.fullmatch(good), good
+    assert profile.OBJECT_PATH_MAX == consts["REQUEST_PATH_MAX"].value
+
+
+# --- Both passwords, both watched, the owner in the chain, and swaps routed --------------
+# A swap call opens the owner's sealed password beside the account's once the gate has allowed it, hands the tool the
+# owner's frame first, searches its output for either, names the owner and the owner's key id in its chain entry, and
+# files the tool's line in the record field swaps; an error word fails the call as a sign-in's does. Each test below
+# failed before: the run loop opened one password, fed one frame and refused the field swaps.
+
+OWNER_USER = b"owner@example.test"
+
+
+def swap_line(error: str | None = None) -> bytes:
+    read = {"status": 200, "body_sha256": hashlib.sha256(b"the note").hexdigest(), "body_bytes": 8, "marker_seen": True}
+    one = {"owner": read, "actor": read, "none": dict(read, status=401, marker_seen=False)}
+    rounds = None if error else [one, one, one]
+    return json.dumps({"owner_signin_status": 401 if error else 200, "actor_signin_status": None if error else 200,
+                       "rounds": rounds, "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
+
+
+@pytest.fixture
+def swap_world(world, tmp_path, monkeypatch):
+    return make_swap_world(world, tmp_path, monkeypatch)
+
+
+def make_swap_world(world, tmp_path, monkeypatch):
+    """The world with the owner listed beside the customer on one step, the owner's password sealed, the stand-in
+    answering the swap's line, and a feed spy that reads a pair: the swap_world fixture's body. The swap's error
+    word shares the sign-in's exit, so tests/test_run.py REFUSAL_ARMS reaches that exit through the sign-in alone."""
+    world.signed, world.public = signed_scope(tmp_path, CUSTOMER, OWNER, name="swapworld")
+    # The customer's password is sealed already under the same id and target, so its key id stands.
+    world.owner_secret = OWNER_USER + b":" + canary()
+    world.owner_key_id = accounts.add(ENGAGEMENT, "owner", bytearray(world.owner_secret), world.signed)
+    world.fake.answers["signin.swap"] = lambda r: swap_line()
+    world.pairs = []
+    real_feed = container.keys_of
+
+    def key_feed(credential):
+        keys = real_feed(credential)
+        world.pairs.append([bytes(k.key) for k in keys])
+
+        def fed(pipe, ended):
+            for k in keys:
+                broker.write_frame(pipe, k.key)
+            for k in keys:
+                k.zero()
+        return fed
+
+    monkeypatch.setattr(container, "key_feed", key_feed)
+    world.swap = lambda **change: {k: v for k, v in dict(copy.deepcopy(SWAP), **change).items() if v is not None}
+    return world
+
+
+def test_a_swap_call_feeds_the_owners_frame_then_the_accounts_and_files_its_swaps(swap_world):
+    w = swap_world
+    result = w.run(w.swap())
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool,) = [r for r in _tools(w.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(w.owner_secret) + frame(w.secret)
+    assert w.pairs == [[w.owner_secret, w.secret]]
+    # The run loop names each record's target, as it does a sign-in's; the rest is the parser's record.
+    assert [{k: v for k, v in r.items() if k != "target"} for r in result.swaps] == parse.swap_v1(swap_line())
+    assert {r["target"] for r in result.swaps} == {"juice-shop.lab.test"} and result.signins is None
+    assert sealed.body(result.record)["swaps"] == result.swaps
+    entry = _entry(result)
+    assert (entry["account"], entry["owner_account"]) == ("customer", "owner")
+    assert (entry["credential_key_id"], entry["owner_credential_key_id"]) == (w.key_id, w.owner_key_id)
+    # Both passwords were opened and both are zeroed once the call ends; neither is spent.
+    assert len(w.opened) == 2 and all(not any(p.key) for p in w.opened)
+    assert records.open_tool_key(ENGAGEMENT, accounts.sealed_source(ENGAGEMENT, "owner", w.signed)) == (w.owner_key_id, bytearray(w.owner_secret))
+
+
+def test_a_swap_whose_output_holds_the_owners_password_is_withheld(swap_world):
+    w = swap_world
+    owner_password = w.owner_secret.split(b":", 1)[1]
+    w.fake.answers["signin.swap"] = lambda r: swap_line()[:-1] + b" " + owner_password + b"\n"
+    result = w.run(w.swap())
+    assert result.status == "failed" and run.PASSWORD_IN_OUTPUT in result.reasons, result.reasons
+    assert all(owner_password not in stored for stored in w.stored)
+
+
+def test_a_swap_line_with_an_error_word_fails_the_call_in_the_sign_ins_words(swap_world):
+    w = swap_world
+    w.fake.answers["signin.swap"] = lambda r: swap_line("no_session")
+    result = w.run(w.swap())
+    assert result.status == "failed" and result.reasons == [run.SIGNIN_FAILURES["no_session"][0]], result.reasons
+    assert result.swaps is None
+
+
+def test_a_swap_whose_owner_has_no_sealed_password_is_refused_before_the_tool(swap_world, tmp_path):
+    w = swap_world
+    other = dict(OWNER, id="unsealed", credential_ref="juice-unsealed")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed")
+    result = w.run(w.swap(owner_account="unsealed"))
+    assert result.status == "refused", (result.reasons, result.detail)
+    assert not [t for t in _tools(w.fake) if t.tool_box is not None]
+    # The account's password was opened once the gate allowed the call, then the owner's open was refused: the refusal
+    # is the open's, not an earlier one, and the opened password is zeroed all the same.
+    assert len(w.opened) == 1 and result.failure_class == failure.POLICY
+    assert all(not any(p.key) for p in w.opened)
+
+
+def test_a_swap_whose_account_has_no_sealed_password_is_refused_and_never_opens_the_owners(swap_world, tmp_path):
+    # Part 6 mutation pin: run.open_passwords returns the account's refusal at once. Without that
+    # return the owner's password was opened next and its open, which succeeds, overwrote the refusal: the call ran.
+    w = swap_world
+    other = dict(CUSTOMER, id="unsealed", credential_ref="juice-unsealed")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, other, name="unsealed-account")
+    result = w.run(w.swap(account="unsealed"))
+    assert result.status == "refused", (result.reasons, result.detail)
+    assert result.failure_class == failure.POLICY and w.opened == []
+    assert not [t for t in _tools(w.fake) if t.tool_box is not None]
+
+
+# Two account ids sealed with one user's credentials would sign one user in twice, and
+# the actor would read its own object. Once both passwords are opened the run loop compares the user names, the bytes
+# before the first `:` of each frame, in place, and refuses in fixed words before any container starts. It failed
+# before: the call ran.
+
+
+def test_two_handles_sealing_one_user_name_are_refused_before_any_container_and_the_refusal_holds_no_user_name(swap_world, tmp_path):
+    w = swap_world
+    twin = dict(OWNER, id="twin", credential_ref="juice-twin")
+    w.signed, w.public = signed_scope(tmp_path, CUSTOMER, OWNER, twin, name="twin")
+    # The customer's user name under another handle, with a password of its own.
+    accounts.add(ENGAGEMENT, "twin", bytearray(USER + b":" + canary()), w.signed)
+    result = w.run(w.swap(owner_account="twin"))
+    assert (result.status, result.reasons, result.failure_class) == ("refused", [run.OWNER_SAME_USER], failure.POLICY), (result.reasons, result.detail)
+    assert not [t for t in _tools(w.fake) if t.tool_box is not None] and w.pairs == [] and result.swaps is None
+    # Both passwords were opened, and both are zeroed all the same.
+    assert len(w.opened) == 2 and all(not any(p.key) for p in w.opened)
+    texts = [audit.chain_path(ENGAGEMENT).read_bytes(), sealed.text(result.record).encode(), json.dumps(result.reasons).encode(), *w.stored]
+    assert not [n for n, text in enumerate(texts) if USER in text]
+
+
+# --- A swap reads only -------------------------------------------------------------------------
+# The method is a closed input of GET and HEAD, so a call naming a state method, or any other, is refused by the run
+# loop before the gate is asked, before either password is opened and before any container: the same request goes out
+# nine times, so it never changes data (plan Q7 A). Failed before: no swap profile existed.
+
+
+@pytest.mark.parametrize("method", [*web.STATE_METHODS, "OPTIONS", "TRACE", "CONNECT", "get"])
+def test_a_swap_naming_any_method_but_get_or_head_is_refused_before_a_password_or_a_container(swap_world, method):
+    w = swap_world
+    result = w.run(w.swap(inputs=dict(SWAP["inputs"], method=method)))
+    assert result.status == "refused", (result.reasons, result.detail)
+    assert not [t for t in _tools(w.fake) if t.tool_box is not None] and w.opened == [] and w.pairs == []
+    assert result.swaps is None
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_swap_reading_by_get_or_head_runs(swap_world, method):
+    # The control for the refusals above: the two read methods run the tool.
+    w = swap_world
+    assert w.run(w.swap(inputs=dict(SWAP["inputs"], method=method))).status == "done"
+
+
+# Stage 1's later survivors, run at b2205cac1: an owner the scope lists twice, an owner's password
+# removed between its opening and the commit, and frames that name no user were never reached.
+
+
+def test_an_owner_the_scope_lists_twice_for_the_target_is_unlisted():
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(swap_profile(), copy.deepcopy(SWAP), 3000, {"accounts": [CUSTOMER, OWNER, dict(OWNER)]})
+    assert str(refused.value) == run.OWNER_UNLISTED
+
+
+def test_a_swap_whose_owners_password_is_removed_after_it_was_opened_is_refused_at_the_commit(swap_world, idle_daemons):
+    w = swap_world
+
+    def move(r):
+        if not r.resolving:
+            accounts.remove(ENGAGEMENT, "owner", w.signed)
+
+    w.fake.on_guard_start = move
+    result = w.run(w.swap())
+    want = (f"the audit chain no longer names key {w.owner_key_id} live for engagement {ENGAGEMENT} account owner: it "
+            "was removed or replaced after the call opened it, so nothing signs in")
+    assert (result.status, result.failure_class, result.reasons) == ("refused", failure.POLICY, [want]), result.detail
+    assert not [e for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    assert not [t for t in _tools(w.fake) if t.key_stdin is not None]
+
+
+def test_frames_naming_no_user_name_one_user_whatever_their_passwords():
+    def cred(key: bytes) -> broker.Credential:
+        return broker.Credential("0" * 16, bytearray(key))
+
+    assert run.same_user(cred(b"alice:one"), cred(b"alice:two"))
+    assert not run.same_user(cred(b"alice:one"), cred(b"bob:one"))
+    # A frame with no `:` names no user, so it matches nothing: not its own twin, nor a user name it begins with.
+    assert not run.same_user(cred(b"nocolon"), cred(b"nocolon"))
+    assert not run.same_user(cred(b"alice"), cred(b"alic:pw"))

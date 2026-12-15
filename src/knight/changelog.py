@@ -17,7 +17,10 @@ request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
 nothing itself. A scan that names seeds adds one key, `seeds`, the paths with
 their query it opens before its spider, sorted as the argument hash binds them,
 so an abandoned seeded scan still says where it went first; a scan
-with no seeds writes exactly KEYS, as before seeds existed. The path is the one value a target chose: it is written only
+with no seeds writes exactly KEYS, as before seeds existed. A race call (the
+replay tool's race profile) adds one key, `burst`, the count of
+copies of its one request it sends together; every other replay writes
+exactly KEYS. The path is the one value a target chose: it is written only
 as the slot the argument hash binds, held here to origin form and 1,024
 characters, and the change is refused otherwise.
 
@@ -26,7 +29,10 @@ a reply record carries the request's hash, which the replay tool sets once it
 has written the request whole; false only when the tool's container never
 started; and null otherwise, since a container killed between its write and
 its line may have sent, and Knight cannot count which of a scan's requests
-landed. A null means: treat the target as changed.
+landed. A null means: treat the target as changed. A race call's outcome adds
+`copies_sent`, the copies whose reply carries the request hash, and
+`statuses`, each copy's status in order, since `status` alone names one copy;
+every other outcome holds exactly OUTCOME_KEYS.
 """
 
 from __future__ import annotations
@@ -44,6 +50,9 @@ EFFECT = "data_change"
 # carries data_change and that has no row here is refused before it runs (NO_KIND), so none runs unlogged.
 KINDS = {
     ("replay", "send"): "replay",
+    # The race profile resends the send profile's request as a burst of copies: one change, its copies
+    # counted in the burst key below.
+    ("replay", "race"): "replay",
     ("zap", "active"): "scan",
     # A web API scan is a scan: its requests are the definition's, read back from the evidence.
     ("zap", "api"): "scan",
@@ -61,6 +70,8 @@ SEE_EVIDENCE = "see_evidence"
 KEYS = ("effect", "kind", "lane", "tool", "profile", "target", "scheme", "port", "finding", "source", "method", "path",
         "content_type", "body_sha256", "body_bytes", "request_sha256", "undo")
 OUTCOME_KEYS = ("sent", "status", "replied")
+# What a burst's outcome adds (a race change, which carries `burst`): how many copies went out, and each copy's status.
+BURST_OUTCOME_KEYS = ("copies_sent", "statuses")
 NO_KIND = ("this call can change data on its target and Knight has no change log kind for its profile, so it would run "
            "unlogged; the call is refused")
 PATH_REFUSED = ("the path this replay would resend is not in origin form within 1024 characters, so its change log "
@@ -75,6 +86,9 @@ API_REFUSED = ("this API scan's change log entry cannot name the definition it r
 API_SLOT_KEYS = {"kind": "api.kind", "format": "api.format", "base_path": "api.base_path"}
 METHOD_REFUSED = ("this send's method is not one the change log has an undo word for (POST, PUT, PATCH or DELETE), so "
                   "the call is refused")
+# A race call's copies (profile.BURST_MIN to profile.BURST_MAX), which profile.validate and the tool hold too.
+BURST_MIN, BURST_MAX = 2, 10
+BURST_REFUSED = "this race call names no count of copies from 2 to 10 for its change log entry, so the call is refused"
 
 
 def effects(bound: dict[str, Any]) -> list[str]:
@@ -140,29 +154,55 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
     entry.update(finding=replay_of["finding"], source={"tool": replay_of["tool"], "profile": replay_of["profile"]}, method=method, path=path,
                  content_type=values.get("content_type") if body else None, body_sha256=hashlib.sha256(body).hexdigest(), body_bytes=len(body),
                  request_sha256=replay_of["request_sha256"], undo=UNDO[method])
+    # A race call's copies, the sends input the argument hash binds, written only for replay/race, so a send call's
+    # entry keeps its bytes, as an unseeded scan's does. Every copy that landed is one change to undo.
+    if (call["tool"], call.get("profile")) == ("replay", "race"):
+        copies = values.get("sends")
+        if type(copies) is not int or not BURST_MIN <= copies <= BURST_MAX:
+            return None, BURST_REFUSED
+        entry["burst"] = copies
     return entry, None
 
 
 def pending(entry: dict[str, Any]) -> dict[str, Any]:
     """What the run loop keeps once a call's commit with this change is written, until its record settles the outcome."""
-    # The change's own request hash, null for a scan or a call, which outcome compares each reply's with.
-    return {"kind": entry["kind"], "started": None, "request_sha256": entry["request_sha256"]}
+    # The change's own request hash, null for a scan or a call, which outcome compares each reply's with. A race
+    # change's count of copies is kept too, so its outcome is the burst's and every other state keeps its keys.
+    return {"kind": entry["kind"], "started": None, "request_sha256": entry["request_sha256"],
+            **({"burst": entry["burst"]} if "burst" in entry else {})}
+
+
+def _status(reply: dict[str, Any]) -> int | None:
+    """A reply record's status when it is an HTTP status, else None."""
+    status = reply.get("status")
+    return status if type(status) is int and 100 <= status <= 599 else None
 
 
 def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None) -> dict[str, Any]:
     """The `change_outcome` of a committed call: `state` is pending's, its `started` False once the tool is known never
-    to have started; `responses` are the reply records the run kept, or None. Settled once: a settled outcome is kept."""
-    if set(state) == set(OUTCOME_KEYS):
+    to have started; `responses` are the reply records the run kept, or None. Settled once: a settled outcome is kept.
+
+    A burst's outcome (a state that carries `burst`) adds BURST_OUTCOME_KEYS, since `status` is one copy's and each copy
+    that landed is one change to undo: `copies_sent`, the replies that carry the change's own request hash, and
+    `statuses`, each copy's status in order, None for a copy with none. With no record both are null unless the tool
+    never started (0 and an empty list): Knight cannot say how many went out. Every other outcome keeps its keys."""
+    if set(state) in (set(OUTCOME_KEYS), {*OUTCOME_KEYS, *BURST_OUTCOME_KEYS}):
         return state
     never = state.get("started") is False
     if state.get("kind") != "replay":
         return {"sent": False if never else None, "status": None, "replied": None}
     replies = [r for r in responses or [] if isinstance(r, dict) and not r.get("control")]
-    statuses = [r["status"] for r in replies if type(r.get("status")) is int and 100 <= r["status"] <= 599]
+    statuses = [status for status in map(_status, replies) if status is not None]
     # Sent only on a reply that carries this change's own request hash; one that names another hash is not its send.
     own = state.get("request_sha256")
-    written = isinstance(own, str) and any(r.get("request_sha256") == own for r in replies)
-    return {"sent": True if written else (False if never else None), "status": statuses[0] if statuses else None, "replied": bool(statuses)}
+    carrying = [r for r in replies if isinstance(own, str) and r.get("request_sha256") == own]
+    settled: dict[str, Any] = {"sent": True if carrying else (False if never else None), "status": statuses[0] if statuses else None,
+                               "replied": bool(statuses)}
+    if "burst" not in state:
+        return settled
+    if responses is None:
+        return {**settled, "copies_sent": 0 if never else None, "statuses": [] if never else None}
+    return {**settled, "copies_sent": len(carrying), "statuses": [_status(r) for r in replies]}
 
 
 def entries(chain: list[dict[str, Any]]) -> list[dict[str, Any]]:

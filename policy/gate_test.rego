@@ -446,6 +446,43 @@ test_scrapling_has_no_stealth_profile_yet if not allowed(object.union(scrapling,
 
 test_scrapling_stays_in_the_web_lane if not allowed(object.union(scrapling, {"lane": "scout", "profile": "fetch"}))
 
+# The static API mapper. Its row enters proposed, as every new tool does, so the gate refuses it until
+# its status is current; with the row current its one profile is recon in the web lane on one port, like a crawl.
+api_map := object.union(recon, {"lane": "web", "tool": "api-map", "profile": "static", "egress_port": 3000})
+
+api_map_current := object.union(
+	data.catalog.tools,
+	{"api-map": object.union(data.catalog.tools["api-map"], {"status": "current"})},
+)
+
+allowed_current(i) if {
+	gate.allow with input as i
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools as api_map_current
+}
+
+test_api_map_static_is_recon_on_one_port if {
+	data.catalog.tools["api-map"].profiles == {"static": "recon"}
+	data.catalog.tools["api-map"].single_port == ["static"]
+	data.catalog.tools["api-map"].lanes == ["web"]
+}
+
+test_api_map_is_refused_while_its_row_is_proposed if {
+	data.catalog.tools["api-map"].status == "proposed"
+	not allowed(api_map)
+}
+
+test_api_map_static_runs_once_its_row_is_current if allowed_current(api_map)
+
+test_api_map_needs_its_profile if not allowed_current(object.remove(api_map, ["profile"]))
+
+test_api_map_has_no_other_profile if not allowed_current(object.union(api_map, {"profile": "browser"}))
+
+test_api_map_stays_in_the_web_lane if not allowed_current(object.union(api_map, {"lane": "ai"}))
+
+test_api_map_needs_its_one_port if not allowed_current(object.remove(api_map, ["egress_port"]))
+
 test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
 
 # --- standing approvals ----------------------------------------------------

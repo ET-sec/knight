@@ -1063,8 +1063,8 @@ def custody() -> Check:
         return Check("custody", WARN, detail)
     passes, memory, lanes = keystore.ARGON2ID
     detail = (f"{kind}: each engagement's evidence key is wrapped under your passphrase with Argon2id ({passes} passes, "
-              f"{memory // 1024} MiB, {lanes} lanes); read commands and a run that replays a finding ask for it "
-              "(knight run with a replay call and knight verify, once before the first call); other runs never do")
+              f"{memory // 1024} MiB, {lanes} lanes); read commands and a run that replays a finding or maps an origin's scripts ask for it "
+              "(knight run with a replay call or an API map call, and knight verify, once before the first call); other runs never do")
     on_file = _made_under(keystore.FileCustody.kind)
     if on_file:
         return Check("custody", WARN, f"{detail}; but the keys of {', '.join(on_file)} were made under file custody, and "

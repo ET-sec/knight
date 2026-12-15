@@ -791,7 +791,8 @@ def test_a_finished_job_of_a_tool_with_its_own_profile_file_still_hides_its_repe
 # obtain.secrets entry by its label, each with no default.
 SAMPLE = {"port": 8000, "int": None, "enum": None, "mcp_server_ref": "other-server", "port_list": [8000], "finding": "F-" + "0" * 24, "sha256": "0" * 64,
           "plant_ref": "0" * 32, "objective_ref": "lab-objective",
-          "brief_ref": "acme", "obtain_ref": "billing-api-key"}
+          "brief_ref": "acme", "obtain_ref": "billing-api-key", "object_path": "/api/notes/1",
+          "marker": "knight-lab-note-of-owner"}
 
 
 def _required(p) -> dict:

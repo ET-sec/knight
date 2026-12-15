@@ -10,7 +10,9 @@ absent account binds as absent, so an approval signed before the account was
 bound still covers the same call with no account. An account that is not an
 id of the scope's id pattern (ACCOUNT_ID) is refused before anything is
 signed, in a fixed sentence that quotes nothing of it, so the summary a signer
-is shown can name no other account. The argument hash covers
+is shown can name no other account. A two-account read names a
+second account, the owner whose object the account reads (`owner_account`),
+bound and held to the same pattern alike. The argument hash covers
 the command line the profile builds. The exec hash, `exec_sha256` (binding.py,
 decision 0021), covers the rest of what the call runs: the profile file's exact bytes, the
 catalog entry as it bears on the call, the tool's and the guard's images, the
@@ -72,7 +74,7 @@ from knight.scope import PasskeySigner, private_pair, public_pair
 
 # Fields copied from the call and checked against it again on verify. A field the call does not hold is not copied,
 # and verify then holds the call to the same absence: an approval with no account covers only a call with none.
-BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
+BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "exec_sha256")
 # An approval only has to bridge the operator's signature and the job claim,
 # so it lives minutes. Verify enforces the cap too, so a longer expiry signed
@@ -140,18 +142,18 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
 
 
 def account_refused(call: dict[str, Any]) -> bool:
-    """Whether `call` holds an `account` key whose value is not text that fully matches ACCOUNT_ID. A call with
-    no `account` key holds none to refuse."""
-    if "account" not in call:
-        return False
-    account = call["account"]
-    return not isinstance(account, str) or ACCOUNT_ID.fullmatch(account) is None
+    """Whether `call` holds an `account` or an `owner_account` key whose value is not text that fully matches
+    ACCOUNT_ID. A call with neither key holds none to refuse."""
+    return any(key in call and (not isinstance(call[key], str) or ACCOUNT_ID.fullmatch(call[key]) is None)
+               for key in ("account", "owner_account"))
 
 
 def summary(approval: dict[str, Any]) -> str:
     """What a person sees before touching an authenticator for one call, the test account it signs in as included."""
     profile = f"/{approval['profile']}" if approval.get("profile") else ""
     account = f" as account {approval['account']}" if "account" in approval else ""
+    if "owner_account" in approval:
+        account += f", reading what account {approval['owner_account']} owns,"
     return (
         f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']}{account} "
         f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, "

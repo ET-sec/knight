@@ -2354,7 +2354,7 @@ def test_holder_read_when_the_exec_cannot_be_built_is_unreadable():
 
 
 @pytest.mark.parametrize(("fail", "match"), [
-    ("timeout", r"^the holder did not start in 15 seconds$"),
+    ("timeout", rf"^the holder did not start in {container.HOLDER_START_SECONDS} seconds$"),
     ("oserror", r"^the holder could not be started: "),
     ("nonzero", r"^the holder did not start: holderbootfail$"),
 ])
@@ -2373,6 +2373,25 @@ def test_holder_start_names_each_failure_in_knights_own_words(monkeypatch, fail,
     monkeypatch.setattr(daemons, "bounded", bounded)
     with pytest.raises(container.RunError, match=match):
         container.Docker(daemons.lanes())._holder_start("knight-p.slice", f"{NAME}-holder", GUARDED_CALL)
+
+
+def test_holder_start_waits_on_the_daemon_as_long_as_a_guards_docker_run_does(monkeypatch):
+    # The holder's docker run is the guard's command shape on the same daemon, so it takes the guard's
+    # bound. At 15 seconds a daemon that stalled 16 seconds under other lanes' builds refused the call.
+    # Here the daemon answers after 20 seconds: a bound under that times out, as the real one would.
+    monkeypatch.setattr(container.Docker, "holder_image", lambda self, engagement=None, **k: "knight-holder:test")
+    seen = []
+
+    def bounded(argv, seconds, *a, **k):
+        seen.append(seconds)
+        if seconds < 20:
+            raise subprocess.TimeoutExpired(argv, seconds)
+        return subprocess.CompletedProcess(argv, 0, b"deadbeef\n", b"")
+
+    monkeypatch.setattr(daemons, "bounded", bounded)
+    container.Docker(daemons.lanes())._holder_start("knight-p.slice", f"{NAME}-holder", GUARDED_CALL)
+    assert seen == [guard.START_SECONDS]
+    assert container.HOLDER_START_SECONDS == guard.START_SECONDS
 
 
 # A docker exec or run the runtime could not bring up ("procReady not received", runc under
@@ -4740,3 +4759,71 @@ def test_every_profiles_tool_container_names_each_proxy_variable_empty():
             assert pairs == {f"{case}=" for name in names for case in (name, name.lower())}, path.name
         seen += 1
     assert seen == len(list(root.glob("*/*.yaml"))) >= 20
+
+
+# --- A two-account read takes two keys on its tool's standard input -----------------------------
+# The sign-in tool's swap mode reads two frames, the owner's account and then the actor's, so a call may hand a pair of
+# credentials: the feed writes each frame in turn and zeroes both, a pair goes where one key goes and nowhere else, and
+# a refused call zeroes both. Each test below failed before: credential took one broker.Credential alone.
+
+OWNER, ACTOR = b"owner@lab.test:Ow9!canary#own", b"actor@lab.test:Ac9!canary#act"
+
+
+def a_pair() -> tuple[kbroker.Credential, kbroker.Credential]:
+    return a_key(OWNER), a_key(ACTOR)
+
+
+def test_a_pair_of_keys_is_written_as_two_frames_in_order_and_both_are_zeroed():
+    pair = a_pair()
+    r, w = os.pipe()
+    with os.fdopen(w, "wb") as pipe:
+        container.key_feed(pair)(pipe, threading.Event())
+    with os.fdopen(r, "rb") as read:
+        sent = read.read()
+    assert sent == struct.pack(">I", len(OWNER)) + OWNER + struct.pack(">I", len(ACTOR)) + ACTOR
+    assert all(key.key == bytearray(len(key.key)) for key in pair)
+
+
+def test_a_pair_whose_write_fails_is_zeroed_both_keys_all_the_same():
+    pair = a_pair()
+    r, w = os.pipe()
+    os.close(r)
+    pipe = os.fdopen(w, "wb")
+    with pytest.raises(BrokenPipeError):
+        container.key_feed(pair)(pipe, threading.Event())
+    assert all(key.key == bytearray(len(key.key)) for key in pair)
+    pipe.close()
+
+
+def test_the_fake_backend_writes_a_pair_of_keys_as_docker_does():
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    pair = a_pair()
+    fake.run(STDIN_TOOL, ARGV, "knight-nmap:test", GUARDED, name=NAME, credential=pair)
+    assert fake.runs[-1].key_stdin == struct.pack(">I", len(OWNER)) + OWNER + struct.pack(">I", len(ACTOR)) + ACTOR
+    assert all(key.key == bytearray(len(key.key)) for key in pair)
+
+
+PAIR_REFUSED = {
+    "three keys": (STDIN_TOOL, lambda: (*a_pair(), a_key()), False),
+    "no keys": (STDIN_TOOL, lambda: (), False),
+    "a key and bytes": (STDIN_TOOL, lambda: (a_key(OWNER), ACTOR), False),
+    "a list": (STDIN_TOOL, lambda: list(a_pair()), False),
+    "not-a-stdin-tool": (UNWRAPPED, a_pair, False),
+    "with-a-broker": (STDIN_TOOL, a_pair, True),
+    "wrapped": (WRAPPED_STDIN_TOOL, a_pair, False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PAIR_REFUSED))
+def test_a_pair_of_keys_goes_only_where_one_key_goes_and_is_zeroed_when_refused(backend, monkeypatch, case):
+    box, log, _ = backend
+    prof, make, brokered = PAIR_REFUSED[case]
+    keys = make()
+    launch = a_launch() if brokered else None
+    with pytest.raises(container.RunError):
+        box.run(prof, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=asking(log), credential=keys, broker=launch)
+    assert log == []
+    for key in keys if isinstance(keys, (tuple, list)) else ():
+        if isinstance(key, kbroker.Credential):
+            assert key.key == bytearray(len(key.key))

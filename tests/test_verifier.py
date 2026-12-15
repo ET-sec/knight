@@ -29,7 +29,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, records, run, scope, verifier
+from knight import approval, audit, cli, container, credential, decision, dispatch, failure, findings, gate, modelpipe, modelshim, parse, paths, records, run, scope, verifier
 from knight.verify import ai, web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 from test_run import audience_profile, token_profile, token_world  # noqa: F401 - fixtures
@@ -805,6 +805,14 @@ def test_the_verdict_names_the_three_entries_in_ascending_chain_order_with_four_
 def test_replays_of_one_target_never_overlap_with_four_workers(verified, home, docker, monkeypatch):
     # One slot per target: four workers never run two replay containers on one target at once, so the gap between a
     # request's calls spaces its sends and no target sees replays in parallel.
+    #
+    # The replay calls run the real gate (opa eval), the one wall clock in this test. Under a loaded box an eval that
+    # answers in a tenth of a second alone can take longer than gate.ASK_SECONDS, and the gate then refuses a replay
+    # call "did not answer within 10 seconds": one finding reads inconclusive and verify returns 1, not the no-overlap
+    # property this test pins (a row 13 load flake, once under a whole suite). With no ASK_SECONDS the gate waits on the
+    # condition that its eval returned, not a wall-clock bound a busy box can outrun; the verdict it then gives is the
+    # real one, on the real policy, as every needs_opa test's is.
+    monkeypatch.setattr(gate, "ASK_SECONDS", None)
     scanned(verified, docker, monkeypatch)
     answer(docker, monkeypatch, OPEN)
     inner, guard, open_now, most = run.subprocess.run, threading.Lock(), Counter(), Counter()
@@ -1536,8 +1544,10 @@ def test_a_home_seccomp_folder_open_to_others_spends_no_replay_approval_under_kn
     ledger.close()
     (entry,) = [e for e in replay_calls() if e["data"]["replay_of"]["finding"] == f["id"]]
     assert (entry["data"]["status"], entry["data"]["failure_class"], entry["data"]["start_entry"]) == ("failed", failure.INFRA_FATAL, None)
-    assert entry["data"]["reasons"] == [f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} that no one "
-                                        f"else can open; it has mode drwxr-xr-x and owner uid {os.geteuid()}, so nothing was run"]
+    # The entry writes the machine's places as fixed words.
+    assert entry["data"]["reasons"] == [paths.unplaced(f"the seccomp folder {folder} in the Knight home must be a folder of user {os.geteuid()} "
+                                                       f"that no one else can open; it has mode drwxr-xr-x and owner uid {os.geteuid()}, so "
+                                                       "nothing was run")]
     assert verdicts()[-1]["kind"] == "finding_replay_inconclusive"
 
 
@@ -6284,6 +6294,10 @@ def test_the_confirm_runs_on_its_own_signed_approval_and_never_on_a_level_or_a_s
     from knight import gate
     from test_run import CONFIRM_CALL, _confirm_copy
 
+    # The real gate (opa eval) is this test's one wall clock: under a loaded box its eval can outrun gate.ASK_SECONDS,
+    # and the gate is then refused as down, and not in the words this test wants. With
+    # no ASK_SECONDS the gate waits on its eval's answer, the real one on the real policy.
+    monkeypatch.setattr(gate, "ASK_SECONDS", None)
     _confirm_copy(tmp_path, monkeypatch)
     scope_, _ = ai_scope_file(verified, tmp_path, **second_tier())
     dry = run.execute(dict(CONFIRM_CALL, run_id=AI_RUN), scope_, verified[2], dry_run=True)
@@ -6683,3 +6697,667 @@ def test_knight_verify_ai_takes_obtain_to_the_plan_and_every_attack_call_and_ref
     assert cli.main(web) == 2
     assert "--obtain goes with --ai" in capsys.readouterr().err
     assert asked == [AI_LABEL, AI_LABEL] and recorded == [AI_LABEL] and audit.entries(ENGAGEMENT) == held
+
+
+# --- knight verify --retest -------------------------------------------------------------
+# One retest of one verified or fixed web finding, after the client says it is fixed: the calls a verify makes, from its
+# reproduce block's request, under the scope signed now, and one retest entry. These tests failed before the commit:
+# knight verify took no --retest.
+
+
+def sql_replays(verified, monkeypatch, page, tails=None, after=None, refuse=None):
+    """Answer each replay call as the replay tool would for the SQL search: while `page` is "attacked" the attack gets the
+    database's 500 error page with its marker, while "fixed" a normal 200 page; the control send always gets a normal
+    page. `refuse`, when set, makes each call refused with that reason, recorded as the run loop records a refusal;
+    `after` runs once every call of a pass is recorded."""
+
+    def execute_many(calls, *args, **kwargs):
+        results = []
+        for c in calls:
+            # The statuses the caller hands the dispatcher, forwarded as dispatch.execute_many forwards them to run.execute:
+            # a retest passes findings.REPLAYED for its own calls, and every other run leaves a candidate alone.
+            given = {"statuses": kwargs["statuses"]} if "statuses" in kwargs else {}
+            dry = run.execute({k: v for k, v in c.items() if k != "approval"}, verified[0], verified[2], dry_run=True, **given)
+            if dry.status != "dry_run" or refuse is not None:
+                # A call the harness refuses to build (a finding moved since the retest read it) or the gate refuses is
+                # recorded refused, with its reason, as the run loop records one.
+                result = run.Result("refused", dry.call if dry.status == "dry_run" else c, reasons=[refuse] if refuse is not None else dry.reasons)
+                result.record = run.write_record(result, {})
+                results.append(result)
+                continue
+            tail = dry.argv
+            if tails is not None:
+                tails.append(tail)
+            method, path, host, sends = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends"))
+            attacked = page == "attacked"
+            lines = [{"send": n, "request_sha256": findings.request_bytes(method, path, host)[1], "status": 500 if attacked else 200, "headers": OPEN,
+                      "body_b64": base64.b64encode(b"SQLITE_ERROR" if attacked else b"[]").decode(), "body_truncated": False,
+                      "started": "2026-10-29T10:00:00.000000Z"} for n in range(1, int(sends) + 1)]
+            if "--controls" in tail:
+                control = tail[tail.index("--control-path") + 1]
+                lines.append({"send": int(sends) + 1, "control": True, "request_sha256": findings.request_bytes(method, control, host)[1], "status": 200,
+                              "headers": OPEN, "body_b64": base64.b64encode(b"[]").decode(), "body_truncated": False,
+                              "started": "2026-10-29T10:00:00.000000Z"})
+            out = b"".join(json.dumps(x).encode() + b"\n" for x in lines)
+            responses = parse.replay_v1(out)
+            result = run.Result("done", dry.call, argv=dry.argv, evidence_sha256=run.store_evidence(ENGAGEMENT, out), exit_code=0, responses=responses)
+            result.record = run.write_record(result, {"origin": {"scheme": "http", "port": 3000}})
+            results.append(result)
+        if after is not None:
+            after()
+        return dispatch.Results(results)
+
+    monkeypatch.setattr(dispatch, "execute_many", execute_many)
+
+
+def signed_calls(verified, tmp_path, name, *flags):
+    """knight verify --emit-calls for this run (`name`), then knight approve --call for each; the approvals folder."""
+    calls, approvals = tmp_path / f"calls-{name}", tmp_path / f"approvals-{name}"
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", name,
+                     "--emit-calls", str(calls), *flags]) == 0
+    approve_each(verified, calls, approvals, tmp_path)
+    return approvals
+
+
+def retest_cli(verified, name, fid, *extra):
+    return cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", name, "--retest", fid, *extra])
+
+
+def sql_verified_by_knight(verified, docker, monkeypatch, tmp_path):
+    """The SQL injection finding of ZAP's active scan, verified by knight verify with a signed approval for each call."""
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    approvals = signed_calls(verified, tmp_path, "v1", "--finding", f["id"])
+    sql_replays(verified, monkeypatch, "attacked")
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--finding", f["id"],
+                     "--workers", "1", "--approvals", str(approvals)]) == 0
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert got["status"] == "verified"
+    return got
+
+
+def retests():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] in findings.RETESTS]
+
+
+@needs_opa
+def test_a_retest_shows_a_verified_finding_fixed_and_a_later_one_reproduces_it(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    tails = []
+    sql_replays(verified, monkeypatch, "fixed", tails)
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    out = capsys.readouterr().out
+    assert "retest: 0 reproduced, 1 fixed, 0 cannot confirm" in out, out
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_fixed" and e["data"]["result"] == "fixed"
+    # The entry binds the reproduce block it replayed and the scope it ran under.
+    assert e["data"]["reproduce_sha256"] == findings.reproduce_sha256(f)
+    assert e["data"]["scope_sha256"] == decision.scope_sha256(verified[0])
+    # A retest entry holds the verify verdict's fields and exactly two more, RETEST_FIELDS, as findings.py says.
+    (verdict,) = [x for x in audit.entries(ENGAGEMENT) if x["kind"] in findings.VERDICTS and x["data"].get("finding") == f["id"]]
+    assert set(e["data"]) - set(verdict["data"]) == set(findings.RETEST_FIELDS) == {"reproduce_sha256", "scope_sha256"}
+    # Its calls are this finding's replays, of its proof's request, the first carrying the control send.
+    calls = [c for c in replay_calls("r1")]
+    assert [c["seq"] for c in calls] == e["data"]["replay_entries"] and len(calls) == 3
+    assert {c["data"]["replay_of"]["request_sha256"] for c in calls} == {f["reproduce"]["request"]["request_sha256"]}
+    assert {c["data"]["replay_of"]["finding"] for c in calls} == {f["id"]}
+    assert ["--controls" in t for t in tails] == [True, False, False]
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]
+    assert got["status"] == "fixed" and got["reproduce"] == f["reproduce"] and findings.problems(got) == []
+    # The fix fails later: a second retest reproduces it, and the finding is verified again.
+    approvals = signed_calls(verified, tmp_path, "r2", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "attacked")
+    assert retest_cli(verified, "r2", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    assert [x["kind"] for x in retests()] == ["finding_retest_fixed", "finding_retest_reproduced"]
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+
+
+@needs_opa
+def test_a_retest_of_exploit_work_with_no_signed_approval_makes_no_call_and_writes_no_entry(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    tails = []
+    sql_replays(verified, monkeypatch, "fixed", tails)
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1") == 1
+    out = capsys.readouterr().out
+    assert f"skip {f['id']}: " in out and verifier.NEEDS_APPROVALS in out, out
+    assert tails == [] and replay_calls("r1") == [] and retests() == []
+
+
+@needs_opa
+def test_a_retest_the_gate_refuses_writes_cannot_confirm_with_the_gates_reason_and_moves_nothing(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    why = "target juice-shop.lab.test is not in the signed scope"
+    sql_replays(verified, monkeypatch, "fixed", refuse=why)
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_cannot_confirm" and why in e["data"]["reason"]
+    assert [c["data"]["status"] for c in replay_calls("r1")] == ["refused"]
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+
+
+@needs_opa
+def test_a_rejection_that_lands_between_a_retests_read_and_its_append_stops_the_entry(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # Its other half: a retest appends only when no entry since it read the
+    # finding moved or named it, as knight findings reject checks. The reader also leaves such an entry moving nothing.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+
+    def reject():
+        # Once, after the retest's first pass: the finding is then dropped, and the later calls are refused to build.
+        if not [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]:
+            assert cli.main(["findings", "reject", ENGAGEMENT, f["id"], "--reason", "the client took the app down", "--scope", str(verified[3]),
+                             "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+
+    sql_replays(verified, monkeypatch, "fixed", after=reject)
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    out = capsys.readouterr().out
+    (rejected,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
+    assert f"was moved or named by audit entry {rejected['seq']} after the retest read it" in out, out
+    # A rejection moves its finding only when it verifies with the operator's pair, so the read is given
+    # the operator's public key.
+    assert retests() == [] and {g["id"]: g for g in findings.collect(ENGAGEMENT, public_key=verified[2])}[f["id"]]["status"] == "dropped"
+
+
+@needs_opa
+def test_retest_refuses_before_any_call_a_finding_it_does_not_retest(verified, home, docker, monkeypatch, tmp_path, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    candidate = found[0]["id"]
+    # A candidate, an id the chain does not vouch for, and two ids at once.
+    cases = [
+        ([candidate], verifier.RETEST_STATUS.format(fid=candidate, status="candidate")),
+        (["F-" + "0" * 24], verifier.RETEST_UNKNOWN.format(fid="F-" + "0" * 24, engagement=ENGAGEMENT)),
+        ([candidate, candidate], verifier.RETEST_ONE),
+    ]
+    for ids, said in cases:
+        capsys.readouterr()
+        assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "r1",
+                         *[w for fid in ids for w in ("--retest", fid)]]) == 2, ids
+        assert said in capsys.readouterr().err, ids
+    # A verified baseline finding whose row takes no control send is never retested (decision R2).
+    assert verify(verified, "--workers", "1") == 0
+    csp = next(g for g in findings.collect(ENGAGEMENT) if g["status"] == "verified" and g["standards"]["zap_plugin_id"] == 10038)
+    sent.clear()
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", csp["id"]) == 2
+    assert verifier.RETEST_NO_CONTROL.format(fid=csp["id"]) in capsys.readouterr().err
+    # --retest goes alone.
+    for extra in (["--finding", csp["id"]], ["--json", "--dry-run"]):
+        capsys.readouterr()
+        assert retest_cli(verified, "r1", csp["id"], *extra) == 2, extra
+        assert verifier.RETEST_ALONE in capsys.readouterr().err, extra
+    assert sent == [] and retests() == []
+
+
+# A fixed finding the tester rejected is dropped, so --retest refuses it
+# before any call. This failed before the round: plan_retest read the finding fixed and planned the calls.
+
+
+@needs_opa
+def test_retest_refuses_a_fixed_finding_the_tester_rejected_before_any_call(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+    assert cli.main(["findings", "reject", ENGAGEMENT, f["id"], "--reason", "the client says the fix was never deployed", "--scope", str(verified[3]),
+                     "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+    tails = []
+    sql_replays(verified, monkeypatch, "attacked", tails)
+    for flags in (["--emit-calls", str(tmp_path / "calls-r2")], ["--workers", "1"]):
+        capsys.readouterr()
+        assert retest_cli(verified, "r2", f["id"], *flags) == 2, flags
+        assert verifier.RETEST_STATUS.format(fid=f["id"], status="dropped") in capsys.readouterr().err, flags
+    assert tails == [] and replay_calls("r2") == [] and not (tmp_path / "calls-r2").exists()
+    assert [e["kind"] for e in retests()] == ["finding_retest_fixed"]
+    # Read with the operator's public key, as a rejection moves its finding only when it verifies.
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT, public_key=verified[2])}[f["id"]]["status"] == "dropped"
+
+
+# --- knight findings shows fixed and the latest retest ----------------------------------
+# The listing names a verified or fixed finding's latest retest, its result, chain entry and run, under its lines, and
+# its reason when it moved nothing. This failed before the commit: the listing named no retest.
+
+
+@needs_opa
+def test_knight_findings_shows_a_fixed_finding_and_its_latest_retest_with_its_chain_entry(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    capsys.readouterr()
+    # A verified finding no retest has named lists no retest line.
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert "latest retest" not in capsys.readouterr().out
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    (fixed,) = retests()
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT, "--status", "fixed"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"{f['id']}  fixed "), out
+    # The retest that moved the finding is the entry its verification line names, which says why; this line adds its run.
+    assert f"{'':<28}latest retest: fixed in entry {fixed['seq']}, run r1\n" in out, out
+    # A later retest the gate refuses moves nothing, and the listing names it as the latest.
+    approvals = signed_calls(verified, tmp_path, "r2", "--retest", f["id"])
+    why = "target juice-shop.lab.test is not in the signed scope"
+    sql_replays(verified, monkeypatch, "fixed", refuse=why)
+    assert retest_cli(verified, "r2", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    later = retests()[-1]
+    assert later["kind"] == "finding_retest_cannot_confirm"
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if "latest retest" in line]
+    assert lines == [f"{'':<28}latest retest: cannot confirm in entry {later['seq']}, run r2: {later['data']['reason']}"], lines
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+
+
+@needs_opa
+def test_a_retest_a_later_scan_overtook_writes_no_entry_and_says_the_finding_keeps_its_status(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # Kept in the read of 8403a0fa: a retest refused because a scan reported the
+    # finding again after its first replay entry said "it stays a candidate for the next knight verify", which is wrong
+    # for a verified or fixed finding. Failed before the change: the candidate words were printed.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+
+    def scan_again():
+        # The same active scan finishes again once every retest call is recorded, so it reports the finding after them.
+        raw = json.dumps(ACTIVE_REPORT).encode()
+        alerts = [{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+        call = {**ZAP_SCAN, "run_id": "za2", "profile": "active", "inputs": {**ZAP_SCAN["inputs"], "scan_minutes": 1, "policy": "lab-1"}}
+        run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+
+    sql_replays(verified, monkeypatch, "fixed", after=scan_again)
+    capsys.readouterr()
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 1
+    out = capsys.readouterr().out
+    scan_seq = [e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "za2"][0]
+    first = replay_calls("r1")[0]["seq"]
+    assert (f"finding {f['id']} was reported again by audit entry {scan_seq}, after its replay entry {first}, so no retest entry is written "
+            "on that replay; it stays verified until the next knight verify --retest") in out, out
+    assert "candidate" not in out and retests() == []
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+
+
+# --- The live retest test, rehearsed against the fake daemons -----------------------------------
+# tests/live/test_m3b_retest.py needs the lab and the CI runner marker, which no developer machine has, so its first run
+# would be the lab job's. These run its own fixture, moves and five steps here: the fixture with the lab's helpers and
+# docker faked, and the steps on knight-net's fake daemon, each replay answered with what the lab's retest service
+# itself (lab/lure/server.py retest_reply) answers the request the call's argv names. The
+# fixture called lab's helpers after knight_net had linked knight-net's socket to the lanes daemon's, where
+# a fresh daemons.lanes() refuses. Both tests failed before the change.
+
+RETEST_ROOT = Path(__file__).resolve().parents[1]
+# The address the fake knight-net daemon's name lookup gives the retest service while it runs.
+RETEST_ADDRESS = "172.18.0.9"
+# What ZAP's active scan reports on the retest service's search, in the shape of ACTIVE_REPORT.
+RETEST_REPORT = {"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://retest.lab.test:80", "alerts": [
+    {"pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+     "instances": [{"uri": "http://retest.lab.test/search?q=%27%28", "method": "GET", "param": "q", "attack": "'(",
+                    "evidence": "HTTP/1.1 500 Internal Server Error"}]}]}]}
+
+
+def _source_module(name, path):
+    """A module loaded from `path` under `name`, writing no bytecode: lab/lure is a build folder whose hash a
+    __pycache__ would move, and no unit run puts tests/live on the import path. It is named in sys.modules while it runs,
+    since a dataclass reads its own module there, and taken out after."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+        del sys.modules[name]
+    return mod
+
+
+# A retest replays one finding and writes its one retest entry, and access candidates are judged by a plain knight
+# verify. The swaps are guarded as the callbacks are. Failed on the unguarded form: the retest judged the access
+# candidate too and wrote its verdict.
+@needs_opa
+def test_a_retest_on_an_engagement_holding_an_access_candidate_writes_no_swap_verdict(verified, home, docker, monkeypatch, tmp_path, capsys):
+    import test_findings_access as access_tests
+
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    access_tests.judged_scan(run_id="s9")
+    (candidate,) = [g for g in findings.collect(ENGAGEMENT) if findings.is_access(g)]
+    assert candidate["status"] == "candidate"
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0, capsys.readouterr().err
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_fixed" and e["data"]["finding"] == f["id"]
+    assert [x for x in audit.entries(ENGAGEMENT) if x["kind"] in findings.VERDICTS and x["data"].get("finding") == candidate["id"]] == []
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}
+    assert (got[f["id"]]["status"], got[candidate["id"]]["status"]) == ("fixed", "candidate")
+    # The control: a plain knight verify of the candidate judges it, so the retest's silence is the guard's.
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v2",
+                     "--finding", candidate["id"]]) == 0, capsys.readouterr().err
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[candidate["id"]]["status"] == "verified"
+
+
+# Its twin, for the callbacks. A retest passes no `only`, so unguarded, callbacks() listed every callback candidate and
+# the retest judged it after its replays. Failed on the unguarded form: the retest wrote the probe's verdict.
+@needs_opa
+def test_a_retest_on_an_engagement_holding_a_callback_candidate_writes_no_callback_verdict(verified, home, docker, monkeypatch, tmp_path, capsys):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    oast_scan(run_id="o9")
+    (probe,) = verifier.callbacks(ENGAGEMENT)
+    listening(monkeypatch, listener_log(CB_TOKEN))
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0, capsys.readouterr().err
+    (e,) = retests()
+    assert e["kind"] == "finding_retest_fixed" and e["data"]["finding"] == f["id"]
+    assert [x for x in audit.entries(ENGAGEMENT) if x["kind"] in findings.VERDICTS and x["data"].get("finding") == probe["id"]] == []
+    got = {g["id"]: g for g in findings.collect(ENGAGEMENT)}
+    assert (got[f["id"]]["status"], got[probe["id"]]["status"]) == ("fixed", "candidate")
+    # The control: a plain knight verify of the probe judges it, so the retest's silence is the guard's.
+    (o,) = cb_verify(verified, run_id="v2", only=[probe["id"]]).outcomes
+    assert (o.finding, o.result) == (probe["id"], "reproduced"), o
+
+
+def _live_retest():
+    return _source_module("live_m3b_retest_rehearsed", RETEST_ROOT / "tests" / "live" / "test_m3b_retest.py")
+
+
+def test_the_live_retest_fixture_starts_the_lab_before_knight_net_and_moves_the_service_on_the_daemon_it_was_handed(monkeypatch):
+    import livelab
+    from knight import daemons, lab
+
+    live = _live_retest()
+    order = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(lab, "up", lambda **asked: order.append(("up", asked)))
+    monkeypatch.setattr(lab, "retest_fixed", lambda fixed: order.append(("switch", fixed)))
+    monkeypatch.setattr(lab, "status", lambda: order.append(("status",)) or {lab.RETEST_SERVICE: "healthy"})
+    lanes = daemons.Daemon("lanes", "unix:///run/lanes.sock")
+
+    class Request:
+        def getfixturevalue(self, name):
+            assert name == "knight_net"
+            order.append(("knight_net",))
+            # From here knight-net's socket is linked to the lanes daemon's: a lab helper would resolve the lanes daemon
+            # afresh and be refused, so each one now fails the test.
+            for helper in ("up", "retest_fixed", "status"):
+                monkeypatch.setattr(lab, helper, lambda *a, _helper=helper, **k: pytest.fail(f"lab.{_helper} ran after knight_net linked the socket"))
+            return object(), ["--allow-rootful"], lanes
+
+    ran = []
+    monkeypatch.setattr(livelab, "docker", lambda *args, daemon=None, **options: ran.append((args, daemon, options.get("input")))
+                        or subprocess.CompletedProcess(args, 0, "healthy\n", ""))
+    steps = live.retest_net.__wrapped__(Request())
+    flags, handed, moves = next(steps)
+    assert order == [("up", {"verify": True}), ("switch", False), ("status",), ("knight_net",)]
+    assert flags == ["--allow-rootful"] and handed is lanes
+    moves.switch(True)
+    moves.stop()
+    moves.start()
+    with pytest.raises(StopIteration):
+        next(steps)
+    # Every move ran on the daemon knight_net handed back, the switch as the compose command lab.retest_fixed runs.
+    assert {daemon for _, daemon, _ in ran} == {lanes}
+    switch = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.RETEST_SWITCH, "run", "--rm", "--no-deps", "-T", lab.RETEST_SWITCH)
+    inspect = ("inspect", "--format", "{{.State.Health.Status}}", live.CONTAINER)
+    assert ran == [(switch, lanes, "fixed\n"), (("stop", live.CONTAINER), lanes, None), (("start", live.CONTAINER), lanes, None), (inspect, lanes, None),
+                   # The teardown: the service started, then its switch cleared.
+                   (("start", live.CONTAINER), lanes, None), (inspect, lanes, None), (switch, lanes, "open\n")]
+
+
+@needs_opa
+def test_the_live_retest_tests_five_steps_pass_on_the_fake_daemons_with_the_retest_services_own_replies(home, tmp_path, monkeypatch, capsys):
+    import test_run as run_lab
+
+    live = _live_retest()
+    lure = _source_module("lure_for_the_retest_rehearsal", RETEST_ROOT / "lab" / "lure" / "server.py")
+    monkeypatch.delenv("KNIGHT_WITNESS_PCAP", raising=False)
+    # knight-net's fake daemon as the CI runner stands in for it, with its rows passing and the marker root's.
+    _lanes, net, _sock = run_lab._two_daemons(monkeypatch, tmp_path)
+    run_lab._net_rows(monkeypatch, macos=False)
+    run_lab._ci_marker(monkeypatch, tmp_path, "root")
+    net.names[live.TARGET] = RETEST_ADDRESS
+    net.answers["zap.active"] = lambda r: json.dumps(RETEST_REPORT).encode()
+    switch = {"fixed": False}
+
+    def replay(r):
+        # What the replay tool prints: one line per send of the call's request, then the control send's line when the
+        # call carries one, each reply the retest service's own for that request target.
+        word = {flag: r.argv[r.argv.index(flag) + 1] for flag in ("--method", "--path", "--host-header", "--sends")}
+        targets = [(word["--path"], False)] * int(word["--sends"])
+        if "--controls" in r.argv:
+            targets.append((r.argv[r.argv.index("--control-path") + 1], True))
+        lines = []
+        for n, (target, control) in enumerate(targets, 1):
+            status, ctype, body, _extra = lure.retest_reply(target, switch["fixed"])
+            lines.append({"send": n, **({"control": True} if control else {}), "status": status, "headers": [["Content-Type", ctype]],
+                          "request_sha256": findings.request_bytes(word["--method"], target, word["--host-header"])[1],
+                          "body_b64": base64.b64encode(body.encode()).decode(), "body_truncated": False, "started": f"2026-12-10T10:00:0{n}.000000Z"})
+        return b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+
+    net.answers["replay.active"] = replay
+    # The moves: the switch is the service's own flag; a stopped service's name no longer resolves on the lab network,
+    # as Docker's resolver answers only for a running container, and it resolves again once it is started.
+    moves = live.Moves(switch=lambda fixed: switch.update(fixed=fixed), stop=lambda: net.names.pop(live.TARGET),
+                       start=lambda: net.names.__setitem__(live.TARGET, RETEST_ADDRESS))
+    eng = live.five_steps(tmp_path, capsys, ["--allow-rootful"], None, moves)
+    # Every call ran on knight-net's daemon: the scan, and the replays of the verify and of the three retests that reached
+    # the service, three each. The stopped step's first call ended at the name lookup, refused, so no tool ran and the
+    # run sent nothing more; its retest entry is cannot confirm with that reason (step 4 above).
+    assert [r.profile_id for r in net.tools].count("zap.active") == 1 and [r.profile_id for r in net.tools].count("replay.active") == 12
+    assert {e["data"]["daemon"]["host"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("daemon")} == {net.daemon.host}
+    down = [e["data"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("run_id") == "retest-down"]
+    assert [(d["status"], d["reasons"]) for d in down] == [("refused", [f"cannot resolve '{live.TARGET}' on the knight-lab network"])], down
+    (entry,) = [e["data"] for e in audit.entries(eng) if e["kind"] == "finding_retest_cannot_confirm"]
+    assert entry["reason"] == f"replay call 1 of 3 was refused, so it gave no replies to judge: cannot resolve '{live.TARGET}' on the knight-lab network", entry
+    assert entry["replay_entries"] == [e["seq"] for e in audit.entries(eng) if e["kind"] == "call" and e["data"].get("run_id") == "retest-down"]
+
+
+# --- five plan_retest refusals no other test reaches ------
+# plan_retest refuses a verified finding of another lane, one a callback confirmed, one a replay cannot judge now, one
+# whose location lacks a field and one whose reproduce block names another request, each before any call. No test
+# reached these five raises, so deleting a raise, or the message it formats, left every test green. Each case hands
+# plan_retest the finding knight verify verified, changed in one field, and asserts the refusal's words as written.
+
+
+@needs_opa
+def test_plan_retest_refuses_each_finding_it_cannot_retest_in_its_own_words(verified, home, docker, monkeypatch, tmp_path):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    fid = f["id"]
+    assert verifier.plan_retest(ENGAGEMENT, [fid], {})[1].finding == fid  # the finding as verified is retested
+    other_request = dict(f["reproduce"]["request"], param="another")
+    cases = [
+        (dict(f, lane="net"), f"finding {fid} is of lane 'net', and only web findings are retested"),
+        (dict(f, reproduce=dict(f["reproduce"], callback={"token": "t"})),
+         f"finding {fid} was confirmed by a callback, and callback rows are not retested yet (decision R6)"),
+        (dict(f, found_by={"tool": "nuclei", "profile": "templates"}),
+         f"finding {fid} cannot be replayed now: found by nuclei/templates, and "),
+        (dict(f, location=dict(f["location"], host=None)),
+         f"finding {fid} of lane 'web' is not replayed: the lane's findings lack the location fields knight verify groups "
+         "and replays by (scheme, host, port, method, path and param)"),
+        (dict(f, reproduce=dict(f["reproduce"], request=other_request)),
+         f"finding {fid}'s reproduce block names another request than its location, so the retest would not replay its proof"),
+    ]
+    real = findings.collect_complete
+    for changed, words in cases:
+        with monkeypatch.context() as m:
+            m.setattr(findings, "collect_complete", lambda engagement, upto=None, changed=changed, public_key=None: [changed if g["id"] == fid else g for g in real(engagement, upto=upto, public_key=public_key)])
+            with pytest.raises(verifier.VerifierError) as refused:
+                verifier.plan_retest(ENGAGEMENT, [fid], {})
+        assert str(refused.value).startswith(words), (words, str(refused.value))
+
+
+# --- a mutant no test caught --------------------------------------------------
+# verifier.py:1379: a retest keeps the reproduce block it replayed, so the schema check before its entry reads the
+# finding's own block, never the one a verify verdict would build from the replays. Stage 1 left that line alive: no
+# test made the two blocks differ. Here the verdict's block is made one the schema refuses, and the retest still lands.
+
+
+@needs_opa
+def test_a_retest_entry_is_checked_with_the_reproduce_block_it_replayed(verified, home, docker, monkeypatch, tmp_path):
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    real_shape = verifier._shape
+
+    def broken(row, g):
+        """The lane part, whose verdict would build a reproduce block the schema refuses."""
+        part = real_shape(row, g)
+
+        def blocks(*args, **kwargs):
+            return {"not": "a reproduce block"}, part.blocks(*args, **kwargs)[1]
+        return dataclasses.replace(part, blocks=blocks)
+
+    monkeypatch.setattr(verifier, "_shape", broken)
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    assert [e["kind"] for e in retests()] == ["finding_retest_fixed"]
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+
+
+# An access finding is judged on its swap call's
+# record, and a retest replays a request, so it is never retested. Failed before: the writer refused it only at the
+# replay table's source check, "cannot be replayed now", and the reader sent a retest entry on it to the swap judge.
+def test_a_two_account_reads_finding_is_never_retested_by_name(verified, home, capsys):
+    import test_findings_access as access_tests
+
+    access_tests.judged_scan(run_id="s1")
+    (out,) = verifier.verify(ENGAGEMENT, "v1", verified[0], verified[2]).outcomes
+    assert out.result == "reproduced", out
+    (f,) = [g for g in findings.collect(ENGAGEMENT) if findings.is_access(g)]
+    assert f["status"] == "verified"
+    before = len(audit.entries(ENGAGEMENT))
+    with pytest.raises(verifier.VerifierError) as refused:
+        verifier.verify(ENGAGEMENT, "r1", verified[0], verified[2], retest=[f["id"]])
+    assert "two-account read" in str(refused.value), str(refused.value)
+    assert str(refused.value) == verifier.RETEST_ACCESS.format(fid=f["id"])
+    assert len(audit.entries(ENGAGEMENT)) == before
+    # The reader refuses a retest entry on such a finding in its own words, whatever else it holds.
+    entry = audit.append(ENGAGEMENT, "finding_retest_fixed", {
+        "finding": f["id"], "result": "fixed", "by": dict(findings.VERIFIER), "replay_entry": None, "run_id": "r1",
+        "reproduce_sha256": findings.reproduce_sha256(f), "scope_sha256": decision.scope_sha256(verified[0])})
+    with pytest.raises(findings.FindingError) as stopped:
+        findings.collect(ENGAGEMENT)
+    assert str(stopped.value) == (f"audit entry {entry['seq']}, a finding_retest_fixed entry for finding {f['id']}, is a retest of a "
+                                  "two-account read's finding, which is judged on its swap call's record and never retested")
+
+
+# verifier.py:387 survived stage 1 and stage 2: no test set a field of a Retest, so frozen=False
+# left every test green. A retest's finding, chain head and the two hashes it binds are fixed once it is planned.
+def test_a_planned_retest_cannot_be_changed_after_it_is_made():
+    retest = verifier.Retest("F-" + "a" * 24, 7, "b" * 64, "c" * 64)
+    for name, value in (("finding", "F-" + "d" * 24), ("head", 8), ("reproduce_sha256", "e" * 64), ("scope_sha256", "f" * 64)):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(retest, name, value)
+
+
+# --- the operator's key reaches every read of knight verify ------ The reader counts
+# a finding rejection only when it verifies with the operator's pair, and refuses a
+# chain holding one when it is read with no key (findings.collect_complete). knight verify passes the key it was given
+# to each read: the plan, the plan --emit-calls writes from, the callback list and the findings each verdict is judged
+# against. Dropping it at any of the four left every test passing, since no test ran knight verify over a chain that
+# holds a signed rejection; each failed here with the key dropped at its site, one site at a time.
+
+
+@needs_opa
+def test_knight_verify_reads_a_chain_holding_a_signed_rejection_with_the_operators_key(verified, home, docker, monkeypatch, tmp_path, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    rejected = found[0]
+    assert cli.main(["findings", "reject", ENGAGEMENT, rejected["id"], "--reason", "a false positive", "--scope", str(verified[3]),
+                     "--key", str(verified[1]), "--pub", str(verified[2]), "--no-passkey"]) == 0
+    # --emit-calls plans from the same read: a baseline scan's findings need no signature, so it writes none.
+    capsys.readouterr()
+    assert verify(verified, "--emit-calls", str(tmp_path / "calls")) == 0
+    assert "no candidate needs a signed approval for its replay calls" in capsys.readouterr().out
+    answer(docker, monkeypatch, OPEN)
+    assert verify(verified, "--workers", "1") == 0
+    judged = {e["data"]["finding"] for e in verdicts()}
+    # Every other candidate the plan replays is judged; the one the operator rejected is dropped and never replayed.
+    assert rejected["id"] not in judged and judged
+    assert {g["id"]: g["status"] for g in findings.collect(ENGAGEMENT, public_key=verified[2])}[rejected["id"]] == "dropped"
+
+
+# --- only a retest takes a verified or fixed finding --------------------- The retest widened findings.request
+# to a verified or fixed finding for every caller, not only its retest: a knight run
+# call, or a loop's, of replay.request or replay.active was built for such a finding, and replay.send and replay.race
+# were refused only later, by the method check. A replay call outside knight verify --retest now takes a candidate
+# alone, refused at the status check in its own words. Failed before the fix: request and active were built, and send
+# and race were refused in the method check's words.
+
+
+@needs_opa
+def test_a_replay_call_outside_a_retest_never_takes_a_verified_or_fixed_finding(verified, home, docker, monkeypatch, tmp_path):
+    from test_replay import RACE_BODY, member, race_call, send_call
+    from test_run import REPLAY
+
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    pin = member(home, RACE_BODY)
+    loc = f["location"]
+    plain = {"finding": f["id"], "scheme": loc["scheme"], "port": loc["port"]}
+    calls = {"request": {**REPLAY, "inputs": plain}, "active": {**REPLAY, "profile": "active", "inputs": plain},
+             "send": send_call(f, pin), "race": race_call(f, pin, sends=2, limit=1)}
+
+    def refused(status):
+        for name, call in calls.items():
+            dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+            # A read replay's refusal names where a verified or fixed finding is replayed; a send or a race, which no
+            # retest makes, keeps the candidate words alone.
+            hint = "" if name in ("send", "race") else "; a verified or fixed finding is replayed by knight verify --retest alone"
+            assert (dry.status, dry.reasons) == ("refused", [f"finding {f['id']} is {status}, and only a candidate is replayed{hint}"]), name
+
+    refused("verified")
+    # Whatever statuses a caller passes, a state-changing replay (send, race) takes a candidate alone, since no retest
+    # makes one (run.replay_request): knight approve --call passes REPLAYED, and still signs no such call.
+    for name in ("send", "race"):
+        dry = run.execute(dict(calls[name]), verified[0], verified[2], dry_run=True, statuses=findings.REPLAYED)
+        assert (dry.status, dry.reasons) == ("refused", [f"finding {f['id']} is verified, and only a candidate is replayed"]), name
+    # The retest itself still replays the verified finding with its signed calls and shows it fixed; a fixed finding is
+    # then refused to every call outside a retest the same way.
+    approvals = signed_calls(verified, tmp_path, "r1", "--retest", f["id"])
+    sql_replays(verified, monkeypatch, "fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+    refused("fixed")
+
+
+# knight verify hands the run loop REPLAYED for a retest's own
+# calls alone. A plain verify, and the dry runs of its --emit-calls, hand a candidate alone, so a finding verified between
+# the plan and its call is never replayed there. Failed with either site handing REPLAYED whatever the run (the fix's
+# hand mutants H7b and H8b): a plain run's list held REPLAYED.
+@needs_opa
+def test_only_a_retest_hands_the_run_loop_a_verified_or_fixed_finding(verified, home, docker, monkeypatch, tmp_path):
+    scanned(verified, docker, monkeypatch)
+    f = active_scanned()
+    real = run.execute
+
+    def emitted(name, *flags):
+        statuses = []
+        with monkeypatch.context() as m:
+            m.setattr(run, "execute", lambda c, *a, **k: statuses.append(k.get("statuses")) or real(c, *a, **k))
+            assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", name,
+                             "--emit-calls", str(tmp_path / f"calls-{name}"), *flags]) == 0
+        approve_each(verified, tmp_path / f"calls-{name}", tmp_path / f"approvals-{name}", tmp_path)
+        return statuses
+
+    def handed(page):
+        statuses = []
+        sql_replays(verified, monkeypatch, page)
+        fake = dispatch.execute_many
+        monkeypatch.setattr(dispatch, "execute_many", lambda calls, *a, **k: statuses.append(k.get("statuses")) or fake(calls, *a, **k))
+        return statuses
+
+    assert emitted("v1", "--finding", f["id"]) == [findings.CANDIDATE] * 3
+    plain = handed("attacked")
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--finding", f["id"],
+                     "--workers", "1", "--approvals", str(tmp_path / "approvals-v1")]) == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+    assert plain and set(plain) == {findings.CANDIDATE}
+    again = emitted("r1", "--retest", f["id"])
+    assert again and set(again) == {findings.REPLAYED}
+    retested = handed("fixed")
+    assert retest_cli(verified, "r1", f["id"], "--workers", "1", "--approvals", str(tmp_path / "approvals-r1")) == 0
+    assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "fixed"
+    assert retested and set(retested) == {findings.REPLAYED}

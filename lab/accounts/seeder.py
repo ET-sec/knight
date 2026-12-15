@@ -16,9 +16,13 @@ the customer first:
 
     account <role> <address>:<password>
 
-It writes no file, reads no environment value and takes nothing on its command line. On a failure it prints one line on
-its standard error that names the step and never an address or a password, prints nothing on its standard output, and
-exits 1.
+With the one argument `apishop` it does the same for the practice API apishop instead: it waits for
+apishop's count route, then signs up the two roles of API_ROLES, owner and then other, through apishop's own sign-up,
+POST /api/users with a JSON name (the address), password and role, and prints their two lines. lab.up(api=True,
+accounts=True) runs it so after the Juice Shop run. Any other argument is refused with exit 2 before anything is sent.
+
+It writes no file and reads no environment value. On a failure it prints one line on its standard error that names the
+step and never an address or a password, prints nothing on its standard output, and exits 1.
 
 Standard library only.
 """
@@ -30,6 +34,8 @@ import json
 import random
 import sys
 import time
+from collections.abc import Callable
+from typing import NamedTuple
 
 SHOP_HOST = "juice-shop.lab.test"
 SHOP_PORT = 3000
@@ -50,6 +56,13 @@ WAIT_SECONDS = 120
 STEP_SECONDS = 2
 REQUEST_SECONDS = 10
 REPLY_MAX = 64 * 1024
+# The practice API's two accounts (lab/apishop/server.py SIGNUP_PATH and ACCOUNT_ROLES): Knight's role word
+# is apishop's role field too.
+API_HOST = "apishop.lab.test"
+API_PORT = 8080
+API_HEALTH_PATH = "/api/items/count"
+API_SIGNUP_PATH = "/api/users"
+API_ROLES: tuple[tuple[str, str | None], ...] = (("owner", "owner"), ("other", "other"))
 
 
 class SeedError(Exception):
@@ -74,6 +87,36 @@ def signup_body(address: str, password: str, shop_role: str | None) -> bytes:
     return json.dumps(body).encode("ascii")
 
 
+def api_signup_body(address: str, password: str, shop_role: str | None) -> bytes:
+    """The JSON body of one apishop sign-up: the address as the name, the password and the role."""
+    return json.dumps({"name": address, "password": password, "role": shop_role}).encode("ascii")
+
+
+class Shop(NamedTuple):
+    """One shop the seeder signs accounts up on: where it answers, the path that says it is up, its sign-up path and
+    body, its accounts in the order they are printed, and the role its reply names for a plain sign-up."""
+
+    name: str
+    host: str
+    port: int
+    health_path: str
+    signup_path: str
+    body: Callable[[str, str, str | None], bytes]
+    roles: tuple[tuple[str, str | None], ...]
+    default_role: str | None
+
+
+JUICE_SHOP = Shop("Juice Shop", SHOP_HOST, SHOP_PORT, HEALTH_PATH, SIGNUP_PATH, signup_body, ROLES, SHOP_DEFAULT_ROLE)
+APISHOP = Shop("apishop", API_HOST, API_PORT, API_HEALTH_PATH, API_SIGNUP_PATH, api_signup_body, API_ROLES, None)
+
+
+def shop_for(argv: list[str]) -> Shop | None:
+    """The shop the command line names: none for Juice Shop, `apishop` alone for apishop, None for anything else."""
+    if not argv:
+        return JUICE_SHOP
+    return APISHOP if argv == ["apishop"] else None
+
+
 def line(role: str, address: str, password: str) -> str:
     """The one line the seeder prints for an account, without its line feed."""
     return f"account {role} {address}:{password}"
@@ -90,25 +133,26 @@ def _request(host: str, port: int, method: str, path: str, body: bytes | None = 
         conn.close()
 
 
-def wait_healthy(host: str, port: int, seconds: int = WAIT_SECONDS) -> None:
-    """Return once the shop answers HEALTH_PATH with 200; raise SeedError when it has not within `seconds`."""
+def wait_healthy(host: str, port: int, seconds: int = WAIT_SECONDS, shop: Shop = JUICE_SHOP) -> None:
+    """Return once the shop answers its health path with 200; raise SeedError when it has not within `seconds`."""
     deadline = time.monotonic() + seconds
     while True:
         try:
-            status, _ = _request(host, port, "GET", HEALTH_PATH)
+            status, _ = _request(host, port, "GET", shop.health_path)
         except (OSError, http.client.HTTPException):
             status = 0
         if status == 200:
             return
         if time.monotonic() + STEP_SECONDS > deadline:
-            raise SeedError(f"Juice Shop did not answer {HEALTH_PATH} within {seconds} seconds")
+            raise SeedError(f"{shop.name} did not answer {shop.health_path} within {seconds} seconds")
         time.sleep(STEP_SECONDS)
 
 
-def register(host: str, port: int, role: str, address: str, password: str, shop_role: str | None) -> None:
-    """Sign one user up through SIGNUP_PATH and check that the shop's reply names the role asked for."""
+def register(host: str, port: int, role: str, address: str, password: str, shop_role: str | None,
+             shop: Shop = JUICE_SHOP) -> None:
+    """Sign one user up through the shop's sign-up path and check that the shop's reply names the role asked for."""
     try:
-        status, raw = _request(host, port, "POST", SIGNUP_PATH, signup_body(address, password, shop_role))
+        status, raw = _request(host, port, "POST", shop.signup_path, shop.body(address, password, shop_role))
     except (OSError, http.client.HTTPException) as exc:
         raise SeedError(f"the {role} sign-up did not complete: {type(exc).__name__}") from None
     if status not in (200, 201):
@@ -119,25 +163,29 @@ def register(host: str, port: int, role: str, address: str, password: str, shop_
         given = json.loads(raw)["data"]["role"]
     except (ValueError, KeyError, TypeError):
         raise SeedError(f"the shop's reply to the {role} sign-up names no role") from None
-    wanted = shop_role or SHOP_DEFAULT_ROLE
+    wanted = shop_role or shop.default_role
     if given != wanted:
         raise SeedError(f"the shop made the {role} account with a role other than {wanted}")
 
 
-def seed(host: str, port: int, rng: random.Random) -> list[str]:
-    """Wait for the shop, register each account of ROLES in order, and return the line of each."""
-    wait_healthy(host, port)
+def seed(host: str, port: int, rng: random.Random, shop: Shop = JUICE_SHOP) -> list[str]:
+    """Wait for the shop, register each account of its roles in order, and return the line of each."""
+    wait_healthy(host, port, shop=shop)
     lines = []
-    for role, shop_role in ROLES:
+    for role, shop_role in shop.roles:
         address, password = make_address(role, rng), make_password(rng)
-        register(host, port, role, address, password, shop_role)
+        register(host, port, role, address, password, shop_role, shop)
         lines.append(line(role, address, password))
     return lines
 
 
-def main() -> int:
+def main(argv: list[str]) -> int:
+    shop = shop_for(argv)
+    if shop is None:
+        print("usage: seeder.py [apishop]", file=sys.stderr, flush=True)
+        return 2
     try:
-        lines = seed(SHOP_HOST, SHOP_PORT, random.SystemRandom())
+        lines = seed(shop.host, shop.port, random.SystemRandom(), shop)
     except SeedError as exc:
         print(f"seeder: {exc}", file=sys.stderr, flush=True)
         return 1
@@ -151,4 +199,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

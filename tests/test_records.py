@@ -2385,3 +2385,78 @@ def test_report_lint_and_the_reader_are_the_only_callers_of_evidence_bytes_in_sr
     assert not USE.search("reader.evidence_digest(body, name)")
     hidden = ast.parse("class Reader:\n    def evidence_bytes(self): ...\n    read_back = evidence_bytes\nfrom m import evidence_bytes as e\nr.evidence_bytes()")
     assert len(uses_of(hidden, "evidence_bytes")) == 3
+
+
+# paths.unplaced replaces each place whole, longest first, and leaves any other text as it is.
+def test_unplaced_replaces_each_place_whole_and_longest_first():
+    from knight import paths
+
+    places = sorted([("/srv/al/.knight", paths.KNIGHT_HOME_WORDS), ("/srv/al", paths.HOME_FOLDER_WORDS), ("/srv/knight", paths.REPOSITORY_WORDS)],
+                    key=lambda pair: -len(pair[0]))
+    assert paths.unplaced("cannot read /srv/al/.knight/knight.toml", places) == "cannot read <Knight home>/knight.toml"
+    assert paths.unplaced("socket unix:///srv/al/.docker/run/docker.sock", places) == "socket unix://~/.docker/run/docker.sock"
+    assert paths.unplaced("/srv/knight/profiles/web/zap.yaml: missing", places) == "<repository>/profiles/web/zap.yaml: missing"
+    for whole in ("/srv/alice/notes", "/mnt/srv/al/x", "/srv/knightly/x", "no place at all", ""):
+        assert paths.unplaced(whole, places) == whole, whole
+    found = paths.machine_places()
+    assert found == sorted(found, key=lambda pair: -len(pair[0])) and all(len(Path(p).parts) > 1 for p, _w in found)
+    assert {w for _p, w in found} <= {paths.KNIGHT_HOME_WORDS, paths.REPOSITORY_WORDS, paths.HOME_FOLDER_WORDS}
+
+
+# A place followed by a full stop ends a sentence and is replaced; one followed by a name character is not that place;
+# one inside a target's URL or after another path's characters is never rewritten; the pass reads the original text
+# once, so a replacement makes no other place stand whole. A place after a letter that ends a word with no slash is
+# found as well (below).
+def test_unplaced_reads_a_sentences_full_stop_and_never_rewrites_a_urls_path():
+    from knight import paths
+
+    places = sorted([("/srv/knight", paths.KNIGHT_HOME_WORDS), ("/srv/al", paths.HOME_FOLDER_WORDS), ("/root/al", paths.REPOSITORY_WORDS)],
+                    key=lambda pair: -len(pair[0]))
+    assert paths.unplaced("the home folder is /srv/al.", places) == "the home folder is ~."
+    assert paths.unplaced("cannot read '/srv/al/x': denied", places) == "cannot read '~/x': denied"
+    assert paths.unplaced("cannot read /srv/knight/root/al/x", places) == "cannot read <Knight home>/root/al/x"
+    for whole in ("/srv/al.d/x", "http://[2001:db8::1]/srv/al/x", "https://example.test/srv/al", "/mnt/srv/al/x", "1/srv/al/x"):
+        assert paths.unplaced(whole, places) == whole, whole
+
+
+# A place is found after an opening bracket, a brace, an angle bracket, a pipe, or a letter
+# that ends a word with no slash in it, with doubled slashes before and inside it (the slashes before it are kept), and
+# on a Mac in any case; elsewhere a path's case is its own.
+def test_unplaced_finds_a_place_after_a_bracket_a_pipe_or_a_flag_with_doubled_slashes_and_in_any_case_on_a_mac(monkeypatch):
+    from knight import paths
+
+    places = sorted([("/srv/knight", paths.KNIGHT_HOME_WORDS), ("/srv/al", paths.HOME_FOLDER_WORDS), ("/root/al", paths.REPOSITORY_WORDS)],
+                    key=lambda pair: -len(pair[0]))
+    monkeypatch.setattr(paths, "CASELESS", False)
+    for text, want in (("[/srv/al/x /srv/knight/y]", "[~/x <Knight home>/y]"), ("{/srv/al/x}", "{~/x}"), ("</srv/al/x>", "<~/x>"),
+                       ("a|/srv/al/x", "a|~/x"), ("-v/srv/al:/data", "-v~:/data"), ("x/srv/al/y", "x~/y"),
+                       ("//srv/al/x", "/~/x"), ("cannot read /srv//al/x", "cannot read ~/x"), ("file:///srv//al/x", "file://~/x")):
+        assert paths.unplaced(text, places) == want, text
+    for whole in ("/mnt/srv/al/x", "http://example.test/srv/al/x", "cannot read /SRV/AL/x"):
+        assert paths.unplaced(whole, places) == whole, whole
+    monkeypatch.setattr(paths, "CASELESS", True)
+    assert paths.unplaced("cannot read /SRV/Al/x", places) == "cannot read ~/x"
+    assert paths.unplaced("cannot read [/Srv/Knight//x]", places) == "cannot read [<Knight home>//x]"
+    assert paths.unplaced("http://example.test/SRV/al/x", places) == "http://example.test/SRV/al/x"
+
+
+# machine_places lists the longest place first, both the given and the followed form
+# of a linked one, and never a place of fewer than three parts, such as / or /root.
+def test_machine_places_lists_the_longest_first_both_forms_and_no_short_place(tmp_path, monkeypatch):
+    from knight import gate, paths
+
+    real = tmp_path / "real-home"
+    real.mkdir()
+    linked = tmp_path / "linked-home"
+    linked.symlink_to(real)
+    monkeypatch.setenv("KNIGHT_HOME", str(linked))
+    found = dict(paths.machine_places())
+    assert found[str(linked)] == found[str(real.resolve())] == paths.KNIGHT_HOME_WORDS
+    assert list(found) == sorted(found, key=len, reverse=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/")))
+    assert "/" not in dict(paths.machine_places())
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("/root")))
+    assert "/root" not in dict(paths.machine_places())
+    repo = str(gate.repo_root())
+    monkeypatch.setenv("KNIGHT_HOME", str(Path(repo).parent))
+    assert paths.unplaced(f"{repo}/profiles/x.yaml") == f"{paths.REPOSITORY_WORDS}/profiles/x.yaml"

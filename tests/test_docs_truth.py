@@ -590,6 +590,9 @@ def _safety_rate(data: dict, entry: dict) -> str:
         # A profile that sends once (replay.send, profile.validate) has no gap to state.
         if data["inputs"]["sends"]["max"] == 1:
             return "1 send"
+        # The race profile sends its copies together, held to the scope's rate (run.burst_refusal).
+        if profile.BURST_FLAG in argv:
+            return f"{data['inputs']['sends']['default']} copies at once, never more than the scope's per-target rate"
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
     if data["build"] == "canary":
@@ -1238,8 +1241,8 @@ def test_report_md_describes_knight_report_4():
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
     # New reports moved to knight.report/6, and the started call line of section 7 to /7; the /5 sentences
-    # below still hold for both.
-    assert report.RENDERER == "knight.report/7"
+    # below still hold for both, and for knight.report/8, which writes the machine's places as fixed words.
+    assert report.RENDERER == "knight.report/8"
     assert "`knight.report/3`, the renderer new reports take" not in flat
     sections = flat.split("## What each section holds", 1)[1].split("## The notes file", 1)[0]
     section4 = sections.split("**Section 4, findings.**", 1)[1].split("**Section 6,", 1)[0]
@@ -1248,9 +1251,12 @@ def test_report_md_describes_knight_report_4():
     for phrase in ("From `knight.report/5` on, in both tiers", "\"Isolation basis recorded by the call at audit chain entry N: <basis>.\"",
                    "(`ci_stand_in`)", f"\"{report.STAND_IN}\""):
         assert phrase in section4, phrase
-    for phrase in ("`knight.report/3` or later reads a verifier's drop", "(`knight.report/7` is the renderer new reports take)",
+    # The renderer section 6 names is the one new reports take, read from report.py:
+    # the sentence said knight.report/7 after new reports had moved to /8.
+    for phrase in ("`knight.report/3` or later reads a verifier's drop", f"(`{report.RENDERER}` is the renderer new reports take)",
                    "From `knight.report/5` on, each finding listed here also carries the isolation basis lines and the stand-in line"):
         assert phrase in section6, phrase
+    assert "(`knight.report/7` is the renderer new reports take)" not in flat
     assert "the table and its SHA-256 are per renderer" in section7 and "`knight.report/1` to `knight.report/4` keep the table they printed" in section7
     lint = flat.split("## What lint checks", 1)[1].split("## Signing", 1)[0]
     assert "9. A report holds the stand-in line at least as many times as the report rendered again holds it" in lint
@@ -1303,7 +1309,7 @@ def test_report_md_describes_knight_report_7():
     from knight import audit, defender, report
 
     flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
-    assert report.RENDERER == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
+    assert report.RENDERER == "knight.report/8" and report.NO_PLACES[-1] == "knight.report/7" and report.NO_OPEN_STARTS[-1] == "knight.report/6"
     section7 = flat.split("**Section 7,", 1)[1].split("**Section 8,", 1)[0]
     assert "from `knight.report/7` on, a \"Started, no outcome recorded at this head\" line" in section7
     assert "may have reached the target" in audit.NO_OUTCOME_WORDS and "`audit.no_outcome_starts`" in section7
@@ -3043,3 +3049,16 @@ def test_the_notebook_pages_say_the_take_happens_when_the_tools_command_line_sta
     for phrase in ("before Docker has made a container", handed, read):
         assert phrase in notebook.lifetime, phrase
     assert "name the note given to that tool" not in notebook.lifetime
+
+
+def test_report_md_describes_knight_report_8():
+    """knight.report/8 writes the machine's places in Knight's own words as fixed words in both tiers and
+    adds lint rule 11, a new report renders at it, and older reports render and lint as before. docs/report.md says so."""
+    from knight import report
+
+    flat = " ".join((ROOT / "docs" / "report.md").read_text().split())
+    assert report.RENDERER == "knight.report/8" and report.NO_PLACES == (*report.NO_OPEN_STARTS, "knight.report/7")
+    assert "`knight.report/8` (2026-12-13) writes a place on the machine" in flat
+    assert "a report `knight.report/1` to `knight.report/7` wrote renders and lints as before, with no rule 11" in flat
+    assert "A new report renders at `knight.report/8`." in flat
+    assert "11. From `knight.report/8` on, Knight's own words" in flat

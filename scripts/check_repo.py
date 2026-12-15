@@ -327,7 +327,7 @@ KEY_PLACES = frozenset({"env", "environment", "key_file"})
 # src/knight/toolkey.py PROFILES and src/knight/accounts.py PROFILES together are the same list, held equal by
 # tests/test_profile.py.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                      "profiles/web/signin.account.yaml")
+                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml")
 HTTP_LANES = ("ai", "mcp", "osint", "web")
 STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
@@ -2658,7 +2658,12 @@ LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520
                            + r"(?P<short> --tb=short)?" + LIVE_MODS + r" --durations=\d+" + re.escape(" -o faulthandler_timeout=900"))
 # Live modules whose step must print short tracebacks: pytest's long form prints each frame's
 # arguments, and the lab account test's frames hold the lab's seeded accounts.
-SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py",)
+SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py")
+# The live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF). An install builds
+# every debut image again (images.ready with installing set), which may move a tag to another image id, while every
+# other live module in the pytest process carries the ids the session's first install recorded (tests/livelab.py
+# installed_tools), so a module after it is refused image_id_moved. It runs last in its job.
+INSTALLS_ITSELF = "tests/live/test_tools_install_live.py"
 # Steps that belong to lab alone, each with its reason; a lab-N job omits exactly these and holds every other step of
 # lab whole and in order.
 LAB_ONLY_STEPS = {
@@ -3062,13 +3067,19 @@ def _check_live_step_run(errors: list[str], name: str, step: dict, tracked: set)
     optionally `--tb=short`, then tracked tests/ module paths, then `--durations=N` and the dump option: no -k,
     --deselect, --ignore, --collect-only, shell operator, comment or echo, so every listed module runs. Its env,
     `PYTHONUNBUFFERED` among it, is LAB_LIVE_ENV's. A step that runs a module of SHORT_TRACEBACK_MODULES carries
-    `--tb=short`."""
+    `--tb=short`. A step that runs INSTALLS_ITSELF runs it last."""
     run = str(step.get("run", ""))
     m = LIVE_RUN_DUMP.fullmatch(run)
     if not m:
         errors.append(f"{CI}: the {name} job's live step run is not the exact form `timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v [--tb=short] <tests/ modules> --durations=N -o faulthandler_timeout=900` (LIVE_RUN_DUMP, the hang dump form), so an option, operator or comment could ride along: {run!r}")
         return
-    for mod in m.group("mods").split():
+    mods = m.group("mods").split()
+    if INSTALLS_ITSELF in mods and mods[-1] != INSTALLS_ITSELF:
+        after = ", ".join(mods[mods.index(INSTALLS_ITSELF) + 1:])
+        errors.append(f"{CI}: the {name} job's live step runs {after} after {INSTALLS_ITSELF}, whose own knight tools install may move the"
+                      " debut images' tags to other image ids; a module after it carries the ids the session's first install recorded and"
+                      " is refused image_id_moved, so it runs last in its job")
+    for mod in mods:
         if mod not in tracked:
             errors.append(f"{CI}: the {name} job's live step runs {mod}, which is not a tracked test module under tests/")
         if mod in SHORT_TRACEBACK_MODULES and not m.group("short"):
@@ -7401,6 +7412,53 @@ def check_python_cleanup(errors: list[str], tree: facts.Tree | None = None, guar
             errors.append(f"{rel}:{start}: the last stage {base} and does not run PIP_GUARD (scripts/check_repo.py), "
                           "joined by &&, after its last RUN, ADD or COPY --from, so pip or ensurepip left in it builds green")
 
+
+# Signin and confirm both kept an older digest of
+# python:3.15-slim-trixie when a base update moved the other Python images, so every build file on that base names
+# one digest of it, and a base move leaves no image behind. Docker reads a parser directive only in the lines that open
+# a build file, before any other comment, empty line or instruction; an escape directive there changes the character
+# that continues a line, and every check here reads a line as continued at a backslash, so no build file sets one.
+PYTHON_BASE = ("library/python", "3.15-slim-trixie")
+DIRECTIVE = re.compile(r"#\s*([A-Za-z]+)\s*=\s*(\S*)\s*")
+
+
+def check_python_base(errors: list[str], tree: facts.Tree | None = None) -> None:
+    """Every FROM of python:3.15-slim-trixie in a build file, under any registry and through a global `ARG`, names the one
+    digest the others name, and no build file opens with an escape directive."""
+    source = tree or facts.Tree(ROOT)
+    pinned: dict[str, list[str]] = {}
+    for _, rel in pins.build_files(source):
+        path = source.path(rel)
+        text = path.read_text(encoding="utf-8")
+        # As BuildKit's parser reads a directive: lines split
+        # at a line feed alone, one carriage return gone from each line's end, a byte-order mark gone from the first
+        # line, then leading white space from each.
+        for n, line in enumerate(path.read_bytes().decode("utf-8").split("\n"), 1):
+            line = line.removesuffix("\r")
+            directive = DIRECTIVE.fullmatch((line.removeprefix("\ufeff") if n == 1 else line).lstrip())
+            if directive is None:
+                break
+            if directive[1].lower() == "escape":
+                errors.append(f"{rel}:{n}: an escape directive changes the character that continues a line, and every "
+                              "check here reads a line as continued at a backslash; no Knight build file sets one")
+        global_args: dict[str, str | None] = {}
+        staged = False
+        for n, inst in _docker_instructions(text):
+            words = inst.split()
+            verb = words[0].upper()
+            if verb == "ARG" and not staged:
+                pins._arg_defaults(words[1:], global_args, {})
+            elif verb == "FROM":
+                staged = True
+                rest = [w for w in words[1:] if not w.startswith("--")]
+                _, repository, tag, digest = pins.parse_image(pins._resolve(rest[0], global_args) if rest else "")
+                if (repository, tag) == PYTHON_BASE:
+                    pinned.setdefault(digest, []).append(f"{rel}:{n}")
+    if len(pinned) > 1:
+        each = "; ".join(f"{digest or 'no digest'} in {', '.join(at)}" for digest, at in sorted(pinned.items()))
+        errors.append(f"python:3.15-slim-trixie is pinned at {len(pinned)} digests ({each}); every build file on it names "
+                      "one digest, so a base move leaves no image behind")
+
 # A hard rule on the length of functions, held by machine against a committed baseline:
 # LONG_FUNCTIONS lists every function in src/knight over LONG_FUNCTION lines with its length. A listed function
 # may be at most GROWTH_ALLOWED lines over its recorded length, a function over LONG_FUNCTION lines must be listed,
@@ -7679,6 +7737,7 @@ def run(args: argparse.Namespace) -> int:
     check_quality_gates(errors)
     check_pins(errors)
     check_python_cleanup(errors)
+    check_python_base(errors)
     check_sensors(errors)
     check_data_map(errors)
     check_long_functions(errors)

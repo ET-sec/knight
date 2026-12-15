@@ -155,6 +155,15 @@ TLS_WAIT_SECONDS = 60
 # A lab pair lives as long as the lab; a week covers any run, and the next start makes a new one.
 TLS_DAYS = 7
 TLS_CERT_MAX = 8192
+# The retest flow's target: retest.lab.test starts with the verify profile, and its fixed switch is a file
+# in its own volume that only the one-shot RETEST_SWITCH writes (retest_fixed). RETEST_SWITCH has a profile of its own,
+# out of PROFILES as tls-pair is: no CI step runs it, and the pinned down line does not name it. down and status name it.
+RETEST_SERVICE = "retest"
+RETEST_HOST = "retest.lab.test"
+RETEST_SWITCH = "retest-switch"
+RETEST_VOLUME = "retest"
+RETEST_VOLUME_NAME = "knight-lab-retest"
+RETEST_MOUNT = "/run/retest"
 # The lab's https: an authority made at `knight lab up --https` and kept only by its certificate, whose
 # leaves the https listeners serve on HTTPS_PORT (ledgerline, reports and the assistant, each beside its http port) and
 # tlsbad serves on TLSBAD_PORTS, one fail-closed case each. Out of PROFILES, as ai and mcp are: no CI step starts them.
@@ -200,6 +209,10 @@ ACCOUNTS = "accounts"
 ACCOUNTS_SERVICE = "accounts"
 # The roles the seeder prints, in its order (lab/accounts/seeder.py ROLES), as a scope's accounts entries name them.
 ACCOUNT_ROLES = ("customer", "administrator")
+# The practice API's two accounts, which the seeder prints with its one argument APISHOP_SEED
+# (lab/accounts/seeder.py API_ROLES): the owner of the objects of lab/answers/access.yaml, and the other role.
+API_ACCOUNT_ROLES = ("owner", "other")
+APISHOP_SEED = "apishop"
 # Each line the seeder prints: `account <role> knight-<role>-<16 hex>@lab.test:<32 password bytes>`.
 ACCOUNT_PREFIX = b"account "
 ACCOUNT_ADDRESS_HEAD = b"knight-"
@@ -377,7 +390,8 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
 
     With `accounts`, once all of that is up, the seeder runs once (_seed), and up returns a pair: the value below, and
     the two test accounts the seeder made, as LabAccounts, read from its standard output into memory and written
-    nowhere. The caller seals each account with accounts.add and then zeroes them with LabAccounts.zero.
+    nowhere; with `api` too, the seeder runs a second time and the practice API's two accounts follow Juice Shop's. The
+    caller seals each account with accounts.add and then zeroes them with LabAccounts.zero.
 
     Without `joust` or `tls` the lab comes up in one compose call that names neither profile. With `tls`, the lab
     comes up the same way first, then the pair goes in and the responder starts (_start_tls). With `joust`, Falco
@@ -401,13 +415,15 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     if joust:
         _attach_falco(ipv6=why is None)
     if accounts:
-        return why, _seed(ipv6=why is None)
+        return why, _seed(ipv6=why is None, api=api)
     return why
 
 
-def _seed(ipv6: bool) -> LabAccounts:
+def _seed(ipv6: bool, api: bool = False) -> LabAccounts:
     """Build the account seeder's image, then run the seeder once, from the files the lab came up on, as a one-off
-    container removed when it ends, with an empty standard input, and read its two lines (_accounts).
+    container removed when it ends, with an empty standard input, and read its two lines (_accounts). With `api` it
+    then runs once more with its one argument APISHOP_SEED, for the practice API's two accounts, and the
+    four accounts come back together, Juice Shop's first; a failure of either run zeroes every account taken.
 
     The build is its own compose call, and its output is never read: compose prints a build's progress on standard
     output, so a run that builds puts those lines ahead of the seeder's. The run then names `--pull never`, the one form
@@ -425,7 +441,20 @@ def _seed(ipv6: bool) -> LabAccounts:
     built = _compose("build", "--quiet", ACCOUNTS_SERVICE, profiles=(ACCOUNTS,), ipv6=ipv6)
     if built.returncode != 0:
         raise LabError(ACCOUNTS_NOT_BUILT)
-    command = ("run", "--rm", "--no-deps", "--pull", "never", "-T", ACCOUNTS_SERVICE)
+    shop = _seed_run(ipv6, (), ACCOUNT_ROLES)
+    if not api:
+        return shop
+    try:
+        held = _seed_run(ipv6, (APISHOP_SEED,), API_ACCOUNT_ROLES)
+    except BaseException:
+        shop.zero()
+        raise
+    return LabAccounts({role: (shop if role in shop.roles else held).secret(role) for role in (*shop.roles, *held.roles)})
+
+
+def _seed_run(ipv6: bool, argv: tuple[str, ...], roles: tuple[str, ...]) -> LabAccounts:
+    """One run of the seeder, with `argv` after its service, read as the accounts of `roles` (_accounts)."""
+    command = ("run", "--rm", "--no-deps", "--pull", "never", "-T", ACCOUNTS_SERVICE, *argv)
     proc = _compose(*command, profiles=(ACCOUNTS,), ipv6=ipv6, given=b"", text=False, seeding=True)
     out = SeederOutput(proc.stdout if isinstance(proc.stdout, bytes) else b"")
     proc.stdout = None
@@ -433,7 +462,7 @@ def _seed(ipv6: bool) -> LabAccounts:
         if proc.returncode != 0:
             said = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else str(proc.stderr or "")
             raise LabError(f"the lab's test accounts were not made: {parse.clean(said.strip()) or 'the seeder failed'}")
-        return _accounts(out)
+        return _accounts(out, roles)
     finally:
         out.zero()
 
@@ -443,10 +472,10 @@ def _newline(raw: memoryview, start: int) -> int:
     return next((i for i in range(start, len(raw)) if raw[i] == 0x0A), -1)
 
 
-def _accounts(out: SeederOutput) -> LabAccounts:
+def _accounts(out: SeederOutput, roles: tuple[str, ...] = ACCOUNT_ROLES) -> LabAccounts:
     """The seeder's two lines as LabAccounts, or LabError(ACCOUNTS_UNREAD), which quotes none of them.
 
-    Each line must be `account <role> knight-<role>-<16 hex>@lab.test:<password>`, the roles in ACCOUNT_ROLES order,
+    Each line must be `account <role> knight-<role>-<16 hex>@lab.test:<password>`, the roles in the order of `roles`,
     each password ACCOUNT_PASSWORD_BYTES bytes that records.check_key takes, and nothing may follow the second line.
     The lines are read in place through a memoryview, byte by byte, and each account is copied out into a bytearray of
     its own; `out` is zeroed on every path, as is every account taken before a refusal or any other exception.
@@ -457,7 +486,7 @@ def _accounts(out: SeederOutput) -> LabAccounts:
     try:
         with out.view() as raw:
             start = 0
-            for role in ACCOUNT_ROLES:
+            for role in roles:
                 end = _newline(raw, start)
                 word = role.encode("ascii")
                 head = ACCOUNT_PREFIX + word + b" "
@@ -871,11 +900,21 @@ def _attach_falco(ipv6: bool) -> None:
         raise LabError(f"the Falco sensor did not attach within {FALCO_ATTACH_SECONDS} seconds: {said}")
 
 
+def retest_fixed(fixed: bool) -> None:
+    """Set the retest service's fixed switch when `fixed`, else clear it: the one-shot retest-switch takes one word on
+    its standard input and writes or removes the switch file in the retest volume. The service reads the file on every
+    request, so the next request sees it; nothing a request says moves it."""
+    proc = _compose("run", "--rm", "--no-deps", "-T", RETEST_SWITCH, profiles=(RETEST_SWITCH,), given="fixed\n" if fixed else "open\n")
+    if proc.returncode != 0:
+        said = proc.stderr.strip() or proc.stdout.strip()
+        raise LabError(f"the retest service's switch was not set: {said}")
+
+
 def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, HTTPS, HTTPS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -890,7 +929,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, HTTPS, HTTPS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

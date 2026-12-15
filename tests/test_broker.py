@@ -151,6 +151,12 @@ def _certificate(tmp_path: Path, names: tuple[str, ...]) -> tuple[Path, Path]:
     return cert_path, key_path
 
 
+# How long the stand-in upstream waits on one connection's handshake and request: above the client's 15 s (ask) and
+# the broker's own UPSTREAM_SECONDS (30 s), so the stand-in is never the first side to give up on a broker a loaded box
+# held (cause b; it was 10 s, and a broker held that long answered 502).
+STAND_IN_SECONDS = 60
+
+
 class Upstream:
     """A TLS server on a free loopback port standing in for the API endpoint: it records the raw bytes of each request
     it is sent and answers with `reply`. `seen()` stops it and returns what it recorded."""
@@ -181,7 +187,7 @@ class Upstream:
                 conn, _ = self._sock.accept()
             except TimeoutError:
                 continue
-            conn.settimeout(10)
+            conn.settimeout(STAND_IN_SECONDS)
             try:
                 tls = self._ctx.wrap_socket(conn, server_side=True)
             except (ssl.SSLError, OSError):
@@ -1341,6 +1347,21 @@ def test_the_broker_reads_its_key_once_and_takes_none_on_the_listener(
     )
     # The key's buffer is zeroed once the broker ends.
     assert len(kept) == 1 and kept[0] == bytearray(len(CANARY))
+
+
+def test_a_broker_held_past_ten_seconds_before_its_send_still_gets_its_reply(start, upstream, serve, monkeypatch):
+    # The stand-in upstream once gave up after 10 s of silence, inside the client's 15 s, so a broker
+    # thread a loaded box held that long between its upstream handshake and its send met a closed stand-in and answered
+    # 502 (in a whole suite). Held 11 s here, past that old bound: the broker's answer is the stand-in's 200.
+    real = serve.Broker.upstream_request
+
+    def held(self, target):
+        time.sleep(11.0)
+        return real(self, target)
+
+    monkeypatch.setattr(serve.Broker, "upstream_request", held)
+    r = start()
+    assert ask(r.port, request())[0] == 200
 
 
 @pytest.mark.parametrize(

@@ -2273,19 +2273,35 @@ def test_the_halts_docker_ps_kill_and_exec_reach_the_command_line_with_their_tim
 
 
 def slow_exec(docker, delay, stalled=()):
-    """The fake docker command line, with each docker exec taking `delay` seconds and each one at a guard in `stalled` 2 seconds.
+    """The fake docker command line, with each docker exec taking `delay` seconds, and each one at a guard in `stalled`
+    held until the first docker kill is sent (30 seconds at most, a guard against a hang only).
 
-    Returns the Popen stand in and the moments the first docker kill and the last docker exec were sent.
+    Returns the Popen stand in and what it saw: the moments the first docker kill and the last docker exec were sent,
+    `stalled_at`, the moment the first stalled exec arrived, and `held_at_kill`, how many stalled execs were still
+    unanswered when that kill was sent.
     """
     real, seen = docker.popen, {}
+    inside: list[list[str]] = []
+    lock, released = threading.Lock(), threading.Event()
 
     def popen(cmd, **kwargs):
         sub = dockerargv.sub(cmd)
         if sub == "exec":
-            time.sleep(2 if dockerargv.args(cmd)[1] in stalled else delay)
+            if dockerargv.args(cmd)[1] in stalled:
+                with lock:
+                    seen.setdefault("stalled_at", time.monotonic())
+                    inside.append(cmd)
+                released.wait(30)
+                with lock:
+                    inside.remove(cmd)
+            else:
+                time.sleep(delay)
             seen["exec"] = time.monotonic()
-        if sub == "kill":
-            seen.setdefault("kill", time.monotonic())
+        if sub == "kill" and "kill" not in seen:
+            with lock:
+                seen["held_at_kill"] = len(inside)
+            seen["kill"] = time.monotonic()
+            released.set()
         return real(cmd, **kwargs)
 
     return popen, seen
@@ -2320,12 +2336,34 @@ def test_guards_whose_drop_stalls_never_hold_the_kill_back(home, real_stop_conta
     monkeypatch.setattr(guard, "DROP_SECONDS", 0.5, raising=False)
     popen, seen = slow_exec(docker, 0.0, stalled=guards[:2])
     monkeypatch.setattr(subprocess, "Popen", popen)
-    began = time.monotonic()
     doc = audit.halt("lab-001", "drill", "tester")
-    assert seen["kill"] - began < 1.5, f"the first docker kill came {seen['kill'] - began:.1f} seconds into the halt"
+    # The kill went while both stalled drops were still unanswered: an order, not a wall clock a loaded disk outruns
+    # (cause a; it was the first kill within 1.5 s of the halt's start).
+    assert seen["held_at_kill"] == 2, f"{seen['held_at_kill']} stalled drops were still unanswered when the first docker kill went"
+    # And within the drops' own time of the first stalled drop being sent, with a slack of 3 s for the box: a halt that
+    # held its kill back behind stalled drops past DROP_SECONDS fails here. The halt
+    # file's write and the sweep's listing come before that moment, so a slow disk does not.
+    held = seen["kill"] - seen["stalled_at"]
+    assert held < guard.DROP_SECONDS + 3.0, f"the first docker kill came {held:.1f} seconds after the first stalled drop was sent"
     assert sorted(doc["guards_dropped"]) == sorted(guards[2:]) and engine.running == {} and sorted(engine.killed) == sorted(guards + tools)
     (row,) = doc["daemons"]
     assert row["reached"] is False and "did not answer the drop of 2 guards within 0.5 seconds" in row["error"]
+
+
+def test_a_slow_halt_file_write_never_holds_the_kill_back_from_the_stalled_drops(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # The test above once timed the first kill against a 1.5 s literal, so a loaded disk's slow flush of
+    # the halt file failed it, the kill's order unchanged (3.5 s in a whole suite). The halt file's write
+    # made 1.1 s slower here, as such a flush: the kill still goes while both stalled drops are unanswered.
+    from knight import paths
+
+    real = paths.replace_private
+
+    def slow(path, data):
+        time.sleep(1.1)
+        return real(path, data)
+
+    monkeypatch.setattr(paths, "replace_private", slow)
+    test_guards_whose_drop_stalls_never_hold_the_kill_back(home, real_stop_containers, real_drop_all, real_identity, monkeypatch)
 
 
 # --- A halt file that cannot be written, and created containers ------------------------
@@ -3906,3 +3944,49 @@ def test_append_runs_no_after_step_when_its_check_refuses_or_its_write_fails(cha
     monkeypatch.setattr(os, "write", real_write)
     assert refused.value.errno == errno.ENOSPC
     assert ran == [] and chain.read_bytes() == before
+
+
+# Every string under a reason key of an entry, at any depth, is written with this machine's
+# places as fixed words; no other key is touched, so a daemon's socket in the home folder stays dialable, and an
+# entry that holds a signature is written as it was given. Failed before: the entry held the places as written.
+def test_an_entry_writes_this_machines_places_in_its_reasons_as_fixed_words(home, monkeypatch):
+    from knight import paths
+
+    root = str(Path(__file__).resolve().parents[1])
+    folder = str(Path.home())
+    data = {"reasons": [f"cannot read {home}/knight.toml", f"{root}/profiles/web/zap.yaml"], "daemon": {"host": f"unix://{folder}/x.sock"},
+            "rows": [{"why": f"socket unix://{folder}/x.sock", "error": f"{home}/halt"}], "reason": f"{folder}/other", "note": f"{home}/kept"}
+    entry = audit.append("lab-001", "call", data)
+    got = entry["data"]
+    assert got["reasons"] == [f"cannot read {paths.KNIGHT_HOME_WORDS}/knight.toml", f"{paths.REPOSITORY_WORDS}/profiles/web/zap.yaml"]
+    assert got["rows"] == [{"why": "socket unix://~/x.sock", "error": f"{paths.KNIGHT_HOME_WORDS}/halt"}] and got["reason"] == "~/other"
+    assert got["daemon"] == data["daemon"] and got["note"] == data["note"]
+    assert audit.entries("lab-001")[-1]["data"] == got and audit.verify(audit.chain_path("lab-001"))
+    signed = audit.append("lab-001", "rejection", {"reason": f"{home}/signed words", "signature": "s"})
+    assert signed["data"]["reason"] == f"{home}/signed words"
+
+
+# Every reason key, at any depth and through a tuple,
+# is written with the places as fixed words; a signed document inside an entry is kept whole; data nested past the
+# interpreter's limit is an AuditError and nothing is written.
+def test_every_reason_key_at_any_depth_is_written_with_fixed_words_and_a_signed_document_inside_is_kept(home):
+    from knight import paths
+
+    assert audit.REASON_KEYS == {"reason", "reasons", "kill_error", "stopped_error", "cleanup", "error", "why", "left_why",
+                                 "gate_no_answer", "unavailable"}
+    raw = f"{home}/x"
+    data = {key: raw for key in sorted(audit.REASON_KEYS)}
+    data["nested"] = {"reasons": {"inner": [raw, (raw,)]}, "rows": ({"left_why": raw},)}
+    data["held"] = {"statement": f"{home}/signed", "signature": "s", "reason": f"{home}/signed"}
+    got = audit.append("lab-001", "call", data)["data"]
+    fixed = paths.KNIGHT_HOME_WORDS + "/x"
+    assert all(got[key] == fixed for key in audit.REASON_KEYS), got
+    assert got["nested"] == {"reasons": {"inner": [fixed, [fixed]]}, "rows": [{"left_why": fixed}]}
+    assert got["held"] == data["held"]
+    deep: dict = {"reason": raw}
+    for _ in range(5000):
+        deep = {"reasons": deep}
+    before = len(audit.entries("lab-001"))
+    with pytest.raises(audit.AuditError, match="nested too deep"):
+        audit.append("lab-001", "call", deep)
+    assert len(audit.entries("lab-001")) == before

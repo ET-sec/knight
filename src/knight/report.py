@@ -149,6 +149,9 @@ of, or a stability check in error, with no failed check
 (`findings.mcp_fuzz_no_whole`), saying in fixed words (`NO_WHOLE_LIST`)
 that a list was paged, cut or got no answer, or that a check ended in
 error, so Knight never takes the run to show the server's tools stable,
+a "Not mapped whole" line for each done API map call whose record says the
+cap cut its script list (`_map_cut`), with the count of paths found and the
+count handed to the mapper,
 what the latest plan skipped (from `knight.report/7` on, what the newest
 plan of each rule set skipped, `_newest_plans`), the tester's
 own rows from the notes, and what Knight does not test by design. The
@@ -339,9 +342,19 @@ the scope cannot be read. The rules:
    stops lint; evidence that cannot be opened, and evidence of a tool with
    no row, is a problem. Part of a line, or the same thing said in other
    words, is not found.
+11. From `knight.report/8` on, Knight's own words, the values of the reason
+   and free text kinds in the report rendered again and the tester's prose,
+   hold no Knight home, repository root or user's home folder of the machine
+   that lints it (`paths.machine_places`), and in the sanitized tier none
+   holds a home folder's shape (`HOME_SHAPE`). A target's value is never
+   searched. Knight writes those places as fixed words in every recorded
+   reason when the entry is written (`paths.unplaced`, from `audit.append`
+   and `run.write_record`), and from `knight.report/8` on in Knight's own
+   words in both tiers (`_knights_words`), so a chain written before renders
+   clean on the machine that wrote it.
 
-A problem under rule 6, 7 or 10 names the line and the kind of value it found,
-never the value.
+A problem under rule 6, 7, 10 or 11 names the line and the kind of value it
+found, never the value.
 
 `sign` is the tester of record's one signed step over a report (`knight
 report sign`). Both tiers must lint and be the full and the sanitized
@@ -391,7 +404,7 @@ from knight.canary import PATTERN as CANARY_MARKER
 from knight.container import MAX_OUTPUT
 from knight.output import UNSAFE
 
-RENDERER = "knight.report/7"
+RENDERER = "knight.report/8"
 # The renderer that cites only the last replay entry of a verdict, which `build` still renders for the reports it wrote.
 CITES_ONE_REPLAY = "knight.report/1"
 # The renderers written while a verifier's drop was final: they read the chain with findings' reopen off, so a report
@@ -410,6 +423,10 @@ NO_AI = (*BEFORE_THE_BASIS, "knight.report/5")
 # The renderers written before knight.report/7: none names a started call with no outcome at the head (audit.no_outcome_starts)
 # in section 7, so a report one of them wrote renders and lints as it did; knight.report/7 is the first to list one.
 NO_OPEN_STARTS = (*NO_AI, "knight.report/6")
+# The renderers written before knight.report/8: none writes a place on the machine (the Knight home, the repository, the
+# user's home folder) in Knight's own words as fixed words, and none has lint rule 11, so a report one of them wrote
+# renders and lints as it did; knight.report/8 is the first.
+NO_PLACES = (*NO_OPEN_STARTS, "knight.report/7")
 # A MITRE ATLAS technique id, as a call entry's atlas_ids holds it: a second spelling of profile.ATLAS_ID, which the
 # profile loader holds a profile's atlas list to, so the report checks what the chain holds without trusting the writer.
 ATLAS_ID = re.compile(r"AML\.T[0-9]{4}(\.[0-9]{3})?")
@@ -613,6 +630,7 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         failed_at, unfinished = reader.vouched_records(seq, statuses=("failed",))
         failed = list(unfinished)
         osint = reader.vouched_osint(seq)
+        refused_inputs = _refused_inputs(reader, entries, renderer)
         confirm_records = {} if renderer in NO_AI else _confirm_records(reader, entries)
     except records.RecordError as exc:
         raise ReportError(str(exc)) from exc
@@ -647,7 +665,10 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     )
     if renderer in NO_OPEN_STARTS:
         sections = _as_before(sections)
-    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer))
+    if renderer not in NO_PLACES:
+        sections = _knights_words(sections, paths.machine_places())
+    hidden = (*_hidden(entries, verified_scope, found, renderer), *_record_values([*calls, *failed], osint, found, _kept_in(sections), renderer),
+              *refused_inputs)
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
                  catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=tuple(dict.fromkeys((*hidden, *_tool_values(found), *_public_hashes(entries, found, renderer)))), renderer=renderer,
                  words=frozenset(_record_words(osint, found)),
@@ -713,6 +734,12 @@ def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
         # Knight's own equal numbers (a seq, length or time). Every packed real address has 8 digits or more, and every
         # dotted withheld version stays learned; a dotless short one stays withheld on its own lines by clean. A shown
         # version is kept, not learned.
+        # The two-account read's finding names the two account ids its swap call named, which the full tier
+        # prints and the sanitized tier never does: they are learned as parameters, so free text that quotes one is
+        # scrubbed too, unless one is short or one of Knight's or a tool's own words, as a query value is.
+        if findings.is_access(f):
+            out += [Value(v, "param") for v in _values_at(f, "standards.account") + _values_at(f, "standards.owner_account")
+                    if not _short(v) and v not in words]
         if f.get("lane") == "scout":
             for at in ("standards.version", "reproduce.version"):
                 out += [Value(v, "param") for v in _values_at(f, at)
@@ -781,6 +808,46 @@ def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any], found: list[dict[
             out += [Value(str(name), "host"), *(Value(a, "host") for a in addresses or [] if isinstance(a, str) and a)]
     out += _finding_values(found)
     return tuple(dict.fromkeys(out))
+
+
+def _keys_and_strings(doc: Any) -> list[str]:
+    """Every string key and every string leaf of `doc`, at any depth."""
+    if isinstance(doc, dict):
+        return [s for k, v in doc.items() for s in ([k] if isinstance(k, str) else []) + _keys_and_strings(v)]
+    if isinstance(doc, list):
+        return [s for v in doc for s in _keys_and_strings(v)]
+    return [doc] if isinstance(doc, str) else []
+
+
+def _refused_inputs(reader: records.Reader, entries: list[dict[str, Any]], renderer: str) -> list[Value]:
+    """From knight.report/8 on, each input name and string value of a refused call that its reasons quote, as values of
+    UNCATALOGUED_KIND, so the sanitized tier prints each by its handle and lint rule 7 searches it; the full tier prints
+    the reasons whole. Whoever wrote the call wrote these, so one may be a path, a host or any text: a name the profile
+    does not take, or a value of a known input it refuses (profile.Profile.values quotes each as Python writes a
+    string), and any key or string inside a value, at any depth (`_keys_and_strings`). They are read from the call
+    as the run record the call entry vouches holds it (records.Reader.read_record, checked against the entry's SHA-256),
+    never read back out of the sentence, which a name holding both kinds of quote
+    would cut short. A text is learned as the reason quotes it, the quotes left
+    off, and as the call gave it, when the reason holds that quoting, written then or with the places as fixed words; one
+    too short to replace safely is left out (`_short`). A record that cannot be read refuses the report, as for any
+    other call."""
+    if renderer in NO_PLACES:
+        return []
+    out: list[Value] = []
+    for e in entries:
+        d = e.get("data")
+        if e.get("kind") != "call" or not isinstance(d, dict) or d.get("status") != "refused":
+            continue
+        said = [r for r in d.get("reasons") or [] if isinstance(r, str)]
+        call = reader.read_record(d).get("call") if said else None
+        inputs = call.get("inputs") if isinstance(call, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for text in dict.fromkeys(_keys_and_strings(inputs)):
+            quoted = [q for q in dict.fromkeys((repr(text), paths.unplaced(repr(text)))) if any(q in r for r in said)]
+            out += [Value(s, UNCATALOGUED_KIND) for s in dict.fromkeys([*(q[1:-1] for q in quoted), *([text] if quoted else [])])
+                    if s and not _short(s)]
+    return list(dict.fromkeys(out))
 
 
 def _tool_values(found: list[dict[str, Any]]) -> tuple[Value, ...]:
@@ -988,6 +1055,9 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
 
 def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     """The chain entries of the replays a web finding's reproduce block rests on (the web row of findings.LANES)."""
+    if "swap" in f["reproduce"]:
+        # The one entry a verdict on an access finding rests on: the swap call whose own record it was judged on.
+        return [f["reproduce"]["chain_seq"]]
     if "callback" in f["reproduce"]:
         # The one entry a callback verdict's block rests on: the read of Knight's callback listener.
         return [f["reproduce"]["chain_seq"]]
@@ -1178,7 +1248,10 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
 
 def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified web finding, between its heading and the tester's notes: where ZAP saw it, its
-    weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES)."""
+    weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES). An access
+    finding prints through access_section4."""
+    if findings.is_access(f):
+        return access_section4(chain, f, life, renderer)
     lines: list[Line] = []
     loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
     rep, ver = f["reproduce"], f["verification"]
@@ -1316,6 +1389,43 @@ def _callback_lines(chain: _Chain, f: dict[str, Any], sources: list[int], render
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
                        _v(ver["time"], "time"), f", judged on the read of the listener at audit chain entry {read}: ", _v(ver["reason"], "text"), "."))
     lines.append(_text(CALLBACK_LIMIT))
+    return lines
+
+
+# What every access finding says of its proof, in both tiers: what the swap call's rounds show and what
+# they do not.
+SWAP_LIMIT = ("The two-account read signs in as both test accounts and reads one object three times as the owner, as the other "
+              "account and with no session, all in one call; it reads only, and shows what those two lab accounts could read, "
+              "not what every account can.")
+
+
+def access_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified access finding: where the swap call read, the two accounts in the
+    full tier alone, the weakness, the sources, the swap call whose own record the verdict was judged on, the verdict,
+    and what the read shows. No line names a marker, a body, a session or a user name."""
+    loc, std, by = f["location"], f["standards"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    sources = [s["chain_seq"] for s in f["sources"]]
+    seen = chain.claim("finding", sources, [s.get("evidence_sha256") for s in f["sources"]])
+    source = rep["swap"]["source_entry"]
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url"), "."),
+        _fact(seen, "Accounts: account ", _v(std["account"], "param"), " read what account ", _v(std["owner_account"], "param"), " owns.", full_only=True),
+        _fact(seen, f"Weakness: CWE-{std['cwe']}; OWASP Top 10 2021: {', '.join(std['owasp_top10_2021'])}; "
+                    f"OWASP API Security Top 10 2023: {', '.join(std['owasp_api_2023'])}."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
+              ", profile ", _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    if renderer not in BEFORE_THE_BASIS:
+        lines += _isolation(chain, sources)
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], source], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the swap call's own record at audit chain entry {source}, with no request sent again: ",
+                       _v(ver["reason"], "text"), "."))
+    lines.append(_text(SWAP_LIMIT))
     return lines
 
 
@@ -2450,7 +2560,7 @@ BY_DESIGN_6_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN_6, sort_keys=True, sepa
 
 def by_design(renderer: str) -> tuple[tuple[tuple[str, str], ...], str]:
     """The by-design table `renderer` prints and its SHA-256: BY_DESIGN_3 for the renderers of BEFORE_THE_BASIS,
-    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6 and /7), so lint compares a report
+    BY_DESIGN for knight.report/5, and BY_DESIGN_6 for any other (knight.report/6, /7 and /8), so lint compares a report
     naming a renderer this version does not hold with the newest."""
     if renderer in BEFORE_THE_BASIS:
         return BY_DESIGN_3, BY_DESIGN_3_SHA256
@@ -2523,7 +2633,14 @@ def _covers(entry: str, target: str) -> bool:
 
 
 def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
-    """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES)."""
+    """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES).
+    The two-account read's candidate names the two accounts in place of a ZAP risk, in the full tier alone."""
+    if findings.is_access(f):
+        std = f["standards"]
+        return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
+                      _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", account ", _v(std["account"], "name"),
+                      " reading what account ", _v(std["owner_account"], "name"), f" owns, {_plural(len(f['sources']), 'source', 'sources')}.",
+                      full_only=True)]
     said: list[Part] = ["Candidate ", _v(f["id"], "id"), ": ", _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", ZAP risk ",
                         _v(f["severity"]["risk"], "name"), f", {_plural(len(f['sources']), 'source', 'sources')}"]
     if f.get("evidence_excerpt"):
@@ -2596,20 +2713,25 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
         elif rejected is not None:
             said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
             seqs.append(rejected["seq"])
+        elif f["status"] == "fixed" and ver:
+            # A verified finding a retest showed fixed: the retest's entry and its reason, never a candidate's.
+            said = ["Fixed:", *head, "shown fixed by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}: ",
+                    _v(ver["reason"], "text"), "."]
+            seqs.append(ver["chain_seq"])
         else:
             said, more = _why_candidate(chain, f, named, table, renderer)
             said = ["Not verified:", *head, *said]
             seqs += more
             used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
-        if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced":
+        if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced" and not findings.is_access(f):
             lines.append(_text(REPLAY_APART))
         if renderer not in BEFORE_THE_BASIS:
             # As section 4 does, the basis the calls that reported it recorded, and that a stand-in's is test evidence only;
             # a drop by replays adds the replay entries it rests on, as a verdict does there.
             calls = [s["chain_seq"] for s in f["sources"]]
             if f["status"] == "dropped" and ver:
-                calls += [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+                calls += web_replay_seqs(f, renderer) if findings.is_access(f) else [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
             lines += _isolation(chain, calls)
     return lines, (table if used else None)
 
@@ -3321,6 +3443,9 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         # Every replay call that names the finding, as a verifier stopped between calls leaves them; knight.report/1 cites the last.
         calls = [last["seq"]] if renderer == CITES_ONE_REPLAY else [e["seq"] for e in replays]
         return [f"replayed at audit chain entry {last['seq']}, and no verdict was recorded as of audit chain entry {chain.head['seq']}."], calls
+    if findings.is_access(f):
+        # The two-account read's candidate is never replayed: knight verify judges it on its swap call's own record.
+        return [f"not yet judged by knight verify on its swap call's own record as of audit chain entry {chain.head['seq']}."], []
     try:
         why = verify_web.replayable(f)
     except VerifyError as exc:
@@ -3396,6 +3521,7 @@ def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: lis
     if renderer not in NO_AI:
         lines += _ai_not_judged(chain, calls)
     lines += _no_whole_list(chain, calls)
+    lines += _map_cut(chain, calls)
     lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
     for egroup in _by_place(lost).values():
         lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
@@ -3736,6 +3862,26 @@ def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
                            _v(group[0][1].get("target"), "host"), f", {_plural(len(group), 'definitions run', 'definitions runs')}: "
                            f"{NO_WHOLE_LIST[key]}, so Knight never takes {them} to show the server's tools stable."))
     return lines
+
+
+def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
+    """Section 7's line for each done API map call whose record says the cap cut its script list (`api_map`, which
+    run.api_map_slots notes), one per place and pair of counts: how many script paths the crawl records named, from the
+    record's `found`, and how many the mapper was handed, the length of the list in the record's call. A map of the
+    first paths then never reads as a map of the origin. A record with no such note, or one not of that shape, gets no
+    line."""
+    groups: dict[tuple[str, ...], list[Ran]] = {}
+    for c in calls:
+        d, body = c[1], c[2]
+        note, call = body.get("api_map"), body.get("call")
+        listed = call.get("api_map_scripts") if isinstance(call, dict) else None
+        if isinstance(note, dict) and note.get("cut") is True and type(note.get("found")) is int and isinstance(listed, list):
+            key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), str(note["found"]), str(len(listed)))
+            groups.setdefault(key, []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not mapped whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: the crawl records named {key[4]} script paths and the mapper was handed the "
+                  f"first {key[5]}, so an endpoint only a later script names is not in the map.")
+            for key, group in groups.items()]
 
 
 def _by_place(entries: list[dict[str, Any]], profile: bool = True) -> dict[tuple[str, ...], list[dict[str, Any]]]:
@@ -4513,6 +4659,8 @@ def sanitize(model: Model, engagement: str) -> Model:
     handles = _Handles(engagement)
     built = _token_table(model, handles)
     scrub = _scrubber(model, handles, built)
+    # From knight.report/8 on a home folder's shape in Knight's own words prints as fixed words.
+    homeless = _home_words if model.renderer not in NO_PLACES else (lambda text: text)
     titles = {title: (how, value) for title, how, value in model.titles}
     public = {p.text: handles.of("path", p.text) for p in model.hidden if p.kind == PUBLIC_HASH_KIND and p.text}
 
@@ -4576,7 +4724,8 @@ def sanitize(model: Model, engagement: str) -> Model:
             # parameter named like one of its words (reason, report, full, left) would otherwise match inside the span
             # and fail lint, as it did for VERSION_WITHHELD before its fix. The full tier prints the reason whole.
             return REASON_WITHHELD
-        return Value(_shapes(scrub(part.text), handles.host), part.kind)
+        said = _shapes(scrub(part.text), handles.host)
+        return Value(homeless(said) if part.kind == "text" else said, part.kind)
 
     def cleaned(parts: tuple[Part, ...]) -> tuple[Part, ...]:
         # An MCP tool's name is the server's text, and an odd name's hash an unkeyed stand-in for it: each is shown by
@@ -4807,7 +4956,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
 
 
 # The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
-RENDERERS = (*NO_OPEN_STARTS, RENDERER)
+RENDERERS = (*NO_PLACES, RENDERER)
 PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
 CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
 INDEX_HEADING = "## " + markdown_text("Evidence index")
@@ -5095,6 +5244,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
     body_end = index_at if index_at is not None else len(lines)
     problems += _claims(engagement, lines, marks, first, body_end, index_at, by_seq, seq, scope_sha)
+    problems += _rule_11(model, engagement, renderer, tier, lines, marks)
 
     # Rule 9: each finding from CI's stand-in the report rendered again holds, in section 4 or section 6, keeps the line
     # saying it is test evidence only. Rule 3 names the first line that differs; this names what is missing, whatever else moved.
@@ -5417,6 +5567,68 @@ def _holds_marker(line: str) -> bool:
     escapes read and its code spans opened (`_split`), so a marker in a code span or behind Knight's escapes is found
     as one in plain prose is. Lint's rule 10 and the renderer (`_inline`) read a line by this one rule."""
     return CANARY_MARKER.search(NOT_IN_A_MARKER.sub("", line)) is not None and CANARY_MARKER.search(_split(line)[1]) is not None
+
+
+# A home folder's shape on any machine: /home/<name>/, /Users/<name>/ or C:\Users\<name>\, in any case and with any
+# number of slashes, after a letter too. From knight.report/8 on the sanitized tier writes it in
+# Knight's own words as fixed words, ~ and the slash (`_home_words`), since a lint on another machine cannot know the
+# operator's own places and a chain may quote another machine's home or a target's; rule 11 searches the tester's
+# prose in the sanitized tier for it, which the tester can change. A target's value is never searched.
+HOME_SHAPE = re.compile(r"(?<![0-9._-])(?:/+(?:home|users)/+|[a-z]:\\+users\\+)[^/\\\s`'\"]+[/\\]", re.IGNORECASE)
+
+
+def _home_words(text: str) -> str:
+    """`text` with each home folder's shape (HOME_SHAPE) written as ~ and the slash that ended it."""
+    return HOME_SHAPE.sub(lambda m: paths.HOME_FOLDER_WORDS + m.group(0)[-1], text)
+
+
+def _knights_words(sections: tuple[Section, ...], places: list[tuple[str, str]]) -> tuple[Section, ...]:
+    """`sections` with each value of kind `text` or REASON, Knight's own words, passed through paths.unplaced: from
+    knight.report/8 on a place on this machine prints as fixed words in both tiers. A target's value is
+    never touched, so a target's own path keeps its text and its handle."""
+
+    def part(p: Part) -> Part:
+        return Value(paths.unplaced(p.text, places), p.kind) if isinstance(p, Value) and p.kind in ("text", REASON) else p
+
+    return tuple(dataclasses.replace(s, lines=tuple(dataclasses.replace(line, parts=tuple(part(p) for p in line.parts)) for line in s.lines))
+                 for s in sections)
+
+
+def _rule_11(model: Model | None, engagement: str, renderer: str, tier: str, lines: list[str], marks: list[int]) -> list[str]:
+    """Rule 11 for lint: none before knight.report/8 (NO_PLACES) or when the report could not be rendered again;
+    otherwise _placed over the tier as rendered again, the sanitized one sanitized again here."""
+    if model is None or renderer in NO_PLACES:
+        return []
+    return _placed(sanitize(model, engagement) if tier == "sanitized" else model, lines, marks, tier == "sanitized")
+
+
+def _placed(model: Model, lines: list[str], marks: list[int], sanitized: bool) -> list[str]:
+    """Rule 11, from knight.report/8 on: Knight's own words, the values of kind
+    `text` and REASON in `model` as rendered again, and the tester's prose hold no place on the machine that lints the
+    report, its Knight home, repository or user's home folder (paths.machine_places), and in the sanitized tier the
+    tester's prose holds no home folder's shape (HOME_SHAPE), which that tier writes as fixed words in Knight's own.
+    A target's value is never searched, and nothing the chain holds can refuse the sanitized tier for a shape, so
+    neither a target nor a call's text can keep a report from linting. One problem for each line, naming the line and
+    whether a place or a shape was found, never the path."""
+    places = paths.machine_places()
+
+    def found(text: str, prose: bool) -> str | None:
+        if paths.unplaced(text, places) != text:
+            return "the report holds a path of this machine"
+        return "the sanitized tier holds a path in a home folder" if sanitized and prose and HOME_SHAPE.search(text) else None
+
+    words = {p.text: said for sec in model.sections for line in sec.lines for p in line.parts
+             if isinstance(p, Value) and p.kind in ("text", REASON) and p.text and (said := found(p.text, False))}
+    out = []
+    for i, line in enumerate(lines):
+        forms = (line, _split(line)[1])
+        if marks[i] == PROSE:
+            said = next((s for f in forms if (s := found(f, True))), None)
+        else:
+            said = next((s for text, s in words.items() if any(text in f for f in forms)), None)
+        if said:
+            out.append(f"line {i + 1}: {said}")
+    return out
 
 
 def _marked(lines: list[str]) -> list[str]:
@@ -6125,6 +6337,28 @@ def _plain(line: str) -> str:
     return _split(CLAIM_MARK.sub("", line))[1]
 
 
+def _signed_lists(found: list[dict[str, Any]], entries: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
+    """The findings `sign` signs, read at the pair's head: the verified ones (as findings, by id), and the ids of the
+    dropped ones, the candidates and the fixed ones. A verified or fixed finding the tester rejected is dropped. A verified
+    finding a retest showed fixed is in a list of its own, so no weakness that was verified is left out of
+    every signed list."""
+    verified = sorted((f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)), key=lambda f: str(f["id"]))
+    dropped = sorted(str(f["id"]) for f in found if f["status"] == "dropped" or (f["status"] in ("verified", "fixed") and _rejected(f["id"], entries)))
+    candidates = sorted(str(f["id"]) for f in found if f["status"] == "candidate")
+    fixed = sorted(str(f["id"]) for f in found if f["status"] == "fixed" and not _rejected(f["id"], entries))
+    return verified, dropped, candidates, fixed
+
+
+def _show_ids(show: Callable[[str], None], dropped: list[str], candidates: list[str], fixed: list[str]) -> None:
+    """The printout's lines for the ids `sign` signs beside the verified findings: the dropped ones, the candidates, and
+    the fixed ones when the statement names a fixed list, which it does only when there is one, so the tester sees every
+    id it signs."""
+    show(f"dropped, {len(dropped)}: {', '.join(dropped) or 'none'}")
+    show(f"still candidates, {len(candidates)}: {', '.join(candidates) or 'none'}")
+    if fixed:
+        show(f"fixed, {len(fixed)}: {', '.join(fixed)}")
+
+
 def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Path, key: Path, pub: Path,
          passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
          show: Callable[[str], None] | None = None) -> tuple[dict[str, Any], list[Path]]:
@@ -6191,9 +6425,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         _head, entries = records.counted(engagement, seq)
     except (findings.FindingError, records.RecordError) as exc:
         raise ReportError(f"the findings at audit chain entry {seq} cannot be read: {exc}") from exc
-    verified = sorted((f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)), key=lambda f: str(f["id"]))
-    dropped = sorted(str(f["id"]) for f in found if f["status"] == "dropped" or (f["status"] == "verified" and _rejected(f["id"], entries)))
-    candidates = sorted(str(f["id"]) for f in found if f["status"] == "candidate")
+    verified, dropped, candidates, fixed = _signed_lists(found, entries)
     lines = raws["full"].decode("utf-8").split("\n")
     marks, first, body_end = _body(lines)
     if sorted(_section_ids(lines, marks, first, body_end, 4)) != [str(f["id"]) for f in verified]:
@@ -6214,6 +6446,8 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         "verified": [keyed_id(engagement, str(f["id"])) for f in verified],
         "dropped": [keyed_id(engagement, fid) for fid in dropped],
         "candidates": [keyed_id(engagement, fid) for fid in candidates],
+        # Only when a finding is fixed, so a statement with none is the one it was before the retest flow.
+        **({"fixed": [keyed_id(engagement, fid) for fid in fixed]} if fixed else {}),
         "not_tested_sha256": not_tested,
         "notes_sha256": loaded.sha256,
         "tester": {"name": tester["name"], "organization": tester["organization"]},
@@ -6226,8 +6460,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         show(f"verified, {len(verified)}:")
         for f in verified:
             show(f"  {f['id']}: {f['title']}")
-        show(f"dropped, {len(dropped)}: {', '.join(dropped) or 'none'}")
-        show(f"still candidates, {len(candidates)}: {', '.join(candidates) or 'none'}")
+        _show_ids(show, dropped, candidates, fixed)
         show("not tested and why:")
         for i in range(span[0] + 1, span[1]):
             if lines[i] and marks[i] != FENCE:

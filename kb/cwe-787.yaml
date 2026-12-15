@@ -1,0 +1,10 @@
+format: knight-kb/1
+id: kb-cwe-787
+cwe: 787
+title: Out-of-bounds write
+class: out_of_bounds_write
+sink_imports: [memcpy, memmove, strcpy, strncpy, strcat, strncat, sprintf, vsprintf, gets, read, fread]
+oracle_id: oracle-heap-write
+policy_id: policy-re-analyze
+harness_template_id: harness-stdin-blob
+build_recipe_id: recipe-c-make

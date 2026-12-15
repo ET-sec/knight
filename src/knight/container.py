@@ -234,7 +234,12 @@ STATE_FORMAT = '{"state":{{json .State}},"runtime":{{json .HostConfig.Runtime}}}
 # inside, so the parent's hierarchical oom_kill counts a kill Docker's own watcher can lose.
 HOLDER_FOLDER = "holder"                 # the holder image's build folder (images.ensure build name)
 HOLDER_ROLE = ("knight.role", "holder")  # marks a container a holder in a listing; reconcile and halt reach a leftover one by the call and engagement labels it also carries
-HOLDER_START_SECONDS = 15                # one docker run of the holder on the daemon (as guard.READY_SECONDS)
+# One docker run of the holder on the daemon, bounded as the guard's docker run, the same command on the same daemon, is:
+# by guard.START_SECONDS. The guard's wait is also cut to what is left of the call's budget and the holder's is not; a
+# call whose budget a slow holder spends is refused at its commit (commit.check). A daemon stalled past the bound still
+# refuses the call before its tool runs (at 15 seconds a 16 second stall under other lanes' builds
+# refused one).
+HOLDER_START_SECONDS = guard.START_SECONDS
 HOLDER_READ_SECONDS = 5                  # one `holder.sh read` by docker exec (as guard.COUNTS_SECONDS)
 # A docker exec or docker run of the holder that could not bring the command up is retried on exit 125 to 128: Docker
 # exits 125 for any daemon refusal (a name already in use among them), 126 or 127 when the command could not be invoked
@@ -567,7 +572,11 @@ def check_delivery(prof: profile.Profile, isolation: Isolation, credential: obje
         if stdin:
             raise RunError(f"{tool} takes its key on its standard input, and the call was handed none")
         return
-    if not isinstance(credential, brokers.Credential):
+    if isinstance(credential, tuple):
+        # A two-account read takes two keys, the owner's then the actor's, each its own frame (key_feed).
+        if len(credential) != 2 or not all(isinstance(one, brokers.Credential) for one in credential):
+            raise RunError("a call's keys on standard input are one broker.Credential or a pair of them")
+    elif not isinstance(credential, brokers.Credential):
         raise RunError(f"a call's key on standard input is a broker.Credential, not {type(credential).__name__}")
     if broker is not None:
         raise RunError("a call takes its key from a broker or on its tool's standard input, not both")
@@ -900,7 +909,7 @@ class Backend(Protocol):
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: brokers.Credential | None = None,
+        credential: brokers.Credential | tuple[brokers.Credential, ...] | None = None,
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
@@ -951,7 +960,8 @@ class Backend(Protocol):
         (run.check_input_members), go to a wrapped call's container as input frames after its control header, and the
         wrapper checks each against its pin again before the tool starts; a call that is not wrapped sends none.
         `credential`, a broker.Credential, is the key of a tool whose profile names `credential_delivery: stdin`, and
-        such a call needs one. The tool runs with `-i`, and key_feed writes the key's one frame on its standard input
+        such a call needs one; a two-account read hands a pair, the owner's and then the actor's, each its
+        own frame. The tool runs with `-i`, and key_feed writes each frame on its standard input
         once its `docker run` starts and closes it. check_delivery refuses a key with everything check_isolation
         refuses, and the key is zeroed on every path, a refused or stopped call's included. A call handed no key runs
         exactly as it did before.
@@ -1106,18 +1116,30 @@ def control_feed(header: bytes, inputs: bytes = b"") -> daemons.Feed:
     return feed
 
 
-def key_feed(credential: brokers.Credential) -> daemons.Feed:
-    """A stdin feed for daemons.bounded that writes the key's one frame (broker.write_frame) and zeroes the key.
+def keys_of(credential: object) -> tuple[brokers.Credential, ...]:
+    """The keys a call's `credential` holds, in the order they go out: one, or the pair a two-account read hands (the
+    owner's then the actor's); none for anything else, which check_delivery refuses."""
+    if isinstance(credential, brokers.Credential):
+        return (credential,)
+    if isinstance(credential, (tuple, list)):
+        return tuple(one for one in credential if isinstance(one, brokers.Credential))
+    return ()
 
-    It returns once the frame is written, and daemons' writer closes the pipe then, so the tool reads one frame and the
-    end of its input. The key is zeroed in the `finally`, after a write the tool's closed pipe refused too.
+
+def key_feed(credential: brokers.Credential | tuple[brokers.Credential, ...]) -> daemons.Feed:
+    """A stdin feed for daemons.bounded that writes each key's frame (broker.write_frame) in turn and zeroes every key.
+
+    It returns once the frames are written, and daemons' writer closes the pipe then, so the tool reads its frames and
+    the end of its input. Every key is zeroed in the `finally`, after a write the tool's closed pipe refused too.
     """
 
     def feed(pipe: IO[bytes], ended: threading.Event) -> None:
         try:
-            brokers.write_frame(pipe, credential.key)
+            for one in keys_of(credential):
+                brokers.write_frame(pipe, one.key)
         finally:
-            credential.zero()
+            for one in keys_of(credential):
+                one.zero()
 
     return feed
 
@@ -2003,7 +2025,7 @@ class Docker:
         broker: brokers.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: brokers.Credential | None = None,
+        credential: brokers.Credential | tuple[brokers.Credential, ...] | None = None,
         egress: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
@@ -2026,9 +2048,10 @@ class Docker:
             # egress.start zeroes the leaf's key once the proxy has it; a call refused or stopped before that, here.
             if isinstance(egress, proxies.Launch) and isinstance(egress.issued, proxies.Issued) and isinstance(egress.issued.leaf, proxies.Leaf):
                 egress.issued.leaf.zero()
-            # key_feed zeroes a tool's own key once it is written; a call refused or stopped before that zeroes it here.
-            if isinstance(credential, brokers.Credential):
-                credential.zero()
+            # key_feed zeroes a tool's own keys once they are written; a call refused or stopped before that zeroes them
+            # here, both of a pair as well.
+            for one in keys_of(credential):
+                one.zero()
 
     def _run(
         self,
@@ -2047,7 +2070,7 @@ class Docker:
         launch: brokers.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: brokers.Credential | None = None,
+        credential: brokers.Credential | tuple[brokers.Credential, ...] | None = None,
         proxy: proxies.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: str | None = None,

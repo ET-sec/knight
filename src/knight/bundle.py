@@ -537,6 +537,14 @@ def sign(got: Contents, *, key: Path, pub: Path,
 # What the export says on standard error once the folder is written (the bundle plan's pick 5).
 DISCLOSURE = ("the bundle in {out} holds the whole audit chain of engagement {engagement}: every target, address and refusal "
               "reason, and the full tier of the report; it is for the client alone")
+# What export says of the audit chain it carries (a bundle holds no run record): an entry keeps
+# the words it was written with, a newer Knight writes a place on the machine as fixed words, but never in a signed
+# entry, and every call's start names its Docker daemon's socket, which the halt dials and
+# which can sit in a home folder (paths.unplaced, audit.REASON_KEYS).
+CHAIN_PLACES = ("the audit chain in the bundle may hold paths of this machine, such as a home folder with its user name: in "
+                "reasons written before Knight wrote such places as fixed words, in signed entries, in each call's Docker "
+                "daemon socket, and in the evidence key's entry where Time Machine refused to leave a folder out of backups; "
+                "read it before the bundle leaves you")
 
 
 def _home_refusal(folder: Path, what: str) -> str | None:

@@ -1,0 +1,25 @@
+# The answer key for the two-account replay on the practice API: `knight lab up --api` with its two test
+# accounts, which the seeder signs up through apishop's own sign-up (lab/accounts/seeder.py with its argument apishop).
+# Version 1, every value tied by tests/test_lab.py to the one place it comes from: the host, port and scheme from
+# lab/answers/api.yaml and lab/apishop/server.py, the sign-in step from the server's login and session paths, the two
+# roles from the server's ACCOUNT_ROLES and the seeder's API_ROLES, and each object row from the server's OBJECTS.
+#
+# A swap call signs in as the owner and as the actor and reads one object as each and with no session. The note
+# answers any signed-in role, the planted broken object level authorization, so the actor reads what only the owner
+# should, and the swap must verify it. The order answers its owner alone, so the swap must drop it. The news answers
+# anyone with no session too: it is public, no access control finding, and the swap must drop it. Each body holds its
+# marker, a fixed word that is no secret.
+#
+# It is a regression key for this lab. apishop is a script with planted weaknesses; the key makes no claim about any
+# real API.
+version: 1
+host: apishop.lab.test
+port: 8080
+scheme: http
+signin: {kind: json, path: /api/login, username_field: name, password_field: password, session: {kind: bearer, name: token}, check_path: /api/session, port: 8080, scheme: http}
+owner: owner
+actor: other
+objects:
+  - {path: /api/notes/1, owner: owner, marker: knight-lab-note-of-owner, access: weak, verdict: verified}
+  - {path: /api/orders/1, owner: owner, marker: knight-lab-order-of-owner, access: checked, verdict: dropped}
+  - {path: /api/news/1, owner: null, marker: knight-lab-public-news, access: public, verdict: dropped}

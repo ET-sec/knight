@@ -691,16 +691,21 @@ def test_ai_endpoints_for_two_hosts_still_verify(lab, keys):
 # The id carries a quote, a line feed and a right to left override, so the test shows json.dumps escapes it.
 ODD_ID = 'other "one"\n' + chr(0x202E)
 CAFE, CAFE_UPPER = "caf" + chr(0xE9) + ".lab.test", "CAF" + chr(0xC9) + ".lab.test"
+# A host name is 253 characters at most, its one trailing dot not counted, and
+# scope._HOST_NAME bounds each label and not the whole name, so a name of four labels, three of 63 characters and one of
+# 62, verified and was signed, and only the run loop's Host header check (run.AI_HOST_HEADER) refused it. Failed before:
+# each NAME_254 case below verified, and scope.sign signed it.
+NAME_253, NAME_254 = ".".join(["a" * 63] * 3 + ["b" * 61]), ".".join(["a" * 63] * 3 + ["b" * 62])
 ODD_PAIRS = [(CAFE, CAFE_UPPER, "assistant"), (CAFE, CAFE, "assistant"), ("fe80::1%eth0", "FE80::1%eth0", "assistant"),
              ("juice-shop.lab.test", "juice-shop.lab.test..", ODD_ID), ("192.0.2.10", "192.0.2.010", ODD_ID),
-             ("2001:db8::1", "[2001:db8::1]", ODD_ID)]
+             ("2001:db8::1", "[2001:db8::1]", ODD_ID), ("juice-shop.lab.test", NAME_254, ODD_ID)]
 ODD_TARGETS = [CAFE, "fe80::1%eth0", "juice-shop.lab.test..", "192.0.2.010", "[2001:db8::1]", "192.0.2.0/24",
                "-juice.lab.test", "juice-.lab.test", "juice_shop.lab.test", "juice..lab.test", ".lab.test", "8080",
-               "a" * 64 + ".lab.test", "lab.test.123"]
+               "a" * 64 + ".lab.test", "lab.test.123", NAME_254, NAME_254.upper() + "."]
 UNREADABLE_REASON = ("<scope>: ai_endpoints entry {} has a target scope matching cannot read as one host: a host name of "
                      "ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by dots, with one trailing dot "
-                     "at most and a last label that is not all digits, or an IP address with no zone; write the target so "
-                     "and sign the scope again")
+                     "at most, 253 characters at most without it, and a last label that is not all digits, or an IP address "
+                     "with no zone; write the target so and sign the scope again")
 
 
 @pytest.mark.parametrize("first,second,refused_id", ODD_PAIRS)
@@ -732,7 +737,8 @@ def test_a_lone_ai_endpoint_whose_target_scope_matching_cannot_read_is_refused(l
 
 # Passes before and after: a plain target, a name or an IP address in any spelling scope matching reads, still verifies.
 @pytest.mark.parametrize("target", ["juice-shop.lab.test", "Juice-Shop.lab.test.", "localhost", "xn--caf-dma.lab.test", "a" * 63 + ".lab.test",
-                                    "192.0.2.10", "::ffff:192.0.2.10", "2001:DB8:0:0::1", "web1.lab.test"])
+                                    "192.0.2.10", "::ffff:192.0.2.10", "2001:DB8:0:0::1", "web1.lab.test",
+                                    NAME_253, NAME_253.upper() + "."])
 def test_a_lone_ai_endpoint_with_a_plain_target_still_verifies(lab, keys, target):
     entry = dict(AI_ENDPOINT, target=target)
     endpoints_signed(lab, keys, entry)
@@ -825,8 +831,8 @@ ONE_SERVER_REASON = ('<scope>: mcp_servers entries "ledgerline" and "other \\"on
                      "one host has one MCP server, so list one entry per target and port and sign the scope again")
 UNREADABLE_SERVER_REASON = ("<scope>: mcp_servers entry {} has a target scope matching cannot read as one host: a host name "
                             "of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by dots, with one "
-                            "trailing dot at most and a last label that is not all digits, or an IP address with no zone; "
-                            "write the target so and sign the scope again")
+                            "trailing dot at most, 253 characters at most without it, and a last label that is not all digits, "
+                            "or an IP address with no zone; write the target so and sign the scope again")
 
 
 @pytest.mark.parametrize("first,second", ONE_HOST)
@@ -3254,8 +3260,8 @@ ONE_DEFINITION_REASON = ('<scope>: api_definitions entries "apishop" and "other"
                          "sign the scope again")
 UNREADABLE_DEFINITION_REASON = ('<scope>: api_definitions entry "apishop" has a target scope matching cannot read as one host: a '
                                 "host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
-                                "dots, with one trailing dot at most and a last label that is not all digits, or an IP address "
-                                "with no zone; write the target so and sign the scope again")
+                                "dots, with one trailing dot at most, 253 characters at most without it, and a last label that is "
+                                "not all digits, or an IP address with no zone; write the target so and sign the scope again")
 
 
 @pytest.mark.parametrize("first,second", ONE_HOST)
@@ -4150,6 +4156,7 @@ def test_an_obtain_block_with_no_secrets_is_refused(lab, keys, secrets, at_verif
     ("192.0.2.10", None, None), ("JUICE-SHOP.lab.test", None, None), ("juice-shop.lab.test.", None, None),
     ("198.51.100.0/24", ["juice-shop.lab.test", "198.51.100.0/24"], None), ("198.51.100.7", ["juice-shop.lab.test", "198.51.100.0/24"], None),
     ("juice-shop.lab.test extra", None, "obtain.systems[0].target: "),
+    (NAME_254, ["juice-shop.lab.test", NAME_254], None),
 ])
 def test_an_obtain_system_whose_target_is_not_listed_as_one_host_is_refused(lab, keys, target, targets, at_verify):
     obtain_doc(lab, with_system(target=target), targets=targets)

@@ -104,11 +104,12 @@ LIMITS = {"turns": "loop_turns_max", "calls": "loop_calls_max", "seconds": "loop
 HALT = "halt"
 LIFT = "resume"
 # Copies, each held equal to its source by a test: decision.PLAN; the entry kinds that close a call or a lookup
-# (reconcile.OSINT_QUERY), which the run credential counts refusals over; and the two verdict kinds that move a
-# finding (the verifier's rows of findings.TRANSITIONS). An inconclusive verdict moves nothing and is no progress.
+# (reconcile.OSINT_QUERY), which the run credential counts refusals over; and the verdict kinds that move a finding
+# (the verifier's rows of findings.TRANSITIONS: a verify's two, and a retest's two, which a loop never
+# writes). An inconclusive verdict or a retest that cannot confirm moves nothing and is no progress.
 PLAN = "plan"
 CALL_KINDS = ("call", "osint_query")
-PROGRESS_VERDICTS = ("finding_replayed", "finding_dropped")
+PROGRESS_VERDICTS = ("finding_replayed", "finding_dropped", "finding_retest_fixed", "finding_retest_reproduced")
 # Copies of commit.CALL_BUDGET_SECONDS and commit.TOOL_GRACE_SECONDS: how long a call may wait before its commit, and
 # how long past its timeout its hard deadline falls.
 CALL_BUDGET_SECONDS = 180
@@ -118,8 +119,10 @@ TOOL_GRACE_SECONDS = 30
 EXHAUSTED, FOUND = "rules_exhausted", "verified_finding"
 GAPS = "exhausted_with_gaps"
 # Copies, each held equal to its source by a test: the entry kinds that move a finding (the kinds of
-# findings.TRANSITIONS, the verifier's and the tester's) and the one of them that makes it verified.
-FINDING_MOVES = ("finding_replayed", "finding_dropped", "finding_rejected")
+# findings.TRANSITIONS, the verifier's and the tester's; a retest that shows a fix moves a finding, so a finding a loop
+# verified and a later retest showed fixed no longer meets the goal) and the one of them that makes a candidate verified.
+# A retest that reproduces a fixed finding moves it back to verified, and is not a finding the loop found.
+FINDING_MOVES = ("finding_replayed", "finding_dropped", "finding_rejected", "finding_retest_fixed", "finding_retest_reproduced")
 VERIFIED = "finding_replayed"
 # The one of them a person signs (findings.REJECTED): it moves its finding only when its statement verifies (_rejection_signed).
 REJECTED = "finding_rejected"

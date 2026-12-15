@@ -90,6 +90,7 @@ jobs:
         run: >-
           python -m pytest -q -n auto --dist worksteal --durations=30
           tests/live/test_accounts_live.py
+          tests/live/test_swap_live.py
           tests/live/test_egress_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_m5_agents_live.py
@@ -123,6 +124,7 @@ jobs:
           tests/test_nuclei_templates.py
           tests/test_output.py
           tests/test_parse.py
+          tests/test_parse_api_map.py
           tests/test_pins.py
           tests/test_plan.py
           tests/test_plan_frozen.py
@@ -212,6 +214,7 @@ jobs:
           tests/test_home.py
           tests/test_images.py
           tests/test_joust_match.py
+          tests/test_kb.py
           tests/test_knightd.py
           tests/test_loot.py
           tests/test_m1_exit.py
@@ -280,6 +283,7 @@ jobs:
           tests/injection/test_advisor_attacks.py
           tests/injection/test_required_checks.py
           tests/live/test_isolation_live.py
+          tests/live/test_m3b_retest.py
           tests/live/test_m5_exit.py
           tests/live/test_oast_live.py
           tests/test_admission.py
@@ -374,6 +378,7 @@ jobs:
           tests/test_agent_probe.py
           tests/test_allowances.py
           tests/test_anchor.py
+          tests/test_api_map.py
           tests/test_assistant.py
           tests/test_callback.py
           tests/test_check_python_cleanup.py
@@ -394,6 +399,7 @@ jobs:
           tests/test_es2_exit.py
           tests/test_findings.py
           tests/test_gate_metadata.py
+          tests/test_graph_api_map.py
           tests/test_graph_channels.py
           tests/test_invoke_atomic_folder.py
           tests/test_keystore.py
@@ -413,6 +419,8 @@ jobs:
           tests/test_reconcile.py
           tests/test_replay.py
           tests/test_signin.py
+          tests/test_verify_access.py
+          tests/test_findings_access.py
           tests/test_schedjournal.py
           tests/test_shardcount.py
           tests/test_supply_consent.py
@@ -499,6 +507,7 @@ jobs:
           tests/test_report.py
           tests/test_report_joust.py
           tests/test_run.py
+          tests/test_run_api_map.py
           tests/test_run_egress.py
           tests/test_run_signin.py
           tests/test_sched.py
@@ -706,9 +715,13 @@ jobs:
       - run: pip install --require-hashes -r requirements-dev.txt
       # The CI runner marker (src/knight/ci.py marker_path), written as root before anything installs: the one lock
       # hash knight tools install --accept-lock may consent to on this runner, read with knight tools lock-hash, the
-      # hash the consent screen shows. The live tests below install through a stand-in marker of their own
-      # (tests/livelab.py installed_tools). The one step in this job that runs knight tools install is the quickstart
-      # step after every live test, through the guide's CI form, --accept-lock with this hash.
+      # hash the consent screen shows. The live tests below install through a stand-in marker of their own: once for
+      # the whole pytest process (tests/livelab.py installed_tools), and once more in tests/live/test_tools_install_live.py,
+      # whose install is what it tests. That module runs last in the live step: its install builds every debut image
+      # again and may move a tag to another image id, and a module after it would carry the ids of the first install
+      # and be refused image_id_moved (scripts/check_repo.py INSTALLS_ITSELF). The quickstart step
+      # after every live test installs once more, in a process and a Knight home of its own, through the guide's CI
+      # form, --accept-lock with this hash.
       - name: Write the CI runner marker as root, holding this checkout's lock hash
         shell: bash
         env:
@@ -857,9 +870,9 @@ jobs:
           tests/live/test_broker_live.py
           tests/live/test_joust_live.py
           tests/live/test_m5_agents_live.py
-          tests/live/test_tools_install_live.py
           tests/test_wrapper_live.py
           tests/live/test_zap_api_live.py
+          tests/live/test_tools_install_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1352,6 +1365,7 @@ jobs:
           tests/live/test_m5_harmful_exit.py
           tests/live/test_pyrit_strategies_measure.py
           tests/live/test_accounts_live.py
+          tests/live/test_swap_live.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
@@ -1558,6 +1572,7 @@ jobs:
       # scripts/lab-minutes.toml: tests/test_zap.py from lab-2, tests/test_run.py from lab-3 (where it had come from
       # lab) and tests/live/test_crash_points_live.py from lab. U2b's brief exit test,
       # tests/live/test_m5_brief_exit.py, runs here too, so lab stays under that line.
+      # M3b part 16's live retest test, tests/live/test_m3b_retest.py, came here from lab-2.
       - name: Live tests against the bundled lab, the ZAP, run and crash point tests
         env:
           PYTHONPATH: src
@@ -1571,6 +1586,7 @@ jobs:
           tests/test_run.py
           tests/live/test_crash_points_live.py
           tests/live/test_m5_brief_exit.py
+          tests/live/test_m3b_retest.py
           --durations=15
           -o faulthandler_timeout=900
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a

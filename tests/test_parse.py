@@ -595,6 +595,66 @@ def test_replay_v1_keeps_one_control_line_and_only_as_the_last():
             pytest.fail(why)
 
 
+def test_replay_burst_v1_reads_one_record_per_copy_and_no_control_line():
+    # Race mode: one race call sends from 2 to 10 copies of one request together, and the tool prints one
+    # line per copy. Each line is read as a replay_v1 send line is; no control line belongs to a burst.
+    assert (parse.REPLAY_BURST_MIN, parse.REPLAY_BURST_MAX) == (2, 10)
+    records = parse.parse("replay_burst_v1", replay_lines(*[{}] * 5))
+    assert [r["send"] for r in records] == [1, 2, 3, 4, 5] and all("control" not in r for r in records)
+    assert len(parse.parse("replay_burst_v1", replay_lines(*[{}] * 10))) == 10
+    refused = {
+        "one copy": replay_lines({}),
+        "eleven copies": replay_lines(*[{}] * 11),
+        "a control line": replay_lines({}, {}, {"control": True}),
+        "a copy out of order": replay_lines({}, {"send": 3}, {}),
+        "no line": b"",
+    }
+    for why, data in refused.items():
+        with pytest.raises(parse.ParseError):
+            parse.parse("replay_burst_v1", data)
+            pytest.fail(why)
+    # Its lines are counted before any is decoded, as replay_v1's are.
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_burst_v1", b"not json\n" * (parse.REPLAY_BURST_MAX + 1))
+    assert str(err.value) == f"race output holds more than {parse.REPLAY_BURST_MAX} lines"
+
+
+# Part 15's blocking run: two refusals of replay_burst_v1 that no test reached, each pinned in its own
+# words. Output one byte past MAX_INPUT is refused before a line of it is read, and a burst read while the criteria
+# table cannot be read is refused as a parse failure, as replay_v1's is, so the run loop fails the call and moves no
+# finding. Each failed with its raise deleted: the oversized output parsed as its two copies, and the broken table left
+# the burst's lines read with no criteria.
+
+
+def test_replay_burst_v1_refuses_output_past_the_input_cap_in_its_own_words():
+    good = replay_lines(*[{}] * 2)
+    assert len(parse.parse("replay_burst_v1", good)) == 2
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_burst_v1", good + b" " * (parse.MAX_INPUT + 1 - len(good)))
+    assert str(err.value) == f"race output is larger than {parse.MAX_INPUT} bytes"
+
+
+def test_replay_burst_v1_refuses_a_control_line_in_its_own_words():
+    # The blocking run's survivor at parse.py:776: with this raise deleted, the parser registry still refused the
+    # record for its undeclared control field, so the burst test above, which asks only for a ParseError, passed. The
+    # parser's own refusal is held here by its words.
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_burst_v1", replay_lines({}, {}, {"control": True}))
+    assert str(err.value) == "race output holds a control line, which no burst sends"
+
+
+def test_replay_burst_v1_is_refused_when_its_criteria_table_cannot_be_read(monkeypatch):
+    from knight.verify import VerifyError, web
+
+    def broken():
+        raise VerifyError("the table is gone")
+
+    monkeypatch.setattr(web, "table", broken)
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_burst_v1", replay_lines(*[{}] * 2))
+    assert str(err.value) == "race output cannot be read without its criteria table: the table is gone"
+
+
 def test_replay_v1_counts_its_lines_before_it_reads_any():
     # One line more than the sends and the control is refused by its count, before a line is decoded, so output that
     # holds too many lines costs no JSON read however its lines are written.

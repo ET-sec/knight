@@ -157,7 +157,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from knight import anchor, audit, authorize, credential, failure, osint, parse, run, records
+from knight import anchor, audit, authorize, credential, failure, findings, osint, parse, run, records
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -365,13 +365,15 @@ def execute_many(
     lane_stop: Callable[[str], str | None] | None = None,
     on_lane_stop: Callable[[str, str], None] | None = None,
     settle_by: datetime | None = None,
+    statuses: tuple[str, ...] = findings.CANDIDATE,
 ) -> Results:
     """Run the calls, in priority order unless `pick` is given, when the caller chooses which call each worker takes
     next; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
     target and reused for `Prover.after(scope)`; `recheck` should check it again (Prover.recheck).
-    `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader).
+    `reader` is the engagement's reader the command unlocked for the run's replay calls (run.replay_reader), and
+    `statuses` the finding statuses they may replay, which only knight verify --retest widens (run.execute).
     `call_ids`, when given, holds one id per call, in the calls' order: 32 lowercase hex digits each, no two the
     same, checked before the anchor is asked, else RunError. Each call's run.execute or osint.execute gets its
     id. `hold`, `on_take` and `on_result` are the caller's hooks (module docstring); a `hold` that blocks keeps its
@@ -535,6 +537,7 @@ def execute_many(
                     run_killed=cred.killed if cred is not None else None,
                     per_target=per_target,
                     reader=reader,
+                    statuses=statuses,
                     held=held,
                     **given,
                 )

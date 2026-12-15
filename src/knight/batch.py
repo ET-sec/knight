@@ -29,7 +29,8 @@ At run time the harness expands the batch for one call. The call must name
 the batch's plan and a rank the batch lists, and match that rank's item in
 every bound field. An item with no test account matches only a call that
 names none, so a batch signed before items bound the account still covers its
-calls that name none. An item's account that is not an id of the scope's id
+calls that name none, and an item binds the owner of a two-account read
+(`owner_account`) the same way. An item's account or owner that is not an id of the scope's id
 pattern (approval.ACCOUNT_ID) is refused before anything is signed, as
 approval.sign refuses it. The expansion is an ordinary per-call approval with
 the flag `signature_verified` set and a nonce of its own (the batch nonce and
@@ -62,8 +63,8 @@ from knight.scope import PasskeySigner, private_pair, public_pair
 
 FORMAT = "knight-batch-approval/2"
 # An item holds a bound field only when the call does; expand holds the call to the same absence.
-ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
-BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account")
+ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
+BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256", "account", "owner_account")
 
 
 class BatchError(Exception):
@@ -195,6 +196,7 @@ def summary(batch: dict[str, Any]) -> str:
     jobs = "; ".join(
         f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}"
         f"{' as account ' + str(i['account']) if 'account' in i else ''}"
+        f"{', reading what account ' + str(i['owner_account']) + ' owns' if 'owner_account' in i else ''}"
         for i in batch["items"]
     )
     return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"

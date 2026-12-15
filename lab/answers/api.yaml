@@ -26,6 +26,8 @@ operations:
   - {method: GET, path: /api/items/count, input: min, in: query, methods: read, weak: false}
   - {method: POST, path: /api/items, input: name, in: json, methods: write, weak: true}
   - {method: PATCH, path: /api/items/count, input: min, in: json, methods: write, weak: false}
+  - {method: POST, path: /api/coupons/redeem, input: code, in: json, methods: write, weak: true}
+  - {method: POST, path: /api/gift-cards/redeem, input: code, in: json, methods: write, weak: true}
   - {method: DELETE, path: /api/items, input: name, in: query, methods: destructive, weak: true}
   - {method: DELETE, path: /api/carts, input: id, in: query, methods: destructive, weak: false}
 graphql:
@@ -33,3 +35,13 @@ graphql:
   - {field: itemCount, input: min, methods: read, weak: false}
   - {field: addItem, input: name, methods: write, weak: true}
 redirect: {path: /api/go, location: http://offscope.lab.test/}
+# The single-use actions, the race profile's lab target (profiles/web/replay.race.yaml). `row` is the row
+# of catalog/verification.yaml's race part that judges a burst on the action, and `codes` the codes the shop makes for
+# it when it starts, each good for one use until the container starts again. A burst of copies of one redeem request
+# takes more than one use on the action that is not guarded, and exactly one on the guarded one. Each is also a weak
+# write operation above, so the API scan reports it; the race profile takes a finding from ZAP's active scan alone, so
+# that report is not what a race call resends today. No definition names a code, so a scan spends none.
+# tests/test_lab.py ties each row to the server's SINGLE_USE and to that race part.
+race:
+  - {row: coupon_redeem, method: POST, path: /api/coupons/redeem, input: code, codes: [spring-01, spring-02, spring-03, spring-04], guarded: false}
+  - {row: gift_card_redeem, method: POST, path: /api/gift-cards/redeem, input: code, codes: [gift-01, gift-02, gift-03, gift-04], guarded: true}

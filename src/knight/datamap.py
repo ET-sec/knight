@@ -811,7 +811,7 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='sandbox-canaries',
         cls='D',
-        where='temp: knight-canary- folders',
+        where='temp: knight-canary- folders, and the one that holds the self test\'s path socket in /tmp',
         holds='canary files and an application bundle the parser sandbox self test must not reach',
         cap='fixed fields',
         lifetime='removed when the self test ends',

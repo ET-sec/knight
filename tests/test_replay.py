@@ -30,7 +30,7 @@ from opabin import needs_opa
 import sealed
 import test_egress_proxy as egress_proxy
 from test_egress_proxy import serve, start  # noqa: F401 - fixtures
-from knight import approval, findings, parse, profile, records
+from knight import approval, audit, findings, parse, profile, records, scope
 from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
 import test_run as run_lab
@@ -1432,7 +1432,7 @@ def test_a_state_profile_passes_the_state_flag_and_no_other_profile_does():
     assert str(refused.value) == "a profile whose replay_methods is state passes --state in every argument template, and no other profile passes it"
 
 
-SPELLED = ("a replay profile passes --state, --sends, --ordinal, --controls, --control-path, --body-b64, --body-sha256 and --content-type "
+SPELLED = ("a replay profile passes --state, --burst, --limit, --sends, --ordinal, --controls, --control-path, --body-b64, --body-sha256 and --content-type "
            "whole and as words of their own, never abbreviated or joined to a value with =")
 STATE_ONLY = "a profile whose replay_methods is state passes --state in every argument template, and no other profile passes it"
 NO_SECOND = ("a profile whose replay_methods is state passes no argv_when_set, no --controls or --control-path and no {replay.control_path}, "
@@ -1490,3 +1490,475 @@ def test_a_finding_whose_path_holds_a_callback_tokens_shape_is_replayed_by_no_pr
         f"finding {f['id']} has a path that holds the shape of a callback token, so a replay of it could carry a scan's token "
         "to Knight's listener, and it is not replayed"])
     assert net.tools == [] and lanes.tools == []
+
+
+# --- Race mode -------------------------------------------------------------------
+# The race profile sends one recorded state-changing request as a burst of copies, all opened first and released
+# together by their last byte, so a single-use action on the target can be seen to take more than one. Each test below
+# failed before the burst was built.
+RACE_BODY = b'{"code": "lab-one-time"}'
+
+
+def race_args(port: int, copies: int = 5, *, burst: bool = True, state: bool = True, limit: int | None = 1) -> list[str]:
+    """The send profile's arguments for one POST with RACE_BODY, sending `copies` with --burst and --limit `limit` (None:
+    no --limit)."""
+    argv = body_args(port, "POST", RACE_BODY, path="/api/redeem")
+    argv[argv.index("--sends") + 1] = str(copies)
+    if not state:
+        argv.remove("--state")
+    argv = [*argv, "--burst"] if burst else argv
+    return argv if limit is None else [*argv, "--limit", str(limit)]
+
+
+# The tool takes the call's limit, so the argument hash an approval signs binds it.
+BURST_LIMIT = "a burst names --limit, the uses the action allows, from 1 to below its --sends copies, and no other run names --limit"
+
+
+class BurstTarget:
+    """A loopback server that keeps each whole request and answers it 200, and counts the connections it accepted, so
+    a test can see a refused burst opened none and a burst cut before its release left no request whole."""
+
+    def __init__(self) -> None:
+        self.requests: list[bytes] = []
+        self.accepted = 0
+        lock = threading.Lock()
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                with lock:
+                    outer.accepted += 1
+                raw = b""
+                while True:
+                    line = self.rfile.readline(65537)
+                    if line == b"":
+                        return  # closed before its head was whole: not a request
+                    raw += line
+                    if line in (b"\r\n", b"\n"):
+                        break
+                length = next((int(x.split(b":", 1)[1]) for x in raw.split(b"\r\n") if x.lower().startswith(b"content-length:")), 0)
+                if length:
+                    rest = self.rfile.read(length)
+                    if len(rest) < length:
+                        return  # the last byte never came: not a whole request
+                    raw += rest
+                with lock:
+                    outer.requests.append(raw)
+                try:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                except OSError:
+                    pass
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def burst_target():
+    t = BurstTarget()
+    yield t
+    t.close()
+
+
+def test_the_tools_burst_bounds_are_the_parsers():
+    r = replay_module()
+    assert (r.BURST_MIN, r.BURST_MAX) == (parse.REPLAY_BURST_MIN, parse.REPLAY_BURST_MAX) == (2, 10)
+    assert r.BURST_FLAG == profile.BURST_FLAG == "--burst"
+
+
+@pytest.mark.parametrize(("argv", "message"), [
+    (lambda p: [*args(p, "/a", "GET", sends=2), "--burst"], "--burst sends copies of a state-changing request, with --state, and of no other"),
+    (lambda p: race_args(p, state=False), "a state-changing method is sent with --state, which only the send profile passes, and --state with no other method"),
+    (lambda p: race_args(p, copies=1), "a burst is from 2 to 10 copies, as --sends gives it, with --ordinal 1 and no control"),
+    (lambda p: race_args(p, copies=11), "a burst is from 2 to 10 copies, as --sends gives it, with --ordinal 1 and no control"),
+    (lambda p: [*race_args(p), "--ordinal", "2"], "a burst is from 2 to 10 copies, as --sends gives it, with --ordinal 1 and no control"),
+    (lambda p: [*race_args(p), "--controls", "1", "--control-path", "/api/redeem"], "a burst is from 2 to 10 copies, as --sends gives it, with --ordinal 1 and no control"),
+    (lambda p: [*race_args(p), "--proxy", "http://127.0.0.1:9"], "a burst goes straight to the approved address over plain http, never through --proxy or over https"),
+    (lambda p: race_args(p, limit=None), BURST_LIMIT),
+    (lambda p: race_args(p, limit=0), BURST_LIMIT),
+    (lambda p: race_args(p, copies=5, limit=5), BURST_LIMIT),
+    (lambda p: [*race_args(p, burst=False, copies=1, limit=None), "--limit", "1"], BURST_LIMIT),
+])
+def test_a_burst_out_of_its_bounds_is_refused_before_any_connection(burst_target, argv, message):
+    proc = run(argv(burst_target.port))
+    assert proc.returncode == 2 and proc.stdout == b"", proc.stderr
+    assert proc.stderr.decode().splitlines()[-1].endswith(message)
+    assert burst_target.accepted == 0
+
+
+def test_a_burst_over_https_is_refused_before_any_connection(burst_target, tmp_path):
+    argv = race_args(burst_target.port)
+    argv[argv.index("--scheme") + 1] = "https"
+    trust = tmp_path / "trust.pem"
+    trust.write_text("")
+    proc = run([*argv, "--trust", str(trust)])
+    assert proc.returncode == 2 and proc.stderr.decode().splitlines()[-1].endswith(
+        "a burst goes straight to the approved address over plain http, never through --proxy or over https")
+    assert burst_target.accepted == 0
+
+
+def test_a_burst_sends_the_send_profiles_request_as_every_copy_and_prints_one_line_per_copy(burst_target):
+    proc = run(race_args(burst_target.port, copies=5))
+    assert proc.returncode == 0, proc.stderr
+    sent, sha256 = findings.request_bytes("POST", "/api/redeem", f"juice-shop.lab.test:{burst_target.port}", "application/json", RACE_BODY)
+    # Five whole requests, each the send profile's bytes exactly.
+    assert burst_target.requests == [sent] * 5
+    lines = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert [x["send"] for x in lines] == [1, 2, 3, 4, 5]
+    assert {x["request_sha256"] for x in lines} == {sha256} and {x["status"] for x in lines} == {200}
+    assert all("error" not in x and "control" not in x for x in lines)
+    # The lines are the race parser's input as they stand.
+    assert [r["send"] for r in parse.parse("replay_burst_v1", proc.stdout)] == [1, 2, 3, 4, 5]
+
+
+def test_a_burst_opens_every_connection_then_writes_all_but_the_last_byte_then_releases(burst_target, monkeypatch, capsys):
+    # The order of the tool's own socket calls, logged in the process: every connect, then every copy but its last
+    # byte, then every last byte, one loop each. A server cannot see this order, since its kernel accepts connections
+    # before its threads read them.
+    r = replay_module()
+    real = r.socket.create_connection
+    log: list[tuple[str, int]] = []
+
+    class Logged:
+        def __init__(self, sock, n):
+            self._sock, self._n = sock, n
+
+        def sendall(self, data):
+            log.append(("write", len(data)))
+            return self._sock.sendall(data)
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    def connect(address, timeout=None, *rest):
+        log.append(("connect", 0))
+        return Logged(real(address, timeout, *rest), len(log))
+
+    monkeypatch.setattr(r.socket, "create_connection", connect)
+    assert r.main(race_args(burst_target.port, copies=5)) == 0
+    size = len(findings.request_bytes("POST", "/api/redeem", f"juice-shop.lab.test:{burst_target.port}", "application/json", RACE_BODY)[0])
+    assert log == [("connect", 0)] * 5 + [("write", size - 1)] * 5 + [("write", 1)] * 5
+    assert len([json.loads(x) for x in capsys.readouterr().out.splitlines()]) == 5
+
+
+def test_a_burst_that_cannot_open_every_connection_sends_no_copy(burst_target, monkeypatch, capsys):
+    r = replay_module()
+    real = r.socket.create_connection
+    opened: list[int] = []
+
+    def third_fails(address, timeout=None, *rest):
+        opened.append(1)
+        if len(opened) == 3:
+            raise ConnectionRefusedError("refused for the test")
+        return real(address, timeout, *rest)
+
+    monkeypatch.setattr(r.socket, "create_connection", third_fails)
+    assert r.main(race_args(burst_target.port, copies=5)) == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    # Every copy is reported, none with a request hash: no byte of the request went out on any connection.
+    assert [x["send"] for x in lines] == [1, 2, 3, 4, 5]
+    assert all(x["request_sha256"] is None and x["status"] is None and "error" in x for x in lines)
+    time.sleep(0.2)
+    assert burst_target.requests == []
+
+
+def test_the_race_profile_is_exploit_class_with_data_change_and_bursts_from_two_to_ten():
+    prof = profile.load("web", "replay", catalog_profile="race")
+    data = prof.data
+    assert (data["id"], data["class"], prof.replay_methods, data["parser"], data["build"], data["seccomp"]) == (
+        "replay.race", "exploit", "state", "replay_burst_v1", "replay", "replay")
+    assert data["inputs"]["sends"] == {"type": "int", "min": 2, "max": 10, "default": 5}
+    assert data["inputs"]["limit"] == {"type": "int", "min": 1, "max": 9, "default": 1}
+    assert data["inputs"]["ordinal"] == {"type": "int", "min": 1, "max": 1, "default": 1}
+    assert "proxy" not in data and data["estimate"] == {"requests_at_most": "sends"}
+    for argv in data["argv_by_profile"].values():
+        assert argv.count("--burst") == 1 and argv.count("--state") == 1
+    # The send profile does not burst.
+    send = profile.load("web", "replay", catalog_profile="send").data
+    assert all("--burst" not in argv for argv in send["argv_by_profile"].values())
+    entry = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["replay"]
+    assert entry["profiles"]["race"] == "exploit" and entry["profile_never_auto"]["race"] == ["data_change"]
+    assert "race" in entry["single_port"]
+
+
+def _burst_on_send(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        argv.append("--burst")
+
+
+def _no_burst_flag(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        argv.remove("--burst")
+
+
+def _eleven(data: dict) -> None:
+    data["inputs"]["sends"]["max"] = 11
+
+
+def _one_copy(data: dict) -> None:
+    data["inputs"]["sends"]["min"] = 1
+
+
+def _no_limit(data: dict) -> None:
+    del data["inputs"]["limit"]
+    _no_limit_flag(data)
+
+
+def _no_limit_flag(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        at = argv.index("--limit")
+        del argv[at:at + 2]
+
+
+def _limit_literal(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        argv[argv.index("--limit") + 1] = "1"
+
+
+def _limit_on_send(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        argv += ["--limit", "1"]
+
+
+LIMIT_RULE = ("a profile that passes --burst passes --limit {inputs.limit} once in every argument template, and no other profile "
+              "passes --limit, so args_sha256 binds the limit an approval covers")
+
+
+def _limit_reaches_the_burst(data: dict) -> None:
+    data["inputs"]["limit"]["max"] = 10
+
+
+def _burst_twice(data: dict) -> None:
+    for argv in data["argv_by_profile"].values():
+        argv.append("--burst")
+
+
+BURST_RULE = ("a profile whose replay_methods is state and that passes --burst sends from 2 to 10 copies: its sends input is "
+              "a whole number from at least 2 to at most 10, its ordinal from 1 to 1, and its limit input a whole number from "
+              "1 to below its sends")
+
+
+@pytest.mark.parametrize(("name", "change", "message"), [
+    ("send", _burst_on_send, BURST_RULE),
+    ("race", _no_burst_flag, "a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input"),
+    ("race", _eleven, BURST_RULE),
+    ("race", _one_copy, BURST_RULE),
+    ("race", _no_limit, BURST_RULE),
+    ("race", _limit_reaches_the_burst, BURST_RULE),
+    ("race", _burst_twice, "a profile whose replay_methods is state passes --burst once in every argument template or in none, and no other profile passes it"),
+    ("request", _burst_on_send, "a profile whose replay_methods is state passes --burst once in every argument template or in none, and no other profile passes it"),
+    ("race", _no_limit_flag, LIMIT_RULE),
+    ("race", _limit_literal, LIMIT_RULE),
+    ("send", _limit_on_send, LIMIT_RULE),
+    ("request", _limit_on_send, LIMIT_RULE),
+])
+def test_only_a_state_profile_that_sends_two_to_ten_copies_passes_the_burst_flag(name, change, message):
+    data = copy.deepcopy(profile.load("web", "replay", catalog_profile=name).data)
+    profile.validate(copy.deepcopy(data), "web", "replay")
+    change(data)
+    with pytest.raises(profile.ProfileError) as refused:
+        profile.validate(data, "web", "replay")
+    assert str(refused.value) == message
+
+
+def race_call(finding: dict, pin: str, **inputs) -> dict:
+    return {**send_call(finding, pin), "profile": "race", "inputs": {**send_call(finding, pin)["inputs"], **inputs}}
+
+
+@needs_opa
+def test_a_race_call_builds_the_send_profiles_request_and_asks_for_its_burst(net_scope, home, tmp_path, monkeypatch):
+    net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    pin = member(home, RACE_BODY)
+    dry = loop.execute(race_call(f, pin), *net_scope, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    argv = dry.argv
+    assert argv[argv.index("--sends") + 1] == "5" and argv.count("--burst") == 1 and argv[argv.index("--ordinal") + 1] == "1"
+    # The request is the one a send call builds for the same finding and body, so the hash its copies print is that one.
+    send = loop.execute(send_call(f, pin), *net_scope, dry_run=True)
+    assert dry.call["replay_of"] == send.call["replay_of"] == {
+        "finding": f["id"], "tool": "zap", "profile": "active", "request_sha256": built(f, "application/json", RACE_BODY)}
+    assert dry.call["exec_sha256"] != send.call["exec_sha256"]
+    # Another burst size or limit is another call to sign.
+    other = loop.execute(race_call(f, pin, sends=3, limit=2), *net_scope, dry_run=True)
+    assert other.status == "dry_run" and other.call["args_sha256"] != dry.call["args_sha256"]
+    # The limit alone is in the argument hash too, so an approval of limit 1 does not cover
+    # limit 4. Failed before: the template passed no limit, and both calls had one argument hash.
+    four = loop.execute(race_call(f, pin, limit=4), *net_scope, dry_run=True)
+    assert four.status == "dry_run" and four.call["args_sha256"] != dry.call["args_sha256"]
+    assert argv[argv.index("--limit") + 1] == "1" and four.argv[four.argv.index("--limit") + 1] == "4"
+
+
+@needs_opa
+def test_a_race_call_above_the_scopes_rate_or_with_its_limit_at_its_burst_is_refused_before_the_gate(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    pin = member(home, RACE_BODY)
+    scope_doc, public = net_scope
+    slow = {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": 4}}
+    above = loop.execute(race_call(f, pin, sends=5), slow, public, dry_run=True)
+    assert (above.status, above.reasons) == ("refused", [
+        "this race call sends 5 copies at once, more than the 4 requests a second the signed scope allows to one target "
+        "(limits.requests_per_second_per_target); ask for 4 copies or fewer"])
+    assert loop.execute(race_call(f, pin, sends=4), slow, public, dry_run=True).status == "dry_run"
+    at_burst = loop.execute(race_call(f, pin, sends=3, limit=3), *net_scope, dry_run=True)
+    assert (at_burst.status, at_burst.reasons) == ("refused", [
+        "this race call allows 3 uses and sends 3 copies, so no count of successes could show a race; its limit must be below its copies"])
+    assert net.tools == [] and lanes.tools == []
+
+
+@needs_opa
+def test_a_race_is_refused_unsigned_and_runs_signed_on_knight_net_with_one_record_per_copy(net_scope, home, tmp_path, monkeypatch):
+    lanes, net = net_lab(monkeypatch, tmp_path)
+    f = active_findings("POST")["POST"]
+    call = race_call(f, member(home, RACE_BODY))
+    sha256 = built(f, "application/json", RACE_BODY)
+    net.answers["replay.race"] = lambda r: run_lab.replies(sha256, sends=5)
+    reader = loop.replay_reader([call], "lab-001")
+    unsigned = loop.execute(dict(call), *net_scope, allow_rootful=True, reader=reader)
+    assert (unsigned.status, unsigned.reasons) == ("refused", [NEEDS_OWN_SIGNATURE])
+    assert net.tools == []
+    signed = approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key")
+    done = loop.execute(dict(call), *net_scope, approval_doc=signed, allow_rootful=True, reader=reader)
+    assert done.status == "done", done.reasons
+    assert [t.profile_id for t in net.tools] == ["replay.race"] and lanes.tools == []
+    assert [r["send"] for r in done.responses] == [1, 2, 3, 4, 5]
+    started = [e for e in audit.read("lab-001") if e["kind"] == "call_started"][-1]["data"]["change"]
+    assert started["burst"] == 5 and started["profile"] == "race" and started["request_sha256"] == sha256
+    # The closing entry's outcome is the burst's, with the copies that went out and each
+    # copy's status, where it had described one copy. Failed before: it held sent, status and replied alone.
+    outcomes = [e["data"]["change_outcome"] for e in audit.read("lab-001") if e["kind"] == "call" and "change_outcome" in e["data"]]
+    statuses = [r["status"] for r in done.responses]
+    assert outcomes[-1] == {"sent": True, "status": statuses[0], "replied": True, "copies_sent": 5, "statuses": statuses} and len(statuses) == 5
+    # Fewer copies than the call asked for fail it, as a replay's miscount does.
+    net.answers["replay.race"] = lambda r: run_lab.replies(sha256, sends=4)
+    short = loop.execute(dict(call), *net_scope, approval_doc=approval.sign(loop.execute(dict(call), *net_scope, dry_run=True).call, "operator-1", tmp_path / "net.key"),
+                         allow_rootful=True, reader=reader)
+    assert short.status == "failed" and short.reasons == [
+        "the replay tool printed 4 replies and 0 control replies, and this call was built for 5 sends and 0 control sends; nothing from it is used"]
+    # Nothing from a miscounted burst is used, its count included: the outcome says Knight cannot tell (treat as changed).
+    outcomes = [e["data"]["change_outcome"] for e in audit.read("lab-001") if e["kind"] == "call" and "change_outcome" in e["data"]]
+    assert outcomes[-1] == {"sent": None, "status": None, "replied": False, "copies_sent": None, "statuses": None}
+
+
+# --- The lab's two single-use redeem actions, as the race tool and the race judge see them ------
+# The test below failed before the change: apishop had no redeem route, so every copy got 404, a status no race row names.
+
+def apishop_server():
+    """lab/apishop/server.py, loaded fresh (its used codes are the module's), and served on a loopback port."""
+    spec = importlib.util.spec_from_file_location("apishop_for_the_race", ROOT / "lab" / "apishop" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    before, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    server = ThreadingHTTPServer(("127.0.0.1", 0), mod.Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return mod, server
+
+
+@pytest.mark.parametrize(("row", "result", "took"), [("coupon_redeem", "reproduced", None), ("gift_card_redeem", "not_reproduced", 1)])
+def test_the_tools_burst_on_the_labs_redeem_actions_is_a_race_on_the_weak_one_and_dropped_on_the_guarded_one(row, result, took):
+    # The real tool, the real fixture over loopback, the real parser and the real judge: a burst of five copies of one
+    # redeem request with limit 1. The weak action lets more than one copy take the code's use; the guarded one lets one.
+    key = {r["row"]: r for r in yaml.safe_load((ROOT / "lab" / "answers" / "api.yaml").read_text())["race"]}[row]
+    mod, server = apishop_server()
+    try:
+        port = server.server_address[1]
+        host, body = f"{mod.HOST}:{port}", json.dumps({key["input"]: key["codes"][0]}).encode()
+        argv = body_args(port, key["method"], body, path=key["path"], host=host, target=mod.HOST)
+        argv[argv.index("--sends") + 1] = "5"
+        proc = run([*argv, "--burst", "--limit", "1"])
+        assert proc.returncode == 0, proc.stderr
+        _, sha256 = findings.request_bytes(key["method"], key["path"], host, "application/json", body)
+        finding = {"location": {"scheme": "http", "method": key["method"], "path": key["path"]}}
+        records = parse.parse("replay_burst_v1", proc.stdout)
+        verdict = web.judge_race(finding, records, copies=5, limit=1, request_sha256=sha256)
+        assert verdict.result == result, verdict.reason
+        assert (verdict.successes == took) if took else (verdict.successes >= 2), verdict.reason
+        # The code is spent: the same burst again finds no use to take, which the judge leaves a candidate.
+        again = web.judge_race(finding, parse.parse("replay_burst_v1", run([*argv, "--burst", "--limit", "1"]).stdout), copies=5, limit=1, request_sha256=sha256)
+        assert (again.result, again.successes) == ("inconclusive", 0), again.reason
+        # A burst naming a code the shop did not make is not judged either way: 200 without the row's marker.
+        other = json.dumps({key["input"]: "no-such-code"}).encode()
+        argv = body_args(port, key["method"], other, path=key["path"], host=host, target=mod.HOST)
+        argv[argv.index("--sends") + 1] = "5"
+        _, other_sha256 = findings.request_bytes(key["method"], key["path"], host, "application/json", other)
+        unknown = web.judge_race(finding, parse.parse("replay_burst_v1", run([*argv, "--burst", "--limit", "1"]).stdout), copies=5, limit=1, request_sha256=other_sha256)
+        assert unknown.result == "inconclusive" and "names neither as a success nor as a refusal" in unknown.reason
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# --- The live race test's own helpers, rehearsed against the fake daemons ----------------------
+# The live test (tests/test_m3b_state_change.py, tests 6 to 8) needs the lab and knight-net. This runs its helpers, the
+# hand built finding, the call, the scope with apishop as a target and the reading of the sealed replies, through the
+# run loop with knight-net's daemon faked, and hands that fake what the real fixture answered the real tool's burst
+# over loopback, so a slip in a helper is found without a lab. It failed before the helpers were written.
+
+@needs_opa
+@pytest.mark.parametrize(("row", "result"), [("coupon_redeem", "reproduced"), ("gift_card_redeem", "not_reproduced")])
+def test_the_live_race_tests_helpers_build_a_call_the_loop_runs_and_replies_the_judge_reads(row, result, home, tmp_path, monkeypatch):
+    import test_m3b_state_change as live
+
+    _lanes, net = net_lab(monkeypatch, tmp_path)
+    eng, key = "lab-001", live.REDEEMS[row]
+    # The fake daemons know Juice Shop's name alone; apishop gets an address on knight-net's as the lab gives it one.
+    net.names[live.API_HOST] = "172.18.0.9"
+    # The scope as the live test signs it, here by hand: knight-net, apishop beside Juice Shop, ten requests a second.
+    doc = yaml.safe_load(run_lab.EXAMPLE.read_text())
+    doc["scope"].update(web_daemon="knight-net", targets=[live.TARGET, live.API_HOST], limits={"requests_per_second_per_target": 10})
+    path, private, public = tmp_path / "race.yaml", tmp_path / "race.key", tmp_path / "race.pub"
+    path.write_text(yaml.safe_dump(doc))
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified = scope.verify(path, public)
+    found, pin = live.seed_redeem(eng, verified, key, key["codes"][0])
+    call = json.loads(live.race_call(tmp_path, eng, "race-1", found, pin).read_text())
+    dry = loop.execute(dict(call), verified, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    assert dry.call["replay_of"] == {"finding": found["id"], "tool": "zap", "profile": "active",
+                                     "request_sha256": built(found, "application/json", json.dumps({key["input"]: key["codes"][0]}).encode())}
+    assert dry.argv[dry.argv.index("--path") + 1] == key["path"] and dry.argv[dry.argv.index("--sends") + 1] == "5"
+    # What the real fixture answers the real tool's burst of that body, over loopback. The tool holds its Host header
+    # to the port it dials, so its lines carry the loopback request's hash; each line is restamped with the hash of
+    # the request this call signs, which differs in the Host header alone. The statuses and bodies are the fixture's.
+    mod, server = apishop_server()
+    try:
+        port = server.server_address[1]
+        argv = body_args(port, key["method"], json.dumps({key["input"]: key["codes"][0]}).encode(), path=key["path"],
+                         host=f"{mod.HOST}:{port}", target=mod.HOST)
+        argv[argv.index("--sends") + 1] = "5"
+        printed = run([*argv, "--burst", "--limit", "1"])
+        assert printed.returncode == 0, printed.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+    lines = [json.loads(line) for line in printed.stdout.decode().splitlines()]
+    assert len({line["request_sha256"] for line in lines}) == 1 and len(lines) == 5
+    stamped = b"".join(json.dumps({**line, "request_sha256": dry.call["replay_of"]["request_sha256"]}).encode() + b"\n" for line in lines)
+    net.answers["replay.race"] = lambda r: stamped
+    reader = loop.replay_reader([call], eng)
+    signed = approval.sign(dry.call, "operator-1", private)
+    done = loop.execute(dict(call), verified, public, approval_doc=signed, allow_rootful=True, reader=reader)
+    assert done.status == "done", done.reasons
+    replies = live.replies_of(eng, "race-1")
+    assert [r["send"] for r in replies] == [1, 2, 3, 4, 5]
+    (logged,) = live.changes(eng)
+    assert logged["change"]["burst"] == 5 and logged["outcome"]["copies_sent"] == 5 and logged["outcome"]["statuses"] == [r["status"] for r in replies]
+    verdict = web.judge_race(found, replies, copies=5, limit=1, request_sha256=logged["change"]["request_sha256"])
+    assert verdict.result == result, verdict.reason
+    # The words the live test waits for are the run loop's own.
+    slow = loop.execute(dict(call), {**verified, "limits": {"requests_per_second_per_target": 4}}, public, dry_run=True)
+    assert (slow.status, slow.reasons) == ("refused", [live.ABOVE_THE_RATE])
+    unsigned = loop.execute(dict(call, run_id="race-2"), verified, public, allow_rootful=True, reader=reader)
+    assert (unsigned.status, unsigned.reasons) == ("refused", [live.RACE_NEEDS_OWN_SIGNATURE])

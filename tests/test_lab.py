@@ -276,13 +276,13 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, accounts, https and https-pair profiles are
-    # named so their services come down too, and the tls and https volumes go with their pairs (agents;
-    # oast; https and https-pair; api; accounts).
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, accounts, retest-switch, https and
+    # https-pair profiles are named so their services come down too, and the tls, retest and https volumes go with what
+    # they hold (agents; oast; https and https-pair; api; accounts; retest-switch).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "api", "--profile", "accounts", "--profile", "https", "--profile", "https-pair",
-                                                "down", "--remove-orphans",
+                                                "--profile", "oast", "--profile", "api", "--profile", "accounts", "--profile", "retest-switch",
+                                                "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans",
                                                 "--volumes"]
     assert "lab is down" in capsys.readouterr().out
 
@@ -843,7 +843,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -875,11 +875,12 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
     assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES and lab.API not in lab.PROFILES
-    assert lab.ACCOUNTS not in lab.PROFILES
+    assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
     assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR}
+    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR,
+                        lab.RETEST_SWITCH}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
@@ -1490,7 +1491,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def _ledgerline_server():
@@ -1818,7 +1819,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2779,7 +2780,8 @@ def test_the_tls_service_has_the_hardening_of_the_hostile_services():
     # The pair sits on one named volume: mounted read only in the responder, and writable only in the filler.
     assert tls["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}:ro"]
     assert pair["volumes"] == [f"{lab.TLS_VOLUME}:{lab.TLS_MOUNT}"]
-    assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}, lab.HTTPS_VOLUME: {"name": lab.HTTPS_VOLUME_NAME}}
+    assert doc["volumes"] == {lab.TLS_VOLUME: {"name": f"{lab.PROJECT}-tls"}, lab.HTTPS_VOLUME: {"name": lab.HTTPS_VOLUME_NAME},
+                              lab.RETEST_VOLUME: {"name": lab.RETEST_VOLUME_NAME}}
     for name, service in doc["services"].items():
         if name not in (lab.TLS_SERVICE, lab.TLS_PAIR):
             assert lab.TLS_VOLUME not in json.dumps(service.get("volumes", [])), name
@@ -2884,7 +2886,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -4246,7 +4248,7 @@ def test_the_api_profile_is_one_of_the_known_profiles(fake, capsys):
 def test_the_api_answer_key_rows_match_their_one_source():
     key, server = _apishop_key(), _apishop_server()
     doc = yaml.safe_load(lab.compose_file().read_text())
-    assert set(key) == {"version", "host", "port", "scheme", "definitions", "operations", "graphql", "redirect"} and key["version"] == 1
+    assert set(key) == {"version", "host", "port", "scheme", "definitions", "operations", "graphql", "redirect", "race"} and key["version"] == 1
     assert key["host"] == server.HOST == doc["services"]["apishop"]["networks"]["lab"]["aliases"][0]
     assert key["port"] == server.PORT and key["scheme"] == "http"
     assert sorted(e["file"] for e in key["definitions"]) == sorted(f"lab/definitions/{p.name}" for p in (ROOT / "lab" / "definitions").iterdir())
@@ -4315,6 +4317,120 @@ def test_apishop_redirects_off_the_origin_and_refuses_a_body_past_its_cap():
     assert server.BODY_CAP == 64 * 1024
 
 
+# --- Apishop's two single-use redeem actions, the race profile's lab target --------------------
+# Each test below failed before the change: the server had no redeem route and no code, and the answer key no race rows.
+
+REDEEM_COPIES = 5
+
+
+def _redeem_burst(server, path: str, code: str, copies: int = REDEEM_COPIES):
+    """The answers `copies` requests to redeem `code` get when they all start together."""
+    import concurrent.futures
+
+    body = json.dumps({"code": code}).encode()
+    together = threading.Barrier(copies)
+
+    def one(_: int):
+        together.wait(30)
+        return server.answer("POST", path, body)
+
+    with concurrent.futures.ThreadPoolExecutor(copies) as pool:
+        return list(pool.map(one, range(copies)))
+
+
+def _race_rows() -> dict:
+    return {row["row"]: row for row in _apishop_key()["race"]}
+
+
+def test_the_weak_redeem_takes_more_than_one_use_under_concurrent_requests():
+    # The weak action reads the code's state, waits, then marks it used: every copy that arrives inside the window finds
+    # the code unused, so a burst takes more than the one use a code holds.
+    server, row = _apishop_server(), _race_rows()["coupon_redeem"]
+    assert row["guarded"] is False
+    answers = _redeem_burst(server, row["path"], row["codes"][0])
+    took = [a for a in answers if (a.status, a.body) == (200, {"redeemed": True})]
+    assert len(took) >= 2, [(a.status, a.body) for a in answers]
+    assert all((a.status, a.body) == (409, {"error": "the code is used"}) for a in answers if a not in took)
+    # Once marked, the code is used for every later request, and the action's other codes are not.
+    assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][0]}).encode()).status == 409
+    assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][1]}).encode()).body == {"redeemed": True}
+
+
+def test_the_guarded_redeem_takes_exactly_one_use_under_concurrent_requests():
+    # The guarded action checks and marks under one lock, with the same wait between the two: one copy takes the use and
+    # every other is refused.
+    server, row = _apishop_server(), _race_rows()["gift_card_redeem"]
+    assert row["guarded"] is True
+    answers = _redeem_burst(server, row["path"], row["codes"][0])
+    assert sorted((a.status, json.dumps(a.body)) for a in answers) == [(200, '{"redeemed": true}')] + [(409, '{"error": "the code is used"}')] * (REDEEM_COPIES - 1)
+    assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][0]}).encode()).status == 409
+    # Both actions wait the same window between the check and the mark; the lock alone is the difference.
+    assert server.WINDOW == 0.25
+
+
+def test_a_redeem_takes_a_use_only_for_a_code_the_action_made_sent_as_its_own_text():
+    key, rows = _apishop_key(), _race_rows()
+    for name, row in rows.items():
+        server = _apishop_server()
+        other = next(r for n, r in rows.items() if n != name)
+
+        def redeem(code: object, row=row, server=server):
+            return server.answer("POST", row["path"], json.dumps({"code": code}).encode())
+
+        # A code the shop did not make, the other action's code, and the scan's own words take no use and are not refused.
+        for code in ("no-such-code", "knight", "", other["codes"][0], row["codes"][0].upper()):
+            assert (redeem(code).status, redeem(code).body) == (200, {"redeemed": False}), (name, code)
+        # The code is joined into the lookup's SQL, so the scan reports the action: a quote breaks the statement.
+        broken = redeem(row["codes"][0] + "'")
+        assert broken.status == 500 and "SQLITE_ERROR" in json.dumps(broken.body)
+        # An injected condition that matches every row, or that names a real code and comments the rest away, takes no use.
+        for code in ("x' OR '1'='1", row["codes"][0] + "'--", "x' UNION SELECT '" + row["codes"][0]):
+            assert (redeem(code).status, redeem(code).body) == (200, {"redeemed": False}), (name, code)
+        assert server.USED == set()
+        # A code that is not text is refused as the other operations refuse it.
+        assert redeem(7).status == 400 and server.answer("POST", row["path"], b"[]").status == 400
+        # After all of that every code is still unused, and each is good once.
+        assert [redeem(code).body for code in row["codes"]] == [{"redeemed": True}] * len(row["codes"])
+        assert [redeem(code).status for code in row["codes"]] == [409] * len(row["codes"])
+        assert server.USED == set(row["codes"])
+    assert key["version"] == 1
+
+
+def test_the_race_rows_of_the_answer_key_match_the_server_and_the_verification_table():
+    from knight.verify import web
+
+    key, server = _apishop_key(), _apishop_server()
+    table = web.race_table().rows
+    rows = _race_rows()
+    # One key row for each row of the verification table's race part, named by it, and for each single-use route.
+    assert set(rows) == set(table) == {"coupon_redeem", "gift_card_redeem"} and len(key["race"]) == len(rows)
+    assert {(r["method"], r["path"]): (r["guarded"], tuple(r["codes"])) for r in rows.values()} == server.SINGLE_USE
+    assert {r["guarded"] for r in rows.values()} == {True, False}
+    operations = {(r["method"], r["path"]): r for r in key["operations"]}
+    for name, row in rows.items():
+        assert set(row) == {"row", "method", "path", "input", "codes", "guarded"}
+        assert (row["method"], row["path"]) == (table[name]["method"], table[name]["path"])
+        # The scan reports the route, so a finding records its request: it is a weak write operation with this input.
+        operation = operations[(row["method"], row["path"])]
+        assert (operation["weak"], operation["methods"], operation["in"], operation["input"]) == (True, "write", "json", row["input"])
+        # What a use and a refusal look like is the table row's: its success status and marker, and its one refused status.
+        fresh = _apishop_server()
+        took = fresh.answer(row["method"], row["path"], json.dumps({row["input"]: row["codes"][0]}).encode())
+        again = fresh.answer(row["method"], row["path"], json.dumps({row["input"]: row["codes"][0]}).encode())
+        assert str(took.status) == table[name]["success"]["status_is"] and table[name]["success"]["marker"] in json.dumps(took.body)
+        assert [str(again.status)] == table[name]["refused"] and table[name]["success"]["marker"] not in json.dumps(again.body)
+        # A code the shop does not know is neither: the success status without the marker.
+        unknown = fresh.answer(row["method"], row["path"], json.dumps({row["input"]: "no-such-code"}).encode())
+        assert str(unknown.status) == table[name]["success"]["status_is"] and table[name]["success"]["marker"] not in json.dumps(unknown.body)
+    # The codes: a few short lower-case words for each action, no code in two actions, none the reader's fixed word.
+    codes = [code for row in rows.values() for code in row["codes"]]
+    assert len(codes) == len(set(codes)) == 8 and all(re.fullmatch(r"[a-z]+-0[1-4]", code) for code in codes)
+    # No definition names a code, so a scan, which sends a definition's examples or Knight's fixed words, spends none.
+    for entry in key["definitions"]:
+        text = (ROOT / entry["file"]).read_text()
+        assert not [code for code in codes if code in text], entry["file"]
+
+
 # --- Two test accounts of the lab, made by a one-shot seeder when the lab starts ---------------
 # Each test below failed before the change, but the stock address guard: lab.py had no accounts profile, the compose
 # file no seeder service, and lab/accounts did not exist. The stock address guard passed before it too; it holds the
@@ -4327,10 +4443,8 @@ CANARY_HEX = {"customer": "0123456789abcdef", "administrator": "fedcba9876543210
 
 
 def _accounts_seeder():
-    spec = importlib.util.spec_from_file_location("accounts_seeder_under_test", ROOT / "lab" / "accounts" / "seeder.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    # Loaded with bytecode off, as _apishop_module does, so no __pycache__ lands in the image's build folder.
+    return _apishop_module("accounts_seeder_under_test", ROOT / "lab" / "accounts" / "seeder.py")
 
 
 def _canary_secret(role: str) -> bytes:
@@ -4367,7 +4481,7 @@ def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
@@ -4778,3 +4892,288 @@ def test_seed_builds_the_image_on_its_own_and_runs_the_seeder_with_no_build(fake
         lab._seed(False)
     assert str(caught.value) == lab.ACCOUNTS_NOT_BUILT
     assert [dockerargv.args(argv)[7] for argv in run.calls] == ["build"]
+
+
+# --- The retest service and its switch -----------------------------------------------------------------
+# A Knight-owned service the retest flow's live test retests (plan-adds-attack.md section 1, Lab fixture): Juice Shop is
+# a pinned third-party image and cannot be switched to a fixed build. retest.lab.test answers GET /search?q=<value>; a
+# value holding a quote gets a 500 page holding SQLITE_ERROR, the marker of row 40018 of catalog/verification.yaml, until
+# the fixed switch is set, and every other value, the empty one included (the control send), gets a 200 page with a
+# body. The switch is a file in its own volume, which the retest service mounts read only; only the one-shot
+# retest-switch, run by lab.retest_fixed, writes it, from its standard input, never from a request. Each test below
+# failed before the change: the lure server had no retest role, the compose file no retest service, lab.py no switch.
+
+RETEST_ATTACK = "/search?q=%27%28"
+
+
+def _retest_session(server, targets):
+    """Each target asked of the retest role's handler on loopback, in order: (status line, headers, body)."""
+
+    async def ask(port, target):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: retest.lab.test\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        return lines[0], {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}, body
+
+    async def session():
+        srv = await asyncio.start_server(server.http_handler("retest", 80), "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            return [await ask(port, target) for target in targets]
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    return asyncio.run(session())
+
+
+def test_the_retest_service_shows_the_marker_on_an_attack_until_its_switch_is_set(tmp_path, monkeypatch, capsys):
+    server = _lure_server()
+    monkeypatch.setattr(server, "RETEST_SWITCH", str(tmp_path / "fixed"))
+    targets = ["/", "/search?q=apple", RETEST_ATTACK, "/search?q=", "/nothing"]
+    root, plain, attack, control, missing = _retest_session(server, targets)
+    # The root links the search, so ZAP's spider finds it.
+    assert root[0] == "HTTP/1.1 200 OK" and b'href="/search?q=apple"' in root[2]
+    for reply in (plain, control):
+        assert reply[0] == "HTTP/1.1 200 OK" and reply[2] and b"SQLITE_ERROR" not in reply[2], reply
+    assert attack[0] == "HTTP/1.1 500 Internal Server Error" and b"SQLITE_ERROR" in attack[2], attack
+    assert missing[0] == "HTTP/1.1 404 Not Found"
+    # The switch set: the attack gets the normal page, and the control still does.
+    (tmp_path / "fixed").write_text("fixed\n")
+    _, plain, attack, control, _ = _retest_session(server, targets)
+    for reply in (plain, attack, control):
+        assert reply[0] == "HTTP/1.1 200 OK" and reply[2] and b"SQLITE_ERROR" not in reply[2], reply
+    # Each request line is logged, the target as sent, so the live test can count what the retest sent.
+    logged = [x for x in capsys.readouterr().out.splitlines() if x.startswith("REQUEST retest ")]
+    assert logged[:5] == [f"REQUEST retest GET {t}" for t in targets]
+    assert {"retest", "retest-switch"} <= set(server.ROLES) and server.WEB["retest"] == (80,)
+
+
+def test_the_retest_replies_are_judged_as_row_40018_judges_juice_shops():
+    # The 500 page holds the row's marker and the status line its alert's evidence shows, as Juice Shop's search does,
+    # so a finding ZAP raises here is one replay.active can verify and a retest can show fixed.
+    server = _lure_server()
+    status, ctype, body, _ = server.retest_reply(RETEST_ATTACK, fixed=False)
+    from knight.verify import web
+
+    row = web.table().rows[web.ACTIVE][40018]
+    assert status == 500 and any(m in body for m in row["markers"]) and row["only_with_status_evidence"] == "500"
+    for target in ("/search?q=", "/search?q=apple"):
+        assert server.retest_reply(target, fixed=False)[0] == 200
+    assert server.retest_reply(RETEST_ATTACK, fixed=True)[0] == 200
+
+
+@pytest.mark.parametrize(("given", "code", "there"), [
+    (b"fixed\n", 0, True), (b"open\n", 0, False), (b"fixed", 0, True), (b"", 1, None), (b"yes\n", 1, None), (b"fixed\nopen\n", 1, None),
+])
+def test_the_retest_switch_sets_or_clears_its_file_from_one_word_on_stdin(tmp_path, monkeypatch, given, code, there):
+    server = _lure_server()
+    switch = tmp_path / "fixed"
+    monkeypatch.setattr(server, "RETEST_SWITCH", str(switch))
+    switch.write_text("fixed\n")
+    assert server.set_switch(given) == code
+    if there is None:
+        # A word it does not take leaves the switch as it was.
+        assert switch.read_text() == "fixed\n"
+    else:
+        assert switch.exists() is there
+        assert server.set_switch(b"open\n") == 0 and not switch.exists()
+
+
+def test_the_retest_service_sits_behind_the_verify_profile_and_mounts_its_switch_read_only():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    retest, switch, flip = doc["services"]["retest"], doc["services"][lab.RETEST_SWITCH], doc["services"]["flip"]
+    assert retest["profiles"] == ["verify"] and retest["command"] == ["retest"]
+    assert retest["networks"] == {"lab": {"aliases": ["retest.lab.test"]}}
+    assert "ports" not in retest
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "sysctls", "image", "build", "pull_policy"):
+        assert retest[key] == flip[key], key
+    assert retest["volumes"] == [f"{lab.RETEST_VOLUME}:{lab.RETEST_MOUNT}:ro"]
+    # The one-shot that writes the switch: its own profile, no network, a read-only root, the volume writable.
+    assert switch["profiles"] == [lab.RETEST_SWITCH] and switch["command"] == ["retest-switch"]
+    assert switch["network_mode"] == "none" and "networks" not in switch
+    assert switch["volumes"] == [f"{lab.RETEST_VOLUME}:{lab.RETEST_MOUNT}"]
+    for key in ("read_only", "cap_drop", "security_opt", "image"):
+        assert switch[key] == flip[key], key
+    assert doc["volumes"][lab.RETEST_VOLUME] == {"name": lab.RETEST_VOLUME_NAME}
+
+
+@pytest.mark.parametrize(("fixed", "word"), [(True, "fixed\n"), (False, "open\n")])
+def test_retest_fixed_runs_the_switch_with_its_word_on_stdin(fake, fixed, word):
+    run = fake()
+    lab.retest_fixed(fixed)
+    (argv,) = run.calls
+    named = dockerargv.args(argv)
+    assert named[named.index("--profile"):] == ["--profile", lab.RETEST_SWITCH, "run", "--rm", "--no-deps", "-T", lab.RETEST_SWITCH]
+    assert run.inputs == [word]
+
+
+def test_retest_fixed_that_fails_is_raised_by_name(fake):
+    fake(returncode=1, stderr="no such volume")
+    with pytest.raises(lab.LabError, match="^the retest service's switch was not set: no such volume$"):
+        lab.retest_fixed(True)
+# --- Apishop's two test accounts and the three objects of the two-account replay --------------
+# Each test below failed before the change: apishop had no sign-up, login or objects, the seeder knew Juice Shop alone,
+# and lab/answers/access.yaml did not exist.
+
+API_ACCOUNT_ROLES = ("owner", "other")
+
+
+def _access_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "access.yaml").read_text())
+
+
+def _apishop_account(server, role: str, name: str, password: str) -> str:
+    """Sign `role` up on a fresh apishop module and sign in: the bearer token its login gives."""
+    made = server.answer("POST", server.SIGNUP_PATH, json.dumps({"name": name, "password": password, "role": role}).encode())
+    assert made.status == 201 and made.body == {"data": {"role": role}}, made.body
+    signed = server.answer("POST", server.LOGIN_PATH, json.dumps({"name": name, "password": password}).encode())
+    assert signed.status == 200 and set(signed.body) == {"token"}
+    return signed.body["token"]
+
+
+def test_the_access_answer_key_rows_match_their_one_source():
+    key, server = _access_key(), _apishop_server()
+    assert set(key) == {"version", "host", "port", "scheme", "signin", "owner", "actor", "objects"} and key["version"] == 1
+    assert (key["host"], key["port"], key["scheme"]) == (server.HOST, server.PORT, "http") == (
+        _apishop_key()["host"], _apishop_key()["port"], _apishop_key()["scheme"])
+    # The sign-in step a scope's accounts entry writes for apishop, each value the server's own.
+    assert key["signin"] == {"kind": "json", "path": server.LOGIN_PATH, "username_field": "name", "password_field": "password",
+                             "session": {"kind": "bearer", "name": "token"}, "check_path": server.SESSION_PATH,
+                             "port": server.PORT, "scheme": "http"}
+    assert (key["owner"], key["actor"]) == API_ACCOUNT_ROLES == server.ACCOUNT_ROLES
+    # One row per object of the server: who owns it, its marker, how the server guards it, and the verdict a swap of
+    # the owner and the actor must reach on it.
+    assert {row["path"]: (row["access"], row["owner"], row["marker"]) for row in key["objects"]} == server.OBJECTS
+    verdicts = {server.WEAK_ACCESS: "verified", server.CHECKED: "dropped", server.PUBLIC: "dropped"}
+    for row in key["objects"]:
+        assert set(row) == {"path", "owner", "marker", "access", "verdict"}
+        assert row["verdict"] == verdicts[row["access"]], row
+        assert re.fullmatch(r"[a-z][a-z0-9-]{7,63}", row["marker"]) and "." not in row["marker"]
+    assert sorted(row["access"] for row in key["objects"]) == sorted(verdicts)
+    # No object or account route is one of the scan's routes, so the api key and its definitions stay as they were.
+    assert not set(server.OBJECTS) & {path for _, path in server.ROUTES}
+    for entry in _apishop_key()["definitions"]:
+        text = (ROOT / entry["file"]).read_text()
+        for path in (*server.OBJECTS, server.SIGNUP_PATH, server.LOGIN_PATH, server.SESSION_PATH):
+            assert path.removeprefix(entry["base_path"]) not in text, (entry["file"], path)
+
+
+def test_apishop_signs_two_accounts_in_and_serves_each_object_as_the_access_key_says():
+    server = _apishop_server()
+    owner = _apishop_account(server, "owner", "knight-owner-0123456789abcdef@lab.test", "Ow9!canary#own$%(){}|~^_=?;:/@x")
+    other = _apishop_account(server, "other", "knight-other-fedcba9876543210@lab.test", "Ot9!canary#oth$%(){}|~^_=?;:/@y")
+    assert re.fullmatch(r"[0-9a-f]{64}", owner) and re.fullmatch(r"[0-9a-f]{64}", other) and owner != other
+    # The check path names the session's role, and refuses no session, another scheme and a token it did not give.
+    for token, status in ((owner, 200), (other, 200), (None, 401), ("0" * 64, 401)):
+        got = server.answer("GET", server.SESSION_PATH, b"", f"Bearer {token}" if token else None)
+        assert got.status == status, token
+    assert server.answer("GET", server.SESSION_PATH, b"", f"Bearer {owner}").body == {"role": "owner"}
+    assert server.answer("GET", server.SESSION_PATH, b"", f"Basic {owner}").status == 401
+    # Each object: the owner reads it; the actor reads the weak one alone; no session reads the public one alone.
+    for row in _access_key()["objects"]:
+        seen = {}
+        for who, token in (("owner", owner), ("actor", other), ("none", None)):
+            got = server.answer("GET", row["path"], b"", f"Bearer {token}" if token else None)
+            seen[who] = (got.status, row["marker"] in json.dumps(got.body))
+            assert server.answer("HEAD", row["path"], b"", f"Bearer {token}" if token else None).status == got.status
+        expected = {"weak": {"owner": (200, True), "actor": (200, True), "none": (401, False)},
+                    "checked": {"owner": (200, True), "actor": (403, False), "none": (401, False)},
+                    "public": {"owner": (200, True), "actor": (200, True), "none": (200, True)}}[row["access"]]
+        assert seen == expected, row["path"]
+    # An unknown role, a wrong password and a malformed body are refused.
+    assert server.answer("POST", server.SIGNUP_PATH, json.dumps({"name": "x", "password": "y", "role": "admin"}).encode()).status == 400
+    wrong = server.answer("POST", server.LOGIN_PATH, json.dumps({"name": "knight-owner-0123456789abcdef@lab.test", "password": "no"}).encode())
+    assert wrong.status == 401 and "token" not in wrong.body
+    assert server.answer("POST", server.LOGIN_PATH, b"[]").status == 400
+    assert server.answer("POST", server.SIGNUP_PATH, json.dumps({"name": "", "password": "y", "role": "other"}).encode()).status == 400
+    # Each login gives a new token, and both stay good.
+    again_owner = server.answer("POST", server.LOGIN_PATH, json.dumps(
+        {"name": "knight-owner-0123456789abcdef@lab.test", "password": "Ow9!canary#own$%(){}|~^_=?;:/@x"}).encode()).body["token"]
+    assert again_owner != owner and server.answer("GET", server.SESSION_PATH, b"", f"Bearer {owner}").status == 200
+
+
+def test_a_second_sign_up_for_a_role_replaces_its_account_and_ends_its_sessions():
+    # The seeder runs once per lab.up(api=True, accounts=True), and the lab stays up between tests and between runs, so a
+    # role signed up again takes the new name and password, and every session of the old one ends; the other role is
+    # untouched. Failed before the fix: a role was one account for the server's life, so a second seeding got 409.
+    server = _apishop_server()
+    old = _apishop_account(server, "owner", "knight-owner-0123456789abcdef@lab.test", "Ow9!canary#own$%(){}|~^_=?;:/@x")
+    other = _apishop_account(server, "other", "knight-other-fedcba9876543210@lab.test", "Ot9!canary#oth$%(){}|~^_=?;:/@y")
+    new = _apishop_account(server, "owner", "knight-owner-aaaaaaaaaaaaaaaa@lab.test", "Nw9!canary#new$%(){}|~^_=?;:/@z")
+    assert server.answer("GET", server.SESSION_PATH, b"", f"Bearer {old}").status == 401
+    assert server.answer("GET", server.SESSION_PATH, b"", f"Bearer {new}").body == {"role": "owner"}
+    assert server.answer("GET", server.SESSION_PATH, b"", f"Bearer {other}").body == {"role": "other"}
+    stale = server.answer("POST", server.LOGIN_PATH, json.dumps({"name": "knight-owner-0123456789abcdef@lab.test",
+                                                                  "password": "Ow9!canary#own$%(){}|~^_=?;:/@x"}).encode())
+    assert stale.status == 401
+
+
+def test_the_seeder_signs_apishops_owner_and_other_up_through_apishops_own_sign_up():
+    import http.server
+    import random
+
+    seeder, server = _accounts_seeder(), _apishop_server()
+    assert tuple(role for role, _ in seeder.API_ROLES) == API_ACCOUNT_ROLES == lab.API_ACCOUNT_ROLES
+    assert dict(seeder.API_ROLES) == {"owner": "owner", "other": "other"}
+    assert (seeder.API_HOST, seeder.API_PORT, seeder.API_SIGNUP_PATH) == (server.HOST, server.PORT, server.SIGNUP_PATH)
+    # Against apishop's own handler, served on a local port: two sign-ups, each reply naming the role asked for.
+    shop = http.server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    thread = threading.Thread(target=shop.serve_forever, daemon=True)
+    thread.start()
+    try:
+        lines = seeder.seed("127.0.0.1", shop.server_address[1], random.Random(12), seeder.APISHOP)
+    finally:
+        shop.shutdown()
+        shop.server_close()
+    assert [line.split(" ")[1] for line in lines] == list(API_ACCOUNT_ROLES)
+    held = lab._accounts(lab.SeederOutput("".join(line + "\n" for line in lines).encode()), lab.API_ACCOUNT_ROLES)
+    try:
+        assert held.roles == API_ACCOUNT_ROLES
+        for role in API_ACCOUNT_ROLES:
+            name, password = bytes(held.secret(role)).decode().split(":", 1)
+            token = server.answer("POST", server.LOGIN_PATH, json.dumps({"name": name, "password": password}).encode())
+            assert token.status == 200
+            assert server.answer("GET", server.SESSION_PATH, b"", f"Bearer {token.body['token']}").body == {"role": role}
+    finally:
+        held.zero()
+    # The Juice Shop seeding is as it was: no argument, its two roles; one argument names apishop; any other is refused.
+    assert seeder.shop_for([]) is seeder.JUICE_SHOP and seeder.shop_for(["apishop"]) is seeder.APISHOP
+    for argv in (["juice-shop"], ["apishop", "apishop"], ["--help"]):
+        assert seeder.shop_for(argv) is None, argv
+
+
+def test_lab_up_with_api_and_accounts_seeds_both_shops_and_returns_four_accounts(fake, monkeypatch):
+    run = fake()
+    api_lines = b"".join(b"account " + role.encode() + b" knight-" + role.encode() + b"-0011223344556677@lab.test:"
+                         + b"Ap9!canary#api$%(){}|~^_=?;:/@" + role[:2].encode() + b"\n" for role in API_ACCOUNT_ROLES)
+
+    def call(argv, **kwargs):
+        done = run(argv, **kwargs)
+        named = dockerargv.args(argv)
+        if "-T" in named and lab.ACCOUNTS in named:
+            return subprocess.CompletedProcess([], 0, api_lines if named[-1] == "apishop" else _canary_output(), b"")
+        return done
+
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    why, seeded = lab.up(api=True, accounts=True)
+    try:
+        assert why is None and seeded.roles == (*ACCOUNT_ROLES, *API_ACCOUNT_ROLES)
+        assert bytes(seeded.secret("owner")).startswith(b"knight-owner-0011223344556677@lab.test:")
+    finally:
+        seeded.zero()
+    runs = [dockerargv.args(argv)[7:] for argv in run.calls if "-T" in dockerargv.args(argv)]
+    assert runs == [["--profile", lab.ACCOUNTS, "run", "--rm", "--no-deps", "--pull", "never", "-T", lab.ACCOUNTS_SERVICE],
+                    ["--profile", lab.ACCOUNTS, "run", "--rm", "--no-deps", "--pull", "never", "-T", lab.ACCOUNTS_SERVICE, "apishop"]]
+    # Without api the seeding is the Juice Shop's alone, as before.
+    run = fake()
+    monkeypatch.setattr(lab.subprocess, "run", call)
+    why, seeded = lab.up(accounts=True)
+    try:
+        assert seeded.roles == ACCOUNT_ROLES
+    finally:
+        seeded.zero()

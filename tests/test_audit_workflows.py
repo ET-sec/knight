@@ -9,6 +9,7 @@ main's copy of the checks (CI from main).
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -200,11 +201,39 @@ def _copy_tracked(at: Path, where=lambda name: True) -> Path:
     return at
 
 
+@pytest.fixture(scope="module")
+def root_template(tmp_path_factory):
+    """The tree `root` copies, built once per worker: every tracked file of this repository outside .github, copied and
+    staged in a git repository. Its one `git add .` hashes the whole tree (48 MB), which took 1.2 to 1.9 s alone and
+    outran gitrepo's 60 s in a whole suite's disk stall (cause e), so it is built under the 600 s a hang
+    guard gives, once, not under each test."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gitrepo, "GIT_SECONDS", 600)
+        return _copy_tracked(gitrepo.init(tmp_path_factory.mktemp("root-template") / "root"), lambda n: not n.startswith(".github/"))
+
+
 @pytest.fixture
-def root(tmp_path):
+def root(tmp_path, root_template):
     """A git repository holding every tracked file of this one outside .github, the files the rules read beside the
-    workflows. No .github folder, so every workflow comes from the folder given by --workflows."""
-    return _copy_tracked(gitrepo.init(tmp_path / "root"), lambda n: not n.startswith(".github/"))
+    workflows. No .github folder, so every workflow comes from the folder given by --workflows. A copy of
+    `root_template`, its git index with it, so a test that changes and stages its own files changes no other test's."""
+    return Path(shutil.copytree(root_template, tmp_path / "root", symlinks=True))
+
+
+def test_the_root_copy_hashes_no_tree_under_its_own_test(tmp_path, monkeypatch, request):
+    # Each test's root once copied the whole tree and ran one `git add .` over it under gitrepo's 60 s,
+    # which a whole suite's disk stall outran (two setup errors; 1.2 to 1.9 s alone). A git add under this
+    # test's own folder is refused here: the copy it gets is a whole one all the same.
+    real = gitrepo._git
+
+    def no_add_here(at, *args):
+        if "add" in args and Path(at).resolve().is_relative_to(tmp_path.resolve()):
+            raise subprocess.TimeoutExpired(["git", "add"], gitrepo.GIT_SECONDS)
+        return real(at, *args)
+
+    monkeypatch.setattr(gitrepo, "_git", no_add_here)
+    got = request.getfixturevalue("root")
+    assert set(tracked.files(got)) == {n for n in tracked.files(REPO) if not n.startswith(".github/")}
 
 
 def test_the_test_modules_come_from_the_repo_root_given(pr, root):

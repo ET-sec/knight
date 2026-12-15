@@ -36,6 +36,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "osint").mkdir()
     (tmp_path / "replay").mkdir()
     (tmp_path / "signin").mkdir()
+    (tmp_path / "api-map").mkdir()
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
     (tmp_path / "garak").mkdir()
@@ -1535,7 +1536,7 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
 # read no credential_delivery, so every edited profile below passed. A third is the sign-in profile, which
 # takes a lab test account's sealed password the same way.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                      "profiles/web/signin.account.yaml")
+                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml")
 
 
 def _stdin_key(data):
@@ -1640,9 +1641,10 @@ def test_the_signin_entry_is_proposed_and_names_its_account_profile_one_port_and
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["signin"]
     assert entry["status"] == "proposed"
     assert (entry["lanes"], entry["class"], entry["origin"], entry["code"]) == (["web"], "verify", "in_house", "signin/")
-    assert entry["profiles"] == {"account": "verify"}
-    assert entry["single_port"] == ["account"]
-    assert entry["profile_never_auto"] == {"account": ["credential_use"]}
+    # The two-account read, swap, comes with the same class, port rule and effect.
+    assert entry["profiles"] == {"account": "verify", "swap": "verify"}
+    assert entry["single_port"] == ["account", "swap"]
+    assert entry["profile_never_auto"] == {"account": ["credential_use"], "swap": ["credential_use"]}
     assert "never_auto" not in entry
     assert (REPO / "profiles" / "web" / "signin.account.yaml").is_file()
     assert check() == []

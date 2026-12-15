@@ -195,11 +195,11 @@ def request_of(finding):
     return {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
 
 
-def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha256=None, call_profile=None, **replay_of):
+def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha256=None, call_profile=None, of=None, **replay_of):
     """A replay call of the finding's request whose three replies are a fixture's, as the run loop records it; its chain entry.
 
-    `inputs` changes the call's typed inputs and `reply_sha256` the request hash the replies carry, for the cases a
-    reader must refuse.
+    `inputs` changes the call's typed inputs and `reply_sha256` the request hash the replies carry, and `of` the finding
+    id its replay_of names, for the cases a reader must refuse.
     """
     loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
     said = reply_sha256 or sha256
@@ -211,7 +211,7 @@ def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha2
     out = b"".join(json.dumps({**d, "request_sha256": control_sha256 if d.get("control") and controlled else said}).encode() + b"\n" for d in lines)
     sealed.key(ENGAGEMENT)
     ev = run.store_evidence(ENGAGEMENT, out)
-    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **({"control_sha256": control_sha256} if controlled else {}), **replay_of}
+    named = {"finding": of or finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **({"control_sha256": control_sha256} if controlled else {}), **replay_of}
     # The verifier runs an active-scan finding's replay through the non-proxied replay.active; call_profile
     # overrides it so a test can forge the mismatch _judged_again refuses.
     profile = call_profile or ("active" if (named["tool"], named["profile"]) in findings.REPLAY_ACTIVE_SOURCES else "request")
@@ -6886,8 +6886,9 @@ def test_the_web_and_ai_rows_and_the_inventory_path_are_unchanged(home, capsys):
     web_row, ai_row = findings.LANES["web"], findings.LANES["ai"]
     assert (web_row.field, dict(web_row.parsers), web_row.build) == ("alerts", {"zap": "zap_json_v1"}, findings._web_candidates)
     assert (ai_row.field, dict(ai_row.parsers), ai_row.build) == ("probes", {"garak": "garak_report_v1"}, findings._ai_candidates)
-    # M5 part 9 adds the ai row's PyRIT reading (pyrit_turns); the web and inventory rows read as they did.
-    assert set(findings.EXTRA_READINGS) == {"mcp", "ai"}
+    # The ai row's PyRIT reading (pyrit_turns) is added, and the web row's swap reading (swaps,
+    # tests/test_findings_access.py); the web row's own field and the inventory row read as they did.
+    assert set(findings.EXTRA_READINGS) == {"mcp", "ai", "web"}
     (pyrit,) = findings.EXTRA_READINGS["ai"]
     assert (pyrit.field, dict(pyrit.parsers), pyrit.build) == ("pyrit_turns", {"pyrit": "pyrit_attack_v1"}, findings._ai_pyrit_candidates)
     scan()
@@ -8461,3 +8462,363 @@ def test_a_fuzz_finding_made_on_an_https_server_is_judged_against_its_own_fresh_
     verdict = findings._mcp_fuzz_second_look(f, fuzz, body)
     assert (verdict.result, verdict.reason) == ("reproduced", mcp_fuzz.REPRODUCED)
     assert findings._mcp_fuzz_same_server(f, {"record": "rec"}, lambda data: body)
+
+
+# --- The retest flow: retest entries bound to their finding by hash, and the verified to fixed move -------
+# A retest replays a verified finding after the client says it is fixed and writes one of three entries. The reader
+# holds each to the bar every verdict meets: written by knight verify, its cited calls replays of this finding's request
+# in the replay profile its source is verified by, every one of the retest's own run, its result the one judge_retest
+# gives again on those replies, and the SHA-256 of the reproduce block it replayed the one the finding holds. Only
+# finding_retest_fixed moves verified to fixed, and only finding_retest_reproduced moves fixed back to verified; a
+# cannot_confirm moves nothing. These tests failed before the commit: no retest kind was read and no finding was fixed.
+
+SCOPE_SHA256 = "5" * 64
+
+
+def sql_verified():
+    """The SQL injection finding of ZAP's active scan (rule 40018, read with a control send), verified by a replay."""
+    scan_by("active", "za", json.dumps(SQL_REPORT).encode())
+    (f,) = findings.collect(ENGAGEMENT)
+    verdict("finding_replayed", f, replay(f, "40018-positive.jsonl", profile="active"))
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and web.needs_control(web.table().rows[web.ACTIVE][40018])
+    return got
+
+
+def retest(kind, finding, reps, **change):
+    """The retest entry knight verify --retest appends for a finding judged on its retest's replay calls (`reps`, in
+    chain order: one call of three sends, or three calls of one)."""
+    reader = records.open(ENGAGEMENT)
+    bodies = [reader.read_record(r["data"]).get("responses") or [] for r in reps]
+    got = web.judge_retest_replays(finding, bodies)
+    last = reps[-1]["data"]
+    entry = {
+        "finding": finding["id"],
+        "replay_entry": reps[-1]["seq"],
+        "replay_entries": [r["seq"] for r in reps],
+        "run_id": last["run_id"],
+        "record": last["record"],
+        "record_sha256": last["record_sha256"],
+        "evidence_sha256": last["evidence_sha256"],
+        "request": request_of(finding),
+        "criteria": got.criteria,
+        "met": got.met,
+        "result": got.result,
+        "reason": got.reason,
+        "table_sha256": web.table().sha256,
+        "reproduce_sha256": findings.reproduce_sha256(finding),
+        "scope_sha256": SCOPE_SHA256,
+        "by": dict(VERIFIER),
+    }
+    return audit.append(ENGAGEMENT, kind, {**entry, **change})
+
+
+def retested(fixture, run_id):
+    """One replay call of a retest of the verified SQL finding, its replies a fixture's."""
+    return replay(by_id_sql(), fixture, run_id=run_id, profile="active")
+
+
+def by_id_sql():
+    (f,) = findings.collect(ENGAGEMENT)
+    return f
+
+
+def test_the_retest_kinds_and_moves_are_these_and_only_the_verifier_makes_them():
+    assert findings.STATUSES == ("candidate", "verified", "dropped", "fixed")
+    assert findings.RETESTS == {"finding_retest_reproduced": "reproduced", "finding_retest_fixed": "fixed",
+                                "finding_retest_cannot_confirm": "cannot_confirm"}
+    assert set(findings.RETESTS.values()) == set(web.RETEST_RESULTS)
+    retest_rows = [row for row in findings.TRANSITIONS if row[1] in findings.RETESTS]
+    assert retest_rows == [("verified", "finding_retest_fixed", "fixed", "verifier"),
+                           ("fixed", "finding_retest_reproduced", "verified", "verifier")]
+    # No retest kind is a verify verdict, so nothing that counts verdicts counts a retest as one.
+    assert not set(findings.RETESTS) & set(findings.VERDICTS)
+
+
+def test_a_fixed_retest_moves_a_verified_finding_to_fixed_and_keeps_its_reproduce_block(home):
+    f = sql_verified()
+    proof = f["reproduce"]
+    rep = retested("40018-negative.jsonl", "r1")
+    e = retest("finding_retest_fixed", f, [rep])
+    assert e["data"]["result"] == "fixed"
+    got = by_id(f["id"])
+    assert got["status"] == "fixed" and findings.problems(got) == []
+    # The reproduce block stays the proof a retest replays; the verification block is the retest's.
+    assert got["reproduce"] == proof
+    assert got["verification"] == {"result": "fixed", "by": VERIFIER, "time": e["time"], "chain_seq": e["seq"],
+                                   "evidence_sha256": rep["data"]["evidence_sha256"], "reason": e["data"]["reason"]}
+    assert [x["seq"] for x in findings.lifecycle(ENGAGEMENT)[f["id"]]][-2:] == [rep["seq"], e["seq"]]
+
+
+def test_a_later_reproduced_retest_moves_a_fixed_finding_back_to_verified_and_both_entries_stay(home):
+    f = sql_verified()
+    fixed = retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    back = retest("finding_retest_reproduced", by_id(f["id"]), [retested("40018-positive.jsonl", "r2")])
+    got = by_id(f["id"])
+    assert got["status"] == "verified" and findings.problems(got) == []
+    assert got["verification"]["result"] == "reproduced" and got["verification"]["chain_seq"] == back["seq"]
+    life = [x["seq"] for x in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    assert fixed["seq"] in life and back["seq"] in life
+
+
+def test_a_reproduced_retest_of_a_verified_finding_and_a_fixed_retest_of_a_fixed_one_move_nothing(home):
+    f = sql_verified()
+    retest("finding_retest_reproduced", f, [retested("40018-positive.jsonl", "r1")])
+    assert by_id(f["id"])["status"] == "verified" and by_id(f["id"])["verification"]["chain_seq"] < 99
+    first = retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r2")])
+    retest("finding_retest_fixed", by_id(f["id"]), [retested("40018-negative.jsonl", "r3")])
+    got = by_id(f["id"])
+    assert got["status"] == "fixed" and got["verification"]["chain_seq"] == first["seq"]
+
+
+@pytest.mark.parametrize("before", ["verified", "fixed"])
+def test_a_cannot_confirm_retest_moves_nothing(home, before):
+    f = sql_verified()
+    if before == "fixed":
+        retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    held = by_id(f["id"])
+    # The app is down: the retest's one call did not finish, so it cites no replies and cannot confirm.
+    down = replay(held, "40018-negative.jsonl", run_id="r2", status="failed", profile="active")
+    e = retest("finding_retest_cannot_confirm", held, [down], criteria=[], met=[], reason="the replay call failed",
+               replay_entries=[down["seq"]], record=None, record_sha256=None, evidence_sha256=None)
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == (held["status"], held["verification"])
+    assert e["seq"] in [x["seq"] for x in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+
+
+def test_a_retest_entry_a_tester_wrote_is_refused(home):
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")], by={"kind": "tester", "name": "someone"})
+    with pytest.raises(findings.FindingError, match="was not written by knight verify"):
+        findings.collect(ENGAGEMENT)
+
+
+# A retest entry that meets its finding in a state no retest row
+# starts from (a candidate, or a finding dropped since the retest read it, as by a tester's rejection that landed between
+# the retest's read and its append) moves nothing and leaves the chain readable, as every verdict with no row does. It
+# was refused before the round, and the chain is append only, so one such entry stopped every read of the engagement.
+# The refusals of the lane, the reproduce hash and the scope hash stand.
+@pytest.mark.parametrize("status", ["candidate", "dropped"])
+def test_a_retest_entry_for_a_finding_that_is_not_verified_or_fixed_moves_nothing(home, status):
+    scan_by("active", "za", json.dumps(SQL_REPORT).encode())
+    (f,) = findings.collect(ENGAGEMENT)
+    if status == "dropped":
+        verdict("finding_dropped", f, replay(f, "40018-negative.jsonl", profile="active"))
+        assert by_id(f["id"])["status"] == "dropped"
+    held = by_id(f["id"])
+    e = retest("finding_retest_fixed", held, [replay(held, "40018-negative.jsonl", run_id="r1", profile="active")])
+    got = by_id(f["id"])
+    assert (got["status"], got["verification"]) == (held["status"], held["verification"])
+    # Listed in the finding's life once, and never judged again by its lane row (the blocking mutation's survivor at
+    # findings.py, the continue after the entry is listed).
+    assert [x["seq"] for x in findings.lifecycle(ENGAGEMENT)[f["id"]]].count(e["seq"]) == 1
+
+
+def test_a_retest_entry_naming_a_finding_of_another_lane_is_refused_whatever_its_status(home):
+    """Only web findings are retested: a retest entry naming an ai finding stops the read, even while that finding is
+    a candidate no retest row starts from (the blocking mutation's survivor at findings.py, the lane refusal)."""
+    garak_scan()
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["lane"] == "ai"]
+    assert f["status"] == "candidate"
+    audit.append(ENGAGEMENT, "finding_retest_fixed", {"finding": f["id"], "result": "fixed", "by": dict(VERIFIER),
+                                                      "reproduce_sha256": "0" * 64, "scope_sha256": SCOPE_SHA256})
+    with pytest.raises(findings.FindingError, match=f"a finding_retest_fixed entry for finding {f['id']}, is a retest of "
+                                                    "a finding of lane 'ai', and only web findings are retested"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_after_a_rejection_landed_between_its_read_and_its_append_moves_nothing(tmp_path, home, keys):
+    path = signed(tmp_path, keys)
+    f = sql_verified()
+    # The retest reads the finding verified and replays it; the tester rejects it before the retest's entry is appended.
+    rep = retested("40018-negative.jsonl", "r1")
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    # A rejection moves its finding only when it verifies with the operator's pair, so each read after it
+    # is given the operator's public key.
+    assert by_id_at(f["id"], public_key=keys[1])["status"] == "dropped"
+    e = retest("finding_retest_fixed", f, [rep])
+    got = by_id_at(f["id"], public_key=keys[1])
+    assert got["status"] == "dropped" and got["verification"]["result"] == "rejected"
+    assert e["seq"] in [x["seq"] for x in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    # The engagement stays readable at every head from the entry on.
+    assert {g["id"] for g in findings.collect(ENGAGEMENT, upto=e["seq"], public_key=keys[1])} == {f["id"]}
+
+
+def test_a_retest_entry_citing_a_replay_of_another_findings_request_is_refused_naming_both(home):
+    f = sql_verified()
+    other = "F-" + "a" * 24
+    rep = replay(f, "40018-negative.jsonl", run_id="r1", profile="active", of=other)
+    retest("finding_retest_fixed", f, [rep])
+    with pytest.raises(findings.FindingError, match=f"cites replay entry {rep['seq']}, a replay of finding {other}, not of finding {f['id']}"):
+        findings.collect(ENGAGEMENT)
+    # And one whose recorded request hash is another request's is refused as any verdict's is.
+    assert other != f["id"]
+
+
+def test_a_retest_entry_whose_request_hash_is_another_requests_is_refused(home):
+    f = sql_verified()
+    rep = replay(f, "40018-negative.jsonl", run_id="r1", profile="active", request_sha256="0" * 64)
+    retest("finding_retest_fixed", f, [rep])
+    with pytest.raises(findings.FindingError, match="a replay of another request"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_fixed_retest_entry_whose_replay_holds_no_control_reply_is_refused(home, tmp_path):
+    f = sql_verified()
+    # The negative fixture's three payload lines alone: the payload missed, and no control send came back.
+    three = tmp_path / "40018-negative-three.jsonl"
+    three.write_text("\n".join((REPLIES / "40018-negative.jsonl").read_text().splitlines()[:3]) + "\n")
+    rep = replay(f, str(three), run_id="r1", profile="active")
+    body = records.open(ENGAGEMENT).read_record(rep["data"])
+    assert not any(r.get("control") for r in body["responses"])
+    # The entry claims fixed; with no control reply the reader refuses it before judging it again.
+    retest("finding_retest_fixed", f, [rep], result="fixed", reason="claimed")
+    with pytest.raises(findings.FindingError, match="is a fixed retest, and its replay holds no control send"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_citing_a_call_of_another_run_is_refused(home):
+    f = sql_verified()
+    reps = [replay(f, "40018-negative.jsonl", run_id=run_id, profile="active", inputs={"sends": 1}) for run_id in ("r1", "r1", "r9")]
+    retest("finding_retest_cannot_confirm", f, reps, run_id="r1")
+    with pytest.raises(findings.FindingError, match=f"cites replay entry {reps[2]['seq']}, a call of run r9, not of the retest's run r1"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_whose_reproduce_hash_is_not_the_findings_is_refused(home):
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")], reproduce_sha256="0" * 64)
+    with pytest.raises(findings.FindingError, match="names a reproduce block other than the one the finding holds"):
+        findings.collect(ENGAGEMENT)
+
+
+@pytest.mark.parametrize("scope_sha256", [None, "x" * 64, "A" * 64, 5])
+def test_a_retest_entry_with_no_scope_hash_is_refused(home, scope_sha256):
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")], scope_sha256=scope_sha256)
+    with pytest.raises(findings.FindingError, match="names no SHA-256 of the scope it ran under"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_that_states_another_result_than_its_replies_give_is_refused(home):
+    f = sql_verified()
+    # The replies reproduce the finding; an entry that says fixed does not hold when judged again.
+    rep = retested("40018-positive.jsonl", "r1")
+    retest("finding_retest_fixed", f, [rep], result="fixed")
+    with pytest.raises(findings.FindingError, match="does not hold when its replay is judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_whose_result_is_not_its_kinds_is_refused(home):
+    f = sql_verified()
+    retest("finding_retest_reproduced", f, [retested("40018-negative.jsonl", "r1")])
+    with pytest.raises(findings.FindingError, match="states result 'fixed', and that kind states reproduced"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_retest_entry_carrying_a_callback_block_is_refused(home):
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")], callback={"source_entry": 0})
+    with pytest.raises(findings.FindingError, match="carries a callback block, and a finding a callback confirmed is not retested"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_reproduce_sha256_is_the_canonical_hash_of_the_reproduce_block():
+    block = {"b": [1, 2], "a": {"y": "é", "x": None}}
+    want = hashlib.sha256(json.dumps(block, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    assert findings.reproduce_sha256({"reproduce": block}) == want
+    assert findings.reproduce_sha256({"reproduce": {"a": {"x": None, "y": "é"}, "b": [1, 2]}}) == want
+
+
+# A retest replays a verified or fixed finding, so the request a replay call resends is built
+# for one, as for a candidate; a dropped finding is still never replayed. Failed before the commit: only a candidate was.
+def test_the_replay_request_is_built_for_a_verified_or_fixed_finding_and_never_for_a_dropped_one(home):
+    f = sql_verified()
+
+    def built(**statuses):
+        loc = f["location"]
+        return findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, loc["scheme"], loc["port"], **statuses)
+
+    assert findings.REPLAYED == ("candidate", "verified", "fixed") and findings.CANDIDATE == ("candidate",)
+    assert findings.REPLAY_ONLY == {findings.CANDIDATE: "only a candidate is replayed", findings.REPLAYED: findings.REPLAYED_ONLY}
+    want = built(statuses=findings.REPLAYED)
+    assert by_id(f["id"])["status"] == "verified"
+    # A replay outside a retest takes a candidate alone, so the request is built
+    # for a verified finding only when the caller passes REPLAYED, as knight verify --retest does; any other set of
+    # statuses is refused before the chain is read.
+    with pytest.raises(findings.FindingError) as refused:
+        built()
+    assert str(refused.value) == f"finding {f['id']} is verified, and {findings.CANDIDATE_ONLY}{findings.RETEST_ONLY}"
+    for odd in (("verified",), ("candidate", "verified"), (), ("candidate", "fixed", "verified")):
+        with pytest.raises(findings.FindingError, match="for no other statuses"):
+            built(statuses=odd)
+    # Before the chain is read: an id the chain does not hold gets the statuses' refusal, never its own.
+    with pytest.raises(findings.FindingError, match="for no other statuses"):
+        findings.request(ENGAGEMENT, "F-not-in-the-chain", SCAN["target"], None, "http", 3000, statuses=("verified",))
+    # A state replay (send, race), which no retest makes, is refused in the candidate words alone.
+    with pytest.raises(findings.FindingError) as refused:
+        built(methods=findings.REPLAY_STATE_METHODS)
+    assert str(refused.value) == f"finding {f['id']} is verified, and {findings.CANDIDATE_ONLY}"
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    assert by_id(f["id"])["status"] == "fixed" and built(statuses=findings.REPLAYED) == want
+    with pytest.raises(findings.FindingError) as refused:
+        built()
+    assert str(refused.value) == f"finding {f['id']} is fixed, and {findings.CANDIDATE_ONLY}{findings.RETEST_ONLY}"
+    # A drop by a verifier's verdict is no state a retest replays.
+    scan()
+    other = csp_at_root()
+    verdict("finding_dropped", other, replay(other, "10038-negative.jsonl"))
+    assert by_id(other["id"])["status"] == "dropped"
+    loc = other["location"]
+    with pytest.raises(findings.FindingError, match=f"is dropped, and {findings.REPLAYED_ONLY}"):
+        findings.request(ENGAGEMENT, other["id"], SCAN["target"], None, loc["scheme"], loc["port"], statuses=findings.REPLAYED)
+
+
+# The tester's rejection drops a fixed finding as it
+# drops a verified one, so no retest replays it and a later retest entry moves it nothing, and every reader of the chain
+# reads it dropped. These failed before the round: no TRANSITIONS row left fixed by a rejection, so the finding stayed
+# fixed, a retest replayed it, and a reproduced retest made it verified while the report's signed lists read it dropped.
+
+
+def test_the_tester_rejecting_a_fixed_finding_drops_it_for_every_reader_and_no_retest_replays_it(tmp_path, home, keys):
+    path = signed(tmp_path, keys)
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    assert by_id(f["id"])["status"] == "fixed"
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    # A rejection moves its finding only when it verifies with the operator's pair, so each read after it
+    # is given the operator's public key.
+    got = by_id_at(f["id"], public_key=keys[1])
+    # Dropped by the tester, its proof kept, as a rejected verified finding's is.
+    assert got["status"] == "dropped" and got["verification"]["result"] == "rejected" and got["reproduce"] == f["reproduce"]
+    # No replay request is built for it, so no retest call of it can run.
+    loc = f["location"]
+    with pytest.raises(findings.FindingError, match=f"is dropped, and {findings.REPLAYED_ONLY}"):
+        findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, loc["scheme"], loc["port"], public_key=keys[1], statuses=findings.REPLAYED)
+    # A reproduced retest entry written after the rejection moves it nothing: no row leaves dropped by a retest.
+    retest("finding_retest_reproduced", got, [retested("40018-positive.jsonl", "r2")])
+    rows = findings.collect_complete(ENGAGEMENT, public_key=keys[1])
+    # knight findings, and SARIF, which reads collect_complete: dropped.
+    assert [g["status"] for g in rows if g["id"] == f["id"]] == ["dropped"]
+    # The campaign's goal check: a dropped finding reaches no goal.
+    assert findings.goal_check(rows, findings.GOAL_SEVERITIES[0], 0)["findings"] == []
+    # The report's signed lists: dropped, and in no other list.
+    from knight import report as reports
+
+    verified, dropped, candidates, fixed = reports._signed_lists(rows, audit.entries(ENGAGEMENT))
+    assert f["id"] in dropped and f["id"] not in [*(g["id"] for g in verified), *candidates, *fixed]
+    # The row that makes it so, the tester's, as for a verified finding.
+    assert ("fixed", "finding_rejected", "dropped", "tester") in findings.TRANSITIONS
+
+
+# --- a mutant no test caught --------------------------------------------------
+# findings.py:2981: a retest entry read for a web finding no retest row starts from (a candidate, or one dropped since
+# the retest read it) moves nothing and is not refused. Stage 1 left `return False` there alive: deleting it, or
+# returning True, changed no test's outcome.
+
+
+@pytest.mark.parametrize("status", ["candidate", "dropped"])
+def test_a_retest_entry_of_a_finding_no_retest_row_starts_from_is_read_as_moving_nothing(status):
+    f = {"id": "F-" + "a" * 24, "lane": "web", "status": status}
+    entry = {"seq": 9, "kind": "finding_retest_fixed", "data": {"finding": f["id"], "result": "fixed"}}
+    assert findings._retest_readable(f, entry) is False

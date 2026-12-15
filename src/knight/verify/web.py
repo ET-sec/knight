@@ -57,6 +57,14 @@ no I/O, no clock, no model. Header names match without case; a
 the value as the record holds it. A verdict's reason names only the table's
 own words and the reply's send number and status, never text the target
 wrote.
+
+`judge_race(finding, records, copies=, limit=, request_sha256=)` judges a
+race call's copies (parse.replay_burst_v1) by the table's race part, one row
+per single-use action: `reproduced` when every copy's reply arrived and more
+than `limit` took a use, `not_reproduced` when every reply arrived, at least
+one and at most `limit` took one and the rest got a refusal the row names,
+and `inconclusive` otherwise. Its verdict carries the race part's own hash
+(`race_table().sha256`), which `table().sha256` does not cover.
 """
 
 from __future__ import annotations
@@ -282,9 +290,12 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(doc, dict) or list(doc) != ["verification"]:
         return [f"{TABLE_PATH}: the file holds one top-level key, verification"]
     body = doc["verification"]
-    if not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "mcp_fuzz", "scout"} or type(body["version"]) is not int or body["version"] < 1:
-        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz and scout "
-                "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them)"]
+    if (not isinstance(body, dict) or not {"version", "web"} <= set(body) <= {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", RACE_PART}
+            or type(body["version"]) is not int or body["version"] < 1):
+        return [f"{TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout and race "
+                "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check the first four, race_problems below the last)"]
+    if RACE_PART in body:
+        return race_problems(body[RACE_PART]) + table_problems({"verification": {k: v for k, v in body.items() if k != RACE_PART}}, kinds)
     web = body["web"]
     sections = set(SOURCES.values()) | {CALLBACK_SECTION}
     if (not isinstance(web, dict) or SOURCES[BASELINE] not in web or not set(web) <= sections
@@ -298,11 +309,10 @@ def table_problems(doc: Any, kinds: Sequence[str]) -> list[str]:
     return problems
 
 
-def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
-    checked against; VerifyError says what is wrong. The ai, mcp, mcp_fuzz and scout rows (verify/ai.py, verify/mcp.py,
-    verify/mcp_fuzz.py and verify/scout.py) are left out, so the web part's hash is the one every web verdict carried
-    before they came."""
+def _checked(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """The whole table under `root` as read once and checked (table_problems), and the finding schema's criteria kinds
+    it was checked against; VerifyError says what is wrong. load and race_table each take their part of this one read,
+    so neither uses bytes the check did not see."""
     try:
         doc = yaml.safe_load((root / TABLE_PATH).read_text(encoding="utf-8"))
         schema = json.loads((root / FINDING_SCHEMA).read_text(encoding="utf-8"))
@@ -312,6 +322,15 @@ def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
     problems = table_problems(doc, kinds)
     if problems:
         raise VerifyError("; ".join(problems))
+    return doc, kinds
+
+
+def load(root: Path) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """The web part of the table under `root`, its version and web rows, and the finding schema's criteria kinds it was
+    checked against; VerifyError says what is wrong. The ai, mcp, mcp_fuzz and scout rows (verify/ai.py, verify/mcp.py,
+    verify/mcp_fuzz.py and verify/scout.py) and the race rows (race_table) are left out, so the web part's hash is the
+    one every web verdict carried before they came."""
+    doc, kinds = _checked(root)
     body = doc["verification"]
     table: dict[str, Any] = {"verification": {"version": body["version"], "web": body["web"]}}
     return table, kinds
@@ -385,7 +404,8 @@ def table() -> Table:
                                                                if source not in JUDGED_AS}
     every = [row for section in rows.values() for row in section.values()]
     headers = frozenset(c["name"] for row in every for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
-    markers = tuple(sorted({m for row in every for m in row["markers"]}))
+    # The race rows' success markers too, so a burst copy's record says whether its body held one (race_table).
+    markers = tuple(sorted({m for row in every for m in row["markers"]} | set(race_table().markers)))
     callbacks = dict(web.get(CALLBACK_SECTION) or {})
     return Table(doc, kinds, table_sha256(doc), doc["verification"]["version"], rows, headers, markers, callbacks)
 
@@ -621,21 +641,93 @@ def judge_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) ->
     inconclusive: a verdict needs all three replies, and no call counts for
     another.
     """
-    # Only payload replies count toward the shape; a control reply is set after them, as one call of three prints it.
-    counts = [sum(1 for r in c if not _is_control(r)) for c in calls]
+    counts, joined = _joined(calls)
     if counts == [SENDS]:
         return judge(finding, calls[0])
-    payload = [{**r, "send": n} if isinstance(r, Mapping) else r for n, r in enumerate((r for c in calls for r in c if not _is_control(r)), 1)]
-    controls = [{**r, "send": n} for n, r in enumerate((r for c in calls for r in c if _is_control(r)), len(payload) + 1)]
-    verdict = judge(finding, payload + controls)
+    verdict = judge(finding, joined)
     if counts == [1] * SENDS or replayable(finding) is not None:
         return verdict
+    return Verdict("inconclusive", verdict.criteria, verdict.met, _shape_reason(counts))
+
+
+def _joined(calls: Sequence[Sequence[Any]]) -> tuple[list[int], list[Any]]:
+    """How many payload replies each call gave, and every call's replies as one replay: each payload reply's send set to
+    its position from 1, then each control reply after them. Only payload replies count toward the shape; a control
+    reply is set after them, as one call of three prints it."""
+    counts = [sum(1 for r in c if not _is_control(r)) for c in calls]
+    payload = [{**r, "send": n} if isinstance(r, Mapping) else r for n, r in enumerate((r for c in calls for r in c if not _is_control(r)), 1)]
+    controls = [{**r, "send": n} for n, r in enumerate((r for c in calls for r in c if _is_control(r)), len(payload) + 1)]
+    return counts, payload + controls
+
+
+def _shape_reason(counts: Sequence[int]) -> str:
+    """Why replies of calls that are neither one call of three nor three calls of one give no verdict."""
     if 0 in counts:
-        reason = f"replay call {counts.index(0) + 1} of {len(counts)} gave no reply, and a verdict needs all {SENDS} replies"
-    else:
-        reason = (f"the replay gave {sum(counts)} replies from {_calls(len(counts))} in place of one call of {SENDS} or {SENDS} calls of one, "
-                  f"and a verdict needs all {SENDS} replies")
-    return Verdict("inconclusive", verdict.criteria, verdict.met, reason)
+        return f"replay call {counts.index(0) + 1} of {len(counts)} gave no reply, and a verdict needs all {SENDS} replies"
+    return (f"the replay gave {sum(counts)} replies from {_calls(len(counts))} in place of one call of {SENDS} or {SENDS} calls of one, "
+            f"and a verdict needs all {SENDS} replies")
+
+
+# The retest flow: a verified finding replayed after the client says it is fixed, with the sends and the
+# control send a verify takes, gives one of these three results, all by code and none by a model.
+RETEST_RESULTS = ("reproduced", "fixed", "cannot_confirm")
+
+
+def judge_retest(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
+    """The result a retest's three replay replies and its one control reply give on a verified finding.
+
+    reproduced when all three payload replies meet every criterion of the row, whatever the control says: the attack
+    showed the finding again. fixed when all three arrived, none met the criteria, and the control send, the one
+    control, last, as send 4, arrived whole and got a normal answer (the row's control status and a body that is not
+    empty). cannot_confirm for anything else: the replies disagree, one did not arrive or cannot be judged, the payload
+    still got the status line its alert rested on (_inconclusive_if_status_kept), the control is missing, not last,
+    doubled, failed, cut short, a redirect, an error or an empty page, or the row takes no control send at all (decision
+    R2: nothing then shows the target answered normally). One failed request never means fixed. `judge` is not used
+    for the control: it reads one only on a reproduced payload, and a fix is a payload that did not reproduce.
+    """
+    why = replayable(finding)
+    row = _row(finding) if why is None else None
+    if row is None:
+        return Verdict("cannot_confirm", [], [], why or "no row")
+    controls = [r for r in responses if _is_control(r)]
+    payload = [r for r in responses if not _is_control(r)]
+    verdict = _inconclusive_if_status_kept(row, _judge_payload(row, payload), payload)
+    criteria, met = verdict.criteria, verdict.met
+    if verdict.result == "reproduced":
+        return Verdict("reproduced", criteria, met, verdict.reason)
+    if verdict.result != "not_reproduced":
+        return Verdict("cannot_confirm", criteria, met, verdict.reason)
+    if not needs_control(row):
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and ZAP rule {finding['standards'].get('zap_plugin_id')} reads no body "
+                                                        "and takes no control send, so a retest never shows it fixed")
+    if not controls:
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and no control send without the attack value came back to show "
+                                                        "the target answered normally")
+    if len(controls) > CONTROLS or responses[-1] is not controls[0] or controls[0].get("send") != SENDS + 1:
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the replay holds {len(controls)} control sends, and a retest "
+                                                        f"takes exactly one, last, as send {SENDS + 1}")
+    control = controls[0]
+    if not _arrived(control) or control["body_truncated"]:
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the control send without the attack value did not arrive whole")
+    status = _control_status(row)
+    if status is None or not _healthy(status, control):
+        return Verdict("cannot_confirm", criteria, met, f"{verdict.reason}, and the control send without the attack value did not get a "
+                                                        f"normal answer (status {status or '2xx'} with a body that is not empty), so the "
+                                                        "missing marker may be an error page or a redirect, not a fix")
+    return Verdict("fixed", criteria, met, f"{verdict.reason}, and the control send without the attack value got a normal answer "
+                                           f"(status {status} with a body that is not empty)")
+
+
+def judge_retest_replays(finding: Mapping[str, Any], calls: Sequence[Sequence[Any]]) -> Verdict:
+    """The retest result the replies of one replay call of three sends, or of three one-send calls, give on a finding,
+    joined as judge_replays joins them; any other shape cannot confirm."""
+    counts, joined = _joined(calls)
+    if counts == [SENDS]:
+        return judge_retest(finding, calls[0])
+    verdict = judge_retest(finding, joined)
+    if counts == [1] * SENDS or replayable(finding) is not None:
+        return verdict
+    return Verdict("cannot_confirm", verdict.criteria, verdict.met, _shape_reason(counts))
 
 
 def fixture_problems(folder: Path) -> list[str]:
@@ -687,6 +779,157 @@ def fixture_problems(folder: Path) -> list[str]:
                     problems.append(f"{name}: row {plugin} judged it {got.result} {way}, not {want} ({got.reason})")
                     break
     return problems
+
+
+# --- The race judge (verification.race rows and parse.replay_burst_v1) -------------------------------------
+# A race call resends one recorded state-changing request as a burst of copies released together (replay/replay.py
+# --burst), and the action it reaches allows `limit` uses. The race part of the table holds one row per single-use action
+# the judge knows, keyed by a name: its method and path, what a success shows (a 2xx status and, when the row names one, a
+# body marker) and the statuses a refused copy gets (owner decision D-R2: the row alone, so every verdict is judged by a
+# rule written down; a new action needs a row). The part is hashed on its own with the table's version, so the web part's
+# hash, which every web verdict in a chain states, does not move with it. The judge reads a copy's request hash, status,
+# whether it arrived whole, and whether its body held the row's marker; never more of the body.
+RACE_PART = "race"
+RACE_ROW_KEYS = {"method", "path", "success", "refused"}
+RACE_SUCCESS_KEYS = {"status_is", "marker"}  # status_is required, marker optional
+# The copies a race call sends and the uses its action may allow, as run.burst_refusal and profiles/web/replay.race.yaml
+# hold them: 2 to 10 copies, a limit from 1 to below its copies.
+BURST_MIN, BURST_MAX = 2, 10
+REQUEST_HASH = re.compile(r"[0-9a-f]{64}")
+
+
+class RaceTable(NamedTuple):
+    """The race part as loaded and checked."""
+
+    sha256: str  # of the part's canonical JSON with the table's version, carried by every race verdict
+    rows: dict[str, dict[str, Any]]  # by the action's name
+    markers: tuple[str, ...]  # the success markers its rows name, which the replay parser also looks for
+
+
+class RaceVerdict(NamedTuple):
+    """What a race call's copies showed: the result, how many copies succeeded (None when the copies could not be
+    counted), the race part's hash, and why."""
+
+    result: str
+    successes: int | None
+    criteria_sha256: str
+    reason: str
+
+
+def race_problems(part: Any) -> list[str]:
+    """What is wrong with the race part of a parsed table, one line each; empty when it may be used."""
+    if not isinstance(part, dict) or not part or not all(isinstance(key, str) and key for key in part):
+        return [f"{TABLE_PATH}: verification.race maps each action's name to its row"]
+    problems, seen = [], set()
+    for key, row in part.items():
+        at = f"{TABLE_PATH}: race.{key}"
+        if not isinstance(row, dict) or set(row) != RACE_ROW_KEYS:
+            problems.append(f"{at}: a race row holds method, path, success and refused")
+            continue
+        if row["method"] not in STATE_METHODS:
+            problems.append(f"{at}: method is one of {', '.join(STATE_METHODS[:-1])} and {STATE_METHODS[-1]}")
+        path = row["path"]
+        if not isinstance(path, str) or len(path) > MAX_PATH or not ORIGIN_FORM.fullmatch(path):
+            problems.append(f"{at}: path is an origin form path of at most {MAX_PATH} characters")
+        success = row["success"]
+        if (not isinstance(success, dict) or not {"status_is"} <= set(success) <= RACE_SUCCESS_KEYS
+                or not isinstance(success["status_is"], str) or not CONTROL_STATUS.fullmatch(success["status_is"])
+                or ("marker" in success and not (isinstance(success["marker"], str) and 0 < len(success["marker"]) <= VALUE_MAX))):
+            problems.append(f"{at}: success holds status_is, a 2xx status such as 2xx or 200, and may hold marker, a fixed string of 1 to {VALUE_MAX} characters")
+        refused = row["refused"]
+        if (not isinstance(refused, list) or not refused
+                or not all(isinstance(s, str) and STATUS.fullmatch(s) and not s.startswith("2") for s in refused)):
+            problems.append(f"{at}: refused lists one or more statuses outside 2xx, such as 409 or 4xx")
+        if row["method"] in STATE_METHODS and isinstance(path, str):
+            if (row["method"], path) in seen:
+                problems.append(f"{at}: a second row for {row['method']} {path}")
+            seen.add((row["method"], path))
+    return problems
+
+
+@functools.cache
+def race_table() -> RaceTable:
+    """The race part under the repository root, loaded and checked with the whole table on first use; VerifyError says
+    what is wrong, and is not cached. A table without the part judges no race."""
+    # One read, checked whole, the race part included (table_problems).
+    body = _checked(_root())[0]["verification"]
+    rows: dict[str, dict[str, Any]] = body.get(RACE_PART) or {}
+    sha256 = table_sha256({"verification": {"version": body["version"], RACE_PART: rows}})
+    markers = tuple(sorted({row["success"]["marker"] for row in rows.values() if "marker" in row["success"]}))
+    return RaceTable(sha256, rows, markers)
+
+
+def race_row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The race row for the finding's method and path, or None."""
+    loc = finding["location"]
+    for row in race_table().rows.values():
+        if (row["method"], row["path"]) == (loc.get("method"), loc.get("path")):
+            return row
+    return None
+
+
+def _uses(n: int) -> str:
+    return f"{n} use{'' if n == 1 else 's'}"
+
+
+def _race_copy(row: Mapping[str, Any], n: int, reply: Mapping[str, Any]) -> bool | str:
+    """True for a success, False for a refusal the row names, or the reason the copy leaves the burst inconclusive."""
+    success, status = row["success"], reply["status"]
+    if _status({"value": success["status_is"]}, reply) is True:
+        if "marker" not in success or success["marker"] in reply["markers"]:
+            return True
+        if reply["body_truncated"]:
+            return f"copy {n} got status {status} and its body was cut before the row's marker could be seen"
+    if any(_status({"value": s}, reply) is True for s in row["refused"]):
+        return False
+    return f"copy {n} got status {status}, which the row names neither as a success nor as a refusal"
+
+
+def judge_race(finding: Mapping[str, Any], records: Sequence[Any], *, copies: Any, limit: Any, request_sha256: Any) -> RaceVerdict:
+    """The verdict a race call's copies give on a finding: `reproduced` (a race) when every copy's reply arrived and more
+    than `limit` succeeded; `not_reproduced` when every reply arrived, at least one and at most `limit` succeeded and
+    every other got a refusal the row names; `inconclusive` otherwise: no row, a copy missing, cut, not of the signed
+    request or with a status the row does not name, or no copy succeeding, which shows the action was not open to use.
+
+    `copies` and `limit` are the call's signed inputs, and `request_sha256` the hash of the request the approval signed.
+    The judge is pure: no I/O, no clock, no model. A reason names only the table's words, copy numbers, statuses and
+    counts, never text the target wrote.
+    """
+    sha256 = race_table().sha256
+
+    def inconclusive(reason: str, successes: int | None = None) -> RaceVerdict:
+        return RaceVerdict("inconclusive", successes, sha256, reason)
+
+    if finding["location"].get("scheme") != "http":
+        return inconclusive("a race call goes over plain http only, and this finding was not seen on http")
+    row = race_row(finding)
+    if row is None:
+        return inconclusive(f"no row of {TABLE_PATH} race judges this finding's method and path, so no burst can judge it")
+    if type(copies) is not int or type(limit) is not int or not (BURST_MIN <= copies <= BURST_MAX and 1 <= limit < copies):
+        return inconclusive(f"a race call sends {BURST_MIN} to {BURST_MAX} copies and allows fewer uses than it sends, "
+                            "and this call's copies and limit are not of that shape")
+    if not isinstance(request_sha256, str) or not REQUEST_HASH.fullmatch(request_sha256):
+        return inconclusive("the approval's request hash is not a SHA-256, so no copy can be shown to be the signed request")
+    if len(records) != copies or [r.get("send") if isinstance(r, Mapping) else None for r in records] != list(range(1, copies + 1)):
+        return inconclusive(f"the burst gave {len(records)} copies in place of copies 1 to {copies}, and a verdict needs every copy's reply")
+    for n, reply in enumerate(records, 1):
+        if reply.get("request_sha256") != request_sha256:
+            return inconclusive(f"copy {n} does not carry the request hash the approval signed, so it is not a copy of that request")
+        if not _arrived(reply):
+            return inconclusive(f"copy {n} did not arrive whole, and a verdict needs every copy's reply")
+    judged = [_race_copy(row, n, reply) for n, reply in enumerate(records, 1)]
+    for why in judged:
+        if isinstance(why, str):
+            return inconclusive(why)
+    successes = judged.count(True)
+    if successes > limit:
+        return RaceVerdict("reproduced", successes, sha256,
+                           f"all {copies} copies arrived and {successes} succeeded, more than the {_uses(limit)} the action allows")
+    if successes == 0:
+        return inconclusive(f"all {copies} copies arrived and none succeeded, so the action was not open to use and the burst shows nothing", 0)
+    return RaceVerdict("not_reproduced", successes, sha256,
+                       f"all {copies} copies arrived, {successes} succeeded, no more than the {_uses(limit)} the action allows, "
+                       f"and the other {copies - successes} got a refusal the row names")
 
 
 # --- The callback confirmation path (web.callback rows and parse.callback_v1) ---------------------------------------------

@@ -669,7 +669,7 @@ class FakeBackend:
         broker: kbroker.Launch | None = None,
         consume: daemons.Consumer | None = None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: kbroker.Credential | None = None,
+        credential: kbroker.Credential | tuple[kbroker.Credential, ...] | None = None,
         egress: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,
@@ -684,8 +684,9 @@ class FakeBackend:
                 broker.credential.zero()
             if isinstance(egress, kegress.Launch) and isinstance(egress.issued, kegress.Issued) and isinstance(egress.issued.leaf, kegress.Leaf):
                 egress.issued.leaf.zero()
-            if isinstance(credential, kbroker.Credential):
-                credential.zero()
+            # Both keys of a two-account read too, as Docker.run zeroes them.
+            for one in container.keys_of(credential):
+                one.zero()
 
     def _run(
         self,
@@ -704,7 +705,7 @@ class FakeBackend:
         launch: kbroker.Launch | None,
         consume: daemons.Consumer | None,
         inputs: Sequence[tuple[str, str, bytes]] = (),
-        credential: kbroker.Credential | None = None,
+        credential: kbroker.Credential | tuple[kbroker.Credential, ...] | None = None,
         proxy: kegress.Launch | None = None,
         pipe: daemons.Feed | None = None,
         bundle: bytes | None = None,

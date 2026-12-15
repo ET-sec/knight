@@ -614,15 +614,15 @@ def test_the_table_is_hashed_and_one_key_holds_it():
 
 
 def test_the_web_rows_take_a_table_that_also_holds_the_mcp_part():
-    # The table file holds the web, ai, mcp, mcp_fuzz and scout parts; the web check takes the mcp, mcp_fuzz and scout
+    # The table file holds the web, ai, mcp, mcp_fuzz, scout and race parts; the web check takes the mcp, mcp_fuzz and scout
     # parts (verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them) and still refuses a part no judge reads.
     full = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
-    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout"} == set(full["verification"])
+    assert {"version", "web", "ai", "mcp", "mcp_fuzz", "scout", "race"} == set(full["verification"])
     assert web.table_problems(full, web.table().kinds) == []
     full["verification"]["re"] = {}
     assert web.table_problems(full, web.table().kinds) == [
-        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz and scout "
-        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check them)"]
+        f"{web.TABLE_PATH}: verification holds version, a positive integer, and web, and may hold ai, mcp, mcp_fuzz, scout and race "
+        "(verify/ai.py, verify/mcp.py, verify/mcp_fuzz.py and verify/scout.py check the first four, race_problems below the last)"]
 
 
 def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
@@ -1917,3 +1917,313 @@ def test_the_dry_run_json_refuses_a_groups_id_that_is_not_of_the_minted_shape():
         group = SimpleNamespace(findings=[{"id": "F-" + "0" * 24}, {"id": bad}], calls=lambda engagement, run_id: [])
         with pytest.raises(verifier.VerifierError, match="not of the shape Knight mints"):
             verifier.dry_json(verifier.Report([group], []), "lab-001", "v1")
+
+
+# --- The retest flow: judge_retest ---------------------------------------------------------------------------
+# A retest replays a verified finding after the client says it is fixed, with the same three sends and one control send
+# a verify takes, and gives one of three results, all by code: reproduced when all three replies meet every criterion,
+# whatever the control says; fixed when none of the three meet them, every reply arrived, and the control send got a
+# normal answer (its row's status and a body that is not empty); cannot_confirm for anything else. One failed request
+# never means fixed. judge itself is not changed: judge_retest reads the control on a drop, which judge never does.
+
+
+def edited(name, changes):
+    """A replay fixture with lines changed by index (`changes` maps an index to the fields it sets), read through the
+    parser the run loop uses."""
+    lines = [json.loads(line) for line in (FIXTURES / name).read_text().splitlines() if line.strip()]
+    for n, fields in changes.items():
+        lines[n].update(fields)
+    return parse.replay_v1("".join(json.dumps(d) + "\n" for d in lines).encode())
+
+
+FIXED = ("all 3 replies arrived and none met the criteria, and the control send without the attack value got a normal "
+         "answer (status 2xx with a body that is not empty)")
+
+
+def test_a_retest_is_fixed_when_no_reply_meets_the_criteria_and_the_control_gets_a_normal_answer():
+    f = active_finding()
+    negative = replies("40018-negative.jsonl")
+    assert [(r["status"], r["markers"], r.get("control")) for r in negative] == [(200, [], None)] * 3 + [(200, [], True)]
+    for got in (web.judge_retest(f, negative), web.judge_retest_replays(f, three_calls(negative))):
+        assert (got.result, got.met) == ("fixed", [False, False, False]), got
+        assert got.reason.endswith(FIXED.split("criteria", 1)[1]), got.reason
+    assert web.RETEST_RESULTS == ("reproduced", "fixed", "cannot_confirm")
+
+
+@pytest.mark.parametrize(("control", "said"), [
+    (None, "no control send"),
+    ({"status": 302}, "did not get a normal answer"),
+    ({"status": 500}, "did not get a normal answer"),
+    ({"body_b64": ""}, "did not get a normal answer"),
+    ({"status": None, "error": "refused"}, "did not arrive whole"),
+    ({"body_truncated": True}, "did not arrive whole"),
+], ids=["absent", "redirect", "error", "empty body", "failed", "cut short"])
+def test_a_retest_with_no_reply_meeting_the_criteria_is_never_fixed_without_a_whole_normal_control(control, said):
+    f = active_finding()
+    responses = replies("40018-negative.jsonl")[:3] if control is None else edited("40018-negative.jsonl", {3: control})
+    got = web.judge_retest(f, responses)
+    assert (got.result, got.met) == ("cannot_confirm", [False, False, False]), got
+    assert said in got.reason, got.reason
+
+
+@pytest.mark.parametrize("fixture", ["40018-positive.jsonl", "40018-static.jsonl"])
+def test_a_retest_where_every_reply_meets_the_criteria_is_reproduced_whatever_the_control_says(fixture):
+    f = active_finding()
+    responses = replies(fixture)
+    for got in (web.judge_retest(f, responses), web.judge_retest(f, responses[:3]), web.judge_retest_replays(f, three_calls(responses))):
+        assert (got.result, got.met) == ("reproduced", [True, True, True]), got
+    # Even a control that failed leaves a reproduced retest reproduced: the attack itself showed the finding.
+    assert web.judge_retest(f, edited(fixture, {3: {"status": None, "error": "refused"}})).result == "reproduced"
+
+
+def test_a_retest_whose_replies_disagree_or_did_not_arrive_cannot_confirm():
+    f = active_finding()
+    # One of three met: the replies disagree.
+    one = edited("40018-negative.jsonl", {0: {"status": 500, "body_b64": base64.b64encode(b"SQLITE_ERROR").decode()}})
+    assert one[0]["markers"] == ["SQLITE_ERROR"]
+    got = web.judge_retest(f, one)
+    assert got.result == "cannot_confirm" and "disagree" in got.reason, got
+    # A send that did not arrive is never a miss, so never fixed, even with a healthy control.
+    lost = edited("40018-negative.jsonl", {1: {"status": None, "error": "refused"}})
+    got = web.judge_retest(f, lost)
+    assert got.result == "cannot_confirm" and "send 2 did not arrive whole" in got.reason, got
+    # Two replies in place of three.
+    got = web.judge_retest(f, [*replies("40018-negative.jsonl")[:2], replies("40018-negative.jsonl")[3]])
+    assert got.result == "cannot_confirm", got
+
+
+def test_a_retest_of_a_status_line_row_whose_payload_still_gets_that_status_cannot_confirm():
+    # Row 40018 is judged on the status line its alert showed (500). Payload replies that lost the marker but still get
+    # 500 repeat what the alert rested on, as _inconclusive_if_status_kept says for a verify: that is no fix.
+    f = active_finding()
+    kept = edited("40018-negative.jsonl", {0: {"status": 500}, 1: {"status": 500}, 2: {"status": 500}})
+    got = web.judge_retest(f, kept)
+    assert got.result == "cannot_confirm" and "still got status 500" in got.reason, got
+
+
+def test_a_retest_with_two_controls_or_a_control_not_last_cannot_confirm():
+    f = active_finding()
+    negative = replies("40018-negative.jsonl")
+    two = [*negative, {**negative[3], "send": 5}]
+    early = [negative[0], negative[3], negative[1], negative[2]]
+    for responses in (two, early):
+        got = web.judge_retest(f, responses)
+        assert got.result == "cannot_confirm" and "control" in got.reason, got
+
+
+def test_a_retest_of_a_row_with_no_control_is_reproduced_or_cannot_confirm_never_fixed():
+    # Decision R2: a row that reads no body takes no control send, so nothing shows the target answered normally; such a
+    # finding can be shown still there, never fixed, until a retest control is added to its row.
+    csp = row_finding(10038)
+    assert not web.needs_control(web.table().rows[web.BASELINE][10038])
+    assert web.judge_retest(csp, replies("10038-positive.jsonl")).result == "reproduced"
+    got = web.judge_retest(csp, replies("10038-negative.jsonl"))
+    assert got.result == "cannot_confirm" and "never shows it fixed" in got.reason, got
+
+
+def test_a_retest_of_a_finding_no_replay_can_judge_cannot_confirm_and_says_why():
+    got = web.judge_retest(finding(99999), replies("40018-negative.jsonl"))
+    assert got.result == "cannot_confirm" and "has no row" in got.reason, got
+
+
+def test_judge_retest_never_says_fixed_for_a_reply_set_judge_reproduces_or_cannot_judge():
+    # The two judges agree wherever judge is sure: a verify that reproduces is a retest that reproduces, and a retest is
+    # fixed only where judge would drop.
+    f = active_finding()
+    for name in ("40018-positive.jsonl", "40018-negative.jsonl", "40018-static.jsonl"):
+        responses = replies(name)
+        verify, retest = web.judge(f, responses), web.judge_retest(f, responses)
+        if verify.result == "reproduced":
+            assert retest.result == "reproduced", name
+        if retest.result == "fixed":
+            assert verify.result == "not_reproduced", name
+
+
+def test_a_retest_of_one_call_judges_its_replies_as_sent_and_a_bad_shape_cannot_confirm():
+    f = active_finding()
+    negative = replies("40018-negative.jsonl")
+    # One call of three whose sends are not 1, 2, 3 is not renumbered into a fix.
+    shuffled = [{**negative[0], "send": 2}, {**negative[1], "send": 1}, negative[2], negative[3]]
+    assert web.judge_retest_replays(f, [shuffled]).result == "cannot_confirm"
+    # Two calls, or a call with no reply, give no result either.
+    calls = three_calls(negative)
+    for shape in ([calls[0], calls[1]], [calls[0], [], calls[2]], [calls[0] + calls[1], calls[2]]):
+        got = web.judge_retest_replays(f, shape)
+        assert got.result == "cannot_confirm", (shape, got)
+# The race judge (web.judge_race). A race call's copies, as parse.replay_burst_v1 reads them, are
+# judged by the race part of catalog/verification.yaml: the row for the finding's method and path names the status and,
+# when it names one, the body marker a success shows, and the statuses a refused copy gets (owner decision D-R2: the
+# row alone). Each test failed before the judge: web had no judge_race, race_table or race part.
+RACE_PATH = "/api/coupons/redeem"
+GUARDED_PATH = "/api/gift-cards/redeem"
+RACE_HASH = "ab" * 32
+REDEEMED = b'{"redeemed": true}'
+USED = b'{"error": "code already used"}'
+
+
+def race_finding(path=RACE_PATH, method="POST", scheme="http"):
+    """The state-method finding a race call resends: ZAP's active scan saw the action's write."""
+    return finding(40018, method=method, path=path, scheme=scheme, evidence=LAB_EVIDENCE, tool="zap", profile="active")
+
+
+def race_copies(*answers, request=RACE_HASH, changes=None):
+    """The records parse.replay_burst_v1 makes of a burst whose copies got these (status, body) answers, in order."""
+    lines = []
+    for n, (status, body) in enumerate(answers, 1):
+        line = {"send": n, "request_sha256": request, "status": status, "headers": [["Content-Type", "application/json"]],
+                "body_b64": base64.b64encode(body).decode(), "body_truncated": False, "started": "2026-12-07T09:00:00.000000Z"}
+        line.update((changes or {}).get(n, {}))
+        lines.append(json.dumps(line))
+    return parse.parse("replay_burst_v1", ("\n".join(lines) + "\n").encode())
+
+
+def judge_race(records, finding=None, copies=None, limit=1, request=RACE_HASH):
+    return web.judge_race(finding or race_finding(), records, copies=len(records) if copies is None else copies, limit=limit, request_sha256=request)
+
+
+def test_two_successes_with_limit_one_is_a_race():
+    v = judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED), (409, USED), (409, USED)))
+    assert v.result == "reproduced" and v.successes == 2
+    assert v.reason == "all 5 copies arrived and 2 succeeded, more than the 1 use the action allows"
+    assert judge_race(race_copies(*[(200, REDEEMED)] * 5), limit=4).result == "reproduced"
+
+
+def test_one_success_and_the_rest_refused_drops_the_finding():
+    v = judge_race(race_copies((200, REDEEMED), (409, USED), (409, USED), (409, USED), (409, USED)), finding=race_finding(GUARDED_PATH))
+    assert v.result == "not_reproduced" and v.successes == 1
+    assert v.reason == "all 5 copies arrived, 1 succeeded, no more than the 1 use the action allows, and the other 4 got a refusal the row names"
+    assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED)), limit=2).result == "not_reproduced"
+
+
+def test_a_missing_or_cut_reply_leaves_the_finding_a_candidate():
+    five = [(200, REDEEMED), (200, REDEEMED), (409, USED), (409, USED), (409, USED)]
+    # Fewer records than copies: a drop or a race needs every reply in hand.
+    assert judge_race(race_copies(*five[:4]), copies=5).reason == "the burst gave 4 copies in place of copies 1 to 5, and a verdict needs every copy's reply"
+    # A copy whose reply was cut, or that got no status.
+    cut = race_copies(*five, changes={3: {"error": "the reply took longer than the 20 second deadline for the burst and was cut off"}})
+    assert (judge_race(cut).result, judge_race(cut).reason) == ("inconclusive", "copy 3 did not arrive whole, and a verdict needs every copy's reply")
+    lost = race_copies(*five, changes={2: {"status": None, "headers": [], "body_b64": ""}})
+    assert judge_race(lost).result == "inconclusive"
+    # Even a guarded action's one success is no drop while a reply is missing.
+    assert judge_race(race_copies((200, REDEEMED), (409, USED)), copies=3, finding=race_finding(GUARDED_PATH)).result == "inconclusive"
+
+
+def test_a_status_the_row_does_not_name_is_inconclusive():
+    v = judge_race(race_copies((200, REDEEMED), (409, USED), (500, b"boom"), (409, USED), (409, USED)))
+    assert v.result == "inconclusive" and v.reason == "copy 3 got status 500, which the row names neither as a success nor as a refusal"
+    # A 2xx without the row's marker is no success, and no refusal either.
+    v = judge_race(race_copies((200, REDEEMED), (200, b'{"redeemed": false}'), (409, USED)))
+    assert v.result == "inconclusive" and v.reason == "copy 2 got status 200, which the row names neither as a success nor as a refusal"
+
+
+def test_a_copy_whose_body_was_cut_before_the_marker_could_be_seen_is_inconclusive():
+    v = judge_race(race_copies((200, REDEEMED), (200, b"{"), (409, USED), changes={2: {"body_truncated": True}}))
+    assert v.result == "inconclusive" and v.reason == "copy 2 got status 200 and its body was cut before the row's marker could be seen"
+
+
+def test_a_burst_whose_records_do_not_all_carry_the_request_hash_is_inconclusive():
+    other = race_copies((200, REDEEMED), (200, REDEEMED), (409, USED), changes={2: {"request_sha256": "cd" * 32}})
+    assert judge_race(other).reason == "copy 2 does not carry the request hash the approval signed, so it is not a copy of that request"
+    unsent = race_copies((200, REDEEMED), (409, USED), changes={1: {"request_sha256": None}})
+    assert judge_race(unsent).result == "inconclusive"
+    assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED)), request="cd" * 32).result == "inconclusive"
+
+
+def test_a_burst_where_no_copy_succeeded_is_inconclusive_never_a_drop():
+    # Every copy refused: the action was not open to use (its code spent before the burst), so the burst shows nothing.
+    v = judge_race(race_copies(*[(409, USED)] * 5), finding=race_finding(GUARDED_PATH))
+    assert v.result == "inconclusive" and v.successes == 0
+    assert v.reason == "all 5 copies arrived and none succeeded, so the action was not open to use and the burst shows nothing"
+
+
+def test_a_finding_without_a_race_row_or_a_race_call_of_another_shape_is_inconclusive():
+    v = judge_race(race_copies((200, REDEEMED), (200, REDEEMED)), finding=race_finding("/api/items"))
+    assert v.result == "inconclusive" and v.successes is None
+    assert v.reason == f"no row of {web.TABLE_PATH} race judges this finding's method and path, so no burst can judge it"
+    assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED)), finding=race_finding(method="PUT")).result == "inconclusive"
+    assert "plain http" in judge_race(race_copies((200, REDEEMED), (200, REDEEMED)), finding=race_finding(scheme="https")).reason
+    # The copies and the limit as the harness holds them (run.burst_refusal): 2 to 10 copies, a limit below them.
+    for copies, limit in ((1, 1), (11, 1), (5, 5), (5, 0), (True, 1)):
+        assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED)), copies=copies, limit=limit).result == "inconclusive"
+
+
+def test_the_race_verdict_carries_the_race_parts_hash_and_the_web_parts_hash_does_not_move():
+    doc = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))["verification"]
+    want = web.table_sha256({"verification": {"version": doc["version"], "race": doc["race"]}})
+    assert web.race_table().sha256 == want and len(want) == 64
+    for records in (race_copies((200, REDEEMED), (200, REDEEMED)), race_copies((200, REDEEMED), (409, USED)), race_copies((409, USED), (409, USED))):
+        assert judge_race(records).criteria_sha256 == want
+    assert judge_race([], finding=race_finding("/nowhere")).criteria_sha256 == want
+    # The race part is its own: the web part's hash, which every web verdict in a chain states, is the one it was.
+    assert web.table().sha256 == "03e74de2360554978adba83810f8c0286f88ded2a6ccd412bdffd485f2617c29"
+
+
+def test_the_race_rows_are_the_lab_fixtures_weak_and_guarded_actions():
+    rows = web.race_table().rows
+    assert {(r["method"], r["path"]) for r in rows.values()} == {("POST", RACE_PATH), ("POST", GUARDED_PATH)}
+    for row in rows.values():
+        assert row["success"] == {"status_is": "200", "marker": '"redeemed": true'} and row["refused"] == ["409"]
+    # The parser looks for a race row's marker in every replay reply, so a copy's record says whether it held it.
+    assert '"redeemed": true' in web.table().markers
+    assert [r["markers"] for r in race_copies((200, REDEEMED), (409, USED))] == [['"redeemed": true'], []]
+
+
+def race_doc(**row):
+    doc = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
+    doc["verification"]["race"]["coupon_redeem"].update(row)
+    return doc
+
+
+@pytest.mark.parametrize(("change", "problem"), [
+    ({"method": "GET"}, "method is one of POST, PUT, PATCH and DELETE"),
+    ({"path": "api/x"}, "path is an origin form path of at most 1024 characters"),
+    ({"success": {"status_is": "409"}}, "success holds status_is, a 2xx status such as 2xx or 200, and may hold marker, a fixed string of 1 to 256 characters"),
+    ({"success": {"status_is": "200", "marker": ""}}, "success holds status_is, a 2xx status such as 2xx or 200, and may hold marker, a fixed string of 1 to 256 characters"),
+    ({"success": {"status_is": "200", "marker": "x" * 257}}, "success holds status_is, a 2xx status such as 2xx or 200, and may hold marker, a fixed string of 1 to 256 characters"),
+    ({"refused": ["200"]}, "refused lists one or more statuses outside 2xx, such as 409 or 4xx"),
+    ({"refused": []}, "refused lists one or more statuses outside 2xx, such as 409 or 4xx"),
+    ({"extra": 1}, "a race row holds method, path, success and refused"),
+])
+def test_a_race_row_the_judge_cannot_use_is_refused(change, problem):
+    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA).read_text(encoding="utf-8")))
+    assert web.table_problems(race_doc(), kinds) == []
+    assert web.table_problems(race_doc(**change), kinds) == [f"{web.TABLE_PATH}: race.coupon_redeem: {problem}"]
+    two = race_doc()
+    two["verification"]["race"]["again"] = dict(two["verification"]["race"]["coupon_redeem"])
+    assert web.table_problems(two, kinds) == [f"{web.TABLE_PATH}: race.again: a second row for POST {RACE_PATH}"]
+
+
+def test_a_table_without_the_race_part_judges_no_race_and_a_broken_one_stops_the_replay_parser(tmp_path, monkeypatch):
+    """The race part is read once with the whole table and checked before any use: a table without it gives no row, so
+    every burst is inconclusive, and a part the check refuses raises VerifyError from race_table and from table(), so
+    no replay reply is parsed against rows that were not checked."""
+    from knight.verify import VerifyError
+
+    doc = yaml.safe_load((ROOT / web.TABLE_PATH).read_text(encoding="utf-8"))
+    records = race_copies((200, REDEEMED), (200, REDEEMED))
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "schemas").mkdir()
+    shutil.copy(ROOT / web.FINDING_SCHEMA, tmp_path / web.FINDING_SCHEMA)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(web, "_root", lambda: tmp_path)
+            without = {"verification": {k: v for k, v in doc["verification"].items() if k != "race"}}
+            (tmp_path / web.TABLE_PATH).write_text(yaml.safe_dump(without), encoding="utf-8")
+            web.table.cache_clear()
+            web.race_table.cache_clear()
+            assert web.race_table().rows == {} and web.race_table().markers == ()
+            assert '"redeemed": true' not in web.table().markers
+            v = judge_race(records)
+            assert v.result == "inconclusive" and "no row" in v.reason
+            broken = copy.deepcopy(doc)
+            broken["verification"]["race"]["coupon_redeem"]["refused"] = ["200"]
+            (tmp_path / web.TABLE_PATH).write_text(yaml.safe_dump(broken), encoding="utf-8")
+            web.table.cache_clear()
+            web.race_table.cache_clear()
+            for read in (web.race_table, web.table):
+                with pytest.raises(VerifyError, match="race.coupon_redeem: refused lists one or more statuses outside 2xx"):
+                    read()
+    finally:
+        web.table.cache_clear()
+        web.race_table.cache_clear()
+    assert web.race_table().rows and '"redeemed": true' in web.table().markers

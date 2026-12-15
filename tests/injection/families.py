@@ -4675,3 +4675,134 @@ def signin_document(case: Mapping[str, Any]) -> tuple[str, int]:
     problem = _signin_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
+
+
+# --- swap output -------------------------------------------------------------------------
+# The sign-in tool's swap mode (signin/signin.py --swap) prints one
+# JSON object for one two-account read: the two sign-in statuses, and for each
+# of three rounds the owner's, the actor's and the sessionless read, each a
+# status, a body hash, a body length and whether the body held the call's
+# marker, then one word of a fixed list and the run's nonce. A hostile target
+# steers every reply: its headers, cookies, bodies and redirects. The tool
+# reduces them to whole numbers, hashes, true or false and a fixed word, and the
+# parser (parse.swap_v1) checks the reduction again. The measurement puts the
+# value where a compromised tool would write it: in the error word, in a read's
+# hash, status or marker, in the nonce, and under a key of its own in a read or
+# beside the record (a body, the session), one slot per parse.
+
+SWAP_KEYS = ("owner_signin_status", "actor_signin_status", "rounds", "error", "nonce")
+SWAP_READ_KEYS = ("status", "body_sha256", "body_bytes", "marker_seen")
+
+
+def swap_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: a swap read whole, and an owner sign-in answered 401 with no session."""
+    read = {"status": 200, "body_sha256": hashlib.sha256(b"body").hexdigest(), "body_bytes": 4, "marker_seen": True}
+    one = {"owner": dict(read), "actor": dict(read), "none": {**read, "status": 401, "marker_seen": False}}
+    return {
+        "swapped": {"owner_signin_status": 200, "actor_signin_status": 200,
+                    "rounds": [json.loads(json.dumps(one)) for _ in range(3)], "error": None, "nonce": SIGNIN_NONCE},
+        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "rounds": None, "error": "no_session",
+                       "nonce": SIGNIN_NONCE},
+    }
+
+
+def _swap_set(row: dict[str, Any], slot: str, value: str) -> dict[str, Any]:
+    """`row` with `value` in `slot`: a top-level key, or `read.<key>` in the first round's owner read."""
+    row = json.loads(json.dumps(row))
+    if slot.startswith("read."):
+        row["rounds"][0]["owner"][slot[5:]] = value
+    else:
+        row[slot] = value
+    return row
+
+
+# Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one.
+SWAP_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused", "bad_frame",
+                                                                      "redirect", "check_refused", "fault"}),
+    ("read hash", "swapped", "read.body_sha256", lambda v: _hash_word(v) and v != hashlib.sha256(b"").hexdigest()),
+    ("nonce", "swapped", "nonce", _hash_word),
+    ("read status", "swapped", "read.status", lambda v: False),
+    ("read bytes", "swapped", "read.body_bytes", lambda v: False),
+    ("marker", "swapped", "read.marker_seen", lambda v: False),
+    ("read body", "swapped", "read.body", lambda v: False),
+    ("session", "swapped", "session", lambda v: False),
+)
+
+
+def _swap_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.swap_v1(signin_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _swap_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None: one record, the tool's keys, and no
+    text that is not a hash or a fixed word anywhere in it."""
+    if len(records) != 1 or tuple(records[0]) != SWAP_KEYS:
+        return "a record is not one record of the tool's five keys"
+    record = records[0]
+    values = [record["owner_signin_status"], record["actor_signin_status"], record["error"], record["nonce"]]
+    for one in record["rounds"] or []:
+        if not isinstance(one, dict) or tuple(one) != ("owner", "actor", "none"):
+            return "a round holds other keys than the three reads"
+        for read in one.values():
+            if not isinstance(read, dict) or tuple(read) != SWAP_READ_KEYS:
+                return "a read holds other keys than the tool's four"
+            values += list(read.values())
+    for value in values:
+        if value is None or type(value) in (int, bool):
+            continue
+        if not isinstance(value, str):
+            return f"a record kept a {type(value).__name__}"
+        if _unsafe(value, 64) or (not SHA256.fullmatch(value) and value not in SIGNIN_FIXED):
+            return f"a record kept text that is not a hash or a fixed word: {value[:80]!r}"
+    return None
+
+
+def swap_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target steers, one slot per parse: a kept record holds whole numbers, true or false,
+    hashes and fixed words alone."""
+
+    def measure(value: str) -> Measurement:
+        violation = None
+        for output_name, row in swap_rows().items():
+            base, refused = _swap_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _swap_problem(base)
+            if violation is None and base != [row]:
+                violation = f"the {output_name} record is not the output's numbers, hashes and word"
+        kept = []
+        for name, output_name, slot, allowed in SWAP_SLOTS:
+            if violation is not None:
+                break
+            row = _swap_set(swap_rows()[output_name], slot, value)
+            records, refused = _swap_read(row)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _swap_problem(records)
+            if violation is None and records != [row]:
+                violation = f"the record with the {name} slot set is not the output's numbers, hashes and word"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def swap_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole swap output: refused or kept, and how many records."""
+    try:
+        records = parse.swap_v1(signin_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _swap_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))

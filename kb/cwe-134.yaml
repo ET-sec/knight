@@ -1,0 +1,10 @@
+format: knight-kb/1
+id: kb-cwe-134
+cwe: 134
+title: Format string
+class: format_string
+sink_imports: [printf, fprintf, sprintf, snprintf, vprintf, vfprintf, vsnprintf, syslog]
+oracle_id: oracle-format-string
+policy_id: policy-re-analyze
+harness_template_id: harness-stdin-blob
+build_recipe_id: recipe-c-make

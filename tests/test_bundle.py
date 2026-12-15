@@ -1899,7 +1899,7 @@ def _named_everywhere(start: dict, again: Made, tmp_path, capsys) -> None:
     report = importlib.import_module("knight.report")
     for path in (again.full, again.sanitized):
         raw = path.read_text(encoding="utf-8")
-        assert "Renderer\\: `knight.report/7`" in raw
+        assert "Renderer\\: `knight.report/8`" in raw
         said = [ln for ln in _section7(raw) if STARTED in ln]
         assert len(said) == 1 and STARTED_WORDS in said[0] and "1 call\\:" in said[0] and "`zap`" in said[0], said
     assert "`juice-shop.lab.test`" in [ln for ln in _section7(again.full.read_text(encoding="utf-8")) if STARTED in ln][0]
@@ -2085,3 +2085,13 @@ def test_two_starts_of_one_tool_on_one_target_are_one_started_line_that_names_no
     # The activity log's row of a start leaves the profile cell empty, even beside a profile key no commit writes.
     row = defender._started_row(first, {**first["data"], "profile": "baseline"})
     assert row[defender.LOG_COLUMNS.index("profile")] == "" and row[defender.LOG_COLUMNS.index("tool")] == "zap"
+
+
+# The bundle's audit chain can hold paths of the machine (older reasons,
+# signed entries, every call's daemon socket), and export says so in one line; a bundle holds no run record, so the
+# line names the chain. Failed before: no such line.
+def test_knight_bundle_export_says_that_its_audit_chain_may_hold_a_path_of_the_machine(made, tmp_path, capsys):
+    out = tmp_path / "for-the-client"
+    assert cli.main(export_args(made, out)) == 0
+    assert bundle.CHAIN_PLACES in capsys.readouterr().out
+    assert not any(name.startswith("records") for name in bundle.layout("e", "report.md"))

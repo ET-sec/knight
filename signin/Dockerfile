@@ -3,11 +3,14 @@
 # and port the gate approved, and prints statuses and hashes alone. It was the
 # replay tool's sign-in mode until the client that carries a credential got an
 # image of its own. Standard library only, so nothing is
-# installed. Base pinned by digest, the same one the replay tool, the crawler
-# and the MCP call client use, so one pin serves them. Knight builds this
+# installed. Base pinned by digest: python:3.15-slim-trixie as the registry
+# served it on 2026-12-10 (Python 3.15.3), the digest the replay tool, the
+# crawler and the MCP call client pin too. This pin once stayed on an older
+# digest when theirs moved, so a test holds it to this one by name
+# (tests/test_check_python_cleanup.py). Knight builds this
 # locally and tags it by the hash of this folder. pip, ensurepip and every
 # shell are removed, and the build fails if pip or ensurepip is left.
-FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 # The trust list an https request checks a certificate against: Mozilla's
 # bundle, config/authorization/cacert.pem byte for byte, made read only and

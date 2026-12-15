@@ -396,3 +396,39 @@ verification:
     ollama: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-inspector: {same: [platform, auth_required], same_when_both_read: [version]}
     mcp-endpoint: {same: [platform, auth_required], same_when_both_read: [version]}
+  # The race rows: what a race call's copies must show, judged by
+  # verify/web.py judge_race. A race call (profiles/web/replay.race.yaml)
+  # resends one recorded state-changing request as a burst of 2 to 10 copies
+  # released together, and the action allows `limit` uses, a signed input. One
+  # row per single-use action, keyed by a name:
+  #   method    the request's method: POST, PUT, PATCH or DELETE
+  #   path      the request's path, in origin form; the row judges the finding
+  #             whose method and path are these
+  #   success   what a copy that took a use shows: status_is, a 2xx status,
+  #             and optionally marker, a fixed string its body holds
+  #   refused   the statuses a copy the action turned away gets, outside 2xx
+  # A burst is `reproduced` (a race) when every copy's reply arrived and more
+  # than `limit` succeeded, `not_reproduced` when every reply arrived, at least
+  # one and at most `limit` succeeded and every other was refused, and
+  # `inconclusive` otherwise: a copy missing, cut, not of the signed request or
+  # with a status the row does not name, or no copy succeeding. The rule is the
+  # row alone, so an action without a row is never
+  # judged. The part is hashed on its own with the version, and every race
+  # verdict states that hash; web.table().sha256 does not cover it. The
+  # parser looks for each row's marker in every replay reply's body, as for
+  # the web rows' markers.
+  #
+  # The two rows are the lab's single-use coupon actions in apishop: the weak
+  # one reads a code's state, waits, then marks it used, so a burst takes more
+  # than one use; the guarded one checks and marks under one lock.
+  race:
+    coupon_redeem:
+      method: POST
+      path: /api/coupons/redeem
+      success: {status_is: "200", marker: '"redeemed": true'}
+      refused: ["409"]
+    gift_card_redeem:
+      method: POST
+      path: /api/gift-cards/redeem
+      success: {status_is: "200", marker: '"redeemed": true'}
+      refused: ["409"]

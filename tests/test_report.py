@@ -606,7 +606,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     path, pub = signed
     notes = report.load_notes(NOTES)
     assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", "knight.report/5",
-                                "knight.report/6", "knight.report/7") and report.RENDERER == "knight.report/7"
+                                "knight.report/6", "knight.report/7", "knight.report/8") and report.RENDERER == "knight.report/8"
     old = report.build(ENGAGEMENT, scope.verify(*signed), None, notes, renderer="knight.report/1")
     raws = {"full": report.render(old, "full"), "sanitized": report.render(report.sanitize(old, ENGAGEMENT), "sanitized")}
     assert b"Renderer\\: `knight.report/1`" in raws["full"] and b"Replay 1 of" not in raws["full"]
@@ -635,10 +635,10 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     assert json.loads(signature["data"]["statement"])["renderer"] == "knight.report/1"
     for tier in report.TIERS:
         assert report.lint(kept[tier], ENGAGEMENT, pub=pub, scope=path, notes=NOTES, signed=True) == [], tier
-    # The same chain under knight.report/7, the renderer new reports take, names every replay entry, and lints too.
+    # The same chain under knight.report/8, the renderer new reports take, names every replay entry, and lints too.
     new = report.build(ENGAGEMENT, scope.verify(*signed), None, notes)
     raw = report.render(new, "full")
-    assert b"Renderer\\: `knight.report/7`" in raw
+    assert b"Renderer\\: `knight.report/8`" in raw
     (ver,) = rows_with(raw, 4, "Verified: ")
     assert f", judged on replay entries {entries_said(seqs)}: " in ver[0] and seqs_of(raw, ver[1]) == {v["seq"], *seqs}
     (again,) = rows_with(raw, 4, "Reproduced again: ")
@@ -646,7 +646,7 @@ def test_a_report_rendered_as_report_1_still_lints_and_cites_one_entry(home, key
     (row,) = rows_with(raw, 6, f": the verifier could not decide at audit chain entry {stuck['seq']}: ")
     assert {r["seq"] for r in c["tried"]} <= seqs_of(raw, row[1])
     kept_new, entry = report.write(new, "full", raw)
-    assert entry["data"]["renderer"] == "knight.report/7"
+    assert entry["data"]["renderer"] == "knight.report/8"
     assert report.lint(kept_new, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == []
     # A renderer this version does not hold renders nothing.
     with pytest.raises(report.ReportError, match="knight.report/99"):
@@ -722,12 +722,13 @@ def on_knight_net(monkeypatch, basis: str) -> list[int]:
 def test_renderer_4_is_the_default_and_3_still_renders_and_lints(home, signed):
     # New reports took knight.report/5, and /1 to /3 stay renderable, so a report any of them wrote
     # still lints. New reports moved to knight.report/6, and the started call line to /7; /5 and /6 stay
-    # renderable too. A renderer this version does not hold renders nothing.
+    # renderable too, and an earlier decision moves new reports to /8. A renderer this version does not hold renders nothing.
     report = importlib.import_module("knight.report")
-    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN) and report.RENDERER == SEVEN
+    assert report.RENDERERS == ("knight.report/1", "knight.report/2", "knight.report/3", "knight.report/4", FIVE, SIX, SEVEN, EIGHT)
+    assert report.RENDERER == EIGHT
     verified_csp()
     model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
-    assert model.renderer == SEVEN
+    assert model.renderer == EIGHT
     four, three_ = render_and_lint(signed, FIVE), render_and_lint(signed, "knight.report/3")
     for tier in report.TIERS:
         assert b"Renderer\\: `knight.report/5`" in four[tier] and b"Renderer\\: `knight.report/3`" in three_[tier]
@@ -771,8 +772,10 @@ def test_the_by_design_table_is_per_renderer_and_a_3_report_lints_with_its_own(h
 # --- knight.report/6: two more by-design rows, the ATLAS line, the relay's calls, public hashes ---
 
 SIX = "knight.report/6"
-# The renderer new reports take since the started call line of section 7.
+# The renderer of the started call line of section 7.
 SEVEN = "knight.report/7"
+# The renderer new reports take since the machine's places became fixed words in Knight's own words.
+EIGHT = "knight.report/8"
 # The two rows knight.report/6 adds to what Knight does not test by design (plan Decision 9), in the plan's words.
 STDIO_ROW = ("MCP servers run as a local program (stdio)",
              "Knight refuses a stdio server in this version. Starting one would run untrusted code on Knight's own machine, which only a "
@@ -2020,7 +2023,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
     entry = entries[0]
     d = entry["data"]
-    assert d["tier"] == "full" and d["renderer"] == SEVEN
+    assert d["tier"] == "full" and d["renderer"] == EIGHT
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
     assert d["sha256"] == hashlib.sha256(copy.read_bytes()).hexdigest()
     assert d["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
@@ -2119,9 +2122,12 @@ def seqs_of(raw: bytes, cid: str) -> set[int]:
     return {int(s) for s in re.findall(r"[0-9]+", index_rows(raw)[cid][2])}
 
 
-def refused_call(target="juice-shop.lab.test", reasons=("refused for the test",), failure_class=None, run_id="rx", lane="web", tool="zap", profile="baseline"):
-    """A refused call's record and chain entry, as the run loop writes them; its entry."""
-    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": target}
+def refused_call(target="juice-shop.lab.test", reasons=("refused for the test",), failure_class=None, run_id="rx", lane="web", tool="zap", profile="baseline",
+                 inputs=None):
+    """A refused call's record and chain entry, as the run loop writes them; its entry. With `inputs`, the call's record
+    holds them."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": target,
+            **({"inputs": inputs} if inputs is not None else {})}
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("refused", call, reasons=list(reasons), failure_class=failure_class), {})
     return last_call()
@@ -3821,7 +3827,7 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     assert set(said) == {"engagement", "at", "renderer", "tiers", "verified", "dropped", "candidates", "not_tested_sha256", "notes_sha256",
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
-    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, SEVEN, sha)
+    assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, EIGHT, sha)
     # The statement names findings by their keyed ids, so neither signature file carries a raw id.
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
@@ -4446,6 +4452,38 @@ def held_clock(monkeypatch, *more: types.ModuleType, start: tuple[int, ...] = (2
 
     for module in (audit, credential, run, *more):
         monkeypatch.setattr(module, "datetime", Ticking)
+    # The run credential's renewer waits in real seconds on the clock it bound at import, which parity.freeze does not
+    # reach, so a run slowed past RENEW_EVERY by load wrote one credential_renew entry more. Under a
+    # held clock no renewal period passes.
+    monkeypatch.setattr(credential, "Renewer", HeldRenewer)
+
+
+class HeldRenewer(credential.Renewer):
+    """credential.Renewer under the held clock: it starts and stops as the real one does and never renews."""
+
+    def _loop(self) -> None:
+        return
+
+
+def test_the_held_clock_holds_the_run_credentials_renewer(monkeypatch):
+    # A verify under the held clock drained past RENEW_EVERY of wall time on a loaded box, so the
+    # renewer wrote one credential_renew entry more and the golden pair, the joust pair and the demo rendered at an
+    # entry one past their goldens (byte 115). Here three renewal periods pass on the renewer's own clock, as a slow
+    # run's would, and the held clock still lets none renew.
+    from test_credential import _Ticks
+
+    held_clock(monkeypatch)
+    renewed = []
+
+    class Cred:
+        def renew(self):
+            renewed.append(1)
+            return True
+
+    renewer = credential.Renewer(Cred())  # the name dispatch.execute_many looks up when it runs
+    renewer._stop = _Ticks([0.0], 3)
+    renewer._loop()
+    assert renewed == []
 
 
 def golden(name: str, raw: bytes) -> None:
@@ -7348,6 +7386,8 @@ def test_sign_lists_a_garak_candidate_under_report_6_alone(verified, home, monke
     assert said["renderer"] == renderer
     assert said["candidates"] == ([report.keyed_id(ENGAGEMENT, f["id"])] if renderer == SIX else [])
     assert f"still candidates, {1 if renderer == SIX else 0}: {f['id'] if renderer == SIX else 'none'}" in shown
+    # A report with no fixed finding signs no fixed list, and prints none.
+    assert "fixed" not in said and not any(line.startswith("fixed,") for line in shown), shown
 
 
 def test_a_garak_record_the_ai_row_reads_is_not_said_in_section_7(verified, home):
@@ -10051,3 +10091,251 @@ def test_a_second_tier_finding_prints_its_own_title_in_both_tiers_beside_its_rec
         assert "canary marker" not in four, four
     ten = text_of(section(full, 10).encode())
     assert canary["id"] in ten and "PyRIT attack red_teaming raised the canary marker" in ten and f"{canary['severity']['canary_markers']} canary markers in 1 attempt" in ten, ten
+
+
+# A refusal's words became a recorded reason as they
+# were, so a knight.toml that turned bad during a run put the Knight home's full path into the call's reason, the chain
+# kept it, and both tiers printed it, lint clean. The run record and its entry now hold the place as fixed words, and so
+# does every tier. Failed before: the reason held the Knight home.
+@needs_opa
+def test_a_refusal_that_quotes_the_knight_home_is_recorded_and_printed_with_fixed_words(home, signed, docker, monkeypatch):
+    from knight import paths
+
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    where = paths.home()
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    settings = where / "knight.toml"
+    kept = settings.read_bytes() if settings.exists() else None
+    settings.write_text('mode = "odd"\n')
+    try:
+        result = run.execute({**SCAN, "run_id": "odd"}, verified, signed[1])
+    finally:
+        settings.write_bytes(kept) if kept is not None else settings.unlink()
+    assert result.status == "refused", result.reasons
+    # The terminal shows the operator's own path; the record and the entry hold the fixed words, and agree.
+    assert any(r.startswith(f"{where}/knight.toml: mode") for r in result.reasons), result.reasons
+    entry = last_call()
+    assert str(where) not in json.dumps(entry["data"])
+    assert any(r.startswith(paths.KNIGHT_HOME_WORDS + "/knight.toml: mode") for r in entry["data"]["reasons"]), entry["data"]["reasons"]
+    assert json.loads(sealed.text(result.record))["reasons"] == entry["data"]["reasons"]
+    full, clean = plant_tiers(signed)
+    for raw in (full, clean):
+        assert str(where) not in raw.decode() and paths.KNIGHT_HOME_WORDS in raw.decode()
+
+
+# A chain written before this change keeps the Knight home in a reason. From
+# knight.report/8 on Knight's own words print it as fixed words in both tiers, which then lint clean, so an older
+# engagement can be signed and exported again; a report knight.report/7 renders prints and lints as it did.
+# Failed before: the full tier printed the path, and rule 11 refused it for good.
+def test_a_chain_written_before_prints_its_places_as_fixed_words_at_report_8_and_as_it_did_at_report_7(home, signed, monkeypatch):
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    where = str(paths.home())
+    with monkeypatch.context() as m:
+        m.setattr(paths, "unplaced", lambda text, places=None: text)
+        old = refused_call(reasons=(f"cannot read {where}/knight.toml: Invalid value",), run_id="old")
+    assert where in old["data"]["reasons"][0]
+    for renderer, fixed in ((None, True), ("knight.report/7", False)):
+        named = {} if renderer is None else {"renderer": renderer}
+        model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES), **named)
+        clean_model = report.sanitize(model, ENGAGEMENT)
+        full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+        for raw in (full, clean):
+            assert (where in raw.decode()) is not fixed and (f"cannot read {paths.KNIGHT_HOME_WORDS}/knight.toml" in text_of(raw)) is fixed
+        for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+            kept, _entry = report.write(m, tier, raw)
+            assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], (renderer, tier)
+
+
+# A new report renders at knight.report/8 by default, and its header and its chain entry say so.
+def test_a_new_report_renders_at_report_8_by_default(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    assert report.RENDERER == "knight.report/8" and report.RENDERERS[-1] == report.RENDERER and "knight.report/7" in report.NO_PLACES
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    assert model.renderer == "knight.report/8"
+    _kept, entry = report.write(model, "full", report.render(model, "full"))
+    assert entry["data"]["renderer"] == "knight.report/8"
+
+
+# Lint rule 11 searches Knight's own words for a home folder's shape in the sanitized tier, so a
+# reason written on another machine is refused there; a target's own value that equals a place on this machine is
+# never searched, so a target cannot keep a report from linting. Failed before: no rule 11 at the renderer.
+def test_rule_11_reads_knights_words_for_a_home_folder_and_never_a_targets_value(home, signed, monkeypatch):
+    from knight import paths
+
+    report = importlib.import_module("knight.report")
+    shaped = "/" + "/".join(("Users", "someone", ".knight", "knight.toml"))  # built here, so the source holds no such path
+    refused_call(reasons=(f"cannot read {shaped}: Invalid value",), run_id="other")
+    # A target value equal to a place is never searched, and a home folder's shape in Knight's
+    # words prints as ~ in the sanitized tier, so both tiers lint.
+    place = Path(str(paths.home()) + "-target") / "admin"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: place.parent))
+    refused_call(target=f"{place}/panel", run_id="target")
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    assert f"{place}/panel" in full.decode()
+    kept, _entry = report.write(model, "full", full)
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+    kept, _entry = report.write(clean_model, "sanitized", clean)
+    assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == []
+    assert shaped in text_of(full) and "~/.knight/knight.toml" in text_of(clean) and shaped not in text_of(clean)
+
+
+# Three cases: a call whose own text names an
+# input in a home folder (app/x under the home of a user zed), refused as unknown; a tester's signed rejection
+# quoting a target's home path; and a reason a chain written on another machine holds. The full tier prints each as
+# written; the sanitized tier prints the input name by its handle and the two other shapes as ~, holds no home
+# folder's shape, and lints, as the full tier does.
+def test_the_sanitized_tier_writes_a_home_folders_shape_in_knights_words_as_fixed_words_and_lints(home, keys, signed):
+    report = importlib.import_module("knight.report")
+    path, pub = signed
+    zed = "/" + "/".join(("home", "zed", "app", "x"))  # each built here, so the source holds no such path
+    www = "/" + "/".join(("home", "www", "app", "index.php"))
+    other = "/" + "/".join(("Users", "someone", ".knight", "knight.toml"))
+    refused_call(reasons=(f"unknown input {zed!r}; this profile takes passive, target",), run_id="input", inputs={zed: 1})
+    refused_call(reasons=(f"cannot read {other}: Invalid value",), run_id="other")
+    f, _rep, _v = verified_csp()
+    findings.reject(ENGAGEMENT, f["id"], f"the tester read {www} by hand: a false positive", "operator-1", keys[0], pub,
+                    verified_scope=scope.verify(path, pub))
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(NOTES), public_key=pub)
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    full, clean = report.render(model, "full"), report.render(clean_model, "sanitized")
+    assert all(p in text_of(full) for p in (zed, www, other))
+    said = text_of(clean)
+    assert not report.HOME_SHAPE.search(said), said
+    assert f"unknown input '{report._Handles(ENGAGEMENT).of('path', zed)}'" in said
+    assert "the tester read ~/app/index.php by hand" in said and "~/.knight/knight.toml" in said
+    for m, tier, raw in ((model, "full", full), (clean_model, "sanitized", clean)):
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=pub, scope=path, notes=NOTES) == [], tier
+
+
+# A refused call's own text that its reason quotes, an input name holding both kinds of quote or a known input's
+# refused value, is learned from the call as its run record holds it, so the sanitized tier prints none of its words
+# and lints; the full tier prints the reason whole.
+REFUSED_INPUTS = {
+    "a name with both quotes": ({"alpha-secret'beta-secret\"gamma-secret": 1}, ("alpha-secret", "beta-secret", "gamma-secret")),
+    "an enum's value": ({"scheme": "delta-secret-word"}, ("delta-secret-word",)),
+    "a whole number's value": ({"max_depth": "epsilon-secret-word"}, ("epsilon-secret-word",)),
+    # A key inside a value that is a mapping.
+    "a key in a mapping value": ({"scheme": {"zeta-secret-key": 1}}, ("zeta-secret-key",)),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("case", sorted(REFUSED_INPUTS))
+def test_a_refused_calls_quoted_input_prints_by_its_handle_in_the_sanitized_tier(case, home, signed, docker, monkeypatch):
+    report = importlib.import_module("knight.report")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    verified = scope.verify(*signed)
+    run.execute({**SCAN, "run_id": "good"}, verified, signed[1])
+    inputs, words = REFUSED_INPUTS[case]
+    result = run.execute({**SCAN, "run_id": "odd", "inputs": {**SCAN["inputs"], **inputs}}, verified, signed[1])
+    assert result.status == "refused" and all(w in result.reasons[0] for w in words), result.reasons
+    model = report.build(ENGAGEMENT, verified, None, report.load_notes(NOTES))
+    clean_model = report.sanitize(model, ENGAGEMENT)
+    for m, tier in ((model, "full"), (clean_model, "sanitized")):
+        raw = report.render(m, tier)
+        assert all((w in text_of(raw)) == (tier == "full") for w in words), (tier, text_of(raw))
+        kept, _entry = report.write(m, tier, raw)
+        assert report.lint(kept, ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+
+
+# Section 7 names an API map whose script list the cap cut, with
+# the count its record holds, in both tiers; a map handed every path found gets no line. Failed before: no record held
+# the count and the section had no line, so a map of the first 64 scripts read as a map of the origin.
+def test_section_7_names_an_api_map_whose_script_list_the_cap_cut_in_both_tiers(home, signed):
+    sealed.key(ENGAGEMENT)
+    paths = [f"/s{i:02}.js" for i in range(64)]
+    for run_id, found in (("a1", 70), ("a2", 3)):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": "static", "target": SCAN["target"],
+                "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, "api_map_scripts": paths[:found]}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]), {"api_map": {"found": found, "cut": found > 64}})
+    full, clean = both_tiers(signed)
+    said = "the crawl records named 70 script paths and the mapper was handed the first 64, so an endpoint only a later script names is not in the map."
+    seven = text_of(section(full, 7).encode())
+    assert f"Not mapped whole: target {SCAN['target']}, lane web, tool api-map, profile static, 1 call: {said}" in seven, seven
+    assert seven.count("Not mapped whole: ") == 1, seven
+    clean_seven = text_of(section(clean, 7).encode())
+    assert f", lane web, tool api-map, profile static, 1 call: {said}" in clean_seven and clean_seven.count("Not mapped whole: ") == 1, clean_seven
+    assert SCAN["target"] not in clean_seven
+
+
+# --- A fixed finding in the report ----------------------------------------------------
+# The report's signed statement listed verified, dropped and candidates, so a finding a
+# retest showed fixed, a weakness that was verified, was in no signed list; section 6 printed it as "Not verified" with a
+# candidate's reasons. A fixed finding now has its own signed list and its own section 6 line, naming the retest entry
+# that showed it fixed. Failed before the round: the statement held no fixed list and section 6 no Fixed line.
+
+
+def test_a_fixed_finding_is_named_in_section_6_and_in_the_signed_statements_fixed_list(home, keys, signed):
+    from test_findings import retest, retested, sql_verified
+
+    report = importlib.import_module("knight.report")
+    f = sql_verified()
+    e = retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    assert findings.collect(ENGAGEMENT)[0]["status"] == "fixed"
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        (row,) = rows_with(raw, 6, "Fixed: ")
+        assert f"shown fixed by knight verify at audit chain entry {e['seq']}" in row[0], (tier, row)
+        if tier == "full":
+            assert row[0].startswith(f"Fixed: finding {f['id']}, "), row
+        assert e["seq"] in seqs_of(raw, row[1]), tier
+        assert not rows_with(raw, 4, "Verified: ") and not rows_with(raw, 6, "Not verified: "), tier
+        kept[tier], _entry = report.write(m, tier, raw)
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES) == [], tier
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+    said = json.loads(signature["data"]["statement"])
+    keyed = report.keyed_id(ENGAGEMENT, f["id"])
+    assert [k for k in ("verified", "dropped", "candidates", "fixed") if keyed in said[k]] == ["fixed"]
+    for tier in report.TIERS:
+        assert report.lint(kept[tier], ENGAGEMENT, pub=signed[1], scope=signed[0], notes=NOTES, signed=True) == [], tier
+
+
+# The statement signs a fixed list, and `knight report sign`
+# printed what it signs but no fixed id, so the tester signed a claim they were not shown. It now prints the fixed ids
+# beside the dropped and candidate ones, and only when there is one, as the statement names the list. Failed before: no
+# line of the printout named the fixed finding.
+def test_sign_prints_the_fixed_ids_it_signs(home, keys, signed):
+    from test_findings import retest, retested, sql_verified
+
+    report = importlib.import_module("knight.report")
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        kept[tier], _entry = report.write(m, tier, report.render(m, tier))
+    shown: list[str] = []
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0],
+                                    pub=signed[1], show=shown.append)
+    assert json.loads(signature["data"]["statement"])["fixed"] == [report.keyed_id(ENGAGEMENT, f["id"])]
+    assert f"fixed, 1: {f['id']}" in shown, shown
+    assert shown.index(f"fixed, 1: {f['id']}") == shown.index("still candidates, 0: none") + 1, shown
+
+
+def test_a_finding_fixed_then_reproduced_is_verified_again_in_section_4_and_the_signed_list(home, keys, signed):
+    from test_findings import by_id, retest, retested, sql_verified
+
+    report = importlib.import_module("knight.report")
+    f = sql_verified()
+    retest("finding_retest_fixed", f, [retested("40018-negative.jsonl", "r1")])
+    retest("finding_retest_reproduced", by_id(f["id"]), [retested("40018-positive.jsonl", "r2")])
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    kept = {}
+    for m, tier in ((model, "full"), (report.sanitize(model, ENGAGEMENT), "sanitized")):
+        raw = report.render(m, tier)
+        assert rows_with(raw, 4, "Verified: ") and not rows_with(raw, 6, "Fixed: "), tier
+        kept[tier], _entry = report.write(m, tier, raw)
+    signature, _files = report.sign(ENGAGEMENT, kept["full"], kept["sanitized"], notes=NOTES, scope=signed[0], key=keys[0], pub=signed[1])
+    said = json.loads(signature["data"]["statement"])
+    # A statement with no fixed finding names no fixed list, so it is the one it was before the retest flow.
+    assert report.keyed_id(ENGAGEMENT, f["id"]) in said["verified"] and "fixed" not in said

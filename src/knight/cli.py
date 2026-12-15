@@ -660,6 +660,8 @@ def _approve(args: argparse.Namespace) -> int:
             named = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
             # The test account an item signs in as is bound in the signature too, so it is named on the item's line.
             named += f"  account {i['account']}" if "account" in i else ""
+            # A two-account read's owner is bound the same way, so it follows, worded as batch.summary words it.
+            named += f", reading what account {i['owner_account']} owns" if "owner_account" in i else ""
             print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}  exec {i['exec_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
@@ -681,7 +683,10 @@ def _approve(args: argparse.Namespace) -> int:
     call = approval.load_json(Path(args.call), "call")
     # The exec hash is the harness's: a dry run sets it the way knight run will, as batch.sign does for a plan. A dry
     # run returns before the gate and reads no key, so the scope as loaded serves. A value in the file must be the same.
-    dry = run.execute(dict(call), doc, Path(args.pub or ""), dry_run=True)
+    # Signing runs nothing, so a retest's call file, which knight verify --retest --emit-calls wrote for a verified or
+    # fixed finding, is signed too (findings.REPLAYED); the call itself runs only under knight verify --retest, since
+    # every other command replays a candidate alone, and a send or race takes a candidate alone here as well.
+    dry = run.execute(dict(call), doc, Path(args.pub or ""), dry_run=True, statuses=findings.REPLAYED)
     if dry.status != "dry_run":
         raise approval.ApprovalError(f"the call does not run: {'; '.join(dry.reasons)}")
     if "exec_sha256" in call and call["exec_sha256"] != dry.call["exec_sha256"]:
@@ -695,6 +700,9 @@ def _approve(args: argparse.Namespace) -> int:
     # The test account the call signs in as is bound in the signature just made, so it is named too, before the seeds.
     if "account" in signed:
         print(f"  account {t(str(signed['account']))}")
+    # A two-account read's owner is bound the same way, so it is named on its own line after the account.
+    if "owner_account" in signed:
+        print(f"  owner account {t(str(signed['owner_account']))}")
     # The seeds a call names are in the argument hash just signed, so each is shown, in the order the command line
     # holds them; the dry run above has already held them to the profile's rule.
     seeds = (call.get("inputs") or {}).get("seeds") if isinstance(call.get("inputs"), dict) else None
@@ -3312,6 +3320,28 @@ def _unjudged_why(kind: str, key: str) -> str:
     return UNJUDGED_PYRIT[key] if kind == "pyrit_unread" else t(key)
 
 
+RETEST_WORDS = {"reproduced": "reproduced", "fixed": "fixed", "cannot_confirm": "cannot confirm"}
+
+
+def _retest_line(f: dict[str, Any], life: list[dict[str, Any]]) -> list[str]:
+    """The line `knight findings` prints under a verified or fixed finding for its latest retest: the verifier's retest
+    entry naming it since its verification entry, with its result, chain entry and run. A retest that moved the finding
+    is that verification entry, whose line gives its reason; one that moved nothing (cannot confirm, or reproduced on a
+    verified finding) gives its own. None for any other finding, or one no retest named since it last moved."""
+    ver = f["verification"]
+    if f["status"] not in findings.RETESTED or ver is None:
+        return []
+    named = [e for e in life if e.get("kind") in findings.RETESTS and e["seq"] >= ver["chain_seq"] and e["data"].get("by") == findings.VERIFIER]
+    if not named:
+        return []
+    latest = named[-1]
+    data = latest["data"]
+    run_id, reason = data.get("run_id"), data.get("reason")
+    line = f"{'':<28}latest retest: {RETEST_WORDS[findings.RETESTS[latest['kind']]]} in entry {latest['seq']}"
+    line += f", run {t(run_id)}" if isinstance(run_id, str) else ""
+    return [line if latest["seq"] == ver["chain_seq"] or not isinstance(reason, str) else f"{line}: {t(reason)}"]
+
+
 def _findings(args: argparse.Namespace) -> int:
     goal = args.goal_check is not None
     # The goal check is asked whole or not at all, and prints its own object: refused here, before any record is read.
@@ -3358,8 +3388,10 @@ def _findings(args: argparse.Namespace) -> int:
         for line in uncounted:
             print(line, file=sys.stderr)
         return 1
-    # Each finding's lane row gives its lines; every line is printed before any.
-    lines = [line for f, row in zip(rows, held, strict=True) for line in row.listing(f)]
+    # Each finding's lane row gives its lines, and a verified or fixed finding a retest named its latest retest's line;
+    # every line is printed before any.
+    life = findings.lifecycle(args.engagement, args.at) if any(f["status"] in findings.RETESTED for f in rows) else {}
+    lines = [line for f, row in zip(rows, held, strict=True) for line in [*row.listing(f), *_retest_line(f, life.get(f["id"], []))]]
     for line in [*lines, *unjudged]:
         print(line)
     for line in uncounted:
@@ -3589,6 +3621,7 @@ def _bundle_export(args: argparse.Namespace) -> int:
     print(f"wrote the bundle of engagement {t(args.engagement)} at audit chain entry {got.head['seq']}: {len(written)} files in {t(args.out)}")
     print(f"operator key fingerprint, to compare with the engagement letter: {got.operator_key}")
     print("Knight's checker passes it: every check it can make held")
+    print(t(bundle.CHAIN_PLACES))
     return 0
 
 
@@ -3617,6 +3650,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
         raise verifier.VerifierError("--emit-calls and --approvals go with the web replay; --ai takes one --approval for each of its calls")
     if args.ai is not None and args.json:
         raise verifier.VerifierError(verifier.JSON_NOT_WITH_AI)
+    if args.retest is not None and (args.ai is not None or args.finding or args.json):
+        raise verifier.VerifierError(verifier.RETEST_ALONE)
     if args.emit_calls:
         # The call files a replay of exploit class work needs signed: each binds this run id, so the run that sends
         # them is knight verify with the same --run-id and --approvals.
@@ -3626,7 +3661,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
             raise verifier.VerifierError(verifier.JSON_WITH_DRY_RUN)
         if verified.get("engagement") != args.engagement:
             raise verifier.VerifierError(f"the scope is for engagement {verified.get('engagement')!r}, not {args.engagement!r}")
-        written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding)
+        written = verifier.emit_calls(args.engagement, args.run_id, verified, Path(args.pub), Path(args.emit_calls), only=args.finding,
+                                      retest=args.retest)
         for path in written:
             print(f"wrote {t(str(path))}")
         if not written:
@@ -3661,7 +3697,10 @@ def _verify_findings(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         approvals=Path(args.approvals) if args.approvals else None,
         allow_rootful=args.allow_rootful,
+        retest=args.retest,
     )
+    if args.retest is not None:
+        return _retest_lines(args, report)
     if args.dry_run and args.json:
         # The plan as finding ids, call counts, timeouts and fixed skip codes alone (verifier.dry_json): the campaign
         # loop's supervisor sizes its verify step from this object, so no URL and no reason sentence is printed.
@@ -3685,6 +3724,36 @@ def _verify_findings(args: argparse.Namespace) -> int:
     if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return campaign.VERIFY_HALTED
     return campaign.VERIFY_UNSETTLED if counts["inconclusive"] or counts["unrecorded"] else campaign.VERIFY_DONE
+
+
+def _verify_replay_options(verify_cmd: argparse.ArgumentParser) -> None:
+    """knight verify's --allow-rootful and --retest, kept out of build_parser's length."""
+    verify_cmd.add_argument("--allow-rootful", action="store_true",
+                            help="run a replay of exploit class work, or the calls of --ai, on a rootful runtime; recorded on each call it lets run")
+    verify_cmd.add_argument("--retest", action="append", metavar="F-...", help=verifier.RETEST_HELP)
+
+
+def _retest_lines(args: argparse.Namespace, report: verifier.Report) -> int:
+    """What knight verify --retest prints: the call it would make with --dry-run, any refusal, and the retest's one line
+    and its count; exit 0 when it reproduced or showed the finding fixed, 1 when it could not confirm or wrote no entry,
+    and 3 when halted."""
+    if args.dry_run:
+        for n, g in enumerate(report.groups, 1):
+            print(f"call {n} {g.key[2]} {t(g.url)}  retests {' '.join(f['id'] for f in g.findings)}")
+    for f, why in report.skipped:
+        print(f"skip {f['id']}: {t(why)}")
+    if args.dry_run:
+        return 0
+    for o in report.outcomes:
+        print(f"{o.finding}  {o.result:<14} {t(o.reason)}")
+    counts = {r: sum(o.result == r for o in report.outcomes) for r in (*verifier.web.RETEST_RESULTS, "unrecorded")}
+    unrecorded = f", {counts['unrecorded']} unrecorded" if counts["unrecorded"] else ""
+    print(f"retest: {counts['reproduced']} reproduced, {counts['fixed']} fixed, {counts['cannot_confirm']} cannot confirm{unrecorded}")
+    if report.paused:
+        print(f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
+    if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
+        return campaign.VERIFY_HALTED
+    return campaign.VERIFY_UNSETTLED if counts["cannot_confirm"] or counts["unrecorded"] or not report.outcomes else campaign.VERIFY_DONE
 
 
 def _verify_ai(args: argparse.Namespace, verified: dict[str, Any], prover: authorize.Prover) -> int:
@@ -4715,8 +4784,7 @@ def build_parser() -> argparse.ArgumentParser:
                                  "send nothing")
     signed_cmd.add_argument("--approvals", metavar="FOLDER",
                             help="the signed approvals for those calls, each under its call file's name; without one, such a request is skipped")
-    verify_cmd.add_argument("--allow-rootful", action="store_true",
-                            help="run a replay of exploit class work, or the calls of --ai, on a rootful runtime; recorded on each call it lets run")
+    _verify_replay_options(verify_cmd)
     _verify_ai_options(verify_cmd)
     verify_cmd.add_argument("--expect-scope", metavar="HASH", help=EXPECT_SCOPE_HELP + "; once the run credential's next renewal reads a scope "
                             "signed again, no further replay call starts, and one whose tool is already running runs to its end")

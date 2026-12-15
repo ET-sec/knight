@@ -22,7 +22,7 @@ writes one verdict entry per finding it judged: `finding_replayed`
 `finding_replay_inconclusive`, each naming the replay `call` entry it was
 judged on in `replay_entry`; one that carries `replay_entries` names every
 replay call it was judged on there, in chain order, `replay_entry` the last
-of them. The tester of record drops a candidate or a verified finding
+of them. The tester of record drops a candidate, a verified or a fixed finding
 with `reject` (`knight findings reject`), a `finding_rejected` entry holding
 the reason and a statement the operator signed under the scope's signer
 policy, as a pause is acknowledged; the finding becomes `dropped` with result
@@ -186,7 +186,8 @@ from typing import TYPE_CHECKING, Any
 from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
-from knight.verify import VerifyError, ai, mcp, mcp_fuzz, scout, web
+from knight.profile import OBJECT_PATH as _OBJECT_PATH
+from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -196,7 +197,7 @@ SCHEMA_ID = "knight.finding/2"
 # The ids schemas/finding.schema.json takes, one branch each: finding/2 adds the lane and the web reproduce block's replays.
 # collect writes finding/2; a finding/1 document still validates under its own branch.
 SCHEMA_IDS = ("knight.finding/1", "knight.finding/2")
-STATUSES = ("candidate", "verified", "dropped")
+STATUSES = ("candidate", "verified", "dropped", "fixed")
 # Which record field holds scanner alerts, and the tool and parser each came from.
 ALERT_PARSERS = {"zap": "zap_json_v1"}
 # The work a finding may come from to be replayed: ZAP's passive baseline, scan class, and ZAP's active scan and its API
@@ -232,6 +233,13 @@ TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
     ("candidate", "finding_dropped", "dropped", "verifier"),
     ("candidate", "finding_rejected", "dropped", "tester"),
     ("verified", "finding_rejected", "dropped", "tester"),
+    # The retest flow: a retest that shows the fix moves a verified finding to fixed, and a later one that
+    # reproduces it moves it back; both entries stay in the chain. A retest that cannot confirm moves nothing.
+    ("verified", "finding_retest_fixed", "fixed", "verifier"),
+    ("fixed", "finding_retest_reproduced", "verified", "verifier"),
+    # The tester's rejection drops a fixed finding as it drops a verified one, so no retest replays it again and every
+    # reader of the chain reads it dropped, as the report's signed lists do.
+    ("fixed", "finding_rejected", "dropped", "tester"),
 )
 # The tester of record's signed rejection (`reject`), and the longest reason and signer name the record holds.
 REJECTED = "finding_rejected"
@@ -239,6 +247,33 @@ REASON_MAX = 512
 NAME_MAX = 128
 # The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
 VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
+# The three entry kinds knight verify --retest writes and the result each states (web.RETEST_RESULTS). None
+# is a verify verdict: only the two retest rows of TRANSITIONS read them. A retest entry holds a verdict entry's fields
+# and two more, RETEST_FIELDS: the SHA-256 of the reproduce block it replayed (reproduce_sha256), which binds it to the
+# finding as it stood, and the SHA-256 of the verified scope it ran under.
+RETEST_FIXED = "finding_retest_fixed"
+RETEST_CANNOT_CONFIRM = "finding_retest_cannot_confirm"
+RETESTS = {"finding_retest_reproduced": "reproduced", RETEST_FIXED: "fixed", RETEST_CANNOT_CONFIRM: "cannot_confirm"}
+RETEST_FIELDS = ("reproduce_sha256", "scope_sha256")
+# The statuses a finding is retested in: one a verify reproduced, and one a retest showed fixed.
+RETESTED = ("verified", "fixed")
+# The statuses a replay call's request is built for (request): a candidate alone (CANDIDATE), the one knight run, a
+# loop and knight verify replay, unless the caller passes REPLAYED, a verified or fixed finding too: knight verify
+# --retest for its own calls, and knight approve --call, whose dry run signs a retest's call file.
+# A dropped finding is never replayed. Each of the two has its own refusal words
+# (REPLAY_ONLY), and request takes no other.
+CANDIDATE = ("candidate",)
+REPLAYED = ("candidate", *RETESTED)
+CANDIDATE_ONLY = "only a candidate is replayed"
+REPLAYED_ONLY = "only a candidate, or a verified or fixed finding a retest replays, is replayed"
+REPLAY_ONLY = {CANDIDATE: CANDIDATE_ONLY, REPLAYED: REPLAYED_ONLY}
+# What the refusal of a verified or fixed finding adds when the call resends GET or HEAD (REPLAY_METHODS), the one kind
+# of replay a retest makes: where such a finding is replayed, so knight gate check or knight run --dry-run of a
+# retest's call file says what runs it. A send or a race keeps the words alone, as a
+# dropped finding does: no retest resends a state request, so nothing replays a verified or fixed finding that way.
+RETEST_ONLY = "; a verified or fixed finding is replayed by knight verify --retest alone"
+# The kinds the web lane's reader judges again from their replay records, and the result each states.
+JUDGED_KINDS = {**VERDICTS, **RETESTS}
 VERIFIER = {"kind": "verifier", "name": "knight verify"}
 # The chain entry knight verify writes for one read of Knight's callback listener (verifier.py): the run that read it,
 # the one start of the listener it read (the container's id and when the daemon says it last started, never an
@@ -276,6 +311,13 @@ def web_replay_call(tool: str | None, profile: str | None) -> tuple[str, str, st
 
 
 REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")
+
+
+def reproduce_sha256(finding: Mapping[str, Any]) -> str:
+    """The SHA-256 of a finding's reproduce block, as a retest entry names the block it replayed: its JSON with keys
+    sorted, no spaces and text as written (UTF-8)."""
+    block = json.dumps(finding["reproduce"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(block.encode("utf-8")).hexdigest()
 # The ai lane: the tool an ai finding of garak's comes from, the parser whose canary count makes it, and the fields of
 # the reproduce block a verdict of verify/ai.py fills. The fresh sessions run the same tool and profile that found it.
 AI_TOOL = "garak"
@@ -1133,6 +1175,9 @@ def _mcp_problems(f: dict[str, Any]) -> list[str]:
 def _web_problems(f: dict[str, Any]) -> list[str]:
     """The web row's rules beyond the schema: the replay rules every finding/1 document keeps too (`_replay_problems`),
     then the rules of a knight.finding/2 web finding (`_web_finding_2_problems`)."""
+    if is_access(f):
+        # The two-account read's finding has no replay: its own rules are _access_problems'.
+        return _access_problems(f)
     return _replay_problems(f) + _web_finding_2_problems(f)
 
 
@@ -2257,9 +2302,296 @@ def mcp_fuzz_unquiet(f: dict[str, Any]) -> set[int]:
     return _mcp_fuzz_unquiet(f, replays)
 
 
+# --- the two-account read's finding ----------------------------------------------
+# A finished swap call (the sign-in tool's swap profile, its line read by parse.swap_v1 and filed by the run loop in the
+# record field `swaps`) files one access control candidate of the web lane through the web row's further reading.
+# Whatever its rounds say, it is a candidate: knight verify alone moves it, judging it on the swap call's own record
+# with verify/access.judge and sending nothing. The finding names the place the call read, the two account ids the
+# call named and fixed standards; it holds no marker, body hash, nonce or session, and no word a target wrote.
+
+ACCESS_SOURCE = ("signin", "swap")
+ACCESS_PARSER = "swap_v1"
+ACCESS_TYPE = "web.access_control"
+ACCESS_TITLE = "One account may read an object another account owns"
+ACCESS_CWE = 639
+ACCESS_OWASP_2021 = ("A01:2021",)
+ACCESS_OWASP_API_2023 = ("API1:2023",)
+ACCESS_SEVERITY = {"scale": "access", "read_by": "another_account"}
+# An account id as the scope's schema holds it.
+ACCESS_ID = re.compile(r"(?!acct-)[a-z0-9_-]{1,64}")
+ACCESS_SAME_ACCOUNT = "finding.standards.account: it is the owner_account too, and an access finding names two accounts"
+ACCESS_NOT_SWAP = "finding.found_by: an access finding comes from the sign-in tool's swap profile and its parser alone"
+ACCESS_URL = "finding.location.url: it is not the url the finding's own fields give"
+ACCESS_UNJUDGED = "finding.reproduce: no verdict fills an access finding's reproduce block yet"
+
+
+def is_access(f: Any) -> bool:
+    """Whether a finding is the two-account read's: its standards name ACCESS_TYPE."""
+    std = f.get("standards") if isinstance(f, dict) else None
+    return isinstance(std, dict) and std.get("type") == ACCESS_TYPE
+
+
+def access_place(call: Any) -> dict[str, Any] | None:
+    """The location a swap call read: its target as the host, its scheme and port, its method (GET when the call left it
+    to the profile's default) and its object path, with no parameter; None when any of them is out of the profile's form."""
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    if not isinstance(inputs, dict) or not isinstance(call.get("target"), str):
+        return None
+    scheme, port, method, path = inputs.get("scheme"), inputs.get("port"), inputs.get("method", "GET"), inputs.get("object")
+    if scheme not in ORIGIN_SCHEMES or type(port) is not int or not 1 <= port <= 65535 or method not in REPLAY_METHODS \
+            or not isinstance(path, str) or not _OBJECT_PATH.fullmatch(path):
+        return None
+    place = {"scheme": scheme, "host": records.canonical_target(call["target"]), "port": port, "path": path, "path_truncated": False,
+             "method": method, "param": None}
+    return {"url": _url(place), **place}
+
+
+def swap_marker_echoed(call: Any) -> bool:
+    """Whether a swap call's marker is in the text its own read sent (verify/access.echoed): its method, its object's
+    path with its query, and its Host header, built from its place as the run loop builds it (run.account_slots). A
+    page that echoes the request would hold such a marker, so the judge counts it for nothing.
+    The session's name is the signed scope's, not the record's, so the run loop checks that one before the
+    call. False for a call that names no marker, or whose place is out of form, which swap_source_problem refuses first."""
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    marker = inputs.get("marker") if isinstance(inputs, dict) else None
+    place = access_place(call)
+    if place is None or not isinstance(marker, str):
+        return False
+    return access.echoed(marker, place["method"], place["path"], host_header(place["host"], place["scheme"], place["port"]))
+
+
+def access_finding_id(engagement: str, target: str, place: dict[str, Any], account: str, owner: str) -> str:
+    """The same actor reading the same owner's object at the same place in the same engagement gives the same id,
+    whatever swap call read it; the type in the key keeps it apart from every alert's id, and the marker is no part of it."""
+    key = {"engagement": engagement, "target": target, "type": ACCESS_TYPE, "scheme": place["scheme"], "port": place["port"],
+           "method": place["method"], "path": place["path"], "account": account, "owner_account": owner}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def access_unread(body: dict[str, Any]) -> str | None:
+    """Why a vouched swap record files no candidate, or None: a call that did not finish, one that is not the swap
+    profile's or names no two distinct account ids, a place out of form, or swaps that are not one finished read of
+    the call's own target with no error word. A line that held an error word or failed its parse leaves the record no
+    swaps at all, so it never reaches here."""
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    account, owner = call.get("account"), call.get("owner_account")
+    swaps = body.get("swaps")
+    row = swaps[0] if isinstance(swaps, list) and len(swaps) == 1 and isinstance(swaps[0], dict) else None
+    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) != ACCESS_SOURCE:
+        return "call"
+    if not (isinstance(account, str) and ACCESS_ID.fullmatch(account) and isinstance(owner, str) and ACCESS_ID.fullmatch(owner)) or account == owner:
+        return "accounts"
+    if access_place(call) is None:
+        return "place"
+    if row is None or row.get("error") is not None or not isinstance(row.get("rounds"), list) or row.get("target") != call.get("target"):
+        return "swaps"
+    return None
+
+
+def candidate_access(engagement: str, call: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """The access control candidate of one finished swap call (access_unread None), naming its chain entry as its one source."""
+    place = access_place(call)
+    if place is None:
+        raise FindingError("a swap call out of the profile's form files no access finding")
+    target = records.canonical_target(call["target"])
+    return {
+        "schema": SCHEMA_ID,
+        "lane": call["lane"],
+        "id": access_finding_id(engagement, target, place, call["account"], call["owner_account"]),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": ACCESS_TITLE,
+        "target": target,
+        "location": place,
+        "standards": {"type": ACCESS_TYPE, "cwe": ACCESS_CWE, "owasp_top10_2021": list(ACCESS_OWASP_2021),
+                      "owasp_api_2023": list(ACCESS_OWASP_API_2023), "account": call["account"], "owner_account": call["owner_account"]},
+        "severity": dict(ACCESS_SEVERITY),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "observed",
+        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": ACCESS_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _web_swap_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         swaps: Any) -> list[dict[str, Any]]:
+    """The web row's candidate from one vouched swap record's `swaps` (candidate_access), naming the record's chain entry
+    as its one source; a record access_unread names gives none and stops no listing."""
+    if access_unread(body) is not None:
+        return []
+    call = body["call"]
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": data["record"],
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, data["record"]),
+        "resolved_address": call.get("resolved_address"),
+    }
+    return [candidate_access(engagement, call, source)]
+
+
+def _web_swap_stands(f: dict[str, Any]) -> bool:
+    """Every access candidate the web row holds once every record is folded stands: one swap record makes it."""
+    return True
+
+
+def _access_problems(f: dict[str, Any]) -> list[str]:
+    """The rules an access finding keeps that the schema cannot state, read from the document alone: it comes from the
+    swap profile, names two distinct accounts, and its url is the one its own fields give."""
+    out: list[str] = []
+    std, by, loc = f["standards"], f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    if (by.get("tool"), by.get("profile"), by.get("parser")) != (*ACCESS_SOURCE, ACCESS_PARSER):
+        out.append(ACCESS_NOT_SWAP)
+    if std.get("account") is not None and std.get("account") == std.get("owner_account"):
+        out.append(ACCESS_SAME_ACCOUNT)
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ORIGIN_SCHEMES and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(ACCESS_URL)
+    return out + _access_reproduce_problems(f)
+
+
+def _access_reproduce_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a reproduce block a verdict on an access finding filled keeps that the schema cannot state: exactly the
+    swap block and the swap call's run, entry and evidence, no replay field; the call it names is one of the finding's
+    sources and, under a verdict, the newest the finding had before it; the block's entry is that call's, and the
+    verdict comes after it on the same evidence. An empty block belongs to a candidate or a finding the tester rejected."""
+    rep, ver = f.get("reproduce"), f.get("verification")
+    result = ver.get("result") if isinstance(ver, dict) else None
+    if not isinstance(rep, dict):
+        return []
+    if not rep:
+        return [] if f.get("status") == "candidate" or result == "rejected" else [ACCESS_UNJUDGED]
+    if sorted(rep) != sorted(SWAP_REPRODUCE_FIELDS):
+        return [f"finding.reproduce: a block a swap verdict filled holds exactly {', '.join(SWAP_REPRODUCE_FIELDS)}"]
+    sw = rep["swap"]
+    if not isinstance(sw, dict) or sorted(sw) != sorted(SWAP_FIELDS) or type(sw["source_entry"]) is not int:
+        return [f"finding.reproduce.swap: does not hold exactly {', '.join(SWAP_FIELDS)}, a chain entry"]
+    out: list[str] = []
+    source = sw["source_entry"]
+    if rep.get("chain_seq") != source:
+        out.append(f"finding.reproduce.chain_seq: {rep.get('chain_seq')} is not the swap call's entry {source}")
+    sources = f.get("sources")
+    seqs = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int] if isinstance(sources, list) else []
+    seq = ver.get("chain_seq") if isinstance(ver, dict) else None
+    verdict = result in ("reproduced", "not_reproduced")
+    if source not in seqs:
+        out.append(f"finding.reproduce.swap.source_entry: {source} is not a swap call that reported the finding")
+    elif verdict and type(seq) is int and source != max(n for n in seqs if n < seq or n == source):
+        out.append(f"finding.reproduce.swap.source_entry: {source} is not the last swap call that reported the finding before its verdict")
+    if (verdict or result == "rejected") and (type(seq) is not int or seq <= source):
+        out.append(f"finding.verification.chain_seq: {seq} is not after the swap call's entry {source}")
+    if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != rep.get("evidence_sha256"):
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the swap call's evidence {rep.get('evidence_sha256')}")
+    return out
+
+
+
+# The swap block a verdict on an access finding holds in place of a replay's fields: the entry of the swap call whose
+# own record it was judged on. The reproduce block it fills holds that block and the call's run, entry and evidence.
+SWAP_FIELDS = ("source_entry",)
+SWAP_REPRODUCE_FIELDS = ("swap", "run_id", "chain_seq", "evidence_sha256")
+
+
+def swap_source_problem(f: dict[str, Any], entry: Any, body: Any) -> str | None:
+    """Why the call at chain entry `entry`, whose vouched record is `body`, is not one an access finding's verdict may
+    be judged on, or None: a done call of the swap profile, a source of the finding, of the finding's own
+    engagement and target, whose record holds one finished read (access_unread) and gives the finding's own id, so the
+    same pair of accounts read the same object. A record whose parse failed holds no swaps and is refused here."""
+    data = entry.get("data") if isinstance(entry, dict) else None
+    if not isinstance(data, dict) or entry.get("kind") != "call" or data.get("status") != "done":
+        return "it is not a done call the audit chain vouches for"
+    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("web", *ACCESS_SOURCE):
+        return "it is not a call of the sign-in tool's swap profile"
+    if entry.get("seq") not in [s["chain_seq"] for s in f["sources"]]:
+        return "it is not a swap call that reported the finding"
+    call = body.get("call") if isinstance(body, dict) else None
+    if not isinstance(call, dict) or call.get("engagement") != f["engagement"] or not isinstance(call.get("target"), str) \
+            or records.canonical_target(call["target"]) != f["target"]:
+        return "its record is not of the finding's engagement and target"
+    if access_unread(body) is not None:
+        return "its record holds no finished read of one object"
+    place = access_place(call)
+    if place is None or access_finding_id(f["engagement"], f["target"], place, call["account"], call["owner_account"]) != f["id"]:
+        return "its record read another object or as another pair of accounts"
+    return None
+
+
+def swap_blocks(source: int, run_id: Any, evidence: Any, result: str, reason: str, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict on an access finding at entry `seq` fills: the swap block, and
+    the run, the entry and the evidence of the swap call it was judged on."""
+    reproduce = {"swap": {"source_entry": source}, "run_id": run_id, "chain_seq": source, "evidence_sha256": evidence}
+    verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
+    return reproduce, verification
+
+
+def _swap_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The blocks a verdict on an access finding fills once it holds; FindingError says why it does not.
+
+    The verdict names the swap call it was judged on, and nothing else: no replay. That call must be one
+    swap_source_problem accepts, before the verdict, and its record, opened and checked against its hash here, must
+    give the same result and reason when verify/access.judge judges it again. None for an inconclusive verdict, which
+    moves nothing, and for a verdict on a swap call that is not the newest that reported the finding before it, which
+    speaks for an earlier state of the target and is stale, not forged."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    sw = data.get("swap")
+    if not is_access(f):
+        raise FindingError(f"{where} holds a swap block, and the finding is no access finding")
+    if not isinstance(sw, dict) or sorted(sw) != sorted(SWAP_FIELDS):
+        raise FindingError(f"{where} holds a swap block that does not hold exactly {', '.join(SWAP_FIELDS)}")
+    if data.get("replay_entry") is not None or "replay_entries" in data or "callback" in data:
+        raise FindingError(f"{where} holds a swap block and names a replay or a callback; a verdict rests on one of them")
+    source = sw["source_entry"]
+    scan = by_seq.get(source) if type(source) is int and 0 <= source < seq else None
+    try:
+        body = reader.read_record(scan["data"]) if scan is not None and isinstance(scan.get("data"), dict) else None
+    except records.RecordError as exc:
+        raise FindingError(f"{where} names source entry {source}, whose record cannot be read: {exc}") from exc
+    wrong = "it is not an entry before the verdict" if scan is None else swap_source_problem(f, scan, body)
+    if wrong is not None:
+        raise FindingError(f"{where} names source entry {source!r}, and {wrong}")
+    evidence = reader.evidence_digest(body, scan["data"]["record"])
+    if data.get("evidence_sha256") != evidence:
+        raise FindingError(f"{where} names evidence that is not its swap call's")
+    try:
+        result, reason = access.judge(body["swaps"][0], echoed=swap_marker_echoed(body["call"]))
+    except access.JudgeError as exc:
+        raise FindingError(f"{where} names a swap record the judge refuses: {exc}") from exc
+    if [result, reason] != [data.get("result"), data.get("reason")]:
+        raise FindingError(f"{where} does not hold when its swap call's record is judged again: verify/access.judge gives {result}")
+    if kind == "finding_replay_inconclusive":
+        return None
+    earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
+    if source != max(earlier):
+        return None
+    return swap_blocks(source, scan["data"]["run_id"], evidence, result, reason, entry["time"], seq)
+def _access_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one access finding: its id, status and title, the place the swap call
+    read, the actor and the owner, its standards and its sources. Each field is escaped for the terminal."""
+    t = terminal
+    loc, std = f["location"], f["standards"]
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {'access':<13} {'':<14} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  account {t(std['account'])} reading what account {t(std['owner_account'])} owns  "
+             f"CWE-{std['cwe']}  {' '.join(std['owasp_top10_2021'])}  {' '.join(std['owasp_api_2023'])}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None and "chain_seq" in rep:
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on swap call entry {rep['chain_seq']}: "
+                     f"{t(ver['reason'] or '')}")
+    return lines
+
+
 # The record fields a row reads beside its own (Lane.field), by row name: the mcp row reads Knight's own MCP client's
 # output too, whose findings are the mcp lane's, folded and printed through the mcp row.
 EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
+    # The two-account read's records, whose access control candidates are the web lane's.
+    "web": (Reading(field="swaps", parsers={ACCESS_SOURCE[0]: ACCESS_PARSER}, build=_web_swap_candidates, stands=_web_swap_stands),),
     "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
     # PyRIT's red_teaming records, read with the ai row's parts.
     "ai": (Reading(field="pyrit_turns", parsers={PYRIT_SOURCE[0]: PYRIT_PARSER}, build=_ai_pyrit_candidates, stands=_ai_pyrit_stands),),
@@ -2808,7 +3140,7 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
         if kind == AI_VERDICT and ai:
             result = data.get("result")
             moves = AI_VERDICT_KINDS.get(result) if isinstance(result, str) else None
-        elif kind in VERDICTS:
+        elif kind in VERDICTS or kind in RETESTS:
             moves = kind
         else:
             continue
@@ -2828,9 +3160,17 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         if kind == AI_VERDICT and f.get("lane") != "ai":
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for finding {f['id']}, which is not of lane 'ai'")
+        if kind in RETESTS and not _retest_readable(f, entry):
+            # A retest of a finding no retest row starts from moves nothing, as every verdict with no row does.
+            life[f["id"]].append(entry)
+            continue
         life[f["id"]].append(entry)
         own = lane_row(f.get("lane"), f"finding {f['id']}")
         held = own.judged_again(reader, f, entry, replays[own.name], by_seq, moved.get(f["id"]))
+        if kind in RETESTS and held is not None:
+            # A retest keeps the reproduce block it replayed, the proof any later retest replays too; its verification
+            # block is the retest's own.
+            held = (f["reproduce"], held[1])
         row = rows.get((f["status"], moves)) if moves is not None else None
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
@@ -2982,11 +3322,18 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     own = lane_row(f.get("lane"), f"finding {f['id']}")
     if data.get("by") != VERIFIER:
         raise FindingError(f"{where} was not written by knight verify")
-    if data.get("result") != VERDICTS[kind]:
-        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    if data.get("result") != JUDGED_KINDS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {JUDGED_KINDS[kind]}")
+    retest = kind in RETESTS
+    if "callback" in data and retest:
+        raise FindingError(f"{where} carries a callback block, and a finding a callback confirmed is not retested")
     if "callback" in data:
         # A verdict a callback gave cites no replay: it is judged again from the scan's own record and the sealed log.
         return _callback_judged_again(reader, f, entry, by_seq)
+    if "swap" in data or is_access(f):
+        # A verdict on the two-account read's finding cites no replay: it is judged again on the swap call's own
+        # record, and an access finding is never judged on a replay.
+        return _swap_judged_again(reader, f, entry, by_seq)
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
@@ -2999,7 +3346,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     _, sha256 = request_bytes(loc["method"], loc["path"], header)
     ref = data.get("replay_entry")
     several = "replay_entries" in data
-    inconclusive = kind == "finding_replay_inconclusive"
+    # A retest that cannot confirm stands where an inconclusive verdict does: it may name no replay, or one that did not finish.
+    inconclusive = kind in ("finding_replay_inconclusive", RETEST_CANNOT_CONFIRM)
     refs = data["replay_entries"] if several else [ref]
     if several and not (isinstance(refs, list) and (1 if ref is not None or not inconclusive else 0) <= len(refs) <= web.SENDS
                         and all(type(n) is int and 0 <= n < seq for n in refs) and all(a < b for a, b in zip(refs, refs[1:], strict=False))):
@@ -3016,6 +3364,8 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
         call = by_seq.get(n) if type(n) is int and 0 <= n < seq else None
         if call is None:
             raise FindingError(f"{where} names replay entry {n!r}, which is not an entry before it")
+        if retest:
+            _retest_cited(where, f, n, call, data)
         if n not in replays:
             cdata = call.get("data") or {}
             named = cdata.get("replay_of")
@@ -3079,12 +3429,53 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
                                f"repl{'y' if len(responses) == 1 else 'ies'}")
         replies.append(responses)
         held.append({"chain_seq": n, "run_id": cdata["run_id"], "evidence_sha256": digest, "sends": sends})
-    got = web.judge_replays(f, replies) if several else web.judge(f, replies[0])
+    if retest and kind == RETEST_FIXED and not any(isinstance(r, dict) and r.get("control") is True for got_replies in replies for r in got_replies):
+        raise FindingError(f"{where} is a fixed retest, and its replay holds no control send, so nothing shows the target answered normally")
+    if retest:
+        got = web.judge_retest_replays(f, replies) if several else web.judge_retest(f, replies[0])
+    else:
+        got = web.judge_replays(f, replies) if several else web.judge(f, replies[0])
     if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
     last = held[-1]
     return own.blocks(want, got.criteria, last["run_id"], ref, last["evidence_sha256"], got.result, got.reason, entry["time"], seq, held if several else None, f["found_by"])
 
+
+
+def _retest_readable(f: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Whether a retest entry is read for finding `f` as it stands at the entry: False when the finding is in a state no
+    retest row starts from (a candidate, or one dropped since the retest read it, as by a tester's rejection that landed
+    between the retest's read and its append), so the entry moves nothing and the chain stays readable.
+    FindingError when the entry cannot stand at all: a retest of a finding of another lane than web
+    or of a two-account read's finding, or, of a verified or fixed finding, one that names another reproduce block than the finding holds or no SHA-256 of
+    the scope it ran under."""
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} entry for finding {f['id']},"
+    if f.get("lane") != REPLAY_CALL[0]:
+        raise FindingError(f"{where} is a retest of a finding of lane {lane_text(f.get('lane'))}, and only web findings are retested")
+    if is_access(f):
+        # A two-account read's finding is judged on its swap call's record and never retested (verifier.RETEST_ACCESS),
+        # so a retest entry on one cannot stand, whatever state the finding is in.
+        raise FindingError(f"{where} is a retest of a two-account read's finding, which is judged on its swap call's record and never retested")
+    if f["status"] not in RETESTED:
+        return False
+    if data.get("reproduce_sha256") != reproduce_sha256(f):
+        raise FindingError(f"{where} names a reproduce block other than the one the finding holds, so it is a retest of another finding or another state of it")
+    scope = data.get("scope_sha256")
+    if not isinstance(scope, str) or not records.SHA256.fullmatch(scope):
+        raise FindingError(f"{where} names no SHA-256 of the scope it ran under")
+    return True
+
+
+def _retest_cited(where: str, f: dict[str, Any], n: int, call: dict[str, Any], data: dict[str, Any]) -> None:
+    """A call a retest entry cites must be a replay of this finding, of the retest's own run: FindingError when not."""
+    cdata = call.get("data") if isinstance(call.get("data"), dict) else {}
+    named = cdata.get("replay_of")
+    other = named.get("finding") if isinstance(named, dict) else None
+    if other != f["id"]:
+        raise FindingError(f"{where} cites replay entry {n}, a replay of finding {other}, not of finding {f['id']}")
+    if cdata.get("run_id") != data.get("run_id"):
+        raise FindingError(f"{where} cites replay entry {n}, a call of run {cdata.get('run_id')}, not of the retest's run {data.get('run_id')}")
 
 def callback_read_problem(data: Any) -> str | None:
     """Why `data` is not the data of a `callback_read` entry, or None: exactly its five fields, the container's id and
@@ -3216,16 +3607,20 @@ def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
 
     A call of a tool whose alerts become findings (ALERT_PARSERS), on the
     finding's target, may add a source the replay is older than, and a
-    verdict judged on that replay then moves nothing when it is read. It is
-    read from chain entries alone, so `knight verify` can check it under the
-    append lock and write no such verdict; `read` is never used. A target that
-    does not read as one counts as the finding's.
+    verdict judged on that replay then moves nothing when it is read. An
+    access finding takes its sources from the sign-in tool's swap profile
+    alone (ACCESS_SOURCE), so for it a swap call is the one call counted and
+    a ZAP call is not. It is read from chain entries alone, so `knight verify`
+    can check it under the append lock and write no such verdict; `read` is
+    never used. A target that does not read as one counts as the finding's.
     """
+    swap = is_access(f)
     for e in entries:
         d, seq = e.get("data"), e.get("seq")
         if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
             continue
-        if d.get("status") != "done" or d.get("tool") not in ALERT_PARSERS:
+        counted = (d.get("lane"), d.get("tool"), d.get("profile")) == ("web", *ACCESS_SOURCE) if swap else d.get("tool") in ALERT_PARSERS
+        if d.get("status") != "done" or not counted:
             continue
         try:
             same = records.canonical_target(str(d.get("target"))) == f["target"]
@@ -3333,8 +3728,11 @@ def request_bytes(method: str, path: str, host: str, content_type: str | None = 
 
 def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int,
             reader: records.Reader | None = None, lane: str = REPLAY_CALL[0], methods: tuple[str, ...] = REPLAY_METHODS,
-            *, public_key: Path | None = None) -> dict[str, Any]:
-    """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
+            *, public_key: Path | None = None, statuses: tuple[str, ...] = CANDIDATE) -> dict[str, Any]:
+    """The request a replay call resends for a finding the audit chain vouches for whose status is one of `statuses`: a
+    candidate alone (CANDIDATE) unless the caller passes REPLAYED, a verified or fixed finding too: knight verify --retest
+    for its own calls, and knight approve --call, whose dry run signs a retest's call file; any other set is refused
+    before the chain is read. FindingError says why there is none.
 
     `target` is the call's target as the gate judges it and `approved` the
     address the gate approved for it, or None while none is known. The
@@ -3351,6 +3749,9 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
     given, is not counted (fail closed), so none drops a finding on its word
     alone; but a finding such a rejection names is not replayed either.
     """
+    only = REPLAY_ONLY.get(statuses)
+    if only is None:
+        raise FindingError("a replay request is built for a candidate alone, or for knight verify --retest's REPLAYED, and for no other statuses")
     unverified: list[int] = []
     found, life, _cap = _read(engagement, reader=reader, public_key=public_key, unverified=unverified)
     f = found.get(finding_id)
@@ -3360,8 +3761,9 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
         raise FindingError(f"finding {finding_id}: a rejection names this finding and its signature could not be checked, so it is not replayed")
     if f.get("lane") != lane:
         raise FindingError(f"finding {finding_id} is of lane {f.get('lane')!r}, and this replay call is of lane {lane!r}, so it is not replayed")
-    if f["status"] != "candidate":
-        raise FindingError(f"finding {finding_id} is {f['status']}, and only a candidate is replayed")
+    if f["status"] not in statuses:
+        hint = RETEST_ONLY if f["status"] in RETESTED and methods == REPLAY_METHODS else ""
+        raise FindingError(f"finding {finding_id} is {f['status']}, and {only}{hint}")
     by, loc = f["found_by"], f["location"]
     if (by["tool"], by["profile"]) not in REPLAY_SOURCES:
         raise FindingError(f"finding {finding_id} was found by {by['tool']}/{by['profile']}; only a finding from ZAP's baseline or active scan is replayed")
@@ -3412,6 +3814,8 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
 def _web_listing(f: dict[str, Any]) -> list[str]:
     """The lines `knight findings` prints for one web finding: its id, status, ZAP risk and title, where ZAP saw it, and
     the verdict and replay entry that moved it. Each field the target wrote is escaped for the terminal."""
+    if is_access(f):
+        return _access_listing(f)
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"

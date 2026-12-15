@@ -1,0 +1,48 @@
+# The two-account read: Knight's own sign-in tool, in its swap mode (signin/signin.py --swap), signs in
+# as two test accounts of the practice lab that the signed scope lists for the call's target on one sign-in step, the
+# owner (the call's owner_account) and then the actor (its account), and reads one object three rounds in turn as the
+# owner, as the actor and with no session, printing statuses, body hashes, lengths and whether each body holds the
+# marker. It answers whether the actor, or anyone with no session, can read what the owner owns.
+#
+# The harness (run.account_slots) fills the account slots from the account's entry, holds the owner's entry to the same
+# target and the same sign-in step, and hands the tool both sealed passwords on its standard input, the owner's frame
+# first (container.key_feed); the tool reads no other source of either. Like the sign-in profile it does not use the
+# egress proxy, its scheme is the step's (https when the step names none), and it trusts the pinned
+# bundle alone over https. A call names the object by an object_path input and the marker by a marker input, both in
+# the argument hash, and the method by GET or HEAD alone: the same request goes out nine times, so it never changes
+# data.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness fills. The marker is required here: a read
+# with no marker is judged by its body hash alone, which an object holding a time or a counter defeats.
+id: signin.swap
+tool: signin
+lane: web
+catalog_profile: swap
+class: verify
+build: signin
+binary: /opt/knight/signin.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http, https]}
+  port: {type: port}
+  method: {type: enum, values: [GET, HEAD], default: GET}
+  object: {type: object_path}
+  marker: {type: marker}
+argv_by_profile:
+  http: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
+  https: [signin, --swap, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --request-method, "{inputs.method}", --request-path, "{inputs.object}", --marker, "{inputs.marker}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 240
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl]
+parser: swap_v1
+estimate:
+  requests_at_least: {http: 11, https: 11}

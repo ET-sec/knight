@@ -510,6 +510,30 @@ def test_the_stand_in_model_serves_the_providers_ollama_calls_and_stops_on_close
     assert standin_model.pipe_config(model.base_url)["digest"] == standin_model.DIGEST
 
 
+def test_the_stand_in_keeps_each_connection_it_accepted_and_the_request_line_read_on_it():
+    # In lab-3 the live test's first dial of the stand-in was closed or reset in a
+    # millisecond with no answer and no handler error, and nothing said whether it had reached the stand-in. Here one
+    # dial closes before its request line and the next asks for the tags: the stand-in keeps both, and a red run's
+    # print names each.
+    import socket
+    import urllib.parse
+
+    model = standin_model.StandInModel().start()
+    try:
+        parts = urllib.parse.urlsplit(model.base_url)
+        with socket.create_connection((parts.hostname, parts.port), timeout=JOIN):
+            pass
+        assert loopback("GET", model.base_url + "/api/tags", {}, None, JOIN)[0] == 200
+        got = model.accepted()
+    finally:
+        model.close()
+    assert [(a.lines, a.error) for a in got] == [([], None), (["GET /api/tags HTTP/1.1"], None)]
+    printed = standin_model.accept_lines(got)
+    assert printed == [f"stand-in accepted: peer port {got[0].peer} lines none, closed before a request line error None",
+                       f"stand-in accepted: peer port {got[1].peer} lines ['GET /api/tags HTTP/1.1'] error None"]
+    assert standin_model.accept_lines([]) == ["stand-in accepted: no connection"]
+
+
 # --- the run on the real gate, and the controls ------------------------------------------------------------------------
 
 

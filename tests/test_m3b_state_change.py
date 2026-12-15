@@ -20,6 +20,9 @@ undo it, since Knight records a send, not its effect.
    address and port.
 5. The same approval a second time is refused, and no second change is logged.
 
+At the end of the file: the race profile's burst against the lab's two single-use
+redeem actions in apishop, judged by the race judge. Their own note sits above them.
+
 knight-net is the CI stand-in on Linux or the real VM on macOS, through tests/test_m3b_exit.py's `knight_net` fixture.
 Runs with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab-3` job. Each test signs the lab scope under an engagement id of
 its own (livelab.engagement).
@@ -27,6 +30,7 @@ its own (livelab.engagement).
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -38,11 +42,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import livelab
 import sealed
-from knight import audit, changelog, cli, commit, findings, parse, run
-from test_m3b_exit import LIMITS, PORT, TARGET, approve, call_entries, knight_net, mac_tools, witnessed  # noqa: F401 - a fixture and helpers
+from knight import audit, changelog, cli, commit, daemons, findings, guard, images, lab, parse, records, run
+from knight.verify import web
+from test_m3b_exit import LIMITS, PORT, TARGET, address_of, approve, call_entries, knight_net, mac_tools, witnessed  # noqa: F401 - a fixture and helpers
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -165,3 +171,240 @@ def test_the_signed_send_on_knight_net_runs_once_and_leaves_one_change_and_its_a
     assert len(again) == 2 and again[-1]["data"]["status"] == "refused" and "change_outcome" not in again[-1]["data"]
     assert again[-1]["data"]["reasons"] == [commit.already_spent(json.loads(signed.read_text())["nonce"], logged["start_entry"])]
     assert len(changes(eng)) == 1
+
+
+# --- The race profile against the lab's two single-use redeem actions --------------------------
+# A burst of five copies of one redeem request, each call on its own signed approval, on knight-net:
+#
+# 6. A race call that sends more copies than the scope's rate allows is refused before the gate and logs no change.
+# 7. The race on the weak action (apishop's coupon redeem, which checks, waits, then marks with no lock), unsigned, is
+#    refused and sends nothing. Signed, it runs: its change names the burst, its outcome counts the five copies, and the
+#    race judge (verify.web.judge_race, the race part of catalog/verification.yaml) reads its sealed replies as
+#    `reproduced`: more than one copy took the code's one use.
+# 8. The race on the guarded action (the gift card redeem, the same steps under one lock), signed, is judged
+#    `not_reproduced`: exactly one copy took the use and every other was refused.
+#
+# As for the send above, each finding is hand built: ZAP's active scan sends only GET requests, and the state profiles
+# take a finding from that scan alone, so no scan leaves one they take. apishop's API scan does report both actions,
+# from the SQL its lookup joins, but as zap/api findings, which the race profile refuses as the send profile does.
+# Nothing records a race verdict yet (that path through findings.py is not built), so the test calls the judge itself
+# on the replies the chain vouches for, and each finding stays a candidate.
+#
+# apishop is a service of the lab's `api` profile on the lanes daemon, which on the CI stand-in is knight-net's daemon
+# too. On macOS knight-net is its own machine, where apishop is not started, so these three skip there. A code is good
+# once for as long as its container lives, so the module starts a fresh apishop once and each test spends its own code.
+
+API = yaml.safe_load((Path(__file__).resolve().parents[1] / "lab" / "answers" / "api.yaml").read_text(encoding="utf-8"))
+API_HOST, API_PORT = API["host"], API["port"]
+REDEEMS = {row["row"]: row for row in API["race"]}
+COPIES = 5
+RACE_NEEDS_OWN_SIGNATURE = NEEDS_OWN_SIGNATURE
+ABOVE_THE_RATE = ("this race call sends 5 copies at once, more than the 4 requests a second the signed scope allows to one target "
+                  "(limits.requests_per_second_per_target); ask for 4 copies or fewer")
+
+
+def hand_built_redeem_report(path: str) -> dict[str, Any]:
+    """A report in the shape ZAP 2.17 writes, built here by hand and never the output of a scan: one alert seen with POST
+    at one of apishop's redeem actions."""
+    return {"@programName": "ZAP", "@version": "2.17.0", "site": [{
+        "@name": f"http://{API_HOST}:{API_PORT}", "@host": API_HOST, "@port": str(API_PORT), "@ssl": "false", "alerts": [{
+            "pluginid": "40018", "alertRef": "40018", "alert": "SQL Injection", "riskcode": "3", "confidence": "2", "cweid": "89", "wascid": "19",
+            "desc": "<p>hand built for the M3b part 15 live test</p>",
+            "instances": [{"uri": f"http://{API_HOST}:{API_PORT}{path}", "method": "POST", "param": "code", "attack": "'",
+                           "evidence": "HTTP/1.1 500 Internal Server Error", "otherinfo": ""}]}]}]}
+
+
+def seed_redeem(eng: str, verified: dict[str, Any], row: dict[str, Any], code: str) -> tuple[dict[str, Any], str]:
+    """The candidate a finished zap/active call on the hand built report leaves in the chain for one redeem action, its
+    record written by the run loop's own writer, and the pin of the body member that names `code`."""
+    sealed.key(eng, scope=verified)
+    raw = json.dumps(hand_built_redeem_report(row["path"])).encode()
+    alerts = [{"target": API_HOST, **a} for a in parse.zap_json_v1(raw)]
+    scanned = {"engagement": eng, "run_id": "m3b15-seed", "lane": "web", "tool": "zap", "profile": "active", "target": API_HOST,
+               "resolved_address": None, "inputs": {"scheme": "http", "port": API_PORT, "spider_minutes": 1, "max_depth": 3, "scan_minutes": 2, "policy": "lab-1"}}
+    run.write_record(run.Result("done", scanned, evidence_sha256=run.store_evidence(eng, raw), alerts=alerts), {"origin": {"scheme": "http", "port": API_PORT}})
+    (found,) = [f for f in findings.collect(eng) if f["found_by"]["profile"] == "active"]
+    assert (found["location"]["method"], found["location"]["path"]) == (row["method"], row["path"]) and web.race_row(found) is not None
+    body = json.dumps({row["input"]: code}).encode()
+    pin = hashlib.sha256(body).hexdigest()
+    members = run.paths.home() / "inputs"
+    members.mkdir(parents=True, exist_ok=True)
+    (members / pin).write_bytes(body)
+    return found, pin
+
+
+def race_call(tmp: Path, eng: str, run_id: str, finding: dict[str, Any], pin: str) -> Path:
+    """One race call with the profile's defaults: five copies, one use allowed, a JSON body."""
+    call = tmp / f"{run_id}.json"
+    call.write_text(json.dumps({"engagement": eng, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "race", "target": API_HOST,
+                                "inputs": {"finding": finding["id"], "scheme": "http", "port": API_PORT, "body": pin}}))
+    return call
+
+
+def race_scope(tmp: Path, eng: str, rate: int = LIMITS["requests_per_second_per_target"]) -> tuple[Path, Path, dict[str, Any]]:
+    """The lab scope on knight-net with apishop beside Juice Shop as a target, at `rate` requests a second to one target."""
+    return livelab.signed(tmp, eng, web_daemon="knight-net", limits={"requests_per_second_per_target": rate}, targets=[TARGET, API_HOST])
+
+
+def replies_of(eng: str, run_id: str) -> list[dict[str, Any]]:
+    """The copies' replies in the one finished record of `run_id` the chain vouches for, as the race parser read them."""
+    _head, vouched = records.open(eng).vouched_records(statuses=("done",), run_id=run_id)
+    (body,) = [body for _entry, data, body in vouched if data.get("tool") == "replay"]
+    return body["responses"]
+
+
+@pytest.fixture(scope="module")
+def fresh_apishop() -> None:
+    """apishop started anew, once for this module, so every code is unused: its container is removed first, since a
+    code spent by an earlier session stays spent while the container lives."""
+    livelab.remove_services(lab.API)
+    lab.up(api=True)
+    assert lab.status().get("apishop") == "healthy", lab.status()
+
+
+@pytest.fixture
+def race_net(request: pytest.FixtureRequest) -> tuple[daemons.Daemon, list[str], daemons.Daemon | None]:
+    """knight_net with a fresh apishop up on its daemon, as tests/live/test_oast_live.py's oast_net puts the oast
+    services there: apishop starts before knight_net links knight-net's socket to the lanes daemon's, since lab.up
+    resolves the lanes daemon itself and is refused after the link."""
+    if sys.platform == "darwin":
+        pytest.skip("the lab's apishop is not started inside the knight-net machine; the CI stand-in runs this")
+    request.getfixturevalue("fresh_apishop")
+    return request.getfixturevalue("knight_net")
+
+
+def test_a_race_above_the_scopes_rate_is_refused_before_the_gate_and_logs_no_change(race_net, tmp_path):
+    _net, flags, _lanes = race_net
+    eng = livelab.engagement("m3b15-rate")
+    row = REDEEMS["coupon_redeem"]
+    path, public, verified = race_scope(tmp_path, eng, rate=COPIES - 1)
+    found, pin = seed_redeem(eng, verified, row, row["codes"][3])
+    call = race_call(tmp_path, eng, "m3b15-rate", found, pin)
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call), *flags]) == 2
+    (entry,) = call_entries(eng, "m3b15-rate")
+    assert entry["data"]["status"] == "refused" and entry["data"]["reasons"] == [ABOVE_THE_RATE], entry["data"]["reasons"]
+    assert changes(eng) == [] and "change_outcome" not in entry["data"]
+
+
+def test_the_race_on_the_weak_redeem_is_refused_unsigned_and_signed_is_judged_a_race(race_net, tmp_path):
+    net, flags, lanes = race_net
+    eng = livelab.engagement("m3b15-weak")
+    row = REDEEMS["coupon_redeem"]
+    assert row["guarded"] is False
+    path, public, verified = race_scope(tmp_path, eng)
+    keys = ["--scope", str(path), "--pub", str(public)]
+    found, pin = seed_redeem(eng, verified, row, row["codes"][0])
+    # Unsigned: refused by the rule for a replay of exploit work, with no change logged.
+    unsigned = race_call(tmp_path, eng, "m3b15-unsigned", found, pin)
+    assert cli.main(["run", *keys, "--call", str(unsigned), *flags]) == 2
+    (refused,) = call_entries(eng, "m3b15-unsigned")
+    assert refused["data"]["status"] == "refused" and RACE_NEEDS_OWN_SIGNATURE in refused["data"]["reasons"], refused["data"]["reasons"]
+    assert changes(eng) == []
+    # Signed: the burst runs once on knight-net.
+    call = race_call(tmp_path, eng, "m3b15-weak", found, pin)
+    signed = approve(path, public, call, tmp_path / "m3b15-weak-approval.json")
+    start_ns = time.time_ns()
+    assert cli.main(["run", *keys, "--call", str(call), "--approval", str(signed), *flags]) == 0
+    witnessed(eng, "m3b15-weak", start_ns, API_PORT, lanes)
+    (entry,) = call_entries(eng, "m3b15-weak")
+    data = entry["data"]
+    assert data["status"] == "done" and data["profile"] == "race" and data["approval_basis"] == "signed", data
+    assert data["isolation_basis"] == "ci_stand_in" and data["daemon"]["host"] == net.host
+    (logged,) = changes(eng)
+    change = logged["change"]
+    assert (change["kind"], change["tool"], change["profile"], change["method"], change["path"]) == ("replay", "replay", "race", "POST", row["path"])
+    assert (change["finding"], change["burst"], change["body_sha256"], change["content_type"]) == (found["id"], COPIES, pin, "application/json")
+    assert change["request_sha256"] == data["replay_of"]["request_sha256"]
+    replies = replies_of(eng, "m3b15-weak")
+    statuses = [r["status"] for r in replies]
+    assert logged["call_entry"] == entry["seq"] and logged["outcome"] == {
+        "sent": True, "status": statuses[0], "replied": True, "copies_sent": COPIES, "statuses": statuses}, logged["outcome"]
+    # The judge reads a race: every copy arrived and more than one took the code's one use. Had the unsigned call sent
+    # anything, the code would have been spent and no copy here could have taken it.
+    verdict = web.judge_race(found, replies, copies=COPIES, limit=1, request_sha256=change["request_sha256"])
+    assert verdict.result == "reproduced" and verdict.successes >= 2, (verdict.reason, statuses)
+    assert verdict.criteria_sha256 == web.race_table().sha256
+    # Nothing records a race verdict yet, so the finding is still the candidate it was.
+    assert {f["id"]: f["status"] for f in findings.collect(eng)}[found["id"]] == "candidate"
+
+
+def test_the_race_on_the_guarded_redeem_takes_one_use_and_is_judged_not_a_race(race_net, tmp_path):
+    _net, flags, _lanes = race_net
+    eng = livelab.engagement("m3b15-guarded")
+    row = REDEEMS["gift_card_redeem"]
+    assert row["guarded"] is True
+    path, public, verified = race_scope(tmp_path, eng)
+    keys = ["--scope", str(path), "--pub", str(public)]
+    found, pin = seed_redeem(eng, verified, row, row["codes"][0])
+    call = race_call(tmp_path, eng, "m3b15-guarded", found, pin)
+    signed = approve(path, public, call, tmp_path / "m3b15-guarded-approval.json")
+    assert cli.main(["run", *keys, "--call", str(call), "--approval", str(signed), *flags]) == 0
+    (entry,) = call_entries(eng, "m3b15-guarded")
+    assert entry["data"]["status"] == "done" and entry["data"]["profile"] == "race", entry["data"]
+    (logged,) = changes(eng)
+    replies = replies_of(eng, "m3b15-guarded")
+    statuses = [r["status"] for r in replies]
+    assert logged["change"]["burst"] == COPIES and logged["outcome"]["copies_sent"] == COPIES and logged["outcome"]["statuses"] == statuses
+    # One copy took the use and the other four got the refusal the row names.
+    assert sorted(statuses) == [200] + [409] * (COPIES - 1), statuses
+    verdict = web.judge_race(found, replies, copies=COPIES, limit=1, request_sha256=logged["change"]["request_sha256"])
+    assert (verdict.result, verdict.successes) == ("not_reproduced", 1), verdict.reason
+
+
+# 9. The same two bursts with each real piece joined by the test, wherever Docker and the lab run, as
+#    tests/live/test_zap_api_live.py runs its scans: the built replay image, started by hand in the network namespace of
+#    the guard Knight starts for a call, open to apishop's address on its one port; the real apishop; Knight's race
+#    parser and the race judge. A workstation has no CI runner marker, so tests 6 to 8 skip there and this one is the
+#    live proof of the burst itself: five copies from one container to another, released by their last bytes, take more
+#    than one use of a code on the weak action and exactly one on the guarded one. It makes no call through the gate,
+#    so it proves nothing about the approval, the change log or the rate; tests 6 to 8 and tests/test_replay.py hold
+#    those.
+
+REPLAY_SECCOMP = Path(__file__).resolve().parents[1] / "seccomp" / "replay.json"
+
+
+def burst_by_hand(row: dict[str, Any], code: str) -> tuple[list[dict[str, Any]], str]:
+    """One burst of COPIES copies of the redeem request for `code`, from the replay image behind a guard: the replies
+    as the race parser reads the tool's lines, and the hash of the request the copies must carry."""
+    lanes = daemons.lanes()
+    eng = livelab.engagement("m3b15-hand")
+    address = address_of(f"{lab.PROJECT}-apishop-1", lanes)
+    tag = images.ensure("replay", daemon=lanes)
+    body = json.dumps({row["input"]: code}).encode()
+    host = f"{API_HOST}:{API_PORT}"
+    _sent, sha256 = findings.request_bytes(row["method"], row["path"], host, "application/json", body)
+    name = guard.start(address, lab.NETWORK, f"knight-test-race-guard-{eng}", "race", eng, "web", port=API_PORT, daemon=lanes)
+    tool = f"knight-test-race-{eng}"
+    try:
+        out = livelab.docker(
+            "run", "--rm", "--name", tool, "--network", f"container:{name}", "--read-only", "--user", "65534:65534", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={REPLAY_SECCOMP}", "--memory", "128m", "--pids-limit", "16", tag,
+            "--address", address, "--host-header", host, "--target", API_HOST, "--scheme", "http", "--port", str(API_PORT),
+            "--method", row["method"], "--path", row["path"], "--sends", str(COPIES), "--ordinal", "1", "--gap", "0", "--state", "--burst",
+            "--limit", "1", "--body-b64", findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii"),
+            "--body-sha256", hashlib.sha256(body).hexdigest(), "--content-type", "application/json",
+            daemon=lanes, text=False, timeout=120,
+        )
+    finally:
+        livelab.docker("rm", "-f", tool, daemon=lanes)
+        guard.stop(name, daemon=lanes)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return parse.parse("replay_burst_v1", out.stdout), sha256
+
+
+@pytest.mark.parametrize(("name", "result"), [("coupon_redeem", "reproduced"), ("gift_card_redeem", "not_reproduced")])
+def test_the_replay_images_burst_behind_the_guard_races_the_weak_redeem_and_not_the_guarded_one(name, result, fresh_apishop):
+    row = REDEEMS[name]
+    finding = {"location": {"scheme": "http", "method": row["method"], "path": row["path"]}}
+    replies, sha256 = burst_by_hand(row, row["codes"][1])
+    statuses = [r["status"] for r in replies]
+    verdict = web.judge_race(finding, replies, copies=COPIES, limit=1, request_sha256=sha256)
+    assert verdict.result == result, (verdict.reason, statuses)
+    if row["guarded"]:
+        assert verdict.successes == 1 and sorted(statuses) == [200] + [409] * (COPIES - 1), statuses
+    else:
+        assert verdict.successes >= 2 and set(statuses) <= {200, 409}, statuses
+    # The code is spent: the same burst again finds no use to take, which the judge leaves a candidate.
+    again, _ = burst_by_hand(row, row["codes"][1])
+    spent = web.judge_race(finding, again, copies=COPIES, limit=1, request_sha256=sha256)
+    assert (spent.result, spent.successes, [r["status"] for r in again]) == ("inconclusive", 0, [409] * COPIES), spent.reason

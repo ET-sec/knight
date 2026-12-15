@@ -992,8 +992,9 @@ def _endpoint_host(target: str) -> str | None:
     """The one host an ai_endpoints target names, as naming.canonical_target spells it, or None when it names none.
 
     None for a target that function refuses (a name that is not ASCII, an IPv6 address with a zone) and for one it reads
-    as a name that is no host name: two trailing dots, brackets, a slash, an underscore, or a last label of digits
-    alone, which an address reader may take as an address (192.0.2.010 as 192.0.2.8)."""
+    as a name that is no host name: two trailing dots, brackets, a slash, an underscore, a name over 253 characters
+    once its one trailing dot is removed, or a last label of digits alone, which an address reader may take as an
+    address (192.0.2.010 as 192.0.2.8)."""
     try:
         host = naming.canonical_target(target)
     except naming.GraphError:
@@ -1001,7 +1002,9 @@ def _endpoint_host(target: str) -> str | None:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        if not _HOST_NAME.fullmatch(host) or host.rsplit(".", 1)[-1].isdigit():
+        # _HOST_NAME bounds each label and not the whole name, and a Host header (run.AI_HOST_HEADER) holds a name of
+        # 253 characters at most.
+        if not _HOST_NAME.fullmatch(host) or len(host) > 253 or host.rsplit(".", 1)[-1].isdigit():
             return None
     return host
 
@@ -1029,8 +1032,8 @@ def ai_endpoint_problem(scope: dict[str, Any]) -> str | None:
         if host is None:
             return (f"ai_endpoints entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
                     "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
-                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
-                    "no zone; write the target so and sign the scope again")
+                    "dots, with one trailing dot at most, 253 characters at most without it, and a last label that is not "
+                    "all digits, or an IP address with no zone; write the target so and sign the scope again")
         if host in hosts:
             return (f"ai_endpoints entries {json.dumps(hosts[host])} and {json.dumps(entry.get('id'))} name one target as scope "
                     "matching reads a target: a name in lower case with one trailing dot removed, and an IP address in "
@@ -1060,8 +1063,8 @@ def mcp_server_problem(scope: dict[str, Any]) -> str | None:
         if host is None:
             return (f"mcp_servers entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
                     "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
-                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
-                    "no zone; write the target so and sign the scope again")
+                    "dots, with one trailing dot at most, 253 characters at most without it, and a last label that is not "
+                    "all digits, or an IP address with no zone; write the target so and sign the scope again")
         key = (host, entry["port"])
         if key in seen:
             return (f"mcp_servers entries {json.dumps(seen[key])} and {json.dumps(entry.get('id'))} name one target and "
@@ -1350,8 +1353,8 @@ def api_definition_problem(scope: dict[str, Any]) -> str | None:
         if host is None:
             return (f"api_definitions entry {json.dumps(entry.get('id'))} has a target scope matching cannot read as one "
                     "host: a host name of ASCII letters, digits and hyphens in labels of 1 to 63 characters joined by "
-                    "dots, with one trailing dot at most and a last label that is not all digits, or an IP address with "
-                    "no zone; write the target so and sign the scope again")
+                    "dots, with one trailing dot at most, 253 characters at most without it, and a last label that is not "
+                    "all digits, or an IP address with no zone; write the target so and sign the scope again")
         key = (host, entry["port"], entry["sha256"])
         if key in seen:
             return (f"api_definitions entries {json.dumps(seen[key])} and {json.dumps(entry.get('id'))} list one definition "

@@ -19,6 +19,7 @@ acronym a branch adds that nothing spells out.
 """
 
 import argparse
+import gc
 import importlib.util
 import math
 import os
@@ -657,33 +658,55 @@ def test_the_since_mode_counts_lines_as_git_does_with_a_lone_carriage_return(tmp
 # check for a name after inline code or a Python file read the line from its start for every word, so each took time
 # that grew with the square of the input: 16,000 capitals took 2.2 s, and 16,000 two-letter words on one line 1.6 s.
 # Each test compares the fastest of a few timed turns at n and at 4n, taken in turns. A linear scan takes about 4
-# times as long, a quadratic one about 16, so the bound of 8 sits far from both. The turns are timed in this process's
+# times as long, a quadratic one about 16, so the bound of 8 sits far from both. The turns are timed in this thread's
 # processor time, which a stretch spent waiting for a core does not count; a run measured wall-clock ratios
 # past 3 for the old n against 2n under a mixed load of 8 workers, where processor time stayed between 1.8 and 2.5.
-def _growth(text) -> float:
-    """How many times longer scan() takes on text(64,000) than on text(16,000), in processor time."""
+# The process's processor time counted every thread of a loaded pytest worker too, so a case of a few microseconds a
+# turn read a ratio of 995: a turn at 4n under GROWTH_FLOOR is too short to show a square at all.
+GROWTH_FLOOR = 0.05
+
+
+def _growth_clock() -> float:
+    """This thread's processor time, with no other thread's work in it."""
+    return time.thread_time()
+
+
+def _growth(text) -> tuple[float, float]:
+    """The fastest scan() of text(16,000) and of text(64,000), in this thread's processor time, garbage collection off."""
     mod = acronyms()
     best = {16_000: math.inf, 64_000: math.inf}
     for _ in range(7):
         for n in best:
             body = text(n)
-            start = time.process_time()
-            mod.scan("docs/x.md", body, {1}, {"AB"})
-            best[n] = min(best[n], time.process_time() - start)
+            gc.disable()
+            try:
+                start = _growth_clock()
+                mod.scan("docs/x.md", body, {1}, {"AB"})
+                best[n] = min(best[n], _growth_clock() - start)
+            finally:
+                gc.enable()
         if best[64_000] > 1:
             # One turn this slow already shows the square: more turns would only take minutes.
             break
-    return best[64_000] / max(best[16_000], 1e-6)
+    return best[16_000], best[64_000]
+
+
+def _too_slow(small: float, large: float) -> bool:
+    """Whether four times the input took 8 times as long or more, in turns long enough to time."""
+    return large >= GROWTH_FLOOR and large / max(small, 1e-6) >= 8
+
+
+def _assert_linear(text, what: str) -> None:
+    small, large = _growth(text)
+    assert not _too_slow(small, large), f"four times the {what} took {large / max(small, 1e-6):.1f} times as long ({large:.3f} s)"
 
 
 def test_a_long_run_of_capitals_takes_time_in_line_with_its_length():
-    ratio = _growth(lambda n: "A" * n + "\n")
-    assert ratio < 8, f"four times the capitals took {ratio:.1f} times as long"
+    _assert_linear(lambda n: "A" * n + "\n", "capitals")
 
 
 def test_a_line_of_many_short_acronyms_takes_time_in_line_with_its_length():
-    ratio = _growth(lambda n: "AB " * n + "\n")
-    assert ratio < 8, f"four times the words took {ratio:.1f} times as long"
+    _assert_linear(lambda n: "AB " * n + "\n", "words")
 
 
 # The Markdown link and comment patterns read from every "<", "<!--" and "](" to the end of the line,
@@ -693,8 +716,58 @@ def test_a_line_of_many_short_acronyms_takes_time_in_line_with_its_length():
                                   lambda n: "](" * (n // 2) + "\n", lambda n: "(" + "AB " * (n // 3) + ")\n"],
                          ids=["angle-brackets", "comment-openers", "link-openers", "parenthesised-acronyms"])
 def test_a_line_of_markup_or_a_long_parenthesis_takes_time_in_line_with_its_length(text):
-    ratio = _growth(text)
-    assert ratio < 8, f"four times the text took {ratio:.1f} times as long"
+    _assert_linear(text, "text")
+
+
+def test_turns_too_short_to_time_are_never_read_as_a_slowdown(monkeypatch):
+    # comment-openers takes a few microseconds a turn, so under load one stray millisecond in every
+    # turn at 64,000 read as a ratio of 995 where a square scan gives 16. The clock here gives that
+    # shape, 2 microseconds at 16,000 and 2 milliseconds at 64,000, and the case still passes.
+    readings = iter(range(10_000))
+    now = [0.0]
+
+    def clock() -> float:
+        turn = next(readings)
+        if turn % 2:
+            now[0] += 2e-6 if (turn // 2) % 2 == 0 else 2e-3
+        return now[0]
+
+    monkeypatch.setattr(time, "process_time", clock)
+    monkeypatch.setattr(time, "thread_time", clock)
+    test_a_line_of_markup_or_a_long_parenthesis_takes_time_in_line_with_its_length(lambda n: "<!--" * (n // 4) + "\n")
+
+
+def test_a_square_scan_past_the_floor_is_still_a_slowdown():
+    # The floor only spares turns too short to mean anything: the square scans of an older version took 0.95 s at
+    # 16,000 characters, so about 15 s at 64,000.
+    assert _too_slow(0.95, 15.2)
+    assert not _too_slow(0.01, 0.04)
+
+
+def test_the_growth_clock_counts_this_thread_alone():
+    # Processor time counts every thread of the process, so another thread's work in a loaded pytest worker landed in
+    # the timed turns. A thread hashing (hashlib lets go of the interpreter lock) runs while this one sleeps, and the
+    # clock the turns are timed on counts neither.
+    import hashlib
+    import threading
+
+    stop = threading.Event()
+    block = b"x" * (8 << 20)
+
+    def burn() -> None:
+        while not stop.is_set():
+            hashlib.sha256(block).digest()
+
+    worker = threading.Thread(target=burn, daemon=True)
+    worker.start()
+    try:
+        start = _growth_clock()
+        time.sleep(0.2)
+        spent = _growth_clock() - start
+    finally:
+        stop.set()
+        worker.join(30)
+    assert spent < 0.02, f"the clock counted {spent:.3f} s of another thread's work"
 
 
 # The two scans as they were before the fix above, kept here only to show the new ones give the same answer.
@@ -917,11 +990,12 @@ KNOWN_LONG = [("src/knight/run.py", "_execute"), ("src/knight/osint.py", "_execu
 def test_the_baseline_as_committed_passes_on_the_tree_as_it_stands_and_lists_the_five_known_long_functions():
     mod = load()
     errors: list[str] = []
-    started = time.monotonic()
+    started = _growth_clock()
     mod.check_long_functions(errors)
     assert errors == []
-    # The whole tree, measured and compared, well inside the 5 seconds the check may cost.
-    assert time.monotonic() - started < 5
+    # The whole tree, measured and compared, well inside the 5 seconds the check may cost: this thread's processor time,
+    # since under load the wall clock read 5.2 and 5.6 s of a check that takes 3 to 4 alone.
+    assert _growth_clock() - started < 5
     rows, problems = mod.read_long_functions((REPO / FILE).read_text(encoding="utf-8"))
     assert problems == []
     for row in KNOWN_LONG:

@@ -1,0 +1,10 @@
+format: knight-kb/1
+id: kb-cwe-190
+cwe: 190
+title: Integer overflow
+class: integer_overflow
+sink_imports: [malloc, calloc, realloc, reallocarray, alloca]
+oracle_id: oracle-int-overflow
+policy_id: policy-re-analyze
+harness_template_id: harness-stdin-blob
+build_recipe_id: recipe-c-make

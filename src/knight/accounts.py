@@ -35,10 +35,12 @@ from knight.rules import common
 # accountsource, which scope.py reads without loading this one.
 # The chain entry kind osint.TOOL_KEY_ENTRY names, as toolkey keeps it; tests/test_accounts_keys.py holds the two equal.
 TOOL_KEY_ENTRY = toolkey.TOOL_KEY_ENTRY
-# The account route's table: the one profile that takes a test account's sealed password on its standard input. It
+# The account route's table: the profiles that take a test account's sealed password on their standard input. It
 # stands beside toolkey.PROFILES, the token table; scripts/check_repo.py STDIN_KEY_PROFILES is the two together, held
 # equal by tests/test_profile.py.
-PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"),)
+# The swap profile takes two, the owner's and the actor's, as a pair of frames (container.key_feed).
+SWAP_ROW = toolkey.Row("web", "signin", "swap")
+PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW)
 
 
 # The fewest bytes the password half of `<user name>:<password>` may hold. The tool splits

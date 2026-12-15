@@ -135,6 +135,34 @@ def test_a_send_change_holds_every_key_from_the_hashed_members():
     assert empty is not None and (empty["content_type"], empty["body_bytes"], empty["body_sha256"]) == (None, 0, hashlib.sha256(b"").hexdigest())
 
 
+def test_a_race_change_holds_every_send_key_and_its_burst_and_a_send_change_keeps_its_bytes():
+    # One race call is one change, its copies counted in one more key, burst, after the send keys, as a
+    # seeded scan adds seeds. A send call's change is exactly KEYS, as before.
+    call, _, slots, values = send_call_data()
+    race_call = {**call, "profile": "race", "inputs": {**call["inputs"], "sends": 5, "limit": 1}}
+    bound = bound_for("web", "replay", "race", race_call["inputs"])
+    race, refused = changelog.change(race_call, bound, slots, {**values, "sends": 5, "limit": 1}, 3000)
+    assert refused is None and race is not None
+    assert tuple(race) == (*KEYS, "burst") and race["burst"] == 5 and race["kind"] == "replay" and race["profile"] == "race"
+    send, _ = changelog.change(*send_call_data(), 3000)
+    assert send is not None and tuple(send) == KEYS
+    assert changelog.KINDS[("replay", "race")] == "replay"
+
+
+# Part 15's blocking run: a race call's change refuses a count of copies off 2 to 10, or one that is
+# no whole number, in BURST_REFUSED's words. No test reached the refusal, since the race profile and the run loop hold
+# the sends input to that range first; with the return deleted, the change was written with that count as its burst.
+
+
+@pytest.mark.parametrize("sends", [1, 11, 0, True, "5", None])
+def test_a_race_change_refuses_a_count_of_copies_off_two_to_ten_in_its_own_words(sends):
+    call, _, slots, values = send_call_data()
+    race_call = {**call, "profile": "race", "inputs": {**call["inputs"], "sends": 5, "limit": 1}}
+    bound = bound_for("web", "replay", "race", race_call["inputs"])
+    race, refused = changelog.change(race_call, bound, slots, {**values, "sends": sends, "limit": 1}, 3000)
+    assert (race, refused) == (None, changelog.BURST_REFUSED)
+
+
 @pytest.mark.parametrize("path", ["api/x", "//x", "/a\\b", "/a b", "/" + "a" * 1024, "/a#b", "/é"])
 def test_a_path_out_of_origin_form_or_over_1024_characters_is_refused_and_never_written(path):
     # The path is the one value a target chose, so it is written only as the bound slot, held
@@ -705,7 +733,7 @@ def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
     # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
-    assert changelog.KINDS == {("replay", "send"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("mcp-call", "call"): "call",
+    assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("mcp-call", "call"): "call",
                                ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary"}
     assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
     refused = []
@@ -817,3 +845,32 @@ def test_an_api_scan_writes_its_api_key_in_its_start_entry(home, tmp_path, monke
     assert change["api"] == {"entry": "apishop", "definition_sha256": run_lab.API_PIN, "kind": "openapi", "format": "json", "base_path": "/api",
                              "methods": "write", "values": "fixed"}
     assert calls()[-1]["data"]["change_outcome"] == {"sent": False, "status": None, "replied": None}
+
+
+def test_a_burst_outcome_counts_the_copies_that_went_out_and_keeps_each_copys_status():
+    """A race call's closing outcome described one copy, so a burst whose first copy got 409
+    and whose next two got 201 read as refused by the target. For a change that carries burst, pending keeps the count
+    and the outcome adds copies_sent (the replies that carry the request hash) and statuses (each copy's status in
+    order); every other outcome keeps its bytes. Failed before: the outcome held sent, status and replied alone."""
+    own, other = "a" * 64, "b" * 64
+    race = {"kind": "replay", "request_sha256": own, "burst": 5}
+    state = changelog.pending(race)
+    assert state == {"kind": "replay", "started": None, "request_sha256": own, "burst": 5}
+    replies = [{"send": 1, "status": 409, "request_sha256": own}, {"send": 2, "status": 201, "request_sha256": own},
+               {"send": 3, "status": 201, "request_sha256": own}, {"send": 4, "status": None, "request_sha256": None},
+               {"send": 5, "status": 409, "request_sha256": other}]
+    settled = changelog.outcome(dict(state), replies)
+    assert settled == {"sent": True, "status": 409, "replied": True, "copies_sent": 3, "statuses": [409, 201, 201, None, 409]}
+    assert list(settled) == [*changelog.OUTCOME_KEYS, *changelog.BURST_OUTCOME_KEYS]
+    # Settled once, as every outcome is.
+    assert changelog.outcome(settled, None) == settled
+    # The tool never started: nothing went out. No record at all: Knight cannot say, so the count is null too.
+    assert changelog.outcome({**state, "started": False}, None) == {"sent": False, "status": None, "replied": False, "copies_sent": 0, "statuses": []}
+    assert changelog.outcome(dict(state), None) == {"sent": None, "status": None, "replied": False, "copies_sent": None, "statuses": None}
+    # A burst that was not released: every copy's line, none with the hash, so no copy is known sent.
+    unreleased = [{"send": n, "status": None, "request_sha256": None, "error": "the burst was not released"} for n in range(1, 6)]
+    assert changelog.outcome(dict(state), unreleased) == {"sent": None, "status": None, "replied": False, "copies_sent": 0,
+                                                          "statuses": [None] * 5}
+    # A send's outcome keeps its bytes: the same three keys, in the same order.
+    send = changelog.outcome(changelog.pending({"kind": "replay", "request_sha256": own}), replies[1:2])
+    assert send == {"sent": True, "status": 201, "replied": True} and list(send) == list(changelog.OUTCOME_KEYS)

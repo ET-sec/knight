@@ -49,7 +49,8 @@
       "enum": [
         "candidate",
         "verified",
-        "dropped"
+        "dropped",
+        "fixed"
       ]
     },
     "title": {
@@ -131,11 +132,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access for the finding a swap call of the sign-in tool files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access for the finding a swap call of the sign-in tool files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -153,7 +154,7 @@
       "maxLength": 256
     },
     "basis": {
-      "description": "derived for the web and ai lanes, whose findings are a tool's reading; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
+      "description": "derived for the web and ai lanes, whose findings are a tool's reading, but for the web lane's access finding, observed as the mcp lane's is, since it is what the server answered to Knight's own sign-in tool, held as statuses and hashes; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
       "enum": [
         "derived",
         "observed",
@@ -282,6 +283,9 @@
             "properties": {
               "callback": {
                 "type": "null"
+              },
+              "swap": {
+                "type": "null"
               }
             }
           }
@@ -352,6 +356,55 @@
             "properties": {
               "result": {
                 "const": "reproduced"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "by": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "verifier"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "fixed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "reproduce": {
+            "type": "object",
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "request",
+              "criteria",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256"
+            ]
+          },
+          "verification": {
+            "type": "object",
+            "properties": {
+              "result": {
+                "const": "fixed"
               },
               "evidence_sha256": {
                 "type": "string",
@@ -479,6 +532,9 @@
             "properties": {
               "callback": {
                 "type": "null"
+              },
+              "swap": {
+                "type": "null"
               }
             }
           }
@@ -547,6 +603,15 @@
             "enum": [
               "web"
             ]
+          },
+          "standards": {
+            "properties": {
+              "type": {
+                "not": {
+                  "const": "web.access_control"
+                }
+              }
+            }
           }
         }
       },
@@ -557,6 +622,66 @@
           },
           "severity": {
             "$ref": "#/$defs/severity_web"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.access_control"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_access"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_access"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "enum": [
+                  "GET",
+                  "HEAD"
+                ]
+              },
+              "param": {
+                "type": "null"
+              }
+            }
           }
         }
       }
@@ -878,6 +1003,15 @@
               "web",
               "ai"
             ]
+          },
+          "standards": {
+            "properties": {
+              "type": {
+                "not": {
+                  "const": "web.access_control"
+                }
+              }
+            }
           }
         }
       },
@@ -1388,6 +1522,68 @@
             "high",
             "confirmed"
           ]
+        }
+      }
+    },
+    "standards_access": {
+      "description": "The two-account read's finding, a web finding a swap call of the sign-in tool files: its type, CWE 639, the OWASP Top 10 2021 and OWASP API Security Top 10 2023 categories that list it, and the ids the call named for the account that read the object and for its owner, as the scope lists them. It names no marker, body or session.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "owasp_top10_2021",
+        "owasp_api_2023",
+        "account",
+        "owner_account"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.access_control"
+        },
+        "cwe": {
+          "const": 639
+        },
+        "owasp_top10_2021": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "const": "A01:2021"
+          }
+        },
+        "owasp_api_2023": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "const": "API1:2023"
+          }
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$"
+        },
+        "owner_account": {
+          "type": "string",
+          "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    "severity_access": {
+      "description": "The two-account read's finding has no scanner risk. Its measure is who read the object: another account than its owner.",
+      "type": "object",
+      "required": [
+        "scale",
+        "read_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "access"
+        },
+        "read_by": {
+          "const": "another_account"
         }
       }
     },
@@ -2352,6 +2548,20 @@
             }
           }
         },
+        "swap": {
+          "description": "Set only in a block a verdict on the two-account read's finding filled: the entry of the swap call whose own record knight verify judged it on, with no replay. run_id, chain_seq and evidence_sha256 are that call's, which findings.problems() holds.",
+          "type": "object",
+          "required": [
+            "source_entry"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source_entry": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
         "callback": {
           "description": "Set only in a block a callback verdict filled, for a blind rule no reply can confirm: the scan's own call entry, which holds the token it sent and the snapshot of the listener's log taken just before it began; the callback_read entry of the read of the listener's log; and the index and the SHA-256 of the interaction that carried the token, both null when none did. It names no address.",
           "type": "object",
@@ -2390,7 +2600,7 @@
       }
     },
     "verification": {
-      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why. Only the verifier reports a replay (reproduced or not_reproduced); only the tester of record rejects.",
+      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why. Only the verifier reports a replay (reproduced or not_reproduced) or a retest (reproduced or fixed); only the tester of record rejects.",
       "type": [
         "object",
         "null"
@@ -2409,7 +2619,8 @@
           "enum": [
             "reproduced",
             "not_reproduced",
-            "rejected"
+            "rejected",
+            "fixed"
           ]
         },
         "by": {

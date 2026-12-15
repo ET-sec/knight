@@ -1053,10 +1053,10 @@ def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_
     # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
     # another, or names no head.
     lab()
-    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/7", "knight.report/99"), renderer="knight.report/99")
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/8", "knight.report/99"), renderer="knight.report/99")
     assert lint(path, signed) == ["the report was rendered by 'knight.report/99', which this version of Knight does not render "
                                   "(knight.report/1, knight.report/2, knight.report/3, knight.report/4, knight.report/5, knight.report/6, "
-                                  "knight.report/7)"]
+                                  "knight.report/7, knight.report/8)"]
     path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
     assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
     path, entry = forged(signed, tmp_path, None, at=None)
@@ -1573,16 +1573,17 @@ def test_only_a_line_that_could_hold_a_marker_is_read_as_a_reader_sees_it(monkey
 
 
 def test_the_docs_list_every_lint_rule_the_module_lists():
-    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10 problem quotes no value.
+    # docs/report.md and report.py's own docstring number the same rules, and both say a rule 10 or 11 problem quotes no value.
     r = report()
     root = Path(__file__).resolve().parents[1]
     page = (root / "docs" / "report.md").read_text(encoding="utf-8").split("## What lint checks", 1)[1].split("## Signing", 1)[0]
     module = r.__doc__.split("The rules:", 1)[1].split("`sign` is the tester of record", 1)[0]
     numbered = [int(n) for n in re.findall(r"^([0-9]+)\. ", page, re.M)]
-    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 11))
+    assert numbered == [int(n) for n in re.findall(r"^([0-9]+)\. ", module, re.M)] == list(range(1, 12))
     for text in (" ".join(page.split()), " ".join(module.split())):
         assert "10. No line of the report, in either tier and whatever renderer it names, holds a canary marker" in text
-        assert "A problem under rule 6, 7 or 10 names the line and the kind of value it found, never the value." in text
+        assert "11. From `knight.report/8` on, Knight's own words, the values of the reason and free text kinds in the report rendered again" in text
+        assert "A problem under rule 6, 7, 10 or 11 names the line and the kind of value it found, never the value." in text
 
 
 # --- rule 10, second half: no text copied from the evidence of an ai or mcp call -------------------------------------
@@ -3066,3 +3067,40 @@ def test_a_report_5_sanitized_tier_still_learns_the_canary_and_pyrit_words_that_
     # (_ai_closed_words), never record words of any renderer, and none under /5.
     assert r._ai_closed_words(r.RENDERER) == {w.lower() for w in six} and r._ai_closed_words("knight.report/5") == set()
     assert "planted" not in r._record_words([], []) and "assistant" not in r._record_words([], [])
+
+
+# --- rule 11: no path of this machine, and in the sanitized tier no home folder's shape ------
+
+PLACED = "the report holds a path of this machine"
+SHAPED = "the sanitized tier holds a path in a home folder"
+
+
+# A home folder's shape is found in any case, with doubled slashes and after a letter, and
+# written as ~ and the slash that ended it; a home folder with nothing after it, or after a digit, is not one.
+def test_a_home_folders_shape_is_found_in_any_case_with_doubled_slashes_and_written_as_fixed_words():
+    from knight import report
+
+    h, u, w = "/" + "home", "/" + "users", "c:" + "\\users"  # built here, so the source holds no home folder path
+    for text, want in ((f"{h}/zed/x", "~/x"), (f"{u}/zed/x", "~/x"), (f"{u.upper()}/zed/x", "~/x"), (f"{w}\\zed\\x", "~\\x"),
+                       (f"{w.upper()}\\\\zed\\x", "~\\x"), (f"{h}//zed/x", "~/x"), (f"/{h}/zed/x", "~/x"), (f"-v{h}/zed/x", "-v~/x"),
+                       (f"[{u.title()}/zed/x]", "[~/x]")):
+        assert report.HOME_SHAPE.search(text) and report._home_words(text) == want, text
+    for kept in (f"{h}/zed", "/srv/home/x", f"1{h}/zed/x", "no path"):
+        assert not report.HOME_SHAPE.search(kept) and report._home_words(kept) == kept, kept
+
+
+def test_lint_refuses_a_path_of_this_machine_in_the_testers_prose_and_a_home_folder_in_the_sanitized_tier(home, tmp_path, signed):
+    # Rule 11 reads the tester's prose: a place of this machine is refused in either tier,
+    # a home folder's shape in the sanitized tier alone. The control is the same report without one, which lints.
+    from knight import gate
+
+    lab()
+    r = report()
+    shaped = "/" + "/".join(("home", "someone", ".knight", "knight.toml"))  # built here, so the source holds no such path
+    for text, words in ((str(gate.repo_root()) + "/profiles/web/zap.yaml", PLACED), (shaped, SHAPED)):
+        mine = marked_notes(tmp_path, f"Knight read {text} on the way.")
+        for tier, model in zip(r.TIERS, models(signed, mine), strict=True):
+            kept = recorded(model, tier, r.render(model, tier))
+            problems = [p for p in lint(kept, signed, mine) if PLACED in p or SHAPED in p]
+            wanted = [] if words == SHAPED and tier == "full" else [f"line {n}: {words}" for n in prose_lines(kept, text.split("/")[-1])]
+            assert problems == wanted and (wanted or words == SHAPED), (tier, text, problems)

@@ -43,8 +43,9 @@ records hold no text a target, PyRIT's attacker model or its scorer wrote: the a
 sets, digests, byte lengths, a role word and counts. invoke_atomic_v1's record holds no text a host wrote: an ATT&CK
 technique id and a test guid of fixed shapes, two UTC times, the exit code and process id the host returned as whole
 numbers, the log's digest and the basis word. Nor does signin_v1's: two statuses, two digests, a byte count, a word
-from a closed set and a random nonce. confirm_v1's record holds no text a far end wrote and never the value the
-tool sent: an op and a result word from closed sets, a status code, a digest, a length and true or false.
+from a closed set and a random nonce, and swap_v1's: statuses, digests, byte counts, true or false, a word from a
+closed set and a random nonce. confirm_v1's record holds no text a far end wrote and never the value the tool sent:
+an op and a result word from closed sets, a status code, a digest, a length and true or false.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -87,6 +88,7 @@ from knight.parse import (
     AGENT_CONTENT_TYPES,
     AGENT_PLATFORMS,
     AGENT_VERSION,
+    API_METHODS,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -99,6 +101,8 @@ from knight.parse import (
     INSPECT_MAX_PATH,
     SCAN_ERRORS,
     SIGNIN_ERRORS,
+    SWAP_ERRORS,
+    SWAP_ROUNDS,
     SIGNAL_MAX,
     SIGNALS,
     TOOL_NAME_MAX,
@@ -406,6 +410,10 @@ TLS_ONE_FIELDS: dict[str, Field] = {
 }
 
 
+# A race call's copies (parse.replay_burst_v1) are read line by line as replay_v1's sends are, so their
+# records hold the same fields but control: no copy is a control send, which the parser refuses.
+FIELDS["replay_burst_v1"] = {key: field for key, field in FIELDS["replay_v1"].items() if key != "control"}
+
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
 # counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
 # Its suffix is a key of parse.GARAK_SUFFIXES, or None when the run carried none, which check_records holds to the table.
@@ -684,6 +692,32 @@ FIELDS["confirm_v1"] = {
     "basis": _basis("record"),
 }
 
+# One record for the one line the swap mode prints (parse.swap_v1): the two sign-in statuses, up to three
+# rounds of the owner's, the actor's and the sessionless read, each a status, a hash, a byte count and true, false or
+# None, a word of its closed list, and the nonce. No key holds a byte of any reply or of either session.
+SWAP_READ = _map({"status": INT, "body_sha256": _SHA256, "body_bytes": INT, "marker_seen": Field("bool", nullable=True)})
+FIELDS["swap_v1"] = {
+    "owner_signin_status": _COUNT,
+    "actor_signin_status": _COUNT,
+    "rounds": Field("list", SWAP_ROUNDS, nullable=True, items=_map({"owner": SWAP_READ, "actor": SWAP_READ, "none": SWAP_READ})),
+    "error": _words(SWAP_ERRORS),
+    "nonce": _SHA256,
+}
+
+
+# One candidate per endpoint the static API mapper found (parse.api_map_v1): a method word of six or None, a path
+# template of the origin in a fixed character set (parse.API_TEMPLATE), the script it came from by path and digest, an
+# offset and fixed words. No key holds a sentence or any text of a script but the path the template keeps.
+FIELDS["api_map_v1"] = {
+    "method": _words(API_METHODS),
+    "path_template": _text(),
+    "template_truncated": BOOL,
+    "source": Field("map", keys={"path": _text(), "sha256": _SHA256}),
+    "offset": INT,
+    "via": _words(("static",), nullable=False),
+    "basis": _basis("path_template", "method"),
+}
+
 
 def _fact(**keys: Field) -> dict[str, Field]:
     """A fact kind's keys: every fact has a kind, the value it is about and a basis, then its own keys."""
@@ -898,6 +932,7 @@ _FAMILIES = {
     "zap_json_v1": "alerts",
     "naabu_json_v1": "ports",
     "replay_v1": "responses",
+    "replay_burst_v1": "responses",
     "garak_report_v1": "garak",
     "playwright_har_v1": "har",
     "zap_websocket_v1": "websocket",
@@ -919,6 +954,8 @@ _FAMILIES = {
     "sqlmap_json_v1": "exploits",
     "ffuf_json_v1": "content_discovery",
     "signin_v1": "signin",
+    "api_map_v1": "api_map",
+    "swap_v1": "swap",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

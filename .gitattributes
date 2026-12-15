@@ -2,6 +2,8 @@
 profiles/** text eol=lf
 catalog/** text eol=lf
 config/** text eol=lf
+# Plans will hash the knowledge base's files, so every checkout must hold the same bytes.
+kb/** text eol=lf
 # The copies of an old gate and catalog are checked against their git blobs, so their bytes never change on checkout.
 tests/property/data/** text eol=lf
 # The demo bundle holds a hash-linked audit chain and sealed binary records, so no checkout may rewrite a byte of it.

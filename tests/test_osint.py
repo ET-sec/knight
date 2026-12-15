@@ -1280,7 +1280,9 @@ def _refused_as_infra_fatal(result, s, text: str) -> None:
     assert result.status == "refused" and result.failure_class == osint.failure.INFRA_FATAL
     assert len(result.reasons) == 1 and text in result.reasons[0]
     (q,) = entries(osint.QUERY)
-    assert q["status"] == "refused" and q["failure_class"] == "infra_fatal" and q["reasons"] == result.reasons and q["sent"] is False
+    # The entry writes the machine's places as fixed words; the result keeps the real path.
+    assert q["status"] == "refused" and q["failure_class"] == "infra_fatal" and q["sent"] is False
+    assert q["reasons"] == [paths.unplaced(r) for r in result.reasons]
     assert credential.RunCredential("lab-001", {"r1"}, lambda: s, s)._refused_since_renewal() == 0
 
 

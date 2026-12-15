@@ -1,0 +1,10 @@
+format: knight-kb/1
+id: kb-cwe-416
+cwe: 416
+title: Use after free
+class: use_after_free
+sink_imports: [free, realloc, reallocarray]
+oracle_id: oracle-use-after-free
+policy_id: policy-re-analyze
+harness_template_id: harness-stdin-blob
+build_recipe_id: recipe-c-make

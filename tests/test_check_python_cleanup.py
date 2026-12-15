@@ -207,7 +207,7 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "broker", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call",
                  "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin")
 
@@ -219,6 +219,19 @@ def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_re
     found: list[str] = []
     check_repo.check_python_cleanup([], guarded_images=found)
     assert sorted(found) == sorted(f"{folder}/Dockerfile" for folder in PYTHON_IMAGES)
+
+
+# signin's Dockerfile says its base is the one pin the replay tool, the crawler and the MCP call client share, but it
+# kept an older digest of its own (65a65fc7, Python 3.15.2 of 2026-11-05) when theirs moved, and with it the openssl
+# and libc rows Knight's image scan flags. It pins the index digest the registry served for python:3.15-slim-trixie on
+# 2026-12-10 (Python 3.15.3, built 2026-12-08), the one the other Python tools move to, and only that.
+PYTHON_315_BASE = "python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381"
+
+
+def test_signin_pins_the_newest_python_base_by_digest(check_repo):
+    text = (REPO / "signin" / "Dockerfile").read_text(encoding="utf-8")
+    froms = [inst for _, inst in check_repo._docker_instructions(text) if inst.split()[0].upper() == "FROM"]
+    assert froms == [f"FROM {PYTHON_315_BASE}"]
 
 
 # What runs before the cleanup in each image's one cleanup RUN: nothing, or the crawler's or garak's install joined
@@ -273,7 +286,7 @@ BETWEEN = {
              f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
             "replay", "signin"}
 
 
@@ -327,3 +340,97 @@ def test_a_cleanup_run_with_anything_put_before_the_guard_is_not_the_allowed_tex
     text = (REPO / "broker" / "Dockerfile").read_text().replace(check_repo.PIP_GUARD, before + check_repo.PIP_GUARD)
     run = next(inst for _, inst in check_repo._docker_instructions(text) if check_repo.PIP_GUARD in inst)
     assert " ".join(run.split()) != "RUN " + check_repo.PYTHON_CLEANUP_COMPILED
+
+
+# Signin and confirm both kept 65a65fc7 when the other Python images moved to
+# 41ffdbb4, so check_python_base holds every build file on
+# python:3.15-slim-trixie to one digest, and refuses an escape directive, under which a line would not continue at a
+# backslash as every check of check_repo.py reads it.
+OLD_315_BASE = "python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928"
+ESCAPED = ("an escape directive changes the character that continues a line, and every check here reads a line as "
+           "continued at a backslash; no Knight build file sets one")
+
+
+def based(tmp_path, monkeypatch, check_repo, files):
+    """The errors check_python_base gives for a repository that holds `files`, each a path and its text."""
+    root = gitrepo.init(tmp_path / "repo")
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+        gitrepo.stage(root, rel)
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors: list[str] = []
+    check_repo.check_python_base(errors)
+    return errors
+
+
+def test_build_files_on_the_python_base_at_two_digests_are_refused(tmp_path, monkeypatch, check_repo):
+    files = {"a/Dockerfile": f"FROM {PYTHON_315_BASE}\n", "b/Dockerfile": f"FROM {PYTHON_315_BASE}\n",
+             "c/Dockerfile": f"FROM {ALPINE}\nRUN true\nFROM {OLD_315_BASE}\n"}
+    assert based(tmp_path, monkeypatch, check_repo, files) == [
+        "python:3.15-slim-trixie is pinned at 2 digests (sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381 "
+        "in a/Dockerfile:1, b/Dockerfile:1; sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 in "
+        "c/Dockerfile:3); every build file on it names one digest, so a base move leaves no image behind"]
+
+
+@pytest.mark.parametrize("text", [
+    f"ARG BASE={OLD_315_BASE}\nFROM $BASE\n",
+    f"ARG BASE={OLD_315_BASE}\nFROM ${{BASE}} AS build\nFROM {ALPINE}\n",
+    f"FROM --platform=linux/amd64 {OLD_315_BASE}\n",
+    f"FROM \\\n  {OLD_315_BASE}\n",
+    f"FROM docker.io/library/{OLD_315_BASE}\n",
+], ids=["arg", "braced-arg-stage", "platform", "continued", "full-name"])
+def test_a_python_base_however_it_is_written_is_counted(tmp_path, monkeypatch, check_repo, text):
+    errors = based(tmp_path, monkeypatch, check_repo, {"a/Dockerfile": f"FROM {PYTHON_315_BASE}\n", "b/Dockerfile": text})
+    assert len(errors) == 1 and "pinned at 2 digests" in errors[0] and "b/Dockerfile:" in errors[0], errors
+
+
+def test_one_digest_another_python_tag_and_a_build_file_under_tests_pass(tmp_path, monkeypatch, check_repo):
+    files = {"a/Dockerfile": f"FROM {PYTHON_315_BASE}\n", "b/Containerfile": f"FROM {PYTHON_315_BASE}\n",
+             "c/Dockerfile": "FROM python:3.12-slim-trixie@sha256:" + "1" * 64 + "\n",
+             "tests/fixtures/d/Dockerfile": f"FROM {OLD_315_BASE}\n"}
+    assert based(tmp_path, monkeypatch, check_repo, files) == []
+
+
+@pytest.mark.parametrize("head", ["# escape=`", "#ESCAPE = \\", "# syntax=docker/dockerfile:1\n# escape=\\"],
+                         ids=["backtick", "upper-case-backslash", "after-syntax"])
+def test_an_escape_directive_is_refused(tmp_path, monkeypatch, check_repo, head):
+    errors = based(tmp_path, monkeypatch, check_repo, {"a/Dockerfile": f"{head}\nFROM {PYTHON_315_BASE}\n"})
+    assert errors == [f"a/Dockerfile:{head.count(chr(10)) + 1}: {ESCAPED}"]
+
+
+# BuildKit's parser removes a byte-order mark from the first line and
+# leading white space from each line before it reads a parser directive, so each head below is an escape directive to
+# Docker. The check matched the line as written, met no directive and passed the file.
+@pytest.mark.parametrize("head", ["  # escape=`", "\t# escape=`", "\ufeff# escape=`", "# syntax=docker/dockerfile:1\n \t# escape=\\"],
+                         ids=["two-spaces", "tab", "byte-order-mark", "indented-after-syntax"])
+def test_an_escape_directive_after_white_space_or_a_byte_order_mark_is_refused(tmp_path, monkeypatch, check_repo, head):
+    errors = based(tmp_path, monkeypatch, check_repo, {"a/Dockerfile": f"{head}\nFROM {PYTHON_315_BASE}\n"})
+    assert errors == [f"a/Dockerfile:{head.count(chr(10)) + 1}: {ESCAPED}"]
+
+
+# BuildKit splits a build file into lines at a line feed alone and
+# then removes leading white space as Go's unicode.IsSpace reads it, so a carriage return, a vertical tab, a form feed,
+# U+0085, U+2028 or U+2029 before "# escape=`" opens an escape directive. The check read the file with universal
+# newlines and split it with str.splitlines, which break a line at each of those, saw an empty first line and passed.
+@pytest.mark.parametrize("head", ["\r# escape=`", "\x0b# escape=`", "\x0c# escape=`", "\x85# escape=`", "\u2028# escape=`",
+                                  "\u2029# escape=`"],
+                         ids=["carriage-return", "vertical-tab", "form-feed", "next-line", "line-separator", "paragraph-separator"])
+def test_an_escape_directive_after_a_character_python_breaks_a_line_at_is_refused(tmp_path, monkeypatch, check_repo, head):
+    errors = based(tmp_path, monkeypatch, check_repo, {"a/Dockerfile": f"{head}\nFROM {PYTHON_315_BASE}\n"})
+    assert errors == [f"a/Dockerfile:1: {ESCAPED}"]
+
+
+# Docker removes a byte-order mark from the first line alone, so one opening the second line starts no directive.
+@pytest.mark.parametrize("head", ["# syntax=docker/dockerfile:1", "# a comment\n# escape=`", "\n# escape=`",
+                                  "# syntax=docker/dockerfile:1\n\ufeff# escape=`"],
+                         ids=["syntax-only", "after-a-comment", "after-an-empty-line", "byte-order-mark-on-line-2"])
+def test_a_line_docker_does_not_read_as_an_escape_directive_passes(tmp_path, monkeypatch, check_repo, head):
+    assert based(tmp_path, monkeypatch, check_repo, {"a/Dockerfile": f"{head}\nFROM {PYTHON_315_BASE}\n"}) == []
+
+
+def test_the_repository_holds_one_python_base_and_no_escape_directive(check_repo, monkeypatch):
+    monkeypatch.setattr(check_repo, "ROOT", REPO)
+    errors: list[str] = []
+    check_repo.check_python_base(errors)
+    assert errors == []

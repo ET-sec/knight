@@ -26,7 +26,7 @@ from opabin import needs_opa
 import anchorfix
 import test_sarif
 from conftest import TEST_PASSPHRASE
-from knight import anchor, audit, binding, ci as ci_mode, cli, findings, keystore, parse, paths, records, report, run, scope, tools
+from knight import anchor, audit, binding, ci as ci_mode, cli, findings, gate, keystore, parse, paths, records, report, run, scope, tools
 from test_report import NOTES
 from test_run import ZAP_JUICE_SHOP, assert_verify_would_write, assert_wrote_nothing, docker, home, tightened_passkey_settings, verified, watch_for_writes  # noqa: F401 - fixtures
 from test_sarif import active_verified, metadata_only, validator
@@ -50,6 +50,15 @@ def _outside_github_actions(monkeypatch):
     # Knight's own CI runs these tests inside a GitHub Actions job, whose event would otherwise reach knight ci.
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _gate_waits_for_its_answer(monkeypatch):
+    # knight ci runs its calls in this process, each asking the real gate (opa eval), whose bound gate.ASK_SECONDS is the
+    # one wall clock of these tests: under a loaded box an eval can outrun it, and the call is refused infra_transient
+    # as the gate down, so the run exits 1. With no ASK_SECONDS the
+    # gate waits on its eval's answer. The two tests of a gate that does not answer fake it and keep their own.
+    monkeypatch.setattr(gate, "ASK_SECONDS", None)
 
 
 def ci(verified, jobs, out, *extra):

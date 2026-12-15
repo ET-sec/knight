@@ -19,8 +19,8 @@ test_a_replay_runs_on_one_port_with_no_approval if {
 	g.allowed(replay)
 	g.scope.standing_approvals == []
 	not replay.approval
-	data.catalog.tools.replay.single_port == ["request", "active", "send"]
-	data.catalog.tools.replay.profiles == {"request": "verify", "active": "verify", "send": "exploit"}
+	data.catalog.tools.replay.single_port == ["request", "active", "send", "race"]
+	data.catalog.tools.replay.profiles == {"request": "verify", "active": "verify", "send": "exploit", "race": "exploit"}
 }
 
 test_a_replay_off_scope_is_refused if {
@@ -330,7 +330,7 @@ says_it_changes_data(l, texts) if {
 
 test_replay_send_is_exploit_class_with_the_data_change_effect if {
 	data.catalog.tools.replay.profiles.send == "exploit"
-	data.catalog.tools.replay.profile_never_auto == {"send": ["data_change"]}
+	data.catalog.tools.replay.profile_never_auto == {"send": ["data_change"], "race": ["data_change"]}
 	class_of(send) == "exploit"
 	effects_of(send) == {"data_change"}
 

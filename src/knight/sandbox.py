@@ -56,6 +56,9 @@ from knight.gate import repo_root
 from knight.verify import web
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# The parsers that read verify.web's criteria table (header names and body markers), whose child may read the table
+# and the finding schema it is checked against (_readable): a replay's sends and a race call's copies.
+TABLE_PARSERS = (textparse.replay_v1, textparse.replay_burst_v1)
 # The most bytes a child's answer may reach: the harness's own cap on a tool's output (container.MAX_OUTPUT, the
 # harness_output_cap_mb fact), read from that constant. The answer writes every character past ASCII as an escape,
 # so a ZAP report at parse.MAX_INPUT built to grow the most (one alert, MAX_ALERTS instances, every text field and
@@ -92,7 +95,7 @@ _PROFILE = """(version 1)
 ; The child's working folder is /, and the interpreter reads it as it starts: names only, never a file's bytes.
 (allow file-read* (literal "/"))
 ; What the parser needs, which may sit under the home folder: the interpreter and its standard library, Knight's
-; package, the site-packages, and for replay_v1 the two catalog files it reads.
+; package, the site-packages, and for replay_v1 and replay_burst_v1 the two catalog files they read.
 (allow file-read*{readable})
 {listed}{stats}; The Knight home and the hidden paths, so no allow above reaches into them.
 (deny file-read*{hidden})
@@ -103,6 +106,9 @@ _CANARY = {"loopback connect": "denied", "path socket connect": "denied", "loopb
            "outbound datagram": "denied", "hidden file read": "denied", "outside file read": "denied",
            "write into the hidden folder": "denied", "allowed read": "allowed", "application open": "denied"}
 _ECHO = "/bin/echo"
+# Where the self-test makes the folder of its path socket: a short root every Mac has, so the socket's name, at most
+# 37 bytes once /tmp resolves to /private/tmp, fits sun_path however long TMPDIR is. mkdtemp makes the folder 0700.
+SOCKET_ROOT = "/tmp"
 # Where the canary's datagram goes: TEST-NET-1 (RFC 5737), which no network routes, so a profile that let it out
 # sends nothing anyone receives.
 _DATAGRAM = ("192.0.2.1", 9)
@@ -220,7 +226,7 @@ class Session:
         if problems:
             raise SandboxError(f"the parser sandbox failed its self-test, so no parser runs: {'; '.join(problems)}")
         roots = _real_all(extra_roots)
-        return cls(entry, _Child(spec(entry, extra_roots), roots=roots, hidden=(), table=entry.function is textparse.replay_v1))
+        return cls(entry, _Child(spec(entry, extra_roots), roots=roots, hidden=(), table=entry.function in TABLE_PARSERS))
 
     @property
     def pid(self) -> int | None:
@@ -495,9 +501,15 @@ def _selftest() -> tuple[str, ...]:
     problems: list[str] = []
     # One folder the profile hides, one it says nothing of, one for the sockets and the bundle's mark, and one that
     # holds the bundle, which the canary may read, so only the profile's Mach rules stand between it and the launch.
-    folders = [tempfile.mkdtemp(prefix="knight-canary-") for _ in range(4)]
-    hidden, outside, sockets, apps = (_real(f) for f in folders)
+    # The sockets' folder is made in SOCKET_ROOT, never in the temp folder: a path socket's name must fit sun_path
+    # (104 bytes on macOS), and a long TMPDIR would fail the self-test before any probe ran. Each is
+    # made inside the try, so a folder that cannot be made is the self-test's own problem and the ones made before it
+    # are removed: SOCKET_ROOT has no second choice, as the temp folder has.
+    folders: list[str] = []
     try:
+        for n in range(4):
+            folders.append(tempfile.mkdtemp(prefix="knight-canary-", dir=SOCKET_ROOT if n == 2 else None))
+        hidden, outside, sockets, apps = (_real(f) for f in folders)
         planted = os.path.join(hidden, "planted")
         written = os.path.join(hidden, "written")
         beyond = os.path.join(outside, "planted")

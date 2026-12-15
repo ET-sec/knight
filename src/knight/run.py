@@ -9,7 +9,8 @@ Order matters, and every step fails closed:
    read through the reader its command unlocked before the first call
    (replay_reader); the loop itself never unwraps the root or asks for a
    passphrase, so a replay call without that reader is refused here,
-   `infra_fatal`.
+   `infra_fatal`. An API map call reads its script list from the sealed
+   crawl records through the same reader, and is refused the same way.
    Once the profile loads, require the root-owned anchor (anchor.require,
    step 3B/7): with none installed the call is refused before any lookup,
    claim or spend and before a dry run returns, and nothing is written for
@@ -262,7 +263,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import ipaddress
 
@@ -271,6 +272,7 @@ import yaml
 from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
+from knight.verify import access
 from knight.container import RunError
 from knight.scope import session_send
 
@@ -283,7 +285,7 @@ NO_IPV6_PATH = "no IPv6 path from this machine"
 EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 # The other fields only the harness sets on a call. _execute drops a caller's value of each, and admission.py
 # HARNESS_FIELDS reads this tuple, so the queue drops the same ones.
-HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS)
+HARNESS_ONLY = ("resolved_address", "planned", "egress_port", "replay_of", "ai_endpoint", "mcp_server", "daemon", "egress_proxy", "callback_address", "callback_port", "oast_listener", "oast_port", "oast_network", "metadata_reach", "canary", *profile.API_FIELDS, "api_map_scripts")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). The graph counts the causes graph.COUNTED_FAILURES
 # lists against an origin (graph.py): the tool's own exit, output the parser refused, and a scrub flood past the secret
@@ -327,6 +329,10 @@ WRAPPER_KILLS = {
 # Why a replay call is refused with no unlocked reader of its engagement: the run loop never asks for a passphrase.
 NO_READER = ("a replay call reads its finding from the engagement's sealed evidence, and this run was given no reader that "
              "holds {engagement}'s key; run it from knight run or knight verify, which unlock the key once before the first call")
+# The same refusal for an API map call, whose script list comes from the engagement's sealed crawl records
+# (api_map_scripts). knight verify runs no such call, so these words name knight run alone.
+NO_MAP_READER = ("an API map call reads its script list from the engagement's sealed evidence, and this run was given no "
+                 "reader that holds {engagement}'s key; run it from knight run, which unlocks the key once before the first call")
 # Why a call to a profile that uses the ai slots is refused when the signed scope gives it no one endpoint entry.
 NO_AI_ENDPOINT = ("this profile reaches the model endpoint the signed scope lists for the call's target, and the scope's "
                   "ai_endpoints names no one entry for it; list exactly one entry for the target and sign the scope again")
@@ -504,9 +510,32 @@ ACCOUNT_SCHEME = ("the signed scope's sign-in step for this call's test account 
 # gate: it quotes nothing of the call.
 ACCOUNT_NOT_SIGNIN = ("this profile does not sign in, and no profile but the sign-in profile uses a test account yet, so "
                       "its call names no account")
+# A two-account read (accounts.SWAP_ROW) names the owner whose object its account reads in its top-level
+# `owner_account`, another id the signed scope lists for the call's target on the account's own sign-in step. These
+# words quote nothing of the call.
+NO_OWNER = "this profile reads as one test account what another owns, and the call names no owner id in its owner_account field"
+OWNER_UNLISTED = "the signed scope lists no one test account with the owner id this call names for its target, so nothing is read"
+OWNER_IS_ACCOUNT = "the call names one test account as both its account and its owner, and a two-account read compares two"
+OWNER_STEP = ("the signed scope lists this call's owner and its account on different sign-in steps, and a two-account read "
+              "signs both in by one")
+OWNER_NOT_SWAP = "this profile signs in as one test account, so its call names no owner_account"
+# Two account ids sealed with one user's credentials (open_passwords): the swap would sign
+# one user in twice and the actor would read its own object. These words quote neither frame.
+OWNER_SAME_USER = ("the call's account and its owner are sealed with one user name, so a two-account read would sign one "
+                   "user in twice; seal each test account with its own user")
+# A two-account read whose marker is in the text its own read sends (verify/access.echoed: its object's path and query,
+# its Host header, the session's name, the session cookie's name for a cookie send, and the tool's fixed header words,
+# letter case aside): a page that refuses the read by quoting the request would hold the marker, and the judge would
+# take that refusal for the owner's object. The session's value
+# is the target's, chosen at the sign-in, so no check before the call reads
+# it. Refused before any password is opened; these words quote neither value.
+MARKER_IN_REQUEST = ("the call's marker is in the text its own read sends (its object's path, its Host header, the "
+                     "session's name or cookie name, or the tool's fixed headers), so a page that echoes the request "
+                     "would hold it; choose a word only the owner's object holds")
 # The keys only a sign-in call's chain entry carries (_record_call) from `extra`. The session's hash stays in the sealed
 # run record alone, since the chain reads with no key and a guess could be checked against it.
-ACCOUNT_ENTRY = ("account", "credential_key_id")
+# A two-account read's entry names its owner and the key id of the owner's sealed password too.
+ACCOUNT_ENTRY = ("account", "credential_key_id", "owner_account", "owner_credential_key_id")
 # A sign-in call's output that holds its password, whole or as a cut stream's tail (token_in_output), is withheld in
 # these words, never in the token's (KEY_IN_OUTPUT, KEY_TAIL_IN_OUTPUT); leak_words picks the pair.
 PASSWORD_IN_OUTPUT = ("the tool's output holds the password it was handed, so neither its standard output nor its "
@@ -723,20 +752,23 @@ UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile th
 # MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent platforms the agent probe
 # identified (parse.agent_platform_v1), and canary_documents what Knight's own canary-plant tool planted or removed
 # (parse.canary_plant_v1). pyrit_turns hold PyRIT's exported conversations by hash, count and closed word
-# (parse.pyrit_attack_v1), and signins what the sign-in tool got back, by status and hash (parse.signin_v1).
+# (parse.pyrit_attack_v1), and signins what the sign-in tool got back, by status and hash (parse.signin_v1), and swaps
+# what its swap mode got back, by status, hash and length (parse.swap_v1).
+# api_endpoints hold the static API mapper's candidates (parse.api_map_v1); a candidate names no address, so its arm
+# holds it to the foreign check as the signins arm does.
 # atomic_runs hold the one row Knight's execution logger wrote for an Atomic Red Team test run
 # (parse.invoke_atomic_v1); a row names no address, so its arm holds it to the foreign check as the probes arm does, and
 # parse.atomic_check holds it first to the one test the call named with exit code 0, so a done call never keeps an
 # empty log, another test's row or a failed run's. confirm_results hold what Knight's own confirm tool got back from its
 # one request (parse.confirm_v1).
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "confirm_results")
+                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints")
 REFUSED_FIELDS = ("exchanges", "frames")
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
-             "pyrit_turns", "atomic_runs", "signins", "confirm_results", "assets")
+             "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints", "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -920,9 +952,15 @@ class Result:
     # What the sign-in tool got back, two statuses, two hashes, a length and a word (parse.signin_v1): kept apart from
     # `assets` too, and holding no byte of any reply or of the session.
     signins: list[dict[str, Any]] | None = None
+    # What the swap mode got back (parse.swap_v1): two sign-in statuses and per read a status, a hash, a
+    # length and true, false or None, kept apart from `assets` too, and holding no byte of any reply or of either session.
+    swaps: list[dict[str, Any]] | None = None
     # What a confirm call got back from its one request (parse.confirm_v1): kept apart from `assets` too, and they hold
     # a result word, a status code, a hash, a length and true or false, never the value sent or a byte of the reply.
     confirm_results: list[dict[str, Any]] | None = None
+    # The static API mapper's candidates (parse.api_map_v1): a method word, a path template of the origin, the script's
+    # path and digest, an offset and fixed words, kept apart from `assets` too.
+    api_endpoints: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1515,13 +1553,23 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # (cli._cleanup_lines, from Result.cleanup), as for a call on any daemon, so the standing lines leave it out.
         # A call that is never recorded prints it through unrecorded, which gives every line net_left_standing gives.
         result.standing = net_left_standing(daemon, None)
+    # A place on this machine in the call's reasons or its cleanup words becomes fixed words in the record, so those
+    # two hold the same text in the record and its chain entry (audit.append replaces the same
+    # in every entry it writes). The record's other reason keys, such as kill_error, stopped_error, left_why and
+    # gate_no_answer, keep the path, which the entry does not: the record is sealed, the report prints its reasons from
+    # the entry, and no bundle carries it. The Result keeps the operator's own words, which the terminal shows.
+    places = paths.machine_places()
+    recorded = [paths.unplaced(r, places) if isinstance(r, str) else r for r in result.reasons]
+    shown_cleanup = extra.get("cleanup") or None
+    if isinstance(extra.get("cleanup"), str):
+        extra = {**extra, "cleanup": paths.unplaced(extra["cleanup"], places)}
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     call = {k: v for k, v in result.call.items() if k != "approval"}
     body = {
         "time": stamp,
         "status": result.status,
         "call": call,
-        "reasons": result.reasons,
+        "reasons": recorded,
         "argv": result.argv,
         "evidence_sha256": result.evidence_sha256,
         "exit_code": result.exit_code,
@@ -1551,8 +1599,10 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         # Only an invoke-atomic call adds its logged run, likewise.
         **({"atomic_runs": result.atomic_runs} if result.atomic_runs is not None else {}),
         **({"signins": result.signins} if result.signins is not None else {}),
+        **({"swaps": result.swaps} if result.swaps is not None else {}),
         # Only a confirm call adds what its one request got back, likewise.
         **({"confirm_results": result.confirm_results} if result.confirm_results is not None else {}),
+        **({"api_endpoints": result.api_endpoints} if result.api_endpoints is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1567,7 +1617,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **extra,
     }
     path, record_sha256 = records.write_run_record(result.call["engagement"], result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
-    result.cleanup = extra.get("cleanup") or None
+    result.cleanup = shown_cleanup
     try:
         _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:
@@ -1853,15 +1903,56 @@ def replay_miscount(records: list[dict[str, Any]], sends: int, controls: int) ->
             "nothing from it is used")
 
 
+def burst_refusal(prof: profile.Profile, values: dict[str, Any], rate: int) -> str | None:
+    """Why a race call's burst is refused before the gate, or None.
+
+    A state profile whose sends input is above 1 sends that many copies of one request at once (the race profile, which
+    profile.validate holds to BURST_FLAG and 2 to 10 copies). The copies leave within milliseconds, so they are that many
+    requests to one target in one second: a burst above the signed scope's limits.requests_per_second_per_target is
+    refused. Its limit, the uses the action allows, must be below its copies, or no count of successes could show a
+    race. Every other call returns None here.
+    """
+    copies = values.get("sends")
+    if prof.replay_methods != "state" or type(copies) is not int or copies <= 1:
+        return None
+    if copies > rate:
+        return (f"this race call sends {copies} copies at once, more than the {counted(rate, 'request', 'requests')} a second the "
+                f"signed scope allows to one target (limits.requests_per_second_per_target); ask for {rate} copies or fewer")
+    limit = values.get("limit")
+    if type(limit) is not int or limit >= copies:
+        return (f"this race call allows {limit} uses and sends {copies} copies, so no count of successes could show a race; "
+                "its limit must be below its copies")
+    return None
+
+
+def burst_held(called: tuple[profile.Profile, dict[str, Any]], rate: int) -> tuple[profile.Profile, dict[str, Any]]:
+    """The profile as a call runs it and the call's checked values (profile.Profile.as_called), handed back as given;
+    raises ProfileError in burst_refusal's words for a race call whose burst the signed scope's rate or its own limit
+    refuses. _execute reads the profile as called through it, before anything else is read for the call,
+    so the check takes no line of that long function of its own."""
+    prof, values = called
+    if (burst := burst_refusal(prof, values, rate)) is not None:
+        raise profile.ProfileError(burst)
+    return prof, values
+
+
 def replays(prof: profile.Profile) -> bool:
     """Whether the profile has a finding input, so a call to it reads the finding from the engagement's sealed evidence."""
     return any(spec["type"] == "finding" for spec in prof.data["inputs"].values())
 
 
-def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
-    """The engagement's reader, unlocked now, when any of `calls` replays a finding; None when none does.
+def maps_scripts(prof: profile.Profile) -> bool:
+    """Whether the profile's command line names {api_map.scripts} (profile.API_MAP_SLOT), so a call to it reads its
+    script list from crawl records in the engagement's sealed evidence (api_map_scripts)."""
+    slot = "{" + profile.API_MAP_SLOT + "}"
+    return any(slot in template for template in prof.data["argv_by_profile"].values())
 
-    The run loop never asks for a passphrase (decision 0022), so the command that runs replay calls unwraps the root
+
+def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reader | None:
+    """The engagement's reader, unlocked now, when any of `calls` replays a finding or maps an origin's scripts
+    (maps_scripts); None when none does.
+
+    The run loop never asks for a passphrase (decision 0022), so the command that runs such calls unwraps the root
     here, once, before its first call, and hands the reader to every call. A call whose profile does not load is left
     to execute, which refuses it. records.RecordError says why the key is unavailable.
     """
@@ -1870,7 +1961,7 @@ def replay_reader(calls: list[dict[str, Any]], engagement: str) -> records.Reade
             prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile") or None)
         except (KeyError, TypeError, profile.ProfileError):
             continue
-        if replays(prof):
+        if replays(prof) or maps_scripts(prof):
             return records.open(engagement).unlock()
     return None
 
@@ -1895,8 +1986,13 @@ def send_body(prof: profile.Profile, values: dict[str, Any]) -> bytes:
 
 
 def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None,
-                   reader: records.Reader | None = None, *, public_key: Path | None = None) -> tuple[dict[str, str], dict[str, Any]] | None:
+                   reader: records.Reader | None = None, *, public_key: Path | None = None,
+                   statuses: tuple[str, ...] = findings.CANDIDATE) -> tuple[dict[str, str], dict[str, Any]] | None:
     """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
+
+    `statuses` are the finding statuses the call may replay (findings.request): a candidate alone, unless the caller
+    passes findings.REPLAYED (knight verify --retest, and knight approve --call's dry run). A state-changing replay
+    (send, race) replays a candidate alone whatever it is passed, since no retest makes one.
 
     The request comes from the finding the engagement's audit chain vouches
     for (findings.request), read through `reader`, so its method and path fill
@@ -1927,7 +2023,8 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
         raise findings.FindingError(NO_HTTPS_SEND)
     # The finding must be of the call's own lane, so a replay call never builds a request from another lane's finding.
     req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port, reader=reader, lane=call["lane"],
-                           public_key=public_key, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS)
+                           public_key=public_key, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS,
+                           statuses=findings.CANDIDATE if state else statuses)
     # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
     if state and (req["source"]["tool"], req["source"]["profile"]) != ("zap", "active"):
         raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan is resent by this profile")
@@ -2756,8 +2853,12 @@ def execute(
     *,
     call_id: str | None = None,
     held: Callable[[], bool] | None = None,
+    statuses: tuple[str, ...] = findings.CANDIDATE,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
+    `statuses` are the finding statuses a replay call may replay (replay_request): a candidate alone, unless the caller
+    passes findings.REPLAYED: knight verify --retest for its own calls, and knight approve --call, whose dry run signs
+    a retest's call file; knight run, a loop and every other caller leave it as it is.
 
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
@@ -2803,7 +2904,7 @@ def execute(
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
         with contextlib.ExitStack() as kept:
-            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
+            return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses)
     with contextlib.ExitStack() as kept:
         try:
             kept.enter_context(supply.call_hold())
@@ -2817,7 +2918,7 @@ def execute(
             # (findings-C row 16).
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_TRANSIENT)
         kept.enter_context(reconcile.lease(engagement, call_id))
-        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept)
+        result = _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, reader=reader, call_id=call_id, held=held, kept=kept, statuses=statuses)
         if result.unstopped and not result.standing:
             # A removal that only passed its bound (a holder's docker rm under load) kept the
             # start, its claim and its address held until a human ran knight reconcile, so the next call at the
@@ -3005,11 +3106,16 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     https when it names none. Raises ProfileError in ACCOUNT_NOT_SIGNIN for another profile's call
     that names an account, NO_ACCOUNT for a call with no account id, ACCOUNT_UNLISTED for an id no one entry lists for
     the call's target, NO_SIGNIN_STEP for an entry with no sign-in step, ACCOUNT_PORT for a call to another port,
-    ACCOUNT_SCHEME for one under another scheme, and ACCOUNT_HOST for a target that gives no header."""
-    if toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile")) not in accounts.PROFILES:
-        if "account" in call:
+    ACCOUNT_SCHEME for one under another scheme, and ACCOUNT_HOST for a target that gives no header. A swap call
+    (accounts.SWAP_ROW) has its owner_account held by owner_check too, and any other call that names one is
+    refused in OWNER_NOT_SWAP or ACCOUNT_NOT_SIGNIN."""
+    row = toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
+    if row not in accounts.PROFILES:
+        if "account" in call or "owner_account" in call:
             raise profile.ProfileError(ACCOUNT_NOT_SIGNIN)
         return {}
+    if row != accounts.SWAP_ROW and "owner_account" in call:
+        raise profile.ProfileError(OWNER_NOT_SWAP)
     account = call.get("account")
     if not isinstance(account, str) or not account:
         raise profile.ProfileError(NO_ACCOUNT)
@@ -3021,6 +3127,8 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     session = step.get("session") if isinstance(step, dict) else None
     if not isinstance(session, dict):
         raise profile.ProfileError(NO_SIGNIN_STEP)
+    if row == accounts.SWAP_ROW:
+        owner_check(call, account, step, entries, signed_scope)
     out = {"account.kind": step.get("kind"), "account.path": step.get("path"), "account.username_field": step.get("username_field"),
            "account.pass_field": step.get("password_field"), "account.session_kind": session.get("kind"),
            "account.session_name": session.get("name"), "account.check_path": step.get("check_path"),
@@ -3038,7 +3146,32 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
         raise profile.ProfileError(ACCOUNT_HOST) from None
     if not AI_HOST_HEADER.fullmatch(header):
         raise profile.ProfileError(ACCOUNT_HOST)
+    marker = (call.get("inputs") or {}).get("marker")
+    if row == accounts.SWAP_ROW and isinstance(marker, str):
+        inputs = call["inputs"]
+        # The session goes as `Cookie: <name>=` by its name, or by the scope's cookie_name for a cookie send,
+        # so both names are read.
+        cookie = out["account.session_send"].partition(":")[2]
+        if access.echoed(marker, str(inputs.get("method", "GET")), str(inputs.get("object", "")), header, out["account.session_name"], cookie):
+            raise profile.ProfileError(MARKER_IN_REQUEST)
     return {**out, "account.host_header": header}
+
+
+def owner_check(call: dict[str, Any], account: str, step: dict[str, Any], entries: Any, signed_scope: dict[str, Any]) -> None:
+    """A two-account read's owner: the call's top-level `owner_account`, an id the signed scope lists in one
+    entry for the call's own target, another than `account`, whose sign-in step is the account's own `step`, since the
+    tool signs both in by one. Raises ProfileError in NO_OWNER, OWNER_IS_ACCOUNT, OWNER_UNLISTED or OWNER_STEP, which
+    quote nothing of the call; the owner's slots are the account's, so nothing of its entry is returned."""
+    owner = call.get("owner_account")
+    if not isinstance(owner, str) or not owner:
+        raise profile.ProfileError(NO_OWNER)
+    if owner == account:
+        raise profile.ProfileError(OWNER_IS_ACCOUNT)
+    found = [e for e in entries if accounts.listed({"accounts": [e]}, owner, call["target"])] if isinstance(entries, list) else []
+    if len(found) != 1 or not accounts.listed(signed_scope, owner, call["target"]):
+        raise profile.ProfileError(OWNER_UNLISTED)
+    if found[0].get("signin") != step:
+        raise profile.ProfileError(OWNER_STEP)
 
 
 def leak_words(hit: str, password: bool) -> str:
@@ -3237,6 +3370,64 @@ def open_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: cont
     return password, watch, None
 
 
+def open_owner_password(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack,
+                        extra: dict[str, Any]) -> tuple[broker.Credential | None, bytearray | None, tuple[list[str], str] | None]:
+    """A two-account read's owner password and its watch, opened as open_password opens the account's, its
+    key id put in `extra` as owner_credential_key_id for the chain entry; (None, None, None) for a call that names no
+    owner, which account_slots has already held to a swap profile alone. The tool reads the owner's frame first. Its
+    watch is zeroed when `kept` closes, as the account's is, and the call's own zeroing of the account's watch after the
+    search leaves this one to `kept`."""
+    if "owner_account" not in call:
+        return None, None, None
+    opened: dict[str, Any] = {}
+    password, watch, unopened = open_password(dict(call, account=call["owner_account"]), signed_scope, kept, opened)
+    if unopened is None:
+        extra["owner_credential_key_id"] = opened["credential_key_id"]
+    return password, watch, unopened
+
+
+def open_passwords(call: dict[str, Any], signed_scope: dict[str, Any], kept: contextlib.ExitStack, extra: dict[str, Any]) -> tuple[
+        broker.Credential | None, bytearray | None, broker.Credential | None, bytearray | None, tuple[list[str], str] | None]:
+    """A sign-in call's password and watch (open_password), then a two-account read's owner's (open_owner_password),
+    the owner's opened only once the account's was: both of them, and the first refusal or None. Two frames that name
+    one user (same_user) are refused in OWNER_SAME_USER once both are open, before any container starts; both buffers
+    and both watches are still zeroed when `kept` closes."""
+    password, watch, unopened = open_password(call, signed_scope, kept, extra)
+    if unopened is not None:
+        return password, watch, None, None, unopened
+    owner_password, owner_watch, unopened = open_owner_password(call, signed_scope, kept, extra)
+    if unopened is None and password is not None and owner_password is not None and same_user(password, owner_password):
+        unopened = ([OWNER_SAME_USER], failure.POLICY)
+    return password, watch, owner_password, owner_watch, unopened
+
+
+def same_user(one: broker.Credential, other: broker.Credential) -> bool:
+    """Whether two sealed frames, each `<user name>:<password>`, name one user: the bytes before the first `:` of each,
+    compared in place through memoryviews, so no byte of either is copied. A frame with no `:` holds no user name and
+    matches nothing."""
+    ends = one.key.find(b":"), other.key.find(b":")
+    if min(ends) < 0 or ends[0] != ends[1]:
+        return False
+    with memoryview(one.key) as a, memoryview(other.key) as b:
+        return a[:ends[0]] == b[:ends[1]]
+
+
+def passwords_in_output(watches: Sequence[bytearray | None], proc: subprocess.CompletedProcess[bytes], cut: tuple[bool, bool]) -> str | None:
+    """token_in_output for each watch a call holds, the account's and a two-account read's owner's: a whole
+    password found in either outranks a tail found in either, and None when neither is found."""
+    hits = [token_in_output(watch, proc, cut=cut) for watch in watches if watch is not None]
+    return TOKEN_WHOLE if TOKEN_WHOLE in hits else next((hit for hit in hits if hit is not None), None)
+
+
+def passwords_gone(call: dict[str, Any], signed_scope: dict[str, Any], extra: dict[str, Any], entries: Sequence[dict[str, Any]]) -> str | None:
+    """accounts.gone_at_commit for the account's password, then for a two-account read's owner's, under the
+    commit's lock: the first refusal, or None when the chain still names both key ids live."""
+    gone = accounts.gone_at_commit(call["engagement"], call["account"], signed_scope, extra["credential_key_id"], entries)
+    if gone is None and "owner_credential_key_id" in extra:
+        gone = accounts.gone_at_commit(call["engagement"], call["owner_account"], signed_scope, extra["owner_credential_key_id"], entries)
+    return gone
+
+
 def signin_failure(records: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
     """The fixed sentence, failure word and class (SIGNIN_FAILURES) a sign-in call fails in when its record carries an
     error word, or None for a record with none. The call fails once and files no sign-in record; nothing retries it.
@@ -3386,6 +3577,100 @@ def api_slots(definition_id: Any, target: Any, port: Any, verified_scope: dict[s
     if kind not in API_KINDS or fmt not in API_FORMATS:
         return {}
     return {"api.base_path": base, "api.kind": kind, "api.format": fmt}
+
+
+# A script path the static API mapper may be handed: one leading slash, segments of RFC 3986's unreserved
+# and sub-delims with ':', '@' and percent escapes, a last segment that is not empty, and a query of the same
+# characters. No comma, which joins the list on the command line, no space, backslash, brace, quote or non-ASCII
+# character, so a scrubbed path (`{loot:kind}`) is never listed. api-map/map.py holds its --scripts to the same shape.
+_API_MAP_CHARS = r"(?:[A-Za-z0-9._~!$&'()*+;=:@-]|%[0-9A-Fa-f]{2})"
+API_MAP_SCRIPT = re.compile(rf"/(?!/)(?:{_API_MAP_CHARS}*/)*{_API_MAP_CHARS}+(?:\?(?:{_API_MAP_CHARS}|[/?])*)?")
+# The origin a page's script source is resolved against: a name no script can name, so one that leaves it is dropped.
+_API_MAP_BASE = "http://origin.invalid"
+NO_API_MAP_SCRIPTS = ("this profile reads the script paths of the call's origin from crawl records the engagement's audit chain "
+                      "vouches for, and no finished scrapling fetch of this target, port and scheme lists one; run the crawl "
+                      "first")
+
+
+def _api_map_script(page_path: Any, script: Any) -> str | None:
+    """The path and query a page's script source names on the page's own origin, or None: the source resolved against
+    the page's path as a browser would, kept only when it stays on the origin and full matches API_MAP_SCRIPT within
+    parse.MAX_FIELD characters."""
+    if not isinstance(page_path, str) or not isinstance(script, str) or not script or not page_path.startswith("/"):
+        return None
+    try:
+        parts = urlsplit(urljoin(_API_MAP_BASE + page_path, script))
+    except ValueError:
+        return None
+    if f"{parts.scheme}://{parts.netloc}" != _API_MAP_BASE:
+        return None
+    path = parts.path + (f"?{parts.query}" if parts.query else "")
+    return path if len(path) <= parse.MAX_FIELD and API_MAP_SCRIPT.fullmatch(path) else None
+
+
+def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
+    """The script paths the static API mapper is handed for `call`, and how many were found: every same-origin script
+    path of every finished scrapling fetch of the call's engagement that the audit chain vouches for, for the call's
+    target, egress `port` and `scheme`, each once, sorted, at most parse.MAX_API_SCRIPTS (the first of the sorted
+    list). The count is of the paths before that cap, so a count above the list's length says the cap cut it.
+
+    The records are read through `reader`, the engagement's reader the run's command unlocked (replay_reader), as a
+    replay's finding is: the run loop never unwraps the root. With none, as on a dry run, this opens the engagement's
+    own, which asks custody for the key as the dry run of a replay does. A reader of another engagement is refused.
+
+    Only records the chain names are read, and a crawl is matched on its chain entry (lane, tool, profile, target,
+    done) before its record is opened, so a file planted in a run folder is never listed and a damaged record of
+    another tool never stops this. A matched record must still find its stored evidence, as the graph requires. No
+    path comes from the call: the profile has no input for one. A record the chain names that cannot be read as it was
+    written raises ProfileError, which refuses the call.
+    """
+    engagement = call.get("engagement")
+    found: set[str] = set()
+    if reader is not None and reader.engagement != engagement:
+        raise profile.ProfileError("the reader given for the script list is for another engagement than the call's")
+    try:
+        reader = reader or records.open(engagement)
+        _, entries = records.counted(engagement)
+        for entry in entries:
+            data = entry.get("data")
+            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
+                continue
+            if (data.get("lane"), data.get("tool"), data.get("profile"), data.get("target")) != ("web", "scrapling", "fetch", call.get("target")):
+                continue
+            body = reader.read_record(data)
+            crawled = body.get("call") if isinstance(body.get("call"), dict) else {}
+            inputs = crawled.get("inputs") if isinstance(crawled.get("inputs"), dict) else {}
+            if type(port) is not int or type(crawled.get("egress_port")) is not int or crawled["egress_port"] != port:
+                continue
+            if (inputs.get("scheme") or "http") != scheme:
+                continue
+            reader.evidence_digest(body, data["record"])
+            for page in body.get("pages") or []:
+                if isinstance(page, dict) and isinstance(page.get("scripts"), list):
+                    found.update(p for p in (_api_map_script(page.get("path"), s) for s in page["scripts"]) if p is not None)
+    except records.RecordError as exc:
+        raise profile.ProfileError(f"the crawl records the script list is read from cannot be vouched for: {exc}") from exc
+    return sorted(found)[:parse.MAX_API_SCRIPTS], len(found)
+
+
+def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str, Any], port: Any, reader: records.Reader | None,
+                  noted: dict[str, Any]) -> dict[str, str]:
+    """{api_map.scripts} (profile.API_MAP_SLOT) for a profile whose command line names it (maps_scripts), {} for any
+    other: the list api_map_scripts builds through `reader`, joined with commas, and set on the call as the
+    harness-only field api_map_scripts, so the run record names what was asked for. An empty list refuses the call in
+    fixed words (NO_API_MAP_SCRIPTS), before anything is claimed or started.
+
+    `noted` gains `api_map`, which every record of the call written after this holds beside the call: `found`, how many
+    script paths the crawl records named, and `cut`, whether the cap left some of them off the list. The two are no
+    fields of the call, so the gate's input and the argument hash are as they were."""
+    if not maps_scripts(prof):
+        return {}
+    scripts, found = api_map_scripts(call, values.get("scheme"), port, reader)
+    if not scripts:
+        raise profile.ProfileError(NO_API_MAP_SCRIPTS)
+    call["api_map_scripts"] = scripts
+    noted["api_map"] = {"found": found, "cut": found > len(scripts)}
+    return {profile.API_MAP_SLOT: ",".join(scripts)}
 
 
 def endpoint_slots(call: dict[str, Any], port: Any, verified_scope: dict[str, Any]) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
@@ -3965,6 +4250,7 @@ def _execute(
     call_id: str,
     held: Callable[[], bool] | None = None,
     kept: contextlib.ExitStack,
+    statuses: tuple[str, ...] = findings.CANDIDATE,
 ) -> Result:
     """execute's body, run under the lease of the call id execute minted. `kept` is execute's stack, which removes a
     framed call's temporary member files on every way out (FramedCapture.discard)."""
@@ -4029,6 +4315,7 @@ def _execute(
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
         return None
 
+    noted: dict[str, Any] = {}  # What the harness notes beside the call (api_map_slots), in every record written after it.
     def recorded(result: Result) -> Result:
         """`result`, with its run record written when this is no dry run and the call can have its writer card."""
         if dry_run:
@@ -4036,7 +4323,7 @@ def _execute(
         refused = card_refusal()
         if refused is not None:
             return refused
-        result.record = write_record(result, {"plan": ref, "call_id": call_id})
+        result.record = write_record(result, {"plan": ref, "call_id": call_id, **noted})
         return result
 
     if refused_family:
@@ -4075,7 +4362,7 @@ def _execute(
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
         prof, _, raw = profile.read(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-        prof, values = prof.as_called(inputs)
+        prof, values = burst_held(prof.as_called(inputs), rate)  # a race call's burst held to the scope's rate and its limit
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
         # The MCP server a lane mcp call reaches is the signed scope's entry for the call's target and this port.
@@ -4095,11 +4382,11 @@ def _execute(
         # The first of the two stops for a key call behind the egress proxy (TOKEN_BEHIND_PROXY says why and where).
         if (token_row is not None or account) and prof.proxy is not None:
             raise profile.ProfileError(TOKEN_BEHIND_PROXY)
-        if replays(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
-            # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
-            # Knight's own setup failed, so no run credential counts the refusal.
-            return recorded(Result("refused", call, reasons=[NO_READER.format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
-        replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key)
+        if (replays(prof) or maps_scripts(prof)) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
+            # The finding, or the API mapper's script list, sits in sealed evidence, and the run loop never unwraps a
+            # root or asks for a passphrase: Knight's own setup failed, so no run credential counts the refusal.
+            return recorded(Result("refused", call, reasons=[(NO_READER if replays(prof) else NO_MAP_READER).format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
+        replay = replay_request(call, prof, values, egress_port, reader, public_key=public_key, statuses=statuses)
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
@@ -4107,6 +4394,7 @@ def _execute(
         # the call (endpoint_slots).
         ai, mcp, api = endpoint_slots(call, egress_port, signed_scope)
         slots |= ai | mcp | api
+        slots |= api_map_slots(prof, call, values, egress_port, reader, noted)  # The static API mapper's script list, from vouched crawl records.
         # An ai lane profile's objective, brief and obtain form, from the signed scope entries its objective_ref, brief_ref
         # and obtain_ref inputs name (entry_slots), and a planting profile's canary, the scope's one entry for the endpoint the harness set on the call.
         # The canary field holds that entry's id and is set here alone; a profile that plants nothing carries none.
@@ -4184,7 +4472,7 @@ def _execute(
         else:
             result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
         if not dry_run:
-            result.record = write_record(result, {"plan": ref, "call_id": call_id})
+            result.record = write_record(result, {"plan": ref, "call_id": call_id, **noted})
         return result
     # The change log object of a call that can change data on its target (changelog.change), from values already hashed,
     # so a call that would run unlogged is refused before the dry run returns.
@@ -4194,7 +4482,7 @@ def _execute(
     if refused_control is not None:
         result = Result("refused", call, reasons=[refused_control], argv=template, failure_class=failure.POLICY)
         if not dry_run:
-            result.record = write_record(result, {"plan": ref, "call_id": call_id})
+            result.record = write_record(result, {"plan": ref, "call_id": call_id, **noted})
         return result
     lookup_prof =lookup_read[0] if lookup_read is not None else prof
     if egress_port is not None:
@@ -4202,10 +4490,10 @@ def _execute(
     # The proxy's mode, set by the harness from the profile its exec_sha256 binds; a caller's value was dropped above.
     if prof.proxy is not None:
         call["egress_proxy"] = prof.proxy["mode"]
-    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id, **({"account": call["account"]} if account else {})}
+    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id, **({"account": call["account"]} if account else {}), **({"owner_account": call["owner_account"]} if account and "owner_account" in call else {})}
     # The profile's MITRE ATT&CK technique ids, in its run record and its `call` entry, so a detection verdict can name
     # what each step tried. A call refused before this point, its profile unread or its hash unbuilt, carries null.
-    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values), **brief_digest(slots))  # and a suggest call's prompt digest and words and a briefed call's brief digest
+    extra.update(attack_ids=list(prof.attack), **suggest_prompt(prof, values), **brief_digest(slots), **noted)  # and a suggest call's prompt digest and words, a briefed call's brief digest, and what api_map_slots noted
     # Its MITRE ATLAS ids (an ai or mcp profile's, profile.ATLAS_LANES), from the loaded profile alone, only when it names
     # one: the run record takes `extra` whole, so a key set for every call would change every record's shape. Nothing
     # that reads attack_ids (the Joust, the ATT&CK Navigator layer) reads this.
@@ -4920,7 +5208,7 @@ def _execute(
                     except toolkey.ToolKeyError as exc:
                         classed.append(failure.of_error(exc, failure.POLICY))
                         return str(exc)
-                if account and (gone := accounts.gone_at_commit(call["engagement"], call["account"], signed_scope, extra["credential_key_id"], entries)):
+                if account and (gone := passwords_gone(call, signed_scope, extra, entries)):
                     return gone
                 spent_by: dict[str, Any] | None = None
                 if spend is not None:
@@ -5043,7 +5331,7 @@ def _execute(
         if (token_row is not None or account) and prof.proxy is not None:
             return refuse([TOKEN_BEHIND_PROXY], failure.POLICY)
         # A sign-in call's password, opened at the token's point and kept as the token is, and never spent (open_password).
-        password, watch, unopened = open_password(call, signed_scope, kept, extra) if account else (None, None, None)
+        password, watch, owner_password, owner_watch, unopened = open_passwords(call, signed_scope, kept, extra) if account else (None,) * 5
         if unopened is not None:
             return refuse(*unopened)
         if token_row is not None:
@@ -5120,7 +5408,7 @@ def _execute(
             outcome = taken(note, extra, lambda: box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
-                **({} if token is None and password is None else {"credential": password if token is None else token}),
+                **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}),
             ))
@@ -5244,7 +5532,7 @@ def _execute(
             mem_record.counted if mem_record is not None else None,
         )
         try:
-            hit = token_in_output(watch, proc, cut=token_cut(proc, output_cap, stopping, mem_verdict.outcome != "clean")) if proc is not None else None
+            hit = passwords_in_output((watch, owner_watch), proc, token_cut(proc, output_cap, stopping, mem_verdict.outcome != "clean")) if proc is not None else None
         finally:
             zero_token(watch)
     if oast_endpoint is not None:
@@ -5850,13 +6138,15 @@ def _execute(
                 result.pyrit_turns = named
             elif entry.record_field == "atomic_runs" and not foreign:
                 result.atomic_runs = named
-            elif entry.record_field == "signins" and not foreign and (failed := signin_failure(records)) is not None:
+            elif entry.record_field in ("signins", "swaps") and not foreign and (failed := signin_failure(records)) is not None:
                 result.status, result.reasons, extra["failure"], result.failure_class = "failed", [failed[0]], "harness" if failed[2] == failure.INFRA_FATAL else "tool_exit", failed[2]
-            elif entry.record_field == "signins" and not foreign:
-                result.signins = named
+            elif entry.record_field in ("signins", "swaps") and not foreign:
+                result.signins, result.swaps = (named, None) if entry.record_field == "signins" else (None, named)
             elif entry.record_field == "confirm_results" and not foreign:
                 # A confirm record names no address, so the foreign check below holds for it as for a probe.
                 result.confirm_results = named
+            elif entry.record_field == "api_endpoints" and not foreign:
+                result.api_endpoints = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -5866,7 +6156,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits fourteen fields and the arms above take the other thirteen.
+                # Only the assets field reaches here: _BRANCHED admits seventeen fields and the arms above take the other sixteen.
                 result.assets = named
     result.record = write_kept(result, extra, prof, values, model_pipe, signed_scope)
     return result

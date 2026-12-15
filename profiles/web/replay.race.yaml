@@ -1,0 +1,75 @@
+# Replay profile for a race (exploit class, never-auto data_change): resend one
+# POST, PUT, PATCH or DELETE request a scanner observed as a burst of copies released together, to one port of the
+# target, and print what each copy got back. A single-use action that takes more than one of them has a race condition.
+# Field reference: docs/tools/web.md.
+#
+# Every call needs its own signed approval, as replay.send's does: the catalog classes this profile exploit and gives
+# it the never-auto effect data_change, so the gate's rule for exploit class web work that changes data applies
+# (gate.rego, d9_signed_only), and it runs only on knight-net (gate.rego, web_exploit). knight verify never calls it.
+#
+# The request is replay.send's, byte for byte: the same finding (one seen with one of the four methods, from ZAP's
+# active scan), the same pinned body read from inputs/<hash> under the Knight home and handed over through
+# {replay.body_encoded}, the same fixed headers, so the argument hash an approval signs binds every byte of every copy.
+#
+# The burst. sends counts the copies, from 2 to 10 and 5 by default. The tool opens one connection per copy first,
+# writes each copy but for its last byte, and then writes the last bytes together, one after another in one loop:
+# HTTP/1.1 last-byte synchronization, with no thread per copy. A connection it cannot open ends the burst before the
+# release, and no copy goes out whole. The harness refuses a call whose copies are more than the signed scope's
+# limits.requests_per_second_per_target, since they leave within milliseconds (run.burst_refusal). limit is the uses
+# the action allows, 1 by default and below sends, which the template passes as --limit; the race judge reads it, and
+# the call is refused when it is not below its copies. Both inputs are in the argument hash, so another burst or limit
+# is another call to sign.
+#
+# Plain http only: a burst goes straight to the approved address on knight-net, never through the egress proxy, and a
+# state-changing replay has no trust source for an https certificate there (LIMITATIONS.md), so there is no https mode.
+#
+# The call's chain entry carries replay_of as replay.send's does, and its change (src/knight/changelog.py) names the
+# burst. Each copy's line carries the request hash once its last byte was written; a copy whose printed hash differs,
+# or a count of lines other than sends, fails the call.
+#
+# Built by Knight from replay/ (replay.py, standard library only, base image by digest, pip, ensurepip and every shell
+# removed). Each copy's reply is cut with the burst at 20 seconds and keeps at most 1 MiB. Runs under
+# seccomp/replay.json; the file's SHA-256 is bound into exec_sha256.
+id: replay.race
+tool: replay
+lane: web
+catalog_profile: race
+class: exploit
+build: replay
+binary: /opt/knight/replay.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1190]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: replay
+# The methods a call to this profile resends: the four that change state.
+replay_methods: state
+inputs:
+  finding: {type: finding}
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port}
+  # The body's Content-Type header, written only when the body is not empty.
+  content_type: {type: enum, values: [application/json, application/x-www-form-urlencoded, text/plain], default: application/json}
+  # The SHA-256 of the request body, a file at inputs/<this hash> under the Knight home; the empty file for no body.
+  body: {type: sha256, max_bytes: 8192}
+  # The copies of the request the burst sends together.
+  sends: {type: int, min: 2, max: 10, default: 5}
+  ordinal: {type: int, min: 1, max: 1, default: 1}
+  # The uses the action allows: more successes than this is a race.
+  limit: {type: int, min: 1, max: 9, default: 1}
+argv_by_profile:
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --burst, --limit, "{inputs.limit}", --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
+forbidden_flags: []
+capabilities: []
+# The burst's one 20 second cut fits well inside this.
+timeout_seconds: 60
+memory: 128m
+pids: 16
+parser: replay_burst_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, the copies.
+estimate:
+  requests_at_most: sends

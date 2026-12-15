@@ -14,7 +14,7 @@ import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
 import sealed
-from knight import audit, cli, container, dispatch, failure, osint, parse, records, run, scope
+from knight import audit, cli, container, dispatch, failure, findings, osint, parse, records, run, scope
 
 pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
 
@@ -99,6 +99,17 @@ def test_embedded_approvals_are_passed_for_verification(monkeypatch):
     monkeypatch.setattr(run, "execute", lambda c, s, k, **kw: seen.append(kw["approval_doc"]) or run.Result("done", c))
     dispatch.execute_many([dict(call("a.lab.test"), approval={"nonce": "n"}), dict(call("b.lab.test"), approval="junk")], {}, Path("x"))
     assert {"nonce": "n"} in seen and None in seen
+
+
+# The finding statuses a run's replay calls may replay reach
+# run.execute as the caller gave them, a candidate alone unless the caller is knight verify --retest. Failed with the
+# keyword dropped in execute_many: every call ran with run.execute's default, so a retest's own calls were refused.
+def test_the_replay_statuses_reach_each_call_as_the_caller_gave_them(monkeypatch):
+    seen = []
+    monkeypatch.setattr(run, "execute", lambda c, s, k, **kw: seen.append(kw["statuses"]) or run.Result("done", c))
+    dispatch.execute_many([call("a.lab.test")], {}, Path("x"))
+    dispatch.execute_many([call("b.lab.test")], {}, Path("x"), statuses=findings.REPLAYED)
+    assert seen == [findings.CANDIDATE, findings.REPLAYED]
 
 
 @pytest.mark.parametrize(("workers", "per_target"), [(0, 1), (33, 1), (4, 0), (2, 3)])

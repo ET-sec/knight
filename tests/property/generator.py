@@ -152,6 +152,12 @@ SINGLE_PORT = {
     ("signin", "account"),
     # The proposed confirm tool's bearer profile, reaching the one port of the system its label names.
     ("confirm", "bearer"),
+    # The static API map profile, reaching the one port of the origin its scripts are on.
+    ("api-map", "static"),
+    # M3b part 6's two-account read, reaching the same one port.
+    ("signin", "swap"),
+    # The race profile, reaching the one port of the request it sends again, as replay send does.
+    ("replay", "race"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.

@@ -230,3 +230,81 @@ def replace_volatile(path: Path, data: bytes) -> None:
 def shared(folder: Path) -> bool:
     """True when users other than the owner can write `folder`: its group or others hold the write bit."""
     return folder.stat().st_mode & 0o022 != 0
+
+
+# --- places on this machine a recorded reason never names --------------------------------------
+# A refusal's or a failure's words become a recorded reason, the chain keeps it and a report prints it, so a path of the
+# operator's machine in those words would carry the Knight home, the repository and the user's name into every tier.
+# Knight writes each of these places as fixed words instead, when the entry is written (audit.append, run.write_record),
+# and from knight.report/8 on the report does the same in Knight's own words in both tiers when it is built
+# (report._knights_words), for a chain written before.
+KNIGHT_HOME_WORDS = "<Knight home>"
+REPOSITORY_WORDS = "<repository>"
+HOME_FOLDER_WORDS = "~"
+# A place is replaced only where it stands whole and where a message of the system or a tool puts a path: at the start
+# of the text, after a space, a quote, a backtick, an opening bracket, brace or angle bracket, a pipe, an equals sign,
+# a colon, a comma, a semicolon or a letter (Docker writes a list as [/a /b], and a flag may run into its path, as
+# -v/srv/al does), or right after unix:// or file://, with any number of slashes before and inside it.
+# A letter leads a place only as the end of a word with no slash in it (SLASHED_WORD), so /mnt/srv/al is
+# not /srv/al and a URL's path, http://example.test/srv/al, is kept; never after a digit, a dot, a dash, an underscore
+# or a closing bracket, so http://[2001:db8::1]/srv/al keeps its path too. After it may come a slash, the text's end,
+# or any character but a letter, a digit, a dash or an underscore; a full stop too, unless a name character follows
+# it, so a sentence may end on a place and /srv/al.d is not /srv/al.
+PLACE_LEAD = r"(?:^|(?<=[\s'\"`(\[{<|=:,;A-Za-z])|(?<=unix://)|(?<=file://))"
+PLACE_TAIL = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
+# The word a place stands at the end of, from the last space before it: a letter before a place leads it only when
+# this holds no slash.
+SLASHED_WORD = re.compile(r"\S*/\S*$")
+# A Mac's volumes ignore case by default, so a message may spell a place in another case than the environment does:
+# there a place is found in any case. Elsewhere a path's case is its own.
+CASELESS = sys.platform == "darwin"
+# A place of fewer path parts than this, such as /root or /app, is never one: it names no user, and it is the kind of
+# path a target's own words hold, which Knight must not rewrite.
+PLACE_PARTS_MIN = 3
+
+
+def machine_places() -> list[tuple[str, str]]:
+    """Each place on this machine a recorded reason must not name, with the fixed words that stand for it, longest text
+    first: the Knight home, the repository root and the user's home folder, each as given and with its links followed.
+    A place that cannot be found is left out, and so is one of fewer than PLACE_PARTS_MIN parts, so this never raises:
+    the halt's own entries pass through it. audit.append works them out once, before it takes the chain's lock."""
+    found: dict[str, str] = {}
+
+    def repository() -> Path:
+        from knight import gate  # gate's imports reach the chain's own; read only when a reason is written
+
+        return gate.repo_root()
+
+    for get, words in ((lambda: home(strict=False), KNIGHT_HOME_WORDS), (repository, REPOSITORY_WORDS), (Path.home, HOME_FOLDER_WORDS)):
+        try:
+            place = get()
+            forms = [str(place), str(place.resolve())]
+        except Exception:  # noqa: BLE001 - any failure to find a place leaves it out; the entry is written all the same
+            continue
+        for form in forms:
+            if len(Path(form).parts) >= PLACE_PARTS_MIN and form not in found:
+                found[form] = words
+    return sorted(found.items(), key=lambda pair: -len(pair[0]))
+
+
+def unplaced(text: str, places: list[tuple[str, str]] | None = None) -> str:
+    """`text` with each place of `places` (machine_places when None) that stands whole (PLACE_LEAD, PLACE_TAIL, and after a
+    letter only at the end of a word with no slash, SLASHED_WORD) replaced by its fixed words, in one pass over the text with the longest place tried first at
+    each point, so the Knight home inside the home folder reads <Knight home> and not ~/.knight, and no replacement makes
+    another place stand whole. A place may be written with doubled slashes, and on a Mac in any case (CASELESS); slashes
+    before it are kept. A text that holds none comes back as it was."""
+    folded = text.casefold() if CASELESS else text
+    present = [(place, words) for place, words in (machine_places() if places is None else places)
+               if (Path(place).name.casefold() if CASELESS else Path(place).name) in folded]
+    if not present:
+        return text
+    bodies = ["(" + "/+".join(re.escape(part) for part in Path(place).parts[1:]) + ")" for place, _words in present]
+    pattern = PLACE_LEAD + "(/*)/+(?:" + "|".join(bodies) + ")" + PLACE_TAIL
+
+    def put(m: re.Match[str]) -> str:
+        if m.start() and text[m.start() - 1].isalpha() and SLASHED_WORD.search(text, 0, m.start()):
+            return m.group(0)
+        at = next(i for i in range(2, len(present) + 2) if m.group(i) is not None)
+        return m.group(1) + present[at - 2][1]
+
+    return re.sub(pattern, put, text, flags=re.IGNORECASE if CASELESS else 0)

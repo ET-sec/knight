@@ -90,7 +90,9 @@ class Lab:
                 words = head.split(b" ")
                 key = (words[0].decode(), words[1].decode()) if len(words) >= 3 else ("", "")
                 try:
-                    self.wfile.write(outer.replies.get(key, reply(404, body=b"no such path", reason="Not Found")))
+                    answer = outer.replies.get(key, reply(404, body=b"no such path", reason="Not Found"))
+                    # A reply may be a function of the request's head and body, so two accounts can get two sessions.
+                    self.wfile.write(answer(head, body) if callable(answer) else answer)
                 except OSError:
                     pass
 
@@ -990,3 +992,387 @@ def tool_bundle_literal() -> str:
     (value,) = [n.value.value for n in ast.parse(SCRIPT.read_text(encoding="utf-8")).body if isinstance(n, ast.Assign)
                 and [getattr(t, "id", None) for t in n.targets] == ["BUNDLE"] and isinstance(n.value, ast.Constant)]
     return value
+
+
+# --- The swap mode ------------------------------------------------------------------------------
+# One run signs in as two test accounts of one sign-in step, the owner's frame first, then reads one object three
+# times in turn as the owner, as the actor and with no session, and prints one line of statuses, hashes, lengths and
+# whether each body holds the call's marker. Each test below failed before: the tool had no --swap mode.
+
+SWAP_LINE_KEYS = ["owner_signin_status", "actor_signin_status", "rounds", "error", "nonce"]
+SEND_KEYS = ["status", "body_sha256", "body_bytes", "marker_seen"]
+OBJECT = "/api/notes/1"
+MARKER = "knight-lab-note-of-owner"
+
+
+def swap_argv(port: int, /, **change: str | None) -> list[str]:
+    """The swap mode's arguments: the sign-in step's flags but the check path, then the object's method and path and
+    the marker; `change` replaces or drops a value, a key's underscores standing for the flag's dashes."""
+    flags = {
+        "address": "127.0.0.1", "host_header": f"{TARGET}:{port}", "target": TARGET, "scheme": "http", "port": str(port),
+        "kind": "json", "path": SIGNIN_PATH, "username_field": "email", "password_field": "password",
+        "session_kind": "cookie", "session_name": "token", "session_send": "header",
+        "request_method": "GET", "request_path": OBJECT, "marker": MARKER,
+    }
+    flags.update(change)
+    out = ["--swap"]
+    for name, value in flags.items():
+        if value is not None:
+            out += [f"--{name.replace('_', '-')}", value]
+    return out
+
+
+def run_swap(args: list[str], stdin: bytes) -> tuple[subprocess.CompletedProcess, dict]:
+    """The tool's swap run: exit 0, exactly one JSON line of SWAP_LINE_KEYS in order, the nonce last and of its form,
+    each round's three sends of SEND_KEYS, and nothing on standard error. Returns the line without its nonce."""
+    proc = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], input=stdin, capture_output=True,
+                          timeout=120, check=False, env=childenv.child_env(HOME[-1]))
+    assert proc.returncode == 0 and proc.stderr == b"", proc.stderr[:300]
+    assert proc.stdout.endswith(b"\n") and proc.stdout.count(b"\n") == 1, proc.stdout[:300]
+    line = json.loads(proc.stdout)
+    assert list(line) == SWAP_LINE_KEYS and NONCE.fullmatch(line["nonce"])
+    assert line["rounds"] is None or (isinstance(line["rounds"], list) and len(line["rounds"]) <= 3)
+    for one in line["rounds"] or []:
+        assert list(one) == ["owner", "actor", "none"] and all(list(one[who]) == SEND_KEYS for who in one)
+    # Commit 3: the line parses as swap_v1, and the record is the line itself.
+    assert parse.swap_v1(proc.stdout) == [line]
+    return proc, {key: line[key] for key in SWAP_LINE_KEYS[:-1]}
+
+
+def two_accounts(owner: Account, actor: Account, object_reply=None) -> dict:
+    """The stand-in's replies: each account's sign-in by the user name its body names, and the object."""
+    def signin(head: bytes, body: bytes) -> bytes:
+        return (owner if owner.user.encode() in body else actor).signed_in()
+    obj = object_reply or reply(200, (), json.dumps({"text": MARKER, "owner": "owner"}).encode())
+    return {("POST", SIGNIN_PATH): signin, ("GET", OBJECT): obj, ("HEAD", OBJECT): obj}
+
+
+def test_a_swap_signs_in_as_the_owner_then_the_actor_and_reads_the_object_three_rounds_each_with_its_own_session(lab):
+    owner, actor = Account(), Account()
+    body = json.dumps({"text": MARKER, "owner": "owner"}).encode()
+    with lab(two_accounts(owner, actor)) as server:
+        port = server.port
+        proc, line = run_swap(swap_argv(port), owner.stdin() + actor.stdin())
+        requests = list(server.requests)
+    seen = {"status": 200, "body_sha256": sha(body), "body_bytes": len(body), "marker_seen": True}
+    assert line == {"owner_signin_status": 200, "actor_signin_status": 200, "error": None,
+                    "rounds": [{"owner": seen, "actor": seen, "none": seen}] * 3}
+    # The two sign-ins, the owner's first, then nine reads: owner, actor, none, three times. Each read carries its own
+    # session and nothing else of the account, and the read with no session carries no Cookie and no Authorization.
+    assert [r[0].split(b" ", 2)[:2] for r in requests] == [[b"POST", SIGNIN_PATH.encode()]] * 2 + [[b"GET", OBJECT.encode()]] * 9
+    assert owner.user.encode() in requests[0][1] and actor.user.encode() in requests[1][1]
+    head = f"GET {OBJECT} HTTP/1.1\r\nHost: {TARGET}:{port}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\n"
+    for n in range(3):
+        reads = requests[2 + 3 * n:5 + 3 * n]
+        assert reads[0] == ((head + f"Cookie: token={owner.session}\r\nConnection: close\r\n\r\n").encode(), b"")
+        assert reads[1] == ((head + f"Cookie: token={actor.session}\r\nConnection: close\r\n\r\n").encode(), b"")
+        assert reads[2] == ((head + "Connection: close\r\n\r\n").encode(), b"")
+    assert leaked(proc, [*owner.all(), *actor.all()]) == []
+
+
+@pytest.mark.parametrize("marker, body, seen", [
+    (MARKER, json.dumps({"text": "a page for anyone"}).encode(), False),
+    (None, json.dumps({"text": MARKER}).encode(), None),
+])
+def test_a_swap_says_whether_each_body_holds_the_marker_and_null_when_the_call_gives_none(lab, marker, body, seen):
+    owner, actor = Account(), Account()
+    with lab(two_accounts(owner, actor, reply(200, (), body))) as server:
+        _, line = run_swap(swap_argv(server.port, marker=marker), owner.stdin() + actor.stdin())
+    assert line["error"] is None and len(line["rounds"]) == 3
+    assert {one[who]["marker_seen"] for one in line["rounds"] for who in one} == {seen}
+
+
+def test_a_swap_reads_with_head_and_follows_no_redirect(lab):
+    owner, actor = Account(), Account()
+    moved = reply(302, (("Location", "http://elsewhere.knight-lab.test/"),), b"")
+    with lab(two_accounts(owner, actor, moved)) as server:
+        _, line = run_swap(swap_argv(server.port), owner.stdin() + actor.stdin())
+        count = len(server.requests)
+    assert count == 11 and line["error"] is None
+    assert {one[who]["status"] for one in line["rounds"] for who in one} == {302}
+    # A HEAD's reply names a length and sends no body: it is read as empty, never waited for.
+    head_reply = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n"
+    with lab(two_accounts(owner, actor, head_reply)) as server:
+        _, line = run_swap(swap_argv(server.port, request_method="HEAD", marker=None), owner.stdin() + actor.stdin())
+        heads = [r[0].split(b" ", 1)[0] for r in server.requests[2:]]
+    assert line["error"] is None and heads == [b"HEAD"] * 9
+    assert {(one[who]["status"], one[who]["body_bytes"]) for one in line["rounds"] for who in one} == {(200, 0)}
+
+
+@pytest.mark.parametrize("change, word", [
+    ({"request_method": "POST"}, "bad_argument"),
+    ({"request_method": "DELETE"}, "bad_argument"),
+    ({"request_path": "api/notes/1"}, "bad_argument"),
+    ({"request_path": "//elsewhere.knight-lab.test/x"}, "bad_argument"),
+    ({"request_path": "/api/notes/1#x"}, "bad_argument"),
+    ({"request_path": "/api\\notes"}, "bad_argument"),
+    ({"request_path": "/api/notes 1"}, "bad_argument"),
+    ({"request_path": "/" + "a" * 1024}, "bad_argument"),
+    ({"request_path": None}, "bad_argument"),
+    ({"marker": "http://elsewhere"}, "bad_argument"),
+    ({"marker": "elsewhere.knight-lab.test"}, "bad_argument"),
+    ({"marker": "/api/notes"}, "bad_argument"),
+    ({"marker": "short"}, "bad_argument"),
+    ({"marker": "m" * 65}, "bad_argument"),
+    ({"check_path": CHECK_PATH}, "bad_argument"),
+    ({"port": "0"}, "bad_argument"),
+    ({"proxy": "http://127.0.0.1:3128"}, "proxy_refused"),
+])
+def test_a_swap_out_of_form_is_refused_before_any_connection(lab, change, word):
+    owner, actor = Account(), Account()
+    with lab(two_accounts(owner, actor)) as server:
+        proc, line = run_swap(swap_argv(server.port, **change), owner.stdin() + actor.stdin())
+        seen = server.connections
+    assert seen == 0 and line == {"owner_signin_status": None, "actor_signin_status": None, "rounds": None, "error": word}
+    assert leaked(proc, [*owner.all(), *actor.all()]) == []
+
+
+def test_a_swap_needs_exactly_two_frames_before_any_connection(lab):
+    owner, actor = Account(), Account()
+    with lab(two_accounts(owner, actor)) as server:
+        for stdin in (owner.stdin(), owner.stdin() + actor.stdin() + b"x", owner.stdin() + actor.stdin() + owner.stdin(),
+                      owner.stdin() + frame(b"no-colon")):
+            proc, line = run_swap(swap_argv(server.port), stdin)
+            assert line["error"] == "bad_frame" and line["rounds"] is None
+            assert leaked(proc, [*owner.all(), *actor.all()]) == []
+        assert server.connections == 0
+
+
+def test_a_swap_that_fails_after_a_round_keeps_the_rounds_it_finished(lab):
+    owner, actor = Account(), Account()
+    state = {"reads": 0}
+
+    def flaky(head: bytes, body: bytes) -> bytes:
+        state["reads"] += 1
+        return reply(200, (), b"ok") if state["reads"] <= 4 else b"not http\r\n\r\n"
+    replies = {**two_accounts(owner, actor), ("GET", OBJECT): flaky}
+    with lab(replies) as server:
+        _, line = run_swap(swap_argv(server.port, marker=None), owner.stdin() + actor.stdin())
+    assert line["error"] == "bad_reply" and len(line["rounds"]) == 1
+
+
+# access.READ_WORDS copies the words a swap read sends
+# besides its variable parts, and no test held the copy to the tool. Each send form's real read is built here by the
+# tool's own swap_read, its exchange replaced so nothing is sent. The method, the path, the Host header, the session's
+# name or cookie name and the session are taken out, and every run of the letters, digits, _ and - a marker is made of
+# that is left must sit inside one of READ_WORDS: a marker in the tool's fixed words is then one access.echoed finds.
+def test_every_fixed_word_a_swap_read_sends_is_one_the_judge_reads(tool, monkeypatch):
+    from knight.verify import access
+
+    sent: list[bytes] = []
+
+    def exchange(a: dict, request: bytearray, reply, head: bool = False) -> None:
+        sent.append(bytes(request))
+        reply.status = 200
+
+    monkeypatch.setattr(tool, "exchange", exchange)
+    base = {"host_header": "shop.lab.test:3000", "request_path": "/api/notes/1?kind=note", "marker": "m" * 8}
+    forms = [dict(base, request_method="GET", session_kind="cookie", session_name="sid", session_send="header"),
+             dict(base, request_method="HEAD", session_kind="bearer", session_name="token", session_send="header"),
+             dict(base, request_method="GET", session_kind="bearer", session_name="token", session_send="cookie:shop_session_id")]
+    session = b"S3ss10nValue"
+    words = [w.lower() for w in access.READ_WORDS]
+    for a in forms:
+        for held in (bytearray(session), None):
+            sent.clear()
+            assert tool.swap_read(a, held, [])["status"] == 200 and len(sent) == 1
+            text = sent[0].decode("ascii")
+            assert (held is None) == ("Cookie:" not in text and "Authorization:" not in text), text
+            for part in (a["request_path"], a["host_header"], session.decode(), a["session_send"].partition(":")[2] or "\n",
+                         a["session_name"], a["request_method"]):
+                text = text.replace(part, "\n")
+            left = re.findall(r"[A-Za-z0-9_-]+", text)
+            assert "knight-replay" in left and all(any(run.lower() in w for w in words) for run in left), (a, left)
+
+
+def test_a_swap_against_apishop_reads_each_object_as_the_access_key_says(lab):
+    # The practice API's own handler (lab/apishop/server.py), on loopback: a bearer session in an Authorization header.
+    import threading
+
+    spec = importlib.util.spec_from_file_location("apishop_for_the_swap", ROOT / "lab" / "apishop" / "server.py")
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        shop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shop)
+    finally:
+        sys.dont_write_bytecode = before
+    names = {"owner": canary() + "@lab.test", "other": canary() + "@lab.test"}
+    passwords = {"owner": canary(), "other": canary()}
+    for role in names:
+        assert shop.answer("POST", shop.SIGNUP_PATH, json.dumps(
+            {"name": names[role], "password": passwords[role], "role": role}).encode()).status == 201
+    server = ThreadingHTTPServer(("127.0.0.1", 0), shop.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    key = yaml.safe_load((ROOT / "lab" / "answers" / "access.yaml").read_text())
+    stdin = frame(f"{names['owner']}:{passwords['owner']}".encode()) + frame(f"{names['other']}:{passwords['other']}".encode())
+    try:
+        port = server.server_address[1]
+        for row in key["objects"]:
+            proc, line = run_swap(swap_argv(port, path=shop.LOGIN_PATH, username_field="name", session_kind="bearer",
+                                            session_name="token", request_path=row["path"], marker=row["marker"]), stdin)
+            assert line["error"] is None and line["owner_signin_status"] == line["actor_signin_status"] == 200
+            got = {(one["owner"]["status"], one["actor"]["status"], one["none"]["status"],
+                    one["owner"]["marker_seen"], one["actor"]["marker_seen"], one["none"]["marker_seen"]) for one in line["rounds"]}
+            assert got == {{"weak": (200, 200, 401, True, True, False), "checked": (200, 403, 401, True, False, False),
+                            "public": (200, 200, 200, True, True, True)}[row["access"]]}, row["path"]
+            assert leaked(proc, [*names.values(), *passwords.values()]) == []
+            # Commit 6: the judge reads the tool's real line as the access key says: the note verified, the order and the
+            # public news dropped.
+            from knight.verify import access
+            # The key's markers are in none of their own reads' text, so each is judged on its rounds.
+            echoed = access.echoed(row["marker"], "GET", row["path"], f"127.0.0.1:{port}", "token")
+            assert not echoed, row["path"]
+            word, _ = access.judge(parse.swap_v1(proc.stdout)[0], echoed=echoed)
+            assert word == {"verified": "reproduced", "dropped": "not_reproduced"}[row["verdict"]], row["path"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_swap_zeroes_every_buffer_that_held_a_frame_a_session_or_a_reply(tool, lab, capsys, monkeypatch):
+    owner, actor = Account(), Account()
+    zeroed: list[bytearray] = []
+    real = tool.zero
+
+    def watch(buffer: bytearray) -> None:
+        real(buffer)
+        zeroed.append(buffer)
+    monkeypatch.setattr(tool, "zero", watch)
+    with lab(two_accounts(owner, actor)) as server:
+        monkeypatch.setattr(sys, "stdin", types.SimpleNamespace(buffer=types.SimpleNamespace(raw=io.BytesIO(owner.stdin() + actor.stdin()))))
+        assert tool.main(swap_argv(server.port)) == 0
+    out = capsys.readouterr().out
+    assert json.loads(out)["error"] is None
+    # Both frames and both sessions were among the buffers zeroed (canaries of one length, so each length twice), and
+    # every buffer the run zeroed is all zero at its end and holds no canary.
+    lengths = [len(buffer) for buffer in zeroed]
+    assert lengths.count(len(f"{owner.user}:{owner.password}")) >= 2 and lengths.count(len(owner.session)) >= 2
+    assert all(not any(buffer) for buffer in zeroed)
+    for secret in (*owner.all(), *actor.all()):
+        assert all(secret.encode() not in bytes(buffer) for buffer in zeroed)
+    assert all(secret not in out for secret in (*owner.all(), *actor.all()))
+
+
+def test_the_swap_path_rule_and_its_bound_are_the_replay_tools():
+    # The swap mode's origin form and its 1,024 character bound are copies of the replay tool's PATH and MAX_PATH,
+    # held to them by their syntax trees, since the tool imports nothing of Knight's. Failed before: no REQUEST_PATH.
+    mine, replays = _top_level(SCRIPT), _top_level(REPLAY)
+    assert mine["REQUEST_PATH"] == replays["PATH"] and mine["REQUEST_PATH_MAX"] == replays["MAX_PATH"]
+
+
+# --- parse.swap_v1 ------------------------------------------------------------------------------
+# The parser keeps the swap tool's line as it is, after checking every value and that the values agree, so no header,
+# body or secret a target sent can ride in a record. Each test below failed before: knight.parse had no swap_v1.
+
+EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+
+def swap_read_row(status=200, body_sha256="b" * 64, body_bytes=17, marker_seen=True) -> dict:
+    return {"status": status, "body_sha256": body_sha256, "body_bytes": body_bytes, "marker_seen": marker_seen}
+
+
+def swap_line(**change) -> dict:
+    """A whole swap line as the tool prints it: both sign-ins 200, three rounds, no error; `change` replaces keys."""
+    one = {"owner": swap_read_row(), "actor": swap_read_row(), "none": swap_read_row(401, "c" * 64, 30, False)}
+    line = {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one, one, one], "error": None,
+            "nonce": "d" * 64}
+    line.update(change)
+    return line
+
+
+def swap_bytes(line) -> bytes:
+    return (line if isinstance(line, str) else json.dumps(line, separators=(",", ":"))).encode() + b"\n"
+
+
+ONE_ROUND = {"owner": swap_read_row(), "actor": swap_read_row(), "none": swap_read_row(401, "c" * 64, 30, False)}
+
+
+@pytest.mark.parametrize("line", [
+    swap_line(),
+    swap_line(rounds=[{w: swap_read_row(marker_seen=None) for w in ("owner", "actor", "none")}] * 3),
+    swap_line(rounds=[{w: swap_read_row(200, EMPTY_SHA, 0) for w in ("owner", "actor", "none")}] * 3),
+    swap_line(rounds=[ONE_ROUND], error="timeout"),
+    swap_line(rounds=[], error="bad_reply"),
+    swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="bad_argument"),
+    swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="bad_frame"),
+    swap_line(owner_signin_status=401, actor_signin_status=None, rounds=None, error="no_session"),
+    swap_line(actor_signin_status=401, rounds=None, error="no_session"),
+    swap_line(owner_signin_status=302, actor_signin_status=None, rounds=None, error="redirect"),
+    swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="refused"),
+    swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="fault"),
+])
+def test_swap_v1_keeps_a_line_the_tool_prints_as_it_is(line):
+    assert parse.swap_v1(swap_bytes(line)) == [line]
+
+
+@pytest.mark.parametrize("line, key", [
+    (swap_line(rounds=[ONE_ROUND] * 2), "rounds"),  # no error, yet fewer than three rounds
+    (swap_line(rounds=[ONE_ROUND] * 4, error="timeout"), "rounds"),
+    (swap_line(rounds=None), "rounds"),
+    (swap_line(error="check_refused"), "error"),  # the swap sends no check
+    (swap_line(error="no such word"), "error"),
+    (swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="proxy_refused", nonce="d" * 64) | {"owner_signin_status": 200}, "error"),
+    (swap_line(rounds=None, error="bad_argument"), "error"),
+    (swap_line(owner_signin_status=401), "owner_signin_status"),
+    (swap_line(owner_signin_status=401, rounds=None, error="timeout"), "actor_signin_status"),
+    (swap_line(rounds=[{**ONE_ROUND, "none": swap_read_row(200, "c" * 64, 30, None)}] * 3), "marker_seen"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(200, "b" * 64, 0)}] * 3), "body_bytes"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(200, "B" * 64)}] * 3), "body_sha256"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(99)}] * 3), "status"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(None)}] * 3), "status"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row() | {"body": "lab-canary-0123456789abcdef"}}] * 3), "keys"),
+    (swap_line(rounds=[{"actor": ONE_ROUND["actor"], "owner": ONE_ROUND["owner"], "none": ONE_ROUND["none"]}] * 3), "keys"),
+    (swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(marker_seen="yes")}] * 3), "marker_seen"),
+    (swap_line(nonce="lab-canary-0123456789abcdef"), "nonce"),
+    (swap_line() | {"session": "lab-canary-0123456789abcdef"}, "keys"),
+    ({"actor_signin_status": 200, **{k: v for k, v in swap_line().items() if k != "actor_signin_status"}}, "keys"),
+])
+def test_swap_v1_refuses_a_line_whose_values_do_not_agree_and_names_no_value(line, key):
+    with pytest.raises(parse.ParseError) as refused:
+        parse.swap_v1(swap_bytes(line))
+    assert "lab-canary" not in str(refused.value) and "B" * 64 not in str(refused.value)
+
+
+def test_swap_v1_refuses_more_than_one_line_and_a_key_given_twice():
+    good = swap_bytes(swap_line())
+    for data in (good + good, good[:-1], good.replace(b"\n", b"\r\n"), b"\xef\xbb\xbf" + good,
+                 good[:-2] + b',"error":"lab-canary-0123456789abcdef"}\n'):
+        with pytest.raises(parse.ParseError) as refused:
+            parse.swap_v1(data)
+        assert "lab-canary" not in str(refused.value)
+    assert parse.RECORD_FIELD["swap_v1"] == "swaps" and parse.PARSERS["swap_v1"] is parse.swap_v1
+
+
+# Part 6 mutation pins: each fault below was refused before, but some by a later check that happened
+# to trip too (a line with its line feed cut is also bad JSON), so deleting the check meant for it changed nothing a test
+# saw. Each case is now held to the words of its own check.
+SWAP_GOOD = swap_bytes(swap_line())
+SWAP_KEYS_AS_LIST = json.dumps(list(swap_line())).encode() + b"\n"
+
+
+@pytest.mark.parametrize("data, words", [
+    (lambda: b"x" * (parse.MAX_INPUT + 1), "is larger than"),
+    (lambda: SWAP_GOOD[:-1], "does not end with a line feed"),
+    (lambda: b"\n", "is not one line"),
+    (lambda: b" " + SWAP_GOOD, "is not one line"),
+    (lambda: SWAP_GOOD + SWAP_GOOD, "is not one line"),
+    (lambda: SWAP_GOOD[:-2] + b',"error":null}\n', "an object holds a key twice"),
+    (lambda: SWAP_KEYS_AS_LIST, "is not an object"),
+    (lambda: swap_bytes(swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(200, None)}] * 3)), "body_sha256"),
+    (lambda: swap_bytes(swap_line(rounds=[{**ONE_ROUND, "owner": swap_read_row(200, "b" * 64, None)}] * 3)), "body_bytes"),
+    (lambda: swap_bytes(swap_line(actor_signin_status=401)), "rounds does not agree with actor_signin_status"),
+    (lambda: swap_bytes(swap_line(rounds=[ONE_ROUND], error="no_session")), "error does not agree with the sign-in statuses"),
+    (lambda: swap_bytes(swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="no_session")),
+     "error does not agree with the sign-in statuses"),
+    (lambda: swap_bytes(swap_line(actor_signin_status=None, rounds=None, error="redirect")),
+     "error does not agree with the sign-in statuses"),
+    (lambda: swap_bytes(swap_line(owner_signin_status=None, actor_signin_status=None, rounds=None, error="redirect")),
+     "error does not agree with the sign-in statuses"),
+], ids=["over the cap", "no line feed", "empty", "leading space", "two lines", "a key twice", "a list", "null hash",
+        "null byte count", "rounds after a failed actor", "a session word with rounds", "a session word with no status",
+        "a redirect after a 2xx", "a redirect with no status"])
+def test_swap_v1_refuses_each_fault_in_the_words_of_its_own_check(data, words):
+    with pytest.raises(parse.ParseError) as refused:
+        parse.swap_v1(data())
+    assert words in str(refused.value)

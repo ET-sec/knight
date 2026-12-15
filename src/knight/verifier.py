@@ -131,14 +131,14 @@ import hashlib
 import ipaddress
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from knight import (approval, audit, authorize, batch, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, notes,
                     parse, profile, records, run, scope, toolkey, tools)
 from knight import plan as plans
-from knight.verify import ai, web
+from knight.verify import access, ai, web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
 Key = tuple[str, int, str, str, str]
@@ -360,12 +360,116 @@ class Report:
     paused: str | None = None
     # The candidates only a callback confirms (callbacks): judged on one read of Knight's listener, never replayed.
     callbacks: list[dict[str, Any]] = field(default_factory=list)
+    # The two-account read's candidates (swaps): judged on each one's swap call's own record, never replayed.
+    swaps: list[dict[str, Any]] = field(default_factory=list)
 
 
 def refusal(engagement: str) -> str | None:
     """Why nothing may be replayed now, or None. The chain is read whole and verified (records.counted)."""
     _head, entries = records.counted(engagement)
     return decision.claimed_work(entries)
+
+
+# --- The retest flow -----------------------------------------------------------------------------------
+# knight verify --retest F-<id> replays one verified or fixed web finding after the client says it is fixed: the same
+# calls a verify makes, from its reproduce block's request, under the scope signed now, each judged by the gate, and one
+# retest entry (findings.RETESTS) by web.judge_retest. A call the gate refuses gives cannot_confirm with the gate's reason,
+# and the entry is still written. The kind of each result, and why a finding is not retested, in fixed words.
+RETEST_KINDS = {result: kind for kind, result in findings.RETESTS.items()}
+RETEST_ONE = "--retest takes one finding id per run"
+RETEST_ALONE = "--retest replays one web finding alone; it takes neither --finding, --ai nor --json"
+RETEST_HELP = ("replay this one verified or fixed web finding after the client says it is fixed, under the scope signed now, and "
+               "record one retest entry: reproduced, fixed (none of three replies met the criteria and the control send got a normal "
+               "answer) or cannot_confirm; one finding per run, and with --emit-calls and --approvals for a finding from exploit class work")
+RETEST_UNKNOWN = "finding {fid} is not a finding the audit chain vouches for in engagement {engagement}"
+RETEST_STATUS = "finding {fid} is {status}, and only a verified or fixed finding is retested"
+RETEST_LANE = "finding {fid} is of lane {lane}, and only web findings are retested"
+RETEST_CALLBACK = "finding {fid} was confirmed by a callback, and callback rows are not retested yet (decision R6)"
+# A two-account read's finding is judged on its swap call's own record, and a retest replays one request
+# with no account's session, so it is never retested: refused by name, not left to the replay table.
+RETEST_ACCESS = ("finding {fid} is a two-account read's finding, judged on its swap call's record, and a retest replays a "
+                 "request, so it is not retested")
+RETEST_NO_CONTROL = ("finding {fid}'s row takes no control send, so nothing would show the target answered normally and a "
+                     "retest could never show it fixed; it is not retested until its row in catalog/verification.yaml has a "
+                     "retest control (decision R2)")
+RETEST_NOT_REPLAYABLE = "finding {fid} cannot be replayed now: {why}"
+RETEST_REQUEST = "finding {fid}'s reproduce block names another request than its location, so the retest would not replay its proof"
+RETEST_MOVED = ("finding {fid} was moved or named by audit entry {seq} after the retest read it at audit entry {head}, so no "
+                "retest entry is written")
+
+
+@dataclass(frozen=True)
+class Retest:
+    """One retest run: the finding, the chain entry it was read at, and the two hashes its entry carries, the reproduce
+    block it replays (findings.reproduce_sha256) and the verified scope it runs under (decision.scope_sha256)."""
+
+    finding: str
+    head: int
+    reproduce_sha256: str
+    scope_sha256: str
+
+
+def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[str, Any], *,
+                public_key: Path | None = None) -> tuple[list[Group], Retest]:
+    """The one group a retest of one finding replays, and the retest it is, or VerifierError before any call: two ids,
+    a finding the chain does not vouch for, one that is not verified or fixed, not of the web lane, confirmed by a
+    callback (R6), not replayable now, whose row takes no control send (R2), or whose reproduce block names another
+    request than its location. `public_key` is plan's: a finding rejection moves the finding only when it verifies
+    with that pair (findings.collect_complete)."""
+    if len(finding_ids) != 1:
+        raise VerifierError(RETEST_ONE)
+    (fid,) = finding_ids
+    head, _entries = records.counted(engagement)
+    at = head["seq"] if head is not None else -1
+    found = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key)} if head is not None else {}
+    f = found.get(fid)
+    if f is None:
+        raise VerifierError(RETEST_UNKNOWN.format(fid=fid, engagement=engagement))
+    if f["status"] not in findings.RETESTED:
+        raise VerifierError(RETEST_STATUS.format(fid=fid, status=f["status"]))
+    if f.get("lane") != JUDGED:
+        raise VerifierError(RETEST_LANE.format(fid=fid, lane=findings.lane_text(f.get("lane"))))
+    if "callback" in (f.get("reproduce") or {}) or _by_callback(f):
+        raise VerifierError(RETEST_CALLBACK.format(fid=fid))
+    if findings.is_access(f):
+        raise VerifierError(RETEST_ACCESS.format(fid=fid))
+    why = web.replayable(f)
+    if why is not None:
+        raise VerifierError(RETEST_NOT_REPLAYABLE.format(fid=fid, why=why))
+    control = web.control_for(f)
+    if control is None:
+        raise VerifierError(RETEST_NO_CONTROL.format(fid=fid))
+    loc = f["location"]
+    if not _located(loc):
+        raise VerifierError(NO_LOCATION.format(fid=fid, lane=f["lane"]))
+    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+    want = {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"],
+            "request_sha256": findings.request_bytes(loc["method"], loc["path"], header)[1]}
+    if (f.get("reproduce") or {}).get("request") != want:
+        raise VerifierError(RETEST_REQUEST.format(fid=fid))
+    by = f.get("found_by") or {}
+    group = Group((loc["scheme"], loc["port"], loc["method"], loc["path"], loc["host"]), [f], (by.get("tool"), by.get("profile")), control=control)
+    return [group], Retest(fid, at, findings.reproduce_sha256(f), decision.scope_sha256(verified_scope))
+
+
+def _retest_judge(f: dict[str, Any], bodies: list[dict[str, Any]]) -> web.Verdict:
+    return web.judge_retest_replays(f, [body.get("responses") or [] for body in bodies])
+
+
+def _retest_inconclusive(f: dict[str, Any], why: str) -> web.Verdict:
+    return web.Verdict("cannot_confirm", web.judge(f, []).criteria, [], why)
+
+
+def _unmoved(retest: Retest, entries: list[dict[str, Any]]) -> str | None:
+    """Why a retest entry may not be appended: an entry after the retest read the finding that moved it or names it as
+    a verdict, a retest or a rejection does (as reject checks); None when
+    none did."""
+    kinds = {*MOVES, *findings.VERDICTS, *findings.RETESTS, findings.REJECTED}
+    for e in entries:
+        d = e.get("data")
+        if e.get("seq", -1) > retest.head and e.get("kind") in kinds and isinstance(d, dict) and d.get("finding") == retest.finding:
+            return RETEST_MOVED.format(fid=retest.finding, seq=e["seq"], head=retest.head)
+    return None
 
 
 def plan(engagement: str, only: list[str] | None = None, *,
@@ -388,8 +492,9 @@ def plan(engagement: str, only: list[str] | None = None, *,
     groups: dict[tuple[str, Key, tuple[str, str], str | None], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
-        if _by_callback(f):
-            # A blind finding only a callback confirms gets no replay call: verify judges it on a read of the listener.
+        if _by_callback(f) or _by_swap(f):
+            # A blind finding only a callback confirms gets no replay call: verify judges it on a read of the listener. Nor
+            # does an access finding: verify judges it on its swap call's own record (_judge_swaps).
             continue
         hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
         if hook is None:
@@ -543,13 +648,15 @@ def _keyed(groups: list[Group], skipped: list[tuple[dict[str, Any], str]], verif
 
 
 def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], public_key: Path, folder: Path,
-               only: list[str] | None = None) -> list[Path]:
+               only: list[str] | None = None, retest: list[str] | None = None) -> list[Path]:
     """Write the replay calls of each signed-only group (Group.signed_only) to `folder`, one file per call named by the
     group's lowest finding id and the ordinal, for `knight approve --call`; the files written. Each holds the argument hash the
     harness takes for it, from a dry run that sends nothing and records nothing, and `knight verify --approvals` reads
     each signed file back under the same name. A group whose calls cannot be built, its source record unread since the
     plan, is skipped in UNBUILT's words, printed, and no call of it is written (S5-3)."""
-    groups, _skipped = plan(engagement, only, public_key=public_key)
+    # With `retest`, the one group a retest of that finding replays (plan_retest).
+    groups = (plan_retest(engagement, retest, verified_scope, public_key=public_key)[0] if retest is not None
+              else plan(engagement, only, public_key=public_key)[0])
     _judged(groups)
     files = []
     unverifiable: list[Group] = []
@@ -567,7 +674,8 @@ def emit_calls(engagement: str, run_id: str, verified_scope: dict[str, Any], pub
         if built is None:
             continue
         for name, call in zip(g.names(), built, strict=True):
-            dry = run.execute(dict(call), verified_scope, public_key, dry_run=True)
+            dry = run.execute(dict(call), verified_scope, public_key, dry_run=True,
+                              statuses=findings.REPLAYED if retest is not None else findings.CANDIDATE)
             if dry.status != "dry_run":
                 raise VerifierError(f"replay call {g.names().index(name) + 1} of finding {g.findings[0]['id']} does not build: {'; '.join(dry.reasons)}")
             files.append((folder / name, call | {"args_sha256": dry.call["args_sha256"]}))
@@ -626,8 +734,11 @@ def verify(
     dry_run: bool = False,
     approvals: Path | None = None,
     allow_rootful: bool = False,
+    retest: list[str] | None = None,
 ) -> Report:
     """Replay the engagement's replayable candidates and append a verdict for each finding; with `dry_run`, only plan.
+    With `retest`, one finding id, replay that verified or fixed finding alone and append one retest entry for it
+    (plan_retest), under a check that no entry since the retest read it moved or named it (_unmoved).
     `approvals` is the folder of signed approvals for the calls of signed-only groups (`emit_calls`); a group whose
     replay presents a token from a slot that would not open one now is skipped before any call (`_keyed`). `allow_rootful`
     is the operator's override that lets a replay of exploit class work run on a rootful runtime (run.rootless_refusal),
@@ -642,7 +753,12 @@ def verify(
     why = refusal(engagement)
     if why is not None:
         raise VerifierError(why)
-    groups, skipped = plan(engagement, only, public_key=public_key)
+    retesting: Retest | None = None
+    if retest is not None:
+        groups, retesting = plan_retest(engagement, retest, verified_scope, public_key=public_key)
+        skipped: list[tuple[dict[str, Any], str]] = []
+    else:
+        groups, skipped = plan(engagement, only, public_key=public_key)
     _judged(groups)
     groups = _signed(groups, skipped, approvals)
     groups = _keyed(groups, skipped, verified_scope, engagement, run_id)
@@ -657,21 +773,25 @@ def verify(
             continue
         built.append(g)
     groups = built
-    report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key))
+    report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key) if retesting is None else [],
+                    swaps=swaps(engagement, only, public_key=public_key) if retesting is None else [])
     if dry_run:
         report.skipped += [(f, Why(CALLBACK_DRY, SKIP_CALLBACK_ONLY)) for f in report.callbacks]
         return report
     if not groups:
         # No request to replay; the candidates only a callback confirms are still judged, on one read of the listener.
         report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
+        report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key)
         return report
     # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
     reader = records.open(engagement).unlock()
 
     def execute(calls: list[dict[str, Any]]) -> list[Any]:
+        # A retest's own calls replay its verified or fixed finding; every other run's calls take a candidate alone.
         results = dispatch.execute_many(calls, verified_scope, public_key, workers=workers, per_target=min(dispatch.DEFAULT_PER_TARGET, workers),
                                         allow_rootful=allow_rootful, recheck=recheck, prover=prover, reader=reader,
-                                        settle_by=dispatch.settle_deadline(verified_scope))
+                                        settle_by=dispatch.settle_deadline(verified_scope),
+                                        statuses=findings.REPLAYED if retesting is not None else findings.CANDIDATE)
         report.paused = report.paused or results.paused
         return list(results)
 
@@ -701,9 +821,12 @@ def verify(
                             for group in groups for f in group.findings]
     else:
         for group, three in zip(groups, made, strict=True):
-            report.outcomes += _judge_group(engagement, group, three, by_record, bodies, public_key)
+            # A retest is passed by name, and only to a retest run: a verify keeps the six arguments it always gave.
+            report.outcomes += (_judge_group(engagement, group, three, by_record, bodies, public_key, retest=retesting) if retesting is not None
+                                else _judge_group(engagement, group, three, by_record, bodies, public_key))
     # After the replays, so a halt or a pause they met is already in the chain: a halted engagement reads no listener.
     report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
+    report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key)
     return report
 
 
@@ -991,6 +1114,127 @@ def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict
     return Outcome(fid, verdict.result, verdict.reason, written)
 
 
+def _by_swap(f: dict[str, Any]) -> bool:
+    """Whether this candidate is the two-account read's: a web finding knight verify judges on its swap
+    call's own record, never on a replay."""
+    return f.get("lane") == JUDGED and findings.is_access(f)
+
+
+def swaps(engagement: str, only: list[str] | None = None, *, public_key: Path | None = None) -> list[dict[str, Any]]:
+    """The access candidates, ordered by id; with `only`, the ones named. plan leaves them out of its groups and its
+    skips, since no call replays them, and has already refused a name in `only` that is no candidate. `public_key` is
+    plan's, as callbacks takes it."""
+    found = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate" and _by_swap(f)]
+    if only:
+        found = [f for f in found if f["id"] in set(only)]
+    return sorted(found, key=lambda f: str(f["id"]))
+
+
+def _judge_swaps(engagement: str, run_id: str, found: list[dict[str, Any]], public_key: Path | None = None) -> list[Outcome]:
+    """One verdict entry for each access candidate, judged on the swap record of the newest swap call that reported
+    it.
+
+    Nothing is sent to the target and no call is made: verify/access.judge reads the vouched record alone. The call
+    must be one findings.swap_source_problem accepts, a done swap call of the finding's own engagement and target that
+    read the same object as the same two accounts, whose record holds a finished read; a record whose parse failed
+    holds none, so it gives no verdict. A halted engagement writes no verdict.
+    """
+    if not found:
+        return []
+    if audit.halted(engagement):
+        return [Outcome(f["id"], "unrecorded", f"engagement {engagement!r} is halted, so no verdict is written") for f in found]
+    head, entries = records.counted(engagement)
+    at = head["seq"] if head is not None else -1
+    try:
+        listed = {f["id"]: f for f in findings.collect_complete(engagement, upto=at, public_key=public_key)} if head is not None else {}
+    except findings.FindingError as exc:
+        return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
+    reader = records.open(engagement).unlock()
+    by_seq = {e["seq"]: e for e in entries}
+    out = []
+    for f in found:
+        f = listed.get(f["id"], f)
+        source = max(s["chain_seq"] for s in f["sources"])
+        call = by_seq.get(source)
+        try:
+            body = reader.read_record(call["data"]) if call is not None and isinstance(call.get("data"), dict) else None
+        except records.RecordError as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"the record of the swap call that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"))
+            continue
+        wrong = "it is not in the audit chain" if call is None else findings.swap_source_problem(f, call, body)
+        if wrong is not None:
+            out.append(Outcome(f["id"], "unrecorded", f"source entry {source} of finding {f['id']} is no swap record it may be judged on ({wrong}), "
+                                                      "so no verdict is written"))
+            continue
+        if call is None or not isinstance(body, dict):
+            continue
+        try:
+            # A marker the read's own request carries counts for nothing (findings.swap_marker_echoed).
+            result, reason = access.judge(body["swaps"][0], echoed=findings.swap_marker_echoed(body["call"]))
+        except access.JudgeError as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"the swap record of finding {f['id']} is one the judge refuses, so no verdict is written: {exc}"))
+            continue
+        evidence = reader.evidence_digest(body, call["data"]["record"])
+        out.append(_append_swap(engagement, f, call, evidence, result, reason, run_id, listed, at))
+    return out
+
+
+def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str, reason: str, run_id: str,
+                 listed: dict[str, dict[str, Any]], at: int) -> Outcome:
+    """Append one verdict entry on an access finding, under a check that no verdict moved the finding first, that the
+    swap call it cites is in the chain, that no call that could report the finding again landed after entry `at`, and
+    that the finding as the verdict would move it still fits its schema.
+
+    The entry holds a `swap` block in place of a replay's fields, naming the swap call's entry, and that call's
+    evidence. An inconclusive verdict moves nothing."""
+    fid, source = f["id"], call["seq"]
+    if fid not in listed:
+        return Outcome(fid, "unrecorded", f"finding {fid} is not one findings.collect lists at audit entry {at}, so no verdict is written")
+    data = {
+        "finding": fid,
+        "replay_entry": None,
+        "run_id": run_id,
+        "record": None,
+        "record_sha256": None,
+        "evidence_sha256": evidence,
+        "swap": {"source_entry": source},
+        "result": result,
+        "reason": reason,
+        "by": dict(findings.VERIFIER),
+        **(_severity(listed[fid]) if KINDS[result] == VERIFIES else {}),
+    }
+    row = findings.lane_row(f.get("lane"), f"finding {fid}")
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
+        if moved:
+            last = moved[-1]
+            reopened = last.get("kind") == "finding_dropped" and any(s["chain_seq"] > last["seq"] for s in f["sources"])
+            if not reopened:
+                return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
+        if not any(e.get("seq") == source and e.get("kind") == "call" and e.get("hash") == call.get("hash") for e in entries):
+            return f"source entry {source} for finding {fid} is not that call in the audit chain, so no verdict is written"
+        later = row.reported_after(f, at, entries, None)
+        if later is not None:
+            return (f"finding {fid} may have been reported again by audit entry {later}, after its sources were read at entry {at}, so no verdict "
+                    "is written; it stays a candidate for the next knight verify")
+        to = [t[2] for t in findings.TRANSITIONS if t[:2] == (f["status"], KINDS[result])]
+        if not to:
+            return None
+        seq = entries[-1]["seq"] + 1 if entries else 0
+        reproduce, verification = findings.swap_blocks(source, call["data"]["run_id"], evidence, result, reason, audit._now(), seq)
+        wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
+        if wrong:
+            return f"finding {fid} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+        return None
+
+    try:
+        written = audit.append(engagement, KINDS[result], data, check=check)
+    except audit.AuditError as exc:
+        return Outcome(fid, "unrecorded", str(exc))
+    return Outcome(fid, result, reason, written)
+
+
 def _calls(engagement: str, run_id: str) -> dict[str, dict[str, Any]]:
     """Every `call` entry of the run, by the name of its run record, from a verified read of the chain (records.counted)."""
     _head, entries = records.counted(engagement)
@@ -1026,14 +1270,17 @@ def _held(engagement: str, run_id: str, public_key: Path, firsts: list[Any], pau
 
 
 def _judge_group(engagement: str, group: Group, results: list[Any], by_record: dict[str, dict[str, Any]],
-                 bodies: dict[str, dict[str, Any]], public_key: Path | None = None) -> list[Outcome]:
-    """One verdict entry for each finding of the group, judged by its row's judge on the records of its calls together.
+                 bodies: dict[str, dict[str, Any]], public_key: Path | None = None, retest: Retest | None = None) -> list[Outcome]:
+    """One verdict entry for each finding of the group, judged by its row's judge on the records of its calls together;
+    with `retest`, one retest entry, judged by web.judge_retest, a call that did not finish giving cannot_confirm.
 
     `results` holds the group's calls by ordinal: None for a call not made since the first did not finish, and a
     NotMade for one the second pass did not make."""
     of = len(results)
     row = findings.lane_row(group.findings[0].get("lane"), f"finding {group.findings[0]['id']}")
     part = _shape(row, group.findings[0])
+    if retest is not None:
+        part = replace(part, judge=_retest_judge, inconclusive=_retest_inconclusive)
     entries: list[dict[str, Any] | None] = []
     for n, result in enumerate(results, 1):
         entry: dict[str, Any] | None = None
@@ -1065,7 +1312,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
                 out.append(Outcome(f["id"], "unrecorded", why))
                 continue
             # A rug pull reproduced cites the first fresh run that shows it, every other verdict the last (R5C2).
-            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed))
+            out.append(_append(engagement, f, reached[cite], verdict, {}, reached, listed=listed, retest=retest))
         return out
     # A call that did not finish leaves nothing to judge, so the finding stays a candidate whatever the cause; the
     # first such call names why, and records from fewer than all of a group's finished calls are never judged.
@@ -1079,7 +1326,7 @@ def _judge_group(engagement: str, group: Group, results: list[Any], by_record: d
         failure_class = _failure_class(cdata, result)
         if failure_class is not None:
             extra["failure_class"] = failure_class
-        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed))
+        out.append(_append(engagement, f, entry, verdict, extra, reached, listed=listed, retest=retest))
     return out
 
 
@@ -1135,7 +1382,8 @@ EXTRA_KEYS = ("failure", "failure_class")
 
 
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: Any, extra: dict[str, Any],
-            replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None) -> Outcome:
+            replays: list[dict[str, Any]] | None = None, *, listed: dict[str, dict[str, Any]] | None = None,
+            retest: Retest | None = None) -> Outcome:
     """Append one verdict entry for a finding findings.collect lists at the head, under a check that no verdict moved
     the finding first, that each entry it cites is in the chain and is one of this finding's calls (for web, a replay
     of its request), that no later call reported the finding again after the first of its finished calls, and that
@@ -1144,8 +1392,11 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
     `call` is the entry `replay_entry` names. `replays` lists every call entry of the group that reached the chain, in
     chain order, and the verdict cites them as `replay_entries`; without it the verdict cites `call` alone, in the shape a
     verdict on one call of three sends has. `listed` is collect's listing at the head, by id, read here when not given.
-    Of `extra` the entry takes only the keys EXTRA_KEYS names."""
+    Of `extra` the entry takes only the keys EXTRA_KEYS names. With `retest` the entry is that retest's kind
+    (RETEST_KINDS) with its two hashes, and it is appended only when no entry since the retest read the finding moved or
+    named it (_unmoved), in place of the check that no verdict moved it first."""
     fid = f["id"]
+    kind = RETEST_KINDS[verdict.result] if retest is not None else KINDS[verdict.result]
     row = findings.lane_row(f.get("lane"), f"finding {fid}")
     part = _shape(row, f)
     cdata: dict[str, Any] = call["data"] if call is not None else {}
@@ -1184,7 +1435,8 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         # nothing a caller passes stands in place of the finding, its verdict, its calls or the verifier the entry
         # names, where the goal check reads.
         **{k: extra[k] for k in EXTRA_KEYS if k in extra},
-        **(_severity(listed[fid]) if KINDS[verdict.result] == VERIFIES else {}),
+        **(_severity(listed[fid]) if kind == VERIFIES else {}),
+        **({"reproduce_sha256": retest.reproduce_sha256, "scope_sha256": retest.scope_sha256} if retest is not None else {}),
     }
     by = f.get("found_by") or {}
     # A web active-scan finding's replays carry replay.active, not replay.request, and an mcp fuzz finding's call is
@@ -1209,6 +1461,12 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
 
     def check(entries: list[dict[str, Any]]) -> str | None:
         moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
+        if retest is not None:
+            # A retest moves a finding a verify already moved; what it must not meet is a move or a naming since it read it.
+            moved = []
+            unmoved = _unmoved(retest, entries)
+            if unmoved is not None:
+                return unmoved
         if moved:
             # A drop that a later scan reported again is a candidate once more (findings._verdicts), so a fresh verdict
             # may move it; any other move stands, and only one verdict is ever written for it. The later scan is a
@@ -1235,28 +1493,32 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         # holds the key already reads under this lock, since unwrapping the root would read the chain the lock holds.
         later = row.reported_after(f, first, [e for e in entries if not ours(e)], held_reader.read_record if held_reader.unlocked else None) \
             if cdata.get("status") == "done" else None
+        if later is not None and kind in findings.RETESTS:
+            # A retest reads a verified or fixed finding, which keeps its status: no retest entry moves it.
+            return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {first}, so no retest entry is "
+                    f"written on that replay; it stays {f['status']} until the next knight verify --retest")
         if later is not None:
             return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {first}, so no verdict is written "
                     "on that replay; it stays a candidate for the next knight verify")
         held = None if replays is None else [{"chain_seq": e["seq"], "run_id": e["data"].get("run_id"), "evidence_sha256": e["data"].get("evidence_sha256"),
                                                "sends": CALL_SENDS} for e in replays]
-        return _moved_problem(f, data, ref, entries, held)
+        return _moved_problem(f, data, ref, entries, held, kind)
 
     try:
-        written = audit.append(engagement, KINDS[verdict.result], data, check=check)
+        written = audit.append(engagement, kind, data, check=check)
     except audit.AuditError as exc:
         return Outcome(fid, "unrecorded", str(exc))
     return Outcome(fid, verdict.result, verdict.reason, written)
 
 
 def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: list[dict[str, Any]],
-                   replays: list[dict[str, Any]] | None = None) -> str | None:
+                   replays: list[dict[str, Any]] | None = None, kind: str | None = None) -> str | None:
     """Why the finding, as a verdict that moves it would leave it, breaks the schema; None when it fits or nothing moves.
 
     findings.collect fills the same blocks when it reads the verdict, and stops the listing on a finding that breaks
     the schema, so a verdict that fails here would leave the engagement's findings unreadable for good.
     """
-    kind = KINDS[data["result"]]
+    kind = kind or KINDS[data["result"]]
     to = [row[2] for row in findings.TRANSITIONS if row[:2] == (f["status"], kind)]
     if not to:
         return None
@@ -1264,6 +1526,9 @@ def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: l
     row = findings.lane_row(f.get("lane"), f"finding {f['id']}")
     part = _shape(row, f)
     reproduce, verification = part.blocks(row, f, data, ref, audit._now(), seq, replays)
+    if kind in findings.RETESTS:
+        # A retest keeps the reproduce block it replayed, as the reader does (findings._verdicts).
+        reproduce = f["reproduce"]
     wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
     if wrong:
         return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"

@@ -86,15 +86,16 @@ def test_the_checker_names_a_profile_with_a_duplicate(tree):
 def test_the_shipped_profiles_pass():
     mod = load()
     assert errors_of(mod) == []
-    # Thirty-three profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
+    # Thirty-six profiles, each held to the rule: none is skipped for a shape the checker does not read. The ai and
     # mcp lanes' sixteen (garak's fixed-probes and harmful-content, Snyk Agent Scan, mcp-fuzz's authorization,
     # definitions, protocol, audience and origin, mcp-call's call and call_token, canary-plant's plant and remove, and
     # PyRIT's red_teaming, crescendo, pair and suggest) name ATLAS ids under atlas, which the checker reads as well.
     # The agent probe's is a scout profile with ATT&CK ids; zap.active and replay.active
-    # are the web lane's exploit profiles, replay.send the replay that changes state, and
-    # zap.api ZAP's API scan. The proposed sign-in profile names replay's ATT&CK id, and the
-    # proposed confirm bearer attempt names T1550.001.
-    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 33
+    # are the web lane's exploit profiles, replay.send the replay that changes state, replay.race its burst, and
+    # zap.api ZAP's API scan. The proposed sign-in profile and its swap name
+    # replay's ATT&CK id, and the proposed confirm bearer attempt names T1550.001, and the proposed static API map
+    # profile the crawl's.
+    assert len(mod.under(mod.ROOT / "profiles", "*/*.yaml")) == 36
 
 
 def test_the_checker_and_the_loader_hold_one_pattern_and_one_cap():

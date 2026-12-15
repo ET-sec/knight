@@ -377,11 +377,13 @@ catalog:
         request: verify
         active: verify
         send: exploit
+        race: exploit
       profile_never_auto:
         send: [data_change]
-      single_port: [request, active, send]
+        race: [data_change]
+      single_port: [request, active, send, race]
       last_reviewed: 2026-10-29
-      notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net
+      notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net. The race profile resends that same request as a burst of 2 to 10 copies released together over plain http, at most the scope's requests a second, under the same signed approval rule, so a single-use action that takes more than one shows a race
     signin:
       lanes: [web]
       class: verify
@@ -392,11 +394,26 @@ catalog:
       upstream: https://github.com/ET-sec/knight
       profiles:
         account: verify
-      single_port: [account]
+        swap: verify
+      single_port: [account, swap]
       profile_never_auto:
         account: [credential_use]
+        swap: [credential_use]
       last_reviewed: 2026-12-01
       notes: Knight's own sign-in step, built from signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account of the practice lab that the signed scope lists, takes that account's sealed password once on its standard input and records only digests
+    api-map:
+      lanes: [web]
+      class: recon
+      status: proposed
+      origin: in_house
+      code: api-map/
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      profiles:
+        static: recon
+      single_port: [static]
+      last_reviewed: 2026-12-07
+      notes: Knight's own static API mapper, built from api-map/ (standard library only), which lists the endpoint paths an application's own scripts name, with no account. Its static profile sends GET alone, with no cookie and no Authorization header, to the one address and port the gate approved, for script paths the harness lists and no one else can, the same-origin script paths of crawl records the audit chain vouches for, at most 64 of them, and reads each script with a tokenizer that never runs it. Each path it finds becomes a typed candidate (api_map_v1), a record and never an action, and sending a mapped request is not built
     schemathesis:
       lanes: [web]
       class: scan

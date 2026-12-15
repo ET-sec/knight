@@ -67,10 +67,15 @@ FIELDS: dict[str, dict[str, int]] = {
     # parse._said_url reads them at.
     "sqlmap_json_v1": {"url": parse.MAX_URL, "payload": parse.MAX_FIELD},
     "ffuf_json_v1": {"url": parse.MAX_URL, "redirect_location": parse.MAX_URL},
+    # The static API mapper's candidates: the script's path, which a crawl took from a page's script tag and which can
+    # carry a session value (`;jsessionid=`, `?token=`), and the endpoint's template, which a script can hard-code a
+    # token in. Both get the kind alone, at the parser's cap.
+    "api_map_v1": {"path_template": parse.MAX_FIELD, "source.path": parse.MAX_FIELD},
 }
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
-# values, and a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs.
-KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]"})
+# values, a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs, and
+# the API mapper's script path and endpoint template, which name places on the origin.
+KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]", "path_template", "source.path"})
 # The kind a KIND_ONLY field names for a value no detector finds in that field's own text.
 OTHER_KIND = "secret"
 # What a KIND_ONLY field must still be once scrubbed, as its reader checks it: a path stays one absolute path (the finding
@@ -78,6 +83,10 @@ OTHER_KIND = "secret"
 VALID: dict[str, Callable[[str], bool]] = {
     "path": lambda text: parse.PATH.fullmatch(text) is not None,
     **{link: (lambda text: parse._local(text) == text) for link in ("location", "forms[].action", "scripts[]")},
+    # The API mapper's script path stays one absolute path, and its endpoint template stays a template of the origin
+    # with each written placeholder standing where a variable segment `{}` may.
+    "source.path": lambda text: parse.PATH.fullmatch(text) is not None,
+    "path_template": lambda text: parse.API_TEMPLATE.fullmatch(WRITTEN.sub("{}", text)) is not None,
 }
 
 
@@ -140,13 +149,15 @@ MIN_LENGTH = 8
 HANDLE_TEXT = re.compile(r"loot:|L-[0-9a-f]{12}")
 # The flag a parser sets on a row whose field it cut, set too when the scrub cuts that field: the ZAP parser's path,
 # sqlmap's payload, and the URLs of sqlmap and ffuf, which their parsers refuse past MAX_URL and so give as False, but
-# which a handle longer than the value it stands for can push past the cap. A crawl page has no such flag for its path
+# which a handle longer than the value it stands for can push past the cap, and the static API mapper's template,
+# which its parser never cuts and gives as False. A crawl page has no such flag for its path
 # (its `truncated` is about the body), and graph._page refuses one over the cap.
 CUT_FLAG = {
     "path": "path_truncated",
     "payload": "payload_truncated",
     "url": "url_truncated",
     "redirect_location": "redirect_location_truncated",
+    "path_template": "template_truncated",
 }
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
@@ -430,13 +441,27 @@ def _texts(row: dict[str, Any], field: str) -> Iterator[tuple[Any, Any, str]]:
 
 
 def _cap(limit: int, text: str) -> str:
+    """`text` cut to `limit` characters, never inside a written placeholder, a variable pair `{}` or a percent escape.
+
+    The cut is shared by every scrubbed field, so a field that is not a template (a ZAP path, a parameter, a link) cut at
+    its cap can be up to two characters shorter than a plain cut would leave it: a `{` or a `%` in its last two
+    characters is cut too. So a record scrubbed again at each read (one stored before the scrub existed)
+    whose text is that long with one of them exactly at the cut can give another finding id than an older Knight gave."""
     if len(text) <= limit:
         return text
     # A placeholder cut anywhere, even after its first brace, would read as text; the cut moves back to its start.
+    cut = limit
     for m in WRITTEN.finditer(text):
         if m.start() < limit < m.end():
-            return text[: m.start()]
-    return text[:limit]
+            cut = m.start()
+            break
+    head = text[:cut]
+    # A variable pair `{}` or a percent escape the cut splits leaves a template no reader takes (graph.py holds one to
+    # VALID and refuses the whole chain for it), so the cut moves back over the split pair or escape too.
+    if head.endswith("{"):
+        return head[:-1]
+    sign = head.find("%", len(head) - 2)
+    return head if sign < 0 else head[:sign]
 
 
 SCAN_STEPS = 0
@@ -628,6 +653,22 @@ def _emit_union(text: str, best: Mapping[int, int], repl: Callable[[str], str], 
     return "".join(parts)
 
 
+def _template_whole(text: str, best: Mapping[int, int], first: int, kept: str, repl: Callable[[str], str]) -> str:
+    """An endpoint template `text` the scrub broke, written whole again: `kept` is the fallback's result from the
+    occurrences in `best`, and `first` the length of the longest value another field showed that begins at the first
+    character (0 for none).
+
+    A value another field showed, replaced inside a percent escape or a variable pair (`/api/%{loot:secret}/x`,
+    `/api/{loot:secret}}/x`), leaves no template, and the graph refuses the whole chain for one. Each segment that holds a
+    placeholder is written as its placeholders alone. The fallback leaves a value another field showed bare
+    where it begins at the first character, so that value is replaced here too, keeping the slash, and
+    nothing the batch result hid is left bare. Every `/` left is the template's own (a placeholder holds
+    none) and the leading one is kept, so a segment with no placeholder is one of the template's own and a segment of
+    placeholders alone is `{}`."""
+    hid = _emit_union(text, {**best, 0: max(first, best.get(0, 0))}, repl, frozenset({0})) if first else kept
+    return "/".join("".join(WRITTEN.findall(part)) or part for part in hid.split("/"))
+
+
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
     """The parsed records with every secret in `fields` (field name to its parser's cap, as FIELDS lists them) moved to the loot store, and how many distinct secrets moved.
 
@@ -683,21 +724,28 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         # local link.)
         own_best = _Scanner(set(own)).scan(text) if own else {}
         best = dict(own_best)
-        for start, length in secrets_found.scan(text).items():
+        found_at = secrets_found.scan(text)
+        for start, length in found_at.items():
             if start >= 1 and length > best.get(start, 0):
                 best[start] = length
         keep = frozenset({0}) if 0 in own_best else frozenset()
         kept = _emit_union(text, best, here, keep)
         if valid(kept):
             return kept
+        if field == "path_template":
+            # A value replaced inside an escape or a pair broke the template: write it whole.
+            whole = _template_whole(text, best, found_at.get(0, 0), kept, here)
+            if valid(whole):
+                return whole
         # Secrecy wins: if the field cannot be both scrubbed and valid, return the fully scrubbed batch
         # result even though it is invalid, never a version that keeps a detected value bare. The invariant is secrecy,
-        # not the record staying valid: no detected value is ever left bare to keep a path parsable. No producer reaches
-        # here: every path that gets this far is parse.PATH-valid (`_zap_location` quotes and collapses a leading `//`,
-        # and the crawl parser checks parse.PATH), and for a parse.PATH-valid input `kept` is always parse.PATH-valid, so
-        # `valid(kept)` holds and this line is dead for real data. Only a hand-built record (bypassing the parser) reaches
-        # it, and it is returned fully scrubbed and malformed, never secret-bearing. (A downstream refusal is not relied
-        # on: the finding schema's path pattern is looser than parse.PATH and would accept a `//`-led path.)
+        # not the record staying valid: no detected value is ever left bare to keep a path parsable. No parsed path
+        # reaches here: every path that gets this far is parse.PATH-valid (`_zap_location` quotes and collapses a leading
+        # `//`, and the crawl parser checks parse.PATH), and for a parse.PATH-valid input `kept` is always
+        # parse.PATH-valid, so `valid(kept)` holds; a parsed template is written whole above. Only a hand-built record
+        # (bypassing the parser) reaches it, and it is returned fully scrubbed and malformed, never secret-bearing. (A
+        # downstream refusal is not relied on: the finding schema's path pattern is looser than parse.PATH and would
+        # accept a `//`-led path.)
         return out
 
     def every_handle(field: str, text: str) -> str:

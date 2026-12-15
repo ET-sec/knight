@@ -20,7 +20,7 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
 
     fields = {name: parsers.REGISTRY[name].record_field for name in _named("tool") + _named("sensor")}
     assert fields == {
-        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses", "replay_burst_v1": "responses",
         "garak_report_v1": "probes",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
@@ -37,6 +37,8 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
         "confirm_v1": "confirm_results",
+        "api_map_v1": "api_endpoints",
+        "swap_v1": "swaps",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -230,6 +232,16 @@ OUTPUTS = {
         }),
     ],
     "zap_json_v1": [(FIXTURES / "zap" / f).read_bytes() for f in ("juice-shop-baseline.json", "hostile-other-port.json", "session-values.json")],
+    # A race call's five copies, two answered 200 and three 409; and a burst that was not released, whose
+    # copies carry no request hash and no status, so each is seen both None and set. As in replay_v1's error line, the
+    # second copy's start is empty, which the parser reads as None.
+    "replay_burst_v1": [(FIXTURES / "replay_burst" / "race.jsonl").read_bytes(), b"".join(
+        json.dumps({
+            "send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False,
+            "error": "the burst was not released, so no copy went out whole: ConnectionRefusedError: refused",
+            "started": started,
+        }).encode() + b"\n" for n, started in ((1, "2026-12-07T09:00:00.000000Z"), (2, ""))
+    )],
     "replay_v1": [p.read_bytes() for p in sorted((FIXTURES / "replay").glob("*.jsonl")) if p.name != "hostile.jsonl"] + [
         json.dumps({
             "send": 1, "request_sha256": None, "status": None, "headers": [["Server", "nginx"], ["X-Other", "y"]], "body_b64": "",
@@ -313,6 +325,29 @@ OUTPUTS = {
     # The recorded-style confirm lines (tests/fixtures/confirm/, one per result word): only other sets http_status,
     # and only no_answer leaves the body keys None.
     "confirm_v1": [p.read_bytes() for p in sorted((FIXTURES / "confirm").glob("*.json"))],
+    # Built by hand as api-map/map.py prints them: one script with an endpoint whose method sits
+    # in its call and one whose method does not, so the one nullable key is seen both set and empty.
+    "api_map_v1": [b"".join(json.dumps(line).encode() + b"\n" for line in (
+        {"kind": "script", "path": "/static/app.js", "status": 200, "content_type": "text/javascript", "sha256": "e" * 64,
+         "size": 40, "truncated": False},
+        {"kind": "endpoint", "script": "/static/app.js", "script_sha256": "e" * 64, "path": "/api/me", "method": "GET",
+         "offset": 6},
+        {"kind": "endpoint", "script": "/static/app.js", "script_sha256": "e" * 64, "path": "/api/orders/{}",
+         "method": None, "offset": 22},
+        {"kind": "summary", "scripts": 1, "answered": 1, "endpoints": 2, "reached": True, "stopped": None}))],
+    # Built by hand as signin.py --swap prints them: a swap read whole with a marker, one read
+    # whole with no marker given (marker_seen null in every read, which the read's declared field must allow), and
+    # one refused before any connection, which sets the error alone.
+    "swap_v1": [
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [
+            {who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": True} for who in ("owner", "actor", "none")}] * 3,
+            "error": None, "nonce": "c" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [
+            {who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 9, "marker_seen": None} for who in ("owner", "actor", "none")}] * 3,
+            "error": None, "nonce": "e" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "rounds": None, "error": "bad_frame",
+                    "nonce": "d" * 64}).encode() + b"\n",
+    ],
 }
 
 
@@ -334,7 +369,7 @@ def test_the_declared_fields_match_what_each_parser_emits_on_its_fixture():
 
 def test_parse_record_field_still_reads_the_same_table():
     assert parse.RECORD_FIELD == {
-        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses",
+        "nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses", "replay_burst_v1": "responses",
         "garak_report_v1": "probes",
         "playwright_har_v1": "exchanges",
         "zap_websocket_v1": "frames",
@@ -351,6 +386,8 @@ def test_parse_record_field_still_reads_the_same_table():
         "invoke_atomic_v1": "atomic_runs",
         "signin_v1": "signins",
         "confirm_v1": "confirm_results",
+        "api_map_v1": "api_endpoints",
+        "swap_v1": "swaps",
     }
 
 
@@ -434,7 +471,7 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
-# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1.
+# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -443,6 +480,7 @@ FAMILIES = {
     "zap_json_v1": "alerts",
     "naabu_json_v1": "ports",
     "replay_v1": "responses",
+    "replay_burst_v1": "responses",
     "garak_report_v1": "garak",
     "crtsh_json_v1": "crtsh",
     "rdap_json_v1": "rdap",
@@ -464,6 +502,8 @@ FAMILIES = {
     "invoke_atomic_v1": "atomic_runs",
     "signin_v1": "signin",
     "confirm_v1": "confirm",
+    "api_map_v1": "api_map",
+    "swap_v1": "swap",
 }
 
 
@@ -547,6 +587,7 @@ def test_every_record_field_is_routed_or_refused():
     assert set(routed) | set(refused) == fields
     assert sensed == {"alerts_seen", "callbacks"} and not sensed & (set(routed) | set(refused))
     # The two fields no profile feeds yet stay refused until M3b part 7 (exchanges) and part 10 (frames) route them.
+    # Swaps, the swap mode's field, is routed since commit 5 added its arm.
     assert set(refused) == {"exchanges", "frames"}
 
 

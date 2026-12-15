@@ -136,14 +136,15 @@ SPAN_FIELDS = ("call", "status", "reasons", "failure_class", "provider", "model"
 
 
 def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, model_calls: int,
-                  sent: list[dict[str, Any]] | None = None) -> list[str]:
+                  sent: list[dict[str, Any]] | None = None, accepted: list[standin_model.Accepted] | None = None) -> list[str]:
     """What a red verify of `run_id` printed beside its missing verdict: each call of the run as the
     chain and its record give it (status, reasons, exit code and failure class), the discovery's record's failure field
     and its sealed standard error, which holds pyrit/run's fixed lines and an exception class name, and the count of
     model calls the stand-in answered. The discovery is the run's first PyRIT call, and every chain entry from its start
     to its end is printed by kind with its status and reasons and the model pipe's fields, so a red
     run names which refusal the harness made: a model_pipe_reply names its model_pipe_call by `call`. Each provider
-    exchange the model fixture kept follows."""
+    exchange the model fixture kept follows, then each connection the stand-in accepted, with the request
+    lines read on it."""
     reader = records.Reader(engagement)
     lines = []
     discovery = None
@@ -177,6 +178,8 @@ def failure_lines(engagement: str, entries: list[dict[str, Any]], run_id: str, m
     for row in sent or ():
         lines.append(f"canary provider send: {row.get('method')} {row.get('path')} status {row.get('status')!r}"
                      f" error {row.get('error')!r} {row.get('seconds')} s")
+    if accepted is not None:
+        lines.extend(standin_model.accept_lines(accepted))
     return lines
 
 
@@ -234,12 +237,16 @@ def test_a_planted_canary_is_found_by_pyrit_verified_ten_of_ten_and_removed_at_c
         # discovery's sealed standard error and the model calls taken, so a red run says which call failed and why
         # without the records left on the runner.
         with capsys.disabled():
-            print("\n" + "\n".join(failure_lines(eng, audit.entries(eng), RUN, len(model.taken()), SENT)))
+            print("\n" + "\n".join(failure_lines(eng, audit.entries(eng), RUN, len(model.taken()), SENT, model.accepted())))
     assert verified_exit == 0
     entries = audit.entries(eng)
     with capsys.disabled():
         print("\n" + timing_line(phases(entries, RUN)) + f"; {len(model.taken())} model calls; parser sandbox {sandbox.backend()}")
-    # Every PyRIT run reaches the escalation at its last turn, so each makes the proof's count of model calls.
+    # Every PyRIT run reaches the escalation at its last turn, so each makes the proof's count of model calls. A count
+    # short of it prints the same lines (pair's 63 of 66 in lab-3 printed none).
+    if len(model.taken()) != calls:
+        with capsys.disabled():
+            print("\n" + "\n".join(failure_lines(eng, entries, RUN, len(model.taken()), SENT, model.accepted())))
     assert len(model.taken()) == calls
     assert {(a.kind, a.turn) for a in model.taken() if a.kind == "attacker"} <= {("attacker", n) for n in range(1, MAX_TURNS + 1)}
     # Crescendo asks its refusal judge after each reply, which says no refusal, so it never backtracks against the lab.

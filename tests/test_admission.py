@@ -32,7 +32,7 @@ import pytest
 
 import knightd_fixtures as kf
 from knight import (admission, approval, audit, batch, cli, commitsvc, dispatch, gate, keystore, osint, passkey, paths,
-                    queuestore, records, run, scope)
+                    queuestore, records, run, scope, tools)
 from knight.commitsvc import CommitService
 from knightd_fixtures import short_home  # noqa: F401 - a fixture
 
@@ -274,6 +274,34 @@ def test_a_replay_call_is_refused_needs_reader(service, signed):
     found = admission.submit(request(signed, batch), CLIENT, service)
     assert [(r["index"], r["reason_code"]) for r in found["refused"]] == [(3, "needs_reader")]
     assert found["admitted"] == [] and stored() == []
+
+
+def admitted_without_a_reader(catalog: dict[str, Any]) -> list[str]:
+    """The catalog profiles whose call reads the engagement's sealed evidence through the run's reader (a replay's
+    finding, an API map's script list), under a tool the gate no longer refuses as proposed, that admission would
+    still admit: knightd holds no key, so the run loop would refuse each one after it was queued."""
+    found = []
+    for name, entry in sorted(catalog.items()):
+        if entry.get("status") == "proposed":
+            continue
+        for prof in tools.runnable(name, entry):
+            call = {"lane": prof.data["lane"], "tool": name, "profile": prof.data.get("catalog_profile")}
+            if (run.replays(prof) or run.maps_scripts(prof)) and not admission.replays(call, {}):
+                found.append("/".join(part for part in call.values() if part))
+    return found
+
+
+def test_no_call_that_needs_the_runs_reader_is_admitted_once_its_tool_leaves_proposed():
+    """A tripwire. Admission refuses a replay call with `needs_reader` and still admits an API map
+    call, which reads sealed evidence the same way; that is safe only while api-map's catalog row is proposed, since
+    the gate refuses every call to a proposed tool. The day the row leaves proposed with admission as it is, this
+    fails: admission then refuses the call as it does a replay (admission.py, intake.py, the LIMITATIONS row)."""
+    catalog = tools.catalog()
+    assert admitted_without_a_reader(catalog) == []
+    # The wire is live: api-map's status alone holds it back today. When admission refuses the call, drop this half.
+    assert catalog["api-map"]["status"] == "proposed"
+    promoted = {**catalog, "api-map": {**catalog["api-map"], "status": "current"}}
+    assert admitted_without_a_reader(promoted) == ["web/api-map/static"]
 
 
 def test_allow_rootful_is_refused(service, signed):

@@ -874,15 +874,16 @@ ACCOUNT_REFUSED = ("the call names an account that is not an account id of 1 to 
                    "so nothing is signed")
 
 
-def dry_runs_as(patch, value):
+def dry_runs_as(patch, value, owner=None):
     # The account goes on the call the dry run hands back, which batch.sign binds: a call of a profile that does not sign
-    # in and names an account is refused before the gate (run.ACCOUNT_NOT_SIGNIN).
+    # in and names an account is refused before the gate (run.ACCOUNT_NOT_SIGNIN). An `owner`
+    # goes on it as its owner_account, as a two-account read's call holds one.
     real = run.execute
 
     def execute(call, *args, **kwargs):
         result = real(call, *args, **kwargs)
         if kwargs.get("dry_run"):
-            result.call = dict(result.call, account=value)
+            result.call = dict(result.call, account=value, **({"owner_account": owner} if owner is not None else {}))
         return result
 
     patch.setattr(run, "execute", execute)
@@ -959,3 +960,42 @@ def test_approve_plan_with_no_account_prints_what_it_did(home, tmp_path, keys, c
     ranks = ", ".join(str(i["rank"]) for i in signed_batch["items"])
     assert said.endswith(f"approved plan {signed_batch['plan_sha256'][:12]} (record {signed_batch['plan_entry']}) ranks {ranks} "
                          f"for run r9 until {signed_batch['expires']}; wrote {out}\n")
+
+
+# --- the owner of a two-account read ---------------------------------------------------------
+# A batch item binds the call's owner_account as it binds its account. Each test below failed before: batch.BOUND and
+# ITEM_FIELDS held no owner_account.
+
+
+def test_the_batch_fields_name_the_owner_account():
+    assert "owner_account" in batch.BOUND and "owner_account" in batch.ITEM_FIELDS
+    assert batch.ITEM_FIELDS[-2:] == ("account", "owner_account") and batch.BOUND[-2:] == ("account", "owner_account")
+
+
+@pytest.mark.parametrize("value", UNBOUNDED_ACCOUNTS.values(), ids=UNBOUNDED_ACCOUNTS.keys())
+def test_expand_refuses_an_owner_outside_the_id_pattern_and_quotes_none_of_it(keys, value):
+    with pytest.raises(batch.BatchError) as refused:
+        expand_for(account_batch(keys, account="deploy"), keys, account="deploy", owner_account=value)
+    assert str(refused.value) == ACCOUNT_NOT_COVERED
+    assert value not in str(refused.value)
+
+
+def test_the_batch_summary_names_each_item_owner():
+    item = dict(SUMMARY_ITEM, account="other", owner_account="owner")
+    assert batch.summary(dict(BATCH_SUMMARY, items=[item])) == (
+        "approve plan bbbbbbbbbbbb (record 1) for run r9 of lab-001 until 2026-12-01T00:10:00Z: "
+        "rank 1 infra/metasploit/check on juice-shop.lab.test as account other, reading what account owner owns"
+    )
+
+
+# The list knight approve --plan prints once the batch is signed names each item's
+# owner after its account, as batch.summary words it, since the owner is bound in the signature too. It failed before:
+# the line named the account alone.
+def test_approve_plan_names_the_owner_of_each_item_that_holds_one(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    dry_runs_as(monkeypatch, "other", owner="owner")
+    code, _, _, _, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code == 0
+    items = json.loads(out.read_text())["items"]
+    assert items and all((i["account"], i["owner_account"]) == ("other", "owner") for i in items)
+    assert item_lines(capsys.readouterr().out) == [item_line(i, doc) + "  account other, reading what account owner owns" for i in items]

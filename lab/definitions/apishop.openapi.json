@@ -141,6 +141,64 @@
           }
         }
       }
+    },
+    "/coupons/redeem": {
+      "post": {
+        "operationId": "redeemCoupon",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "example": "no-such-code"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      }
+    },
+    "/gift-cards/redeem": {
+      "post": {
+        "operationId": "redeemGiftCard",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "example": "no-such-code"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "done"
+          }
+        }
+      }
     }
   }
 }

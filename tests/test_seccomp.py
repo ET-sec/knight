@@ -319,14 +319,15 @@ def test_a_profile_that_takes_a_finding_is_held_to_the_floor_whatever_its_own_cl
     for kept in tree.mod.SECCOMP_FLOOR:
         names = [n for n in full if n != kept]
         remove.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
-        # replay.active, replay.request and replay.send all take a finding and name seccomp 'replay', so the generated file's floor
+        # replay.active, replay.request, replay.send and replay.race all take a finding and name seccomp 'replay', so the generated file's floor
         # violation is reported for each, named by its profile file: the first two as profiles that take a finding, and
-        # replay.send, exploit class in its own file, in the words for an exploit class profile.
+        # replay.send and replay.race, exploit class in their own files, in the words for an exploit class profile.
         (tree.root / "seccomp" / "replay.json").write_bytes(make.cut(default, names))
         tail = (f"seccomp 'replay' leaves {kept} allowed; the seccomp profile of a profile that takes a finding, "
                 "whose replay of exploit work is exploit class, removes at least ptrace, process_vm_readv and process_vm_writev (C3)")
         exploit = f"seccomp 'replay' leaves {kept} allowed; an exploit class profile's seccomp profile removes at least ptrace, process_vm_readv and process_vm_writev (C3)"
-        assert tree() == [f"profiles/web/replay.active.yaml: {tail}", f"profiles/web/replay.request.yaml: {tail}", f"profiles/web/replay.send.yaml: {exploit}"]
+        assert tree() == [f"profiles/web/replay.active.yaml: {tail}", f"profiles/web/replay.race.yaml: {exploit}", f"profiles/web/replay.request.yaml: {tail}",
+                          f"profiles/web/replay.send.yaml: {exploit}"]
 
 
 def test_a_profile_that_takes_a_finding_names_a_seccomp_profile(tree):

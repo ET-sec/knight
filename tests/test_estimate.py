@@ -79,6 +79,13 @@ def test_the_json_estimate_hashes_every_input_it_read(home, tmp_path, keys, caps
 
 
 def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path, keys, capsys, monkeypatch):
+    # Building the plan runs the real gate (opa eval) once per candidate, the one wall clock in this test's setup. Under
+    # a loaded box an eval that answers in a tenth of a second alone can take longer than gate.ASK_SECONDS, and the
+    # planner then refuses "the gate did not answer within 10 seconds": knight plan exits non-zero and the setup fails
+    # before the estimate is ever compared (a row 13 load flake, once under a whole suite). With no ASK_SECONDS the gate
+    # waits on the condition that its eval returned, not a wall-clock bound a busy box can outrun; the plan it builds is
+    # the real one, on the real policy.
+    monkeypatch.setattr(gate, "ASK_SECONDS", None)
     _, doc, out = plan_file(tmp_path, keys, capsys)
     stored = records.read_plan(out)
     first = estimate.estimate(stored, keys[1])

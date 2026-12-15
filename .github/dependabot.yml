@@ -78,6 +78,7 @@ updates:
     directories:
       - /agent-probe
       - /agent-scan
+      - /api-map
       - /broker
       - /canary
       - /confirm

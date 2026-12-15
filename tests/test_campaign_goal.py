@@ -475,7 +475,8 @@ def test_a_verdict_before_loop_started_reaches_nothing():
     assert reached(chain, said([FIRST], [kept["seq"]])) is not None
 
 
-@pytest.mark.parametrize("kind", ["finding_dropped", "finding_replay_inconclusive", "finding_rejected", "call", "loop_turn", "plan", "Finding_replayed"])
+@pytest.mark.parametrize("kind", ["finding_dropped", "finding_replay_inconclusive", "finding_rejected", "call", "loop_turn", "plan", "Finding_replayed",
+                                  "finding_retest_reproduced", "finding_retest_fixed", "finding_retest_cannot_confirm"])
 def test_an_entry_that_is_no_verdict_that_verifies_reaches_nothing(kind):
     chain, verdict = verified_loop()
     other = chain.add(kind, finding=SECOND, run_id="L1.t1.verify", severity=dict(MEDIUM))
@@ -494,7 +495,9 @@ def test_the_entry_must_name_the_finding_the_child_pairs_it_with():
         assert reached(chain, said([FIRST], [verdict["seq"]])) is None, odd
 
 
-@pytest.mark.parametrize("later", ["finding_dropped", "finding_replayed"])
+# A retest that shows the finding fixed, or one that reproduces it, moves it too (campaign.FINDING_MOVES).
+# Failed before the part: neither retest kind was a move, so a finding a later retest showed fixed still met the goal.
+@pytest.mark.parametrize("later", ["finding_dropped", "finding_replayed", "finding_retest_fixed", "finding_retest_reproduced"])
 def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(later):
     # The child read the finding as verified by this entry. If the chain the supervisor reads holds a later move of
     # the same finding, the two do not agree, and the chain is the one that counts.
@@ -505,6 +508,7 @@ def test_a_finding_the_chain_moved_again_after_the_entry_named_reaches_nothing(l
     chain, verdict = verified_loop()
     chain.add(later, finding=SECOND)
     chain.add("finding_replay_inconclusive", finding=FIRST)
+    chain.add("finding_retest_cannot_confirm", finding=FIRST)
     assert reached(chain, said([FIRST], [verdict["seq"]])) is not None
     assert moved["seq"] > verdict["seq"]
 
@@ -679,8 +683,10 @@ def test_a_child_that_says_met_reaches_nothing_with_no_loop_in_the_chain():
 def test_the_goal_checks_copies_equal_their_sources():
     # The ledger may not import findings (it reads a target's text); this test may.
     assert campaign.FINDING_MOVES == tuple(dict.fromkeys(kind for _from, kind, _to, _who in findings.TRANSITIONS))
-    assert campaign.FINDING_MOVES == ("finding_replayed", "finding_dropped", "finding_rejected")
-    [verifies] = [kind for _from, kind, to, _who in findings.TRANSITIONS if to == "verified"]
+    assert campaign.FINDING_MOVES == ("finding_replayed", "finding_dropped", "finding_rejected", "finding_retest_fixed",
+                                      "finding_retest_reproduced")
+    # The move that verifies a candidate; a retest that reproduces a fixed finding verifies it again, and is not one.
+    [verifies] = [kind for from_, kind, to, _who in findings.TRANSITIONS if (from_, to) == ("candidate", "verified")]
     assert campaign.VERIFIED == verifies == "finding_replayed"
     # The two goal kinds a scope may sign are the two the checks answer for; the third reason is the pass with gaps.
     from knight import scope

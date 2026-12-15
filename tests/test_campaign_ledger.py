@@ -1391,7 +1391,8 @@ def test_every_annotation_of_the_ledger_names_something_the_module_holds():
 def test_the_progress_kinds_equal_the_moves_in_findings_transitions():
     # The ledger may not import findings (it reads a target's text); this test may.
     verifier_moves = tuple(kind for _from, kind, _to, who in findings.TRANSITIONS if who == "verifier")
-    assert campaign.PROGRESS_VERDICTS == verifier_moves == ("finding_replayed", "finding_dropped")
+    assert campaign.PROGRESS_VERDICTS == verifier_moves == ("finding_replayed", "finding_dropped", "finding_retest_fixed",
+                                                           "finding_retest_reproduced")
     assert set(findings.VERDICTS) - set(campaign.PROGRESS_VERDICTS) == {"finding_replay_inconclusive"}
 
 
