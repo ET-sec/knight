@@ -557,16 +557,18 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The one set of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job) and lab-4. A
-# new lab job widens it to two sets first, as the guard judges with main's copy (docs/maintenance.md, The workflow
-# guard), and the pull request that adds the job narrows it back to one, as this one does.
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4"}),)
+# The two sets of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job) and lab-4,
+# with or without lab-5. A new lab job widens the rule to two sets first, as the guard
+# judges with main's copy (docs/maintenance.md, The workflow guard), as this one does, and the pull request that adds
+# the job narrows it back to one.
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4"}), frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}))
 
 
 def _names_refused(*names):
     return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3',"
-            " 'lab-4') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull request that"
-            " merges before the ci.yml change that adds it, since the workflow guard judges with main's copy"]
+            " 'lab-4') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a"
+            " lab-<n> is named there in a pull request that merges before the ci.yml change that adds it, since the"
+            " workflow guard judges with main's copy"]
 
 
 def _move_to(name):
@@ -586,7 +588,7 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_sets_are_lab_to_lab_4():
+def test_the_lab_job_name_sets_are_lab_to_lab_4_with_or_without_lab_5():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
 
 
@@ -603,6 +605,37 @@ def test_the_lab_jobs_pass_in_any_order(lab_list):
     assert lab_list.edit(reorder) == []
 
 
+def test_a_lab_5_beside_lab_to_lab_4_passes(lab_list):
+    # lab-5 is named in LAB_JOB_NAME_SETS before the train that adds it, so a ci.yml that
+    # adds it, with a live module moved onto it, passes main's copy of the rule.
+    assert lab_list.edit(_move_to("lab-5")) == []
+
+
+def test_the_five_lab_jobs_pass_in_any_order(lab_list):
+    # A set, not a sequence: lab-5 written first and lab last passes as the sorted order does.
+    def reorder(doc):
+        _move_to("lab-5")(doc)
+        lab = {n: doc["jobs"].pop(n) for n in ("lab-5", "lab-4", "lab-3", "lab-2", "lab")}
+        doc["jobs"].update(lab)
+    assert lab_list.edit(reorder) == []
+
+
+def test_a_lab_6_beside_lab_5_is_refused(lab_list):
+    errors = lab_list.edit(lambda doc: (_move_to("lab-5")(doc), _move_to("lab-6")(doc)))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6"), errors
+
+
+def test_lab_5_without_lab_4_is_refused(lab_list):
+    # The widen names lab-5 only beside lab-4: lab-4 renamed lab-5 is a set neither names.
+    def swap(doc):
+        doc["jobs"]["lab-5"] = doc["jobs"].pop("lab-4")
+        for s in doc["jobs"]["lab-5"]["steps"]:
+            if "upload-artifact" in str(s.get("uses", "")):
+                s["with"]["name"] = "capture-witness-lab-5"
+    errors = lab_list.edit(swap)
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-5"), errors
+
+
 def test_lab_to_lab_3_alone_are_refused(lab_list):
     # The set before lab-4, which the rule accepted only while lab-4 landed.
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-4", "lab-3"))
@@ -615,9 +648,9 @@ def test_lab_and_lab_2_alone_are_refused(lab_list):
     assert errors == _names_refused("lab", "lab-2"), errors
 
 
-@pytest.mark.parametrize("name", ["lab-5", "lab-30", "lab-04"])
+@pytest.mark.parametrize("name", ["lab-6", "lab-30", "lab-05"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names (lab-5 beside lab-4 among them) is refused, so it cannot take a module off lab's
+    # M5: a lab-<n> no set names (lab-6 beside lab-4 among them) is refused, so it cannot take a module off lab's
     # list without being named.
     errors = lab_list.edit(_move_to(name))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", name), errors
