@@ -24,7 +24,10 @@ lab/answers/api.yaml names which is which.
   API scan reports each. The race profile does not take that scan's finding today: it takes one from ZAP's active
   scan alone, so the live test builds its finding by hand (tests/test_m3b_state_change.py). A use is taken only for a
   code sent as its own text, so no injected condition takes one. The rows that judge a burst are the race part of
-  catalog/verification.yaml.
+  catalog/verification.yaml. Each action also keeps its own count of the uses it took, which `GET /api/coupons/uses`
+  and `GET /api/gift-cards/uses` answer as `{"uses": n}` (USES_PATHS): the read each race row names, which the race
+  tool sends one second before a burst and one second after it, so a verdict rests on the action's record as well as
+  on the replies. These two take no input and are in no definition.
 
 Two test accounts and three objects serve the two-account replay (lab/answers/access.yaml), apart from the
 scan's routes and in no definition. The seeder (lab/accounts/seeder.py, `apishop`) signs up the two roles of
@@ -35,17 +38,35 @@ and password answers a fresh bearer token, 64 hexadecimal characters; `GET /api/
 with a fixed marker in its body: the note the owner role owns answers any signed-in role (the planted broken object
 level authorization), the order the owner role owns answers its owner alone and 403 to the other role, and the news
 nobody owns answers anyone, with no session too. The accounts and tokens live in this process's memory alone, under a
-lock, and go when it ends; a password is compared in constant time and never printed or logged.
+lock, and go when it ends; a password is compared in constant time and never printed or logged. An object's owner may
+set one member of it with a PATCH of one JSON member (SEEDS, the seeded read), which every read
+the object's guard lets through then serves; the object nobody owns takes no write.
+
+A cookie session and two WebSocket endpoints behind it serve the upgrade mode of the sign-in tool
+(lab/answers/websocket.yaml), apart from the scan's routes and in no definition like the accounts. `POST
+/api/login/cookie` takes the same name and password as the bearer sign-in and answers `{"signed_in": true}` with one
+Set-Cookie of COOKIE_NAME, a fresh 64 hexadecimal value, `Path=/; SameSite=None; HttpOnly` and no Secure, as the lab
+is http; `GET /api/session/cookie` names the role of that cookie, read from the Cookie header alone. Cookie sessions
+are kept apart from bearer tokens, so neither stands for the other, and a role signed up again ends both. Each socket
+path takes a version 13 opening handshake (RFC 6455) of GET in HTTP/1.1 with the session cookie: `/ws/open` from any
+Origin, and `/ws/checked` from ORIGIN alone, the lab's own, answering any other Origin, none or two with 403. A socket
+path reads no body and keeps no body gate: its order (handshake()) starts at the head. A method the server has no
+handler for (`OPTIONS`, `TRACE`, `CONNECT` or any other) gets http.server's own 501 before that order begins. A
+handshake it takes is answered 101 with the key's accept value and the connection is closed at once: no frame is read
+or written and nothing is kept. Every refusal is a fixed body that names nothing from the request.
 
 Every request opens a new SQLite database in memory, seeded with the same rows, so a write or a delete changes nothing
-the next request sees. The one thing kept between requests is which codes are used, in memory: a code stays used until
-the container starts again, which is the fixture's only reset. A body is read only with a Content-Length of at most
-BODY_CAP bytes. It opens no connection, keeps nothing on disk, has no admin path and takes no argument. Standard
-library only.
+the next request sees. Three things are kept between requests, in memory: which codes are used, each single-use
+action's count of the uses it took, and each member an owner wrote into its object. A code stays used, a count stays
+and a member stays written until the container starts again, which is the fixture's only reset. A body is read only
+with a Content-Length of at most BODY_CAP bytes. It opens no connection, keeps nothing on disk, has no admin path and
+takes no argument. Standard library only.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import http.server
 import json
@@ -56,6 +77,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from email.message import Message
 
 HOST = "apishop.lab.test"
 PORT = 8080
@@ -74,6 +96,21 @@ SESSION_PATH = "/api/session"
 ACCOUNT_ROLES = ("owner", "other")
 FIELD_MAX = 128
 BEARER = re.compile(r"Bearer ([0-9a-f]{64})")
+# The cookie session and the two WebSocket endpoints of the upgrade mode (lab/answers/websocket.yaml).
+COOKIE_LOGIN_PATH = "/api/login/cookie"
+COOKIE_SESSION_PATH = "/api/session/cookie"
+COOKIE_NAME = "shop_session"
+COOKIE_ATTRIBUTES = "Path=/; SameSite=None; HttpOnly"
+# Each pair of a Cookie header that names COOKIE_NAME, at the start or after ";" and spaces, with its value up to the
+# next ";"; a session is the one such pair whose value is exactly 64 lowercase hexadecimal characters.
+COOKIE_PAIR = re.compile(r"(?:^|;) *" + COOKIE_NAME + r"=([^;]*)")
+SESSION_VALUE = re.compile(r"[0-9a-f]{64}")
+SOCKET_OPEN = "/ws/open"
+SOCKET_CHECKED = "/ws/checked"
+# Each socket path: whether it takes ORIGIN alone.
+SOCKETS = {SOCKET_OPEN: False, SOCKET_CHECKED: True}
+ORIGIN = f"http://{HOST}:{PORT}"
+ACCEPT_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 section 1.3
 WEAK_ACCESS = "weak"
 CHECKED = "checked"
 PUBLIC = "public"
@@ -83,15 +120,25 @@ OBJECTS: dict[str, tuple[str, str | None, str]] = {
     "/api/orders/1": (CHECKED, "owner", "knight-lab-order-of-owner"),
     "/api/news/1": (PUBLIC, None, "knight-lab-public-news"),
 }
+# The seeded two-account read (the sign-in tool's seed profile): an object's owner may set one
+# member of it with a PATCH of a JSON object of exactly that member, a name of the seed profile's pattern that is none of
+# the object's fixed fields and a printable value of at most FIELD_MAX characters. The server keeps it in memory, under
+# ACCOUNTS's lock, until the container starts again, and every read the object's guard lets through serves it beside the
+# fixed fields. No fixed field can be written, so a write never changes who owns the object; the object nobody owns
+# takes no write.
+SEED_MEMBER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+FIXED_MEMBERS = ("path", "owner", "text")
+SEEDS: dict[str, dict[str, str]] = {}
 
 
 class Accounts:
-    """The roles signed up and the tokens given, in memory alone."""
+    """The roles signed up, the bearer tokens and the cookie sessions given, each to its role, in memory alone."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.users: dict[str, tuple[bytes, bytes]] = {}
         self.tokens: dict[str, str] = {}
+        self.cookies: dict[str, str] = {}
 
 
 ACCOUNTS = Accounts()
@@ -104,6 +151,13 @@ WINDOW = 0.25
 # The codes used so far, never more than the codes above, and the lock the guarded action holds from its check to its mark.
 USED: set[str] = set()
 ONE_AT_A_TIME = threading.Lock()
+# Each single-use action's own record of the uses it took: one count per action,
+# which a GET of the action's uses path answers as {"uses": n}. It is the read the action's race row names
+# (catalog/verification.yaml), which the race tool sends one second before a burst and one second after its last
+# reply. USES_LOCK is held for the add alone, never across the wait, so the weak action's race stays a race.
+USES_PATHS = {"/api/coupons/uses": "coupon", "/api/gift-cards/uses": "gift_card"}
+USES = dict.fromkeys(USES_PATHS.values(), 0)
+USES_LOCK = threading.Lock()
 
 
 def database() -> sqlite3.Connection:
@@ -194,20 +248,23 @@ def made(kind: str, codes: tuple[str, ...], body: object) -> str | None:
     return code if code in codes and (code,) in rows else None
 
 
-def use(code: str) -> None:
-    """Take the code's one use: read its state, wait, then mark it used. With nothing held across the wait, every
-    caller that reads before the first mark takes a use."""
+def use(code: str, kind: str) -> None:
+    """Take the code's one use: read its state, wait, then mark it used and count the use under its action (USES).
+    With nothing held across the wait, every caller that reads before the first mark takes a use, and each is
+    counted."""
     if code in USED:
         raise Answer(409, {"error": "the code is used"})
     time.sleep(WINDOW)
     USED.add(code)
+    with USES_LOCK:
+        USES[kind] += 1
 
 
 def redeem_coupon(query: dict[str, str], body: object) -> object:
     code = made("coupon", COUPONS, body)
     if code is None:
         return {"redeemed": False}
-    use(code)
+    use(code, "coupon")
     return {"redeemed": True}
 
 
@@ -216,8 +273,17 @@ def redeem_gift_card(query: dict[str, str], body: object) -> object:
     if code is None:
         return {"redeemed": False}
     with ONE_AT_A_TIME:
-        use(code)
+        use(code, "gift_card")
     return {"redeemed": True}
+
+
+def uses_answer(method: str, path: str) -> Answer | None:
+    """The answer to a read of a single-use action's count (USES_PATHS), or None when the request is not one. It
+    takes no input and is in no definition, so a scan never sends it."""
+    if method not in ("GET", "HEAD") or path not in USES_PATHS:
+        return None
+    with USES_LOCK:
+        return Answer(200, {"uses": USES[USES_PATHS[path]]})
 
 
 ROUTES = {
@@ -274,20 +340,23 @@ def signup(body: object) -> Answer:
     # A role signed up again takes the new name and password, and every session of the old one ends: the seeder runs
     # once per lab.up(api=True, accounts=True), and the lab stays up between tests and runs.
     with ACCOUNTS.lock:
-        for token in [t for t, held in ACCOUNTS.tokens.items() if held == role]:
-            del ACCOUNTS.tokens[token]
+        for given in (ACCOUNTS.tokens, ACCOUNTS.cookies):
+            for token in [t for t, held in given.items() if held == role]:
+                del given[token]
         ACCOUNTS.users[role] = (name, password)
     return Answer(201, {"data": {"role": role}})
 
 
-def login(body: object) -> Answer:
+def login(body: object, given: dict[str, str]) -> str:
+    """A fresh session for the role whose name and password `body` holds, put in `given`, the bearer tokens or the
+    cookie sessions. Raises 401 when no account matches."""
     name, password = field(body, "name"), field(body, "password")
     with ACCOUNTS.lock:
         for role, (known, secret) in ACCOUNTS.users.items():
             if hmac.compare_digest(known, name) & hmac.compare_digest(secret, password):
                 token = secrets.token_hex(32)
-                ACCOUNTS.tokens[token] = role
-                return Answer(200, {"token": token})
+                given[token] = role
+                return token
     raise Answer(401, {"error": "the name or the password is wrong"})
 
 
@@ -297,15 +366,34 @@ def role_of(authorization: str | None) -> str | None:
         return ACCOUNTS.tokens.get(given.group(1)) if given else None
 
 
-def account_answer(method: str, path: str, body: object, authorization: str | None) -> Answer | None:
+def cookie_role(cookie: str | None) -> str | None:
+    """The role of the cookie session one Cookie header carries, or None: two values of the name, or a value of any
+    other shape, is no session."""
+    values = COOKIE_PAIR.findall(cookie or "")
+    if len(values) != 1 or SESSION_VALUE.fullmatch(values[0]) is None:
+        return None
+    with ACCOUNTS.lock:
+        return ACCOUNTS.cookies.get(values[0])
+
+
+def account_answer(method: str, path: str, body: object, authorization: str | None,
+                   cookie: str | None = None) -> Answer | None:
     """The answer to an account or object request, or None when the request is none of them."""
     if (method, path) == ("POST", SIGNUP_PATH):
         return signup(body)
     if (method, path) == ("POST", LOGIN_PATH):
-        return login(body)
+        return Answer(200, {"token": login(body, ACCOUNTS.tokens)})
+    if (method, path) == ("POST", COOKIE_LOGIN_PATH):
+        token = login(body, ACCOUNTS.cookies)
+        return Answer(200, {"signed_in": True}, {"Set-Cookie": f"{COOKIE_NAME}={token}; {COOKIE_ATTRIBUTES}"})
+    if method in ("GET", "HEAD") and path == COOKIE_SESSION_PATH:
+        held = cookie_role(cookie)
+        return Answer(200, {"role": held}) if held else Answer(401, {"error": "sign in first"})
     role = role_of(authorization)
     if method in ("GET", "HEAD") and path == SESSION_PATH:
         return Answer(200, {"role": role}) if role else Answer(401, {"error": "sign in first"})
+    if method == "PATCH" and path in OBJECTS:
+        return seed_write(path, body, role)
     if method not in ("GET", "HEAD") or path not in OBJECTS:
         return None
     access, owner, marker = OBJECTS[path]
@@ -313,10 +401,60 @@ def account_answer(method: str, path: str, body: object, authorization: str | No
         return Answer(401, {"error": "sign in first"})
     if access == CHECKED and role != owner:
         return Answer(403, {"error": "this object is not yours"})
-    return Answer(200, {"path": path, "owner": owner, "text": marker})
+    with ACCOUNTS.lock:
+        seeded = dict(SEEDS.get(path, {}))
+    return Answer(200, {"path": path, "owner": owner, "text": marker, **seeded})
 
 
-def answer(method: str, target: str, body: bytes | None, authorization: str | None = None) -> Answer:
+def seed_write(path: str, body: object, role: str | None) -> Answer:
+    """An owner's write of one member of its object (SEEDS): 200 once kept, 401 with no session, 403 for anyone but
+    the object's owner and for the object nobody owns, and 400 for a body that is not one plain member."""
+    _, owner, _ = OBJECTS[path]
+    if role is None:
+        return Answer(401, {"error": "sign in first"})
+    if owner is None or role != owner:
+        return Answer(403, {"error": "this object is not yours to write"})
+    member = next(iter(body.items())) if isinstance(body, dict) and len(body) == 1 else None
+    if member is None or not SEED_MEMBER.fullmatch(member[0]) or member[0] in FIXED_MEMBERS or not isinstance(member[1], str) \
+            or not 0 < len(member[1]) <= FIELD_MAX or not member[1].isprintable():
+        return Answer(400, {"error": "one member of a plain name and a short printable value is needed"})
+    with ACCOUNTS.lock:
+        SEEDS.setdefault(path, {})[member[0]] = member[1]
+    return Answer(200, {"path": path, "written": member[0]})
+
+
+def handshake(method: str, path: str, headers: Message, version: tuple[int, int]) -> Answer | str:
+    """The answer to a request for one of SOCKETS, sent in HTTP `version`: the accept value of a 101, or the refusal.
+    In order: 405 for `HEAD`, `POST`, `PUT`, `PATCH` and `DELETE`; a request that is not an opening handshake is 400
+    (HTTP older than 1.1, which RFC 6455 section 4.2.1 does not take and in which RFC 9110 section 7.8 has Upgrade
+    ignored, Upgrade not websocket, no upgrade token in Connection, or not one Sec-WebSocket-Key that is the base64 of
+    16 bytes); a version other than 13 is 426; no cookie session is 401; and on a path that checks the Origin, any
+    Origin header other than exactly one of ORIGIN is 403. Each body is fixed. A method the server has no handler for
+    gets http.server's own 501 before this order."""
+    if method != "GET":
+        return Answer(405, {"error": "a socket is asked for with GET"}, {"Allow": "GET"})
+    upgrades = headers.get_all("Upgrade") or []
+    tokens = [t.strip().lower() for line in headers.get_all("Connection") or [] for t in line.split(",")]
+    keys = headers.get_all("Sec-WebSocket-Key") or []
+    try:
+        key = base64.b64decode(keys[0].strip(), validate=True) if len(keys) == 1 else b""
+    except ValueError:
+        key = b""
+    if (version < (1, 1) or [u.strip().lower() for u in upgrades] != ["websocket"] or "upgrade" not in tokens
+            or len(key) != 16):
+        return Answer(400, {"error": "this is not a WebSocket opening handshake"})
+    if [v.strip() for v in headers.get_all("Sec-WebSocket-Version") or []] != ["13"]:
+        return Answer(426, {"error": "the WebSocket version taken is 13"}, {"Sec-WebSocket-Version": "13"})
+    cookies = headers.get_all("Cookie") or []
+    if len(cookies) != 1 or cookie_role(cookies[0]) is None:
+        return Answer(401, {"error": "sign in first"})
+    if SOCKETS[path] and (headers.get_all("Origin") or []) != [ORIGIN]:
+        return Answer(403, {"error": "this origin may not open a socket"})
+    return base64.b64encode(hashlib.sha1(keys[0].strip().encode() + ACCEPT_GUID, usedforsecurity=False).digest()).decode()
+
+
+def answer(method: str, target: str, body: bytes | None, authorization: str | None = None,
+           cookie: str | None = None) -> Answer:
     """The answer to one request, as an Answer, never raised past here."""
     try:
         url = urllib.parse.urlsplit(target)
@@ -328,7 +466,10 @@ def answer(method: str, target: str, body: bytes | None, authorization: str | No
                 raise Answer(400, {"error": "the body is not JSON"}) from None
         if (method, url.path) == ("POST", "/graphql"):
             return Answer(200, graphql(parsed))
-        account = account_answer(method, url.path, parsed, authorization)
+        counted = uses_answer(method, url.path)
+        if counted is not None:
+            return counted
+        account = account_answer(method, url.path, parsed, authorization, cookie)
         if account is not None:
             return account
         route = ROUTES.get((method, url.path))
@@ -345,6 +486,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
     sys_version = ""
 
     def _serve(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        if path in SOCKETS:
+            # A socket path reads no body, so no Content-Length or Transfer-Encoding moves its order or holds it
+            # waiting. http.server has checked the version's form: two whole numbers.
+            major, _, minor = self.request_version.removeprefix("HTTP/").partition(".")
+            done = handshake(self.command, path, self.headers, (int(major), int(minor)))
+            if isinstance(done, str):
+                self._switch(done)
+            else:
+                self._send(done)
+            return
         length = self.headers.get("Content-Length")
         body = b""
         if length is not None:
@@ -355,7 +507,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.headers.get("Transfer-Encoding") is not None:
             self._send(Answer(411, {"error": "a Content-Length is needed"}))
             return
-        self._send(answer(self.command, self.path, body, self.headers.get("Authorization")))
+        cookies = self.headers.get_all("Cookie") or []
+        self._send(answer(self.command, self.path, body, self.headers.get("Authorization"),
+                          cookies[0] if len(cookies) == 1 else None))
+
+    def _switch(self, accept: str) -> None:
+        """The 101 for a handshake handshake() took, the one answer in HTTP/1.1, then the connection's end: nothing
+        is read or written after the head."""
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.close_connection = True
 
     def _send(self, done: Answer) -> None:
         data = json.dumps(done.body).encode()

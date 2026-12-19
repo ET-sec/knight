@@ -115,6 +115,15 @@ def test_an_endpoint_record_out_of_shape_refuses_the_output():
             parse.api_map_v1(output(script(), bad, summary(1, 1, 1)))
 
 
+# The parser once read each line with plain loads, so a
+# key written twice kept its last value, where signin_v1 and swap_v1 refuse it. Failed before: the second path was kept.
+def test_a_line_that_writes_a_key_twice_refuses_the_output():
+    twice = json.dumps(endpoint(path="/api/first"))[:-1] + ', "path": "/api/second"}'
+    data = output(script()) + twice.encode() + b"\n" + output(summary(1, 1, 1))
+    with pytest.raises(parse.ParseError, match="api map line 2: an object holds a key twice"):
+        parse.api_map_v1(data)
+
+
 def test_the_summary_must_come_last_once_and_count_what_came_before():
     for lines in ([script(), endpoint()],
                   [script(), endpoint(), summary(1, 1, 2)],
@@ -152,6 +161,16 @@ def test_text_that_is_not_json_lines_is_refused():
             parse.api_map_v1(data)
 
 
+# A line whose kind is a list or an object was looked
+# up in the table of kinds, which cannot hold either, so the parser raised TypeError, Knight's own fault and never
+# counted, where any other line a mapper should not write is refused and counted as the parser's. Failed before:
+# TypeError.
+def test_a_line_whose_kind_is_no_word_is_refused_as_the_parsers():
+    for kind in ([], {}, ["script"], 7, None):
+        with pytest.raises(parse.ParseError, match="api map line 1 is not a script, endpoint or summary record"):
+            parse.api_map_v1(output({"kind": kind}, summary(0, 0, 0)))
+
+
 # A mapper stopped at its deadline prints a line for each script it asked
 # for, and its summary counts every script listed. Each test below failed before its fix.
 
@@ -175,9 +194,9 @@ def deadline_output(monkeypatch, capsys, listed):
     mapper = load_mapper("api_map_deadline")
     clock = Clock()
 
-    def fetch(args, path):
+    def fetch(args, path, until):
         clock.now += 1000
-        return 200, "text/javascript", SCRIPT, False
+        return 200, "text/javascript", SCRIPT, False, False
 
     monkeypatch.setattr(mapper, "time", clock)
     monkeypatch.setattr(mapper, "fetch", fetch)

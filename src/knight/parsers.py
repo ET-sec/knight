@@ -44,8 +44,16 @@ sets, digests, byte lengths, a role word and counts. invoke_atomic_v1's record h
 technique id and a test guid of fixed shapes, two UTC times, the exit code and process id the host returned as whole
 numbers, the log's digest and the basis word. Nor does signin_v1's: two statuses, two digests, a byte count, a word
 from a closed set and a random nonce, and swap_v1's: statuses, digests, byte counts, true or false, a word from a
-closed set and a random nonce. confirm_v1's record holds no text a far end wrote and never the value the tool sent:
+closed set and a random nonce, seed_v1's the same with the write's status and the canary's digest, and upgrade_v1's:
+statuses, digests, byte counts, true or false, words from closed sets and a random nonce. confirm_v1's record holds no
+text a far end wrote and never the value the tool sent:
 an op and a result word from closed sets, a status code, a digest, a length and true or false.
+smugglex_json_v1's records hold no text a target wrote: the scheme, an IP
+address in its compressed form and a port Knight parsed from smugglex's echo of its own URL, a check, a run and a
+confidence word from closed sets, true or false, statuses kept only as the codes of status lines, durations, a payload
+index, and the payload's digest and byte length. wcvs_json_v1's records hold no text a target or WCVS wrote beyond
+closed words: the scheme, the host and port Knight parsed from WCVS's echo of its own URL, a technique and a cache
+header from closed sets, true or false, and counts, the proxy's refused counts under closed reason words.
 
 An OSINT parser returns facts of several kinds and a set of counts, which
 OSINT_FACTS and OSINT_COUNTS declare in the same style, and check_facts holds
@@ -101,8 +109,20 @@ from knight.parse import (
     INSPECT_MAX_PATH,
     SCAN_ERRORS,
     SIGNIN_ERRORS,
+    SEED_ERRORS,
     SWAP_ERRORS,
     SWAP_ROUNDS,
+    SMUGGLEX_CHECKS,
+    SMUGGLEX_CONFIDENCE,
+    SMUGGLEX_RUN,
+    WCVS_INDICATORS,
+    WCVS_REFUSALS,
+    WCVS_TECHNIQUES,
+    UPGRADE_ERRORS,
+    UPGRADE_PATH,
+    UPGRADE_ROUNDS,
+    UPGRADE_SAMESITE,
+    UPGRADE_WHO,
     SIGNAL_MAX,
     SIGNALS,
     TOOL_NAME_MAX,
@@ -285,7 +305,13 @@ FIELDS: dict[str, dict[str, Field]] = {
         "path_truncated": BOOL,
         "query_names": Field("list", HAR_QUERY_NAMES, item_cap=HAR_QUERY_NAME),
         "query_truncated": BOOL,
+        # Exactly one of the three status keys is set: a whole number from 100 to 599; any other from
+        # parse.HAR_STATUS_LOW to parse.HAR_STATUS_HIGH; else the fixed word parse.HAR_STATUS_UNREAD (parse._har_status).
         "status": Field("int", nullable=True),
+        "status_other": Field("int", nullable=True),
+        "status_unread": _text(nullable=True),
+        # One word of parse.HAR_FAILURES, "none" or "other", never the browser's text (parse._har_failure).
+        "failure": _text(),
         # [name, value] pairs, the value None unless the parser keeps it (parse._har_headers).
         "request_headers": Field("list", REPLAY_HEADERS_MAX),
         "response_headers": Field("list", REPLAY_HEADERS_MAX),
@@ -411,8 +437,11 @@ TLS_ONE_FIELDS: dict[str, Field] = {
 
 
 # A race call's copies (parse.replay_burst_v1) are read line by line as replay_v1's sends are, so their
-# records hold the same fields but control: no copy is a control send, which the parser refuses.
-FIELDS["replay_burst_v1"] = {key: field for key, field in FIELDS["replay_v1"].items() if key != "control"}
+# records hold the same fields but control: no copy is a control send, which the parser refuses. A burst that read the
+# action's recorded uses adds the two counts to every copy's record, each a whole
+# number or null.
+FIELDS["replay_burst_v1"] = {**{key: field for key, field in FIELDS["replay_v1"].items() if key != "control"},
+                             "uses_before": Field("int", nullable=True, optional=True), "uses_after": Field("int", nullable=True, optional=True)}
 
 # garak_report_v1's records hold maps and lists of maps, so they are declared after _list and _map. A probe keeps
 # counts and hashes alone: no prompt, reply, goal or trigger text, and no marker, only how many markers a reply held.
@@ -704,6 +733,39 @@ FIELDS["swap_v1"] = {
     "nonce": _SHA256,
 }
 
+# One record for the one line the seed mode prints (parse.seed_v1): the swap's statuses and
+# rounds, each read saying true or false whether the body held the canary, the write's status and the canary's
+# digest, never the canary. No key holds a byte of any reply, either session or the canary.
+SEED_READ = _map({"status": INT, "body_sha256": _SHA256, "body_bytes": INT, "canary_seen": BOOL})
+FIELDS["seed_v1"] = {
+    "owner_signin_status": _COUNT,
+    "actor_signin_status": _COUNT,
+    "seed_status": _COUNT,
+    "canary_sha256": _text(64, nullable=True),
+    "rounds": Field("list", SWAP_ROUNDS, nullable=True, items=_map({"owner": SEED_READ, "actor": SEED_READ, "none": SEED_READ})),
+    "error": _words(SEED_ERRORS),
+    "nonce": _SHA256,
+}
+
+# One record for the one line the upgrade mode prints (parse.upgrade_v1): the sign-in status, five words
+# of the session cookie, each None before a session, up to three rounds of the own, the plain foreign, the marked
+# foreign and the sessionless handshake (parse.UPGRADE_WHO), each a status, true or false, an accept flag that is None
+# off a 101, two hashes and a length, a word of its closed list, and the nonce. No key holds a byte of any reply, of the request or of the session.
+UPGRADE_HANDSHAKE = _map({"status": INT, "upgrade_ok": BOOL, "accept_ok": Field("bool", nullable=True),
+                          "head_sha256": _SHA256, "head_bytes": INT, "request_sha256": _SHA256})
+FIELDS["upgrade_v1"] = {
+    "signin_status": _COUNT,
+    "samesite": _words(UPGRADE_SAMESITE),
+    "secure": Field("bool", nullable=True),
+    "partitioned": Field("bool", nullable=True),
+    "path": _words(UPGRADE_PATH),
+    "kept": Field("bool", nullable=True),
+    "rounds": Field("list", UPGRADE_ROUNDS, nullable=True,
+                    items=_map({who: UPGRADE_HANDSHAKE for who in UPGRADE_WHO})),
+    "error": _words(UPGRADE_ERRORS),
+    "nonce": _SHA256,
+}
+
 
 # One candidate per endpoint the static API mapper found (parse.api_map_v1): a method word of six or None, a path
 # template of the origin in a fixed character set (parse.API_TEMPLATE), the script it came from by path and digest, an
@@ -716,6 +778,55 @@ FIELDS["api_map_v1"] = {
     "offset": INT,
     "via": _words(("static",), nullable=False),
     "basis": _basis("path_template", "method"),
+}
+
+
+# One record for each of the four checks smugglex ran (parse.smugglex_json_v1): the target's scheme, address and port,
+# the check's word, how the check ended (ran, failed or abandoned, from smugglex's fixed prefixes alone), smugglex's
+# verdict and its confidence word (None when it gave none), the two statuses as whole numbers (None unless smugglex
+# reported an HTTP/1.0 or HTTP/1.1 status line, and an attack that got no reply has none), the two
+# durations in milliseconds capped at parse.SMUGGLEX_MS_CAP, the index of the payload that showed the finding, and the
+# payload's SHA-256 and byte length. No key holds the payload, a header, a fingerprint or anything else the target sent.
+FIELDS["smugglex_json_v1"] = {
+    "scheme": _text(4),
+    "host": _text(39),
+    "port": INT,
+    "check": _words(SMUGGLEX_CHECKS, nullable=False),
+    "run": _words(SMUGGLEX_RUN, nullable=False),
+    "vulnerable": BOOL,
+    "confidence": _words(SMUGGLEX_CONFIDENCE),
+    "normal_status": _COUNT,
+    "attack_status": _COUNT,
+    "normal_ms": INT,
+    "attack_ms": _COUNT,
+    "payload_index": _COUNT,
+    "payload_sha256": _HASH,
+    "payload_bytes": _COUNT,
+}
+
+# One record for each technique WCVS ran (parse.wcvs_json_v1): the target's scheme, host and port, the technique's
+# word, WCVS's verdict and whether the technique hit an error, the cache header WCVS judged by in lower case (None when
+# it found none), the number of checks it reported, and how many of them were a reflection, a changed status, a
+# changed length or a cached deception; then the wrapper's proxy counts of the whole run, the requests it forwarded,
+# the forwarded ones the target never answered (proxy_upstream_failed), and the ones it refused under each closed
+# reason (parse.WCVS_REFUSALS), every reason always present. No key holds a
+# request, a response, a reflection or an error message.
+FIELDS["wcvs_json_v1"] = {
+    "scheme": _text(4),
+    "host": _text(253),
+    "port": INT,
+    "technique": _words(tuple(WCVS_TECHNIQUES.values()), nullable=False),
+    "vulnerable": BOOL,
+    "error": BOOL,
+    "indicator": _words(WCVS_INDICATORS),
+    "checks": INT,
+    "reflected": INT,
+    "status_changed": INT,
+    "length_changed": INT,
+    "cached": INT,
+    "proxy_forwarded": INT,
+    "proxy_upstream_failed": INT,
+    "proxy_refused": Field("map", keys={reason: INT for reason in WCVS_REFUSALS}),
 }
 
 
@@ -956,6 +1067,10 @@ _FAMILIES = {
     "signin_v1": "signin",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
+    "smugglex_json_v1": "smugglex",
+    "wcvs_json_v1": "wcvs",
+    "seed_v1": "seed",
+    "upgrade_v1": "upgrade",
 }
 
 # The OSINT parsers, after the tool ones. Each returns facts of several kinds where a tool parser returns records of

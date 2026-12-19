@@ -40,7 +40,7 @@ def made(home, tmp_path, keys, monkeypatch):
 
 # Each source of the ledger outside the awkward shapes: a case of its own.
 SOURCES = ("zap_path", "zap_query_name", "zap_query_value", "zap_param", "zap_excerpt", "zap_attack", "zap_alert", "zap_title", "channel_path",
-           "awkward_other_path", "awkward_other_query_name", "crawl", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
+           "awkward_other_path", "awkward_other_query_name", "crawl", "browse", "nmap", "naabu", "replay", "detail", "osint", "chain_host", "rdap_owner",
            "rdap_url", "attested_owner", "mcp_tool", "mcp_description", "mcp_server", "garak", "pyrit", "obtain", "sqlmap", "ffuf", "scout_version",
            "swap_account", "swap_owner", "swap_object")
 
@@ -57,7 +57,7 @@ def test_every_ledger_source_is_a_case(made):
     assert sources == set(SOURCES)
 
 
-@pytest.mark.parametrize("source", ["zap_path", "channel_path", "awkward_other_path", "crawl", "rdap_url"])
+@pytest.mark.parametrize("source", ["zap_path", "channel_path", "awkward_other_path", "crawl", "browse", "rdap_url"])
 def test_a_path_marker_without_its_leading_slash_is_not_in_the_sanitized_tier(made, source):
     # The dispatcher's addendum: the ledger holds each path marker with and without its leading slash, and the walk
     # fails if either form reaches the sanitized copy.
@@ -194,8 +194,15 @@ def test_the_full_tier_never_reads_hidden(made):
 # owner_signin_status, actor_signin_status, marker_seen, body_bytes), the profile's words (signin, swap, swap_v1, the
 # marker input), the finding's type, title, standards and severity words (web.access_control, A01:2021, API1:2023,
 # access, another_account, observed); the count and hash are measured from the canary's own output.
-EXCUSED_COUNT = 600
-EXCUSED_SHA256 = "fa2754978c0ee33394af4d72d35e2a166eb95f858cdff4521d5ac0fcf72c3a9d"
+# 577 -> 595, the browser record: the record's field names (exchanges, mime,
+# query_names, query_truncated, request_body_bytes, request_body_sha256, request_headers, response_headers,
+# status_other, status_unread, time_ms), the HTTP Archive (HAR) parser's own words in it (POST, none, other), x-powered-by
+# (parse.HAR_VALUE_HEADERS, a name the parser keys on), and the call's own words (browse, playwright, steps, type, and
+# run id c3); measured from the canary's own output.
+# 600 -> 618, the browser record re-anchored onto 3ac7ef8a3 beside the swap call: main's 600 and the
+# browser record's eighteen of the step above; the count and hash are measured from the canary's own output.
+EXCUSED_COUNT = 618
+EXCUSED_SHA256 = "d2b37411ea2483c8a513e81337c5991df91afda57e4e1ffcc7165681fc1c1525"
 
 
 # Every issued value judged by a named excuse instead of its class's rule, as
@@ -213,7 +220,9 @@ EXCUSES_SHA256 = "e9ff70919273b85305b7391f99316719dc11028efb8cef58e6ded7fd707576
 # The leaves taken for Knight's or the clock's own by their shape alone, by shape (`canary.own_shape`): the
 # fixture leaves Marker left unmarked, and every leaf build read. A target value shaped like one of them is never
 # judged, so a new one changes these counts, and its commit says why.
-OWN_MARKED = {"number": 23, "time": 2}
+# The browser record: the HAR fixture's log.version ("1.2", a number), the page's and five entries'
+# startedDateTime (the browser's clock) and postData._sha256 (a hash the parser never reads).
+OWN_MARKED = {"number": 24, "time": 8, "report own": 1}
 # X-sanitized fix round, candidate 1: the canary plants the failure shapes too (two failed proofs and a revocation),
 # whose report own words and check times add 48 and 40 leaves read. The garak and mcp-scan records add 1078 and 192: the
 # hashes their records, chain entries and the mcp verdict hold, and the times their thirteen call entries and the verdict hold.
@@ -241,7 +250,12 @@ OWN_MARKED = {"number": 23, "time": 2}
 # confirm records, measured from the canary's own output. The swap call (run x9) adds 102 report own words
 # and 14 times: the hashes its record, its chain entry and its access candidate hold, and the times they carry, measured from
 # the canary's own output.
-OWN_READ = {"report own": 6549, "number": 24, "time": 1223, "signature": 214, "signer pair": 16}
+# The browser record: its five exchanges' body_sha256 and started,
+# and the hashes, times, record names and signatures of the call's chain entries and run record as each reader walks
+# the chain, measured from the canary's own output. Re-anchored onto 3ac7ef8a3 beside the swap call,
+# the browser record adds 134 report own words, 47 times and 18 signatures to main's counts, measured from the
+# canary's own output.
+OWN_READ = {"report own": 6683, "number": 24, "time": 1270, "signature": 232, "signer pair": 16}
 
 
 def test_every_excuse_is_named_and_pinned(made):
@@ -371,10 +385,9 @@ CANARY_PARSERS = {"zap_json_v1": "z1", "scrapling_crawl_v1": "c1", "nmap_xml_v1"
                   "mcp_fuzz_v1": "m3", "mcp_call_v1": "m4", "agent_platform_v1": "ap1",
                   # Section 9 reads the confirm field, so the canary keeps a confirm
                   # record of a label a second tier call obtained (canary.confirm_scan).
-                  "confirm_v1": "c2"}
+                  "confirm_v1": "c2", "playwright_har_v1": "c3"}
 # A parser the canary has no record of, with why the report reads nothing it wrote.
 LISTED = {
-    "playwright_har_v1": "its records go to the field exchanges, which run.REFUSED_FIELDS keeps out of every run record",
     "zap_websocket_v1": "its records go to the field frames, which run.REFUSED_FIELDS keeps out of every run record",
     "falco_json_v1": "a sensor parser: knight joust ingest reads it, and no run record the report reads holds its output",
     "callback_v1": "a sensor parser: the web verifier reads its interactions to confirm a blind finding, and no run record the report reads holds its output",
@@ -403,6 +416,20 @@ LISTED = {
     # control finding, never the field. The check below fails once report.py names the field.
     "swap_v1": "the swap mode's parser: its records go to the field swaps, which the report never reads, and hold "
                "statuses, digests, byte counts, true or false, a word from a closed set and a random nonce",
+    # smugglex's checks go to a field no report section reads yet. The check below fails once a
+    # module under src/knight other than parse, parsers and run names it, which a report section would.
+    "smugglex_json_v1": ("its records go to the field web_checks, which no module under src/knight but parse, parsers and run "
+                         "names, so no section reads it"),
+    # The Web Cache Vulnerability Scanner's results go to the same field, read by the same check.
+    "wcvs_json_v1": ("its records go to the field web_checks, which no module under src/knight but parse, parsers and run "
+                     "names, so no section reads it"),
+    # The seed mode's parser, the same way: its records go to the same field.
+    "seed_v1": "the seed mode's parser: its records go to the field swaps, which the report never reads, and hold "
+               "statuses, digests, byte counts, true or false, a word from a closed set and a random nonce",
+    # Part 10's upgrade parser, the same way: no line of report.py names its field, upgrades, since the report reads the
+    # WebSocket Origin finding, never the field.
+    "upgrade_v1": "the upgrade mode's parser: its records go to the field upgrades, which the report never reads, and "
+                  "hold statuses, digests, byte counts, true or false, words from closed sets and a random nonce",
 }
 
 
@@ -441,8 +468,9 @@ def test_every_lane_source_and_parser_has_a_canary_record(made):
             # graph reads it for the plant rows the steer rule reads (a marker hash and closed words), which no report
             # section reads either.
             # The modules each such field may be named in, and no other: M6 1.4's atomic_runs is read by none, and
-            # declared in parsers.py's corpus families as well.
-            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
+            # declared in parsers.py's corpus families as well, and so is web_checks.
+            allowed = {"invoke_atomic_v1": ("parse.py", "parsers.py", "run.py"), "smugglex_json_v1": ("parse.py", "parsers.py", "run.py"),
+                       "wcvs_json_v1": ("parse.py", "parsers.py", "run.py")}.get(parser, ("parse.py", "run.py", "verifier.py", "findings.py", "graph.py"))
             readers = [p.name for p in sorted((ROOT / "src" / "knight").rglob("*.py"))
                        if entry.record_field in p.read_text(encoding="utf-8") and p.name not in allowed]
             assert findings.AI_VERDICT == verifier.AI_VERDICT and entry.record_field not in report_kinds(), parser

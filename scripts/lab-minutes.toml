@@ -16,7 +16,8 @@
 # from the run's step times; install_seconds is the top --durations setup line, which the job's first module paid; each
 # module row is its knight-shard seconds, the first module's less that install. tests/test_run.py moved from lab to
 # lab-3 after the run, with the seconds it took in lab. lab-4 was added after the run:
-# its setup and install are projections, and its three modules moved there with their seconds.
+# its setup and install are projections, and its three modules moved there with their seconds. lab-5 was added
+# the same way by batch 17, its two modules moved there with their seconds.
 [source]
 run = "47091893550"
 head = "92720f40"
@@ -42,6 +43,11 @@ install_seconds = 445.6
 "tests/live/test_m5_agents_live.py" = 147.601
 "tests/live/test_tools_install_live.py" = 21.961
 "tests/test_wrapper_live.py" = 53.364
+# Measured on run 47091893550 in the lab-3 job; it moved to lab, to lab-4
+# and to lab-2 when M3b pull request 7's browser egress tests took its place in lab-4. Back here, unchanged,
+# so lab-2 had room for M3b part 16's retest test then (train
+# 17 moved it on to lab-4): lab records 2114.208 s with it, under the warning line.
+"tests/live/test_crash_points_live.py" = 115.335
 # Moved from lab-3 (folded onto the canary exit test's four attacks, M3b part 3's API scan put lab-3
 # at 2179 s, past the warning line), unchanged: a projection, not a CI measurement. The
 # anchor is tests/live/test_zap_oast_live.py in lab-2, measured at 209.774 s for one guarded ZAP scan in the active
@@ -82,6 +88,19 @@ install_seconds = 450.44
 # Moved from lab-3 (the notebook's lab arm put lab-3's record at 2234 s, past the warning line),
 # unchanged: measured on run 47091893550 in the lab-3 job.
 "tests/live/test_m5_proxy_exit.py" = 80.895
+# Moved from lab-3 with the swap test below, together (a later change's L1 on part 14's re-anchor: part 14's
+# staging live test put lab-3 at 2253.573 s, past the warning line), unchanged. It ran in lab-3,
+# and in lab by an earlier decision before that. A projection, not a CI measurement: the account seeder's
+# one-off run in each of three tests, the sign-in image's build on the first call, four sign-in calls of a few seconds
+# each against the shop, and one call the gate refuses. Replaced with the measured number after its first run in lab-2.
+"tests/live/test_accounts_live.py" = 120.0
+# Moved from lab-3 beside the account test, unchanged. A projection, not a CI measurement:
+# the lab up with apishop and the seeder's second run for its two accounts in each of two tests, six swap
+# calls of the sign-in image the account test already built (each signs in twice and reads three rounds of three), and
+# one knight verify that sends nothing. It runs after the account test in the same job, so the image is built. With
+# both rows, lab-2's modules sum to 1279.555 + 270 = 1549.555 s, and the job comes to 64 + 450.44 + 1549.555 =
+# 2063.995 s, under the 2160 s warning line. Replaced with the measured number after its first run in lab-2.
+"tests/live/test_swap_live.py" = 150.0
 
 [lab-3]
 # Measured on run 47091893550: the job's 1332 s less its live step's 1272 s.
@@ -114,20 +133,27 @@ install_seconds = 421.6
 # of its collection and skips, not a measurement.
 "tests/live/test_pyrit_strategies_measure.py" = 1.0
 "tests/live/test_egress_live.py" = 17.579  # measured in lab-2 on run 47091893550; moved here
-# Moved from lab (beside an earlier decision's move of the API scan into lab, M3b part 5's account tests put
-# lab at 2234 s, past the warning line; it ran in lab), unchanged: a projection, not a CI
-# measurement: the account seeder's one-off run in each of three tests, the sign-in image's build on the
-# first call, four sign-in calls of a few seconds each against the shop, and one call the gate refuses. lab-3 comes to
-# 2129 s with it and lab to 2114 s, both under the 2160 s warning line. Replaced with the measured number after
-# lab-3's first run with this module.
-"tests/live/test_accounts_live.py" = 120.0
-# A PROJECTION, not a CI measurement: the lab up with apishop and the seeder's second run for
-# its two accounts in each of two tests, six swap calls of the sign-in image the account test already built (each
-# signs in twice and reads three rounds of three), and one knight verify that sends nothing. It runs beside the account
-# test in lab-3, where that test moved, so the image is built: lab-3's modules then sum to 1180.553 +
-# 150 = 1330.553 s (with part 15's test_m3b_state_change row), so with its setup and install the job comes to 60 + 421.6
-# + 1330.553 = 1812.153 s, under the 2160 s warning line. Replaced with the measured number after lab-3's first run with this module.
-"tests/live/test_swap_live.py" = 150.0
+# PROJECTED: the browse profile's four live tests, three of them browses. The page facts
+# run timed the same three browses in the browser container at 19.6 s, 40.8 s and 7.2 s, 67.6 s in all. Each of the
+# four tests adds about 15 s around its call: the stand-in's lab and image checks, a signed scope, the guard's start
+# and teardown, and the record's write, 60 s in all, and the capture witness's sentinel adds about 10 s. The browser
+# build is in install_seconds, so it is not counted here. 137.6 s plus 10 percent is 151.4 s. Replaced by the measured
+# number after the first lab-3 run.
+"tests/test_m3b_browser.py" = 151.4
+# PROJECTED: the two live sandbox tests, about 82 s on a development machine with the image built.
+# Moved here from lab when the part was re-anchored onto 2e1e40269, so lab stays under the warning line (at 2114.208 s
+# since an earlier decision took tests/live/test_crash_points_live.py back to lab). Re-anchored onto
+# 3ac7ef8a3 beside part 6's swap row above, lab-3's job recorded 1812.153 + 151.4 + 90 = 2053.553 s then, under the
+# 2160 s warning line.
+"tests/test_browser.py" = 90.0
+# A projection, not a CI measurement: the lab up with apishop and the seeder's two runs (the
+# shop's two accounts and apishop's two) in each of three tests, four upgrade calls of the sign-in image the account
+# test already built (each signs in and sends twelve handshakes), one knight verify that sends nothing, and one call
+# the gate refuses. Part 10 put lab-3 at 1932.153 s on its own base. In batch 17's fold, beside part 14's staging
+# live test, lab-3 came to 2344.973 s, over the warning line, until batch 17 moved that test to lab-5:
+# lab-3 records 60 + 421.6 + 1421.953 = 1903.553 s. Replaced with the measured number after lab-3's
+# first run with this module.
+"tests/live/test_websocket_live.py" = 120.0
 
 # The fourth lab job: U2b's brief exit test (tests/live/test_m5_brief_exit.py, 101.89 s on U2b's
 # line) brought lab, lab-2 and lab-3 to 6513 s between them, more than three times the 2160 s warning line, so no move
@@ -148,14 +174,14 @@ install_seconds = 450.44
 "tests/test_zap.py" = 350.167  # measured in the lab-2 job on run 47091893550, moved here
 # Measured in the lab job, which ran it before an earlier decision moved it to lab-3; moved here.
 "tests/test_run.py" = 551.266
-# Measured on run 47091893550 in the lab-3 job; it moved to lab, then here.
-"tests/live/test_crash_points_live.py" = 115.335
 # The two live calls of garak's brief buff, closing t2 and closing model, each with
 # the ai profile's services started and removed by its own ai_lab: the module's own run, 101.89 s, measured locally on
 # 2026-12-05, not on CI. It runs here, not in lab; replaced after lab-4's first run with it.
 "tests/live/test_m5_brief_exit.py" = 101.89
-# A projection, not a CI measurement (the retest flow), moved here from lab-2. One
-# approved ZAP active scan of the retest service and three signed replays that verify its finding, taken at
+# A projection, not a CI measurement (the retest flow). It ran here until maintainer
+# an earlier decision took it back to lab-2, and batch 17 moved it here again when lab-5 took the browser egress tests:
+# lab-4 records 64 + 450.44 + 1272.077 = 1786.517 s and lab-2 2063.995 s. One approved ZAP
+# active scan of the retest service and three signed replays that verify its finding, taken at
 # tests/test_m3b_exit.py's 74.69 s in lab-3, which runs one such scan and three such replays on the same stand-in,
 # beside two refused calls. Four retests of three replay calls each, 12 calls, each taken at
 # tests/test_m3b_state_change.py's whole 12.422 s in lab-3, which sends one signed replay on the stand-in beside three
@@ -164,3 +190,40 @@ install_seconds = 450.44
 # start the stopped service again, 5 s each, 30 s. 74.69 + 149.064 + 15 + 30 = 268.754. Replaced with the measured
 # number after lab-4's first run with this module.
 "tests/live/test_m3b_retest.py" = 268.754
+
+# The fifth lab job: batch 17's changes brought lab to lab-4 to 8892.193 s
+# between them (lab 2114.208 s, lab-2 2332.749 s, lab-3 2344.973 s and lab-4 2100.263 s), 252.193 s over four times the
+# 2160 s warning line, so no move among the four could keep each under it. lab-5 takes two modules, each unchanged at
+# the seconds it had: lab-4's tests/live/test_browser_egress_live.py and lab-3's tests/live/test_smuggle_cache_live.py,
+# and M3b part 16's retest test goes from lab-2 to lab-4. That leaves lab at 2114.208 s, lab-2 at 2063.995 s, lab-3 at
+# 1903.553 s, lab-4 at 1786.517 s and lab-5 at 1538.36 s, all under the warning line.
+[lab-5]
+# A projection, not a CI measurement: lab-5 has lab-4's steps, so it is taken at lab-4's projected 64 s, itself the
+# larger of lab-2's 64 s and lab-3's 60 s, measured on run 47091893550. Replaced by the measured number after lab-5's
+# first run.
+setup_seconds = 64
+# A projection, not a CI measurement: every lab job's first module pays the same knight tools install, so it is taken
+# at lab-4's projected 450.44 s, itself the larger of lab-2's 450.44 s and lab-3's 421.6 s, measured on run
+# 47091893550, paid here by the first test of tests/live/test_browser_egress_live.py. Replaced by the measured number
+# after lab-5's first run.
+install_seconds = 450.44
+
+[lab-5.modules]
+# Re-anchored onto 2e1e40269: the browser egress live tests ran in lab-4 in place of
+# tests/live/test_crash_points_live.py, which moved to lab-2, so lab-4 recorded 2100.263 s, under the warning line.
+# Re-anchored onto 3ac7ef8a3 beside M3b part 16's retest test, which an earlier decision had moved to lab-4 from lab-2,
+# lab-4 came to 2100.263 + 268.754 = 2369.017 s, over the 2160 s warning line, so an earlier decision took the retest test
+# back to lab-2 and the crash points on to lab. Train 17 moved these tests here, unchanged.
+# The unreached target commit adds live case A, a browse of a closed port: its one run took 17.9 s for the whole
+# pytest session at a 5-minute load of 13.4, which holds the test's call and an image rebuild from the cache, so it is
+# an upper bound. 17.9 s plus 5 percent is 18.8 s, and 563.7 plus 18.8 is 582.5. Replaced with the measured number
+# after lab-5's first run with this module.
+"tests/live/test_browser_egress_live.py" = 582.5
+# The staging lab's live test of smugglex and the Web Cache Vulnerability
+# Scanner, measured on the Linux test machine at 441.42 s with its whole setup left in (the debut tools' install, which built the
+# naabu and wcvs images there, and the staging profile's start), live run A of 2026-12-14. It took lab-3 to
+# 2253.573 s, past the 2160 s warning line, so M3b part 5's account test and part 6's swap test moved to lab-2 together.
+# In batch 17's fold, beside part 10's WebSocket test, lab-3 came to 2344.973 s with it, so batch 17
+# moved it here, unchanged. Replaced with the measured number after lab-5's first run with
+# this module.
+"tests/live/test_smuggle_cache_live.py" = 441.42

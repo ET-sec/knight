@@ -962,6 +962,28 @@ def build(tmp_path: Path, keys: tuple[Path, Path], monkeypatch: Any, quote: bool
     ai_found = garak_scan(ledger)
     origin = pyrit_scan(ledger)
     obtained = confirm_scan(ledger, origin)
+    # A browser capture through Playwright's HTTP Archive (HAR) parser, kept under its field, exchanges, which a run record holds now that
+    # run.REFUSED_FIELDS refuses only a WebSocket capture's frames. Every request is on the call's origin, as the run loop
+    # keeps it. serverIPAddress is left as written: the parser never reads it, and an address of it that reached a
+    # record would be no marker and no word, so the walk would find it uncovered.
+    har = Marker(ledger, "browse").json(json.loads((FIXTURES / "har" / "lab-browse.har").read_text()), skip=("serverIPAddress",))
+    for exchange in har["log"]["entries"]:
+        # A header name is the page's or the server's to choose. Marker leaves one that is a word of Knight's, such as
+        # cookie or authorization, so each of those is marked here, but for the names the parser keys on to keep a
+        # value or a Location.
+        for side in ("request", "response"):
+            for header in exchange[side]["headers"]:
+                if not MARKER.search(header["name"]) and header["name"].lower() not in (*parse.HAR_VALUE_HEADERS, "location"):
+                    header["name"] = ledger.issue("S", "browse", "text")
+        # A content type the parser keeps, marked, where Marker left the fixture's as a word of Knight's. The ledger
+        # holds the whole type and subtype, the value the record holds, as every other source's value is held whole.
+        content = exchange["response"]["content"]
+        if not MARKER.search(content.get("mimeType", "")):
+            content["mimeType"] = ledger.issue("S", "browse", "text", value="text/" + ledger.fresh())
+    keep_record(ledger, "playwright_har_v1", json.dumps(har).encode(),
+                {"engagement": ENGAGEMENT, "run_id": "c3", "lane": "web", "tool": "playwright", "profile": "browse", "target": TARGET,
+                 "resolved_address": APPROVED, "inputs": {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]}},
+                {"origin": {"scheme": "http", "port": 3000}}, each={"target": TARGET})
     # A failed call whose full text quotes the tool's output, kept only in its record.
     sealed.key(ENGAGEMENT)
     run.write_record(run.Result("failed", {**SCAN, "run_id": "f1", "resolved_address": APPROVED}, reasons=["the tool exited with an error"],

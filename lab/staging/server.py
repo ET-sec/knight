@@ -1,0 +1,553 @@
+#!/usr/local/bin/python
+"""The staging lab profile's front end: an edge proxy, a cache and an origin, one script in three roles.
+
+The first argument names the role. Each role listens on the one internal lab network under its own alias, and each
+sends on to the next alone, at the fixed name and port UPSTREAM gives: the edge to the cache, the cache to the origin.
+No name or address ever comes from a request.
+
+- edge, at edge.lab.test, is the front end smugglex and the web cache scanner are pointed at. On WEAK_PORT it reads a
+  request's body by Content-Length alone, ignores Transfer-Encoding, and sends the request's own bytes to the cache on
+  a pooled keep-alive connection, which a later request from any client takes again once it is free. The cache reads
+  Transfer-Encoding: chunked before Content-Length, so the bytes a request carries after its last chunk become the
+  head of the next request on that connection, whoever sends it: the planted CL.TE disagreement. A request never waits
+  on a connection in use, so a probe the cache is still reading holds no other client's request. On CLEAN_PORT it
+  answers 400 to a request that carries both headers or a Transfer-Encoding other than exactly chunked, reads a
+  chunked body itself, and sends each request on a fresh connection that closes after the reply, so nothing is left
+  over.
+- cache, at cache.lab.test, keeps the replies to GET in memory only, keyed on the Host header, the path and the whole
+  query string, for CACHE_SECONDS each and at most CACHE_ENTRIES of them, empty at start, and marks every reply
+  X-Cache: hit or miss. It keeps a reply the origin marks public, and any reply on a path that ends in a STATIC suffix,
+  whatever the origin says. A reply that names headers in Vary is kept for those headers' values alone.
+- origin, at origin.lab.test, answers the pages. / is public and writes the X-Forwarded-Host header into its link, the
+  one planted case the web cache scanner's profile reaches, since it tests / alone. /poison/ writes the X-Forwarded-Host header, which no cache key
+  holds, into a link on a public page; /clean/ ignores the header; /vary/ writes it too and answers Vary:
+  X-Forwarded-Host. /account/ and every path under it answer the same private account page with Cache-Control:
+  no-store, so the cache keeps it at /account/x.css by the suffix alone: the planted deception.
+
+lab/answers/staging.yaml names what each tool must report here (SMUGGLING and CACHE_CASES below). Every read is bounded:
+a request or reply head by HEADER_CAP, a body by BODY_CAP, a socket read by READ_TIMEOUT from a client and by
+UPSTREAM_TIMEOUT from the next role. It keeps nothing on disk and logs no request. Standard library only.
+"""
+
+from __future__ import annotations
+
+import collections
+import html
+import select
+import socket
+import socketserver
+import sys
+import threading
+import time
+from collections.abc import Callable
+from typing import NamedTuple
+
+# The roles in the order compose starts them, each under its alias on the lab network.
+HOSTS = {"origin": "origin.lab.test", "cache": "cache.lab.test", "edge": "edge.lab.test"}
+ROLES = tuple(HOSTS)
+WEAK_PORT = 8080
+CLEAN_PORT = 8081
+CACHE_PORT = 8080
+ORIGIN_PORT = 8080
+PORTS = {"origin": (ORIGIN_PORT,), "cache": (CACHE_PORT,), "edge": (WEAK_PORT, CLEAN_PORT)}
+UPSTREAM = {"origin": None, "cache": (HOSTS["origin"], ORIGIN_PORT), "edge": (HOSTS["cache"], CACHE_PORT)}
+HEADER_CAP = 8 * 1024
+HEADER_LINES = 100
+BODY_CAP = 64 * 1024
+READ_TIMEOUT = 15.0
+UPSTREAM_TIMEOUT = 20.0
+# A connection that ends is drained for at most this long, so a refused request's unread bytes do not reset the reply.
+LINGER_SECONDS = 1.0
+# The weak edge's idle connections to the cache: at most this many wait to be taken again; one more is closed.
+POOL_IDLE = 8
+CACHE_SECONDS = 30
+CACHE_ENTRIES = 256
+UNKEYED = "X-Forwarded-Host"
+STATIC = (".css", ".js", ".png", ".svg", ".ico")
+ACCOUNT = "Signed in as lab-user. Saved address: 1 Lab Street, Testville."
+# The planted cases, which lab/answers/staging.yaml lists and tests/test_lab.py ties to it: on each edge port, the
+# smuggling finding smugglex must give, and the cache finding the web cache scanner must give at /, the one URL its
+# profile reaches. /poison/, /clean/, /vary/ and the deception at /account/x.css stay as pages, held by unit tests,
+# and are out of the key: the profile has no path input, and a signed path input is not built now.
+SMUGGLING = {WEAK_PORT: "CL.TE", CLEAN_PORT: "none"}
+CACHE_CASES = {"/": "unkeyed header"}
+# Headers that belong to one connection: never sent on, and set afresh by the role that writes.
+HOP = frozenset({"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade",
+                 "content-length"})
+REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 413: "Content Too Large",
+           431: "Request Header Fields Too Large", 502: "Bad Gateway", 504: "Gateway Timeout"}
+HEX = frozenset(b"0123456789abcdefABCDEF")
+METHOD = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+Headers = list[tuple[str, str]]
+
+
+class HttpError(Exception):
+    """A request this role refuses with `status`, after which the connection closes."""
+
+    def __init__(self, status: int, why: str) -> None:
+        super().__init__(why)
+        self.status = status
+
+
+def _first(headers: Headers, name: str) -> str | None:
+    name = name.lower()
+    return next((value for key, value in headers if key.lower() == name), None)
+
+
+class Request(NamedTuple):
+    method: str
+    target: str
+    headers: Headers
+    body: bytes = b""
+    version: str = "HTTP/1.1"
+    # The head's own bytes as read, which the weak edge sends on unchanged.
+    head: bytes = b""
+
+    def header(self, name: str) -> str | None:
+        return _first(self.headers, name)
+
+
+class Reply(NamedTuple):
+    status: int
+    headers: Headers
+    body: bytes = b""
+
+    def header(self, name: str) -> str | None:
+        return _first(self.headers, name)
+
+
+def _header_lines(lines: list[bytes]) -> Headers:
+    if len(lines) > HEADER_LINES:
+        raise HttpError(431, "too many header lines")
+    headers = []
+    for line in lines:
+        if line[:1] in (b" ", b"\t"):
+            raise HttpError(400, "a folded header line")
+        name, sep, value = line.decode("latin-1").partition(":")
+        if not sep or not name or any(c in name for c in " \t"):
+            raise HttpError(400, "a malformed header line")
+        headers.append((name, value.strip(" \t")))
+    return headers
+
+
+def _read_lines(rfile, first: bool) -> tuple[list[bytes], bytes] | None:
+    """The lines of one head up to its blank line, and its bytes; None when the stream ends before any. With `first`,
+    blank lines before the first line are skipped, as a server may (RFC 9112, section 2.2)."""
+    raw, lines, taken = bytearray(), [], 0
+    while True:
+        line = rfile.readline(HEADER_CAP + 1)
+        taken += len(line)
+        if taken > HEADER_CAP:
+            raise HttpError(431, "the head is too large")
+        if not line:
+            if not lines:
+                return None
+            raise HttpError(400, "the head ended early")
+        if line in (b"\r\n", b"\n"):
+            if not lines and first:
+                continue
+            raw += line
+            return lines, bytes(raw)
+        raw += line
+        lines.append(line.rstrip(b"\r\n"))
+
+
+def content_length(headers: Headers) -> int | None:
+    values = [value for name, value in headers if name.lower() == "content-length"]
+    if not values:
+        return None
+    if len(set(values)) != 1 or not values[0].isascii() or not values[0].isdigit() or len(values[0]) > 12:
+        raise HttpError(400, "a malformed Content-Length")
+    if int(values[0]) > BODY_CAP:
+        raise HttpError(413, "the body is too large")
+    return int(values[0])
+
+
+def transfer_encoding(headers: Headers) -> str | None:
+    values = [value for name, value in headers if name.lower() == "transfer-encoding"]
+    return ", ".join(values) if values else None
+
+
+def read_exact(rfile, size: int) -> bytes:
+    data = rfile.read(size) if size else b""
+    if len(data) != size:
+        raise HttpError(400, "the body ended early")
+    return data
+
+
+def read_chunked(rfile) -> bytes:
+    body = bytearray()
+    while True:
+        line = rfile.readline(64)
+        size = line.split(b";", 1)[0].strip()
+        if not line.endswith(b"\n") or not size or len(size) > 8 or not set(size) <= HEX:
+            raise HttpError(400, "a malformed chunk size")
+        if int(size, 16) == 0:
+            break
+        if len(body) + int(size, 16) > BODY_CAP:
+            raise HttpError(413, "the body is too large")
+        body += read_exact(rfile, int(size, 16))
+        if rfile.readline(3) not in (b"\r\n", b"\n"):
+            raise HttpError(400, "a chunk does not end where its size says")
+    taken = 0
+    while (line := rfile.readline(HEADER_CAP + 1)) not in (b"\r\n", b"\n"):
+        taken += len(line)
+        if not line:
+            raise HttpError(400, "the trailer ended early")
+        if taken > HEADER_CAP:
+            raise HttpError(431, "the trailer is too large")
+    return bytes(body)
+
+
+def read_request(rfile, mode: str) -> Request | None:
+    """One request from `rfile`, or None when the stream ends first. `mode` is how the body is read: weak, by
+    Content-Length alone; clean, refusing Content-Length beside Transfer-Encoding and any Transfer-Encoding but exactly
+    chunked; first, by Transfer-Encoding: chunked before Content-Length, as the cache and the origin read it."""
+    found = _read_lines(rfile, first=True)
+    if found is None:
+        return None
+    lines, raw = found
+    words = lines[0].decode("latin-1").split(" ")
+    if len(words) != 3 or not words[0] or not set(words[0]) <= METHOD or len(words[0]) > 16:
+        raise HttpError(400, "a malformed request line")
+    method, target, version = words
+    if not target.startswith("/") or version not in ("HTTP/1.1", "HTTP/1.0"):
+        raise HttpError(400, "a malformed request line")
+    headers = _header_lines(lines[1:])
+    length, coding = content_length(headers), transfer_encoding(headers)
+    if mode == "weak":
+        body = read_exact(rfile, length or 0)
+    elif mode == "clean" and coding is not None and (length is not None or coding != "chunked"):
+        raise HttpError(400, "Transfer-Encoding is refused beside Content-Length or as anything but chunked")
+    elif coding is not None:
+        if coding.lower() != "chunked":
+            raise HttpError(400, "a Transfer-Encoding other than chunked")
+        body = read_chunked(rfile)
+    else:
+        body = read_exact(rfile, length or 0)
+    return Request(method, target, headers, body, version, raw)
+
+
+def read_reply(rfile, head_only: bool) -> tuple[Reply, bool]:
+    """One reply from the next role and whether it closes its connection after it."""
+    found = _read_lines(rfile, first=False)
+    if found is None:
+        raise HttpError(502, "the next role closed the connection")
+    lines, _ = found
+    words = lines[0].decode("latin-1").split(" ", 2)
+    if len(words) < 2 or not words[0].startswith("HTTP/1.") or not words[1].isdigit() or not 100 <= int(words[1]) <= 599:
+        raise HttpError(502, "a malformed status line")
+    headers = _header_lines(lines[1:])
+    length = content_length(headers)
+    if length is None:
+        raise HttpError(502, "a reply with no Content-Length")
+    body = b"" if head_only else read_exact(rfile, length)
+    close = "close" in (_first(headers, "Connection") or "").lower()
+    return Reply(int(words[1]), [(n, v) for n, v in headers if n.lower() not in HOP], body), close
+
+
+def request_bytes(request: Request, close: bool) -> bytes:
+    """The request written afresh: its own line and headers but the connection's, its body's length, and Connection."""
+    lines = [f"{request.method} {request.target} {request.version}"]
+    lines += [f"{name}: {value}" for name, value in request.headers if name.lower() not in HOP]
+    lines += [f"Content-Length: {len(request.body)}", "Connection: close" if close else "Connection: keep-alive"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + request.body
+
+
+def reply_bytes(reply: Reply, close: bool, head_only: bool = False) -> bytes:
+    lines = [f"HTTP/1.1 {reply.status} {REASONS.get(reply.status, 'Status')}"]
+    lines += [f"{name}: {value}" for name, value in reply.headers if name.lower() not in HOP]
+    lines += [f"Content-Length: {len(reply.body)}", "Connection: close" if close else "Connection: keep-alive"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (b"" if head_only else reply.body)
+
+
+def wants_close(request: Request) -> bool:
+    said = (request.header("Connection") or "").lower()
+    return "close" in said or (request.version == "HTTP/1.0" and "keep-alive" not in said)
+
+
+def _page(status: int, title: str, body: str, *headers: tuple[str, str]) -> Reply:
+    text = f"<!doctype html>\n<html><head><title>{title}</title></head><body>\n{body}\n</body></html>\n"
+    return Reply(status, [("Content-Type", "text/html; charset=utf-8"), *headers], text.encode())
+
+
+def _link(host: str) -> str:
+    return f'<link rel="stylesheet" href="http://{html.escape(host, quote=True)}/static/site.css">'
+
+
+def origin(request: Request) -> Reply:
+    """The origin's answer to any method: the pages the module docstring lists, and 404 elsewhere."""
+    path = request.target.split("?", 1)[0]
+    public = ("Cache-Control", "public, max-age=30")
+    if path == "/poison/":
+        return _page(200, "poison", _link(request.header(UNKEYED) or HOSTS["edge"]), public)
+    if path == "/clean/":
+        return _page(200, "clean", _link(HOSTS["edge"]), public)
+    if path == "/vary/":
+        return _page(200, "vary", _link(request.header(UNKEYED) or HOSTS["edge"]), public, ("Vary", UNKEYED))
+    if path == "/account" or path.startswith("/account/"):
+        return _page(200, "account", f"<p>{ACCOUNT}</p>", ("Cache-Control", "no-store, private"))
+    if path == "/":
+        # The one URL the cache scanner's profile tests (wcvs/cache.py runs it on / alone): public, so the key check
+        # sees a hit on its own knightcb value, and it writes the unkeyed header as /poison/ does.
+        links = "".join(f'<a href="{name}">{name}</a>\n' for name in ("/poison/", "/clean/", "/vary/", "/account/"))
+        return _page(200, "staging", _link(request.header(UNKEYED) or HOSTS["edge"]) + "\n" + links, public)
+    return _page(404, "not found", f"<p>no page at {html.escape(path)}</p>", ("Cache-Control", "no-store"))
+
+
+def _error(status: int, why: str) -> Reply:
+    return Reply(status, [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")], f"{why}\n".encode())
+
+
+def _marked(reply: Reply, word: str) -> Reply:
+    return Reply(reply.status, [(n, v) for n, v in reply.headers if n.lower() != "x-cache"] + [("X-Cache", word)], reply.body)
+
+
+class Entry(NamedTuple):
+    reply: Reply
+    expires: float
+    # Each header the origin's Vary names, with this request's value of it: the entry answers only those values.
+    vary: tuple[tuple[str, str], ...]
+
+
+class Cache:
+    """The cache's store and its answer to one request; `fetch` asks the origin."""
+
+    def __init__(self, fetch: Callable[[Request], Reply], clock: Callable[[], float] = time.monotonic) -> None:
+        self.fetch, self.clock = fetch, clock
+        self.entries: collections.OrderedDict[tuple[str, str, str], Entry] = collections.OrderedDict()
+        self.lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def answer(self, request: Request) -> Reply:
+        if request.method != "GET":
+            return _marked(self.fetch(request), "miss")
+        path, mark, query = request.target.partition("?")
+        key = ((request.header("Host") or "").lower(), path, mark + query)
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is not None and entry.expires <= self.clock():
+                del self.entries[key]
+                entry = None
+            if entry is not None and all((request.header(name) or "") == value for name, value in entry.vary):
+                return _marked(entry.reply, "hit")
+        reply = self.fetch(request)
+        vary = self._kept(path, reply)
+        if vary is not None:
+            with self.lock:
+                now = self.clock()
+                self.entries.pop(key, None)
+                for old in [k for k, e in self.entries.items() if e.expires <= now]:
+                    del self.entries[old]
+                while len(self.entries) >= CACHE_ENTRIES:
+                    self.entries.popitem(last=False)
+                self.entries[key] = Entry(reply, now + CACHE_SECONDS, tuple((name, request.header(name) or "") for name in vary))
+        return _marked(reply, "miss")
+
+    @staticmethod
+    def _kept(path: str, reply: Reply) -> list[str] | None:
+        """The Vary names a reply is kept under, or None when it is not kept."""
+        control = (reply.header("Cache-Control") or "").lower()
+        if reply.status != 200 or len(reply.body) > BODY_CAP:
+            return None
+        if not path.lower().endswith(STATIC) and "public" not in control:
+            return None
+        names = [name.strip() for name in (reply.header("Vary") or "").split(",") if name.strip()]
+        return None if "*" in names else names
+
+    def serve(self, rfile, wfile) -> bool:
+        request = read_request(rfile, "first")
+        if request is None:
+            return False
+        close = wants_close(request)
+        wfile.write(reply_bytes(self.answer(request), close, request.method == "HEAD"))
+        return not close
+
+
+def _exchange(upstream: tuple[str, int], data: bytes, head_only: bool) -> Reply:
+    """Send `data` on a fresh connection to the next role and read its one reply; a failure is the role's own 502 or 504."""
+    try:
+        with socket.create_connection(upstream, timeout=UPSTREAM_TIMEOUT) as conn, conn.makefile("rb") as rfile:
+            conn.sendall(data)
+            return read_reply(rfile, head_only)[0]
+    except TimeoutError:
+        return _error(504, "the next role did not answer in time")
+    except (OSError, HttpError):
+        return _error(502, "the next role gave no reply")
+
+
+def upstream_fetch(upstream: tuple[str, int]) -> Callable[[Request], Reply]:
+    def fetch(request: Request) -> Reply:
+        return _exchange(upstream, request_bytes(request, close=True), request.method == "HEAD")
+    return fetch
+
+
+def serve_origin(rfile, wfile) -> bool:
+    request = read_request(rfile, "first")
+    if request is None:
+        return False
+    close = wants_close(request)
+    wfile.write(reply_bytes(origin(request), close, request.method == "HEAD"))
+    return not close
+
+
+class Edge:
+    """The edge's two ports: weak on a pool of keep-alive connections to the cache, clean on a fresh one per request.
+
+    The weak port takes the idle connection given back last, or opens one when none is idle, and gives it back after a
+    reply that leaves it open. So a request that takes a connection after a smuggled request reads the bytes that
+    request left on it, whoever sends it: the planted CL.TE. A connection in use is no other request's to wait on: a
+    probe that leaves the cache waiting for the rest of a chunk holds its own connection alone, and a request from
+    another client connection takes another (one lock held across the whole round trip made a scanner's
+    control requests wait behind its attack, so they looked as slow as it). The lock guards the idle list alone.
+    """
+
+    def __init__(self, upstream: tuple[str, int]) -> None:
+        self.upstream = upstream
+        self.idle: list[tuple[socket.socket, object]] = []
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _close(pair: tuple[socket.socket, object]) -> None:
+        conn, rfile = pair
+        for one in (rfile, conn):
+            try:
+                one.close()
+            except OSError:
+                pass
+
+    def _take(self) -> tuple[socket.socket, object]:
+        """The idle connection given back last, passing over one the cache has closed or written to unasked, or a new
+        one when none is idle."""
+        with self.lock:
+            while self.idle:
+                pair = self.idle.pop()
+                if not select.select([pair[0]], [], [], 0)[0]:
+                    return pair
+                self._close(pair)
+        conn = socket.create_connection(self.upstream, timeout=UPSTREAM_TIMEOUT)
+        return conn, conn.makefile("rb")
+
+    def _give_back(self, pair: tuple[socket.socket, object]) -> None:
+        """Keep `pair` for the next request, or close it when POOL_IDLE connections already wait."""
+        with self.lock:
+            if len(self.idle) < POOL_IDLE:
+                self.idle.append(pair)
+                return
+        self._close(pair)
+
+    def _pooled(self, data: bytes, head_only: bool) -> Reply:
+        """Send `data` on a pooled connection and read the cache's one reply; a connection that failed is closed."""
+        pair = None
+        try:
+            pair = self._take()
+            conn, rfile = pair
+            conn.sendall(data)
+            reply, close = read_reply(rfile, head_only)
+        except TimeoutError:
+            if pair is not None:
+                self._close(pair)
+            return _error(504, "the cache did not answer in time")
+        except (OSError, ValueError, HttpError):
+            if pair is not None:
+                self._close(pair)
+            return _error(502, "the cache gave no reply")
+        if close:
+            self._close(pair)
+        else:
+            self._give_back(pair)
+        return reply
+
+    def _send(self, request: Request, reply: Reply, wfile) -> bool:
+        close = wants_close(request) or reply.status in (502, 504)
+        wfile.write(reply_bytes(reply, close, request.method == "HEAD"))
+        return not close
+
+    def weak(self, rfile, wfile) -> bool:
+        request = read_request(rfile, "weak")
+        if request is None:
+            return False
+        return self._send(request, self._pooled(request.head + request.body, request.method == "HEAD"), wfile)
+
+    def clean(self, rfile, wfile) -> bool:
+        request = read_request(rfile, "clean")
+        if request is None:
+            return False
+        return self._send(request, _exchange(self.upstream, request_bytes(request, close=True), request.method == "HEAD"), wfile)
+
+
+class Handler(socketserver.StreamRequestHandler):
+    """One client connection: requests in turn until the client or the role ends it."""
+
+    def setup(self) -> None:
+        self.timeout = self.server.read_timeout
+        super().setup()
+
+    def handle(self) -> None:
+        try:
+            while self.server.one(self.rfile, self.wfile):
+                pass
+        except HttpError as refused:
+            try:
+                self.wfile.write(reply_bytes(_error(refused.status, str(refused)), close=True))
+            except OSError:
+                return
+        except (OSError, ValueError):
+            # A read that ran out of time or a connection the other side reset: nothing more is said on it.
+            return
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        except OSError:
+            pass
+        # A lingering close: end the sending half, then read what the client still sends, a bounded amount for a
+        # bounded time, so closing over unread bytes does not reset the connection before the client reads the reply.
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(LINGER_SECONDS)
+            taken = 0
+            while taken <= 2 * BODY_CAP and (chunk := self.connection.recv(65536)):
+                taken += len(chunk)
+        except OSError:
+            pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], one: Callable[..., bool]) -> None:
+        self.one, self.read_timeout = one, READ_TIMEOUT
+        super().__init__(address, Handler)
+
+
+def servers(role: str, bind: str, ports: tuple[int, ...], upstream: tuple[str, int] | None) -> list[Server]:
+    """The listening servers of `role` on `bind` at `ports`, sending on to `upstream`; none is started."""
+    if role == "origin":
+        return [Server((bind, ports[0]), serve_origin)]
+    if role == "cache":
+        return [Server((bind, ports[0]), Cache(upstream_fetch(upstream)).serve)]
+    edge = Edge(upstream)
+    return [Server((bind, ports[0]), edge.weak), Server((bind, ports[1]), edge.clean)]
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[1] not in ROLES:
+        print(f"usage: server.py {'|'.join(ROLES)}", file=sys.stderr)
+        return 2
+    role = argv[1]
+    threads = [threading.Thread(target=one.serve_forever, daemon=True) for one in servers(role, "0.0.0.0", PORTS[role], UPSTREAM[role])]
+    for thread in threads:
+        thread.start()
+    print(f"{role} listening", flush=True)
+    for thread in threads:
+        thread.join()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

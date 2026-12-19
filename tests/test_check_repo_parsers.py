@@ -274,10 +274,9 @@ def test_a_profile_or_catalog_entry_naming_a_parser_whose_field_has_no_branch_fa
     # The catalog names a parser only in an osint source's map, so one naming a tool parser is refused by kind.
     files = {"catalog/tools.yaml": catalog(browser="playwright_har_v1")}
     mod = tree(CORPUS | profiles | files)
+    # run.py routes the HAR parser's exchanges, so its profile passes as nmap's does.
     assert check(mod) == [
         "catalog: browser osint parser 'playwright_har_v1' is not a registered osint parser",
-        "profiles/web/browser.yaml: parser 'playwright_har_v1' has the record field exchanges, which no branch of "
-        "src/knight/run.py routes (ROUTED_FIELDS)",
         "profiles/web/zap.websocket.yaml: parser 'zap_websocket_v1' has the record field frames, which no branch of "
         "src/knight/run.py routes (ROUTED_FIELDS)",
     ]

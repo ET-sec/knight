@@ -15,10 +15,16 @@
 # writes each copy but for its last byte, and then writes the last bytes together, one after another in one loop:
 # HTTP/1.1 last-byte synchronization, with no thread per copy. A connection it cannot open ends the burst before the
 # release, and no copy goes out whole. The harness refuses a call whose copies are more than the signed scope's
-# limits.requests_per_second_per_target, since they leave within milliseconds (run.burst_refusal). limit is the uses
+# limits.requests_per_second_per_target divided by the run's per_target, since they leave within milliseconds and
+# per_target calls may run at one target together (run.burst_refusal), and a burst starts only while no other call of
+# the engagement is open at its address or its target name (commit.burst_holders). limit is the uses
 # the action allows, 1 by default and below sends, which the template passes as --limit; the race judge reads it, and
 # the call is refused when it is not below its copies. Both inputs are in the argument hash, so another burst or limit
-# is another call to sign.
+# is another call to sign. --uses passes the finding's race row's read of the action's recorded uses, which the
+# harness fills from catalog/verification.yaml (web.race_uses), or none for a row that names no read; the tool sends
+# one GET of it one second before the burst and another one second after its last reply, with no session and no body,
+# so neither read falls in the burst's second, and the race judge needs both counts to back the replies. The read is in the
+# argument hash too. The count is the target's own word, as the replies are (LIMITATIONS.md).
 #
 # Plain http only: a burst goes straight to the approved address on knight-net, never through the egress proxy, and a
 # state-changing replay has no trust source for an https certificate there (LIMITATIONS.md), so there is no https mode.
@@ -61,15 +67,20 @@ inputs:
   # The uses the action allows: more successes than this is a race.
   limit: {type: int, min: 1, max: 9, default: 1}
 argv_by_profile:
-  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --burst, --limit, "{inputs.limit}", --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "{inputs.sends}", --ordinal, "{inputs.ordinal}", --gap, "0", --state, --burst, --limit, "{inputs.limit}", --uses, "{replay.uses}", --body-b64, "{replay.body_encoded}", --body-sha256, "{inputs.body}", --content-type, "{inputs.content_type}"]
 forbidden_flags: []
 capabilities: []
-# The burst's one 20 second cut fits well inside this.
+# The burst's one 20 second cut fits inside this, and with a read so do the two 10 second reads and the second either
+# side of the burst: 42 seconds at most (replay/replay.py DEADLINE_SECONDS, USES_SECONDS and USES_GAP_SECONDS, which
+# tests/test_replay.py holds under this).
 timeout_seconds: 60
 memory: 128m
 pids: 16
 parser: replay_burst_v1
 evidence: [stdout_jsonl]
-# What `knight plan --estimate` counts (decision 0017): the call's sends input, the copies.
+# What `knight plan --estimate` counts (decision 0017): the call's sends input, the copies. A call whose row names a
+# read of the action's uses sends two GETs more, which the count leaves out and more_when names, so the estimate a
+# person reads before signing says so.
 estimate:
   requests_at_most: sends
+  more_when: the finding's race row names a read of the action's uses; the tool then sends one GET of it a second before the burst and another a second after, two requests more

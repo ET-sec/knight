@@ -1,0 +1,1251 @@
+{
+ "about": "Step lists for browser/browse.py read_steps and knight.profile.steps_refusal alike, each with the refusal both give, or null where both take it (tests/test_browser.py).",
+ "rows": [
+  {
+   "why": "one open",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "open, click, capture",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "capture"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "every role a click takes",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "checkbox",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "menuitem",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "option",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "radio",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "switch",
+     "name": "x"
+    },
+    {
+     "type": "click",
+     "role": "tab",
+     "name": "x"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a path of 2048 printable characters",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a path with every printable mark but the backslash",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a name of 256 characters",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a name of spaces, quotes, a backslash, a command and a switch",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": " a \"b\" 'c' \\ $(id); \\n --no-sandbox "
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "a name past ASCII, from Latin-1 to outside the Basic Multilingual Plane",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "\u00a0caf\u00e9 \u4e2d \ud83d\ude00"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "32 steps",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "16 opens",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "8 captures",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "keys in any order",
+   "steps": [
+    {
+     "path": "/a",
+     "type": "open"
+    },
+    {
+     "name": "Account",
+     "type": "click",
+     "role": "link"
+    }
+   ],
+   "refused": null
+  },
+  {
+   "why": "no steps",
+   "steps": [],
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "33 steps",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    }
+   ],
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "an object, not a list",
+   "steps": {
+    "steps": [
+     {
+      "type": "open",
+      "path": "/"
+     }
+    ]
+   },
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "a string, not a list",
+   "steps": "[{\"type\": \"open\", \"path\": \"/\"}]",
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "a number",
+   "steps": 3,
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "null",
+   "steps": null,
+   "refused": "the step list must be a JSON array of 1 to 32 steps"
+  },
+  {
+   "why": "17 opens",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": "the step list opens more than 16 pages"
+  },
+  {
+   "why": "9 captures",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    },
+    {
+     "type": "capture"
+    }
+   ],
+   "refused": "the step list captures more than 8 screenshots"
+  },
+  {
+   "why": "a click first",
+   "steps": [
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account"
+    }
+   ],
+   "refused": "the first step must be open"
+  },
+  {
+   "why": "a capture first",
+   "steps": [
+    {
+     "type": "capture"
+    },
+    {
+     "type": "open",
+     "path": "/"
+    }
+   ],
+   "refused": "the first step must be open"
+  },
+  {
+   "why": "a script step",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "script",
+     "source": "document.cookie"
+    }
+   ],
+   "refused": "step 2: type 'script' is not one of open, click, capture"
+  },
+  {
+   "why": "a fill step",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "fill",
+     "role": "textbox",
+     "name": "Email",
+     "value": "x"
+    }
+   ],
+   "refused": "step 2: type 'fill' is not one of open, click, capture"
+  },
+  {
+   "why": "an evaluate step",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "evaluate",
+     "script": "1"
+    }
+   ],
+   "refused": "step 2: type 'evaluate' is not one of open, click, capture"
+  },
+  {
+   "why": "a type in upper case",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "Click",
+     "role": "link",
+     "name": "x"
+    }
+   ],
+   "refused": "step 2: type 'Click' is not one of open, click, capture"
+  },
+  {
+   "why": "a type that is a number",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": 1
+    }
+   ],
+   "refused": "step 2: type 1 is not one of open, click, capture"
+  },
+  {
+   "why": "a type that is true",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": true
+    }
+   ],
+   "refused": "step 2: type True is not one of open, click, capture"
+  },
+  {
+   "why": "no type",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "role": "link"
+    }
+   ],
+   "refused": "step 2: type None is not one of open, click, capture"
+  },
+  {
+   "why": "a step that is a string",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    "click"
+   ],
+   "refused": "step 2: each step must be a JSON object"
+  },
+  {
+   "why": "a step that is a list",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    [
+     "click"
+    ]
+   ],
+   "refused": "step 2: each step must be a JSON object"
+  },
+  {
+   "why": "a click by selector",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "selector": "#login"
+    }
+   ],
+   "refused": "step 2: a click step holds type, role and name and nothing else"
+  },
+  {
+   "why": "a click with a script key",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "Account",
+     "js": "1"
+    }
+   ],
+   "refused": "step 2: a click step holds type, role and name and nothing else"
+  },
+  {
+   "why": "a click with no name",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link"
+    }
+   ],
+   "refused": "step 2: a click step holds type, role and name and nothing else"
+  },
+  {
+   "why": "a textbox role",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "textbox",
+     "name": "Email"
+    }
+   ],
+   "refused": "step 2: role 'textbox' is not one a click takes"
+  },
+  {
+   "why": "a role in upper case",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "Button",
+     "name": "x"
+    }
+   ],
+   "refused": "step 2: role 'Button' is not one a click takes"
+  },
+  {
+   "why": "a role that is a list",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": [
+      "button"
+     ],
+     "name": "x"
+    }
+   ],
+   "refused": "step 2: role ['button'] is not one a click takes"
+  },
+  {
+   "why": "an empty name",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": ""
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name of 257 characters",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "button",
+     "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with a newline",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\nb"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with a tab",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\tb"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with NUL",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\u0000b"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with DEL",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\u007fb"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with a C1 control",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\u0085b"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name with the last C1 control",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": "a\u009fb"
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a name that is a number",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "click",
+     "role": "link",
+     "name": 7
+    }
+   ],
+   "refused": "step 2: name must be 1 to 256 characters with no control character"
+  },
+  {
+   "why": "a full address for a path",
+   "steps": [
+    {
+     "type": "open",
+     "path": "https://elsewhere.test/"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path that starts with //",
+   "steps": [
+    {
+     "type": "open",
+     "path": "//elsewhere.test/"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path with a backslash",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/\\elsewhere.test"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path with a space",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/a b"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path past ASCII",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/caf\u00e9"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path with a newline",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/a\n"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path with DEL",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/a\u007f"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "an empty path",
+   "steps": [
+    {
+     "type": "open",
+     "path": ""
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path of 2049 characters",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "a path that is a number",
+   "steps": [
+    {
+     "type": "open",
+     "path": 7
+    }
+   ],
+   "refused": "step 1: path must start with one / and hold printable ASCII only, at most 2048 characters"
+  },
+  {
+   "why": "an open with headers",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/",
+     "headers": {}
+    }
+   ],
+   "refused": "step 1: an open step holds type and path and nothing else"
+  },
+  {
+   "why": "an open with no path",
+   "steps": [
+    {
+     "type": "open"
+    }
+   ],
+   "refused": "step 1: an open step holds type and path and nothing else"
+  },
+  {
+   "why": "a capture of the full page",
+   "steps": [
+    {
+     "type": "open",
+     "path": "/"
+    },
+    {
+     "type": "capture",
+     "full_page": true
+    }
+   ],
+   "refused": "step 2: a capture step holds type and nothing else"
+  }
+ ]
+}

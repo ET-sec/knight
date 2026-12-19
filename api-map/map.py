@@ -7,9 +7,14 @@ port, with the in-scope name sent as the Host header. No cookie, no Authorizatio
 sent, a redirect is recorded and never followed, and nothing but GET is ever sent. The egress guard drops traffic to
 any other address anyway.
 
-Each body is read through a cap (MAX_BODY), asking for no compression, and a script past the cap is kept and read up
-to it, with `truncated: true`. The text is then read by a tokenizer, `endpoints`: one pass over the characters that
-finds string and template literals, skips comments, and keeps a literal only when it is a path of the origin: one that
+Each body is read through a cap (MAX_BODY, 1 MiB), asking for no compression. A script past the cap is refused before
+the scan: its record keeps its status and the digest and size of the bytes read, with `truncated: true`, and a line on
+stderr names the refusal (PAST_CAP). The scan keeps every literal it finds until it returns, so a body of empty
+literals costs it about 116 bytes of memory for each of its bytes, and the cap holds that within the profile's 256m. A
+read that broke before the body's end is kept and scanned as far as it came, with `truncated: true` too.
+
+The text of a body within the cap is read by a tokenizer, `endpoints`: one pass over the characters that finds string
+and template literals, skips comments, and keeps a literal only when it is a path of the origin: one that
 starts with a single slash, or an absolute URL whose scheme, name and port are the origin's. A query or fragment is cut
 off, and a variable segment (a template's `${...}`, a `{name}` or a `:name` segment) is written `{}`. The method word is
 taken when it sits in the same call: fetch with no options is GET, a fetch whose options give a literal method takes
@@ -22,7 +27,11 @@ summary record. Each script keeps at most MAX_PER_SCRIPT endpoints and the run M
 MAX_PATH characters; Knight's parser (api_map_v1) reads the whole output as untrusted and checks every value again.
 Logs go to stderr only.
 
-The run keeps its own deadline, DEADLINE_MARGIN before the profile's timeout, and starts no request past it. It sends
+The run keeps its own deadline, DEADLINE_MARGIN before the profile's timeout, and starts no request past it, a pacing
+wait that crosses it included. Each fetch has a deadline of its own too, FETCH_SECONDS or the run's, whichever comes
+first, for its connection, TLS handshake, head and body together: no connect waits past it, and a watchdog shuts the
+socket's descriptor there, so a reply sent one byte at a time ends at it, under REQUEST_TIMEOUT for each read. A head
+not whole by then is no answer, and a body still arriving is kept as far as it came, with `truncated: true`. It sends
 no faster than --rate. It reached its target when at least one script got any HTTP status; when none did, it exits
 NOT_REACHED after its summary, and Knight records a failed call.
 """
@@ -37,16 +46,19 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 from dataclasses import dataclass
 
-MAX_BODY = 4 * 1024 * 1024  # bytes kept from one script; past it the read stops
+MAX_BODY = 1024 * 1024  # bytes kept from one script; past it the read stops and the script is refused before the scan
+PAST_CAP = f"refused before the scan: the body is past the body cap of {MAX_BODY} bytes"
 MAX_SCRIPTS = 64
 MAX_PATH = 256
 MAX_PER_SCRIPT = 512
 MAX_ENDPOINTS = 4096
 MAX_FIELD = 256
-REQUEST_TIMEOUT = 20
+REQUEST_TIMEOUT = 20  # seconds one socket read may wait
+FETCH_SECONDS = 60  # seconds one fetch may take, its connection, head and body together
 DEADLINE_MARGIN = 60
 NOT_REACHED = 4
 USER_AGENT = "knight-api-map (authorized security test)"
@@ -285,35 +297,76 @@ class _Connection(http.client.HTTPSConnection):
         super().__init__(address, port, timeout=REQUEST_TIMEOUT, context=context)
         self._name = name
         self._context = context
+        # The fetch's deadline, which stops the connection before its handshake when it came while the socket connected.
+        self.expired: threading.Event | None = None
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._name)
+        # wrap_socket detaches `sock`, so the watchdog is handed the TLS socket before any byte of the handshake, which
+        # then runs on it, under the fetch's deadline.
+        tls = self._context.wrap_socket(sock, server_hostname=self._name, do_handshake_on_connect=False)
+        self.sock = tls
+        if self.expired is not None and self.expired.is_set():
+            raise TimeoutError("the fetch's deadline passed before its handshake")
+        tls.do_handshake()
 
 
-def fetch(args: argparse.Namespace, path: str) -> tuple[int, str | None, bytes, bool]:
-    """One GET of `path`: (status, content type, body up to MAX_BODY, truncated). Raises OSError or HTTPException when
-    no status line arrives."""
+def _expire(conn: http.client.HTTPConnection, expired: threading.Event) -> None:
+    """A fetch's deadline, run by its watchdog: shut the descriptor of the connection's socket, so a read waiting on it
+    ends now. It is socket.socket's own shutdown, under TLS too: SSLSocket.shutdown drops its TLS object before it
+    shuts, and a read in flight in the main thread would then raise ValueError or AttributeError, which nothing catches,
+    or take the raw bytes as the body."""
+    expired.set()
+    sock = conn.sock
+    if sock is not None:
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def fetch(args: argparse.Namespace, path: str, until: float) -> tuple[int, str | None, bytes, bool, bool]:
+    """One GET of `path` by the monotonic time `until`: (status, content type, body up to MAX_BODY, truncated, past
+    the cap). Truncated when the body kept is not the whole body: past the cap, a read that broke before its end, or a
+    body still arriving at `until`. Raises OSError or HTTPException when no status line arrives by then."""
     conn: http.client.HTTPConnection
+    left = until - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("the fetch's deadline passed before it connected")
+    expired = threading.Event()
     if args.scheme == "https":
         conn = _Connection(args.address, args.port, args.host)
+        conn.expired = expired
     else:
         conn = http.client.HTTPConnection(args.address, args.port, timeout=REQUEST_TIMEOUT)
+    # No connect, handshake or read waits past the fetch's deadline, so a fetch begun near the run's deadline ends by it.
+    conn.timeout = min(REQUEST_TIMEOUT, left)
     host = args.host if args.port in (80, 443) else f"{args.host}:{args.port}"
+    watchdog = threading.Timer(max(0.0, until - time.monotonic()), _expire, (conn, expired))
+    watchdog.start()
     try:
+        conn.connect()
+        if expired.is_set():
+            # The deadline came while the socket was not yet there to shut.
+            raise TimeoutError("the fetch's deadline passed while it connected")
         conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
         for name, value in (("Host", host), ("User-Agent", USER_AGENT), ("Accept", "*/*"),
                             ("Accept-Encoding", "identity"), ("Connection", "close")):
             conn.putheader(name, value)
         conn.endheaders()
         response = conn.getresponse()
+        if expired.is_set():
+            # The head may have ended only because the watchdog shut the socket: a head not whole by then is no answer.
+            raise TimeoutError("the fetch's deadline passed before its head was whole")
         ctype = response.getheader("Content-Type")
         body = bytearray()
-        truncated = False
+        truncated = past_cap = False
         if 200 <= response.status < 300:
-            while len(body) <= MAX_BODY:
+            while len(body) <= MAX_BODY and not expired.is_set():
                 try:
-                    chunk = response.read(min(65536, MAX_BODY + 1 - len(body)))
+                    # One read of the socket at most, so a read the watchdog cuts loses no byte that came before it,
+                    # in a chunked body too.
+                    chunk = response.read1(min(65536, MAX_BODY + 1 - len(body)))
                 except (OSError, http.client.HTTPException):
                     truncated = True
                     break
@@ -322,9 +375,13 @@ def fetch(args: argparse.Namespace, path: str) -> tuple[int, str | None, bytes, 
                 body += chunk
             if len(body) > MAX_BODY:
                 del body[MAX_BODY:]
-                truncated = True
-        return response.status, None if ctype is None else ctype[:MAX_FIELD], bytes(body), truncated
+                truncated = past_cap = True
+            # A reply that closed short of its Content-Length gives an empty read and no error: http.client still counts
+            # the bytes it owes, None for a chunked body or one read to the close, so a body that ends owing any is cut.
+            truncated = truncated or expired.is_set() or bool(response.length)
+        return response.status, None if ctype is None else ctype[:MAX_FIELD], bytes(body), truncated, past_cap
     finally:
+        watchdog.cancel()
         conn.close()
 
 
@@ -372,9 +429,13 @@ def main(argv: list[str] | None = None) -> int:
         wait = last + gap - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+            if time.monotonic() >= deadline:
+                stopped = "deadline"
+                break
         last = time.monotonic()
         try:
-            status, ctype, body, truncated = fetch(args, path)
+            until = min(time.monotonic() + FETCH_SECONDS, deadline)
+            status, ctype, body, truncated, past_cap = fetch(args, path, until)
         except (OSError, http.client.HTTPException) as exc:
             print(f"api-map: {path}: no answer ({type(exc).__name__})", file=sys.stderr)
             emit({"kind": "script", "path": path, "status": None, "content_type": None, "sha256": None, "size": 0,
@@ -386,6 +447,9 @@ def main(argv: list[str] | None = None) -> int:
         emit({"kind": "script", "path": path, "status": status, "content_type": ctype, "sha256": digest,
               "size": len(body), "truncated": truncated})
         if not ok or stopped == "cap":
+            continue
+        if past_cap:
+            print(f"api-map: {path}: {PAST_CAP}", file=sys.stderr)
             continue
         room = min(MAX_PER_SCRIPT, MAX_ENDPOINTS - total)
         for e in endpoints(body.decode("utf-8", "replace"), origin, room):

@@ -1883,3 +1883,40 @@ def test_an_api_map_template_the_scrub_cuts_at_its_cap_says_so():
     no_cut_placeholder(cut["path_template"])
     assert cut["template_truncated"] is True and short["template_truncated"] is False
     assert loot.VALID["path_template"](cut["path_template"])
+
+
+def api_map_by_script(by_script):
+    """api_map_v1's candidates for these scripts and the templates each names, in order."""
+    lines, total = [], 0
+    for script_path, templates in by_script.items():
+        digest = hashlib.sha256(script_path.encode()).hexdigest()
+        lines.append({"kind": "script", "path": script_path, "status": 200, "content_type": "text/javascript",
+                      "sha256": digest, "size": 1, "truncated": False})
+        for offset, template in enumerate(templates):
+            lines.append({"kind": "endpoint", "script": script_path, "script_sha256": digest, "path": template,
+                          "method": None, "offset": offset})
+        total += len(templates)
+    lines.append({"kind": "summary", "scripts": len(by_script), "answered": len(by_script), "endpoints": total,
+                  "reached": True, "stopped": None})
+    rows = parse.api_map_v1(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+    assert len(rows) == total  # each template is one of the origin, so none is dropped
+    return rows
+
+
+#  The scrub replaced a value it found in one record
+# in every record of the batch, so one script's literal `/a&key=api/v1/users` made `api/v1/users` a secret and blanked
+# it from every other script's candidates. The API map's scrub is now scoped by script (loot.SCOPES): a value one script
+# shows is replaced in all that script's candidates, and in another script's only once a detector reads it there, here
+# a token that a replacement in that script exposes. Failed before: scrub took no scope.
+def test_an_api_map_value_is_replaced_only_in_the_candidates_of_a_script_that_shows_it():
+    sess = "SESSIONVALUE98765"
+    jwt = "eyJ" + "A" * 24 + "." + "eyJ" + "B" * 24 + "." + "C" * 32
+    rows = api_map_by_script({"/static/upload.js": ["/a&key=api/v1/users", "/api/v1/users", f"/a/{jwt}"],
+                              "/static/app.js": ["/api/v1/users/{}/orders", f"/b&token={sess}", f"/{sess}{jwt}"]})
+    out, count = loot.scrub(ENGAGEMENT, "m3", "api-map", rows, loot.FIELDS["api_map_v1"],
+                            scope=loot.SCOPES["api_map_v1"])
+    upload, app = [r["path_template"] for r in out[:3]], [r["path_template"] for r in out[3:]]
+    assert not any("api/v1/users" in t or jwt in t for t in upload), upload
+    assert app[0] == "/api/v1/users/{}/orders"
+    assert sess not in app[1] + app[2] and jwt not in app[2], app
+    assert count == 3

@@ -28,3 +28,10 @@ def test_everything_the_code_reads_from_repo_root_is_bundled():
     bundled = set(_resources())
     for needed in NEEDED:
         assert needed in bundled, needed
+
+
+def test_the_browser_build_folder_is_bundled():
+    # images.ensure builds an image from its folder under repo_root, so an installed knight needs browser/ there too.
+    assert "browser" in _resources()
+    assert "graft browser" in (ROOT / "MANIFEST.in").read_text().split("\n")
+    assert (ROOT / "browser" / "Dockerfile").is_file() and (ROOT / "browser" / "browse.py").is_file()

@@ -6,6 +6,7 @@ Knight can check. OPA has no row: it is the gate's judge, pinned in src/knight/o
 release.
 """
 
+import datetime
 import hashlib
 import os
 import shutil
@@ -63,24 +64,29 @@ def table(tmp_path):
 def test_the_trust_table_in_the_checkout_has_no_problem():
     assert supply.problems() == []
     assert [row.tool for row in supply.trust_rows()] == ["nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan",
-                                                               "pyrit", "invoke-atomic", "playwright"]
+                                                               "pyrit", "invoke-atomic", "smugglex", "web-cache-vulnerability-scanner",
+                                                               "playwright"]
 
 
 def test_every_third_party_build_folder_has_a_trust_row():
     rows = {row.tool: row for row in supply.trust_rows()}
     catalog = tools.rows()
     built = {r["tool"] for r in catalog if r["origin"] == "third_party" and r["status"] == "current" and r["builds"]}
-    assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit"}
+    assert built == {"nmap", "naabu", "zap", "scrapling", "garak", "mcp-scan", "pyrit", "playwright", "smugglex",
+                     "web-cache-vulnerability-scanner"}
     assert built <= set(rows)
     assert not {r["tool"] for r in catalog if r["origin"] != "third_party"} & set(rows)
     # The defaults spike P3 confirms or replaces (plan, Stop and ask 3).
     assert {tool: row.kind for tool, row in rows.items()} == {
         "nmap": "openpgp", "naabu": "gosumdb", "zap": "registry_digest", "scrapling": "pypi_hash", "garak": "pypi_hash",
-        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "playwright": "none"}
+        "mcp-scan": "pypi_hash", "pyrit": "pypi_hash", "invoke-atomic": "none", "smugglex": "none",
+        "web-cache-vulnerability-scanner": "gosumdb",
+        "playwright": "pypi_hash"}
     assert rows["nmap"].hosts == ("nmap.org",)
     assert rows["naabu"].hosts == ("proxy.golang.org", "sum.golang.org")
     assert rows["zap"].hosts == ("ghcr.io",)
     assert rows["scrapling"].hosts == ("pypi.org", "files.pythonhosted.org")
+    assert rows["playwright"].hosts == ("pypi.org", "files.pythonhosted.org")
 
 
 def test_a_garak_trust_row_is_present_and_names_its_identity_or_its_exemption():
@@ -120,8 +126,77 @@ def test_an_mcp_scan_trust_row_pins_the_wheel_hash_with_its_exemption():
 def test_the_exempt_set_holds_exactly_the_tools_the_plan_names():
     # A pin, so the set cannot grow by accident: ZAP, the Scrapling crawler and garak,
     # mcp-scan, Snyk Agent Scan, on garak's conditions, and PyRIT on the same conditions,
-    # and invoke-atomic, whose upstreams publish no signature Knight can check.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
+    # invoke-atomic, whose upstreams publish no signature Knight can check,
+    # Playwright with its hash-only row, and smugglex, whose upstream
+    # publishes a .sha256 file and no signature.
+    # The Web Cache Vulnerability Scanner was on it until Knight built it from source, as it builds naabu.
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
+                                                   "playwright", "smugglex"})
+
+
+def test_a_smugglex_trust_row_is_kind_none_with_its_ruled_exemption_and_cooldown():
+    # smugglex installs by its pinned SHA-256 alone. Its row is kind none with a 7 day cooldown, as for an
+    # upstream that signs nothing, its second source is the .sha256 file the release publishes beside each tarball, the
+    # row's comment says the exemption is ruled, and the comment above NO_IDENTITY_EXEMPT says why, with its date.
+    [row] = [row for row in supply.trust_rows() if row.tool == "smugglex"]
+    assert (row.kind, row.identity, row.key_file, row.file_sha256, row.cooldown_days) == ("none", "", "", "", 7)
+    assert row.hosts == ("github.com",)
+    assert row.second_source == ("the .sha256 file the release publishes beside each tarball, github.com/hahwul/smugglex",)
+    # The release was published at least the cooldown before it was pinned, on the day it was exempted.
+    entry = supply.read_lock("smugglex")
+    released = datetime.date.fromisoformat(entry["released"])
+    assert released == datetime.date(2026, 9, 23)
+    assert released + datetime.timedelta(days=row.cooldown_days) <= datetime.date(2026, 12, 7)
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    raw = text[text.index("# Checked 2026-12-07: smugglex"):text.index("  - tool: smugglex")]
+    block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
+    for named in ("smugglex publishes no signature Knight can check", "a .sha256 file beside each Linux tarball",
+                  "pins both Linux tarballs by SHA-256", "ADD --checksum", "more than 7 days before it was pinned",
+                  "a decision of 2026-12-07", "supply.NO_IDENTITY_EXEMPT"):
+        assert named in block, named
+    assert "refuses to fetch it" not in block and "until a decision exempts it" not in block
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("smugglex joined on 2026-12-07", "in a form Knight checks", "publishes no signature", ".sha256",
+                  "prebuilt binary", "SHA-256 alone"):
+        assert named in comment, named
+
+
+def test_a_cache_scanner_trust_row_is_gosumdb_as_naabus_and_off_the_exempt_list():
+    # The Web Cache Vulnerability Scanner is built from source at the commit tagged
+    # 2.0.0, as naabu is built, so its row has naabu's kind, identity and hosts, the Go checksum database's, with a 7 day
+    # cooldown. It left the exempt list it joined, and both the row's comment and the comment above
+    # NO_IDENTITY_EXEMPT say so, with the date it joined.
+    tool = "web-cache-vulnerability-scanner"
+    rows = {row.tool: row for row in supply.trust_rows()}
+    row, naabu = rows[tool], rows["naabu"]
+    assert (row.kind, row.identity, row.hosts) == ("gosumdb", naabu.identity, naabu.hosts)
+    assert (row.key_file, row.file_sha256, row.second_source, row.cooldown_days) == ("", "", (), 7)
+    assert tool not in supply.NO_IDENTITY_EXEMPT
+    # The commit was published at least the cooldown before it was pinned.
+    entry = supply.read_lock("wcvs")
+    released = datetime.date.fromisoformat(entry["released"])
+    assert released == datetime.date(2025, 8, 24)
+    assert released + datetime.timedelta(days=row.cooldown_days) <= datetime.date(2026, 12, 13)
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    raw = text[text.index("# The Web Cache Vulnerability Scanner publishes no signature"):text.index(f"  - tool: {tool}")]
+    block = " ".join(line.strip().removeprefix("#").strip() for line in raw.splitlines())
+    for named in ("from 2026-12-10 it installed its prebuilt binary", "on the exempt list", "builds it from source at the commit tagged 2.0.0", "as naabu is built",
+                  "checks every module against go.sum", "pinned for a later release", "more than 7 days before it was pinned"):
+        assert named in block, named
+    lines = (REPO / "src" / "knight" / "supply.py").read_text(encoding="utf-8").splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith("NO_IDENTITY_EXEMPT = ")][0]
+    start = at
+    while lines[start - 1].startswith("# "):
+        start -= 1
+    comment = " ".join(line.removeprefix("# ") for line in lines[start:at])
+    for named in ("The Web Cache Vulnerability Scanner was on this set from 2026-12-10", "it is held by go.sum, not by name",
+                  "builds it from source", "gosumdb"):
+        assert named in comment, named
 
 
 def test_an_invoke_atomic_trust_row_is_kind_none_with_its_dated_comment_and_exemption():
@@ -166,7 +241,7 @@ def test_the_judge_has_no_row_under_another_spelling(table):
 @pytest.mark.parametrize("tool", ["zap", "scrapling", "playwright"])
 def test_a_row_whose_upstream_does_not_sign_needs_a_second_source(table, tool):
     table.edit(tool, second_source=[])
-    kind = {"zap": "registry_digest", "scrapling": "pypi_hash", "playwright": "none"}[tool]
+    kind = {"zap": "registry_digest", "scrapling": "pypi_hash", "playwright": "pypi_hash"}[tool]
     assert table.problems() == [f"{tool}: kind {kind} has no signature Knight checks, so second_source must name at "
                                 "least one second source"]
 
@@ -326,3 +401,27 @@ def test_trust_rows_are_read_only_from_the_checkout(monkeypatch):
     [nmap] = [row for row in rows if row.tool == "nmap"]
     assert (nmap.kind, nmap.identity) == ("openpgp", NMAP_FINGERPRINT)
     assert nmap.key == (REPO / "config" / "supply" / "keys" / "nmap.asc").read_bytes()
+
+
+def test_playwright_is_hash_only_and_exempt_by_name_with_its_pins_in_place():
+    # Playwright's row is pypi_hash and the tool joins NO_IDENTITY_EXEMPT, on three
+    # conditions: every wheel pinned by hash, the base image pinned by digest, and a dated line in the trust file
+    # saying no publisher identity is checked and why.
+    row = {r.tool: r for r in supply.trust_rows()}["playwright"]
+    assert (row.kind, row.identity, row.key_file, row.cooldown_days) == ("pypi_hash", "", "", 7)
+    assert "playwright" in supply.NO_IDENTITY_EXEMPT and supply.exempt(row)
+    browser = REPO / "browser"
+    assert supply._hashed_tree(browser) == []
+    assert supply._digest_bases(browser) == []
+    assert supply._fetches(browser) == []
+    pinned = {line.split(" ")[0] for line in supply._logical_lines((browser / "requirements.txt").read_text(encoding="utf-8"))
+              if line and not line.startswith("#")}
+    assert pinned == {"greenlet==3.5.6", "playwright==1.64.0", "pyee==14.0.0", "typing-extensions==4.16.0"}
+    text = (REPO / "config" / "supply" / "trust.yaml").read_text(encoding="utf-8")
+    comment = text.split("  - tool: playwright", 1)[0].rsplit("cooldown_days", 1)[1]
+    assert "2026-11-13: no publisher identity is checked for Playwright" in " ".join(comment.replace("#", " ").split())
+    # The catalog names browser/ as Playwright's wrapper, so the folder takes a lock,
+    # and the lock passes the pin check of its hash-only row.
+    assert supply.locked_folders()["browser"] == "playwright"
+    assert supply.lock_problems() == []
+    assert supply.read_lock("browser")["signer"] == {"kind": "pypi_hash", "identity": ""}

@@ -1,0 +1,39 @@
+# The answer key for the bundled lab's staging profile (`knight lab up --staging`): what the front end at edge.lab.test
+# holds, and which findings smugglex and the web cache scanner must report there and which they must leave alone.
+# Version 1, every value tied by tests/test_lab.py to the one place it comes from: the host and the two hosts that are
+# not targets from the network aliases in lab/compose.yaml, the ports from the edge's healthcheck and
+# lab/staging/server.py, and each case from the server's SMUGGLING and CACHE_CASES tables.
+#
+# The edge is the one target. On its weak port it reads a body by Content-Length alone and sends the request's bytes to
+# the cache on a pooled connection that a later request takes again, while the cache reads Transfer-Encoding: chunked
+# first: a CL.TE disagreement. A request never waits on a connection in use.
+# On its clean port it refuses a request that carries both headers and sends each request on its own connection, so
+# smugglex reports nothing there. Behind the edge, the cache keys each reply on the host, the path and the whole query
+# string. The origin answers / as public and writes the X-Forwarded-Host header, which the key leaves out, into its
+# link: the cache finding, at the one URL the web cache scanner's profile reaches (it tests / alone, with no crawl).
+# The deception case is out of this key: the profile has no path input, and a signed path input is not built now.
+# /poison/, /clean/, /vary/ and the account page under /account/ stay in the server as pages the unit
+# tests hold, and are not in this key for the same reason.
+#
+# cache.lab.test and origin.lab.test are behind the edge and are never targets: the gate refuses a call to either
+# under the lab scope and under the staging scope a test signs. A test marks edge.lab.test staging in the scope it
+# signs; examples/scope/lab.yaml marks nothing.
+#
+# It is a regression key for this lab. The edge, the cache and the origin are one script with planted weaknesses; the
+# key makes no claim about any real proxy or cache.
+version: 1
+host: edge.lab.test
+ports: {weak: 8080, clean: 8081}
+not_targets: [cache.lab.test, origin.lab.test]
+smuggling:
+  tool: smugglex
+  # smugglex 0.4.0 names this CL.TE timing probe te-cl; the live test reads the probe, not the name.
+  cases:
+    - {port: 8080, finding: CL.TE}
+    - {port: 8081, finding: none}
+cache:
+  tool: web-cache-vulnerability-scanner
+  port: 8080
+  header: X-Forwarded-Host
+  cases:
+    - {path: /, finding: unkeyed header}

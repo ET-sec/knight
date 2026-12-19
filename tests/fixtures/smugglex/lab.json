@@ -1,0 +1,77 @@
+{
+  "smugglex_version": "0.4.0",
+  "timestamp": "2026-12-14T06:44:16.827822878+00:00",
+  "results": [
+    {
+      "target": "http://172.24.1.13:8080/",
+      "method": "POST",
+      "timestamp": "2026-12-14T06:44:16.827814452+00:00",
+      "checks": [
+        {
+          "check_type": "cl-te",
+          "vulnerable": false,
+          "payload_index": null,
+          "normal_status": "HTTP/1.1 200 OK",
+          "attack_status": null,
+          "normal_duration_ms": 2,
+          "attack_duration_ms": null,
+          "timestamp": "2026-12-14T06:42:50.732269767+00:00"
+        },
+        {
+          "check_type": "te-cl",
+          "vulnerable": true,
+          "payload_index": 0,
+          "normal_status": "HTTP/1.1 200 OK",
+          "attack_status": "Connection Timeout",
+          "normal_duration_ms": 1,
+          "attack_duration_ms": 10000,
+          "timestamp": "2026-12-14T06:43:30.753381588+00:00",
+          "payload": "POST / HTTP/1.1\r\nHost: edge.lab.test\r\nConnection: keep-alive\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n\r\n",
+          "confidence": "low",
+          "detection_signals": [
+            "connection_timeout",
+            "timing_anomaly:10000.0x",
+            "extreme_timing",
+            "body_divergence_vs_control",
+            "header_divergence_vs_control:2"
+          ]
+        },
+        {
+          "check_type": "te-te",
+          "vulnerable": false,
+          "payload_index": null,
+          "normal_status": "HTTP/1.1 200 OK",
+          "attack_status": null,
+          "normal_duration_ms": 1,
+          "attack_duration_ms": null,
+          "timestamp": "2026-12-14T06:43:34.246668489+00:00"
+        },
+        {
+          "check_type": "cl-edge",
+          "vulnerable": true,
+          "payload_index": 14,
+          "normal_status": "HTTP/1.1 200 OK",
+          "attack_status": "Connection Timeout",
+          "normal_duration_ms": 1,
+          "attack_duration_ms": 10000,
+          "timestamp": "2026-12-14T06:44:16.827805786+00:00",
+          "payload": "POST / HTTP/1.1\r\nHost: edge.lab.test\r\nConnection: keep-alive\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n0\r\n\r\n",
+          "confidence": "low",
+          "detection_signals": [
+            "connection_timeout",
+            "timing_anomaly:10000.0x",
+            "extreme_timing",
+            "body_divergence_vs_control",
+            "header_divergence_vs_control:2"
+          ]
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "total_targets": 1,
+    "vulnerable_targets": 1,
+    "total_checks": 4,
+    "vulnerable_checks": 2
+  }
+}

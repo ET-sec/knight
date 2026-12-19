@@ -39,6 +39,10 @@ def test_the_registry_names_the_tool_parsers_and_their_record_fields():
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
+        "smugglex_json_v1": "web_checks",
+        "wcvs_json_v1": "web_checks",
+        "seed_v1": "swaps",
+        "upgrade_v1": "upgrades",
     }
     entries = parsers.REGISTRY.items()
     assert all(e.kind in ("tool", "osint", "sensor") and e.name == n for n, e in entries)
@@ -211,9 +215,27 @@ def _ffuf_untyped():
     return json.dumps(_with(_recorded("ffuf", "ac.of-json.json"), ("results", 0, "content-type"), "")).encode()
 
 
+def _smugglex_answered():
+    # Built by hand from the made-up smugglex fixture: its one attack timed out, so its
+    # attack status is None; here the attack got a status line, so the key is seen set as well as empty.
+    return json.dumps(_with(_recorded("smugglex", "made-up.json"), ("results", 0, "checks", 0, "attack_status"),
+                            "HTTP/1.1 504 Gateway Timeout")).encode()
+
+
+def _wcvs_unmarked():
+    # Built by hand from the made-up Web Cache Vulnerability Scanner fixture: WCVS names no cache
+    # header for the site, so the indicator is seen empty as well as set.
+    return json.dumps(_with(_recorded("wcvs", "made-up.json"), ("websites", 0, "cacheIndicator"), "")).encode()
+
+
 # Each tool parser's recorded outputs, and outputs that reach the branches those leave out: a host with no status, a
 # port with no state or service, a full service, a page with every header and a form, a replay send with no request
 # hash, no status and no start time.
+# One handshake the upgrade mode prints for a reply that switched, and one for a reply that did not.
+UPGRADED = {"status": 101, "upgrade_ok": True, "accept_ok": True, "head_sha256": "a" * 64, "head_bytes": 129,
+            "request_sha256": "b" * 64}
+UPGRADE_REFUSED = dict(UPGRADED, status=403, upgrade_ok=False, accept_ok=None)
+
 OUTPUTS = {
     "nmap_xml_v1": [
         (FIXTURES / "nmap" / "juice-shop.xml").read_bytes(),
@@ -241,7 +263,13 @@ OUTPUTS = {
             "error": "the burst was not released, so no copy went out whole: ConnectionRefusedError: refused",
             "started": started,
         }).encode() + b"\n" for n, started in ((1, "2026-12-07T09:00:00.000000Z"), (2, ""))
-    )],
+    ), *(b"".join(
+        # A burst that read the action's uses, each count seen set and null.
+        json.dumps({
+            "send": n, "request_sha256": "ab" * 32, "status": 409, "headers": [], "body_b64": "", "body_truncated": False,
+            "started": "2026-12-07T09:00:00.000000Z", "uses_before": before, "uses_after": after,
+        }).encode() + b"\n" for n in (1, 2)
+    ) for before, after in ((None, 3), (5, None)))],
     "replay_v1": [p.read_bytes() for p in sorted((FIXTURES / "replay").glob("*.jsonl")) if p.name != "hostile.jsonl"] + [
         json.dumps({
             "send": 1, "request_sha256": None, "status": None, "headers": [["Server", "nginx"], ["X-Other", "y"]], "body_b64": "",
@@ -261,9 +289,22 @@ OUTPUTS = {
         + b'{"entry_type":"knight_tls","tls_version":"tls1.2","tls_groups":["unknown"],"peer_cert_sha256s":["'
         + b"a" * 64 + b'"],"peer_cert_count":1,"peer_keys":[{"type":"rsa","size":2048}],"tls_suite":"legacy"}\n',
     ],
-    # The recorded-style captures (tests/fixtures/har/, built by hand): between them every nullable key is None and set.
+    # The recorded-style captures (tests/fixtures/har/, built by hand), and one HTTP Archive (HAR) another writer could
+    # hand in with a request body's text in it: since A2c the fixtures hold browse.py's stored shape, whose request
+    # body the record leaves null, so the inline one sets it. Between them every nullable key is None and set.
     "playwright_har_v1": [
         p.read_bytes() for p in sorted((FIXTURES / "har").glob("*.har"))
+    ] + [
+        json.dumps({"log": {"version": "1.2", "entries": [{
+            "startedDateTime": "2026-11-09T10:00:00.000Z", "time": 5,
+            "request": {"method": "POST", "url": "https://192.0.2.10/login", "headers": [],
+                        "postData": {"mimeType": "text/plain", "text": "a=b"}},
+            "response": {"status": 200, "headers": [], "content": {"size": 0, "mimeType": "text/plain"}},
+        }, {
+            "startedDateTime": "2026-11-09T10:00:01.000Z", "time": 5,
+            "request": {"method": "GET", "url": "https://192.0.2.10/odd", "headers": []},
+            "response": {"status": "abc", "headers": [], "content": {"size": 0, "mimeType": "text/plain"}},
+        }]}}).encode(),
     ],
     # The recorded-style captures (tests/fixtures/websocket/, built by hand): a message leaves the alert keys None and an
     # alert the frame keys, and between them every other nullable key is None and set.
@@ -348,6 +389,40 @@ OUTPUTS = {
         json.dumps({"owner_signin_status": None, "actor_signin_status": None, "rounds": None, "error": "bad_frame",
                     "nonce": "d" * 64}).encode() + b"\n",
     ],
+    # The made-up smugglex fixture, built from the shape smugglex's source writes, not recorded from a run,
+    # the case built by hand from it whose attack got a status line, and the report of the staging
+    # lab's weak port recorded from live run A.
+    "smugglex_json_v1": [(FIXTURES / "smugglex" / "made-up.json").read_bytes(), _smugglex_answered(),
+                         (FIXTURES / "smugglex" / "lab.json").read_bytes()],
+    # The made-up Web Cache Vulnerability Scanner fixture, built from the shape WCVS 2.0.0's source writes,
+    # the case built by hand from it that names no cache header, and the report of the staging lab recorded from a live
+    # run, through the wrapper.
+    "wcvs_json_v1": [(FIXTURES / "wcvs" / "made-up.json").read_bytes(), _wcvs_unmarked(),
+                     (FIXTURES / "wcvs" / "lab.json").read_bytes()],
+    # Built by hand as signin.py --seed prints them: a seeded read whole, one whose write
+    # timed out (the canary's hash kept, no write status, no rounds), and one refused before any connection.
+    "seed_v1": [
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": "b" * 64,
+                    "rounds": [{who: {"status": 200, "body_sha256": "a" * 64, "body_bytes": 40, "canary_seen": True}
+                                for who in ("owner", "actor")}
+                               | {"none": {"status": 401, "body_sha256": "f" * 64, "body_bytes": 9, "canary_seen": False}}] * 3,
+                    "error": None, "nonce": "c" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": None, "canary_sha256": "b" * 64,
+                    "rounds": None, "error": "timeout", "nonce": "e" * 64}).encode() + b"\n",
+        json.dumps({"owner_signin_status": None, "actor_signin_status": None, "seed_status": None, "canary_sha256": None,
+                    "rounds": None, "error": "bad_frame", "nonce": "d" * 64}).encode() + b"\n",
+    ],
+    # Built by hand as signin.py --upgrade prints them: three rounds whole, three 101s with their
+    # accept checked and a 403 with no accept flag in each, and one refused before any connection, which sets the error
+    # alone.
+    "upgrade_v1": [
+        json.dumps({"signin_status": 200, "samesite": "lax", "secure": True, "partitioned": False, "path": "covers",
+                    "kept": True, "rounds": [{"own": UPGRADED, "foreign_plain": UPGRADED, "foreign_fetch": UPGRADED,
+                                             "none": UPGRADE_REFUSED}] * 3,
+                    "error": None, "nonce": "c" * 64}).encode() + b"\n",
+        json.dumps({"signin_status": None, "samesite": None, "secure": None, "partitioned": None, "path": None,
+                    "kept": None, "rounds": None, "error": "bad_frame", "nonce": "d" * 64}).encode() + b"\n",
+    ],
 }
 
 
@@ -388,6 +463,10 @@ def test_parse_record_field_still_reads_the_same_table():
         "confirm_v1": "confirm_results",
         "api_map_v1": "api_endpoints",
         "swap_v1": "swaps",
+        "smugglex_json_v1": "web_checks",
+        "wcvs_json_v1": "web_checks",
+        "seed_v1": "swaps",
+        "upgrade_v1": "upgrades",
     }
 
 
@@ -471,7 +550,8 @@ def test_an_osint_facts_call_refuses_a_tool_parser_and_the_sensor_parser_by_its_
 # The test below failed before its fix: zap_json_v1 named no family, then naabu_json_v1, then replay_v1, then
 # crtsh_json_v1, then rdap_json_v1, then mail_posture_v1, then censys_host_v1 and shodan_host_v1, then garak_report_v1,
 # then playwright_har_v1, then zap_websocket_v1, then agent_scan_inspect_v1, then falco_json_v1, then sqlmap_json_v1 and
-# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1.
+# ffuf_json_v1, and agent_platform_v1, then canary_plant_v1, then pyrit_attack_v1, then signin_v1, then confirm_v1, then api_map_v1,
+# then smugglex_json_v1, then wcvs_json_v1.
 
 # The parsers with a family so far, each with the file under tests/injection/corpus/ it names.
 FAMILIES = {
@@ -504,6 +584,10 @@ FAMILIES = {
     "confirm_v1": "confirm",
     "api_map_v1": "api_map",
     "swap_v1": "swap",
+    "smugglex_json_v1": "smugglex",
+    "wcvs_json_v1": "wcvs",
+    "seed_v1": "seed",
+    "upgrade_v1": "upgrade",
 }
 
 
@@ -518,7 +602,8 @@ def test_each_registered_parser_names_the_family_the_table_gives():
 # --- M3b: the fixture parsers join the registry -------------------------------------------
 # The first and the third test below failed before their fix; the second passed before it and pins what it says.
 
-FIXTURE_ONLY = ("playwright_har_v1", "zap_websocket_v1")
+# The HTTP Archive (HAR) parser left this list when profiles/web/playwright.browse.yaml named it.
+FIXTURE_ONLY = ("zap_websocket_v1",)
 
 
 def test_the_registry_names_the_har_parser_with_record_field_exchanges_and_family_har():
@@ -544,14 +629,14 @@ def test_the_registry_names_the_har_parser_with_record_field_exchanges_and_famil
 
 
 def test_no_profile_names_a_fixture_only_parser():
-    """No profile names a parser that reads only fixtures so far, because run.py routes neither record field.
+    """No profile names a parser that reads only fixtures so far, because run.py does not route its record field.
 
     Before the M5 prep, run.py stored records of a field it did not route as assets after its foreign-address check, so
     a profile naming the HTTP Archive (HAR) parser would have filed browser exchanges as assets. run.py now refuses
     both fields (run.REFUSED_FIELDS): a call whose parser has one fails as the harness's and keeps nothing, so this
     test guards the profile side and that refusal the run side. The pull requests that add the M3b browser profile and
     the ZAP WebSocket profile each move their field from REFUSED_FIELDS to ROUTED_FIELDS with their run.py branch and
-    delete their half of this test.
+    delete their half of this test. The browser profile's pull request did so for the HAR parser.
     """
     import yaml
 
@@ -586,9 +671,9 @@ def test_every_record_field_is_routed_or_refused():
     assert not set(routed) & set(refused)
     assert set(routed) | set(refused) == fields
     assert sensed == {"alerts_seen", "callbacks"} and not sensed & (set(routed) | set(refused))
-    # The two fields no profile feeds yet stay refused until M3b part 7 (exchanges) and part 10 (frames) route them.
-    # Swaps, the swap mode's field, is routed since commit 5 added its arm.
-    assert set(refused) == {"exchanges", "frames"}
+    # exchanges are routed; the field no profile feeds yet stays refused until something routes it.
+    # Swaps, the swap mode's field, is routed; upgrades came with its parser and its arm together.
+    assert set(refused) == {"frames"}
 
 
 def test_the_har_parser_declares_every_key_it_writes_and_every_nullable_key_is_seen_both_ways():
@@ -608,6 +693,8 @@ def test_the_har_parser_declares_every_key_it_writes_and_every_nullable_key_is_s
             "started",
             "time_ms",
             "status",
+            "status_other",
+            "status_unread",
             "mime",
             "location",
             "request_body_sha256",

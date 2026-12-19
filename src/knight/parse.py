@@ -389,8 +389,9 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
     """One candidate per endpoint Knight's static API mapper (api-map/map.py) found, JSON Lines.
 
     The output repeats paths a target's scripts hold, so each line is taken by its kind and its exact keys and refused
-    otherwise. A script record names a path of the origin in printable ASCII (PATH), its status, and the digest and
-    size of the bytes the mapper read; an endpoint must name a script listed before it that gave bytes, with that
+    otherwise, a line that writes one key twice included, as signin_v1 and swap_v1 refuse it, so no value is read as
+    the last of two. A script record names a path of the origin in printable ASCII (PATH), its status, and the digest
+    and size of the bytes the mapper read; an endpoint must name a script listed before it that gave bytes, with that
     script's digest, so a record's source hash is the script's. An endpoint path that is not a template of the origin
     (API_TEMPLATE: a single leading slash, no query, no space, no non-ASCII character, `{}` for a variable segment,
     at most MAX_FIELD characters) is dropped, and a method outside API_METHODS becomes null. The summary comes last
@@ -408,9 +409,9 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
     for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
         if not raw.strip():
             continue
-        doc = loads(raw, f"api map line {n}")
+        doc = loads(raw, f"api map line {n}", unique_keys=True)
         kind = doc.get("kind") if isinstance(doc, dict) else None
-        if kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
+        if not isinstance(kind, str) or kind not in _API_KEYS or summary is not None or tuple(doc) != _API_KEYS[kind]:
             raise ParseError(f"api map line {n} is not a script, endpoint or summary record in its own keys, or comes "
                              f"after the summary")
         if kind == "summary":
@@ -477,6 +478,21 @@ def _api_endpoint(doc: dict[str, Any], n: int, scripts: dict[str, str | None]) -
         "via": "static",
         "basis": {"path_template": "inferred", "method": "inferred"},
     }
+
+
+API_MAP_UNLISTED = "the api map output names a script the harness did not list for the call"
+
+
+def api_map_check(records: list[dict[str, Any]], listed: Any) -> None:
+    """Refuse (ParseError) api_map_v1's candidates when one names a script that is not on `listed`, the call's own
+    api_map_scripts, the list the harness built and handed the tool: api_map_v1 holds each candidate to a script record
+    of the same output, and this holds that script to the call, so a script the tool names on its word alone is refused
+    as the parser's, in fixed words."""
+    scripts = frozenset(listed) if isinstance(listed, (list, tuple)) else frozenset()
+    for record in records:
+        source = record.get("source")
+        if not isinstance(source, dict) or source.get("path") not in scripts:
+            raise ParseError(API_MAP_UNLISTED)
 
 
 MAX_PORTS = 65535 * 2
@@ -752,6 +768,9 @@ REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/re
 REPLAY_HEADERS_MAX = 200  # headers in one reply
 # The copies one race call's burst sends (replay/replay.py BURST_MIN and BURST_MAX, profile.BURST_MIN and BURST_MAX).
 REPLAY_BURST_MIN, REPLAY_BURST_MAX = 2, 10
+# The action's recorded uses a burst read before and after it (replay/replay.py USES_MAX), on every copy's line or none.
+REPLAY_USES_KEYS = ("uses_before", "uses_after")
+REPLAY_USES_MAX = 2**31 - 1
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP token (RFC 9110)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -873,7 +892,9 @@ def replay_burst_v1(data: bytes) -> list[dict[str, Any]]:
     Each line is read exactly as a replay_v1 send line is (_replay_line): every field taken by name, typed and capped,
     header values kept only for the names the criteria read, the body kept only as its hash, length and markers. A
     burst holds from REPLAY_BURST_MIN to REPLAY_BURST_MAX lines, numbered from 1 in order, and no control line; the
-    lines are counted before any is decoded, and anything else is refused.
+    lines are counted before any is decoded, and anything else is refused. A burst that read the action's recorded
+    uses keeps them too (_burst_uses): uses_before and uses_after on every line or on none, each a whole number from 0
+    to REPLAY_USES_MAX or null, and one pair for the whole burst.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"race output is larger than {MAX_INPUT} bytes")
@@ -886,10 +907,33 @@ def replay_burst_v1(data: bytes) -> list[dict[str, Any]]:
         criteria = web.table()
     except VerifyError as exc:
         raise ParseError(f"race output cannot be read without its criteria table: {exc}") from exc
-    records = [_replay_line(loads(raw, f"race line {n}"), n, criteria) for n, raw in enumerate(lines, 1)]
+    docs = [loads(raw, f"race line {n}") for n, raw in enumerate(lines, 1)]
+    records = [_replay_line(doc, n, criteria) for n, doc in enumerate(docs, 1)]
     if any("control" in r for r in records):
         raise ParseError("race output holds a control line, which no burst sends")
-    return records
+    return _burst_uses(docs, records)
+
+
+def _burst_uses(docs: list[Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The burst's records with the action's recorded uses the tool read before and after it, uses_before and
+    uses_after: both on every line or on none, each a whole number from 0 to
+    REPLAY_USES_MAX or null, and the same two on every line, since the tool read them once for the whole burst."""
+    said = [{key for key in REPLAY_USES_KEYS if key in doc} for doc in docs]
+    if not any(said):
+        return records
+    pairs = set()
+    for n, (doc, keys) in enumerate(zip(docs, said, strict=True), 1):
+        if keys != set(REPLAY_USES_KEYS):
+            raise ParseError(f"race line {n}: uses_before and uses_after come together on every line or on none")
+        for key in REPLAY_USES_KEYS:
+            value = doc[key]
+            if value is not None and not (type(value) is int and 0 <= value <= REPLAY_USES_MAX):
+                raise ParseError(f"race line {n}: {key} is not a whole number from 0 to {REPLAY_USES_MAX} or null")
+        pairs.add((doc["uses_before"], doc["uses_after"]))
+    if len(pairs) != 1:
+        raise ParseError("race lines disagree on the action's uses, which the tool reads once for the whole burst")
+    ((before, after),) = pairs
+    return [{**record, "uses_before": before, "uses_after": after} for record in records]
 
 
 def replies_from_proxy(named: list[dict[str, Any]], parsed: list[Any], built: list[Any]) -> list[dict[str, Any] | None]:
@@ -1303,6 +1347,48 @@ HAR_STARTED = 40
 # The pseudo-headers of HTTP/2 and HTTP/3 (RFC 9113 section 8.3, RFC 9114 section 4.3, RFC 8441) a browser records with
 # the headers. No other name that is not an HTTP token is a header.
 HAR_PSEUDO = (":authority", ":method", ":path", ":protocol", ":scheme", ":status")
+# The status Playwright wrote, in the browser image, for every request that failed or was still pending at the page's
+# end. A server's own status line of 0, 99, 600, 999 or 1000 came through as that number (egress-evidence/
+# status-residual, Step 0).
+HAR_NO_REPLY = -1
+# The bound of status_other: a whole number outside 100 to 599, from HAR_NO_REPLY to 999, the most three digits can
+# write (a status code is three digits, RFC 9110 section 15). Any other status is one fixed word, HAR_STATUS_UNREAD.
+HAR_STATUS_LOW = HAR_NO_REPLY
+HAR_STATUS_HIGH = 999
+HAR_STATUS_UNREAD = "unread"
+# The word for each exact, whole text of response._failureText, the browser's error name for a request that failed.
+# Each text was measured in the browser image, except net::ERR_TIMED_OUT, which was not measured.
+# An absent key is "none", and any other value, an empty
+# or a near text included, is "other". The text itself is never kept.
+HAR_FAILURES = {
+    "net::ERR_BLOCKED_BY_CLIENT.Inspector": "blocked",
+    "net::ERR_BLOCKED_BY_CLIENT": "blocked",
+    "net::ERR_NAME_NOT_RESOLVED": "not_resolved",
+    "net::ERR_CONNECTION_TIMED_OUT": "timed_out",
+    "net::ERR_PROXY_CONNECTION_FAILED": "proxy_failed",
+    "net::ERR_UNSAFE_PORT": "unsafe_port",
+    "net::ERR_CONNECTION_REFUSED": "refused",
+    "net::ERR_EMPTY_RESPONSE": "empty",
+    "net::ERR_CONNECTION_RESET": "reset",
+    "net::ERR_CONNECTION_CLOSED": "closed",
+    "net::ERR_SSL_PROTOCOL_ERROR": "tls",
+    "net::ERR_ABORTED": "aborted",
+    "net::ERR_TIMED_OUT": "timed_out_general",
+}
+HAR_FAILURE_NONE = "none"
+HAR_FAILURE_OTHER = "other"
+# The method an exchange keeps for a request method outside HTTP_METHODS; the text itself is never kept.
+HAR_METHOD_OTHER = "OTHER"
+# The basis of an exchange's status and headers: the browser saw them.
+HAR_OBSERVED = "observed"
+# The failure words no packet from the far side can cause: a request still pending at the page's end, browse.py's own
+# abort, a name that does not resolve, the connection attempt's own timeout, browse.py's sink proxy whose .invalid name
+# never resolves, and the browser's refusal of a port before any connect. run.contact_possible reads it; every other
+# word fails an off-origin exchange.
+HAR_NO_CONTACT = frozenset({"none", "blocked", "not_resolved", "timed_out", "proxy_failed", "unsafe_port"})
+# The key of an exchange record that holds that word (the "failure" record field), named once so run.py reads it by
+# name: run.py holds no literal of that word outside its own record's failure writes (test_run's failure-word trace).
+HAR_FAILURE_KEY = "failure"
 # A type and a subtype (RFC 6838 section 4.2).
 MIME = re.compile(r"^[a-z0-9!#$&^_.+-]{1,127}/[a-z0-9!#$&^_.+-]{1,127}$")
 STARTED = re.compile(
@@ -1411,6 +1497,31 @@ def _har_time(entry: dict[str, Any], where: str) -> int | None:
     return None if time == -1 else round(time)
 
 
+def _har_status(response: dict[str, Any]) -> tuple[int | None, int | None, str | None]:
+    """A response's status as three facts, exactly one of them set: status, a whole number from 100 to 599;
+    status_other, any other whole number from HAR_STATUS_LOW to HAR_STATUS_HIGH; status_unread, HAR_STATUS_UNREAD for
+    a status that is absent, no whole number (a text, a float, null or a bool) or a whole number past that bound. The
+    value itself is never kept then. Whether a packet from the far side could have caused the exchange is
+    run.contact_possible's to say."""
+    status = response.get("status")
+    if type(status) is not int:
+        return None, None, HAR_STATUS_UNREAD
+    if 100 <= status <= 599:
+        return status, None, None
+    if HAR_STATUS_LOW <= status <= HAR_STATUS_HIGH:
+        return None, status, None
+    return None, None, HAR_STATUS_UNREAD
+
+
+def _har_failure(response: dict[str, Any]) -> str:
+    """response._failureText as one word of HAR_FAILURES, matched on the exact whole text: "none" when the key is
+    absent and "other" for any other value. The text itself is never kept."""
+    if "_failureText" not in response:
+        return HAR_FAILURE_NONE
+    text = response["_failureText"]
+    return HAR_FAILURES.get(text, HAR_FAILURE_OTHER) if type(text) is str else HAR_FAILURE_OTHER
+
+
 def _har_mime(value: Any) -> str | None:
     """content.mimeType's type and subtype, lowercased, without its parameters; None when it is not one."""
     if not isinstance(value, str):
@@ -1486,7 +1597,7 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
     # The path is read alone, and the query keeps its names below.
     loc, params_cut = _path_location(url, where)
     names, names_cut = _har_query_names(urlsplit(url).query)
-    status = response.get("status")
+    status, status_other, status_unread = _har_status(response)
     request_headers = _har_headers(request.get("headers"), "request", where)
     response_headers = _har_headers(response.get("headers"), "response", where)
     content = response.get("content", {})
@@ -1514,7 +1625,7 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
         "entry": i,
         "started": started,
         "time_ms": _har_time(entry, where),
-        "method": verb if verb in HTTP_METHODS else "OTHER",
+        "method": verb if verb in HTTP_METHODS else HAR_METHOD_OTHER,
         "scheme": loc["scheme"],
         "host": loc["host"],
         "port": loc["port"],
@@ -1523,8 +1634,10 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
         "path_truncated": loc["path_truncated"] or params_cut,
         "query_names": names,
         "query_truncated": names_cut,
-        # A failed request is status 0 and a float or a string is no status, so either is None.
-        "status": status if type(status) is int and 100 <= status <= 599 else None,
+        "status": status,
+        "status_other": status_other,
+        "status_unread": status_unread,
+        HAR_FAILURE_KEY: _har_failure(response),
         "request_headers": request_headers,
         "response_headers": response_headers,
         "mime": _har_mime(content.get("mimeType")),
@@ -1533,7 +1646,7 @@ def _har_entry(entry: Any, i: int) -> dict[str, Any]:
         "request_body_bytes": request_bytes,
         "body_sha256": body_sha,
         "body_bytes": body_bytes,
-        "basis": {"status": "observed", "headers": "observed"},
+        "basis": {"status": HAR_OBSERVED, "headers": HAR_OBSERVED},
     }
 
 
@@ -1546,8 +1659,12 @@ def playwright_har_v1(data: bytes) -> list[dict[str, Any]]:
     Header names are lowercased; a value is kept, cleaned, only for the first content-type, server and x-powered-by
     of a response, and only when it is at most 256 characters. A body is never kept: the record holds the SHA-256
     and the length of each embedded body, and the capture stays in the evidence store. A Location keeps its target
-    joined to the request URL without its query or a segment parameter. Cookies, query values, fragments, userinfo, serverIPAddress,
-    connection, keys starting with an underscore, comment, pages, creator and timings are never read. A wrong type,
+    joined to the request URL without its query or a segment parameter. The status is kept when it is a whole number
+    from 100 to 599, any other whole number from -1 to 999 as status_other, and any other status, an absent one
+    included, gives status_unread its fixed word in place of the value (_har_status). The one key starting with an
+    underscore the parser reads is response._failureText, kept as one fixed word of HAR_FAILURES and never as its text
+    (_har_failure). Cookies, query values, fragments, userinfo, serverIPAddress, connection, every other key starting
+    with an underscore, comment, pages, creator and timings are never read. A wrong type,
     a cap passed or a request URL that is not plain http or https refuses the whole capture, so nothing half-read is
     used.
     """
@@ -3544,6 +3661,238 @@ def swap_v1(data: bytes) -> list[dict[str, Any]]:
              "nonce": nonce}]
 
 
+# The sign-in tool's seed mode prints one line: the two sign-in statuses, the
+# status of the one PATCH that planted the canary and the canary's SHA-256, then up to three rounds of the swap mode's
+# three reads, each saying whether the body held the canary, then one word and the nonce. The parser keeps that line
+# as it is once every value is checked and the values agree. Its records go to the field swaps, beside the swap mode's,
+# under a parser of their own, so a reader tells the two by the parser that made the record.
+SEED = "seed output"
+SEED_KEYS = ("owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce")
+SEED_READ_KEYS = ("status", "body_sha256", "body_bytes", "canary_seen")
+# The canary's length as written into the object: signin.py CANARY_BYTES (16) as lower-case hexadecimal.
+SEED_CANARY_CHARS = 32
+# The swap mode's words: the seed mode ends with no word of its own, since a refused write is a status, not an end.
+SEED_ERRORS = SWAP_ERRORS
+
+
+def _seed_read(read: Any, at: str) -> dict[str, Any]:
+    if type(read) is not dict or tuple(read) != SEED_READ_KEYS:
+        raise ParseError(f"{at} does not hold exactly the keys of a read, in the tool's order")
+    status = _fuzz_int(read["status"], 100, 599, False, f"{at} status")
+    digest = _fuzz_hash(read["body_sha256"], False, f"{at} body_sha256")
+    size = _fuzz_int(read["body_bytes"], 0, SIGNIN_BODY_MAX, False, f"{at} body_bytes")
+    if type(read["canary_seen"]) is not bool:
+        raise ParseError(f"{at} canary_seen is not true or false")
+    if (size == 0) != (digest == SWAP_EMPTY_SHA256):
+        raise ParseError(f"{at} body_sha256 does not agree with body_bytes")
+    # A body that holds the canary holds its SEED_CANARY_CHARS characters.
+    if read["canary_seen"] and size < SEED_CANARY_CHARS:
+        raise ParseError(f"{at} canary_seen does not agree with body_bytes")
+    return {"status": status, "body_sha256": digest, "body_bytes": size, "canary_seen": read["canary_seen"]}
+
+
+def _seed_bodies_agree(rounds: list[dict[str, dict[str, Any]]], at: str) -> None:
+    """Two reads of one body say the same of the canary: the tool reads canary_seen from the body alone, so one hash with
+    two answers is no line it prints."""
+    said: dict[str, bool] = {}
+    for n, one in enumerate(rounds):
+        for who in SWAP_WHO:
+            if said.setdefault(one[who]["body_sha256"], one[who]["canary_seen"]) != one[who]["canary_seen"]:
+                raise ParseError(f"{at} rounds item {n} {who} canary_seen does not agree with another read of the same body")
+
+
+def seed_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object the seed mode prints, its seven keys kept in the tool's order.
+
+    The output must be exactly one object and one final line feed, holding exactly SEED_KEYS in order. Each sign-in
+    status and the write's status is a whole number from 100 to 599 or null, the canary's hash 64 lowercase hexadecimal
+    characters or null; rounds is null or a list of at most SWAP_ROUNDS rounds of the owner's, the actor's and the
+    sessionless read, each a status, a body hash, a byte count from 0 to SIGNIN_BODY_MAX that is 0 exactly when the hash
+    is the empty body's, and canary_seen true or false; the error is a word of SEED_ERRORS or null, and the nonce 64
+    lowercase hexadecimal characters. The values must agree: the actor signs in only after the owner's 2xx sign-in,
+    the canary is made only after the actor's 2xx sign-in, the write is answered only with a canary, rounds come only
+    after the write was answered, no error only with all SWAP_ROUNDS rounds and three rounds only with no error, a
+    refusal before any connection or a fault with nothing else, and a session word or a redirect, which only a sign-in
+    ends a run with, with no canary and the status of the sign-in it ended, a 3xx for a redirect; a read that saw the
+    canary holds at least SEED_CANARY_CHARS bytes, and two reads of one body hash say the same of the canary. Anything else
+    refuses the whole output, and a refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{SEED} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{SEED} starts with a byte order mark")
+    text = utf8(data, SEED)
+    if not text.endswith("\n"):
+        raise ParseError(f"{SEED} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{SEED} is not one line, or starts or ends with white space")
+    line = loads(raw, SEED, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{SEED} is not an object")
+    if tuple(line) != SEED_KEYS:
+        raise ParseError(f"{SEED} does not hold exactly the keys the tool writes, in its order")
+    at = f"{SEED}:"
+    owner = _fuzz_int(line["owner_signin_status"], 100, 599, True, f"{at} owner_signin_status")
+    actor = _fuzz_int(line["actor_signin_status"], 100, 599, True, f"{at} actor_signin_status")
+    written = _fuzz_int(line["seed_status"], 100, 599, True, f"{at} seed_status")
+    canary = _fuzz_hash(line["canary_sha256"], True, f"{at} canary_sha256")
+    value = line["rounds"]
+    if value is not None and (type(value) is not list or len(value) > SWAP_ROUNDS):
+        raise ParseError(f"{at} rounds is not a list of at most {SWAP_ROUNDS} rounds")
+    rounds = None
+    if value is not None:
+        rounds = []
+        for n, one in enumerate(value):
+            if type(one) is not dict or tuple(one) != SWAP_WHO:
+                raise ParseError(f"{at} rounds item {n} does not hold exactly the owner's, the actor's and the sessionless read")
+            rounds.append({who: _seed_read(one[who], f"{at} rounds item {n} {who}") for who in SWAP_WHO})
+        _seed_bodies_agree(rounds, at)
+    error = _fuzz_word(line["error"], SEED_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not SIGNIN_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    if actor is not None and (owner is None or not 200 <= owner <= 299):
+        raise ParseError(f"{at} actor_signin_status does not agree with owner_signin_status")
+    if canary is not None and (actor is None or not 200 <= actor <= 299):
+        raise ParseError(f"{at} canary_sha256 does not agree with actor_signin_status")
+    if written is not None and canary is None:
+        raise ParseError(f"{at} seed_status does not agree with canary_sha256")
+    if rounds is not None and written is None:
+        raise ParseError(f"{at} rounds does not agree with seed_status")
+    if (error is None) != (rounds is not None and len(rounds) == SWAP_ROUNDS):
+        raise ParseError(f"{at} error does not agree with rounds")
+    if error in (*SIGNIN_BEFORE, "fault") and (owner, actor, written, canary, rounds) != (None, None, None, None, None):
+        raise ParseError(f"{at} error does not agree with the other keys")
+    ended = actor if actor is not None else owner
+    if error in (*SIGNIN_SESSION_ERRORS, "redirect") and (canary is not None or ended is None):
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    if error == "redirect" and not 300 <= ended <= 399:
+        raise ParseError(f"{at} error does not agree with the sign-in statuses")
+    return [{"owner_signin_status": owner, "actor_signin_status": actor, "seed_status": written, "canary_sha256": canary,
+             "rounds": rounds, "error": error, "nonce": nonce}]
+
+
+# --- The sign-in tool's upgrade mode (signin.py --upgrade) and its parser -----------------------------
+# The upgrade mode signs in as one test account, reads five closed words from the session cookie, and asks one
+# WebSocket endpoint for a socket three rounds in turn, four handshakes a round: with the target's own Origin, with a
+# foreign Origin and no Fetch Metadata, with that Origin and Fetch Metadata, and with no session. Its one
+# line holds no byte of any reply, of the request or of the session: statuses, hashes, lengths, true or false and
+# closed words. tests/test_upgrade.py holds the tables below: UPGRADE_KEYS, UPGRADE_WHO, UPGRADE_HANDSHAKE_KEYS,
+# UPGRADE_ROUNDS, UPGRADE_HEAD_MAX, UPGRADE_ERRORS and the first three words of UPGRADE_SAMESITE equal to signin.py's;
+# signin.py has no table for the rest, so "absent" and "other" in UPGRADE_SAMESITE and UPGRADE_PATH are held to the
+# test's own words, which signin.py's cookie_words writes, and UPGRADE_BEFORE to this module's SIGNIN_BEFORE.
+UPGRADE = "upgrade output"
+UPGRADE_KEYS = ("signin_status", "samesite", "secure", "partitioned", "path", "kept", "rounds", "error", "nonce")
+UPGRADE_WHO = ("own", "foreign_plain", "foreign_fetch", "none")
+UPGRADE_HANDSHAKE_KEYS = ("status", "upgrade_ok", "accept_ok", "head_sha256", "head_bytes", "request_sha256")
+UPGRADE_ROUNDS = 3  # signin.py ROUNDS
+UPGRADE_HEAD_MAX = 16 * 1024  # signin.py UPGRADE_HEAD_MAX
+UPGRADE_SAMESITE = ("none", "lax", "strict", "absent", "other")
+UPGRADE_PATH = ("covers", "outside")
+# signin.py's words the upgrade can end with: the swap's, a session that is not a cookie sent as itself, which the
+# tool refuses before any connection, and a handshake reply head past UPGRADE_HEAD_MAX. A handshake ends in refused,
+# tls_failed, timeout, bad_reply or head_too_large, never reply_too_large, which only the sign-in's exchange gives.
+UPGRADE_ERRORS = (*SWAP_ERRORS, "not_cookie_session", "head_too_large")
+UPGRADE_BEFORE = (*SIGNIN_BEFORE, "not_cookie_session")
+
+
+def _upgrade_handshake(shake: Any, at: str) -> dict[str, Any]:
+    if type(shake) is not dict or tuple(shake) != UPGRADE_HANDSHAKE_KEYS:
+        raise ParseError(f"{at} does not hold exactly the keys of a handshake, in the tool's order")
+    status = _fuzz_int(shake["status"], 100, 599, False, f"{at} status")
+    upgraded = _fuzz_bool(shake["upgrade_ok"], f"{at} upgrade_ok")
+    accept = shake["accept_ok"]
+    # The tool checks the accept key of a 101 alone, so the flag is true or false exactly then and null otherwise.
+    if (type(accept) is not bool) if status == 101 else (accept is not None):
+        raise ParseError(f"{at} accept_ok does not agree with status")
+    head = _fuzz_hash(shake["head_sha256"], False, f"{at} head_sha256")
+    size = _fuzz_int(shake["head_bytes"], 1, UPGRADE_HEAD_MAX, False, f"{at} head_bytes")
+    request = _fuzz_hash(shake["request_sha256"], False, f"{at} request_sha256")
+    return {"status": status, "upgrade_ok": upgraded, "accept_ok": accept, "head_sha256": head, "head_bytes": size,
+            "request_sha256": request}
+
+
+def _upgrade_rounds(value: Any, at: str) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    if type(value) is not list or len(value) > UPGRADE_ROUNDS:
+        raise ParseError(f"{at} rounds is not a list of at most {UPGRADE_ROUNDS} rounds")
+    rounds = []
+    for n, one in enumerate(value):
+        if type(one) is not dict or tuple(one) != UPGRADE_WHO:
+            raise ParseError(f"{at} rounds item {n} does not hold exactly the own, the two foreign and the sessionless "
+                             "handshakes")
+        rounds.append({who: _upgrade_handshake(one[who], f"{at} rounds item {n} {who}") for who in UPGRADE_WHO})
+    return rounds
+
+
+def _upgrade_flag(value: Any, where: str) -> bool | None:
+    if value is not None and type(value) is not bool:
+        raise ParseError(f"{where} is not true, false or null")
+    return value
+
+
+def upgrade_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for the one object the upgrade mode prints, its nine keys kept in the tool's order.
+
+    The output must be exactly one object and one final line feed, holding exactly UPGRADE_KEYS in order. The sign-in
+    status is a whole number from 100 to 599 or null; samesite is a word of UPGRADE_SAMESITE, path one of UPGRADE_PATH,
+    and secure, partitioned and kept true or false, each or null; rounds is null or a list of at most UPGRADE_ROUNDS
+    rounds, each the own, the plain foreign, the marked foreign and the sessionless handshake in that order
+    (UPGRADE_WHO), each a status from 100 to 599, upgrade_ok true or false, accept_ok true or false on a 101 and null
+    on any other status, a head hash, a head length from 1 to UPGRADE_HEAD_MAX and a request hash; the error is a word of UPGRADE_ERRORS or null, and the nonce 64
+    lowercase hexadecimal characters. The values must agree: the five cookie words are all set or all null, and set
+    exactly when rounds is a list, which it is only after a 2xx sign-in; no error only with all UPGRADE_ROUNDS rounds
+    and three rounds only with no error; a refusal before any connection or a fault with nothing else; a session word or
+    a redirect with no rounds and the sign-in's status, which for a redirect is a 3xx; a head too large only in a
+    handshake, so with rounds, and a reply too large only in the sign-in, so with none. Anything else refuses the whole
+    output, and a refusal names a key, never a value.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"{UPGRADE} is larger than {MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{UPGRADE} starts with a byte order mark")
+    text = utf8(data, UPGRADE)
+    if not text.endswith("\n"):
+        raise ParseError(f"{UPGRADE} does not end with a line feed")
+    raw = text[:-1]
+    if not raw or raw != raw.strip() or "\n" in raw or "\r" in raw:
+        raise ParseError(f"{UPGRADE} is not one line, or starts or ends with white space")
+    line = loads(raw, UPGRADE, unique_keys=True)
+    if type(line) is not dict:
+        raise ParseError(f"{UPGRADE} is not an object")
+    if tuple(line) != UPGRADE_KEYS:
+        raise ParseError(f"{UPGRADE} does not hold exactly the keys the tool writes, in its order")
+    at = f"{UPGRADE}:"
+    status = _fuzz_int(line["signin_status"], 100, 599, True, f"{at} signin_status")
+    words = {"samesite": _fuzz_word(line["samesite"], UPGRADE_SAMESITE, True, f"{at} samesite"),
+             "secure": _upgrade_flag(line["secure"], f"{at} secure"),
+             "partitioned": _upgrade_flag(line["partitioned"], f"{at} partitioned"),
+             "path": _fuzz_word(line["path"], UPGRADE_PATH, True, f"{at} path"),
+             "kept": _upgrade_flag(line["kept"], f"{at} kept")}
+    rounds = _upgrade_rounds(line["rounds"], at)
+    error = _fuzz_word(line["error"], UPGRADE_ERRORS, True, f"{at} error")
+    nonce = line["nonce"]
+    if type(nonce) is not str or not SIGNIN_NONCE.fullmatch(nonce):
+        raise ParseError(f"{at} nonce is not 64 lowercase hexadecimal characters")
+    if {value is None for value in words.values()} != {rounds is None}:
+        raise ParseError(f"{at} samesite, secure, partitioned, path and kept do not agree with rounds")
+    if rounds is not None and (status is None or not 200 <= status <= 299):
+        raise ParseError(f"{at} rounds does not agree with signin_status")
+    if (error is None) != (rounds is not None and len(rounds) == UPGRADE_ROUNDS):
+        raise ParseError(f"{at} error does not agree with rounds")
+    if error in (*UPGRADE_BEFORE, "fault") and (status, rounds) != (None, None):
+        raise ParseError(f"{at} error does not agree with the other keys")
+    if error in SIGNIN_SESSION_ERRORS and (rounds is not None or status is None):
+        raise ParseError(f"{at} error does not agree with signin_status")
+    if error == "redirect" and (rounds is not None or status is None or not 300 <= status <= 399):
+        raise ParseError(f"{at} error does not agree with signin_status")
+    if (error == "head_too_large" and rounds is None) or (error == "reply_too_large" and rounds is not None):
+        raise ParseError(f"{at} error does not agree with rounds")
+    return [{"signin_status": status, **words, "rounds": rounds, "error": error, "nonce": nonce}]
+
+
 # --- The agent platform probe (agent-probe/) and its parser -----------------------------------------------------------
 # AGENT_PLATFORMS is the frozen table the probe's fixed argv and the parser both read: per platform, the paths it is
 # known by, each with its role, its markers and its version key, from Knight's own table of platforms.
@@ -4575,6 +4924,488 @@ def atomic_check(records: list[dict[str, Any]], technique: Any, guid: Any) -> No
     if type(exit_code) is not int or exit_code != 0:
         raise ParseError(f"{INVOKE_ATOMIC}: the row's exit code is not 0")
 
+
+# --- smugglex's --json report (smugglex/smuggle.py prints it unchanged) and its parser --------
+# smugglex 0.4.0 prints one JSON document: its version and a time, one result per target with the target's URL, the
+# method, a time, an optional fingerprint of the front end's headers, the checks and an optional error, and a summary of
+# counts. Knight's wrapper hands it one target and asks for exactly four checks, so a document of another shape is
+# refused whole. A check holds the check's word, whether smugglex judged it vulnerable, the index of the payload that
+# showed it, two statuses and two durations, and optionally the payload, a confidence word, detection signals and
+# diagnostics. The fingerprint, the statuses' text, the signals and the diagnostics quote what the target sent, and the
+# payload names the target, so a record keeps none of that text: the target's scheme, address and port as Knight
+# parsed them, the check, how it ended (SMUGGLEX_RUN), the verdict, a closed confidence word, a status only as the code
+# of a status line, the durations capped, the payload index, and the payload's SHA-256 and length. A refusal names a
+# key, never a value.
+SMUGGLEX = "smugglex output"
+# The wrapper reads at most this many bytes of smugglex's standard output (smugglex/smuggle.py MAX_OUTPUT).
+SMUGGLEX_MAX_INPUT = 4 * 1024 * 1024
+SMUGGLEX_CHECKS = ("cl-te", "te-cl", "te-te", "cl-edge")
+SMUGGLEX_CONFIDENCE = ("high", "medium", "low")
+# One hour: no request of a call outlasts the wrapper's own wall clock, so a longer duration is kept as this.
+SMUGGLEX_MS_CAP = 3_600_000
+# The wrapper allows at most 78 payloads a check; an index past this is not one smugglex could have sent.
+SMUGGLEX_PAYLOAD_INDEX_MAX = 1024
+# smugglex writes a status as the reply's whole status line, HTTP/1.1 200 OK, or Connection Timeout when the request
+# timed out (scanner.rs). The code is read from HTTP/1.0 or HTTP/1.1, a space, exactly three ASCII digits, then a space
+# or the end; anything else, the reason text after the code included, is no status.
+SMUGGLEX_STATUS = re.compile(r"HTTP/1\.[01] ([0-9]{3})(?: |\Z)", re.ASCII)
+# How a check ended, from the fixed prefixes smugglex writes and never the text after them:
+# failed when smugglex could not run it, as CheckResult::failed writes it (model.rs): CHECK_FAILED as the normal
+# status and a diagnostic that starts check_failed:; abandoned when it gave up partway, a diagnostic that starts
+# early_termination: (scanner.rs); ran otherwise. A check that failed or was abandoned also says vulnerable false, so
+# the word is what keeps it from reading as a clean check.
+SMUGGLEX_RUN = ("ran", "failed", "abandoned")
+SMUGGLEX_FAILED_STATUS, SMUGGLEX_FAILED, SMUGGLEX_ABANDONED = "CHECK_FAILED", "check_failed:", "early_termination:"
+SMUGGLEX_TOP_KEYS, SMUGGLEX_TOP_REQUIRED = {"smugglex_version", "timestamp", "results", "summary"}, {"timestamp", "results", "summary"}
+SMUGGLEX_RESULT_KEYS, SMUGGLEX_RESULT_REQUIRED = {"target", "method", "timestamp", "fingerprint", "checks", "error"}, {"target", "method", "timestamp", "checks"}
+SMUGGLEX_CHECK_REQUIRED = {"check_type", "vulnerable", "payload_index", "normal_status", "attack_status", "normal_duration_ms",
+                           "attack_duration_ms", "timestamp"}
+SMUGGLEX_CHECK_KEYS = SMUGGLEX_CHECK_REQUIRED | {"payload", "confidence", "detection_signals", "diagnostics"}
+SMUGGLEX_SUMMARY_KEYS = ("total_targets", "vulnerable_targets", "total_checks", "vulnerable_checks")
+# smugglex prints the target URL as it was given (main.rs), not a normalized one: http:// and the IP address, as the
+# wrapper wrote it. The wrapper always writes the port; a URL with none is read as port 80, the port http means. The
+# address is an IPv4 address, or an IPv6 one in brackets; nothing else.
+SMUGGLEX_TARGET = re.compile(r"http://(?:(?P<v4>[0-9.]{7,15})|\[(?P<v6>[0-9a-f:.]{2,45})\])(?::(?P<port>[1-9][0-9]{0,4}))?/")
+# Every key a smugglex record holds, in this order.
+SMUGGLEX_KEYS = ("scheme", "host", "port", "check", "run", "vulnerable", "confidence", "normal_status", "attack_status",
+                 "normal_ms", "attack_ms", "payload_index", "payload_sha256", "payload_bytes")
+
+
+def _smugglex_keys(doc: Any, allowed: set[str], required: set[str], what: str) -> dict[str, Any]:
+    if type(doc) is not dict or not set(doc) <= allowed or not required <= set(doc):
+        raise ParseError(f"{SMUGGLEX}: {what} holds a key smugglex does not write, or lacks one it always writes")
+    return doc
+
+
+def _smugglex_whole(value: Any, key: str, most: int, nullable: bool = False) -> int | None:
+    if value is None and nullable:
+        return None
+    # bool is a subclass of int, so the type is matched exactly.
+    if type(value) is not int or not 0 <= value <= most:
+        raise ParseError(f"{SMUGGLEX}: {key} is not a whole number in smugglex's range" + (", or null" if nullable else ""))
+    return value
+
+
+def _smugglex_status(value: Any, key: str, nullable: bool) -> int | None:
+    if value is None and nullable:
+        return None
+    if type(value) is not str:
+        raise ParseError(f"{SMUGGLEX}: {key} is not text" + (" or null" if nullable else ""))
+    match = SMUGGLEX_STATUS.match(value)
+    return int(match[1]) if match is not None else None
+
+
+def _smugglex_run(normal_status: str, diagnostics: list[str]) -> str:
+    # Each value was checked as text before this reads it; only its start is compared.
+    if normal_status.startswith(SMUGGLEX_FAILED_STATUS) or any(d.startswith(SMUGGLEX_FAILED) for d in diagnostics):
+        return "failed"
+    return "abandoned" if any(d.startswith(SMUGGLEX_ABANDONED) for d in diagnostics) else "ran"
+
+
+def _smugglex_target(value: Any) -> tuple[str, int]:
+    words = f"{SMUGGLEX}: the result's target is not http:// and an IP address with an optional port"
+    match = SMUGGLEX_TARGET.fullmatch(value) if type(value) is str else None
+    if match is None:
+        raise ParseError(words)
+    try:
+        ip = ipaddress.ip_address(match["v4"] or match["v6"])
+    except ValueError:
+        raise ParseError(words) from None
+    if (match["v4"] is not None) != (ip.version == 4):
+        raise ParseError(words)
+    port = int(match["port"]) if match["port"] is not None else 80
+    if port > 65535:
+        raise ParseError(words)
+    return ip.compressed, port
+
+
+def _smugglex_texts(value: Any, key: str) -> None:
+    # Dropped, so only the shape is held: a list of text.
+    if type(value) is not list or any(type(item) is not str for item in value):
+        raise ParseError(f"{SMUGGLEX}: {key} is not a list of text")
+
+
+def _smugglex_check(check: Any, host: str, port: int) -> dict[str, Any]:
+    check = _smugglex_keys(check, SMUGGLEX_CHECK_KEYS, SMUGGLEX_CHECK_REQUIRED, "a check")
+    if type(check["check_type"]) is not str or check["check_type"] not in SMUGGLEX_CHECKS:
+        raise ParseError(f"{SMUGGLEX}: a check_type is not one of the four checks Knight asks for")
+    if type(check["vulnerable"]) is not bool:
+        raise ParseError(f"{SMUGGLEX}: vulnerable is not a JSON boolean")
+    if type(check["timestamp"]) is not str:
+        raise ParseError(f"{SMUGGLEX}: a check's timestamp is not text")
+    confidence = check.get("confidence")
+    if "confidence" in check and (type(confidence) is not str or confidence not in SMUGGLEX_CONFIDENCE):
+        raise ParseError(f"{SMUGGLEX}: confidence is not high, medium or low")
+    for key in ("detection_signals", "diagnostics"):
+        if key in check:
+            _smugglex_texts(check[key], key)
+    payload = check.get("payload")
+    if "payload" in check and type(payload) is not str:
+        raise ParseError(f"{SMUGGLEX}: payload is not text")
+    normal = _smugglex_whole(check["normal_duration_ms"], "normal_duration_ms", 2**63 - 1)
+    # Held to text here, before its prefix is read for the run word.
+    normal_status = _smugglex_status(check["normal_status"], "normal_status", nullable=False)
+    attack = _smugglex_whole(check["attack_duration_ms"], "attack_duration_ms", 2**63 - 1, nullable=True)
+    raw = payload.encode("utf-8") if isinstance(payload, str) else None
+    return {
+        "scheme": "http",
+        "host": host,
+        "port": port,
+        "check": check["check_type"],
+        "run": _smugglex_run(check["normal_status"], check.get("diagnostics", [])),
+        "vulnerable": check["vulnerable"],
+        "confidence": confidence,
+        "normal_status": normal_status,
+        "attack_status": _smugglex_status(check["attack_status"], "attack_status", nullable=True),
+        "normal_ms": min(normal, SMUGGLEX_MS_CAP) if normal is not None else None,
+        "attack_ms": min(attack, SMUGGLEX_MS_CAP) if attack is not None else None,
+        "payload_index": _smugglex_whole(check["payload_index"], "payload_index", SMUGGLEX_PAYLOAD_INDEX_MAX, nullable=True),
+        "payload_sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
+        "payload_bytes": len(raw) if raw is not None else None,
+    }
+
+
+def smugglex_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each of the four checks of the one result smugglex's --json report holds, in the report's order.
+
+    Refused whole: an empty report, one over SMUGGLEX_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8
+    or not one JSON object, a key repeated, added or missing at any level, anything but exactly one result, a result
+    that reports an error, a target that is not http:// and an IP address with an optional port, anything but the four
+    checks Knight asks for each once, a value of the wrong type or out of range, and a summary whose counts disagree
+    with the checks. A refusal names a key, never a value. A status is kept only as the code of a status line,
+    and a duration over SMUGGLEX_MS_CAP is kept as the cap.
+    """
+    if not data:
+        raise ParseError(f"{SMUGGLEX} is empty")
+    if len(data) > SMUGGLEX_MAX_INPUT:
+        raise ParseError(f"{SMUGGLEX} is larger than {SMUGGLEX_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{SMUGGLEX} starts with a byte order mark")
+    doc = loads(utf8(data, SMUGGLEX), SMUGGLEX, unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{SMUGGLEX} is not one JSON object")
+    doc = _smugglex_keys(doc, SMUGGLEX_TOP_KEYS, SMUGGLEX_TOP_REQUIRED, "the document")
+    if "smugglex_version" in doc and type(doc["smugglex_version"]) is not str:
+        raise ParseError(f"{SMUGGLEX}: smugglex_version is not text")
+    if type(doc["timestamp"]) is not str:
+        raise ParseError(f"{SMUGGLEX}: the document's timestamp is not text")
+    results = doc["results"]
+    if type(results) is not list or len(results) != 1:
+        raise ParseError(f"{SMUGGLEX} does not hold exactly one result")
+    result = _smugglex_keys(results[0], SMUGGLEX_RESULT_KEYS, SMUGGLEX_RESULT_REQUIRED, "the result")
+    if "error" in result:
+        raise ParseError(f"{SMUGGLEX}: the result reports an error")
+    if type(result["method"]) is not str or type(result["timestamp"]) is not str:
+        raise ParseError(f"{SMUGGLEX}: the result's method or timestamp is not text")
+    if "fingerprint" in result and result["fingerprint"] is not None and type(result["fingerprint"]) is not dict:
+        raise ParseError(f"{SMUGGLEX}: the fingerprint is not an object")
+    host, port = _smugglex_target(result["target"])
+    checks = result["checks"]
+    if type(checks) is not list or len(checks) != len(SMUGGLEX_CHECKS):
+        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
+    records = [_smugglex_check(check, host, port) for check in checks]
+    if sorted(r["check"] for r in records) != sorted(SMUGGLEX_CHECKS):
+        raise ParseError(f"{SMUGGLEX}: the result does not hold the four checks Knight asks for, each once")
+    summary = doc["summary"]
+    if type(summary) is not dict or tuple(sorted(summary)) != tuple(sorted(SMUGGLEX_SUMMARY_KEYS)):
+        raise ParseError(f"{SMUGGLEX}: the summary does not hold exactly its four counts")
+    vulnerable = sum(r["vulnerable"] for r in records)
+    want = {"total_targets": 1, "vulnerable_targets": int(vulnerable > 0), "total_checks": len(records), "vulnerable_checks": vulnerable}
+    if any(type(summary[k]) is not int or summary[k] != want[k] for k in SMUGGLEX_SUMMARY_KEYS):
+        raise ParseError(f"{SMUGGLEX}: the summary does not agree with the result's checks")
+    return records
+
+
+# --- WCVS's JSON report (wcvs/cache.py prints it with its proxy's counts first) and its parser
+# The Web Cache Vulnerability Scanner 2.0.0 writes one JSON report (report.go): its name and version, whether it found
+# anything, its errors, the date, the duration, its command line, its config and one entry for each website it scanned.
+# Knight's wrapper hands it one URL, so a report of another shape is refused whole. A website holds its URL, its flags,
+# the cache header WCVS judged by, the cache buster and one result for each technique; a result holds the technique,
+# its flags, its errors and its checks; a check holds an identifier, a reason, the reflections and the request and
+# response text. The command, the config, the errors, the identifiers, the reflections, the requests, the responses and
+# the text after a reason's fixed start quote what the target sent or what WCVS sent it, so a record keeps none of
+# that: the origin as Knight parsed it from the website's URL, the technique as a closed word (WCVS_TECHNIQUES), the two
+# flags, the cache header as a closed word, the count of checks and the counts of each kind of reason, and the wrapper's
+# proxy counts it put first in the report: requests forwarded, the forwarded ones the target never answered with an
+# HTTP head, and requests refused under each closed reason (WCVS_REFUSALS). A refusal names a key, never a value.
+WCVS = "wcvs output"
+# The wrapper reads at most 32 MiB of WCVS's report (wcvs/cache.py MAX_REPORT) and puts its proxy's counts first, which
+# take well under 4096 bytes.
+WCVS_MAX_INPUT = 32 * 1024 * 1024 + 4096
+WCVS_NAME = "Web_Cache_Vulnerability_Scanner"
+# The eleven techniques the wrapper's -ot list names, as WCVS writes each one (techniques.go, deception.go), and the
+# word a record keeps for it. Request smuggling is not on the list, so a result of it is refused.
+WCVS_TECHNIQUES = {
+    "Cache Deception": "deception",
+    "Cookies": "cookies",
+    "CSS poisoning": "css",
+    "Forward/Host Headers": "forwarding",
+    "DOS": "dos",
+    "Headers": "headers",
+    "Parameters": "parameters",
+    "Fat GET": "fatget",
+    "Parameter Cloaking": "cloaking",
+    "Parameter Pollution": "pollution",
+    "Parameter Encoding": "encoding",
+}
+# The headers analyzeCacheIndicator (utils.go) names a cache by; a record keeps the one WCVS chose in lower case, or
+# None when it found none. The wrapper passes no -ch, so no header of the caller's choosing can be one.
+WCVS_INDICATORS = (
+    "x-cache", "cf-cache-status", "x-drupal-cache", "x-varnish-cache", "akamai-cache-status", "server-timing", "x-iinfo",
+    "x-nc", "x-hs-cf-cache-status", "x-proxy-cache", "x-cache-hits", "x-cache-status", "x-cache-info", "x-rack-cache",
+    "cdn_cache_status", "cache_status", "x-akamai-cache", "x-akamai-cache-remote", "x-cache-remote", "x-litespeed-cache",
+    "x-kinsta-cache", "x-ac", "cache-status", "ki-cf-cache-status", "eo-cache-status", "x-77-cache", "x-cache-lookup",
+    "x-cc-via", "age",
+)
+# The fixed start of each reason WCVS writes (requests.go, deception.go, techniques.go), and the count it adds to. A
+# reason with no count here, HTTP Response Splitting and CSS reflects URL, counts only in checks. The longest start
+# is matched first, since Reflection Body and Header: also starts Reflection Body.
+WCVS_REASONS: tuple[tuple[str, str | None, bool], ...] = (
+    ("Reflection Body and Header: ", "reflected", False),
+    ("Reflection Body: ", "reflected", False),
+    ("Reflection Header: ", "reflected", False),
+    ("Changed Status Code: ", "status_changed", False),
+    ("Changed Content Length: ", "length_changed", False),
+    ("The response got cached due to Web Cache Deception", "cached", True),
+    ("HTTP Response Splitting", None, True),
+    ("CSS reflects URL", None, True),
+)
+# What Go's time.Duration.String writes. WCVS writes "Not finished yet" in the report it leaves when it stops on a
+# fatal error, which this does not match, so that report is refused.
+WCVS_DURATION = re.compile(r"0s|(?:[0-9]+h)?(?:[0-9]+m)?[0-9]+(?:\.[0-9]+)?s|[0-9]+(?:\.[0-9]+)?(?:ms|µs|ns)")
+# The URL as the wrapper writes it: http://, a lower-case host name, an IPv4 address or an IPv6 one in brackets, a
+# port with no leading zero, and /.
+WCVS_URL = re.compile(r"http://(?:(?P<name>[a-z0-9.-]{1,253})|\[(?P<v6>[0-9a-f:.]{2,45})\]):(?P<port>[1-9][0-9]{0,4})/")
+WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# The key the wrapper puts first in the report: its proxy's forwarded count,
+# every request it sent on, the count of those the target did not answer, always fewer, and
+# its refused count under each reason, the closed words wcvs/cache.py REASONS names, in its order. WCVS never writes
+# it, and the wrapper refuses a report that holds it, so a report that names it twice is refused as any repeated key is.
+WCVS_PROXY = "knight_proxy"
+WCVS_REFUSALS = ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path", "header", "host",
+                 "transfer_encoding", "content_length", "buster", "pipelined")
+# The most a count can be: a record keeps whole numbers that fit a signed 64-bit integer.
+WCVS_MAX_COUNT = 2**63 - 1
+WCVS_TOP_KEYS = {"name", "version", "foundVulnerabilities", "hasError", "errorMessages", "date", "duration", "command",
+                 "websites", WCVS_PROXY}
+WCVS_SITE_KEYS = {"url", "isVulnerable", "hasError", "cacheIndicator", "cacheBusterFound", "cacheBuster", "errorMessages",
+                  "results"}
+WCVS_RESULT_KEYS = {"technique", "hasError", "errorMessages", "isVulnerable", "checks"}
+WCVS_CHECK_REQUIRED = {"identifier", "reason", "request"}
+WCVS_CHECK_KEYS = WCVS_CHECK_REQUIRED | {"reflections", "secondRequest"}
+WCVS_REQUEST_KEYS = {"curlCommand", "request", "response"}
+# Every key a WCVS record holds, in this order.
+WCVS_KEYS = ("scheme", "host", "port", "technique", "vulnerable", "error", "indicator", "checks", "reflected",
+             "status_changed", "length_changed", "cached", "proxy_forwarded", "proxy_upstream_failed", "proxy_refused")
+
+
+def _wcvs_keys(doc: Any, allowed: set[str], required: set[str], what: str) -> dict[str, Any]:
+    if type(doc) is not dict or not set(doc) <= allowed or not required <= set(doc):
+        raise ParseError(f"{WCVS}: {what} holds a key WCVS does not write, or lacks one it always writes")
+    return doc
+
+
+def _wcvs_bool(value: Any, key: str) -> bool:
+    if type(value) is not bool:
+        raise ParseError(f"{WCVS}: {key} is not a JSON boolean")
+    return value
+
+
+def _wcvs_list(value: Any, key: str) -> list[Any]:
+    # Go writes a nil slice as null, so null is an empty list.
+    if value is None:
+        return []
+    if type(value) is not list:
+        raise ParseError(f"{WCVS}: {key} is not a list or null")
+    return value
+
+
+def _wcvs_texts(value: Any, key: str) -> None:
+    # Dropped, so only the shape is held: a list of text, or null.
+    if any(type(item) is not str for item in _wcvs_list(value, key)):
+        raise ParseError(f"{WCVS}: {key} is not a list of text or null")
+
+
+def _wcvs_url(value: Any) -> tuple[str, int]:
+    words = f"{WCVS}: the website's url is not http://, a lower-case host name or an IP address, a port and /"
+    match = WCVS_URL.fullmatch(value) if type(value) is str else None
+    if match is None or int(match["port"]) > 65535:
+        raise ParseError(words)
+    port = int(match["port"])
+    if match["v6"] is not None:
+        try:
+            ip = ipaddress.ip_address(match["v6"])
+        except ValueError:
+            raise ParseError(words) from None
+        if ip.version != 6:
+            raise ParseError(words)
+        return ip.compressed, port
+    name = match["name"]
+    labels = name.split(".")
+    if not all(WCVS_LABEL.fullmatch(label) for label in labels):
+        raise ParseError(words)
+    if labels[-1].isdigit():
+        # A name whose last label is all digits is an IPv4 address or nothing.
+        try:
+            ip = ipaddress.ip_address(name)
+        except ValueError:
+            raise ParseError(words) from None
+        if ip.version != 4 or ip.compressed != name:
+            raise ParseError(words)
+    return name, port
+
+
+def _wcvs_count(value: Any) -> int:
+    if type(value) is not int or not 0 <= value <= WCVS_MAX_COUNT:
+        raise ParseError(f"{WCVS}: a proxy count is not a whole number from 0 to 2**63 - 1")
+    return value
+
+
+def _wcvs_proxy(value: Any) -> tuple[int, int, dict[str, int]]:
+    """The proxy's forwarded count, the count of requests the target did not answer
+    and its refused count under each reason, from the key the wrapper put first."""
+    if type(value) is not dict or set(value) != {"forwarded", "upstream_failed", "refused"}:
+        raise ParseError(f"{WCVS}: the proxy's counts are not exactly forwarded, upstream_failed and refused")
+    refused = value["refused"]
+    if type(refused) is not dict or set(refused) != set(WCVS_REFUSALS):
+        raise ParseError(f"{WCVS}: the proxy's refused counts are not exactly one for each reason the proxy has")
+    forwarded = _wcvs_count(value["forwarded"])
+    failed = _wcvs_count(value["upstream_failed"])
+    counts = {reason: _wcvs_count(refused[reason]) for reason in WCVS_REFUSALS}
+    # The wrapper prints no report when its proxy forwarded nothing, or when the target answered none of the requests it
+    # forwarded; it counts each of those forwarded, answered or not, so the unanswered are fewer.
+    if forwarded < 1:
+        raise ParseError(f"{WCVS}: the proxy forwarded no request")
+    if failed >= forwarded:
+        raise ParseError(f"{WCVS}: the target answered no request the proxy forwarded")
+    return forwarded, failed, counts
+
+
+def _wcvs_request(value: Any) -> None:
+    if type(value) is not dict:
+        raise ParseError(f"{WCVS}: a check's request is not an object")
+    _wcvs_keys(value, WCVS_REQUEST_KEYS, WCVS_REQUEST_KEYS, "a request")
+    if any(type(value[key]) is not str for key in WCVS_REQUEST_KEYS):
+        raise ParseError(f"{WCVS}: a request's curl command, request or response is not text")
+
+
+def _wcvs_check(check: Any, counts: dict[str, int]) -> None:
+    check = _wcvs_keys(check, WCVS_CHECK_KEYS, WCVS_CHECK_REQUIRED, "a check")
+    if type(check["identifier"]) is not str:
+        raise ParseError(f"{WCVS}: a check's identifier is not text")
+    reason = check["reason"]
+    kind = next((r for r in WCVS_REASONS if type(reason) is str and
+                 (reason == r[0] if r[2] else reason.startswith(r[0]))), None)
+    if kind is None:
+        raise ParseError(f"{WCVS}: a check's reason is not one WCVS writes")
+    if kind[1] is not None:
+        counts[kind[1]] += 1
+    if "reflections" in check:
+        if type(check["reflections"]) is not list or any(type(item) is not str for item in check["reflections"]):
+            raise ParseError(f"{WCVS}: reflections is not a list of text")
+    _wcvs_request(check["request"])
+    if "secondRequest" in check:
+        _wcvs_request(check["secondRequest"])
+
+
+def _wcvs_result(result: Any, host: str, port: int, indicator: str | None, proxy: tuple[int, int, dict[str, int]]) -> dict[str, Any]:
+    result = _wcvs_keys(result, WCVS_RESULT_KEYS, WCVS_RESULT_KEYS, "a result")
+    technique = result["technique"]
+    if type(technique) is not str or technique not in WCVS_TECHNIQUES:
+        raise ParseError(f"{WCVS}: a result's technique is not one of the eleven Knight asks for")
+    vulnerable = _wcvs_bool(result["isVulnerable"], "a result's isVulnerable")
+    error = _wcvs_bool(result["hasError"], "a result's hasError")
+    _wcvs_texts(result["errorMessages"], "a result's errorMessages")
+    checks = _wcvs_list(result["checks"], "a result's checks")
+    # WCVS sets isVulnerable exactly when it adds a check.
+    if vulnerable != bool(checks):
+        raise ParseError(f"{WCVS}: a result does not agree with its checks")
+    counts = {"reflected": 0, "status_changed": 0, "length_changed": 0, "cached": 0}
+    for check in checks:
+        _wcvs_check(check, counts)
+    return {
+        "scheme": "http",
+        "host": host,
+        "port": port,
+        "technique": WCVS_TECHNIQUES[technique],
+        "vulnerable": vulnerable,
+        "error": error,
+        "indicator": indicator,
+        "checks": len(checks),
+        **counts,
+        # The proxy's counts are of the whole run, so each record holds them, in a map of its own.
+        "proxy_forwarded": proxy[0],
+        "proxy_upstream_failed": proxy[1],
+        "proxy_refused": dict(proxy[2]),
+    }
+
+
+def wcvs_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record for each technique result of the one website WCVS's report holds, in the report's order.
+
+    Refused whole: an empty report, one over WCVS_MAX_INPUT bytes, one with a byte order mark or that is not UTF-8 or
+    not one JSON object, a key repeated, added or missing at any level, another tool's report, a report of a scan that
+    did not finish, anything but exactly one website, a URL out of the wrapper's form, a website that did not test with
+    the knightcb cache buster, a cache header WCVS does not name, a website with no technique result, a technique
+    Knight does not ask for or one named twice, a reason WCVS does not write, a value of the wrong type, a flag that
+    disagrees with the checks or results under it, and proxy counts (WCVS_PROXY) that are not exactly forwarded,
+    upstream_failed and refused, each a whole number, with forwarded at least 1, upstream_failed below it and one refused
+    count for each reason in WCVS_REFUSALS. A refusal names a key, never a value. A record keeps no text of a request, a response, a
+    reflection, an error, the command or the config; each record keeps the proxy's counts of the whole run.
+    """
+    if not data:
+        raise ParseError(f"{WCVS} is empty")
+    if len(data) > WCVS_MAX_INPUT:
+        raise ParseError(f"{WCVS} is larger than {WCVS_MAX_INPUT} bytes")
+    if data.startswith(UTF8_BOM):
+        raise ParseError(f"{WCVS} starts with a byte order mark")
+    doc = loads(utf8(data, WCVS), WCVS, unique_keys=True)
+    if type(doc) is not dict:
+        raise ParseError(f"{WCVS} is not one JSON object")
+    doc = _wcvs_keys(doc, WCVS_TOP_KEYS | {"config"}, WCVS_TOP_KEYS, "the report")
+    if doc["name"] != WCVS_NAME:
+        raise ParseError(f"{WCVS} is not a WCVS report")
+    proxy = _wcvs_proxy(doc[WCVS_PROXY])
+    for key in ("version", "date"):
+        if type(doc[key]) is not str:
+            raise ParseError(f"{WCVS}: the report's {key} is not text")
+    if type(doc["command"]) is not str:
+        raise ParseError(f"{WCVS}: the report's command is not text")
+    if "config" in doc and type(doc["config"]) is not dict:
+        raise ParseError(f"{WCVS}: the report's config is not an object")
+    found = _wcvs_bool(doc["foundVulnerabilities"], "the report's foundVulnerabilities")
+    _wcvs_bool(doc["hasError"], "the report's hasError")
+    _wcvs_texts(doc["errorMessages"], "the report's errorMessages")
+    duration = doc["duration"]
+    if type(duration) is not str or not WCVS_DURATION.fullmatch(duration):
+        raise ParseError(f"{WCVS} is the report of a scan that did not finish")
+    sites = doc["websites"]
+    if type(sites) is not list or len(sites) != 1:
+        raise ParseError(f"{WCVS} does not hold exactly one website")
+    site = _wcvs_keys(sites[0], WCVS_SITE_KEYS, WCVS_SITE_KEYS, "the website")
+    host, port = _wcvs_url(site["url"])
+    if site["cacheBusterFound"] is not True or site["cacheBuster"] != "knightcb":
+        raise ParseError(f"{WCVS}: the website did not test with the knightcb cache buster")
+    named = site["cacheIndicator"]
+    if type(named) is not str or (named != "" and named.lower() not in WCVS_INDICATORS):
+        raise ParseError(f"{WCVS}: the website's cacheIndicator is not a cache header WCVS names, or empty")
+    indicator = named.lower() if named else None
+    vulnerable = _wcvs_bool(site["isVulnerable"], "the website's isVulnerable")
+    _wcvs_bool(site["hasError"], "the website's hasError")
+    _wcvs_texts(site["errorMessages"], "the website's errorMessages")
+    results = _wcvs_list(site["results"], "the website's results")
+    # A report whose website holds no technique result tested nothing, whatever else it says, so it is no done call.
+    if not results:
+        raise ParseError(f"{WCVS}: the website holds no technique result, so the scan tested nothing")
+    records = [_wcvs_result(result, host, port, indicator, proxy) for result in results]
+    if len({r["technique"] for r in records}) != len(records):
+        raise ParseError(f"{WCVS}: the website names a technique twice")
+    any_found = any(r["vulnerable"] for r in records)
+    if vulnerable != any_found or found != any_found:
+        raise ParseError(f"{WCVS}: the website or the report does not agree with its results")
+    return records
+
+
 PARSERS = {
     "nmap_xml_v1": nmap_xml_v1,
     "scrapling_crawl_v1": scrapling_crawl_v1,
@@ -4600,6 +5431,10 @@ PARSERS = {
     "confirm_v1": confirm_v1,
     "api_map_v1": api_map_v1,
     "swap_v1": swap_v1,
+    "smugglex_json_v1": smugglex_json_v1,
+    "wcvs_json_v1": wcvs_json_v1,
+    "seed_v1": seed_v1,
+    "upgrade_v1": upgrade_v1,
 }
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
 # `knight pages`, alerts feed `knight findings` (findings.py), responses hold what a replay got back, probes hold
@@ -4620,7 +5455,11 @@ PARSERS = {
 # mode got back, two statuses and per read a status, a hash, a length and true, false or null. confirm_results hold
 # what Knight's own confirm tool got back from its one request: a result word, a status code for other, and the body's
 # SHA-256, length and wholeness, never the value it sent or a byte of the reply. api_endpoints hold the static API mapper's candidates: a method
-# word, a path template of the origin, the script's path and digest, an offset.
+# word, a path template of the origin, the script's path and digest, an offset. web_checks hold the
+# four request smuggling checks smugglex ran on one origin: the origin, the check, the verdict, statuses, durations
+# and the payload's hash and length, never the payload or anything the target sent, and the technique results of a
+# Web Cache Vulnerability Scanner (WCVS) run on one origin: the origin, the technique, two flags, the cache header
+# and counts, never a request, a response or a reflection.
 RECORD_FIELD = {
     "nmap_xml_v1": "assets",
     "scrapling_crawl_v1": "pages",
@@ -4646,6 +5485,10 @@ RECORD_FIELD = {
     "confirm_v1": "confirm_results",
     "api_map_v1": "api_endpoints",
     "swap_v1": "swaps",
+    "smugglex_json_v1": "web_checks",
+    "wcvs_json_v1": "web_checks",
+    "seed_v1": "swaps",
+    "upgrade_v1": "upgrades",
 }
 
 

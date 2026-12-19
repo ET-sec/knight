@@ -403,3 +403,146 @@ def test_the_garak_harmful_content_profile_runs_under_a_knight_seccomp_profile_c
     assert words[words.index(f"seccomp={copy}") - 1] == "--security-opt" and copy.read_bytes() == data
     fixed = profile.load("ai", "garak", catalog_profile="fixed-probes")
     assert fixed.data["class"] == "scan" and fixed.seccomp is None
+
+
+# The namespace flags of clone(2) and unshare(2) that Docker's default filter masks, from <linux/sched.h>.
+CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWIPC = 0x00020000, 0x02000000, 0x04000000, 0x08000000
+CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET = 0x10000000, 0x20000000, 0x40000000
+NAMESPACE_MASK = 2114060288  # every flag above, the mask the default's own clone rule holds
+SANDBOX_CALLS = ["clone", "unshare", "chroot"]
+
+
+def test_the_browser_profile_is_dockers_default_plus_the_add_list_and_removes_nothing():
+    default_bytes = (SECCOMP / "docker-default.json").read_bytes()
+    default = json.loads(default_bytes)
+    browser = json.loads((SECCOMP / "browser.json").read_bytes())
+    assert removal(SECCOMP / "browser.add") == SANDBOX_CALLS
+    assert not (SECCOMP / "browser.remove").exists()
+    # Every key and every rule of the default is kept, in the default's order; the added rules come after it.
+    assert {k: v for k, v in browser.items() if k != "syscalls"} == {k: v for k, v in default.items() if k != "syscalls"}
+    kept, added = browser["syscalls"][:len(default["syscalls"])], browser["syscalls"][len(default["syscalls"]):]
+    assert kept == default["syscalls"]
+    assert allowed(default) <= allowed(browser)
+    assert added and all(rule["action"] == "SCMP_ACT_ALLOW" for rule in added)
+    assert {n for rule in added for n in rule["names"]} == set(SANDBOX_CALLS)
+    assert all(len(rule["names"]) == 1 for rule in added)
+    # No added rule holds a capability condition: each applies with every capability dropped, and none turns on
+    # for a container that holds one. The only conditions are the architecture of clone's argument order.
+    for rule in added:
+        assert set(rule) <= {"names", "action", "args", "comment", "includes", "excludes"}, rule
+        for key in ("includes", "excludes"):
+            assert set(rule.get(key, {})) <= {"arches"}, rule
+        assert "Chromium" in rule["comment"], rule
+    # clone: only the namespace flags Chromium's sandbox asks for, matched on the default's own mask, so every other
+    # namespace, mount, cgroup, Unix Time-sharing System (UTS) or interprocess communication (IPC), stays refused, on
+    # each architecture's argument order.
+    clones = [rule for rule in added if rule["names"] == ["clone"]]
+    wanted = {CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET, CLONE_NEWUSER, CLONE_NEWPID}
+    got = {}
+    for rule in clones:
+        [arg] = rule["args"]
+        assert arg["op"] == "SCMP_CMP_MASKED_EQ" and arg["value"] == NAMESPACE_MASK
+        assert not arg["valueTwo"] & (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC)
+        s390 = rule.get("includes") == {"arches": ["s390", "s390x"]}
+        assert s390 or rule.get("excludes") == {"arches": ["s390", "s390x"]}, rule
+        assert arg["index"] == (1 if s390 else 0)
+        got.setdefault(s390, set()).add(arg["valueTwo"])
+    assert got == {False: wanted, True: wanted} and len(clones) == 6
+    # unshare: a new user namespace and nothing beside it.
+    [unshare] = [rule for rule in added if rule["names"] == ["unshare"]]
+    assert unshare["args"] == [{"index": 0, "value": CLONE_NEWUSER, "op": "SCMP_CMP_EQ"}]
+    assert "includes" not in unshare and "excludes" not in unshare
+    # chroot: its one argument is a path, which a filter cannot read; the kernel still asks for CAP_SYS_CHROOT in the
+    # caller's user namespace.
+    [chroot] = [rule for rule in added if rule["names"] == ["chroot"]]
+    assert set(chroot) == {"names", "action", "comment"}
+    # The committed file is byte for byte what the generator writes.
+    make = _script("make_seccomp")
+    assert make.extend(default_bytes, SANDBOX_CALLS) == (SECCOMP / "browser.json").read_bytes()
+
+
+def test_every_added_name_is_a_namespace_call_the_sandbox_needs(tree):
+    make = _script("make_seccomp")
+    assert sorted(make.ADD_RULES) == sorted(SANDBOX_CALLS)
+    assert tree() == []
+    add = tree.root / "seccomp" / "browser.add"
+    at = "seccomp/browser.add"
+    for name in ("mount", "setns", "pivot_root", "ptrace", "clone3"):
+        add.write_text("clone\nunshare\nchroot\n" + name + "\n", encoding="utf-8")
+        assert tree() == [f"{at}: {name} is not one of the namespace calls Chromium's sandbox needs (clone, unshare, chroot)",
+                          f"seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and {at}; run it"]
+    add.write_text("clone\nclone\n", encoding="utf-8")
+    assert f"{at}: names clone more than once" in tree()
+    add.write_text("", encoding="utf-8")
+    assert f"{at}: names no syscall" in tree()
+    add.write_text("clone\nunshare\nchroot\n", encoding="utf-8")
+    assert tree() == []
+    # A stem either adds or removes, never both.
+    (tree.root / "seccomp" / "browser.remove").write_text("ptrace\n", encoding="utf-8")
+    assert f"{at}: seccomp/browser.remove sits beside it; a Knight seccomp profile either adds to the default or removes from it" in tree()
+    (tree.root / "seccomp" / "browser.remove").unlink()
+    # A generated file that drops or changes a rule of the default is refused even when it is otherwise the add list's.
+    path = tree.root / "seccomp" / "browser.json"
+    doc = json.loads(path.read_bytes())
+    doc["syscalls"][0]["names"].remove("read")
+    path.write_text(json.dumps(doc, indent="\t") + "\n", encoding="utf-8")
+    assert tree() == [f"seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and {at}; run it",
+                      "seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json; an add list only appends rules after the default's"]
+    path.unlink()
+    # The browse profile names the browser profile, so it is named too.
+    assert tree() == [f"{at}: has no seccomp/browser.json beside it; run scripts/make_seccomp.py",
+                      "profiles/web/playwright.browse.yaml: seccomp 'browser' names no seccomp/browser.json"]
+
+
+def _clone3(doc: dict) -> list[dict]:
+    return [rule for rule in doc["syscalls"] if "clone3" in rule.get("names", [])]
+
+
+def test_the_browser_profile_keeps_the_defaults_clone3_answer_and_no_add_list_may_name_clone3(tree, tmp_path, monkeypatch, capsys):
+    """clone3 passes its flags in memory, where a filter
+    cannot read them, so the browser profile allows clone only by its flags and keeps Docker's default answer for
+    clone3. Without CAP_SYS_ADMIN that answer is the error number for a call not implemented (ENOSYS), 38, which sends a
+    caller back to clone. The generator, its script and check_repo each refuse an add list that names clone3."""
+    default_bytes = (SECCOMP / "docker-default.json").read_bytes()
+    default = json.loads(default_bytes)
+    browser = json.loads((SECCOMP / "browser.json").read_bytes())
+    # The default's two clone3 rules, as the vendored file has them: allowed with CAP_SYS_ADMIN, ENOSYS without it.
+    assert _clone3(default) == [
+        next(rule for rule in default["syscalls"] if rule.get("includes") == {"caps": ["CAP_SYS_ADMIN"]} and "clone3" in rule["names"]),
+        {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 38, "excludes": {"caps": ["CAP_SYS_ADMIN"]}},
+    ]
+    # The browser profile holds exactly those rules for clone3, and no rule beside them names it.
+    assert _clone3(browser) == _clone3(default)
+    assert not _clone3({"syscalls": browser["syscalls"][len(default["syscalls"]):]})
+    make = _script("make_seccomp")
+    assert "clone3" not in make.ADD_RULES
+    assert not [rule for rules in make.ADD_RULES.values() for rule in rules if "clone3" in rule["names"]]
+    # The generator refuses the name.
+    with pytest.raises(KeyError, match="clone3"):
+        make.extend(default_bytes, ["clone", "unshare", "chroot", "clone3"])
+    # The script exits 1 with the reason and writes nothing.
+    folder = tmp_path / "script" / "seccomp"
+    shutil.copytree(SECCOMP, folder)
+    (folder / "browser.add").write_text("clone\nunshare\nchroot\nclone3\n", encoding="utf-8")
+    before = (folder / "browser.json").read_bytes()
+    monkeypatch.setattr(make, "ROOT", folder.parent)
+    assert make.main() == 1
+    assert capsys.readouterr().err == "refused: browser.add names clone3, not one of clone, unshare, chroot\n"
+    assert (folder / "browser.json").read_bytes() == before
+    # check_repo refuses the add list, and a browser.json edited by hand to allow clone3 or to answer it otherwise.
+    add, path = tree.root / "seccomp" / "browser.add", tree.root / "seccomp" / "browser.json"
+    add.write_text("clone\nunshare\nchroot\nclone3\n", encoding="utf-8")
+    assert "seccomp/browser.add: clone3 is not one of the namespace calls Chromium's sandbox needs (clone, unshare, chroot)" in tree()
+    add.write_text("clone\nunshare\nchroot\n", encoding="utf-8")
+    assert tree() == []
+    stale = "seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and seccomp/browser.add; run it"
+    doc = json.loads(path.read_bytes())
+    doc["syscalls"].append({"names": ["clone3"], "action": "SCMP_ACT_ALLOW", "comment": "Chromium"})
+    path.write_text(json.dumps(doc, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8")
+    assert tree() == [stale]
+    doc = json.loads((SECCOMP / "browser.json").read_bytes())
+    [enosys] = [rule for rule in doc["syscalls"] if rule.get("names") == ["clone3"]]
+    enosys["action"] = "SCMP_ACT_ALLOW"
+    del enosys["errnoRet"]
+    path.write_text(json.dumps(doc, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8")
+    assert tree() == [stale, "seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json; an add list only appends rules after the default's"]

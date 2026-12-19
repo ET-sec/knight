@@ -1,0 +1,53 @@
+# The WebSocket upgrade check: Knight's own sign-in tool, in its upgrade mode (signin/signin.py
+# --upgrade), signs in as one test account of the practice lab that the signed scope lists for the call's target,
+# reads five closed words from the session cookie's attributes (samesite, secure, partitioned, whether its path covers
+# the socket's, and kept, whether a browser would store the cookie at all), then asks one WebSocket endpoint for a
+# socket three rounds in turn, four handshakes a round: signed in with the target's own Origin; signed in with a fixed
+# foreign Origin in two shapes, with no Fetch Metadata as Chrome sends it and with Sec-Fetch-Site cross-site as Firefox
+# sends it; and a bare one with that Origin, no session and no Fetch Metadata. It answers whether a page on another site
+# could open a socket that rides the account's session.
+#
+# The check ends at the handshake: the tool reads each reply's head, closes the connection and never writes a frame.
+# A handshake the server accepts still runs the server's own on-open code for a new socket, as any client's would,
+# and the tool cannot see or stop what that code does, so the profile is never automatic and each call is signed for.
+#
+# The harness (run.account_slots) fills the account slots from the account's entry and hands the tool the sealed
+# password on its standard input (container.key_feed); the tool reads no other source of it. Like the sign-in profile
+# it does not use the egress proxy, its scheme is the step's (https when the step names none), and it
+# trusts the pinned bundle alone over https. The tool refuses, before any connection, a step whose session is not a
+# cookie sent as itself. A call names the socket by an object_path input, in the argument hash.
+#
+# Every argument is a fixed word, a typed input or a slot only the harness fills. The parser, upgrade_v1, keeps the
+# tool's one line once every value is checked and the values agree, and the run loop files it in the field upgrades.
+id: signin.upgrade
+tool: signin
+lane: web
+catalog_profile: upgrade
+class: verify
+build: signin
+binary: /opt/knight/signin.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+egress_port: port
+credential_delivery: stdin
+reads_key_once: true
+inputs:
+  scheme: {type: enum, values: [http, https]}
+  port: {type: port}
+  socket: {type: object_path}
+argv_by_profile:
+  http: [signin, --upgrade, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, http, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --socket-path, "{inputs.socket}"]
+  https: [signin, --upgrade, --address, "{resolved_ip}", --host-header, "{account.host_header}", --target, "{target}", --scheme, https, --port, "{inputs.port}", --kind, "{account.kind}", --path, "{account.path}", --username-field, "{account.username_field}", --password-field, "{account.pass_field}", --session-kind, "{account.session_kind}", --session-name, "{account.session_name}", --session-send, "{account.session_send}", --socket-path, "{inputs.socket}"]
+forbidden_flags: []
+capabilities: []
+# One sign-in and twelve handshakes, each cut at 20 seconds, and two one-second gaps: 262 seconds at most, with room
+# for the container to start.
+timeout_seconds: 300
+memory: 128m
+pids: 16
+evidence: [stdout_jsonl]
+parser: upgrade_v1
+estimate:
+  requests_at_least: {http: 13, https: 13}

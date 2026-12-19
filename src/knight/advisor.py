@@ -66,6 +66,9 @@ UNTRUSTED_FIELDS = ("service", "product", "version")
 # Classes the menu never offers: the gate's gated_classes in policy/gate.rego, whose work always needs an approval.
 # tests/test_advisor.py holds the two sets equal.
 MENU_NEVER = frozenset({"exploit", "capture"})
+# Input types a person writes and the model never proposes: a browser's step list. The menu
+# leaves them out, a proposal naming one is refused, and a done job shows one as a count and a SHA-256.
+PERSON_WRITTEN = frozenset({"steps"})
 SCHEMES = graph.SCHEMES
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -139,12 +142,16 @@ def operator_named(data: dict[str, Any]) -> frozenset[str]:
 
 def _input_menu(p: profile.Profile) -> dict[str, Any]:
     """Each input the profile takes, with its type and bounds, and for a port list the modes that scan it. An input that
-    is the operator's to name (operator_named), such as garak's suffix, is left out: the advisor never proposes one."""
+    is the operator's to name (operator_named), such as garak's suffix, is left out: the advisor never proposes one.
+
+    A steps input is left out: a person writes a browser's step list, never the model,
+    since its click names would come from the page.
+    """
     mode_input = p.data.get("mode_input", "port_profile")
     operator = operator_named(p.data)
     out: dict[str, Any] = {}
     for name, spec in sorted(p.data["inputs"].items()):
-        if name in operator:
+        if name in operator or spec["type"] in PERSON_WRITTEN:
             continue
         item = {k: spec[k] for k in ("type", "values", "default", "min", "max", "max_items") if k in spec}
         if spec["type"] == "port_list":
@@ -256,8 +263,10 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
     profiles that names none is left out. A job that names an input the
     operator alone names (operator_named), such as garak's suffix, is
     left out too: that input is off the menu, so the job would be shown as a
-    run without it. Anything else in the record stays in the hidden part,
-    where the duplicate check reads it.
+    run without it. A step list is shown as its count of steps and the
+    SHA-256 of its argv word, never its text, which holds names read from the
+    page. Anything else in the record stays in the hidden part, where the
+    duplicate check reads it.
     """
     lane, tool, prof, inputs = job.get("lane"), job.get("tool"), job.get("profile"), job.get("inputs")
     if not isinstance(lane, str) or not isinstance(tool, str) or not profile.NAME.fullmatch(lane) or not profile.NAME.fullmatch(tool):
@@ -266,15 +275,18 @@ def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path 
     for entry in on_menu:
         if (entry["lane"], entry["tool"], entry["profile"]) != (lane, tool, prof):
             continue
-        declared = {k: v for k, v in inputs.items() if k in entry["inputs"]}
         try:
             loaded = profile.load(lane, tool, root, catalog_profile=entry["profile"])
-            loaded.values(declared)
+            written = {k for k, spec in loaded.data["inputs"].items() if spec["type"] in PERSON_WRITTEN}
+            declared = {k: v for k, v in inputs.items() if k in entry["inputs"] or k in written}
+            values = loaded.values(declared)
         except (profile.ProfileError, TypeError, ValueError):
             continue
         if any(name in inputs for name in operator_named(loaded.data)):
             return None
-        return dict(sorted(declared.items()))
+        shown = {k: ({"count": len(v), "sha256": hashlib.sha256(values[k].encode("ascii")).hexdigest()} if k in written else v)
+                 for k, v in declared.items()}
+        return dict(sorted(shown.items()))
     return None
 
 
@@ -588,6 +600,10 @@ def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]
                 # still checked.
                 operator = sorted(name for name in operator_named(loaded.data) if name in item["inputs"])
                 problems.extend(f"inputs: proposal {n}: the {name} input is the operator's to name" for name in operator)
+                written = sorted(k for k, spec in loaded.data["inputs"].items() if spec["type"] in PERSON_WRITTEN and k in item["inputs"])
+                if written:
+                    # Refused whatever its value, before the value is read: the menu never offers it.
+                    raise profile.ProfileError(f"input {written[0]!r} is a step list, which a person writes and the advisor never proposes")
                 loaded.values({k: val for k, val in item["inputs"].items() if k not in operator})
             except (profile.ProfileError, TypeError, ValueError) as exc:
                 problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")

@@ -12,13 +12,17 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
+import childenv
 import conftest
 import opabin
 import pytest
 
 from knight import cli, opa
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -436,6 +440,85 @@ def test_an_empty_knight_test_opa_names_no_candidate(monkeypatch):
     assert conftest._opa_candidates() == [("KNIGHT_TEST_OPA", Path("/nowhere/opa"))]
 
 
+NEEDS_OPA_TEST = "tests/test_opa.py::test_the_session_binary_is_a_release_binary_of_the_pinned_version"
+
+
+def _child_session(tmp_path, named, *workers):
+    """One pytest run, in a child, of a test marked needs_opa, with KNIGHT_TEST_OPA set to `named`."""
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "no:randomly", f"--basetemp={tmp_path / 'bt'}",
+         *workers, NEEDS_OPA_TEST],
+        check=False,
+        cwd=ROOT,
+        env=childenv.child_env(tmp_path / "home", TMPDIR=str(tmp_path), KNIGHT_TEST_OPA=named),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+@pytest.mark.parametrize("workers", [[], ["-n", "2"]], ids=["one process", "xdist workers"])
+@pytest.mark.parametrize("where", ["missing", "folder"])
+def test_a_knight_test_opa_that_names_no_file_stops_the_session_before_any_test(tmp_path, where, workers):
+    # A false green: KNIGHT_TEST_OPA named a path with no file there, so the session found no
+    # OPA, every needs_opa test skipped and the run read green. A set path that names no file now stops the session
+    # at its start with pytest's usage error, in words that name the variable and the path, and no test is counted.
+    # With -n the stop must come before any worker starts; CI's shards run with -n auto.
+    named = tmp_path / "no-opa-here"
+    if where == "folder":
+        named.mkdir()
+    done = _child_session(tmp_path, str(named), *workers)
+    said = (done.stdout + done.stderr)[-3000:]
+    assert done.returncode == pytest.ExitCode.USAGE_ERROR, said
+    assert "KNIGHT_TEST_OPA" in done.stderr and str(named) in done.stderr, said
+    assert " passed" not in done.stdout and " skipped" not in done.stdout, said
+
+
+@pytest.mark.parametrize("workers", [[], ["-n", "2"]], ids=["one process", "xdist workers"])
+def test_a_knight_test_opa_that_names_a_wrong_file_stops_the_session_before_any_test(tmp_path, workers):
+    # A second false green: a set KNIGHT_TEST_OPA naming a file the session does not take
+    # still skipped every needs_opa test, and the run read green. Here the file has the release's name and answers
+    # `version` as OPA 1.23.0 does, and its SHA-256 is no release asset; the session now stops at its start, as for a
+    # path with no file, in words that name the variable, the path and the SHA-256 it was refused on.
+    named = tmp_path / f"opa-{opa.VERSION}"
+    named.write_bytes(script())
+    named.chmod(0o700)
+    done = _child_session(tmp_path, str(named), *workers)
+    said = (done.stdout + done.stderr)[-3000:]
+    assert done.returncode == pytest.ExitCode.USAGE_ERROR, said
+    assert "KNIGHT_TEST_OPA" in done.stderr and str(named) in done.stderr, said
+    assert hashlib.sha256(script()).hexdigest() in done.stderr, said
+    assert " passed" not in done.stdout and " skipped" not in done.stdout, said
+
+
+def test_a_knight_test_opa_whose_file_reports_another_version_stops_the_session(monkeypatch, tmp_path):
+    # The same read: the session takes a binary by its SHA-256 and by the version it reports, so a file whose hash is
+    # pinned and whose version is not OPA 1.23.0 must stop the session too. A child session cannot pin a stand-in, so
+    # this asks the session's check itself, with stand-ins pinned here; one that reports the version passes, and the
+    # check runs each in a folder of its own that it removes.
+    wrong, right = script(version="1.22.0"), script()
+    pin(monkeypatch, wrong, right)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    named = tmp_path / f"opa-{opa.VERSION}"
+    named.write_bytes(wrong)
+    monkeypatch.setenv("KNIGHT_TEST_OPA", str(named))
+    problem = conftest._named_opa_problem()
+    assert problem is not None and str(named) in problem and f"does not report Version: {opa.VERSION}" in problem, problem
+    named.write_bytes(right)
+    assert conftest._named_opa_problem() is None
+    assert list(scratch.iterdir()) == []
+
+
+def test_an_empty_knight_test_opa_still_runs_the_session_with_no_opa(tmp_path):
+    # Set but empty, KNIGHT_TEST_OPA names no OPA on purpose (the child sessions of tests/test_conftest_umask.py and
+    # its kin), so the session runs and a needs_opa test skips there, as before.
+    done = _child_session(tmp_path, "")
+    assert done.returncode == 0, (done.stdout + done.stderr)[-3000:]
+    assert "1 skipped" in done.stdout and "no OPA" in done.stdout, done.stdout[-3000:]
+
+
 def test_a_session_candidate_that_cannot_run_moves_on_to_the_next(monkeypatch, tmp_path):
     # The version run caught neither OSError nor TimeoutExpired, so one hash-matching binary that could not run
     # errored every test at setup. Each is now a recorded reason, and the next candidate is tried.
@@ -496,8 +579,9 @@ def test_ci_checks_the_setup_opa_binary_against_the_linux_amd64_hash_in_opa_py(t
     # setup-opa downloads opa_linux_amd64 on the x64 runner and checks no hash, so the step after it in each job
     # holds the binary on the path to the hash opa.py pins, read from opa.py itself, and fails the job on a mismatch.
     checks = _ci_opa_checks()
-    # The unit test shards run the gate too, so each installs and checks OPA as the policy and lab jobs (lab to lab-4) do.
-    assert sorted(checks) == ["lab", "lab-2", "lab-3", "lab-4", "policy", "unit-1", "unit-2", "unit-3", "unit-4", "unit-5"]
+    # The unit test shards run the gate too, so each installs and checks OPA as the policy and lab jobs (lab to lab-5) do.
+    assert sorted(checks) == ["lab", "lab-2", "lab-3", "lab-4", "lab-5", "policy", "unit-1", "unit-2", "unit-3", "unit-4",
+                              "unit-5"]
     # A name and a run only: an if, a continue-on-error or a shell of its own could skip the check or let it fail.
     assert all(set(step) == {"name", "run"} for step in checks.values()), checks
     runs = {name: step.get("run", "") for name, step in checks.items()}

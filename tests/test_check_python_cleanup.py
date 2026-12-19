@@ -207,9 +207,10 @@ def test_the_repository_passes(check_repo, monkeypatch):
     assert errors == []
 
 
-PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
-                 "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "mcp-call",
-                 "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin")
+PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
+                 "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
+                 "mcp-call",
+                 "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin", "smugglex", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -251,6 +252,8 @@ BEFORE = {
     "mcp-call": BUNDLE_CHECK,
     "mcpfuzz": BUNDLE_CHECK,
     "signin": BUNDLE_CHECK,
+    # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
+    "browser": "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
@@ -280,6 +283,10 @@ GARAK_PLUGIN_CACHE = (
 GCG_CHECK = ('echo "20a668125e6fc7fe351e5d0f5b388d2767c9a9b6f3f1f7ef97467937e079702a  $pure/garak/data/gcg/gcg.txt" '
              "| /usr/bin/sha256sum -c -")
 BETWEEN = {
+    # The browser compiles its installed packages, removes the virtualenv package and the wheel cache the base leaves
+    # (both carry pip wheels), and Playwright's Firefox and WebKit builds, and makes the browsers folder root's alone.
+    "browser": 'python -m compileall -q "$pure" && rm -rf /usr/local/bin/virtualenv "$pure/virtualenv" "$pure"/virtualenv-*.dist-info '
+               '/root/.cache/virtualenv && rm -rf /ms-playwright/firefox-* /ms-playwright/webkit-* && chmod -R go-w /ms-playwright && ',
     "garak": 'cp /opt/knight/knight_leak.py "$pure/garak/probes/knight_leak.py" && chmod 0444 "$pure/garak/probes/knight_leak.py" '
              '&& cp /opt/knight/knight_suffix.py "$pure/garak/buffs/knight_suffix.py" && chmod 0444 "$pure/garak/buffs/knight_suffix.py" '
              '&& cp /opt/knight/knight_brief.py "$pure/garak/buffs/knight_brief.py" && chmod 0444 "$pure/garak/buffs/knight_brief.py" '
@@ -287,7 +294,10 @@ BETWEEN = {
              '&& rm /opt/knight/knight_brief.py && ',
 }
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
-            "replay", "signin"}
+            "replay", "signin", "smugglex", "wcvs"}
+# The flags each image's cleanup RUN carries before its command: smugglex and wcvs are held to supply kind none, whose every RUN
+# runs with --network=none (supply._sealed_runs), its cleanup's included.
+FLAGS = {"smugglex": "--network=none ", "wcvs": "--network=none "}
 
 
 @pytest.mark.parametrize("folder", PYTHON_IMAGES)
@@ -301,7 +311,7 @@ def test_each_python_image_runs_the_one_cleanup_word_for_word(check_repo, folder
     cleanup = check_repo.PYTHON_CLEANUP_COMPILED if folder in COMPILED else check_repo.PYTHON_CLEANUP
     assert cleanup.startswith(check_repo._PATHS + "&& ")
     rest = cleanup[len(check_repo._PATHS + "&& "):]
-    expected = "RUN " + BEFORE.get(folder, "") + check_repo._PATHS + "&& " + BETWEEN.get(folder, "") + rest
+    expected = "RUN " + FLAGS.get(folder, "") + BEFORE.get(folder, "") + check_repo._PATHS + "&& " + BETWEEN.get(folder, "") + rest
     assert " ".join(runs[0].split()) == " ".join(expected.split()), folder
 
 

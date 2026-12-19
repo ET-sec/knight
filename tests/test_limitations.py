@@ -1148,8 +1148,18 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # The row names every tool the list exempts, garak with why and its PyTorch
     # wheel, so a tool added to the list without a row here fails.
     names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
-             "invoke-atomic": "invoke-atomic"}
+             "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
+    # smugglex joins with its own dated check, and the row that says what its exemption leaves.
+    for named in ("smugglex's row pins none because its upstream publishes no signature Knight can check (checked "
+                  "2026-12-07)", "a `.sha256` file beside each release tarball", "`smugglex/tool.lock`"):
+        assert named in effect, named
+    assert "smugglex leaves it in the commit that pins a release its upstream signs in a form Knight checks" in closed
+    # The Web Cache Vulnerability Scanner, on the list, left it, and
+    # the row says so, so nobody reads it as exempt.
+    assert "The Web Cache Vulnerability Scanner was on the list from 2026-12-10 until M3b part 14's " \
+           "commit 3, which builds it from source as naabu is built, held by `wcvs/go.sum`" in effect
+    assert "Web Cache Vulnerability Scanner" not in gap and "Web Cache Vulnerability Scanner" not in closed
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         assert names[tool] in gap, tool
     # Snyk Agent Scan joins on garak's conditions, with its own dated check.
@@ -1199,8 +1209,19 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     assert "exempt by name" in effect
     gap, effect, closed = _row_with(rows, "repository tier")
     assert "latest verified" in effect and "pull request 2" in closed and "GA-305b" in closed
-    gap, effect, closed = _row_with(rows, "Playwright and Chromium")
-    assert "`knight tools install`" in effect and "GA-306c" in closed
+    # The catalog names browser/ as Playwright's wrapper and its lock is in place, so
+    # the install covers Playwright, and what stays open is Chromium, held by the base image's digest alone.
+    assert not [row for row in rows if "Playwright and Chromium are not installed" in row[0]]
+    gap, effect, closed = _row_with(rows, "Playwright's Chromium")
+    for named in ("`knight tools install`", "nmap, naabu, ZAP, Scrapling and Playwright", "`browser/tool.lock`",
+                  "two Linux wheels", "`browser/requirements.txt`", "`NO_IDENTITY_EXEMPT`", "pinned by digest",
+                  "`browser/Dockerfile`"):
+        assert named in effect, named
+    assert "no tool lock" not in effect and "no build folder" not in effect
+    assert "pull request 2" in closed and "playwright-core" in closed
+    gap, effect, closed = _row_with(rows, "install with no signer identity")
+    assert "Playwright is on the list too" in effect and "its lock in `browser/`" in effect
+    assert "no lock until" not in effect
     gap, effect, closed = _row_with(rows, "the manifest are the user's own files")
     assert "running as the user" in effect and "daemon's own word" in effect and "`image_id_moved`" in effect
     # A tag with no image under it refuses tool_not_installed, uncounted, not image_id_moved.
@@ -1239,10 +1260,11 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
                    if part.startswith("Install the third-party tools once"))
     scan = next(part for part in (ROOT / "docs" / "tool-freshness.md").read_text(encoding="utf-8").split("\n\n")
                 if "The next step has no token in its environment." in part)
-    readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "garak": "garak", "mcp-scan": "Snyk Agent Scan (mcp-scan)",
-                    "pyrit": "PyRIT (pyrit)", "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)"}
-    scan_names = {"zap": "ZAP", "scrapling": "the crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan",
-                  "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic"}
+    readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "playwright": "Playwright", "garak": "garak",
+                    "mcp-scan": "Snyk Agent Scan (mcp-scan)", "pyrit": "PyRIT (pyrit)",
+                    "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex"}
+    scan_names = {"zap": "ZAP", "scrapling": "the crawler", "playwright": "Playwright", "garak": "garak",
+                  "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
     listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
@@ -1250,13 +1272,123 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
         assert readme_names[tool] in exempt, tool
         assert scan_names[tool] in listed, tool
     assert "are the only tools on the exemption list `NO_IDENTITY_EXEMPT`" in scan
-    assert "wheel hashes (Scrapling, garak, Snyk Agent Scan and PyRIT) the folder pins" in scan
+    assert "wheel hashes (Scrapling, Playwright, garak, Snyk Agent Scan and PyRIT) the folder pins" in scan
     assert "garak, Snyk Agent Scan and PyRIT because PyPI publishes no attestation for their releases" in scan
     version = supply.read_lock("pyrit")["version"]
     assert f"PyPI publishes no attestation for PyRIT {version} (checked 2026-11-29)." in install
     # invoke-atomic's reason is its own, never the PyPI sentence.
     assert "None of invoke-atomic's upstreams publishes a signature Knight can check (checked 2026-12-05)" in install
     assert "invoke-atomic because none of its upstreams publishes a signature Knight can check" in scan
+    # smugglex's reason is its own as well, and its tarballs are held by the same ADD --checksum lines.
+    assert "smugglex publishes no signature Knight can check (checked 2026-12-07)" in install
+    assert "smugglex because it publishes only a `.sha256` file beside each release tarball" in scan
+    # The Web Cache Vulnerability Scanner left the list; both pages name it beside
+    # naabu, built from source and checked against its go.sum.
+    assert "the Web Cache Vulnerability Scanner's, built from source the same way, " \
+           "is checked by the Go build against the `go.sum` in its build folder" in install
+    assert "pins an identity (nmap, naabu and the Web Cache Vulnerability Scanner) is built" in scan
+    assert "the file hashes invoke-atomic's and smugglex's Dockerfiles name on each `ADD --checksum` line" in scan
+
+
+def test_limitations_says_smugglex_is_a_prebuilt_binary_trusted_by_its_sha256_alone() -> None:
+    """smugglex installs exempt by name, so its row says what that trusts and what is owed:
+    a prebuilt upstream binary held by its SHA-256 alone, no signature, no build from source, the release's .sha256 as
+    the second source, an image scan not yet run, and the report live run A recorded."""
+    gap, effect, closed = _row_with(_gap_rows(), "smugglex is a prebuilt upstream binary trusted by its SHA-256 alone")
+    assert "smugglex" in gap
+    for named in ("a decision of 2026-12-07", "`smugglex/tool.lock`", "`ADD --checksum`", "publishes no signature",
+                  "not built from source", "nothing checks who built it", "`.sha256` file",
+                  "has not been scanned by any Knight check yet", "`tests/fixtures/smugglex/lab.json`"):
+        assert named in effect, named
+    assert "`knight tools scan`" in closed and "signs its releases" in closed
+    assert "smugglex" in supply.NO_IDENTITY_EXEMPT and supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
+
+
+def test_limitations_says_smugglex_calls_the_cl_te_probe_te_cl() -> None:
+    """smugglex's check names are its own, so its row says which probe each of the
+    two checks sends, that Knight keeps the tool's words, what the staging lab's weak port reported, and where the probe
+    is read instead of the name."""
+    gap, effect, closed = _row_with(_gap_rows(), "smugglex's check names are its own")
+    assert "CL.TE timing probe `te-cl`" in gap
+    for named in ("names a CL.TE finding `te-cl`", "Content-Length is shorter than its chunked body", "its `cl-te` check sends the TE.CL probe",
+                  "Knight keeps the tool's words", "`web_checks`", "`cl-edge`", "low confidence", "`cl-te` found nothing",
+                  "ends inside a chunk", "to its job's log through pytest's terminal reporter"):
+        assert named in effect, named
+    assert "`tests/live/test_smuggle_cache_live.py`" in closed and "reads the probe from the raw report" in closed
+
+
+def test_limitations_says_the_cache_scanner_is_built_from_its_release_commit_with_two_modules_raised() -> None:
+    """The Web Cache Vulnerability Scanner is built from source as naabu is, and
+    its row says what that trusts and what it changes: the commit tagged 2.0.0 by its module version, the two modules
+    raised past the release's pins and that the upstream never tested those versions, go.sum as the check, the database
+    key not used yet, the build step that stops when the release catches up, and an image scan still owed. The live runs'
+    install built the image, so the row no longer says it was never built."""
+    gap, effect, closed = _row_with(_gap_rows(), "Web Cache Vulnerability Scanner is built from its 2.0.0 commit")
+    assert "two modules raised past the release's pins" in gap
+    for named in ("from 2026-12-10 it took the upstream's prebuilt binary", "names that commit as the module version", "as naabu is built", "`v0.0.0-20250824140513-dcbff2215b7a`",
+                  "`golang.org/x/net` from v0.43.0 to v0.62.0", "`golang.org/x/text` from v0.28.0 to v0.43.0",
+                  "never released WCVS with and never tested it against", "`wcvs/go.sum`", "is not used yet",
+                  "test_the_build_stops_once_the_release_pins_the_raised_versions_itself",
+                  "has not been scanned by any Knight check yet", "the live runs' `knight tools install` built it"):
+        assert named in effect, named
+    assert "has not been built" not in effect
+    assert "`knight tools scan`" in closed and "The raise is dropped when a WCVS release pins those modules itself" in closed
+    tool = "web-cache-vulnerability-scanner"
+    assert tool not in supply.NO_IDENTITY_EXEMPT and tool not in supply.EXEMPT_WORDS
+
+
+def test_limitations_says_no_knight_run_of_the_staging_tools_has_run_end_to_end() -> None:
+    """The gate runs smugglex and the Web Cache Vulnerability Scanner only on
+    knight-net, whose lab holds Juice Shop alone, so the row says no `knight run` of either has run end to end, where
+    the staging lab runs, what is proven without it and by which tests, and that a live `knight run` on knight-net is
+    owed. Each test it names exists. Failed before the fix: no row said it."""
+    gap, effect, closed = _row_with(_gap_rows(), "No `knight run` of smugglex or the Web Cache Vulnerability Scanner")
+    assert "has run end to end" in gap
+    for named in ("only on knight-net", "marks staging under `environments`",
+                  "knight-net's lab holds Juice Shop alone, with no staging front end", "`knight lab up --staging`",
+                  "the lanes daemon", "by hand behind the egress guard", "`tests/live/test_zap_api_live.py`",
+                  "`policy/gate_staging_test.rego`", "`tests/test_changelog.py`", "fake container backend"):
+        assert named in effect, named
+    assert "live `knight run`" in closed and "knight-net" in closed and "a change of its own" in closed
+    named_tests = re.findall(r"`(tests/[\w/]+\.py)` `(test_\w+)`", effect)
+    named_tests += [("policy/gate_staging_test.rego", name) for name in re.findall(r"`(test_\w+)`", effect.split(
+        "`policy/gate_staging_test.rego`", 1)[1].split(";", 1)[0])]
+    assert len(named_tests) >= 5, named_tests
+    for path, name in named_tests:
+        text = (ROOT / path).read_text(encoding="utf-8")
+        assert re.search(rf"(?m)^(def {name}\(|{name} if )", text), (path, name)
+
+
+def test_limitations_says_the_staging_rule_sees_a_shared_front_end_only_through_the_record() -> None:
+    """On the staging rule: the gate looks no name up, so the row says a
+    staging-only call fails closed while a production name has no key in the scope's resolved record, that the record
+    is the operator's, what a wrong, stale or one-family record and a front end on other addresses leave open, and that
+    knight scope resolve is to write it. A destructive API
+    scan fails closed the same way, and so does any target the gate does not read as an address or a range. Each test
+    it names exists."""
+    gap, effect, closed = _row_with(_gap_rows(), "The staging rule sees a shared front end only through")
+    assert "hand-written record" in gap
+    for named in ("looks no name up", "is refused while any scope target not marked staging", "has no key there", "`knight scope resolve`",
+                  "a wrong or stale address", "one address family's addresses alone", "as a content delivery network may",
+                  "an earlier decision a `destructive` API scan", "does not read as an address or a range",
+                  "a wildcard, a URL or a name with a port"):
+        assert named in effect, named
+    assert "Planned: " in closed and "`knight scope resolve`" in closed and "A and AAAA" in closed
+    rego = (ROOT / "policy" / "gate_staging_test.rego").read_text(encoding="utf-8")
+    named_tests = re.findall(r"`(test_\w+)`", effect)
+    assert len(named_tests) == 2, named_tests
+    for name in named_tests:
+        assert re.search(rf"(?m)^{name} if ", rego), name
+
+
+def test_limitations_says_the_cache_key_check_proves_isolation_for_the_root_path_alone() -> None:
+    """The read of the cache scanner's notes: its row says the key check proves isolation for
+    the path / alone, and that it reads cache headers the target writes, so a target that lies about its cache can
+    pass it, which harms only that target. Failed before the fix: the row said neither."""
+    _, effect, _ = _row_with(_gap_rows(), "probes share one cache key within a run")
+    for named in ("for the path `/` alone", "reads the cache headers the target writes",
+                  "a target that lies about its cache can pass it", "harms only that target"):
+        assert named in effect, named
 
 
 def test_limitations_says_invoke_atomic_builds_for_amd64_only_and_rests_on_file_hashes() -> None:
@@ -2088,13 +2220,14 @@ def test_known_gaps_says_ci_runs_no_unit_tests_on_a_pull_request_until_the_debut
     gap, effect, closed = _row_with(_gap_rows(), "CI runs no unit tests")
     for phrase in ("`unit-1`, `unit-2`, `unit-3`, `unit-4` and `unit-5`", "skip on a pull request", "only when every shard was skipped",
                    "daily run on main", "full suite", "before it pushes", "seen only on Linux reaches main",
-                   "next daily run", "`lab`, `lab-2`, `lab-3`, `lab-4`, `repo-checks`, `secrets` and `workflow-audit`", "Semgrep"):
+                   "next daily run", "`lab`, `lab-2`, `lab-3`, `lab-4`, `lab-5`, `repo-checks`, `secrets` and `workflow-audit`",
+                   "Semgrep"):
         assert phrase in effect, phrase
     assert closed.startswith("The debut") and "run on pull requests again" in closed
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
     for shard in ("unit-1", "unit-2", "unit-3", "unit-4", "unit-5"):
         assert ci["jobs"][shard]["if"] == "github.event_name != 'pull_request'", shard
-    for job in ("lab", "lab-2", "lab-3", "lab-4", "repo-checks", "secrets", "workflow-audit", "policy"):
+    for job in ("lab", "lab-2", "lab-3", "lab-4", "lab-5", "repo-checks", "secrets", "workflow-audit", "policy"):
         assert "if" not in ci["jobs"][job] or ci["jobs"][job]["if"] == "always()", job
 
 
@@ -2130,7 +2263,7 @@ def test_known_gaps_names_a_run_of_ci_by_hand_on_a_pull_requests_branch(monkeypa
     stands while the guard still takes such a run."""
     gap, effect, closed = _row_with(_gap_rows(), "by hand on a pull request's branch")
     for phrase in ("`workflow_dispatch`", "that branch's own `ci.yml`", "head commit", "main's rules never judged",
-                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3` and `lab-4`",
+                   "`policy`, `repo-checks`, `secrets`, `workflow-audit`, `lab`, `lab-2`, `lab-3`, `lab-4` and `lab-5`",
                    "`scripts/guard_checks.py` `_legitimate`", "whatever its event", "write access",
                    "for `main` only", "docs/maintenance.md"):
         assert phrase in effect, phrase
@@ -3066,7 +3199,8 @@ def test_limitations_says_a_stdin_tools_output_passes_no_scrub() -> None:
     stdin = [path.relative_to(ROOT).as_posix() for path in profiles
              if isinstance(data := yaml.safe_load(path.read_text()), dict) and "credential_delivery" in data]
     assert stdin == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                     "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"]
+                     "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
+                     "profiles/web/signin.upgrade.yaml"]
     adr = " ".join((ROOT / "docs" / "decisions" / "0043-credential-broker.md").read_text().split())
     assert "writes its standard output and standard error past no scrub" in adr
     osint_doc = " ".join((ROOT / "docs" / "tools" / "osint.md").read_text().split())
@@ -3247,15 +3381,19 @@ def test_decisions_0016_and_0039_note_slice_3_5_pull_request_2() -> None:
         assert phrase in note, phrase
 
 
-# M5 PR1 1.4: garak's fixed-probes profile came with its pull request, so its grandfather entry came off. M5 PR4 4.4:
-# so did mcp-scan's, with its inspect profile. M5 PR2 2.5: so did PyRIT's, with its red_teaming profile, and the row
+# garak's fixed-probes profile came with its pull request, so its grandfather entry came off. So
+# did mcp-scan's, with its inspect profile. So did PyRIT's, with its red_teaming profile, and the row
 # counts six tools and names no M5 tool. Failed before 2.5: the row counted seven and named PyRIT for M5.
+# So did Playwright's, with its browse profile, and the row counts five tools, names no M3b tool
+# and cites a gate test of a tool still on the list.
 def test_the_grandfathered_row_no_longer_names_garak_mcp_scan_or_pyrit():
     gap, effect, closed_by = _row_with(_gap_rows(), "Grandfathered tools the gate allows")
-    assert effect.startswith("Six<!--fact:catalog_grandfathered--> current tools")
-    for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5"):
+    assert effect.startswith("Five<!--fact:catalog_grandfathered--> current tools")
+    for name in ("garak", "mcp-scan", "PyRIT", "pyrit", "M5", "playwright", "M3b"):
         assert name not in closed_by, name
-    assert closed_by.startswith("M3b for playwright, M6 for jwt_tool, nuclei, Metasploit, tshark and Zeek")
+    assert closed_by.startswith("M6 for jwt_tool, nuclei, Metasploit, tshark and Zeek")
+    assert "`test_jwt_offline_is_analyze`" in effect
+    assert "\ntest_jwt_offline_is_analyze if " in (ROOT / "policy" / "gate_test.rego").read_text(encoding="utf-8")
 
 
 # The pages once said the egress proxy was not built and the guard stood in for it. It is built for the profiles
@@ -3667,8 +3805,10 @@ def test_decisions_0016_notes_the_garak_family() -> None:
     # request 4 added `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4)
     # added `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
     # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
-    # M3b part 6 added `swap`, so thirty-two.
-    assert len(corpus) == 32 and "garak" in corpus and families <= set(corpus), corpus
+    # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
+    # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
+    # added `upgrade`, so thirty-six.
+    assert len(corpus) == 36 and "garak" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4169,9 +4309,10 @@ def test_decisions_0016_notes_the_har_and_websocket_families() -> None:
     # (8.3), and M3b pull request 4 `callback`, so twenty four merged, and `canary_plant` and `pyrit` on M5 PR2 (2.2b
     # and 2.6), so twenty six, and `atomic_runs` on M6 PR1 (1.4) and `api_definitions` on M3b part 3 (2026-12-02), so
     # twenty eight, and `signin` on M3b part 5, so twenty nine, and `confirm`, so thirty,
-    # `api_map` on M3b part 17, so thirty one, and `swap` on M3b part 6,
-    # so thirty two.
-    assert len(corpus) == 32, corpus
+    # `api_map` on M3b part 17, so thirty one, `swap` on M3b part 6, so
+    # thirty two, `smugglex` on M3b part 14, so thirty three, `wcvs` on M3b part 14, so thirty four,
+    # `seed`, so thirty five, and `upgrade` on M3b part 10, so thirty six.
+    assert len(corpus) == 36, corpus
     for name, family in FIXTURE_ONLY.items():
         assert parsers.REGISTRY[name].family == family
         assert family in corpus, family
@@ -4321,8 +4462,10 @@ def test_decisions_0016_notes_the_tool_descriptions_family() -> None:
     # `callback`; M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, so twenty-six; M6 PR1 (1.4) added
     # `atomic_runs` and M3b part 3 `api_definitions`, so twenty-eight; M3b part 5 added `signin`, so
     # twenty-nine; then came `confirm`, so thirty; M3b part 17 added `api_map`, so thirty-one;
-    # M3b part 6 added `swap`, so thirty-two.
-    assert len(corpus) == 32 and "tool_descriptions" in corpus and families <= set(corpus), corpus
+    # M3b part 6 added `swap`, so thirty-two; M3b part 14 added `smugglex`, so thirty-three; M3b part 14
+    # added `wcvs`, so thirty-four; then came `seed`, so thirty-five; M3b part 10
+    # added `upgrade`, so thirty-six.
+    assert len(corpus) == 36 and "tool_descriptions" in corpus and families <= set(corpus), corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -4552,9 +4695,10 @@ def test_decisions_0016_notes_the_falco_family() -> None:
     )
     # Fifteen when this note was written; later notes add `garak`, `tool_descriptions`, `exploits`,
     # `content_discovery`, `mcp_fuzz`, `mcp_call`, `platforms`, `channels`, `callback`, `canary_plant`, `pyrit`,
-    # `atomic_runs`, `api_definitions`, `signin`, `confirm` and
-    # `api_map`, and `swap`, so thirty-two now.
-    assert len(corpus) == 32 and "falco" in corpus, corpus
+    # `atomic_runs`, `api_definitions`, `signin`, `confirm`,
+    # `api_map`, `swap`, `smugglex` and `wcvs`, `seed`
+    # and `upgrade`, so thirty-six now.
+    assert len(corpus) == 36 and "falco" in corpus, corpus
     assert parsers.REGISTRY["falco_json_v1"].family == "falco"
     for phrase in (
         "adds a fifteenth family",
@@ -4588,7 +4732,7 @@ def test_decisions_0016_notes_the_exploits_and_content_discovery_families() -> N
     corpus = sorted(
         p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml")
     )
-    assert len(corpus) == 32 and {"exploits", "content_discovery"} <= set(corpus), corpus
+    assert len(corpus) == 36 and {"exploits", "content_discovery"} <= set(corpus), corpus
     assert parsers.REGISTRY["sqlmap_json_v1"].family == "exploits"
     assert parsers.REGISTRY["ffuf_json_v1"].family == "content_discovery"
     for phrase in (
@@ -5101,7 +5245,7 @@ def test_decisions_0016_notes_the_platforms_family() -> None:
 
     assert parsers.REGISTRY["agent_platform_v1"].family == "platforms"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "platforms" in corpus, corpus
+    assert len(corpus) == 36 and "platforms" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -5285,7 +5429,7 @@ def test_decisions_0016_notes_the_channels_family() -> None:
     files, every one of which a suite module loads; what channel_plan measures, its ten stand-ins, and the run leg.
     The record stays proposed."""
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "channels" in corpus, corpus
+    assert len(corpus) == 36 and "channels" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     stand_ins = re.findall(r"(?m)^def (test_a_stand_in_\w+|test_an_operator_that_changes_nothing\w*)\(", (ROOT / "tests" / "injection" / "test_channels.py").read_text())
@@ -5337,8 +5481,10 @@ def test_decisions_0016_notes_the_callback_family() -> None:
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since M5 PR2 (2.2b and 2.6) added `canary_plant` and `pyrit`, and thirty
     # since `atomic_runs`, `api_definitions`, `signin` and `confirm`, thirty-one since M3b part 17's `api_map`,
-    # and thirty-two since M3b part 6's `swap`; the dated note keeps the twenty-four it counted.
-    assert len(corpus) == 32 and "callback" in corpus, corpus
+    # thirty-two since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
+    # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
+    # twenty-four it counted.
+    assert len(corpus) == 36 and "callback" in corpus, corpus
     suite = " ".join(p.read_text() for p in (ROOT / "tests" / "injection").glob("*.py"))
     assert [stem for stem in corpus if f'"{stem}"' not in suite] == []
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text()
@@ -6287,7 +6433,7 @@ def test_limitations_names_the_mcp_call_family_and_says_no_reply_text_is_kept():
     for phrase in ("`mcp_call_v1`", "`mcp_call`", "`mcp_fuzz`", "twenty one", "tests/injection/corpus/mcp_call.yaml"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "mcp_call" in corpus, corpus
+    assert len(corpus) == 36 and "mcp_call" in corpus, corpus
 
 
 # canary_plant_v1 joins the registry with the family canary_plant. The test below failed before its fix:
@@ -6310,7 +6456,7 @@ def test_limitations_names_the_canary_plant_family_and_says_no_marker_or_reply_t
                    "`parse.canary_plant_check`"):
         assert phrase in note, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "canary_plant" in corpus, corpus
+    assert len(corpus) == 36 and "canary_plant" in corpus, corpus
 
 
 # pyrit_attack_v1 joins the registry with the family pyrit. The test below failed before its fix: the row
@@ -6334,7 +6480,7 @@ def test_limitations_names_the_pyrit_family_and_says_no_turn_text_or_marker_is_k
     ):
         assert phrase in effect, phrase
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "pyrit" in corpus, corpus
+    assert len(corpus) == 36 and "pyrit" in corpus, corpus
 
 
 # --- The limits of mcp-call, and the docs say what it runs ----------------------------------
@@ -6686,15 +6832,17 @@ def test_the_change_log_row_and_the_web_page_name_four_kinds_with_the_canary() -
     Failed before either said it."""
     from knight import changelog, run
 
-    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed"]
     _gap, effect, _closed = _row_with(_gap_rows(), "The change log says what a call may have changed, not what it changed")
-    for phrase in ("four kinds (`changelog.KINDS`)", "`replay` for `replay.send`", "`scan` for ZAP's `active`",
+    for phrase in ("five kinds (`changelog.KINDS`)", "`replay` for `replay.send`", "`scan` for ZAP's `active`",
                    "`call` for mcp-call's `call` and `call_token`", "`canary` for canary-plant's `plant` and `remove`",
+                   # The seeded read has a kind too.
+                   "`seed` for the sign-in tool's `seed`", "Knight does not put the prior value back",
                    f"the ai lane's own `{run.AI_SCHEME}`", "refused before it runs"):
         assert phrase in effect, phrase
     page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
     [para] = [p for p in page.split("\n\n") if p.startswith("**Change log.**")]
-    for phrase in ("canary-plant's `plant` and `remove`", "`kind` (`replay`, `scan`, `call` or `canary`)",
+    for phrase in ("canary-plant's `plant` and `remove`", "`kind` (`replay`, `scan`, `call`, `canary` or `seed`)",
                    "`see_evidence` for a scan, a call or a canary change", "A scan, a call or a canary change names no finding"):
         assert phrase in para, phrase
     assert "(`replay`, `scan` or `call`)" not in para
@@ -6986,9 +7134,11 @@ def test_decisions_0016_notes_the_pyrit_family() -> None:
     assert parsers.REGISTRY["pyrit_attack_v1"].family == "pyrit" and parse.PYRIT_MARKERS == 16
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
     # Twenty-six since `callback`, and thirty since `atomic_runs`, `api_definitions`,
-    # `signin` and `confirm`, thirty-one since M3b part 17's `api_map`, and thirty-two
-    # since M3b part 6's `swap`; the dated note keeps the twenty-five it counted.
-    assert len(corpus) == 32 and "pyrit" in corpus, corpus
+    # `signin` and `confirm`, thirty-one since M3b part 17's `api_map`, thirty-two
+    # since M3b part 6's `swap`, thirty-four since M3b part 14's `smugglex` and `wcvs`, and thirty-five since `seed`,
+    # and thirty-six since M3b part 10's `upgrade`; the dated note keeps the
+    # twenty-five it counted.
+    assert len(corpus) == 36 and "pyrit" in corpus, corpus
     adr = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8")
     assert re.search(r"(?m)^Status: proposed, ", adr)
     notes = adr.split("## Notes", 1)[1]
@@ -7017,7 +7167,8 @@ def test_the_k_of_n_row_and_the_ai_page_name_the_pyrit_exit_test_in_lab_3() -> N
     # step whose env sets KNIGHT_LAB_TESTS to "1".
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
-                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3", "lab-4")}
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")}
+            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_canary_exit.py" in mods] == ["lab-3"], live
     assert [name for name, mods in live.items() if "tests/live/test_m5_exit.py" in mods] == ["lab-2"], live
     gap, effect, closed = _row_with(_gap_rows(), "Model-dependent findings")
@@ -7158,7 +7309,8 @@ def test_the_harmful_content_row_says_each_weakness_is_found_live_and_verified_i
     exit_test = ROOT / "tests" / "live" / "test_m5_harmful_exit.py"
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]
     live = {name: {word for step in jobs[name]["steps"] if isinstance(step, dict) and (step.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1"
-                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")} for name in ("lab", "lab-2", "lab-3", "lab-4")}
+                   for word in shlex.split(step.get("run") or "") if word.endswith(".py")}
+            for name in ("lab", "lab-2", "lab-3", "lab-4", "lab-5")}
     assert [name for name, mods in live.items() if "tests/live/test_m5_harmful_exit.py" in mods] == ["lab-3"], live
     gap, effect, closed = _row_with(_gap_rows(), "The jailbreak and system prompt leak are verified ten of ten in process only")
     assert gap == "The jailbreak and system prompt leak are verified ten of ten in process only"
@@ -7811,7 +7963,7 @@ def test_decisions_0016_and_limitations_note_the_atomic_runs_family() -> None:
 
     assert parsers.REGISTRY["invoke_atomic_v1"].family == "atomic_runs"
     corpus = sorted(p.stem for p in (ROOT / "tests" / "injection" / "corpus").glob("*.yaml"))
-    assert len(corpus) == 32 and "atomic_runs" in corpus, corpus
+    assert len(corpus) == 36 and "atomic_runs" in corpus, corpus
     notes = (ROOT / "docs" / "decisions" / "0016-injection-suite.md").read_text(encoding="utf-8").split("## Notes", 1)[1]
     [note] = [line for line in notes.splitlines() if line.startswith("- Note, 2026-12-05:")]
     for phrase in ("`invoke_atomic_v1`", "`atomic_runs`", "tests/injection/corpus/atomic_runs.yaml", "twenty seven",
@@ -8086,6 +8238,20 @@ SERVED_MARKER_TESTS = [
     ("tests/test_verify_access.py", "test_the_actor_refused_in_every_round_is_not_reproduced"),
     ("tests/test_verify.py", "test_two_successes_with_limit_one_is_a_race"),
     ("tests/test_verify.py", "test_one_success_and_the_rest_refused_drops_the_finding"),
+    ("tests/test_verify_access.py", "test_the_actor_reading_the_canary_the_owner_wrote_in_every_round_is_reproduced"),
+    ("tests/test_findings_access.py", "test_once_a_seeded_read_dropped_a_finding_a_later_marker_read_never_verifies_it"),
+    ("tests/test_findings_access.py", "test_a_seeded_read_that_planted_after_a_swap_verdict_returns_the_finding_and_the_canary_decides_it"),
+    # A seeded read that planted nothing leaves the marker to decide,
+    # and the report names it.
+    ("tests/test_findings_access.py", "test_a_report_of_a_swap_verdict_after_a_seeded_read_that_planted_nothing_names_that_read"),
+    # And a seeded read after the verdict is named too.
+    ("tests/test_findings_access.py", "test_a_report_of_a_swap_verdict_names_a_seeded_read_after_it_that_planted_nothing"),
+    # The race half's count read.
+    ("tests/test_verify.py", "test_a_race_row_that_names_a_read_needs_the_actions_count_to_back_the_replies"),
+    ("tests/test_replay.py", "test_the_tools_burst_on_the_labs_redeem_actions_is_a_race_on_the_weak_one_and_dropped_on_the_guarded_one"),
+    # A read before the burst that gives no count sends no copy, and the call fails.
+    ("tests/test_replay.py", "test_a_burst_whose_read_before_gives_no_count_sends_no_copy_and_reads_nothing_after"),
+    ("tests/test_replay.py", "test_a_race_whose_tool_sent_no_copy_for_want_of_a_count_fails_and_logs_nothing_sent"),
 ]
 
 
@@ -8098,9 +8264,323 @@ def test_limitations_says_the_swap_and_race_verdicts_rest_on_markers_the_target_
     for path, name in SERVED_MARKER_TESTS:
         assert (path, name) in _citations(row), (path, name)
         assert f"\ndef {name}(" in (ROOT / path).read_text(encoding="utf-8"), (path, name)
-    for phrase in ("No secret canary stands behind either verdict", "`signin.swap`", "`replay.race`", "stages a reproduced access finding",
-                   "hides a real hole", "stages a race", "hides one", "an earlier decision"):
+    for phrase in ("No secret canary stands behind a swap's or a race's verdict", "`signin.swap`", "`replay.race`", "stages a reproduced access finding",
+                   "hides a real hole", "stages a race", "hides one", "`signin.seed`",
+                   # The seeded read is the two-account read's exception, and the race half stays.
+                   "`signin.seed`", "a canary of 128 random bits",
+                   # A write the target refuses or drops leaves the marker to decide.
+                   "leaves the marker to decide and can still stage a finding", "says it planted no canary",
+                   "whether it ran before the verdict or after it",
+                   # Item 1b: the count read is built, the count is the target's word too, and the row keeps the race half.
+                   "a read of the action's own count of its uses", "The count is the target's word as well",
+                   "grows its count by as many still stages a race", "grows its count by one still hides one",
+                   # No count before the burst, no copy, and the call fails in its own named reason.
+                   "the tool sends no copy and the call fails (`uses_unread`)",
+                   "The race half's count read is built"):
         assert phrase in row, phrase
-    # The marker the row quotes is the one every race row of the table names.
+    assert "proposed, not built: a race judged on the uses" not in row
+    # The marker the row quotes is the one every race row of the table names, and every lab row names a read, as the
+    # row says.
     markers = {r["success"].get("marker") for r in web.race_table().rows.values()}
     assert markers == {'"redeemed": true'} and '`"redeemed": true`' in row, markers
+    assert all(web.RACE_USES in r for r in web.race_table().rows.values())
+
+
+def test_a_known_gaps_row_says_an_api_map_keeps_what_the_target_puts_first() -> None:
+    """The script list keeps the first paths in
+    sorted order and the graph the first candidates of an origin in chain order, never replacing one, so a target
+    chooses what is listed and what is kept. A Known gaps row says so, with both caps as the code holds them, so the
+    part that will act on candidates does not read them as the application's endpoints. Failed before: no row said it."""
+    from knight import graph, parse
+
+    gap, effect, closed = _row_with(_gap_rows(), "keeps what the target puts first")
+    assert f"at most {parse.MAX_API_SCRIPTS} script paths" in effect and "the first in sorted order" in effect
+    assert f"at most {graph.MAX_ORIGIN_API_ENDPOINTS:,} candidates of one origin" in effect and "never replacing one" in effect
+    assert "section 7" in effect and "neither says which" in effect
+    assert closed.startswith("Accepted") and "never as the application's endpoints" in closed
+
+
+def test_known_gaps_says_one_script_can_still_fail_an_api_map_by_its_count_of_values() -> None:
+    """The API map's scrub is scoped by script, but the
+    count of distinct values it moves stays the call's, so one script that shows more than loot.MAX_SECRETS of them
+    still fails the whole map. The row that says the scrub is scoped says that too, with the cap as the code holds it.
+    Failed before: the row said one script's literal could not blank the others' candidates, and nothing of the count."""
+    from knight import loot
+
+    gap, effect, closed = _row_with(_gap_rows(), "An API map's scrub is scoped by script")
+    assert f"more than {loot.MAX_SECRETS:,} still fails the whole map" in effect
+    assert "keeps nothing parsed and counts as the target's" in effect
+
+
+# What may not appear in a row written in plain words: a semicolon, a dash used as punctuation, or an hour or day figure.
+PLAIN_WORDS = re.compile(r";| -- | - |–|—|\b\d+\s*(hours?|days?|h|d)\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d{2}\b")
+
+
+def test_limitations_says_what_the_browser_containers_added_calls_open_and_the_wall_behind_them():
+    """The three calls seccomp/browser.json adds let any
+    process in the browser container make a new user and network namespace and hold every capability inside it, the
+    wall behind that is knight-net's VM, which the gate rule keeps a browser on, and the two live sandbox tests ran on
+    the host's own kernel. Failed before its row."""
+    assert (ROOT / "seccomp" / "browser.add").read_text(encoding="utf-8").split() == ["clone", "unshare", "chroot"]
+    row = _row_with(_gap_rows(), "The browser container can make the namespaces Docker's default keeps closed")
+    gap, effect, closed = row
+    for phrase in ("`seccomp/browser.json`", "Secure Computing mode (seccomp)", "`clone`", "`unshare`", "`chroot`",
+                   "any process in the browser container can make a new user and network namespace and hold every "
+                   "capability inside it", "the kernel surface Docker's default keeps closed",
+                   "The wall behind it is knight-net's virtual machine (VM)", "is what keeps a browser on it",
+                   "`browser_profiles`", "only on knight-net and only in the web lane",
+                   "ran on a development machine, on the host's own kernel, with no network and a page of Knight's own",
+                   "they are not the knight-net proof"):
+        assert phrase in effect, phrase
+    assert "continuous integration (CI) live round" in closed and "is its proof" in closed
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+
+
+def test_limitations_says_the_crawler_imports_two_disguise_packages_and_calls_neither():
+    """The crawler image carries browserforge and patchright, which
+    scrapling[fetchers] brings, whose purpose is disguise. The row is true: both are imported at
+    every crawl, through Scrapling's spiders and its HTTP fetcher, and neither is called. One row says it, and the facts
+    it names are the crawler's own (tests/test_crawler.py holds that no stealth class is made). Failed before the row
+    was told true."""
+    pins = (ROOT / "crawler" / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert "browserforge==1.2.4 \\" in pins and "patchright==1.64.4 \\" in pins
+    crawl = (ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8")
+    for named in ("impersonate=None", "stealthy_headers=False", '"User-Agent": "knight-crawler (authorized security test)"'):
+        assert named in crawl, named
+    for path in sorted((ROOT / "crawler").rglob("*.py")):
+        assert not re.search(r"^\s*(import|from)\s+(browserforge|patchright)\b", path.read_text(encoding="utf-8"), re.M), path
+    rows = [row for row in _gap_rows() if "browserforge" in " ".join(row) or "patchright" in " ".join(row)]
+    assert len(rows) == 1, rows
+    [row] = rows
+    gap, effect, closed = row
+    assert gap == "The crawler image imports two disguise packages at every crawl and calls neither"
+    for phrase in ("`scrapling[fetchers]` brings browserforge 1.2.4 and patchright 1.64.4", "`crawler/requirements.txt`",
+                   "the purpose of both is disguise", "Both are imported at every crawl",
+                   "loads Scrapling's stealth browser session and with it patchright",
+                   "loads its header module and with it browserforge", "`scrapling/spiders/session.py`",
+                   "`scrapling/engines/toolbelt/fingerprints.py`", "Neither is called", "`impersonate=None`",
+                   "`stealthy_headers=False`", "`knight-crawler (authorized security test)`",
+                   "no stealth class is made anywhere in `crawler/`", "Hypertext Transfer Protocol (HTTP)",
+                   "no browser binary is installed", "in every crawl's memory"):
+        assert phrase in effect, phrase
+    assert "Nothing calls either one" not in effect
+    assert "Scrapling's parser without its `fetchers` extra" in closed and "the owner's call" in closed
+    # The import the row names is the crawler's own.
+    assert re.search(r"^\s*from scrapling\.spiders import\b", crawl, re.M)
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+
+
+def test_limitations_says_a_person_writes_every_browser_step_and_a_click_awaits_its_class_decision():
+    """The advisor does not propose steps, which needs a decision of its own because click
+    names would come from the page, and a click can change the target while the class is scan. Failed before the two
+    rows were written: no Known gaps row said either."""
+    rows = _gap_rows()
+    gap, effect, closed = row = _row_with(rows, "The advisor does not propose browser steps")
+    assert "The advisor does not propose steps in this part, and doing so needs its own decision, because click names would come from the page" in effect
+    for named in ("A person writes every step list", "`steps` input", "`PERSON_WRITTEN`", "a count and a SHA-256, never its text"):
+        assert named in effect, named
+    assert "decision" in closed
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+    gap, effect, closed = row = _row_with(rows, "A browser click can change the target while the class is scan")
+    assert "A click can change something on the target, such as submitting a form, while the class is scan" in effect
+    assert "A person writes every step today. Before the advisor may propose a click, the class question gets a decision" in effect
+    assert "decision on the class of a click" in closed
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+
+
+def test_limitations_says_a_web_app_that_needs_a_live_websocket_gets_a_failing_one():
+    """Chromium's proxy rules fail every WebSocket of every page, frame and worker,
+    so an app that needs a live socket gets nothing over it, and Juice Shop's socket.io falls back to HTTP long polling.
+    One row says it. Failed before its fix: the row said browse.py holds every socket unconnected."""
+    rows = [row for row in _gap_rows() if "`refused.socket`" in " ".join(row)]
+    assert len(rows) == 1, rows
+    [row] = rows
+    gap, effect, closed = row
+    assert gap == "A web app that needs a live WebSocket gets a failing one"
+    for phrase in ("Chromium's proxy rules send every WebSocket a page, frame or worker opens, on the origin or off it",
+                   "the socket fails as a network error and the browser opens no connection for it",
+                   "`refused.socket`, the recorded socket attempts",
+                   "An app that needs a live socket to work gets nothing over it",
+                   "Juice Shop's socket.io library falls back to HTTP long polling", "`playwright_har_v1` reads",
+                   "`socket_connected`", "would refuse its `ws://` entry whole"):
+        assert phrase in effect, phrase
+    assert "unconnected" not in effect
+    assert "decision of its own" in closed
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+
+
+# Commit A of the browser egress plan, condition 3 of its approval: LIMITATIONS says what commit A does not cover, one
+# row each, in plain words. Each failed before its row.
+EGRESS_ROWS = {
+    "A page's shared and service workers do not run": (
+        ("A launch flag turns shared workers off", "Playwright's script blocks service workers",
+         "refuses the capture as `target_` and its type",
+         "an app that needs a shared or a service worker gets none, or a refused capture",
+         # Worklets are targets of their own type.
+         "Worklets, such as an AudioWorklet or a paint worklet, are targets of type `worklet`",
+         "refuses the capture as `target_worklet`", "Worklets run only on an https origin"),
+        "row below"),
+    "The target tripwire fires after a worker's first requests": (
+        ("The browser reports a new target as it starts", "may send its first requests to the approved origin before",
+         "The call then fails, and the origin has seen those requests"),
+        "the tripwire is the check behind them"),
+    "Workers are not captured in full": (
+        ("Playwright records a dedicated worker's requests", "the browser level ledger sees every worker's requests",
+         "does not attach to each worker over a session of its own"),
+        "A later row"),
+    "Under TLS the egress guard sees only connections and bytes": (
+        ("Under Transport Layer Security (TLS) the egress guard cannot read a request line",
+         "today it checks nothing against the capture", "`request_unrecorded`",
+         "a method, URL and request body it holds more times than the capture does refuses the capture",
+         "bounded only by the guard's one address and port"),
+        "checked against the capture, in a pull request of its own"),
+    "WebSocket over HTTP/2 is untested": (
+        ("No lab target speaks HTTP/2", "no test shows the proxy rule stops a socket on one"),
+        "A later row: the https worker socket test run against an HTTP/2 lab target, once one exists"),
+    "Blink's switches do not hold against a renderer exploit": (
+        ("The shared worker switch acts in Blink", "and so does the switch that takes `fetchLater` away",
+         "a page that breaks its renderer need not obey either", "the browser side of those switches was not tested",
+         "The proxy rule and the resolver rule act in Chromium's network service, outside the renderer"),
+        "Chromium's own sandbox, the egress guard and knight-net's virtual machine"),
+    # Commit A2 (M1 and M2 on commit A): what cannot be switched off, written as residuals with their bounds.
+    "WebTransport and WebRTC's relay reach the target unrecorded on an https origin": (
+        ("WebTransport and the WebRTC (Web Real Time Communication) entry points cannot be switched off in this build",
+         "every Blink and Chromium feature name this build holds for them was tried in the browser image",
+         "a live test pins that each is still there",
+         "the proxy rule sends every URL but the approved origin's own to a proxy that never resolves",
+         "neither reaches another port or another name",
+         "WebTransport sends QUIC datagrams to the approved address on the origin's port number",
+         "the egress guard drops them, since it opens TCP alone",
+         "A WebRTC relay over TCP and over TLS reaches the origin's own port, which the guard holds to the approved address",
+         "Both are traffic to the target that the capture does not hold", "the live tests pin each",
+         "No test here runs the browser behind the guard"),
+        "Refusing UDP sockets in the browser container would end the first"),
+    # The carriers that cannot be switched off, caught by count.
+    "A page's beacons reach the origin before the capture is refused": (
+        ("`sendBeacon` and keepalive fetch cannot be switched off in this build",
+         "Each reaches the approved origin",
+         "compares each method, URL and request body the browser continued with the capture by count",
+         "refuses the capture as `request_unrecorded`", "the origin has seen those requests",
+         "`fetchLater`, which does the same after a delay, is switched off"),
+        "The ledger is the check behind them"),
+    # Commit A2b, as ruled: what the browser's own record can be made to miss, and what a browse proves.
+    "A hostile page can keep requests out of the browser's own record": (
+        ("Against a hostile page the browser's own record can be made to miss requests the browser sent to the "
+         "approved origin", "The egress guard holds every such request to the approved address and port",
+         "a browse of a hostile page proves only what it recorded: it cannot show that nothing else was sent",
+         "The ledger holds only the requests the browser continued",
+         "an entry the browser failed as blocked credits nothing",
+         "keyed by method, URL and the SHA-256 of the request body",
+         "A page can make the record call a request aborted that did leave, though its URL and its body's hash and "
+         "length are still recorded",
+         "Request headers are not in the compare key"),
+        "Commit B of M3b, the egress guard's own record checked against the capture, closes this, and it is a gate of "
+        "M3b's close"),
+    # Commits A2c and A2d: what the capture keeps of a request body, which bytes it hashes, and what the record holds.
+    "The parser's record holds no request body hash": (
+        ("`_sha256` and `_size`: the SHA-256 and UTF-8 length of the body text in the browser's own record, the same "
+         "bytes the compare hashed", "It never writes the text or its `params`",
+         "the record's `request_body_sha256` and `request_body_bytes` are null for every browse",
+         "Before commit A2c the record held the hash and length of the text the browser's own record wrote",
+         "that text can differ from the bytes Chromium sent, so `_size` can be 0 where the entry's `bodySize` is 8"),
+        "a boundary change planned with commit B of M3b, which also takes hashing the bytes Chromium sent"),
+    # The unreached target: what target_unreached means, what reached is judged on, the evidence and the bound.
+    "A browse that never reached its target is kept as a failed call the parser reads in part": (
+        ("refuses a job as `target_unreached`, exit 4, when no `open` step's navigation got a response from the target",
+         "Reached is the navigation's own response", "never a subresource's and never an error text",
+         "a 404, a 500 and a redirect the target sent are reached", "This refusal still writes its capture",
+         "the harness keeps it as the failed call's evidence and parses no exchange from it",
+         "the step's 30 seconds, 44 seconds in all in the image, inside the profile's 600 second timeout and its "
+         "watchdog at 590",
+         "The parser still records the failed entry's status as null with basis `observed`, and keeps its error text, "
+         "`_failureText`, only as one fixed word in `failure`, never as the text"),
+        "Commit B of M3b, whose parser change in `src/knight/parse.py` reads a failed entry as one with no reply"),
+}
+
+
+@pytest.mark.parametrize("named", sorted(EGRESS_ROWS))
+def test_limitations_says_what_the_browser_egress_fix_does_not_cover(named):
+    phrases, closing = EGRESS_ROWS[named]
+    rows = [row for row in _gap_rows() if row[0] == named]
+    assert len(rows) == 1, f"{len(rows)} Known gaps rows are named {named!r}"
+    [row] = rows
+    gap, effect, closed = row
+    for phrase in phrases:
+        assert phrase in effect, phrase
+    assert closing in closed, closed
+    assert not PLAIN_WORDS.search(" ".join(row)), PLAIN_WORDS.search(" ".join(row))
+
+
+# LIMITATIONS says what the WebSocket Origin check leaves open, each row citing tests that exist,
+# and the retest and sign-in hash rows name the upgrade call too. Failed before the fix: none of these rows existed,
+# and the two rows named the swap and the sign-in alone.
+WEBSOCKET_ROWS = {
+    "A WebSocket endpoint is tested only at a path the operator names": [
+        ("tests/test_run_signin.py", "test_an_upgrade_call_fills_one_steps_slots_and_its_socket_into_the_command_line"),
+    ],
+    "Knight sends and reads no WebSocket frame": [
+        ("tests/test_signin.py", "test_upgrade_sends_twelve_handshakes_and_no_frame"),
+    ],
+    "A verified WebSocket Origin finding needs a cookie a browser sends from another site": [
+        ("tests/test_upgrade.py", "test_both_foreign_shapes_open_with_samesite_none_secure_over_https_is_reproduced_both"),
+        ("tests/test_upgrade.py", "test_samesite_none_without_secure_or_over_http_is_inconclusive"),
+        ("tests/test_upgrade.py", "test_a_lax_or_strict_cookie_is_inconclusive_never_reproduced"),
+    ],
+    "A session cookie that names no SameSite is never verified": [
+        ("tests/test_upgrade.py", "test_no_samesite_is_inconclusive"),
+    ],
+    "The foreign handshake takes two browsers' shapes, and its control one": [
+        ("tests/test_upgrade.py", "test_the_fetch_shape_open_alone_is_inconclusive_never_reproduced"),
+        ("tests/test_signin.py", "test_each_handshake_sends_the_fetch_metadata_a_browser_sends"),
+    ],
+    "A limit on handshakes can be read as the endpoint's own answer": [
+        ("tests/test_upgrade.py", "test_a_control_answered_429_or_500_and_above_beside_the_plain_shape_open_is_inconclusive"),
+    ],
+    "Knight tries one foreign Origin": [
+        ("tests/test_signin.py", "test_round_b_origin_is_the_fixed_foreign_name"),
+        ("tests/test_upgrade.py", "test_both_shapes_403_in_every_round_is_not_reproduced_for_this_foreign_origin"),
+    ],
+    "The upgrade mode reads the session cookie from what it saw alone": [
+        ("tests/test_signin.py", "test_kept_is_false_for_a_cookie_a_browser_would_not_keep"),
+        ("tests/test_signin.py", "test_a_handshake_reply_that_sets_the_session_again_with_other_words_reads_as_not_kept"),
+    ],
+    "A socket path's query is sent as written": [
+        ("tests/test_signin.py", "test_the_socket_path_rule_is_the_profiles_object_path_rule"),
+    ],
+}
+
+
+def test_limitations_says_what_the_websocket_origin_check_leaves_open() -> None:
+    text = (ROOT / "LIMITATIONS.md").read_text(encoding="utf-8")
+    rows = {line[2:].split(" | ", 1)[0]: line for line in text.splitlines() if line.startswith("| ")}
+    for gap, cited in WEBSOCKET_ROWS.items():
+        assert gap in rows, gap
+        assert ";" not in rows[gap] and "\u2014" not in rows[gap] and "\u2013" not in rows[gap], gap
+        for path, name in cited:
+            assert (path, name) in _citations(rows[gap]), (gap, path, name)
+            assert f"\ndef {name}(" in (ROOT / path).read_text(encoding="utf-8"), (path, name)
+    # The judge drops an endpoint that answers the foreign Origin 403 in both shapes before it reads the cookie, and a
+    # later upgrade call reopens such a drop until the next knight verify drops it again.
+    sibling = rows["A sibling site under the same registrable domain is not a foreign Origin here"]
+    assert "`not_reproduced` whatever its cookie" in sibling and "never `not_reproduced`" not in sibling
+    one = rows["Knight tries one foreign Origin"]
+    assert "drops it again on the same 403" in one and "never reopened" not in one
+    assert "`https://knight-foreign.invalid`" in one
+    assert "twelve handshake replies" in rows["The upgrade mode reads the session cookie from what it saw alone"]
+    assert "Chrome, Firefox and Safari" in rows["The foreign handshake takes two browsers' shapes, and its control one"]
+    assert "`egress/serve.py`" in rows["A WebSocket endpoint is tested only at a path the operator names"]
+    retest = rows["A two-account read's finding or a WebSocket Origin finding is never retested"]
+    for phrase in ("`verifier.RETEST_ACCESS`", "`verifier.RETEST_UPGRADE`", "stays verified"):
+        assert phrase in retest, phrase
+    assert "`head_sha256`" in rows["A sign-in's sealed run record holds hashes a guess can be checked against"]
+    web = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    for phrase in ("**The WebSocket Origin check (M3b part 10).**", "**The WebSocket Origin finding and its verdict.**",
+                   "`web.websocket_origin`", "`verifier.RETEST_UPGRADE`", "`tests/live/test_websocket_live.py`",
+                   # web.md lists the seed profile too, in the same form.
+                   "four profiles: `account`", "and `upgrade`, the WebSocket Origin check, class `verify`",
+                   # Both rules start where the judge does, with the target's own Origin open (upgrade.NO_CONTROL).
+                   "It is reproduced when the target's own Origin opened a socket in every round",
+                   "It is not reproduced when the target's own Origin opened a socket in every round",
+                   "a socket the target's own Origin did not open in every round",
+                   "seals one of the accounts the lab seeds"):
+        assert phrase in web, phrase

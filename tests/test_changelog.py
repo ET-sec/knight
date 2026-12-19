@@ -188,6 +188,34 @@ def test_a_scan_and_a_call_write_the_same_keys_with_no_request():
         assert got["scheme"] == "https" and "scheme" not in inputs
 
 
+# smugglex's scan profile carries data_change, so a call of it is logged as a scan, like ZAP's
+# active scan, on the call's scheme and one port. Failed before the fix: there was no smugglex profile to bind, and
+# KINDS named no smugglex row.
+def test_a_smugglex_scan_call_writes_a_scan_change_on_its_scheme_and_port():
+    inputs = {"scheme": "http", "port": 8080, "max_payloads": 20, "timeout": 5}
+    call = {"engagement": "lab-001", "run_id": "sx1", "lane": "web", "tool": "smugglex", "profile": "scan", "target": "edge.lab.test", "inputs": inputs}
+    change, refused = changelog.change(call, bound_for("web", "smugglex", "scan", inputs), {}, inputs, 8080)
+    assert refused is None and change is not None and tuple(change) == KEYS
+    assert changelog.KINDS[("smugglex", "scan")] == "scan"
+    assert (change["kind"], change["tool"], change["profile"], change["target"]) == ("scan", "smugglex", "scan", "edge.lab.test")
+    assert (change["scheme"], change["port"], change["undo"]) == ("http", 8080, "see_evidence")
+    assert all(change[k] is None for k in ("finding", "source", "method", "path", "content_type", "body_sha256", "body_bytes", "request_sha256"))
+
+
+# The Web Cache Vulnerability Scanner's scan profile carries data_change, so a call of it is a
+# scan as well, on http and one port. Failed before the fix: there was no profile to bind, and KINDS named no row.
+def test_a_cache_scanner_scan_call_writes_a_scan_change_on_its_scheme_and_port():
+    inputs = {"scheme": "http", "port": 8080, "timeout": 10}
+    tool = "web-cache-vulnerability-scanner"
+    call = {"engagement": "lab-001", "run_id": "wc1", "lane": "web", "tool": tool, "profile": "scan", "target": "edge.lab.test", "inputs": inputs}
+    change, refused = changelog.change(call, bound_for("web", tool, "scan", inputs), {}, inputs, 8080)
+    assert refused is None and change is not None and tuple(change) == KEYS
+    assert changelog.KINDS[(tool, "scan")] == "scan"
+    assert (change["kind"], change["tool"], change["profile"], change["target"]) == ("scan", tool, "scan", "edge.lab.test")
+    assert (change["scheme"], change["port"], change["undo"]) == ("http", 8080, "see_evidence")
+    assert all(change[k] is None for k in ("finding", "source", "method", "path", "content_type", "body_sha256", "body_bytes", "request_sha256"))
+
+
 def test_a_call_with_no_data_change_writes_none_and_one_with_no_kind_is_refused():
     for lane, tool, prof in (("web", "zap", "baseline"), ("web", "replay", "request"), ("web", "replay", "active"), ("scout", "nmap", None)):
         call = {"lane": lane, "tool": tool, "profile": prof, "target": "juice-shop.lab.test"}
@@ -733,9 +761,12 @@ def test_a_canary_change_settles_by_the_path_every_change_but_a_replay_takes():
 def test_every_catalog_profile_with_data_change_has_a_kind_or_is_refused_and_the_table_names_four_kinds():
     # The guard stands: a profile whose catalog row carries data_change and that KINDS does not name is refused, so a
     # canary row is no exemption. The catalog's proposed sqlmap profiles are the ones refused today.
-    assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("mcp-call", "call"): "call",
-                               ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary"}
-    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan"]
+    # The seeded read's kind is a fifth; the test keeps its name.
+    assert changelog.KINDS == {("replay", "send"): "replay", ("replay", "race"): "replay", ("zap", "active"): "scan", ("zap", "api"): "scan", ("smugglex", "scan"): "scan",
+                               ("web-cache-vulnerability-scanner", "scan"): "scan", ("mcp-call", "call"): "call",
+                               ("mcp-call", "call_token"): "call", ("canary-plant", "plant"): "canary", ("canary-plant", "remove"): "canary",
+                               ("signin", "seed"): "seed"}
+    assert sorted(set(changelog.KINDS.values())) == ["call", "canary", "replay", "scan", "seed"]
     refused = []
     for tool in tools.catalog():
         entry = tools.catalog()[tool]
@@ -874,3 +905,58 @@ def test_a_burst_outcome_counts_the_copies_that_went_out_and_keeps_each_copys_st
     # A send's outcome keeps its bytes: the same three keys, in the same order.
     send = changelog.outcome(changelog.pending({"kind": "replay", "request_sha256": own}), replies[1:2])
     assert send == {"sent": True, "status": 201, "replied": True} and list(send) == list(changelog.OUTCOME_KEYS)
+
+
+# --- The seeded read's change --------------------------------------------------
+# The sign-in tool's seed profile writes one JSON member of the owner's object with one PATCH, so its catalog row
+# carries data_change and its call writes one change: kind seed, the method, the object's path, the member, the JSON
+# content type, the body's length and restore_prior. Each test below failed before the fix:
+# the change log had no seed kind, so the call was refused in NO_KIND.
+
+
+def seed_call(**inputs: Any) -> dict[str, Any]:
+    return {"engagement": "lab-001", "run_id": "d1", "lane": "web", "tool": "signin", "profile": "seed", "target": "juice-shop.lab.test",
+            "account": "customer", "owner_account": "owner",
+            "inputs": {"scheme": "http", "port": 3000, "object": "/api/notes/1", "seed_field": "knight_seed", **inputs}}
+
+
+def test_a_seeded_read_writes_one_seed_change_naming_its_object_member_and_body_length_and_no_hash():
+    call = seed_call()
+    got, refused = changelog.change(call, bound_for("web", "signin", "seed", call["inputs"]), {}, call["inputs"], 3000)
+    assert refused is None and got is not None and tuple(got) == (*KEYS, "member")
+    body = b'{"knight_seed":"' + b"0" * 32 + b'"}'
+    assert got == {**dict.fromkeys(KEYS), "effect": "data_change", "kind": "seed", "lane": "web", "tool": "signin", "profile": "seed",
+                   "target": "juice-shop.lab.test", "scheme": "http", "port": 3000, "method": "PATCH", "path": "/api/notes/1",
+                   "content_type": "application/json", "body_bytes": len(body), "undo": "restore_prior", "member": "knight_seed"}
+    # The body's length follows the member's name alone, since the canary is always 32 characters.
+    other, _ = changelog.change(seed_call(seed_field="n"), bound_for("web", "signin", "seed", seed_call(seed_field="n")["inputs"]), {},
+                                seed_call(seed_field="n")["inputs"], 3000)
+    assert other is not None and other["body_bytes"] == len(b'{"n":"' + b"0" * 32 + b'"}')
+    assert changelog.KINDS[("signin", "seed")] == "seed" and changelog.UNDO["PATCH"] == "restore_prior"
+
+
+@pytest.mark.parametrize("change", [{"object": "//elsewhere.lab.test/x"}, {"object": "/" + "a" * 1024}, {"object": None},
+                                    {"seed_field": "1note"}, {"seed_field": "a b"}, {"seed_field": None}])
+def test_a_seeded_read_whose_object_or_member_cannot_be_named_is_refused_in_its_own_words(change):
+    # The run loop holds both inputs to their types first; the change log refuses again, so no seed runs unlogged.
+    call = seed_call()
+    values = {**call["inputs"], **change}
+    got, refused = changelog.change(call, bound_for("web", "signin", "seed", call["inputs"]), {}, values, 3000)
+    assert (got, refused) == (None, changelog.SEED_REFUSED)
+
+
+def test_a_seeded_reads_outcome_is_the_write_status_its_record_names():
+    # The write carries no request hash a reply could name, so the outcome
+    # takes the write's status from the seed record the run kept (its swaps).
+    call = seed_call()
+    got, _ = changelog.change(call, bound_for("web", "signin", "seed", call["inputs"]), {}, call["inputs"], 3000)
+    state = changelog.pending(got)
+    assert state == {"kind": "seed", "started": None, "request_sha256": None}
+    record = {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 403, "canary_sha256": "a" * 64}
+    assert changelog.outcome(state, None, [record]) == {"sent": True, "status": 403, "replied": True}
+    # No record, a record with no write status, or one a sign-in ended: the target is to be treated as changed.
+    for seeds in (None, [], [{**record, "seed_status": None}], [{**record, "seed_status": True}], [{**record, "seed_status": 600}]):
+        assert changelog.outcome(state, None, seeds) == {"sent": None, "status": None, "replied": None}, seeds
+    # A tool that never started sent nothing; a replay's reply records are never the seed's.
+    assert changelog.outcome({**state, "started": False}, None, None) == {"sent": False, "status": None, "replied": False}
+    assert changelog.outcome(state, [{"status": 204, "request_sha256": None}], None)["sent"] is None

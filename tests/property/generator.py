@@ -154,18 +154,27 @@ SINGLE_PORT = {
     ("confirm", "bearer"),
     # The static API map profile, reaching the one port of the origin its scripts are on.
     ("api-map", "static"),
-    # M3b part 6's two-account read, reaching the same one port.
+    # The two-account read and the seeded read, reaching the same one port.
     ("signin", "swap"),
+    ("signin", "seed"),
     # The race profile, reaching the one port of the request it sends again, as replay send does.
     ("replay", "race"),
+    # The browser job, reaching the one port of the lab origin.
+    ("playwright", "browse"),
+    # The request smuggling scan, reaching the one port of its staging target.
+    ("smugglex", "scan"),
+    # The cache poisoning scan, reaching the one port of its staging target.
+    ("web-cache-vulnerability-scanner", "scan"),
+    # The WebSocket upgrade check, reaching the same one port.
+    ("signin", "upgrade"),
 }
 # The lane/class pairs the catalog's tools reach, the list a letter scope signs when the client's rules of engagement
 # allow every technique. A letter scope needs a list; the cases that are not about it carry this one.
 TECHNIQUES = [
     "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan",
-    "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan", "infra/exploit",
-    "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit",
-    "web/recon", "web/scan", "web/verify",
+    "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan",
+    "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon",
+    "web/scan", "web/verify",
 ]
 # What the harness writes in letter mode when a signed phone callback record confirms the signer's authority for the
 # scope's summary (decision 0030, OQ6). A letter scope needs one; the cases that are not about it carry this one.

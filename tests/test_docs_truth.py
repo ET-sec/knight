@@ -592,7 +592,12 @@ def _safety_rate(data: dict, entry: dict) -> str:
             return "1 send"
         # The race profile sends its copies together, held to the scope's rate (run.burst_refusal).
         if profile.BURST_FLAG in argv:
-            return f"{data['inputs']['sends']['default']} copies at once, never more than the scope's per-target rate"
+            text = f"{data['inputs']['sends']['default']} copies at once, never more than the scope's per-target rate"
+            # The tool reads the action's uses a second either side of the burst
+            # when the finding's race row names a read, which the template passes as --uses.
+            if profile.USES_FLAG in argv:
+                text += ", and the two reads a second either side when the row names one"
+            return text
         unit = "second" if gap == "1" else "seconds"
         return f"{data['inputs']['sends']['default']} sends, {gap} {unit} apart"
     if data["build"] == "canary":
@@ -639,6 +644,11 @@ def _safety_rate(data: dict, entry: dict) -> str:
         return ("1 MCP request at a time, each after the last reply, and beside them 1 GET at a time that listens for the "
                 "server's messages, opened again each time the server ends it after the wait the server names, 1 second "
                 "when it names none")
+    if data["build"] == "browser":
+        # browse.py keeps no rate; its handler aborts every request past its cap on one job.
+        match = re.search(r"\nMAX_REQUESTS = ([0-9]+)", (ROOT / "browser" / "browse.py").read_text())
+        assert match, "browse.py no longer caps its requests where this test reads it"
+        return f"no rate per second, at most {match.group(1)} requests a job"
     raise AssertionError(f"{data['id']}: no rate source this test knows; say its rate in docs/SAFETY.md and read it here")
 
 
@@ -2286,6 +2296,7 @@ def test_each_list_beside_the_profile_count_names_every_profile_file():
     # Both garak profiles name garak_report_v1, so every profile file names a parser and the index
     # says so.
     assert "all but the two garak runs with a parser" not in index and "each with a profile, tests and a parser" in index
+    # Commit 3a registered upgrade_v1 and the upgrade profile names it, so every profile names a parser.
     assert all("parser" in yaml.safe_load(path.read_text(encoding="utf-8")) for path in (ROOT / "profiles").glob("*/*.yaml"))
 
 
@@ -3062,3 +3073,418 @@ def test_report_md_describes_knight_report_8():
     assert "a report `knight.report/1` to `knight.report/7` wrote renders and lints as before, with no rule 11" in flat
     assert "A new report renders at `knight.report/8`." in flat
     assert "11. From `knight.report/8` on, Knight's own words" in flat
+
+
+def _browser_isolation_adr() -> str:
+    found = sorted((ROOT / "docs" / "decisions").glob("0044-*.md"))
+    assert [path.name for path in found] == ["0044-browser-isolation.md"], found
+    return found[0].read_text()
+
+
+def test_the_browser_isolation_adr_exists_states_the_sandbox_rule_and_has_editions():
+    """Decision 0044 states the browser's isolation basics, the trade that was made (Chromium's
+    own sandbox on, at the cost of three more kernel calls, with knight-net's virtual machine as the wall
+    behind them), where the flags came from, the class and the daemon a browser runs under, what stays out, and its
+    editions, in plain words with no dash and no semicolon."""
+    text = _browser_isolation_adr()
+    assert text.startswith("# 0044: ") and "\nStatus: proposed, 2026-11-14." in text
+    flat = re.sub(r"\s+", " ", text)
+    # Decision 3 of the plan: the isolation basics.
+    for phrase in ("a fresh context per job", "no persistent profile", "no extensions", "Downloads are off",
+                   "uploads are off", "service workers are blocked", "permissions are denied",
+                   "aborted in the browser and again by the egress guard", "`open`", "`click`", "`capture`",
+                   "role and accessible name", "never a script the model writes"):
+        assert phrase in flat, f"decision 0044 does not say {phrase!r}"
+    # The mechanism that replaced the earlier hold, and what it cannot see.
+    for phrase in ("No WebSocket and no shared worker leaves the browser",
+                   "out of the page's reach", "to a Socket Secure (SOCKS) proxy at a name that never resolves",
+                   "apart from the approved origin's own scheme, name and port, which go direct",
+                   "The bypass list takes loopback off", "Shared workers are off by a launch flag",
+                   "and so is `fetchLater`", "QUIC (Quick UDP Internet Connections) is off for web requests",
+                   "held to no User Datagram Protocol (UDP) traffic the proxy does not carry",
+                   "A browser level DevTools session watches every target",
+                   "is not `page`, `iframe` or `worker`", "so does a type never seen before",
+                   "the one request cap of the job", "`request_unrecorded`", "`refused.socket`",
+                   # Commit A2: the record by count, the big capture, worklets, and what cannot be switched off.
+                   "the ledger and the capture are compared by count", "`sendBeacon` or a keepalive fetch",
+                   "refused as `har_over_max`", "a target of type `worklet`",
+                   # Commit A2b: the ledger holds what the browser continued, keyed by body, and the record's limit.
+                   "Each the browser continues goes into a ledger of method, URL and the SHA-256 of its body",
+                   "An entry the browser failed as blocked never left and credits nothing",
+                   "a body the capture cannot hold as text", "takes every response body out", "`tmp_full`",
+                   # Commit A2c: the capture keeps each request body's hash and length and never its text.
+                   "After the compare `browse.py` takes each request body out of the capture too",
+                   "so the capture it writes holds no body text", "its record holds no request body hash",
+                   # Commit A2d: which bytes those two fields hash.
+                   "the SHA-256 and UTF-8 length of the body text in the browser's own record, the same bytes the "
+                   "compare hashed",
+                   "Against a hostile page the browser's own record can be made to miss requests the browser sent "
+                   "to the approved origin", "The egress guard holds every such request to the approved address and port",
+                   "a browse of a hostile page proves only what it recorded: it cannot show that nothing else was sent",
+                   "Commit B of M3b", "closes this and is a gate of M3b's close",
+                   "a page can make the record call a request aborted that did leave, though its URL and its body's "
+                   "hash and length are still recorded", "request headers are not in the compare key until commit B",
+                   "WebTransport, the WebRTC entry points, `sendBeacon` and keepalive fetch cannot be switched off",
+                   "which the egress guard drops, since it opens TCP alone",
+                   "WebRTC's relay reaches the origin's own port over TCP and TLS, which the guard holds to the approved "
+                   "address", "Both are traffic to the target that the capture does not hold",
+                   "no test here runs the browser behind the guard",
+                   "the recorded socket attempts", "`socket_connected`", "A refused capture writes no HAR (HTTP Archive)",
+                   "exits 4", "`deadline_overrun`", "What this cannot see",
+                   # An unreached target: the refusal, what reached is judged on, the evidence and the bound.
+                   "is refused as `target_unreached` and exits 4", "Reached is the navigation's own response",
+                   "a 404, a 500 and a redirect the target sent are reached",
+                   "That refusal alone still writes its HAR", "so the failed call keeps it as evidence",
+                   "every other reason wins over it with no HAR",
+                   "The step's 30 seconds bound a listener that never answers, 44 seconds for the whole job in the "
+                   "image, inside the profile's 600 second timeout and its watchdog at 590",
+                   "the bytes inside a Transport Layer Security (TLS) connection",
+                   "a worker's first requests before its target is refused",
+                   "a renderer exploit, which need not obey Blink's switches",
+                   "The egress guard stays the outer wall"):
+        assert phrase in flat, f"decision 0044 does not say {phrase!r}"
+    for stale in ("holds each one the page opens unconnected", "never closes a socket", "No WebSocket connects",
+                  "No WebSocket, shared worker or User Datagram Protocol (UDP) traffic leaves the browser",
+                  "send `http` and `https` direct", "a request the capture does not hold refuses it",
+                  "nothing is hidden", "each goes into a ledger of method and URL"):
+        assert stale not in flat, f"decision 0044 still says {stale!r}"
+    # The alternatives the plan weighed: the dropped hold, with why, and the four designs not taken.
+    alternatives = text.split("\n## Alternatives considered\n", 1)
+    assert len(alternatives) == 2, "decision 0044 has no Alternatives section"
+    alternatives = re.sub(r"\s+", " ", alternatives[1].split("\n## ", 1)[0])
+    for phrase in ("**Hold each WebSocket unconnected in Playwright's stand in (an earlier decision on commit 6).** Why dropped",
+                   "(H2)", "(M3)", "**DevTools URL blocking.**", "**Attach to each worker and block its requests there.**",
+                   "**A proxy auto config (PAC) script.**", "**A capture sidecar beside the browser.**",
+                   "**Proxy rules by scheme, with `http` and `https` sent direct (commit A).** Why replaced",
+                   "**Switch WebTransport, WebRTC, `sendBeacon` and keepalive fetch off by feature name.** Why not",
+                   "**Refuse UDP sockets in the browser container's seccomp profile.**"):
+        assert phrase in alternatives, f"the Alternatives section of decision 0044 does not say {phrase!r}"
+    # The trade, as ruled: the sandbox stays on, three more calls, what they open, and the wall behind them. It is
+    # read in the Decision section alone, since the Alternatives section repeats some of its words, and a Decision
+    # that dropped them would otherwise still pass.
+    decision = text.split("\n## Decision\n", 1)
+    assert len(decision) == 2, "decision 0044 has no Decision section"
+    decision = re.sub(r"\s+", " ", decision[1].split("\n## ", 1)[0])
+    for phrase in ("Chromium's own sandbox stays on", "three more kernel calls", "`clone`", "`unshare`", "`chroot`",
+                   "the namespace flags Chromium's sandbox uses", "Every capability stays dropped",
+                   "`no-new-privileges` stays on", "the only wall between a hostile page and the virtual machine",
+                   "any process in the container can make a new user and network namespace and hold every capability "
+                   "inside it", "knight-net's virtual machine is the wall behind",
+                   "`seccomp/browser.json` is Docker's default profile with those three added and nothing else changed"):
+        assert phrase in decision, f"the Decision section of decision 0044 does not state the trade: {phrase!r}"
+    # The sandbox facts and where the flags came from.
+    for phrase in ("Playwright's default is sandbox off", "`chromium_sandbox=True`", "`--no-sandbox`",
+                   "`--disable-setuid-sandbox`", "`kernel.apparmor_restrict_unprivileged_userns = 1`",
+                   "a development machine", "needs no kernel setting change", "`seccomp/README.md`",
+                   "8644f2d9196582149391741005eb4c2653c3c803"):
+        assert phrase in flat, f"decision 0044 does not give the sandbox fact {phrase!r}"
+    # Class and daemon: scan class, runc behind the guard, never gVisor, knight-net only, the mark in the hash.
+    for phrase in ("scan class", "runc behind the egress guard", "never under gVisor",
+                   "only on knight-net and only in the web lane", "`browser_profiles`", "`exec_sha256`",
+                   "built from Playwright's image"):
+        assert phrase in flat, f"decision 0044 does not say {phrase!r}"
+    # What stays out.
+    for phrase in ("`fill`", "`login`", "Stealth", "Scrapling's browser fetcher", "Firefox and WebKit"):
+        assert phrase in flat, f"decision 0044 does not keep {phrase!r} out"
+    # The editions: solo built, team and enterprise design only, what moves and what stays.
+    editions = text.split("\n## Editions\n", 1)
+    assert len(editions) == 2, "decision 0044 has no Editions section"
+    editions = re.sub(r"\s+", " ", editions[1].split("\n## ", 1)[0])
+    for phrase in ("Solo is built", "design only", "where knight-net runs", "sandbox on", "runc behind the egress guard",
+                   "scan class", "typed actions", "by digest"):
+        assert phrase in editions, f"the Editions section of decision 0044 does not say {phrase!r}"
+    # Plain words: no dash used as punctuation and no semicolon.
+    for mark in ("—", "–", " -- ", ";"):
+        assert mark not in text, f"decision 0044 uses {mark!r}"
+
+
+def test_the_decisions_readme_lists_the_browser_isolation_adr():
+    """The index lists decision 0044 with its status."""
+    _browser_isolation_adr()
+    index = (ROOT / "docs" / "decisions" / "README.md").read_text()
+    row = next((line for line in index.splitlines() if line.startswith("| [0044](0044-browser-isolation.md) |")), None)
+    assert row is not None, "docs/decisions/README.md does not list decision 0044"
+    assert "Chromium" in row and "knight-net" in row and row.rstrip().endswith("| Proposed, M3b pull request 7 built |"), row
+
+
+def _web_section(start: str, end: str) -> str:
+    flat = " ".join(
+        (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split()
+    )
+    return flat.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_web_md_names_the_browse_profile_and_the_actions_that_exist():
+    """The Playwright section of docs/tools/web.md says what runs (the `browse` profile, the
+    three typed actions decision 0044 names, scan class, runc behind the egress guard on knight-net in the web lane,
+    Chromium's own sandbox on) and what does not (`login` and `fill`, stealth, downloads, uploads, a saved profile, a
+    parsed trace), and lists no action the browser image does not run. The page no longer says no profile names
+    `playwright_har_v1`, or that a scope can turn downloads and uploads on. Failed before its fix: the section listed
+    `login(account_ref)`, `click(selector_ref)` and `fill(field_ref, value_ref)` as the typed actions."""
+    import yaml
+
+    section = _web_section("### Playwright", "### Scrapling")
+    for phrase in (
+        "**What runs today: the `browse` profile.**",
+        "three exist: `open` loads a path of the approved origin, `click` clicks the one element with a given "
+        "role and accessible name, and `capture` takes a screenshot",
+        "`scan` class",
+        "under runc behind the egress guard",
+        "only on knight-net and only in the web lane",
+        "with Chromium's own sandbox on",
+        "[decision 0044](../decisions/0044-browser-isolation.md)",
+        "`login` and `fill` are not built",
+        "Stealth comes with M3b pull request 9",
+        "no download, no upload and no persistent profile",
+        "no parser reads it",
+        "No WebSocket and no shared worker leaves the browser",
+        "send every URL but the approved origin's own to a proxy that never resolves, and so every `ws` and `wss` "
+        "socket, for every page, frame and worker",
+        "counts it in the summary as `refused.socket`, the recorded socket attempts",
+        "the capture holds no `ws://` entry, which `playwright_har_v1` would refuse whole",
+        "falls back to HTTP long polling",
+        "Shared workers are off, `fetchLater` is off, QUIC (Quick UDP Internet Connections) is off for web requests",
+        "WebTransport, WebRTC's relay over TCP and TLS, `sendBeacon` and keepalive fetch cannot be switched off",
+        "which the egress guard drops", "the capture holds neither",
+        "keeps a ledger of each it continues, which is compared with the capture by count of method, URL and the "
+        "SHA-256 of the request body",
+        "a body sent by `sendBeacon` or a keepalive fetch as the page goes",
+        "an entry the browser failed as blocked credits nothing",
+        "`tmp_full`, when the temporary folder is too full to hold the trace or the capture",
+        "Against a hostile page the browser's own record can be made to miss requests the browser sent to the "
+        "approved origin", "the egress guard holds every such request to the approved address and port",
+        "a browse of a hostile page proves only what it recorded: it cannot show that nothing else was sent",
+        "commit B of M3b", "is a gate of M3b's close",
+        "a page can make the record call a request aborted that did leave, though its URL and its body's hash and "
+        "length are still recorded",
+        "request headers are not in the compare key until commit B",
+        "The capture holds each request body as text for the compare, and then browse.py takes every response body "
+        "out and every request body's text and `params`, keeping only its media type and the SHA-256 and UTF-8 "
+        "length of the body text in the browser's own record (`_sha256` and `_size`), the same bytes the compare hashed",
+        "`har_over_max`, when the capture is over 16 MiB, after the same check",
+        "`target_worklet`",
+        "**Exit 4 is a refused capture.** browse.py writes no HAR, names the reason as `refusal`",
+        "`target_` and a type",
+        "`target_service_worker`",
+        "`socket_connected`",
+        "`request_unrecorded`",
+        "`deadline_overrun`, when the job is still running 10 seconds before its deadline",
+        # An unreached target.
+        "**`target_unreached` is a browse that never reached its target**: no `open` step's navigation got a response "
+        "from it",
+        "Reached is judged on the navigation's own response", "never on a subresource and never on an error text",
+        "A 404, a 500 and a redirect the target sent are reached",
+        "A step that fails after a reply exits 0 with `failed_step`",
+        "This one refusal still writes its HAR", "Knight keeps it as the failed call's evidence",
+        "it parses no exchange from a call that did not exit 0", "Every other reason wins over it and writes no HAR",
+        "`goto` waits at most 30 seconds, so after the browser starts such a browse took 44 seconds in the image",
+        "the profile's 600 second timeout, with the watchdog at 590 seconds, bounds any job",
+        "The parser still records the failed entry's status as null with basis `observed`",
+        "`juice-shop-spa.har`, a trimmed recording of the lab Juice Shop under the proxy rule",
+    ):
+        assert phrase in section, (
+            f"the Playwright section of docs/tools/web.md does not say {phrase!r}"
+        )
+    for stale in (
+        "Only typed actions exist",
+        "`login(account_ref)`",
+        "`click(selector_ref)`",
+        "`fill(field_ref, value_ref)`",
+        "holds each one the page opens unconnected",
+        "never closes a held socket",
+        "with every WebSocket held",
+        "No WebSocket, shared worker or User Datagram Protocol (UDP) traffic leaves the browser",
+        "nothing is hidden",
+        "when the ledger holds a method and URL more times than the capture does",
+    ):
+        assert stale not in section, (
+            f"the Playwright section of docs/tools/web.md still says {stale!r}"
+        )
+    # The parser list says which parsers no profile names, and the browse profile names playwright_har_v1.
+    named = {
+        yaml.safe_load(path.read_text()).get("parser")
+        for path in (ROOT / "profiles").glob("*/*.yaml")
+    }
+    assert "playwright_har_v1" in named and "zap_websocket_v1" not in named, named
+    flat = " ".join(
+        (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split()
+    )
+    assert "the two parsers no profile names yet" not in flat and "the four parsers no profile names yet" not in flat
+    assert (
+        "`playwright_har_v1`'s, which the `browse` profile names, is `har`, and the three parsers no profile names yet, "
+        "`zap_websocket_v1`, `sqlmap_json_v1` and `ffuf_json_v1`, have `websocket`, `exploits` and `content_discovery`"
+    ) in flat
+    # Decision 0044 item 1: downloads and uploads are off, and no scope turns them on.
+    assert "unless the scope allows them" not in flat
+
+
+def test_no_browser_doc_says_nothing_is_hidden_and_each_says_what_a_browse_proves():
+    """Commit A2b of the browser egress plan, as ruled: against a hostile page the browser's own record can be made to
+    miss requests to the approved origin, so no page says "nothing is hidden". Each of the five says the record can be
+    made to miss requests, that the guard holds them to the approved address and port, and that a browse proves only
+    what it recorded. Failed first at 68783d0e: LIMITATIONS.md said "nothing is hidden" twice, and none of the five
+    said what a browse of a hostile page proves."""
+    pages = {name: re.sub(r"\s+", " ", (ROOT / name).read_text(encoding="utf-8"))
+             for name in ("LIMITATIONS.md", "docs/tools/web.md", "docs/decisions/0044-browser-isolation.md",
+                          "browser/README.md", "browser/browse.py")}
+    for name, flat in pages.items():
+        assert "nothing is hidden" not in flat.lower(), f"{name} still says nothing is hidden"
+        lower = flat.lower()
+        for phrase in ("can be made to miss requests", "to the approved address and port", "proves only what it recorded"):
+            assert phrase in lower, f"{name} does not say {phrase!r}"
+    readme = pages["browser/README.md"]
+    assert "every body omitted" not in readme and "every response body omitted" in readme
+    assert "`tmp_full`" in readme
+
+
+def test_web_md_says_scraplings_browser_fetcher_is_not_built_in_this_part():
+    """Scrapling's browser profile was dropped (decision 0044,
+    What stays out), so the Scrapling section of docs/tools/web.md no longer plans a `browser` profile, says why the
+    fetcher is not built, and keeps the `stealth` profile planned at exploit class. The catalog still lists `fetch`
+    alone, so the gate refuses both. Failed before its fix: the section planned a `browser` profile with Scrapling's
+    browser fetcher."""
+    import yaml
+
+    section = _web_section("### Scrapling", "### Burp Suite Professional")
+    for stale in (
+        "A `browser` profile with Scrapling's browser fetcher",
+        "for the planned profiles",
+    ):
+        assert stale not in section, (
+            f"the Scrapling section of docs/tools/web.md still says {stale!r}"
+        )
+    for phrase in (
+        "Scrapling's browser fetcher is not built in M3b pull request 7",
+        "loads libraries that disguise the browser",
+        "never turns Chromium's own sandbox on",
+        "keeps a browser profile between runs",
+        "[decision 0044](../decisions/0044-browser-isolation.md)",
+        "`stealth` profile for disguised traffic against an in-scope target, at exploit class",
+        "comes with M3b pull request 9",
+        "Neither is in the catalog",
+    ):
+        assert phrase in section, (
+            f"the Scrapling section of docs/tools/web.md does not say {phrase!r}"
+        )
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"][
+        "tools"
+    ]
+    assert tools["scrapling"]["profiles"] == {"fetch": "recon"}, tools["scrapling"][
+        "profiles"
+    ]
+    assert "browser_profiles" not in tools["scrapling"]
+
+
+def test_architecture_md_lists_only_the_browser_actions_that_exist():
+    """The browser part of docs/architecture.md section 10 lists the three typed actions
+    that exist and says `login` and `fill` wait, says downloads and uploads are off with no scope switch, and names the
+    browser's own seccomp profile, Docker's default with three calls added, in place of the profile every other tool
+    gets. Failed before its fix: it listed `login(account_ref)` and `fill(field_ref, value_ref)`, kept downloads and
+    uploads for the scope to allow, and gave the browser the same seccomp profile as any other tool."""
+    text = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    section = text.split("### Browser control (Playwright)\n", 1)[1].split("\n## ", 1)[
+        0
+    ]
+    actions = next(
+        line for line in section.splitlines() if line.startswith("- Typed actions only")
+    )
+    for phrase in (
+        "`open`",
+        "`click`",
+        "`capture`",
+        "role and accessible name",
+        "`login` and `fill` are not built",
+    ):
+        assert phrase in actions, (
+            f"the typed actions line of docs/architecture.md does not say {phrase!r}"
+        )
+    for stale in ("login(", "fill(", "selector_ref", "url_ref"):
+        assert stale not in actions, (
+            f"the typed actions line of docs/architecture.md still says {stale!r}"
+        )
+    flat = " ".join(section.split())
+    for stale in ("unless the scope allows them", "the same seccomp profile"):
+        assert stale not in flat, (
+            f"the browser part of docs/architecture.md still says {stale!r}"
+        )
+    for phrase in (
+        "downloads and file uploads off, with no scope setting that turns them on",
+        "`seccomp/browser.json`",
+        "Docker's default profile with three calls added",
+        "[decision 0044](decisions/0044-browser-isolation.md)",
+    ):
+        assert phrase in flat, (
+            f"the browser part of docs/architecture.md does not say {phrase!r}"
+        )
+
+
+def test_web_md_says_browse_py_reports_the_traces_hash_and_length_and_keeps_no_trace():
+    """browser/browse.py prints only the trace's SHA-256 and
+    byte length and removes the file with its temporary folder before it exits, so web.md may not say Knight stores
+    the trace whole as evidence. The Scrapling section's ZAP spider sentence and the "Pages attack the browser" bullet
+    carry no semicolon. Failed before its fix: the HTTP Archive (HAR) parser paragraph said "Knight is to store it
+    whole as evidence by its hash"."""
+    browse = (ROOT / "browser" / "browse.py").read_text(encoding="utf-8")
+    assert "print(json.dumps(digest(trace.read_bytes())), file=err)" in browse
+    assert 'return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}' in browse
+    assert "with tempfile.TemporaryDirectory(prefix=\"browse-\") as folder:" in browse
+    paragraphs = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").split("\n\n")
+    har = " ".join(next(p for p in paragraphs if p.startswith("**The HAR parser.**")).split())
+    assert "Knight is to store it whole as evidence by its hash" not in har
+    assert ("browse.py reports only its SHA-256 and byte length and removes the file before it exits, so Knight keeps "
+            "no trace, and no parser reads it") in har
+    section = _web_section("### Scrapling", "### Burp Suite Professional")
+    why = section.split("**Why this one.**", 1)[1].split("**", 1)[0]
+    assert "ZAP's spider is planned too" in why and ";" not in why, why
+    lines = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8").splitlines()
+    (bullet,) = [line for line in lines if line.startswith("- **Pages attack the browser.**")]
+    assert ";" not in bullet, bullet
+
+
+def test_web_md_describes_the_smuggling_and_cache_profiles_and_the_staging_rule():
+    """web.md's Status line names smugglex and the Web Cache
+    Vulnerability Scanner among the current tools, and each tool's section says it is exploit class with the never-auto
+    effect `data_change`, runs only on knight-net against a target the signed scope marks staging, that the mark is the
+    operator's claim and not proof, that the change log is Knight's only log of what a call changed, and the knight-net
+    gap: knight-net's lab has no staging front end, so no `knight run` of the tool has run end to end. The cache section
+    says the wrapper enforces cache-busted keys through its proxy. Both image READMEs carry the gap, and docs/scope.md
+    shows an `environments` block that marks one target staging. Failed before the fix: the Status line named neither
+    tool, and no section said the mark is the operator's claim or named the gap."""
+    import yaml
+
+    page = (ROOT / "docs" / "tools" / "web.md").read_text(encoding="utf-8")
+    status = next(line for line in page.splitlines() if line.startswith("Status: "))
+    current = status.split(" have `status: current`", 1)[0]
+    for name in ("smugglex", "the Web Cache Vulnerability Scanner"):
+        assert name in current, f"web.md's Status line does not name {name} among the current tools"
+    sections = {name: " ".join(page.split(f"\n### {name}\n", 1)[1].split("\n### ", 1)[0].split())
+                for name in ("smugglex", "Web Cache Vulnerability Scanner")}
+    for name, text in sections.items():
+        for phrase in ("`exploit`", "as `current`", "`data_change` among its never-auto effects", "a signed approval of its own",
+                       "only on knight-net, against a target the signed scope marks staging under `environments`",
+                       "The staging mark is the operator's claim, signed with the scope, and not proof the host is staging",
+                       "Knight keeps no log of what a call changed except the change log",
+                       "knight-net's lab holds Juice Shop alone, with no staging front end",
+                       "has run end to end yet", "`knight lab up --staging`", "the lanes daemon",
+                       "by hand behind the egress guard", "`policy/gate_staging_test.rego`", "a change of its own"):
+            assert phrase in text, f"web.md's {name} section does not say {phrase!r}"
+    cache = sections["Web Cache Vulnerability Scanner"]
+    assert "The wrapper enforces cache-busted keys through its proxy" in cache
+    for phrase in ("the path `/` alone", "a target that lies about its cache can pass it"):
+        assert phrase in cache, f"web.md's cache section does not say {phrase!r}"
+    for readme in ("smugglex/README.md", "wcvs/README.md"):
+        text = " ".join((ROOT / readme).read_text(encoding="utf-8").split())
+        for phrase in ("knight-net's lab holds Juice Shop alone, with no staging front end", "has run end to end yet",
+                       "`knight lab up --staging`", "after M3b part 13"):
+            assert phrase in text, f"{readme} does not say {phrase!r}"
+    # docs/scope.md shows the block: every row names a target of the same example, one row marks it staging, and every
+    # name is a documentation name.
+    scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
+    matching = scope_md.split("### How targets match", 1)[1].split("\n### ", 1)[0]
+    (block,) = [b for b in re.findall(r"```yaml\n(.*?)```", matching, re.S) if "environments:" in b]
+    example = yaml.safe_load(block)["scope"]
+    rows = example["environments"]
+    assert {row["target"] for row in rows} <= set(example["targets"])
+    assert [row["target"] for row in rows if row["environment"] == "staging"] == ["staging.shop.example.com"]
+    assert all(set(row) == {"target", "environment"} and row["environment"] in ("staging", "production") for row in rows)
+    assert all(t.endswith(".example.com") or t.endswith(".test") or t.startswith("198.51.100.") for t in example["targets"])

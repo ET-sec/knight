@@ -1,0 +1,913 @@
+#!/usr/local/bin/python
+"""Knight's recording proxy: the browser's one door out of a browse call, and the relay that records what passed.
+
+It listens on 127.0.0.1 alone, at --listen-port, and has no argument for any other listening address.
+It dials one place: the Internet Protocol (IP) address literal --address on --port, from its own arguments, with a
+bare connect and no name lookup. The browser reaches it as a plain proxy: a request in absolute form for
+http://<--name>:<--port>/..., or a `CONNECT` to <--name>:<--port> and then requests in origin form inside the tunnel.
+Every other authority, in a request target, a `CONNECT` target or a Host header, outside a tunnel or inside one, is
+refused with 403 and nothing is dialled. --scheme takes http alone.
+
+Hypertext Transfer Protocol (HTTP) 1.1 is read with h11 0.16.0 in both directions, and Knight's own framing check
+runs on top of it on the raw bytes h11 consumed for each event. A message that h11 or the check finds framed in
+a way two readers could read differently is refused before the bytes it refused are passed on, and each refusal
+names who refused it: `h11` or `knight`. A request so framed is browser_framing_ambiguous: it fails the call, the
+browser gets 400, and from then on every request is refused with call_failed and nothing more goes upstream. A
+reply so framed is target_framing_ambiguous: the refusal is recorded with the Secure Hash Algorithm 256 (SHA-256)
+digest and the length of the reply's raw header block, and the browse goes on. A reply refused in its head gives the
+browser 502 and is recorded with status 0. A reply refused in its body, after its head and earlier body bytes were
+passed on, is cut there: the browser gets no 502, and the entry keeps the status the browser was sent. The check
+refuses what h11 lets through: a Content-Length with Transfer-Encoding (length_and_chunked), a Content-Length given
+twice or as a list even with equal values (length_repeated), a Content-Length value with whitespace other than one
+leading space (length_spaces), a chunk extension (chunk_extension), whitespace in a chunk size line
+(chunk_line_spaces), any trailer (trailer), a folded header line (obs_fold) and a line ended by a bare line feed
+(bare_lf). Bodies are relayed as h11 framed them; heads are written again by h11.
+
+One upgrade is honoured: websocket, on a GET for the origin, as the request's one Upgrade value. On the target's 101
+the relay passes the bytes both ways unchanged. Any other upgrade (h2c, a made-up protocol, websocket with another,
+websocket on another method) is refused with upgrade_refused, a `CONNECT` inside a tunnel with connect_in_tunnel, and a
+first byte that cannot start an HTTP method (an upper case ASCII letter) with not_http outside a tunnel and
+tunnel_refused inside one. Nothing is dialled upstream before one whole request head has passed every check.
+
+The capture is an HTTP Archive (HAR) 1.2 file written at the stop to --capture, mode 0600, never through a symbolic
+link. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
+length of the bytes of the body the proxy passed on, and each head as the digest of its header lines as written,
+with HAR's `headers` list left empty. A websocket's two streams are kept the same way, by digest and length. A request
+whose head went upstream before the browser closed its connection keeps its entry, with browser_gone. The
+`_proxy` block holds the counts, every refusal and whether the call failed. Standard output carries nothing.
+SIGTERM or SIGINT stops it; it exits 0, or 1 when the call failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+from collections.abc import Iterable
+from typing import Any, NamedTuple
+
+import h11
+
+LISTEN_HOST = "127.0.0.1"
+DEFAULT_LISTEN_PORT = 3128
+RECV = 65536
+HEAD_MAX = 16384
+IO_TIMEOUT = 30.0
+TICK = 0.2
+URL_MAX = 2048
+MIME_MAX = 256
+CREATOR = {"name": "knight-proxy", "version": "1"}
+METHOD_START = frozenset(range(ord("A"), ord("Z") + 1))
+NAME_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
+LENGTH_VALUE = re.compile(rb" ?[0-9]+")
+CHUNK_LINE = re.compile(rb"(?:\r\n)?[0-9A-Fa-f]+\r\n")
+HEAD_END = re.compile(rb"\n\r?\n")
+DROPPED = frozenset({b"proxy-connection", b"proxy-authorization"})
+COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
+          "tunnels", "tunnels_refused", "socket_channels")
+
+# h11's error text is never recorded; its first words choose one of these fixed shape names.
+H11_SHAPES = (
+    ("conflicting Content-Length", "two_lengths"),
+    ("bad Content-Length", "length_not_digits"),
+    ("multiple Transfer-Encoding", "transfer_encoding_twice"),
+    ("Only Transfer-Encoding: chunked", "coding_not_chunked"),
+    ("illegal header line", "header_line_malformed"),
+    ("Illegal header", "header_line_malformed"),
+    ("continuation line", "obs_fold"),
+    ("illegal chunk header", "chunk_header_malformed"),
+    ("malformed chunk footer", "chunk_footer_malformed"),
+    ("illegal request line", "start_line_malformed"),
+    ("no request line", "start_line_malformed"),
+    ("illegal status line", "start_line_malformed"),
+    ("no response line", "start_line_malformed"),
+    ("Illegal method", "start_line_malformed"),
+    ("Illegal target", "start_line_malformed"),
+    ("Receive buffer too long", "head_too_long"),
+    ("Missing mandatory Host", "host_missing"),
+    ("Found multiple Host", "host_twice"),
+    ("peer closed connection", "incomplete"),
+    ("peer unexpectedly closed", "incomplete"),
+    ("can't handle event type ConnectionClosed", "incomplete"),
+)
+
+
+def answer(status: int, reason: bytes) -> bytes:
+    return b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" % (status, reason)
+
+
+ANSWERS = {400: answer(400, b"Bad Request"), 403: answer(403, b"Forbidden"),
+           431: answer(431, b"Request Header Fields Too Large"), 502: answer(502, b"Bad Gateway")}
+
+
+def now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def h11_shape(message: str) -> str:
+    for prefix, shape in H11_SHAPES:
+        if message.startswith(prefix):
+            return shape
+    return "malformed"
+
+
+def head_shape(raw: bytes) -> str | None:
+    """Knight's check of a head h11 accepted: the shapes h11 reads one way and another reader could read another."""
+    if raw.count(b"\n") != raw.count(b"\r\n"):
+        return "bare_lf"
+    lines = raw.split(b"\r\n")[1:]
+    if any(line[:1] in (b" ", b"\t") for line in lines):
+        return "obs_fold"
+    lengths, codings = [], []
+    for line in lines:
+        name, _, value = line.partition(b":")
+        if name.lower() == b"content-length":
+            lengths.append(value)
+        elif name.lower() == b"transfer-encoding":
+            codings.append(value)
+    if lengths and codings:
+        return "length_and_chunked"
+    if len(lengths) > 1 or any(b"," in value for value in lengths):
+        return "length_repeated"
+    if lengths and not LENGTH_VALUE.fullmatch(lengths[0]):
+        return "length_spaces"
+    return None
+
+
+def chunk_line_shape(line: bytes) -> str | None:
+    if CHUNK_LINE.fullmatch(line):
+        return None
+    if b";" in line:
+        return "chunk_extension"
+    if b" " in line or b"\t" in line:
+        return "chunk_line_spaces"
+    return "chunk_header_malformed"
+
+
+def end_shape(raw: bytes) -> str | None:
+    """The bytes of a chunked message's end: the last chunk's footer, its `0` line and the empty trailer."""
+    if raw.count(b"\n") != raw.count(b"\r\n"):
+        return "bare_lf"
+    body = raw[2:] if raw.startswith(b"\r\n") else raw
+    line, _, rest = body.partition(b"\r\n")
+    shape = chunk_line_shape(line + b"\r\n")
+    if shape:
+        return shape
+    return None if rest == b"\r\n" else "trailer"
+
+
+def raw_head(raw: bytes) -> bytes:
+    """The header block of bytes h11 refused: what it consumed when it read the head, or up to the first empty line."""
+    match = HEAD_END.search(raw)
+    return raw[:match.end()] if match else raw[:HEAD_MAX]
+
+
+class Origin(NamedTuple):
+    scheme: str
+    name: str
+    port: int
+
+    @property
+    def authority(self) -> str:
+        return f"{self.name}:{self.port}"
+
+    @property
+    def url(self) -> str:
+        return f"{self.scheme}://{self.authority}"
+
+
+class Refused(Exception):
+    def __init__(self, refusal: str, who: str, shape: str, direction: str, status: int | None,
+                 raw_header: bytes | None = None) -> None:
+        super().__init__(refusal)
+        self.refusal, self.who, self.shape, self.direction = refusal, who, shape, direction
+        self.status, self.raw_header = status, raw_header
+
+
+class Gone(Exception):
+    """The browser closed or went quiet. The session ends, and an exchange whose reply had begun is recorded."""
+
+
+class Side:
+    """One h11 connection and its socket, with the raw bytes h11 consumed for each event."""
+
+    def __init__(self, role: Any, sock: socket.socket) -> None:
+        self.conn = h11.Connection(role, max_incomplete_event_size=HEAD_MAX)
+        self.sock = sock
+        self.fed = bytearray()
+        self.chunked = False
+
+    def feed(self, data: bytes) -> None:
+        self.conn.receive_data(data)
+        self.fed += data
+
+    def buffered(self) -> bytes:
+        return self.conn.trailing_data[0]
+
+    def take(self) -> bytes:
+        consumed = len(self.fed) - len(self.buffered())
+        raw = bytes(self.fed[:consumed])
+        del self.fed[:consumed]
+        return raw
+
+    def body_shape(self, event: h11.Data | h11.EndOfMessage, raw: bytes) -> str | None:
+        if isinstance(event, h11.Data):
+            data = bytes(event.data)
+            if not raw.endswith(data):
+                return "malformed"
+            prefix = raw[:len(raw) - len(data)]
+            if self.chunked and event.chunk_start:
+                return chunk_line_shape(prefix)
+            return None if prefix == b"" else "malformed"
+        if self.chunked:
+            return end_shape(raw)
+        return None if raw == b"" else "malformed"
+
+
+class Exchange:
+    """One request and its reply as the capture keeps them: digests and lengths, no text of any body."""
+
+    def __init__(self, tunnel: bool) -> None:
+        self.tunnel = tunnel
+        self.started = now()
+        self.t0 = time.monotonic()
+        self.method = ""
+        self.url = ""
+        self.request_headers: str | None = None
+        self.request_mime = ""
+        self.has_body = False
+        self.request_body = hashlib.sha256()
+        self.request_size = 0
+        self.sent: float | None = None
+        self.head_at: float | None = None
+        self.status = 0
+        self.response_headers: str | None = None
+        self.response_mime = ""
+        self.response_body = hashlib.sha256()
+        self.response_size = 0
+        self.raw_header: bytes | None = None
+        self.refused: str | None = None
+        self.stream: dict[str, dict[str, Any]] | None = None
+
+    def har(self) -> dict[str, Any]:
+        end = time.monotonic()
+        sent = self.sent if self.sent is not None else end
+        head_at = self.head_at if self.head_at is not None else end
+        request: dict[str, Any] = {
+            "method": self.method, "url": self.url, "httpVersion": "HTTP/1.1", "cookies": [], "headers": [],
+            "queryString": [], "headersSize": -1, "bodySize": self.request_size,
+            "_headers_sha256": self.request_headers}
+        if self.has_body:
+            request["postData"] = {"mimeType": self.request_mime, "_sha256": self.request_body.hexdigest(),
+                                   "_size": self.request_size}
+        response: dict[str, Any] = {
+            "status": self.status, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [],
+            "content": {"size": self.response_size, "mimeType": self.response_mime,
+                        "_sha256": self.response_body.hexdigest(), "_size": self.response_size},
+            "redirectURL": "", "headersSize": -1, "bodySize": self.response_size,
+            "_headers_sha256": self.response_headers,
+            "_raw_header_sha256": None if self.raw_header is None else hashlib.sha256(self.raw_header).hexdigest(),
+            "_raw_header_size": None if self.raw_header is None else len(self.raw_header)}
+        entry: dict[str, Any] = {
+            "startedDateTime": self.started, "time": round((end - self.t0) * 1000, 3), "request": request,
+            "response": response, "cache": {},
+            "timings": {"blocked": -1, "dns": -1, "connect": -1, "ssl": -1, "send": round((sent - self.t0) * 1000, 3),
+                        "wait": round((head_at - sent) * 1000, 3) if head_at >= sent else 0,
+                        "receive": round((end - head_at) * 1000, 3)},
+            "_refused": self.refused, "_tunnel": self.tunnel}
+        if self.stream is not None:
+            entry["_webSocketMessages"] = []
+            entry["_stream"] = self.stream
+        return entry
+
+
+def mime(headers: Iterable[tuple[bytes, bytes]]) -> str:
+    for name, value in headers:
+        if name == b"content-type":
+            return value.decode("latin-1")[:MIME_MAX]
+    return ""
+
+
+def header_lines(head: bytes) -> str:
+    return hashlib.sha256(head[head.index(b"\r\n") + 2:]).hexdigest()
+
+
+def written(conn: h11.Connection, event: h11.Event) -> bytes:
+    """The bytes h11 frames for an event; only a ConnectionClosed, which is never sent here, frames none."""
+    return conn.send(event) or b""
+
+
+class Session:
+    """One browser connection: requests outside a tunnel, then, after a `CONNECT`, requests inside it."""
+
+    def __init__(self, relay: Relay, sock: socket.socket) -> None:
+        self.relay = relay
+        self.browser = Side(h11.SERVER, sock)
+        self.up: Side | None = None
+        self.tunnel = False
+        self.exchange: Exchange | None = None
+        self.response_raw: bytes | None = None
+        self.answered = False
+
+    def run(self) -> None:
+        try:
+            while not self.relay.stopping.is_set() and self.one():
+                pass
+        except Refused as refused:
+            self.refuse(refused)
+        except Gone:
+            exchange = self.exchange
+            if exchange is not None and (exchange.status or exchange.request_headers is not None):
+                if not exchange.status:
+                    exchange.refused = "browser_gone"
+                self.relay.record(exchange)
+        finally:
+            self.close_up()
+            self.relay.release(self.browser.sock)
+
+    # Reading.
+
+    def recv(self, sock: socket.socket) -> bytes:
+        try:
+            return sock.recv(RECV)
+        except OSError:
+            return b""
+
+    def browser_batch(self) -> list[tuple[h11.Event, bytes]]:
+        """The browser's events that are here now, each checked; nothing of them is passed on before all pass."""
+        side = self.browser
+        batch: list[tuple[h11.Event, bytes]] = []
+        while True:
+            if side.conn.their_state is h11.IDLE:
+                buffered = side.buffered()
+                if buffered and buffered[0] not in METHOD_START:
+                    raise Refused(self.not_http(), "knight", "first_byte", "browser", 400)
+            try:
+                event = side.conn.next_event()
+            except h11.RemoteProtocolError as exc:
+                raise self.browser_error(h11_shape(str(exc))) from None
+            if event is h11.NEED_DATA:
+                if batch:
+                    return batch
+                side.feed(self.recv(side.sock))
+                continue
+            if not isinstance(event, h11.Event):  # `h11.PAUSED`
+                return batch
+            raw = side.take()
+            shape: str | None
+            if isinstance(event, h11.Request):
+                self.exchange = self.begin(event)
+                side.chunked = any(name == b"transfer-encoding" for name, _ in event.headers)
+                shape = head_shape(raw)
+            elif isinstance(event, (h11.Data, h11.EndOfMessage)):
+                shape = side.body_shape(event, raw)
+            else:
+                shape = None
+            if shape:
+                raise Refused("browser_framing_ambiguous", "knight", shape, "browser", 400)
+            batch.append((event, raw))
+            if isinstance(event, (h11.EndOfMessage, h11.ConnectionClosed)):
+                return batch
+
+    def not_http(self) -> str:
+        return "tunnel_refused" if self.tunnel else "not_http"
+
+    def browser_error(self, shape: str) -> Refused | Gone:
+        if shape == "incomplete":
+            return Gone()
+        if shape == "start_line_malformed":
+            return Refused(self.not_http(), "h11", "request_line_malformed", "browser", 400)
+        if shape == "head_too_long":
+            return Refused("request_refused", "h11", shape, "browser", 431)
+        if shape == "host_missing":
+            return Refused("request_refused", "h11", shape, "browser", 400)
+        return Refused("browser_framing_ambiguous", "h11", shape, "browser", 400)
+
+    def target_batch(self, up: Side) -> list[tuple[h11.Event, bytes]]:
+        batch: list[tuple[h11.Event, bytes]] = []
+        while True:
+            try:
+                event = up.conn.next_event()
+            except h11.RemoteProtocolError as exc:
+                kind = h11_shape(str(exc))
+                if kind == "incomplete":
+                    raise Refused("upstream_failed", "h11", kind, "target", 502) from None
+                if kind == "start_line_malformed":
+                    kind = "status_line_malformed"
+                consumed = up.take()
+                head = self.response_raw if self.response_raw is not None else raw_head(consumed or bytes(up.fed))
+                raise Refused("target_framing_ambiguous", "h11", kind, "target", 502, head) from None
+            if event is h11.NEED_DATA:
+                if batch:
+                    return batch
+                data = self.recv(up.sock)
+                self.relay.count("bytes_from_target", len(data))
+                up.feed(data)
+                continue
+            if not isinstance(event, h11.Event):  # `h11.PAUSED`
+                return batch
+            raw = up.take()
+            shape: str | None
+            if isinstance(event, (h11.InformationalResponse, h11.Response)):
+                up.chunked = any(name == b"transfer-encoding" for name, _ in event.headers)
+                self.response_raw = raw
+                shape = head_shape(raw)
+            elif isinstance(event, (h11.Data, h11.EndOfMessage)):
+                shape = up.body_shape(event, raw)
+            else:
+                shape = None
+            if shape:
+                raise Refused("target_framing_ambiguous", "knight", shape, "target", 502, self.response_raw)
+            batch.append((event, raw))
+            if isinstance(event, (h11.EndOfMessage, h11.ConnectionClosed)):
+                return batch
+            if isinstance(event, h11.InformationalResponse) and event.status_code == 101:
+                return batch
+
+    # One request and its reply.
+
+    def begin(self, request: h11.Request) -> Exchange:
+        exchange = Exchange(tunnel=self.tunnel)
+        exchange.method = request.method.decode("ascii", "replace")
+        exchange.url = request.target.decode("latin-1")[:URL_MAX]
+        exchange.request_mime = mime(request.headers)
+        exchange.has_body = any(name in (b"content-length", b"transfer-encoding") for name, _ in request.headers)
+        return exchange
+
+    def one(self) -> bool:
+        self.exchange = None
+        batch = self.browser_batch()
+        if not batch or isinstance(batch[0][0], h11.ConnectionClosed):
+            return False
+        request = batch[0][0]
+        assert isinstance(request, h11.Request)
+        if self.relay.failed:
+            raise Refused("request_refused", "knight", "call_failed", "browser", 502)
+        if request.http_version != b"1.1":
+            raise Refused("request_refused", "knight", "http_version", "browser", 400)
+        if request.method == b"CONNECT":
+            if self.tunnel:
+                raise Refused("connect_in_tunnel", "knight", "connect", "browser", 403)
+            self.open_tunnel(request)
+            return True
+        path = self.path(request)
+        self.upgrade(request)
+        exchange = self.exchange
+        assert exchange is not None
+        exchange.url = (self.relay.origin.url + path.decode("latin-1"))[:URL_MAX]
+        up = self.dial()
+        headers = [(name, value) for name, value in request.headers.raw_items() if name.lower() not in DROPPED]
+        self.send_up(up, h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1"))
+        self.relay.count("requests_forwarded", 1)
+        while True:
+            for event, _ in batch:
+                if isinstance(event, h11.Data):
+                    exchange.request_body.update(event.data)
+                    exchange.request_size += len(event.data)
+                    self.send_up(up, h11.Data(data=event.data))
+                elif isinstance(event, h11.EndOfMessage):
+                    self.send_up(up, h11.EndOfMessage())
+            if isinstance(batch[-1][0], h11.EndOfMessage):
+                break
+            batch = self.browser_batch()
+            if not batch:
+                raise Gone()
+        exchange.sent = time.monotonic()
+        switched = self.reply(up, exchange)
+        if switched:
+            self.splice(up, exchange)
+            self.relay.record(exchange)
+            return False
+        self.relay.record(exchange)
+        self.exchange = None
+        if up.conn.our_state is h11.DONE and up.conn.their_state is h11.DONE:
+            up.conn.start_next_cycle()
+        else:
+            self.close_up()
+        if self.browser.conn.our_state is h11.DONE and self.browser.conn.their_state is h11.DONE:
+            self.browser.conn.start_next_cycle()
+            self.answered = False
+            return True
+        return False
+
+    def reply(self, up: Side, exchange: Exchange) -> bool:
+        """The target's reply to the browser, each batch checked whole before any of it is passed on."""
+        self.response_raw = None
+        while True:
+            batch = self.target_batch(up)
+            try:
+                out = self.pass_on(batch, exchange)
+            except h11.LocalProtocolError:
+                raise Refused("target_framing_ambiguous", "h11", "not_sendable", "target", 502,
+                              self.response_raw) from None
+            if out:
+                self.answered = True
+                try:
+                    self.browser.sock.sendall(out)
+                except OSError:
+                    raise Gone() from None
+            last = batch[-1][0] if batch else None
+            if isinstance(last, h11.InformationalResponse) and last.status_code == 101:
+                return True
+            if isinstance(last, h11.EndOfMessage):
+                return False
+            if not batch:
+                raise Refused("upstream_failed", "knight", "incomplete", "target", 502)
+
+    def pass_on(self, batch: list[tuple[h11.Event, bytes]], exchange: Exchange) -> bytes:
+        out = bytearray()
+        for event, _ in batch:
+            if isinstance(event, h11.InformationalResponse):
+                head = written(self.browser.conn, h11.InformationalResponse(
+                    status_code=event.status_code, headers=event.headers.raw_items(), reason=event.reason))
+                out += head
+                if event.status_code == 101:
+                    exchange.status = 101
+                    exchange.head_at = time.monotonic()
+                    exchange.response_headers = header_lines(head)
+            elif isinstance(event, h11.Response):
+                head = written(self.browser.conn, h11.Response(
+                    status_code=event.status_code, headers=event.headers.raw_items(), reason=event.reason))
+                out += head
+                exchange.status = event.status_code
+                exchange.head_at = time.monotonic()
+                exchange.response_headers = header_lines(head)
+                exchange.response_mime = mime(event.headers)
+            elif isinstance(event, h11.Data):
+                exchange.response_body.update(event.data)
+                exchange.response_size += len(event.data)
+                out += written(self.browser.conn, h11.Data(data=event.data))
+            elif isinstance(event, h11.EndOfMessage):
+                out += written(self.browser.conn, h11.EndOfMessage())
+        return bytes(out)
+
+    def splice(self, up: Side, exchange: Exchange) -> None:
+        """A websocket after its 101: the bytes pass both ways unchanged and are kept by digest and length."""
+        self.relay.count("socket_channels", 1)
+        to_target, to_browser = hashlib.sha256(), hashlib.sha256()
+        sizes = {"sent": 0, "received": 0}
+        pairs = {self.browser.sock: (up.sock, to_target, "sent"), up.sock: (self.browser.sock, to_browser, "received")}
+        try:
+            for data, sock in ((self.browser.buffered(), self.browser.sock), (up.buffered(), up.sock)):
+                if data:
+                    other, digest, key = pairs[sock]
+                    digest.update(data)
+                    sizes[key] += len(data)
+                    if other is up.sock:
+                        self.relay.count("bytes_to_target", len(data))
+                    other.sendall(data)
+            while not self.relay.stopping.is_set():
+                ready, _, _ = select.select(list(pairs), [], [], TICK)
+                for sock in ready:
+                    data = self.recv(sock)
+                    if not data:
+                        return
+                    other, digest, key = pairs[sock]
+                    digest.update(data)
+                    sizes[key] += len(data)
+                    if other is up.sock:
+                        self.relay.count("bytes_to_target", len(data))
+                    else:
+                        self.relay.count("bytes_from_target", len(data))
+                    other.sendall(data)
+        except (OSError, ValueError):
+            return
+        finally:
+            exchange.stream = {"sent": {"_sha256": to_target.hexdigest(), "_size": sizes["sent"]},
+                               "received": {"_sha256": to_browser.hexdigest(), "_size": sizes["received"]}}
+
+    # The checks on the address and on one whole request head.
+
+    def authority_ok(self, value: bytes) -> bool:
+        return b"@" not in value and value.lower() in self.relay.authorities
+
+    def host_ok(self, request: h11.Request) -> bool:
+        hosts = [value for name, value in request.headers if name == b"host"]
+        return len(hosts) == 1 and self.authority_ok(hosts[0])
+
+    def path(self, request: h11.Request) -> bytes:
+        target = request.target
+        refused = Refused("authority_refused", "knight", "authority", "browser", 403)
+        if b"#" in target:
+            raise refused
+        if target.startswith(b"/"):
+            if not self.tunnel:
+                raise refused
+            path = target
+        else:
+            if not target.lower().startswith(b"http://"):
+                raise refused
+            rest = target[len(b"http://"):]
+            cut = min([i for i in (rest.find(b"/"), rest.find(b"?")) if i >= 0] or [len(rest)])
+            if not self.authority_ok(rest[:cut]):
+                raise refused
+            path = rest[cut:] or b"/"
+            if path.startswith(b"?"):
+                path = b"/" + path
+        if not self.host_ok(request):
+            raise Refused("authority_refused", "knight", "host", "browser", 403)
+        return path
+
+    def upgrade(self, request: h11.Request) -> bool:
+        upgrades = [value for name, value in request.headers if name == b"upgrade"]
+        tokens = {token.strip().lower() for name, value in request.headers if name == b"connection"
+                  for token in value.split(b",")}
+        asked = bool(upgrades) or b"upgrade" in tokens or any(name == b"http2-settings" for name, _ in request.headers)
+        if not asked:
+            return False
+        if request.method == b"GET" and len(upgrades) == 1 and upgrades[0].strip().lower() == b"websocket":
+            return True
+        raise Refused("upgrade_refused", "knight", "upgrade", "browser", 403)
+
+    def open_tunnel(self, request: h11.Request) -> None:
+        if request.target.lower() != self.relay.origin.authority.encode() or not self.host_ok(request):
+            self.relay.count("tunnels_refused", 1)
+            raise Refused("authority_refused", "knight", "connect", "browser", 403)
+        self.exchange = None
+        try:
+            self.browser.sock.sendall(written(self.browser.conn, h11.Response(
+                status_code=200, headers=[], reason=b"Connection established")))
+        except OSError:
+            raise Gone() from None
+        rest = self.browser.buffered()
+        self.browser = Side(h11.SERVER, self.browser.sock)
+        if rest:
+            self.browser.feed(rest)
+        self.tunnel = True
+        self.relay.count("tunnels", 1)
+
+    # The target.
+
+    def dial(self) -> Side:
+        if self.up is not None and self.up.conn.our_state is h11.IDLE:
+            return self.up
+        self.close_up()
+        try:
+            sock = self.relay.dial()
+        except OSError:
+            raise Refused("upstream_failed", "knight", "dial", "target", 502) from None
+        self.up = Side(h11.CLIENT, sock)
+        return self.up
+
+    def send_up(self, up: Side, event: h11.Event) -> None:
+        try:
+            data = up.conn.send(event)
+        except h11.LocalProtocolError:
+            raise Refused("request_refused", "h11", "not_sendable", "browser", 400) from None
+        if data is None:
+            return
+        if isinstance(event, h11.Request) and self.exchange is not None:
+            self.exchange.request_headers = header_lines(data)
+        try:
+            up.sock.sendall(data)
+        except OSError:
+            raise Refused("upstream_failed", "knight", "send", "target", 502) from None
+        self.relay.count("bytes_to_target", len(data))
+
+    def close_up(self) -> None:
+        if self.up is not None:
+            self.relay.release(self.up.sock)
+            self.up = None
+
+    def refuse(self, refused: Refused) -> None:
+        exchange = self.exchange
+        if exchange is not None:
+            exchange.refused = refused.refusal
+            if refused.direction == "target":
+                if not self.answered:
+                    exchange.status = 0
+                exchange.raw_header = refused.raw_header
+        if refused.refusal == "tunnel_refused":
+            self.relay.count("tunnels_refused", 1)
+        self.relay.refusal(refused, self.tunnel, exchange)
+        if refused.status is not None and not self.answered:
+            try:
+                self.browser.sock.sendall(ANSWERS[refused.status])
+            except OSError:
+                pass
+
+
+class Relay:
+    """The listener, its sessions and the capture they share."""
+
+    def __init__(self, origin: Origin, address: str, capture: str, listen_port: int = DEFAULT_LISTEN_PORT) -> None:
+        self.origin = origin
+        ip = ipaddress.ip_address(address)
+        self.address = str(ip)
+        self.family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        self.capture = capture
+        self.listen_port = listen_port
+        names = {origin.authority}
+        if origin.scheme == "http" and origin.port == 80:
+            names.add(origin.name)
+        self.authorities = frozenset(name.encode() for name in names)
+        self.lock = threading.Lock()
+        self.entries: list[dict[str, Any]] = []
+        self.refusals: list[dict[str, Any]] = []
+        self.counts = dict.fromkeys(COUNTS, 0)
+        self.failed: str | None = None
+        self.stopping = threading.Event()
+        self.sockets: set[socket.socket] = set()
+        self.threads: list[threading.Thread] = []
+        self.listener: socket.socket | None = None
+        self.accepter: threading.Thread | None = None
+        self.port = 0
+        self.started = ""
+        self.stopped = False
+
+    def start(self) -> None:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((LISTEN_HOST, self.listen_port))
+        listener.listen(64)
+        listener.settimeout(TICK)
+        self.listener = listener
+        self.port = listener.getsockname()[1]
+        self.started = now()
+        self.accepter = threading.Thread(target=self.accept, name="proxy-accept", daemon=True)
+        self.accepter.start()
+
+    def accept(self) -> None:
+        assert self.listener is not None
+        while not self.stopping.is_set():
+            try:
+                sock, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            sock.settimeout(IO_TIMEOUT)
+            if not self.hold(sock):
+                continue
+            thread = threading.Thread(target=Session(self, sock).run, name="proxy-session", daemon=True)
+            with self.lock:
+                self.threads = [t for t in self.threads if t.is_alive()]
+                self.threads.append(thread)
+            thread.start()
+
+    def hold(self, sock: socket.socket) -> bool:
+        with self.lock:
+            if not self.stopping.is_set():
+                self.sockets.add(sock)
+                return True
+        sock.close()
+        return False
+
+    def release(self, sock: socket.socket) -> None:
+        with self.lock:
+            self.sockets.discard(sock)
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def dial(self) -> socket.socket:
+        """The one destination: the address and port from the arguments, by a bare connect with no name lookup."""
+        if self.stopping.is_set():
+            raise OSError("stopping")
+        sock = socket.socket(self.family, socket.SOCK_STREAM)
+        if not self.hold(sock):
+            raise OSError("stopping")
+        sock.settimeout(IO_TIMEOUT)
+        try:
+            sock.connect((self.address, self.origin.port))
+        except OSError:
+            self.release(sock)
+            raise
+        self.count("upstream_connections", 1)
+        return sock
+
+    def count(self, name: str, n: int) -> None:
+        with self.lock:
+            self.counts[name] += n
+
+    def record(self, exchange: Exchange) -> int:
+        entry = exchange.har()
+        with self.lock:
+            self.entries.append(entry)
+            return len(self.entries) - 1
+
+    def refusal(self, refused: Refused, tunnel: bool, exchange: Exchange | None) -> None:
+        index = self.record(exchange) if exchange is not None else None
+        raw = refused.raw_header if refused.direction == "target" else None
+        with self.lock:
+            if refused.direction == "browser":
+                self.counts["requests_refused"] += 1
+            if refused.refusal == "browser_framing_ambiguous" and self.failed is None:
+                self.failed = refused.refusal
+            self.refusals.append({
+                "refusal": refused.refusal, "who": refused.who, "shape": refused.shape,
+                "direction": refused.direction, "tunnel": tunnel, "time": now(), "entry": index,
+                "_raw_header_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+                "_raw_header_size": None if raw is None else len(raw)})
+
+    def stop(self) -> None:
+        with self.lock:
+            if self.stopped:
+                return
+            self.stopped = True
+        self.stopping.set()
+        if self.accepter is not None:
+            self.accepter.join()
+        if self.listener is not None:
+            self.listener.close()
+        with self.lock:
+            sockets = list(self.sockets)
+            threads = list(self.threads)
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for thread in threads:
+            thread.join()
+        self.write()
+
+    def har(self) -> dict[str, Any]:
+        with self.lock:
+            return {"log": {
+                "version": "1.2", "creator": dict(CREATOR), "pages": [], "entries": list(self.entries),
+                "_proxy": {"origin": self.origin.url, "address": self.address, "started": self.started,
+                           "ended": now(), "failed": self.failed, "counts": dict(self.counts),
+                           "refusals": list(self.refusals)}}}
+
+    def write(self) -> None:
+        data = json.dumps(self.har(), indent=1).encode() + b"\n"
+        fd = os.open(self.capture, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+        finally:
+            os.close(fd)
+
+
+def address_arg(value: str) -> str:
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise argparse.ArgumentTypeError("an IP address literal") from None
+
+
+def port_arg(low: int) -> Any:
+    def parse(value: str) -> int:
+        if not value.isdigit() or not low <= int(value) <= 65535:
+            raise argparse.ArgumentTypeError(f"a port from {low} to 65535")
+        return int(value)
+    return parse
+
+
+def name_arg(value: str) -> str:
+    if not NAME_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("a lower case host name")
+    return value
+
+
+def capture_arg(value: str) -> str:
+    if not os.path.isabs(value):
+        raise argparse.ArgumentTypeError("an absolute path")
+    return value
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="relay.py", allow_abbrev=False,
+                                     description="Knight's recording proxy for one browse call.")
+    parser.add_argument("--address", required=True, type=address_arg)
+    parser.add_argument("--port", required=True, type=port_arg(1))
+    parser.add_argument("--name", required=True, type=name_arg)
+    parser.add_argument("--scheme", required=True, choices=["http"])
+    parser.add_argument("--capture", required=True, type=capture_arg)
+    parser.add_argument("--listen-port", type=port_arg(0), default=DEFAULT_LISTEN_PORT)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.capture, args.listen_port)
+    done = threading.Event()
+
+    def stop(signum: int, frame: object) -> None:
+        done.set()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    relay.start()
+    while not done.wait(0.5):
+        pass
+    relay.stop()
+    return 1 if relay.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

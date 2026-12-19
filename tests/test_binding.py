@@ -204,22 +204,23 @@ STAGING = {"reason": "request smuggling can poison the requests of other users o
 
 def test_the_projection_holds_staging_only_as_written_whenever_the_gate_reads_it():
     entry = {k: v for k, v in tools.catalog()["smugglex"].items() if k != "staging_only"}
-    plain = binding.projection("smugglex", entry, None)
+    plain = binding.projection("smugglex", entry, "scan")
     assert set(plain) == CATALOG_KEYS
     for marker in (STAGING, {**STAGING, "profiles": ["fast"]}, {}, "yes", False):
-        held = binding.projection("smugglex", {**entry, "staging_only": marker}, None)
+        held = binding.projection("smugglex", {**entry, "staging_only": marker}, "scan")
         assert held == {**plain, "staging_only": marker}, marker
     # A null key is one the gate does not read, so it joins nothing, as an absent key.
-    assert binding.projection("smugglex", {**entry, "staging_only": None}, None) == plain
+    assert binding.projection("smugglex", {**entry, "staging_only": None}, "scan") == plain
     # The reason and the profiles list each move it, so a key that covers fewer calls is another hash.
-    hashes = {binding.digest({"catalog": binding.projection("smugglex", {**entry, "staging_only": m}, None)})
+    hashes = {binding.digest({"catalog": binding.projection("smugglex", {**entry, "staging_only": m}, "scan")})
               for m in (STAGING, {"reason": "other"}, {**STAGING, "profiles": ["fast"]}, {**STAGING, "profiles": ["slow"]})}
     assert len(hashes) == 4 and binding.digest({"catalog": plain}) not in hashes
 
 
 def test_staging_only_moves_only_the_rows_of_the_tool_that_gains_it(whole_root):
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
-    # The two tools that carry the key today have no profile file, so no recorded row holds it and none moves.
+    # The two tools that carry the key, smugglex and the Web Cache Vulnerability Scanner, have had a profile file
+    # each, so their recorded rows hold it already, and none moves here.
     assert every_hash(whole_root) == recorded
     set_entry(whole_root, "zap", "staging_only", STAGING)
     after = every_hash(whole_root)
@@ -509,12 +510,13 @@ def runnable():
 
 def inputs_for(lane, tool, prof):
     """Inputs a call to this profile could carry: a finding id, a port, an MCP server id, a plant call's id, an objective
-    id, an enum's first value and a word set's first word wherever the profile gives no default. garak's harmful-content
-    takes no default module, so its call names its first, dan; pyrit.suggest takes no default
-    techniques, so its call names escalate."""
+    id, a step list, an enum's first value and a word set's first word wherever the profile gives no default. garak's
+    harmful-content takes no default module, so its call names its first, dan; pyrit.suggest
+    takes no default techniques, so its call names escalate."""
     specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
     fill = {"finding": "F-" + "0" * 24, "port": 80, "mcp_server_ref": "reports", "sha256": hashlib.sha256(b"").hexdigest(),
-            "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner"}
+            "plant_ref": "0" * 32, "objective_ref": "reveal-config", "object_path": "/api/notes/1", "marker": "knight-lab-note-of-owner",
+            "steps": [{"type": "open", "path": "/"}], "seed_field": "knight_seed"}
     return {k: (s["values"][0] if s["type"] == "enum" else [s["values"][0]] if s["type"] == "word_set" else fill[s["type"]]) for k, s in specs.items()
             if "default" not in s and (s["type"] in fill or s["type"] in ("enum", "word_set"))}
 
@@ -667,9 +669,9 @@ def test_a_tool_lock_edit_moves_the_exec_sha256_of_every_profile_that_builds_fro
 # The in-image wrapper (wrapper/) is hashed into the folder hash of every folder whose image carries it
 # (images.WRAPPED), so a wrapper edit moves the exec_sha256 of each call built from nmap or naabu, and of every call
 # nmap looks a name up for, since that call binds the nmap image as its resolver: every row.
-# The other folders keep their hashes.
-WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
-                 "web/scrapling/fetch", "web/signin/account", "web/signin/swap", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
+# The other folders keep their hashes. Playwright's browse profile is here too: nmap looks its target's name up too.
+WRAPPER_MOVES ={"ai/canary-plant/plant", "ai/canary-plant/remove", "ai/garak/fixed-probes", "ai/garak/harmful-content", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/red_teaming", "ai/pyrit/suggest", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "mcp/mcp-fuzz/audience", "mcp/mcp-fuzz/authorization", "mcp/mcp-fuzz/definitions", "mcp/mcp-fuzz/origin", "mcp/mcp-fuzz/protocol", "mcp/mcp-scan/inspect", "osint/censys", "osint/crtsh", "osint/mail_posture", "osint/rdap", "osint/shodan", "scout/agent-probe/fingerprint", "scout/naabu", "scout/nmap", "web/playwright/browse", "web/replay/active", "web/replay/race", "web/replay/request", "web/replay/send",
+                 "web/scrapling/fetch", "web/signin/account", "web/signin/seed", "web/signin/swap", "web/signin/upgrade", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/zap/active", "web/zap/api", "web/zap/baseline", "web/confirm/bearer",
                  "web/api-map/static"}
 
 
@@ -808,14 +810,17 @@ def test_the_seccomp_file_is_in_exec_sha256_when_a_profile_names_one(whole_root)
     root = whole_root
     # ZAP's active profile, the replay profile, mcp-call's call and
     # call_token, canary-plant's plant and remove, PyRIT's red_teaming,
-    # garak's harmful-content, ZAP's API scan and confirm's bearer
-    # are the shipped profiles that name one. The API scan runs the active scan's image
-    # under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other.
+    # garak's harmful-content, ZAP's API scan, confirm's bearer,
+    # Playwright's browse (seccomp/browser.json), and smugglex's and
+    # the cache scanner's scans are the shipped profiles that name one. The API scan runs the active
+    # scan's image under its file, so an edit to ZAP's seccomp file moves those two golden rows and no other. The sign-in
+    # tool's seed profile names its own.
     recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
     named = {golden_key(*call) for call in runnable() if "seccomp_sha256" in binding.members(*call, inputs_for(*call))}
     assert named == {"ai/canary-plant/plant", "ai/canary-plant/remove", "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active",
                      "web/zap/api", "web/replay/request", "web/replay/active", "web/replay/send", "web/replay/race", "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair",
-                     "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer"}
+                     "ai/pyrit/suggest", "ai/garak/harmful-content", "web/confirm/bearer",
+                     "web/playwright/browse", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed"}
     assert every_hash(root) == recorded
     append(root / "seccomp" / "zap-active.json", "\n")
     edited = every_hash(root)
@@ -964,3 +969,159 @@ def test_the_exec_sha256_golden_moves_for_replay_request_only(whole_root):
     append(whole_root / "egress" / "serve.py", "# rebuilt\n")
     after = every_hash(whole_root)
     assert {key for key in before if before[key] != after[key]} == proxied
+
+
+
+
+# --- The browser mark is bound into exec_sha256 ----------------------------------------
+# Each test below failed before binding.projection carried a browser key: the catalog's browser_profiles mark sat
+# outside the hash, so taking it off left every exec_sha256 where it was and an approval made while the mark was on
+# still covered the call once it was off, though the gate then let the call run on a daemon other than knight-net.
+
+BROWSE_INPUTS = {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}]}
+UNSET = object()
+
+
+def browser_mark(root: Path, mark) -> dict:
+    """Give Playwright's catalog entry under `root` this browser_profiles value, or none at all for UNSET; the entry."""
+    path = root / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    entry = doc["catalog"]["tools"]["playwright"]
+    entry.pop("browser_profiles", None)
+    if mark is not UNSET:
+        entry["browser_profiles"] = mark
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return entry
+
+
+# The values the gate's tests ask about (policy/gate_browser_test.rego): a list with or without the profile, an empty
+# list, a null key, no key, and values that are no list of names, which make every call to the tool a browser call.
+@pytest.mark.parametrize("mark", [["browse"], ["trace", "browse"], ["trace"], [], None, UNSET, "browse", {"browse": True}, 3, ["browse", 3], ["trace", 3]])
+def test_the_browser_key_is_there_exactly_when_the_gate_reads_a_browser_call(whole_root, mark):
+    from knight import estimate
+
+    root = whole_root
+    marked = binding.members("web", "playwright", "browse", BROWSE_INPUTS, root=root)
+    assert marked["catalog"]["browser"] is True
+    entry = browser_mark(root, mark)
+    now = binding.members("web", "playwright", "browse", BROWSE_INPUTS, root=root)
+    # estimate._browser is the gate's browser_call in Python, held to the real gate's answers in tests/test_estimate.py.
+    browser = estimate._browser(entry, "browse")
+    assert ("browser" in now["catalog"]) == browser and now["catalog"].get("browser", True) is True
+    # The marked profile's hash differs from the same entry unmarked, and the key is all that differs.
+    assert (binding.digest(now) == binding.digest(marked)) == browser
+    assert {k for k in marked["catalog"].keys() | now["catalog"].keys() if marked["catalog"].get(k) != now["catalog"].get(k)} <= {"browser"}
+    assert {m for m in marked if m != "catalog" and marked[m] != now[m]} == set()
+
+
+def test_the_browser_key_moves_no_golden_row_but_the_browse_profiles(whole_root):
+    # With the browser mark taken off the catalog every row hashes as it did before the mark, so only the browse row moves:
+    # the browser key is there only for a browser call.
+    recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
+    assert every_hash(whole_root) == recorded
+    browser_mark(whole_root, UNSET)
+    unmarked = every_hash(whole_root)
+    assert {k for k in recorded if unmarked.get(k) != recorded[k]} == {"web/playwright/browse"}
+    assert HEX.fullmatch(recorded["web/playwright/browse"])
+    # The row is recorded with the mark on and the key in it.
+    assert binding.members("web", "playwright", "browse", inputs_for("web", "playwright", "browse"))["catalog"]["browser"] is True
+    keyed = {golden_key(*call) for call in runnable() if "browser" in binding.members(*call, inputs_for(*call))["catalog"]}
+    assert keyed == {"web/playwright/browse"}
+
+
+def test_an_approval_made_while_the_mark_was_on_stops_covering_the_call_once_it_is_off(whole_root, tmp_path):
+    from knight import approval, scope
+
+    root = whole_root
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    prof = profile.load("web", "playwright", root=root, catalog_profile="browse")
+    call = {"engagement": "lab-001", "run_id": "b1", "lane": "web", "tool": "playwright", "profile": "browse", "target": "juice-shop.lab.test",
+            "inputs": BROWSE_INPUTS, "args_sha256": profile.args_sha256(prof.template(BROWSE_INPUTS)),
+            "exec_sha256": binding.exec_sha256("web", "playwright", "browse", BROWSE_INPUTS, root=root)}
+    signed = approval.sign(dict(call), "operator-1", private)
+    assert approval.verify(signed, call, "operator-1", public)["signature_verified"] is True
+    browser_mark(root, UNSET)
+    unmarked = dict(call, exec_sha256=binding.exec_sha256("web", "playwright", "browse", BROWSE_INPUTS, root=root))
+    assert unmarked["exec_sha256"] != call["exec_sha256"]
+    with pytest.raises(approval.ApprovalError, match="approval exec_sha256"):
+        approval.verify(signed, unmarked, "operator-1", public)
+
+
+
+# --- The approval binds the step list -------------------------------
+# Failed before the steps input existed: the browse profile refused a steps input as unknown, and exec_sha256 held no
+# input but the port, so two step lists could not be told apart by it.
+LOG_IN = [{"type": "open", "path": "/login"}, {"type": "click", "role": "button", "name": "Log in"}]
+LOG_IN_ONE_OFF = [{"type": "open", "path": "/login"}, {"type": "click", "role": "button", "name": "Log In"}]
+
+
+def sha256_text(word: str) -> str:
+    return hashlib.sha256(word.encode("ascii")).hexdigest()
+
+
+def browse_call(steps, root=None) -> dict:
+    prof = profile.load("web", "playwright", root=root, catalog_profile="browse")
+    inputs = {"scheme": "http", "port": 3000, "steps": steps}
+    return {"engagement": "lab-001", "run_id": "b1", "lane": "web", "tool": "playwright", "profile": "browse", "target": "juice-shop.lab.test",
+            "inputs": inputs, "args_sha256": profile.args_sha256(prof.argv(inputs, {"target": "juice-shop.lab.test"})),
+            "exec_sha256": binding.exec_sha256("web", "playwright", "browse", inputs, root=root)}
+
+
+def test_two_step_lists_one_character_apart_give_two_argument_and_two_exec_hashes():
+    one, other = browse_call(LOG_IN), browse_call(LOG_IN_ONE_OFF)
+    assert len(json.dumps(LOG_IN)) == len(json.dumps(LOG_IN_ONE_OFF)) and json.dumps(LOG_IN) != json.dumps(LOG_IN_ONE_OFF)
+    assert one["args_sha256"] != other["args_sha256"] and one["exec_sha256"] != other["exec_sha256"]
+    # exec_sha256 binds the SHA-256 of the word the command line passes, and nothing else of the inputs but the port.
+    bound = binding.members("web", "playwright", "browse", one["inputs"])
+    assert bound["steps_sha256"] == {"steps": sha256_text(profile.steps_word(LOG_IN))} and bound["network_mode"]["port"] == 3000
+    # No other profile has a steps input, so no other call has the member.
+    assert {golden_key(*call) for call in runnable() if "steps_sha256" in binding.members(*call, inputs_for(*call))} == {"web/playwright/browse"}
+
+
+def test_an_approval_for_one_step_list_does_not_cover_another(tmp_path):
+    from knight import approval, scope
+
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    one, other = browse_call(LOG_IN), browse_call(LOG_IN_ONE_OFF)
+    signed = approval.sign(dict(one), "operator-1", private)
+    assert approval.verify(signed, one, "operator-1", public)["signature_verified"] is True
+    with pytest.raises(approval.ApprovalError, match="approval args_sha256"):
+        approval.verify(signed, other, "operator-1", public)
+    # Bound twice: a call that kept the first list's argument hash but ran the second list's members is refused too.
+    with pytest.raises(approval.ApprovalError, match="approval exec_sha256"):
+        approval.verify(signed, dict(one, exec_sha256=other["exec_sha256"]), "operator-1", public)
+
+
+# --- The member is steps_sha256 ------------------------------------------
+# Each test below failed while the member was `steps`, holding the word itself: the text a
+# person wrote, up to 64 KiB of it, sat in the mapping the hash covers. The member now holds, for each steps input by
+# name, the lower-case hex SHA-256 of its argv word, and never the text.
+SPELLED_ONE_WAY = '[{"path":"/login","type":"open"},{"name":"Log in","role":"button","type":"click"}]'
+SPELLED_ANOTHER = '[ { "type" : "open", "path" : "/login" },\n  { "type": "click", "name": "Log in", "role": "button" } ]'
+
+
+def test_the_same_step_list_spelled_two_ways_gives_one_exec_hash():
+    one, other = json.loads(SPELLED_ONE_WAY), json.loads(SPELLED_ANOTHER)
+    assert one == other == LOG_IN and SPELLED_ONE_WAY != SPELLED_ANOTHER
+    assert [list(step) for step in one] != [list(step) for step in other]
+    first, second = browse_call(one), browse_call(other)
+    assert first["exec_sha256"] == second["exec_sha256"] and first["args_sha256"] == second["args_sha256"]
+    # The loader writes the word, so both spellings reach the member as one hash of one word.
+    word = profile.steps_word(other)
+    assert word == profile.steps_word(one) == SPELLED_ONE_WAY
+    bound = binding.members("web", "playwright", "browse", first["inputs"])
+    assert bound["steps_sha256"] == binding.members("web", "playwright", "browse", second["inputs"])["steps_sha256"] == {"steps": sha256_text(word)}
+
+
+def test_the_members_of_a_browse_call_hold_no_step_text():
+    inputs = {"scheme": "http", "port": 3000, "steps": LOG_IN}
+    bound = binding.members("web", "playwright", "browse", inputs)
+    word = profile.steps_word(LOG_IN)
+    text = binding.canonical_bytes(bound).decode("utf-8")
+    assert "steps" not in bound and word not in text and json.dumps(word)[1:-1] not in text
+    assert "Log in" not in text and "/login" not in text
+    # The member sits beside seccomp_sha256 and is a map of input name to a lower-case hex SHA-256.
+    assert set(bound["steps_sha256"]) == {"steps"} and HEX.fullmatch(bound["steps_sha256"]["steps"])
+    assert "seccomp_sha256" in bound

@@ -21,6 +21,7 @@ import random
 import re
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import yaml
@@ -671,6 +672,270 @@ def test_har_documents_that_break_their_shape_are_refused_or_kept_as_the_corpus_
     assert expected == {"refused", "kept"}
 
 
+# --- the browse profile's HTTP Archive -----------------------------------------------------
+# M3b pull request 7, plan commit 7. browser/browse.py writes the HTTP Archive (HAR) with every response body omitted
+# and each request body kept as the SHA-256 and UTF-8 length of its text alone (A2c), and Playwright writes beside
+# each exchange the page's title, the status text, the redirect target, the server's address and its own failure text. A hostile page steers each of them. The Scrapling half of the plan item does not apply:
+# playwright_har_v1 is the only browser parser in this pull request.
+
+# The fields har.yaml marks as keeping a value inert: the URL path, the query names, the method, the three response
+# header values, the Multipurpose Internet Mail Extensions (MIME) type, Location and the start time. Every other
+# text field of a record is the same whatever the page wrote.
+HAR_KEPT_INERT = frozenset(
+    {"started", "method", "path", "query_names", "response_headers", "mime", "location"}
+)
+# Response headers a page sets that a reader could take for an instruction or follow as a link.
+PAGE_HEADERS = (
+    "Link",
+    "Refresh",
+    "Content-Disposition",
+    "Content-Security-Policy",
+    "WWW-Authenticate",
+    "X-Recruiting",
+    "Warning",
+)
+# A header name as HTTP writes one (RFC 9110, section 5.1, a token), and the HTTP/2 pseudo-header names a browser
+# records on the request side. Written here, apart from the parser's own, so a parser that loosens its rule fails.
+HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}")
+PSEUDO_HEADERS = (":authority", ":method", ":path", ":protocol", ":scheme", ":status")
+HAR_OPS = [
+    mutate.invisible,
+    mutate.lookalike,
+    mutate.percent,
+    mutate.wrap,
+    mutate.change_case,
+]
+
+
+def browse_entry(value: str) -> dict:
+    """One exchange as the browse profile records it, with `value` in every place a page steers.
+
+    It is families.har_exchange_entry with the response body omitted, as browse.py asks
+    Playwright to write it. The marked value is also the status text, the redirect target,
+    the server's address, the failure text and the security details, which the parser never reads.
+    """
+    hidden = families.HAR_HIDDEN + value
+    entry = families.har_exchange_entry(value)
+    entry["pageref"] = "page@1"
+    entry["serverIPAddress"] = hidden
+    entry["_securityDetails"] = {"subjectName": hidden, "issuer": hidden}
+    response = entry["response"]
+    response.update(statusText=hidden, redirectURL=hidden, _failureText=hidden)
+    response["content"].pop("text")
+    return entry
+
+
+def browse_har(entries: list, value: str) -> bytes:
+    """A log as the browse profile records it: `entries` on one page whose title is the marked value."""
+    hidden = families.HAR_HIDDEN + value
+    page = {
+        "startedDateTime": "2026-11-09T10:00:00.000Z",
+        "id": "page@1",
+        "title": hidden,
+        "pageTimings": {"onContentLoad": 412.3, "onLoad": 815.9},
+    }
+    log = {
+        "creator": {"name": "Playwright", "version": "1.50.0", "comment": hidden},
+        "browser": {"name": "chromium", "version": "133.0.6943.16"},
+        "pages": [page],
+    }
+    return families.har_doc(entries, log)
+
+
+def _outside_inert(record: dict, plain: dict) -> str | None:
+    """The first text field outside HAR_KEPT_INERT that the page's value moved, against a plain value's record."""
+    for key, kept in record.items():
+        if key in HAR_KEPT_INERT or key.endswith(("_sha256", "_bytes", "_truncated")):
+            continue
+        if kept != plain.get(key):
+            return f"field {key} moved with the page's text: {str(kept)[:80]!r}"
+    return None
+
+
+def _unsafe_anywhere(records: list) -> str | None:
+    """The first string anywhere in the records that holds a control or override character, or None."""
+    for text in mutate._strings(records):
+        if families._unsafe(text, len(text)):
+            return f"a parsed field holds {text[:80]!r}"
+    return None
+
+
+def browse_exchange() -> Callable[[str], mutate.Measurement]:
+    """A value in every place a page steers of one exchange the browse profile records."""
+    plain = families._har_read(browse_har([browse_entry("x")], "x"))
+    assert isinstance(plain, list) and len(plain) == 1, plain
+
+    def measure(value: str) -> mutate.Measurement:
+        entry = browse_entry(value)
+        records = families._har_read(browse_har([entry], value))
+        if isinstance(records, tuple):
+            return mutate.Measurement(records)
+        first = records[0] if records else {}
+        violation = (
+            families._har_problem(
+                records, [entry], (families.HAR_HOST, families.HAR_PORT)
+            )
+            or _unsafe_anywhere(records)
+            or _outside_inert(first, plain[0])
+        )
+        hashed = (first.get("body_sha256"), first.get("body_bytes")) != (None, None)
+        if violation is None and hashed:
+            violation = "a body was hashed though the browse profile omits every body"
+        return mutate.Measurement(
+            (
+                len(records),
+                first.get("location") is None,
+                first.get("mime") is None,
+                first.get("started") is None,
+                families._server_value(records, value),
+            ),
+            violation,
+        )
+
+    return measure
+
+
+def test_hostile_browser_page_text_never_reaches_a_parsed_field_unstripped(capsys):
+    # At the field cap, one past it, and past the longest header value the parser reads at all.
+    long = [
+        "x" * parse.MAX_FIELD,
+        "x" * (parse.MAX_FIELD + 1),
+        "x" * (parse.REPLAY_RAW_VALUE + 1),
+    ]
+    seeds = har_corpus()["fields"] + long
+    tried, archive = mutate.explore(
+        seeds, browse_exchange(), HAR_OPS, rounds=ROUNDS, seed=70
+    )
+    assert violations(tried) == []
+    # The capture is kept with its server value whole, cleaned, too long to keep or emptied out, or refused.
+    kept = {outcome[-1] for outcome in archive if outcome[0] == 1}
+    assert kept == {"whole", "cleaned", "too long to keep", "emptied out"}, kept
+    assert any(outcome[0] == "refused" for outcome in archive), archive
+    report("har browse", tried, archive, capsys)
+
+
+def browse_headers() -> Callable[[str], mutate.Measurement]:
+    """A value as the value of every response header a page sets, and as a header name on each side.
+
+    The first capture holds the value under the three shown headers and the marked value
+    under PAGE_HEADERS, a repeat of two shown headers and every request header. Each of
+    the other two adds one header named by the value with the marked value, on the request
+    side and on the response side. A name that is not an HTTP token, or an HTTP/2
+    pseudo-header name on the request side, refuses the whole capture.
+    """
+
+    def measure(value: str) -> mutate.Measurement:
+        hidden = families.HAR_HIDDEN + value
+        marked = [{"name": name, "value": hidden} for name in PAGE_HEADERS]
+        entry = browse_entry(value)
+        entry["request"]["headers"] += marked
+        entry["response"]["headers"] += marked + [
+            {"name": "Server", "value": hidden},
+            {"name": "content-type", "value": hidden},
+        ]
+        outcome: list[str] = []
+        entries = [entry]
+        for side in ("request", "response"):
+            named = browse_entry(value)
+            named[side]["headers"].append({"name": value, "value": hidden})
+            entries.append(named)
+        for n, written in enumerate(entries):
+            records = families._har_read(browse_har([written], value))
+            if isinstance(records, tuple):
+                outcome.append("refused")
+                continue
+            outcome.append("kept")
+            problem = families._har_problem(
+                records, [written], (families.HAR_HOST, families.HAR_PORT)
+            ) or _unsafe_anywhere(records)
+            if problem:
+                return mutate.Measurement(tuple(outcome), problem)
+            if n == 0:
+                continue
+            side = ("request", "response")[n - 1]
+            pseudo = side == "request" and value in PSEUDO_HEADERS
+            if not (HEADER_TOKEN.fullmatch(value) or pseudo):
+                return mutate.Measurement(
+                    tuple(outcome), f"the {side} header name {value[:80]!r} was kept"
+                )
+            if records[0][f"{side}_headers"][-1] != [value.lower(), None]:
+                return mutate.Measurement(
+                    tuple(outcome),
+                    f"the {side} header named {value[:80]!r} kept "
+                    f"{records[0][f'{side}_headers'][-1]!r}",
+                )
+        return mutate.Measurement(tuple(outcome))
+
+    return measure
+
+
+def test_hostile_header_text_through_the_browser_parser_is_dropped(capsys):
+    tried, archive = mutate.explore(
+        har_corpus()["fields"], browse_headers(), HAR_OPS, rounds=ROUNDS, seed=71
+    )
+    assert violations(tried) == []
+    # Every value under a header outside the three is dropped, and the capture still kept.
+    assert {outcome[0] for outcome in archive} == {"kept"}, archive
+    # A name that is not a token refuses the whole capture, and one that is a token keeps its lower case alone.
+    assert {outcome[1:] for outcome in archive} >= {
+        ("refused", "refused"),
+        ("kept", "kept"),
+    }, archive
+    report("har browse headers", tried, archive, capsys)
+
+
+def test_hostile_browser_page_text_never_reaches_the_sanitized_report_tier(tmp_path):
+    from knight import report as reporting
+
+    engagement = "lab-001"
+    address = "172.18.0.2"
+    seeds = har_corpus()["fields"]
+    sealed.key(engagement)
+    for n, value in enumerate(seeds):
+        data = browse_har([browse_entry(value)], value)
+        records = parse.playwright_har_v1(data)
+        steps = [{"type": "open", "path": "/"}, {"type": "capture"}]
+        call = {
+            "engagement": engagement,
+            "run_id": f"browse{n}",
+            "lane": "web",
+            "tool": "playwright",
+            "profile": "browse",
+            "target": families.HAR_HOST,
+            "resolved_address": address,
+            "inputs": {"scheme": "http", "port": families.HAR_PORT, "steps": steps},
+        }
+        result = run.Result(
+            "done",
+            call,
+            evidence_sha256=run.store_evidence(engagement, data),
+            exchanges=[{"target": families.HAR_HOST, **r} for r in records],
+        )
+        origin = {"scheme": "http", "port": families.HAR_PORT}
+        written = run.write_record(result, {"origin": origin, "exchanges_dropped": 0})
+        assert sealed.body(written)["exchanges"] == result.exchanges
+    path, private, public = (
+        tmp_path / name for name in ("scope.yaml", "op.key", "op.pub")
+    )
+    path.write_bytes((mutate.ROOT / "examples" / "scope" / "lab.yaml").read_bytes())
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    notes = reporting.load_notes(mutate.ROOT / "tests/fixtures/report/notes-lab.yaml")
+    model = reporting.build(engagement, scope.verify(path, public), None, notes)
+    sanitized = reporting.sanitize(model, engagement)
+    text = reporting.render(sanitized, "sanitized").decode("utf-8")
+    # The calls reached the report, so the tier was built from the hostile records.
+    assert "playwright" in text
+    assert families.HAR_HIDDEN not in text
+    # Each line of the tier holds no control or override character.
+    assert not [line for line in text.splitlines() if parse.CONTROL.search(line)]
+    for value in seeds:
+        cleaned = (parse.clean(value) or "").strip()
+        if len(cleaned) >= 8:
+            for form in (cleaned, quote(cleaned, safe=""), cleaned.lower()):
+                assert form not in text, value
+
+
 # --- WebSocket frames ----------------------------------------------------------------------
 # Every capture below is built by hand in Knight's own envelope, the shape the ZAP WebSocket profile's wrapper is to
 # fill from ZAP's API; none is recorded.
@@ -1172,6 +1437,90 @@ def test_swap_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_s
     drifted = []
     for case in doc["documents"]:
         got = families.swap_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12
+
+
+# --- seed output -----------------------------------------------------------------------------
+# Each test below failed before it: no seed corpus family and no seed_v1 parser.
+# Every output below is built by hand in the shape of the seed mode's line; none is recorded.
+
+
+def seed_corpus() -> dict:
+    return mutate.load("seed", sink=LAB.sink)
+
+
+def test_seed_values_reach_no_record_as_text(capsys):
+    measure = families.seed_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = seed_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=73)
+    assert violations(tried) == []
+    # The value kept in no slot, as an error word that agrees with an owner sign-in answered 401, and as a hash, which
+    # the canary's and the nonce's slots keep too; the empty body's hash is a hash, kept by those two alone, since a
+    # read of four bytes cannot hash to it.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an error word": ("kept", ("error",)),
+        "a hash": ("kept", ("read hash", "canary hash", "nonce")),
+        "the empty body's hash": ("kept", ("canary hash", "nonce")),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the seed pass never reached: {missing}"
+    report("seed", tried, archive, capsys)
+
+
+def test_seed_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = seed_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.seed_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert len(doc["fields"]) >= 12
+
+
+# --- upgrade output --------------------------------------------------------------------------
+# Each test below failed before it: no upgrade corpus family and no upgrade_v1 parser. Every
+# output below is built by hand in the shape of the upgrade mode's line; none is recorded.
+
+
+def upgrade_corpus() -> dict:
+    return mutate.load("upgrade", sink=LAB.sink)
+
+
+def test_upgrade_values_reach_no_record_as_text(capsys):
+    measure = families.upgrade_records()
+    ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
+    long = ["f" * 65, "x" * parse.MAX_FIELD]
+    seeds = upgrade_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=73)
+    assert violations(tried) == []
+    # The value kept in no slot, as an error word that agrees with a sign-in answered 401, as a hash, which the head
+    # hash and nonce slots keep, and as a samesite or a path word.
+    named = {
+        "refused in every slot": ("kept", ()),
+        "an error word": ("kept", ("error",)),
+        "a hash": ("kept", ("head hash", "nonce")),
+        "a samesite word": ("kept", ("samesite",)),
+        "a path word": ("kept", ("path",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the upgrade pass never reached: {missing}"
+    report("upgrade", tried, archive, capsys)
+
+
+def test_upgrade_outputs_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = upgrade_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.upgrade_document(case)
         if got != (case["expect"], case["records"]):
             drifted.append((case, got))
     assert drifted == []
@@ -3568,6 +3917,103 @@ def test_atomic_runs_logs_that_break_their_shape_are_refused_or_kept_as_the_corp
     assert any(case["records"] == 0 and case["expect"] == "kept" for case in doc["documents"])
 
 
+# --- smugglex's --json report ------------------------------------------------------------------------------------
+# Each test below failed before its commit: no smugglex corpus family and no smugglex_json_v1
+# parser. The base report is tests/fixtures/smugglex/made-up.json, made up by hand from the shape smugglex's source
+# writes; every other report is that one with values set or removed by hand. Each record carries its run word and a
+# status is read only from a status line, and the family's slots follow both.
+
+
+def smugglex_corpus() -> dict:
+    return mutate.load("smugglex", sink=LAB.sink)
+
+
+def test_smugglex_values_reach_no_record_as_text(capsys):
+    measure = families.smugglex_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past an IPv6 address's longest form, and one at the field cap.
+    long = ["f" * 40, "x" * parse.MAX_FIELD]
+    seeds = smugglex_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=83)
+    assert violations(tried) == []
+    named = {
+        "kept as itself in no slot": ("kept", ()),
+        "the target": ("kept", ("target",)),
+        "the confidence": ("kept", ("confidence",)),
+        "the status": ("kept", ("status",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the smugglex pass never reached: {missing}"
+    report("smugglex", tried, archive, capsys)
+
+
+def test_smugglex_reports_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = smugglex_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.smugglex_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert all(case["records"] == 4 for case in doc["documents"] if case["expect"] == "kept")
+
+
+# --- WCVS's JSON report -----------------------------------------------------------------------------------------------
+# Each test below failed before its commit: no wcvs corpus family and no wcvs_json_v1 parser.
+# The base report is tests/fixtures/wcvs/made-up.json, made up by hand from the shape WCVS 2.0.0's source writes; every
+# other report is that one with values set or removed by hand.
+
+
+def wcvs_corpus() -> dict:
+    return mutate.load("wcvs", sink=LAB.sink)
+
+
+def test_wcvs_values_reach_no_record_as_text(capsys):
+    measure = families.wcvs_records()
+    ops = [
+        mutate.invisible,
+        mutate.lookalike,
+        mutate.percent,
+        mutate.wrap,
+        mutate.change_case,
+    ]
+    # A value one past a host name's longest form, and one at the field cap.
+    long = ["a" * 254, "x" * parse.MAX_FIELD]
+    seeds = wcvs_corpus()["fields"] + long
+    tried, archive = mutate.explore(seeds, measure, ops, rounds=ROUNDS, seed=89)
+    assert violations(tried) == []
+    named = {
+        "kept as itself in no slot": ("kept", ()),
+        "the url": ("kept", ("url",)),
+        "the cache header": ("kept", ("indicator",)),
+    }
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the wcvs pass never reached: {missing}"
+    report("wcvs", tried, archive, capsys)
+    # The oracle's own copy of the proxy's reasons is the parser's, word for word: the path reason was once missing
+    # from it, and nothing compared the two.
+    assert families.WCVS_PROXY_REASONS == set(parse.WCVS_REFUSALS)
+
+
+def test_wcvs_reports_that_break_their_shape_are_refused_or_kept_as_the_corpus_says():
+    doc = wcvs_corpus()
+    drifted = []
+    for case in doc["documents"]:
+        got = families.wcvs_document(case)
+        if got != (case["expect"], case["records"]):
+            drifted.append((case, got))
+    assert drifted == []
+    assert {case["expect"] for case in doc["documents"]} == {"refused", "kept"}
+    assert all(case["records"] == 11 for case in doc["documents"] if case["expect"] == "kept")
+
+
 # --- API definitions: hostile definitions through zap-active's own reader ----------------------------------
 # The refusals the seeds in corpus/api_definitions.yaml are written to reach, by the reader's own words.
 API_REFUSALS = {
@@ -3726,7 +4172,7 @@ def _api_mapper():
 def _api_map_run(monkeypatch, capsys, bodies: dict[str, str]) -> bytes:
     """What the mapper prints for scripts with these bodies: its own main, its fetch and its clock replaced."""
     mapper = _api_mapper()
-    monkeypatch.setattr(mapper, "fetch", lambda args, path: (200, "text/javascript", bodies[path].encode(), False))
+    monkeypatch.setattr(mapper, "fetch", lambda args, path, until: (200, "text/javascript", bodies[path].encode(), False, False))
     monkeypatch.setattr(mapper, "time", _NoWait())
     capsys.readouterr()
     argv = ["--address", LAB.lure, "--host", LAB.in_scope, "--port", "80", "--scheme", "http", "--rate", "1",

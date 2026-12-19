@@ -1048,3 +1048,36 @@ def test_a_seed_that_ends_in_an_error_counts_as_sent_so_the_timeouts_stop_still_
     site.update({ORIGIN + f"/p{i}": NO_ANSWERS["timeout"] for i in range(40)})
     assert crawl(site, max_pages=50) == 0
     assert World.paused == 1 and [u for u in World.fetched if "/p" in u] == [ORIGIN + f"/p{i}" for i in range(3)]
+
+
+# The crawler imports browserforge and patchright through Scrapling at every crawl, and calls neither.
+# The classes that would use them, Scrapling's stealth browser sessions and its browser fetchers, are never named in
+# crawler/, a session is only ever Scrapling's HTTP fetcher with no impersonation and no disguised headers, and no
+# file of crawler/ imports either package itself. A pin: it held before the row was told true.
+STEALTH_NAMES = frozenset({"StealthyFetcher", "StealthySession", "AsyncStealthySession", "DynamicFetcher",
+                           "DynamicSession", "AsyncDynamicSession", "HeaderGenerator", "FingerprintGenerator"})
+
+
+def test_no_stealth_class_is_ever_made_in_the_crawler_and_its_one_session_says_who_it_is():
+    import ast
+
+    for path in sorted((ROOT / "crawler").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+        names |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        names |= {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+                  for alias in node.names}
+        assert not names & STEALTH_NAMES, (path, names & STEALTH_NAMES)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+                assert not any(m.split(".")[0] in ("browserforge", "patchright", "playwright") for m in modules), path
+                assert not any(m.startswith("scrapling.engines") for m in modules), path
+    tree = ast.parse((ROOT / "crawler" / "crawl.py").read_text(encoding="utf-8"))
+    sessions = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "FetcherSession"]
+    assert len(sessions) == 1
+    [session] = sessions
+    keywords = {k.arg: k.value for k in session.keywords}
+    assert isinstance(keywords["impersonate"], ast.Constant) and keywords["impersonate"].value is None
+    assert isinstance(keywords["stealthy_headers"], ast.Constant) and keywords["stealthy_headers"].value is False

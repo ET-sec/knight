@@ -4,6 +4,7 @@ graft profiles
 graft guard
 graft broker
 graft egress
+graft browser
 graft crawler
 graft zap
 graft zap-active

@@ -26,7 +26,7 @@ answered the check the tool sent with an `Authorization: Bearer` header with `{"
 both roles, so test_each_lab_account_signs_in_and_reaches_its_roles_page failed in its own words. The scope's session
 now says `send: cookie` with `cookie_name: token`, and the tool sends the token as that cookie at the check.
 
-Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-3 job. Only the maintainer runs it, with the lab, and with --tb=short, as
+Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job. Only the maintainer runs it, with the lab, and with --tb=short, as
 CI's step does (scripts/check_repo.py SHORT_TRACEBACK_MODULES holds the step to it): pytest's long form prints each
 frame's arguments and a fixture's locals, and these hold the lab's seeded accounts.
 """

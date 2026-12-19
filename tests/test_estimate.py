@@ -558,6 +558,88 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
             assert any("approv" not in r for r in decision.reasons), decision.reasons
 
 
+# A profile the catalog marks under browser_profiles runs only on knight-net, in the web
+# lane. Both the estimate and the real gate read a catalog that gives Playwright a marked browse profile in the three
+# lanes it once had and no one-port rule, so a refusal outside the web lane is the mark's alone, and are asked the
+# same browser candidates.
+def browser_catalog() -> dict:
+    doc = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())
+    doc["catalog"]["tools"]["playwright"] |= {"lanes": ["web", "ai", "identity"], "profiles": {"browse": "scan"}, "single_port": [],
+                                              "browser_profiles": ["browse"]}
+    return doc
+
+
+@pytest.mark.parametrize(
+    "lane, fields, basis",
+    [
+        ("web", {"web_daemon": "knight-net"}, "none"),
+        ("web", {}, "refused"),
+        ("web", {"web_daemon": "lanes"}, "refused"),
+        ("web", {"web_daemon": "knight-net", "autonomy": {"level": "autonomous"}}, "none"),
+        ("identity", {"web_daemon": "knight-net"}, "refused"),
+        ("identity", {}, "refused"),
+        ("ai", {"web_daemon": "knight-net"}, "refused"),
+    ],
+)
+def test_a_browser_profile_gets_the_basis_the_real_gate_gives(home, tmp_path, keys, lane, fields, basis):
+    doc = browser_catalog()
+    c = candidate(7, lane, "playwright", prof="browse")
+    got = estimate._approval(c, doc_with([], **fields)["recorded"]["scope"], doc["catalog"]["tools"])
+    assert got["basis"] == basis
+    if basis == "refused":
+        assert got["why"] == "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"
+    verified = scope.verify(signed(tmp_path, keys, **fields), keys[1])
+    call = {"engagement": "lab-001", "run_id": "est", "lane": lane, "tool": "playwright", "profile": "browse", "target": c["target"], "inputs": {}, "planned": True}
+    call["daemon"] = daemons.planned_role(lane, verified)
+    decision = gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode())
+    assert decision.allow == (basis == "none"), decision.reasons
+    if basis == "refused":
+        assert any("drives a browser" in r or "never runs on knight-net" in r for r in decision.reasons), decision.reasons
+    # The same candidate unmarked is allowed on every daemon its lane plans, so the mark is what refuses it.
+    del doc["catalog"]["tools"]["playwright"]["browser_profiles"]
+    assert estimate._approval(c, doc_with([], **fields)["recorded"]["scope"], doc["catalog"]["tools"])["basis"] == "none"
+    assert gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode()).allow
+
+
+@pytest.mark.parametrize("mark", ["browse", {"browse": True}, 3, ["browse", 3], None])
+@pytest.mark.parametrize("prof", ["browse", "trace"])
+def test_a_browser_mark_the_gate_cannot_read_gets_the_basis_the_real_gate_gives(home, tmp_path, keys, mark, prof):
+    """A browser_profiles key that is not null and not a list of names makes every call to the tool a browser call,
+    in the gate and in the estimate alike; a null one marks nothing."""
+    doc = browser_catalog()
+    doc["catalog"]["tools"]["playwright"] |= {"profiles": {"browse": "scan", "trace": "scan"}, "browser_profiles": mark}
+    c = candidate(7, "web", "playwright", prof=prof)
+    basis = "none" if mark is None else "refused"
+    assert estimate._approval(c, doc_with([])["recorded"]["scope"], doc["catalog"]["tools"])["basis"] == basis
+    verified = scope.verify(signed(tmp_path, keys), keys[1])
+    call = {"engagement": "lab-001", "run_id": "est", "lane": "web", "tool": "playwright", "profile": prof, "target": c["target"],
+            "inputs": {}, "planned": True, "daemon": daemons.planned_role("web", verified)}
+    decision = gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode())
+    assert decision.allow == (basis == "none"), decision.reasons
+
+
+def test_the_estimate_refuses_a_browser_on_knight_net_that_the_scope_does_not_plan(home, tmp_path, keys):
+    """The one input where the estimate is stricter than the gate: a browser call in the web lane on knight-net, under
+    a scope with no web_daemon. The gate's browser rule wants knight-net and does not ask the scope to name it, so it
+    allows the call. The planner never asks the gate with knight-net unless the scope names it (daemons.planned_role),
+    so the estimate follows what the harness plans and refuses it. Both answers are held here, so a change to either
+    shows up."""
+    doc = browser_catalog()
+    c = candidate(7, "web", "playwright", prof="browse")
+    sc = doc_with([])["recorded"]["scope"]
+    assert "web_daemon" not in sc
+    got = estimate._approval(c, sc, doc["catalog"]["tools"])
+    assert got["basis"] == "refused"
+    assert got["why"] == "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"
+    assert daemons.planned_role("web", sc) == "lanes"
+    verified = scope.verify(signed(tmp_path, keys), keys[1])
+    assert "web_daemon" not in verified
+    call = {"engagement": "lab-001", "run_id": "est", "lane": "web", "tool": "playwright", "profile": "browse", "target": c["target"],
+            "inputs": {}, "planned": True, "daemon": "knight-net"}
+    decision = gate.ask(call, verified, catalog=yaml.safe_dump(doc).encode())
+    assert decision.allow, decision.reasons
+
+
 def test_a_crawl_is_capped_by_max_pages_and_its_time_is_not_a_floor():
     est = estimate.summarize(doc_with([NMAP, CRAWL]))
     crawl = est["jobs"][1]

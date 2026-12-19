@@ -30,7 +30,7 @@ from opabin import needs_opa
 import childenv
 import fakebackend
 import sealed
-from knight import accounts, approval, audit, broker, container, daemons, failure, parse, parsers, profile, records, run, scope, tools
+from knight import accounts, approval, audit, broker, container, daemons, estimate, failure, parse, parsers, profile, records, run, scope, tools
 from knight.verify import web
 from test_signin import NONCE, SCRIPT, WORD_RUNS, Account, Lab, argv, word_run
 from test_run import _token_places, _tools, _zeroed, home  # noqa: F401 (home is a fixture)
@@ -1315,3 +1315,288 @@ def test_frames_naming_no_user_name_one_user_whatever_their_passwords():
     # A frame with no `:` names no user, so it matches nothing: not its own twin, nor a user name it begins with.
     assert not run.same_user(cred(b"nocolon"), cred(b"nocolon"))
     assert not run.same_user(cred(b"alice"), cred(b"alic:pw"))
+
+
+# --- The seeded read in the run loop --------------------------------
+# A seed call names its account and its owner as a swap call does, both held by one step, and the object and the one
+# member its write sets, each a typed input in the argument hash; it writes one change in its commit and settles the
+# change's outcome from the write's status. Each test below failed before 4b: the run loop held an owner for the swap
+# row alone, so a seed call naming one was refused in OWNER_NOT_SWAP.
+
+SEED_FIELD = "knight_seed"
+SEED = dict(SIGNIN, run_id="d1", profile="seed", owner_account="owner",
+            inputs={"scheme": "http", "port": 3000, "object": OBJECT_PATH, "seed_field": SEED_FIELD})
+SEED_ARGV = [*SWAP_ARGV[:SWAP_ARGV.index("--request-method")], "--request-path", OBJECT_PATH, "--seed-field", SEED_FIELD]
+SEED_ARGV[1] = "--seed"
+
+
+def seed_profile() -> profile.Profile:
+    return profile.load("web", "signin", catalog_profile="seed")
+
+
+def test_a_seed_call_fills_one_steps_slots_its_object_and_its_member_into_the_command_line(world, tmp_path):
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed")
+    result = run.execute(copy.deepcopy(SEED), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    assert result.argv[:3] == SEED_ARGV[:3] and result.argv[4:] == SEED_ARGV[4:]
+    # The object and the member are in the argument hash: another of either is another call to sign.
+    hashes = {result.call["args_sha256"]}
+    for change in ({"object": "/api/orders/1"}, {"seed_field": "other_member"}):
+        other = run.execute(dict(copy.deepcopy(SEED), inputs=dict(SEED["inputs"], **change)), signed, public, dry_run=True)
+        assert other.status == "dry_run", other.reasons
+        hashes.add(other.call["args_sha256"])
+    assert len(hashes) == 3
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"owner_account": None}, "NO_OWNER"),
+    ({"owner_account": "nobody"}, "OWNER_UNLISTED"),
+    ({"owner_account": "customer"}, "OWNER_IS_ACCOUNT"),
+    ({"owner_account": "stepped"}, "OWNER_STEP"),
+])
+def test_a_seed_whose_owner_is_missing_unlisted_the_account_or_on_another_step_fills_no_slot(change, reason):
+    stepped = dict(OWNER, id="stepped", credential_ref="juice-stepped", signin=dict(ACCOUNT_SIGNIN, path="/other"))
+    call = {k: v for k, v in dict(copy.deepcopy(SEED), **change).items() if v is not None}
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(seed_profile(), call, 3000, {"accounts": [CUSTOMER, OWNER, stepped]})
+    assert str(refused.value) == getattr(run, reason)
+    assert run.account_slots(seed_profile(), copy.deepcopy(SEED), 3000, {"accounts": [CUSTOMER, OWNER]})["account.path"] == "/rest/user/login"
+
+
+def seed_line(error: str | None = None, written: int = 204) -> bytes:
+    note = b'{"knight_seed": "0123456789abcdef0123456789abcdef"}'
+    read = {"status": 200, "body_sha256": hashlib.sha256(note).hexdigest(), "body_bytes": len(note), "canary_seen": True}
+    one = {"owner": read, "actor": read, "none": {"status": 401, "body_sha256": hashlib.sha256(b"no").hexdigest(), "body_bytes": 2,
+                                                  "canary_seen": False}}
+    rounds = None if error else [one, one, one]
+    return json.dumps({"owner_signin_status": 401 if error else 200, "actor_signin_status": None if error else 200,
+                       "seed_status": None if error else written, "canary_sha256": None if error else "c" * 64,
+                       "rounds": rounds, "error": error, "nonce": LINE_NONCE}).encode() + b"\n"
+
+
+def test_a_seed_call_feeds_both_frames_files_its_record_and_logs_its_write_and_its_outcome(swap_world):
+    w = swap_world
+    w.fake.answers["signin.seed"] = lambda r: seed_line(written=403)
+    # Exploit class work needs a rootless runtime, or the operator's word that a rootful one serves (allow_rootful).
+    result = w.run(copy.deepcopy(SEED), allow_rootful=True)
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool,) = [r for r in _tools(w.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(w.owner_secret) + frame(w.secret)
+    assert [{k: v for k, v in r.items() if k != "target"} for r in result.swaps] == parse.seed_v1(seed_line(written=403))
+    entry = _entry(result)
+    assert (entry["account"], entry["owner_account"]) == ("customer", "owner")
+    # The change, written in the commit before the tool started, and its outcome, the write's status the record names.
+    (started,) = [e["data"] for e in audit.read(ENGAGEMENT) if e["kind"] == audit.CALL_STARTED]
+    assert started["change"]["kind"] == "seed" and started["change"]["member"] == SEED_FIELD
+    assert (started["change"]["method"], started["change"]["path"], started["change"]["undo"]) == ("PATCH", OBJECT_PATH, "restore_prior")
+    assert entry["change_outcome"] == {"sent": True, "status": 403, "replied": True}
+
+
+def test_a_seed_line_with_an_error_word_fails_the_call_and_its_outcome_says_to_treat_the_target_as_changed(swap_world):
+    w = swap_world
+    w.fake.answers["signin.seed"] = lambda r: seed_line("no_session")
+    result = w.run(copy.deepcopy(SEED), allow_rootful=True)
+    assert result.status == "failed" and result.swaps is None, result.reasons
+    assert _entry(result)["change_outcome"] == {"sent": None, "status": None, "replied": None}
+
+
+# A write answered before a later read failed is
+# named in the change log with its status, though the call fails and files no record. Failed before the round: the
+# failure arm left the records unread, so the outcome said nothing was known to be sent.
+def test_a_seed_whose_read_failed_after_its_write_was_answered_logs_the_writes_status(swap_world):
+    w = swap_world
+    whole = json.loads(seed_line(written=200))
+    w.fake.answers["signin.seed"] = lambda r: json.dumps({**whole, "rounds": whole["rounds"][:1], "error": "timeout"}).encode() + b"\n"
+    result = w.run(copy.deepcopy(SEED), allow_rootful=True)
+    assert result.status == "failed" and result.swaps is None, result.reasons
+    assert _entry(result)["change_outcome"] == {"sent": True, "status": 200, "replied": True}
+
+
+# The profile holds the member to the tool's pattern before any slot is filled.
+@pytest.mark.parametrize("member", ["1note", "a" * 65, "a-b", "", 7])
+def test_a_seed_naming_a_member_out_of_the_tools_pattern_is_refused_by_the_profile(world, tmp_path, member):
+    signed, public = signed_scope(tmp_path, CUSTOMER, OWNER, name="seed")
+    result = run.execute(dict(copy.deepcopy(SEED), inputs=dict(SEED["inputs"], seed_field=member)), signed, public, dry_run=True)
+    assert result.status == "refused", result.reasons
+    assert any("the seed_field input must be one JSON member name" in r for r in result.reasons), result.reasons
+
+
+# The real gate on a seed call, which no test asked before. With no
+# signed approval it is refused in three reasons, the exploit class's approval, the credential's, and knight-net's, and
+# no password is opened; signed, under a gray_box scope that names knight-net as its web_daemon, it runs there, and
+# both passwords are fed to its tool.
+@needs_opa
+def test_the_real_gate_refuses_an_unsigned_seed_in_three_reasons_and_runs_a_signed_one_on_knight_net(swap_world, monkeypatch, tmp_path,
+                                                                                                    current_signin):
+    from test_run import _net_rows, _two_daemons
+
+    w = swap_world
+
+    def gray(name, **more):
+        path = tmp_path / f"{name}.yaml"
+        doc = accounts_doc(CUSTOMER, OWNER)
+        doc["scope"]["knowledge"] = {"level": "gray_box"}
+        doc["scope"].update(more)
+        path.write_text(yaml.safe_dump(doc))
+        key, public = tmp_path / f"{name}.key", tmp_path / f"{name}.pub"
+        scope.generate_key(key, public)
+        scope.sign(path, key)
+        return scope.verify(path, public), key, public
+
+    monkeypatch.setattr(run.gate, "ask", REAL_ASK)
+    on_lanes, _, lanes_public = gray("lanes")
+    refused = run.execute(copy.deepcopy(SEED), on_lanes, lanes_public, allow_rootful=True)
+    assert refused.status == "refused" and refused.gate_refused, (refused.status, refused.reasons)
+    assert sorted(refused.reasons) == sorted([
+        '"signin" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan',
+        'a call that signs in as test account "customer" uses a credential and needs a signed approval for that call: knight approve '
+        '--call; no standing approval, autonomy level or allow_never_auto entry covers it',
+        "signin/seed is exploit class web work, which runs only on knight-net (decision 0020, as amended); the harness reports daemon lanes"])
+    assert w.opened == [] and w.pairs == [] and [t for t in _tools(w.fake) if t.tool_box is not None] == []
+    lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["signin.seed"] = lambda r: seed_line()
+    on_net, key, public = gray("net", web_daemon="knight-net")
+    dry = run.execute(copy.deepcopy(SEED), on_net, public, dry_run=True)
+    assert dry.status == "dry_run", dry.reasons
+    result = run.execute(copy.deepcopy(SEED), on_net, public, approval_doc=approval.sign(dry.call, on_net["operator"], key), allow_rootful=True)
+    assert result.status == "done", (result.status, result.reasons, result.detail)
+    (tool,) = [r for r in _tools(net) if r.tool_box is not None]
+    assert tool.key_stdin == frame(w.owner_secret) + frame(w.secret)
+    assert [r for r in _tools(lanes) if r.tool_box is not None] == []
+
+
+# --- The upgrade mode's calls ----------------------------------------------------------------
+# An upgrade call signs in as one test account whose step gives a session cookie sent as itself, names the socket by
+# an origin-form path, and files the tool's one line in the record field upgrades; an error word fails the call as a
+# sign-in's does. The run loop refuses any other session before a password is opened or a container built, since a page
+# on another site never sends a bearer or a cookie the sign-in tool sets itself. Each test below failed before the fix:
+# the upgrade profile named no parser, so the run loop refused it, and account_slots took a bearer account.
+
+COOKIE_CUSTOMER = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session={"kind": "cookie", "name": "token"}))
+UPGRADE = dict(SIGNIN, run_id="u1", profile="upgrade", inputs={"scheme": "http", "port": 3000, "socket": "/ws"})
+UPGRADE_ARGV = ["signin", "--upgrade", "--address", "172.18.0.2", "--host-header", "juice-shop.lab.test:3000", "--target",
+                "juice-shop.lab.test", "--scheme", "http", "--port", "3000", "--kind", "json", "--path", "/rest/user/login",
+                "--username-field", "email", "--password-field", "password", "--session-kind", "cookie", "--session-name",
+                "token", "--session-send", "header", "--socket-path", "/ws"]
+
+
+def upgrade_profile() -> profile.Profile:
+    return profile.load("web", "signin", catalog_profile="upgrade")
+
+
+def upgrade_line(error: str | None = None) -> bytes:
+    """The upgrade mode's line: three whole rounds, or for `error` a sign-in that gave a session and a first handshake
+    that ended in that word, or for not_cookie_session nothing at all."""
+    shake = {"status": 101, "upgrade_ok": True, "accept_ok": True, "head_sha256": hashlib.sha256(b"head").hexdigest(),
+             "head_bytes": 129, "request_sha256": hashlib.sha256(b"request").hexdigest()}
+    one = {"own": shake, "foreign_plain": shake, "foreign_fetch": shake,
+           "none": dict(shake, status=403, upgrade_ok=False, accept_ok=None)}
+    words = {"samesite": "lax", "secure": False, "partitioned": False, "path": "covers", "kept": True}
+    if error == "not_cookie_session":
+        return json.dumps({"signin_status": None, **dict.fromkeys(words), "rounds": None, "error": error,
+                           "nonce": LINE_NONCE}).encode() + b"\n"
+    return json.dumps({"signin_status": 200, **words, "rounds": [] if error else [one, one, one], "error": error,
+                       "nonce": LINE_NONCE}).encode() + b"\n"
+
+
+@pytest.fixture
+def upgrade_world(world, tmp_path):
+    """The world with the customer's step giving a session cookie sent as itself, and the stand-in answering the
+    upgrade's line. The customer's password is sealed already under the same id and target, so its key id stands."""
+    world.signed, world.public = signed_scope(tmp_path, COOKIE_CUSTOMER, ADMIN, name="upgradeworld")
+    world.fake.answers["signin.upgrade"] = lambda r: upgrade_line()
+    world.upgrade = lambda **change: {k: v for k, v in dict(copy.deepcopy(UPGRADE), **change).items() if v is not None}
+    return world
+
+
+def test_an_upgrade_call_fills_one_steps_slots_and_its_socket_into_the_command_line(world, tmp_path):
+    signed, public = signed_scope(tmp_path, COOKIE_CUSTOMER, name="upgrade")
+    result = run.execute(copy.deepcopy(UPGRADE), signed, public, dry_run=True)
+    assert result.status == "dry_run", result.reasons
+    # A dry run resolves no address, so the address slot stays unfilled; every other word is the profile's with the slots.
+    assert result.argv[:3] == UPGRADE_ARGV[:3] and result.argv[4:] == UPGRADE_ARGV[4:]
+    # The socket is in the argument hash: another socket is another call.
+    other = run.execute(dict(copy.deepcopy(UPGRADE), inputs=dict(UPGRADE["inputs"], socket="/socket.io/")), signed, public, dry_run=True)
+    assert other.argv[-1] == "/socket.io/" and other.call["args_sha256"] != result.call["args_sha256"]
+
+
+@pytest.mark.parametrize("session", [
+    {"kind": "bearer", "name": "token"},
+    {"kind": "bearer", "name": "token", "send": "cookie", "cookie_name": "token"},
+    {"kind": "cookie", "name": "token", "send": "cookie", "cookie_name": "token"},
+    {"kind": "cookie", "name": "token", "send": "cookie", "cookie_name": "visitor"},
+])
+def test_a_bearer_account_is_refused_before_the_call_starts(upgrade_world, tmp_path, session):
+    w = upgrade_world
+    entry = dict(CUSTOMER, signin=dict(ACCOUNT_SIGNIN, session=session))
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(upgrade_profile(), copy.deepcopy(UPGRADE), 3000, {"accounts": [entry]})
+    assert str(refused.value) == run.ACCOUNT_NOT_COOKIE
+    # The words quote nothing of the entry.
+    assert "token" not in run.ACCOUNT_NOT_COOKIE and "visitor" not in run.ACCOUNT_NOT_COOKIE
+    w.signed, w.public = signed_scope(tmp_path, entry, ADMIN, name="notcookie")
+    result = w.run(w.upgrade())
+    assert (result.status, result.reasons) == ("refused", [run.ACCOUNT_NOT_COOKIE]), (result.reasons, result.detail)
+    assert w.opened == [] and w.fed == [] and not [t for t in _tools(w.fake) if t.tool_box is not None]
+    assert result.upgrades is None
+    # The control: the cookie sent as itself fills the slots, and the sign-in and swap rows still take a bearer.
+    assert run.account_slots(upgrade_profile(), copy.deepcopy(UPGRADE), 3000, {"accounts": [COOKIE_CUSTOMER]})["account.session_kind"] == "cookie"
+    account = profile.load("web", "signin", catalog_profile="account")
+    assert run.account_slots(account, copy.deepcopy(SIGNIN), 3000, {"accounts": [entry]})["account.session_kind"] == session["kind"]
+
+
+def test_an_upgrade_call_names_no_owner_account():
+    with pytest.raises(profile.ProfileError) as refused:
+        run.account_slots(upgrade_profile(), dict(copy.deepcopy(UPGRADE), owner_account="owner"), 3000,
+                          {"accounts": [COOKIE_CUSTOMER, dict(COOKIE_CUSTOMER, id="owner", credential_ref="juice-owner")]})
+    assert str(refused.value) == run.OWNER_NOT_SWAP
+
+
+def test_an_upgrade_call_feeds_one_frame_and_files_its_upgrades(upgrade_world):
+    w = upgrade_world
+    result = w.run(w.upgrade())
+    assert result.status == "done", (result.reasons, result.detail)
+    (tool,) = [r for r in _tools(w.fake) if r.tool_box is not None]
+    assert tool.key_stdin == frame(w.secret) and len(w.opened) == 1
+    # The run loop names each record's target, as it does a sign-in's; the rest is the parser's record.
+    assert [{k: v for k, v in r.items() if k != "target"} for r in result.upgrades] == parse.upgrade_v1(upgrade_line())
+    assert {r["target"] for r in result.upgrades} == {"juice-shop.lab.test"}
+    assert result.signins is None and result.swaps is None
+    body = sealed.body(result.record)
+    assert body["upgrades"] == result.upgrades and "signins" not in body and "swaps" not in body
+    assert not {"findings", "candidates"} & set(body)
+    assert all(not any(p.key) for p in w.opened)
+
+
+@pytest.mark.parametrize("word, failed, cls", [("head_too_large", "tool_exit", failure.TOOL),
+                                               ("not_cookie_session", "harness", failure.INFRA_FATAL)])
+def test_an_upgrade_line_with_an_error_word_fails_the_call_in_the_sign_ins_words(upgrade_world, word, failed, cls):
+    w = upgrade_world
+    w.fake.answers["signin.upgrade"] = lambda r: upgrade_line(word)
+    result = w.run(w.upgrade())
+    sentence = {"head_too_large": "the target sent a WebSocket handshake reply head longer than the sign-in tool reads",
+                "not_cookie_session": "the sign-in tool refused a session that is not a cookie sent as itself and made no connection"}[word]
+    assert (result.status, result.reasons, result.failure_class) == ("failed", [sentence], cls), (result.reasons, result.detail)
+    body = sealed.body(result.record)
+    assert body["failure"] == failed and "upgrades" not in body and result.upgrades is None
+    # Not retried: the tool ran once.
+    assert len([t for t in _tools(w.fake) if t.tool_box is not None]) == 1
+
+
+def test_an_upgrade_whose_output_holds_the_password_is_withheld(upgrade_world):
+    w = upgrade_world
+    w.fake.answers["signin.upgrade"] = lambda r: upgrade_line()[:-1] + b" " + w.password + b"\n"
+    result = w.run(w.upgrade())
+    assert result.status == "failed" and run.PASSWORD_IN_OUTPUT in result.reasons, result.reasons
+    assert all(w.password not in stored for stored in w.stored) and result.upgrades is None
+
+
+def test_an_upgrade_call_is_estimated_at_thirteen_requests():
+    # One sign-in and twelve handshakes, four a round, as `knight plan --estimate` counts a job
+    # (estimate._job): at least thirteen at the target, whatever the scheme, at the least paced as twelve gaps.
+    prof = upgrade_profile()
+    for scheme in ("http", "https"):
+        inputs = dict(UPGRADE["inputs"], scheme=scheme)
+        job = estimate._job({"rank": 1, "key": "k", "target": "juice-shop.lab.test", "inputs": inputs}, prof, prof.values(inputs), 1)
+        assert (job["requests"], job["requests_bound"], job["seconds"]) == (13, "at_least", 12)

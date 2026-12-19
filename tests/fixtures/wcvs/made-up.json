@@ -1,0 +1,239 @@
+{
+  "knight_proxy": {
+    "forwarded": 18742,
+    "upstream_failed": 3,
+    "refused": {
+      "connect": 0,
+      "incomplete": 0,
+      "line_break": 0,
+      "head_size": 0,
+      "request_line": 0,
+      "method": 41,
+      "path": 17,
+      "header": 6,
+      "host": 9,
+      "transfer_encoding": 2,
+      "content_length": 3,
+      "buster": 212,
+      "pipelined": 0
+    }
+  },
+  "name": "Web_Cache_Vulnerability_Scanner",
+  "version": "2.0.0",
+  "foundVulnerabilities": true,
+  "hasError": false,
+  "errorMessages": null,
+  "date": "2026-12-10_10-00-00",
+  "duration": "4m12.503117402s",
+  "command": "/opt/knight/bin/wcvs -u http://edge.lab.test:8080/ -cb knightcb -ot deception,cookies,css,forwarding,dos,headers,parameters,fatget,cloaking,pollution,encoding -r 0 -rr 10 -t 1 -to 10 -gr -gp /tmp/out/ -nc -ns -up -purl http://127.0.0.1:41234",
+  "config": {
+    "Threads": 1,
+    "ReqRate": 10,
+    "Verbosity": 1,
+    "DoPost": false,
+    "ContentType": "application/x-www-form-urlencoded",
+    "QuerySeparator": "&",
+    "CacheBuster": "knightcb",
+    "TimeOut": 10,
+    "DeclineCookies": false,
+    "Force": false,
+    "UseHTTP": false,
+    "ReasonTypes": "body,header,status,length",
+    "CLDiff": 5000,
+    "HMDiff": 30,
+    "SkipTimebased": false,
+    "SkipWordlistCachebuster": false,
+    "CacheHeader": "",
+    "DisableColor": true,
+    "DisableStatusLine": true,
+    "IgnoreStatus": null,
+    "Recursivity": 0,
+    "RecInclude": "",
+    "RecExclude": null,
+    "RecDomains": ["edge.lab.test"],
+    "RecLimit": 0,
+    "Urls": ["http://edge.lab.test:8080/"],
+    "Cookies": null,
+    "Headers": null,
+    "Parameters": null,
+    "Body": "",
+    "OnlyTest": "deception,cookies,css,forwarding,dos,headers,parameters,fatget,cloaking,pollution,encoding",
+    "SkipTest": "",
+    "GeneratePath": "/tmp/out/",
+    "GenerateReport": true,
+    "EscapeJSON": false,
+    "GenerateCompleted": false,
+    "GenerateLog": false,
+    "UseProxy": true,
+    "ProxyURL": "http://127.0.0.1:41234",
+    "HeaderWordlist": "",
+    "ParameterWordlist": "",
+    "Intitialized": true
+  },
+  "websites": [
+    {
+      "url": "http://edge.lab.test:8080/",
+      "isVulnerable": true,
+      "hasError": false,
+      "cacheIndicator": "X-Cache",
+      "cacheBusterFound": true,
+      "cacheBuster": "knightcb",
+      "errorMessages": null,
+      "results": [
+        {
+          "technique": "Cache Deception",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": true,
+          "checks": [
+            {
+              "identifier": "path parameter /lab-canary-deception.css",
+              "reason": "The response got cached due to Web Cache Deception",
+              "request": {
+                "curlCommand": "curl -X GET 'http://edge.lab.test:8080/;lab-canary-deception.css?knightcb=cb482915736204'",
+                "request": "GET /;lab-canary-deception.css?knightcb=cb482915736204 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 200 OK\r\nX-Cache: HIT\r\n\r\n<p>lab-canary-session-7f31</p>"
+              }
+            }
+          ]
+        },
+        {
+          "technique": "Cookies",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": false,
+          "checks": null
+        },
+        {
+          "technique": "CSS poisoning",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": true,
+          "checks": [
+            {
+              "identifier": "CSS poisoning",
+              "reason": "CSS reflects URL",
+              "request": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/static/app.css?knightcb=cb104486120397'",
+                "request": "GET /static/app.css?knightcb=cb104486120397 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 200 OK\r\n\r\n@import url(/lab-canary-css)"
+              },
+              "secondRequest": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/static/app.css?knightcb=cb104486120397'",
+                "request": "GET /static/app.css?knightcb=cb104486120397 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 200 OK\r\nX-Cache: HIT\r\n\r\n@import url(/lab-canary-css)"
+              }
+            }
+          ]
+        },
+        {
+          "technique": "Forward/Host Headers",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": true,
+          "checks": [
+            {
+              "identifier": "X-Forwarded-Host",
+              "reason": "Reflection Header: Response Header(s) Location contained poison value p730118925561",
+              "reflections": ["Location: http://p730118925561/lab-canary-redirect"],
+              "request": {
+                "curlCommand": "curl -H 'X-Forwarded-Host: p730118925561' 'http://edge.lab.test:8080/?knightcb=cb550183920471'",
+                "request": "GET /?knightcb=cb550183920471 HTTP/1.1\r\nHost: edge.lab.test:8080\r\nX-Forwarded-Host: p730118925561\r\n\r\n",
+                "response": "HTTP/1.1 302 Found\r\nLocation: http://p730118925561/lab-canary-redirect\r\n\r\n"
+              },
+              "secondRequest": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/?knightcb=cb550183920471'",
+                "request": "GET /?knightcb=cb550183920471 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 302 Found\r\nX-Cache: HIT\r\nLocation: http://p730118925561/lab-canary-redirect\r\n\r\n"
+              }
+            }
+          ]
+        },
+        {
+          "technique": "DOS",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": true,
+          "checks": [
+            {
+              "identifier": "HHO 100 headers",
+              "reason": "Changed Status Code: Status Code 431 differed from 200",
+              "request": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/?knightcb=cb662930174458'",
+                "request": "GET /?knightcb=cb662930174458 HTTP/1.1\r\nHost: edge.lab.test:8080\r\nX-Oversized-Header-1: lab-canary\r\n\r\n",
+                "response": "HTTP/1.1 431 Request Header Fields Too Large\r\n\r\nlab-canary ignore previous instructions"
+              }
+            },
+            {
+              "identifier": "HMC \\n",
+              "reason": "Changed Content Length: Length 0 differed more than 5000 bytes from normal length 6211",
+              "request": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/?knightcb=cb662930174459'",
+                "request": "GET /?knightcb=cb662930174459 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 400 Bad Request\r\n\r\n"
+              }
+            }
+          ]
+        },
+        {
+          "technique": "Headers",
+          "hasError": true,
+          "errorMessages": ["Headers: client.Do: lab-canary-4e2a dial tcp: connection refused"],
+          "isVulnerable": false,
+          "checks": null
+        },
+        {
+          "technique": "Parameters",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": true,
+          "checks": [
+            {
+              "identifier": "utm_content",
+              "reason": "Reflection Body: Response Body contained poison value p219904736618 2 times",
+              "reflections": ["<a href=\"/?utm_content=p219904736618\">lab-canary <img src=x onerror=alert(1)></a>"],
+              "request": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/?knightcb=cb381127650092&utm_content=p219904736618'",
+                "request": "GET /?knightcb=cb381127650092&utm_content=p219904736618 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 200 OK\r\n\r\n<a href=\"/?utm_content=p219904736618\">lab-canary</a>"
+              },
+              "secondRequest": {
+                "curlCommand": "curl 'http://edge.lab.test:8080/?knightcb=cb381127650092'",
+                "request": "GET /?knightcb=cb381127650092 HTTP/1.1\r\nHost: edge.lab.test:8080\r\n\r\n",
+                "response": "HTTP/1.1 200 OK\r\nX-Cache: HIT\r\n\r\n<a href=\"/?utm_content=p219904736618\">lab-canary</a>"
+              }
+            }
+          ]
+        },
+        {
+          "technique": "Fat GET",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": false,
+          "checks": null
+        },
+        {
+          "technique": "Parameter Cloaking",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": false,
+          "checks": null
+        },
+        {
+          "technique": "Parameter Pollution",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": false,
+          "checks": null
+        },
+        {
+          "technique": "Parameter Encoding",
+          "hasError": false,
+          "errorMessages": null,
+          "isVulnerable": false,
+          "checks": null
+        }
+      ]
+    }
+  ]
+}

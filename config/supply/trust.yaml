@@ -23,7 +23,9 @@
 #   second_source  where a version is checked a second time; required for registry_digest, pypi_hash,
 #                    sigstore and none.
 #   cooldown_days  days a release waits before Knight fetches it: supply.fetch refuses a lock whose released
-#                    date is fewer days ago. 2 for an upstream that signs, 7 for one that does not.
+#                    date is fewer days ago, and so do the install of a tool exempt by name, which fetches
+#                    nothing, and scripts/check_repo.py (supply.cooldown). 2 for an upstream that signs, 7 for
+#                    one that does not.
 #
 # Every row is a default until somebody confirms what each upstream signs today, and each row says so
 # in its own comment. A row that is confirmed drops its comment in the same commit that records the check.
@@ -156,15 +158,56 @@ rows:
       - the PowerShell Gallery's package hash for Invoke-AtomicRedTeam and powershell-yaml
       - the Packages index of snapshot.ubuntu.com 20261201T000000Z for each Ubuntu package
     cooldown_days: 7
-  # Unconfirmed: nobody has yet checked whether Playwright publishes any hash or signature for its
-  # Chromium downloads, or which hosts serve them. Playwright with Chromium installs with GA-306c's build folder
-  # (GA-305a PR2); until then no fetch for it is allowed, so it lists no host.
-  - tool: playwright
+  # Checked 2026-12-07: smugglex publishes no signature Knight can check. Release v0.4.0
+  # carries a .sha256 file beside each Linux tarball and no .asc, .sig or Sigstore bundle. smugglex/tool.lock pins both
+  # Linux tarballs by SHA-256 and size, the Dockerfile fetches each by an ADD --checksum line the build checks, and
+  # nothing else is fetched at build or at run time. The release was published 2026-09-23, more than 7 days before it
+  # was pinned. GitHub sends release files to release-assets.githubusercontent.com; that redirect is the Docker
+  # build's own, and the hash on each ADD line holds the bytes wherever they come from. The exemption is a decision of
+  # 2026-12-07: smugglex is on supply.NO_IDENTITY_EXEMPT, so knight tools install takes the prebuilt
+  # binary by its SHA-256 alone, and the .sha256 file beside each tarball is the second place to compare that hash.
+  - tool: smugglex
     kind: none
     identity: ""
     key_file: ""
     file_sha256: ""
-    hosts: []
+    hosts:
+      - https://github.com
+    second_source:
+      - the .sha256 file the release publishes beside each tarball, github.com/hahwul/smugglex
+    cooldown_days: 7
+  # The Web Cache Vulnerability Scanner publishes no signature Knight can check (release 2.0.0 carries one checksums
+  # file and no .asc, .sig or Sigstore bundle), so from 2026-12-10 it installed its prebuilt binary by pinned hash on
+  # the exempt list. Knight builds it from source at the commit
+  # tagged 2.0.0, as naabu is built: wcvs/go.mod names that commit's module version and raises golang.org/x/net and
+  # golang.org/x/text past the release's pins, and go mod download checks every module against go.sum, as naabu's
+  # does. The identity below is the Go checksum database's key line, pinned for a later release as naabu's is.
+  # The 2.0.0 commit was published 2025-08-24, more than 7 days before it was pinned.
+  - tool: web-cache-vulnerability-scanner
+    kind: gosumdb
+    identity: sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://proxy.golang.org
+      - https://sum.golang.org
+    second_source: []
+    cooldown_days: 7
+  # 2026-11-13: no publisher identity is checked for Playwright. The browser image (browser/Dockerfile) builds
+  # from Microsoft's Playwright image pinned by digest, which carries the Chromium build of the same release, and
+  # installs the Python package and its dependencies from browser/requirements.txt with every wheel pinned by
+  # hash. Both manylinux wheels of 1.64.0 carry a PyPI attestation from Trusted Publishing,
+  # github.com/microsoft/playwright-python, workflow publish.yml, environment pypi; Knight has no Sigstore
+  # verifier to check it, so the row is pypi_hash with its second source and 7-day cooldown, and the tool is on
+  # NO_IDENTITY_EXEMPT (src/knight/supply.py) beside the other hash-only tools.
+  - tool: playwright
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
     second_source:
       - the Chromium revision the playwright-core package on the npm registry names for the same release
     cooldown_days: 7

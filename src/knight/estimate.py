@@ -407,6 +407,17 @@ def _names(value: Any) -> list[str]:
     return value
 
 
+def _browser(tool: dict[str, Any], name: str | None) -> bool:
+    """As the gate reads browser_profiles: a null key marks nothing, and one that is not a list of names marks every
+    profile of the tool, so a mark the gate cannot read refuses more, never less."""
+    marks = tool.get("browser_profiles")
+    if marks is None:
+        return False
+    if not isinstance(marks, list) or not all(isinstance(m, str) for m in marks):
+        return True
+    return name in marks
+
+
 def _mapping(value: Any) -> dict[str, Any]:
     if value is None:
         return {}
@@ -442,6 +453,10 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     # signed scope names it as its web_daemon (decision 0020, as amended), so no signature lets it run under any other.
     if cls == "exploit" and c["lane"] == "web" and sc.get("web_daemon") != "knight-net":
         return out | {"basis": "refused", "why": "exploit class web work runs only on knight-net, and the scope does not name knight-net as its web_daemon"}
+    # The gate's browser rule: a profile the catalog lists under browser_profiles runs only on knight-net, in every
+    # lane, and knight-net runs web calls alone, of a scope that names it as its web_daemon.
+    if _browser(tool, name) and (c["lane"] != "web" or sc.get("web_daemon") != "knight-net"):
+        return out | {"basis": "refused", "why": "a browser profile runs only on knight-net, in the web lane, and the scope plans knight-net for web calls alone"}
     if cls == "capture" and not any(_matches(c["target"], s) for s in sc.get("capture") or []):
         return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
     if uncovered:

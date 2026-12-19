@@ -407,11 +407,20 @@ verification:
   #   success   what a copy that took a use shows: status_is, a 2xx status,
   #             and optionally marker, a fixed string its body holds
   #   refused   the statuses a copy the action turned away gets, outside 2xx
+  #   uses      optional: the action's own record of the uses it took, read
+  #             by a GET of `path` (origin form) whose JSON reply holds the
+  #             count as the top-level `member`; the race tool reads it one
+  #             second before the burst and one second after its last reply
+  #             (web.race_uses, replay/replay.py USES_FLAG)
   # A burst is `reproduced` (a race) when every copy's reply arrived and more
   # than `limit` succeeded, `not_reproduced` when every reply arrived, at least
   # one and at most `limit` succeeded and every other was refused, and
   # `inconclusive` otherwise: a copy missing, cut, not of the signed request or
-  # with a status the row does not name, or no copy succeeding. The rule is the
+  # with a status the row does not name, or no copy succeeding. A row that
+  # names `uses` needs the count to back the replies: a race only when it grew
+  # by more than `limit` too, a drop only when it grew by at least one and at
+  # most `limit`, and `inconclusive` when a read gave nothing or the two
+  # disagree; a row without it is judged on the replies alone. The rule is the
   # row alone, so an action without a row is never
   # judged. The part is hashed on its own with the version, and every race
   # verdict states that hash; web.table().sha256 does not cover it. The
@@ -420,15 +429,18 @@ verification:
   #
   # The two rows are the lab's single-use coupon actions in apishop: the weak
   # one reads a code's state, waits, then marks it used, so a burst takes more
-  # than one use; the guarded one checks and marks under one lock.
+  # than one use; the guarded one checks and marks under one lock. Each counts
+  # the uses it took and answers that count at its uses path.
   race:
     coupon_redeem:
       method: POST
       path: /api/coupons/redeem
       success: {status_is: "200", marker: '"redeemed": true'}
       refused: ["409"]
+      uses: {path: /api/coupons/uses, member: uses}
     gift_card_redeem:
       method: POST
       path: /api/gift-cards/redeem
       success: {status_is: "200", marker: '"redeemed": true'}
       refused: ["409"]
+      uses: {path: /api/gift-cards/uses, member: uses}

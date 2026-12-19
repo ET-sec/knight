@@ -1990,13 +1990,14 @@ def _validate_go(raises):
 
 
 def _dockerfile_runs(folder):
-    """Each RUN line of <folder>/Dockerfile with its continuation lines joined, and the WORKDIR it runs in."""
+    """Each RUN line of <folder>/Dockerfile with its continuation lines joined, less a leading --network=none, which is
+    Docker's and not the shell's, and the WORKDIR it runs in."""
     workdir, runs = "/", []
     for line in (REPO / folder / "Dockerfile").read_text().replace("\\\n", " ").splitlines():
         if line.startswith("WORKDIR "):
             workdir = line.split(None, 1)[1].strip()
         elif line.startswith("RUN "):
-            runs.append((workdir, line[len("RUN "):]))
+            runs.append((workdir, line[len("RUN "):].removeprefix("--network=none ")))
     return runs
 
 
@@ -2035,25 +2036,28 @@ def test_naabus_build_compiles_the_patched_copy_with_every_module_pinned():
     # image's copy of go.mod at it; the committed go.mod and go.sum stay as they are, -mod=readonly still refuses a
     # module go.sum does not list, and GOTOOLCHAIN=local still keeps Go from fetching a toolchain.
     text = (REPO / "naabu" / "Dockerfile").read_text()
-    assert "ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local\n" in text
-    # The copy lands in /src/naabu, the folder the patch edits, and the build runs in /src, where the replace's
-    # ./naabu is that folder and go.mod and go.sum are this folder's own.
+    assert "ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org\n" in text
+    # Every module go.mod names is downloaded once, from the module proxy alone, and go.sum is held unchanged across
+    # the download; every later step is sealed. The copy lands in /src/naabu, the folder the
+    # patch edits, and the build runs in /src, where the replace's ./naabu is that folder and go.mod and go.sum are
+    # this folder's own.
     pairs = _dockerfile_runs("naabu")
     runs = [run for _, run in pairs]
-    copy = next(run for run in runs if "go mod download" in run)
+    download = runs.index("go mod download")
+    assert runs[download + 1] == "cmp go.sum /knight/go.sum && go mod verify"
+    copy = next(run for run in runs if run.startswith("cp -R "))
     assert [step.strip() for step in copy.split(" && ")] == [
-        "go mod download github.com/projectdiscovery/naabu/v2",
         """cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu""",
         "chmod -R u+w naabu",
     ], copy
-    build = next(run for run in runs if "go build" in run)
+    build = next(run for run in runs if "go build" in run and "/out/naabu" in run)
     assert [step.strip() for step in build.split(" && ")] == [
         "go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu",
-        "go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu",
+        "GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu",
     ], build
-    assert pairs[runs.index(copy)][0] == pairs[runs.index(build)][0] == "/src"
+    assert pairs[download][0] == pairs[runs.index(copy)][0] == pairs[runs.index(build)][0] == "/src"
     assert "go work" not in text
-    assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy)
+    assert runs.index(build) > runs.index(_naabu_rate_patch()) > runs.index(copy) > download
 
 
 
@@ -2104,7 +2108,7 @@ def test_naabus_build_fails_when_the_connect_rate_is_named_anywhere_else(tmp_pat
 
 def test_naabus_build_checks_the_connect_rate_on_the_copy_it_patches():
     runs = [run for _, run in _dockerfile_runs("naabu")]
-    copy = next(run for run in runs if "go mod download" in run)
+    copy = next(run for run in runs if run.startswith("cp -R "))
     assert runs.index(copy) < runs.index(_naabu_rate_sites()) < runs.index(_naabu_rate_patch())
 
 # --- nmap/Dockerfile: no version script in a riskier category ships --------------------------------------
@@ -2312,11 +2316,13 @@ def test_the_inspect_file_holds_no_argument_of_the_command(tmp_path, monkeypatch
 
 
 def _wrapper_stage_and_base(dockerfile: Path) -> tuple[str, str]:
-    """A Dockerfile's `wrapper` stage, from its FROM line to the blank line after it, and its last FROM line."""
+    """A Dockerfile's `wrapper` stage, from its FROM line to the blank line after it, and its last FROM line. A RUN's
+    --network=none is left out: it is Docker's, not the build's, and naabu's folder, which supply._go_runs holds to
+    sealed steps, runs the same standard library build with GOPROXY=off sealed."""
     text = dockerfile.read_text()
     stages = re.findall(r"(?m)^FROM [^\n]* AS wrapper\n(?:[^\n]+\n)*", text)
     assert len(stages) == 1, f"{dockerfile} has {len(stages)} wrapper stages"
-    return stages[0], re.findall(r"(?m)^FROM [^\n]*$", text)[-1]
+    return stages[0].replace("\nRUN --network=none ", "\nRUN "), re.findall(r"(?m)^FROM [^\n]*$", text)[-1]
 
 
 def test_the_wrapper_probe_builds_the_wrapper_as_nmap_and_naabu_do_and_the_raise_steps_name_it():

@@ -1267,7 +1267,11 @@ BY_HAND = {("src/knight/knightd.py", "str(where.parent)"): ("src",),
            ("tests/conftest.py", "': set PYTHONPATH='"): (),
            ("tests/test_conftest_import_guard.py", "os.pathsep.join([str(src), str(childenv.NOANCHOR)])"):
                (TMP, "src", "tests/noanchor"),
-           ("tests/test_conftest_import_guard.py", "': set PYTHONPATH='"): ()}
+           ("tests/test_conftest_import_guard.py", "': set PYTHONPATH='"): (),
+           # B1's relay test hands its child this tree's src, then tests/noanchor, then the site folder the test's own
+           # Python found h11 in: an installed folder outside the tracked tree, which holds none of its folders.
+           ("tests/test_proxy.py", "os.pathsep.join([str(ROOT / 'src'), str(childenv.NOANCHOR), str(h11_dir)])"):
+               ("src", "tests/noanchor")}
 
 
 class _Unresolved(Exception):

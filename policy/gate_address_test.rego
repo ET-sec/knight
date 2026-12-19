@@ -114,9 +114,12 @@ test_served_token_never_opens_a_scan_by_address if {
 }
 
 test_served_token_never_opens_a_web_call_to_every_port if {
-	whole := object.union(object.remove(fetch, ["egress_port"]), {"tool": "playwright", "profile": ""})
-	allowed(whole, {public: address_bound})
-	not allowed(whole, {public: host_bound(name)})
+	# A whole-address web profile of a tool, so the call names no port: the real Playwright entry with one more
+	# profile, which is neither one-port nor a browser profile.
+	entry := object.union(data.catalog.tools.playwright, {"profiles": {"trace": "scan"}})
+	whole := object.union(object.remove(fetch, ["egress_port"]), {"tool": "playwright", "profile": "trace"})
+	allowed(whole, {public: address_bound}) with data.catalog.tools.playwright as entry
+	not allowed(whole, {public: host_bound(name)}) with data.catalog.tools.playwright as entry
 }
 
 # The file proves the HTTPS service it was served from, so another

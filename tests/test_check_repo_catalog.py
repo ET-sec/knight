@@ -31,6 +31,9 @@ def _checker(tmp_path, monkeypatch, dirs):
     for d in dirs:
         shutil.copytree(REPO / d, tmp_path / d)
     (tmp_path / "crawler").mkdir()
+    (tmp_path / "browser").mkdir()
+    # The browse profile builds from browser/, which is a browser folder by the image its Dockerfile names.
+    shutil.copy(REPO / "browser" / "Dockerfile", tmp_path / "browser" / "Dockerfile")
     (tmp_path / "zap").mkdir()
     (tmp_path / "zap-active").mkdir()
     (tmp_path / "osint").mkdir()
@@ -49,6 +52,8 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "invoke-atomic").mkdir()
     # The confirm tool's code folder, which its catalog entry names.
     (tmp_path / "confirm").mkdir()
+    (tmp_path / "smugglex").mkdir()
+    (tmp_path / "wcvs").mkdir()
     gitrepo.init(tmp_path)
     gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
@@ -128,8 +133,8 @@ def test_each_runnable_profile_needs_its_file(check):
 # builds its lane and none ever joins it, so this copy and CEILING_SIZE exist only to be edited downward, in the same
 # commit that takes a name off GRANDFATHER_CEILING. The catalog from before the list cannot stand in for them: it has
 # no grandfathered key, and the shallow clone the unit test shards check out does not hold that commit.
-GRANDFATHERED = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
-CEILING_SIZE = 9
+GRANDFATHERED = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+CEILING_SIZE = 8
 
 
 def test_a_tool_cannot_join_the_grandfather_list(check):
@@ -1536,7 +1541,8 @@ def test_mcp_call_is_in_house_with_a_code_folder_two_profiles_and_a_profile_file
 # read no credential_delivery, so every edited profile below passed. A third is the sign-in profile, which
 # takes a lab test account's sealed password the same way.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml")
+                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
+                      "profiles/web/signin.upgrade.yaml")
 
 
 def _stdin_key(data):
@@ -1641,12 +1647,51 @@ def test_the_signin_entry_is_proposed_and_names_its_account_profile_one_port_and
     entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["signin"]
     assert entry["status"] == "proposed"
     assert (entry["lanes"], entry["class"], entry["origin"], entry["code"]) == (["web"], "verify", "in_house", "signin/")
-    # The two-account read, swap, comes with the same class, port rule and effect.
-    assert entry["profiles"] == {"account": "verify", "swap": "verify"}
-    assert entry["single_port"] == ["account", "swap"]
-    assert entry["profile_never_auto"] == {"account": ["credential_use"], "swap": ["credential_use"]}
+    # The two-account read, swap, comes with the same class, port rule and effect. The seeded read, seed, changes
+    # the owner's object: exploit class, with data_change beside credential_use.
+    # The WebSocket upgrade check, upgrade, comes with the account's class, port rule and effect.
+    assert entry["profiles"] == {"account": "verify", "swap": "verify", "seed": "exploit", "upgrade": "verify"}
+    assert entry["single_port"] == ["account", "swap", "seed", "upgrade"]
+    assert entry["profile_never_auto"] == {"account": ["credential_use"], "swap": ["credential_use"],
+                                           "seed": ["credential_use", "data_change"], "upgrade": ["credential_use"]}
     assert "never_auto" not in entry
     assert (REPO / "profiles" / "web" / "signin.account.yaml").is_file()
+    assert check() == []
+
+
+# smugglex is current, exploit class, with Knight's wrapper folder, one scan profile on one port
+# that carries data_change, and staging_only unchanged, so the gate runs it only on a staging target under a signed
+# approval of its own. Failed before the fix: the entry was proposed, with no wrapper and no profiles.
+def test_the_smugglex_entry_is_current_exploit_class_with_a_wrapper_a_profile_and_staging_only(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["smugglex"]
+    assert entry["status"] == "current"
+    assert (entry["lanes"], entry["class"], entry["origin"], entry["wrapper"]) == (["web"], "exploit", "third_party", "smugglex/")
+    assert entry["upstream"] == "https://github.com/hahwul/smugglex"
+    assert entry["profiles"] == {"scan": "exploit"}
+    assert entry["single_port"] == ["scan"]
+    assert entry["profile_never_auto"] == {"scan": ["data_change"]}
+    assert entry["staging_only"] == {"reason": "request smuggling can poison the requests of other users of a shared front end"}
+    assert "grandfathered" not in entry and "never_auto" not in entry
+    assert (REPO / "profiles" / "web" / "smugglex.scan.yaml").is_file()
+    assert (REPO / "smugglex" / "smuggle.py").is_file() and (REPO / "smugglex" / "tool.lock").is_file()
+    assert check() == []
+
+
+# The Web Cache Vulnerability Scanner is current, exploit class, with Knight's wrapper folder, one
+# scan profile on one port that carries data_change, and staging_only unchanged. Failed before the fix: the entry was
+# proposed, with no wrapper and no profiles.
+def test_the_cache_scanner_entry_is_current_exploit_class_with_a_wrapper_a_profile_and_staging_only(check):
+    entry = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]["web-cache-vulnerability-scanner"]
+    assert entry["status"] == "current"
+    assert (entry["lanes"], entry["class"], entry["origin"], entry["wrapper"]) == (["web"], "exploit", "third_party", "wcvs/")
+    assert entry["upstream"] == "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"
+    assert entry["profiles"] == {"scan": "exploit"}
+    assert entry["single_port"] == ["scan"]
+    assert entry["profile_never_auto"] == {"scan": ["data_change"]}
+    assert entry["staging_only"] == {"reason": "a poisoned cache serves the poisoned response to real users"}
+    assert "grandfathered" not in entry and "never_auto" not in entry
+    assert (REPO / "profiles" / "web" / "web-cache-vulnerability-scanner.scan.yaml").is_file()
+    assert (REPO / "wcvs" / "cache.py").is_file() and (REPO / "wcvs" / "tool.lock").is_file()
     assert check() == []
 
 
@@ -1683,15 +1728,25 @@ def test_a_web_exploit_profile_that_lists_data_change_or_credential_use_passes(c
     assert check(_second_web_exploit_profile(tool_effects=[effect])) == []
 
 
+def _bare_ffuf(**keys):
+    """An edit that takes ffuf's profiles map away, so it is a proposed web exploit tool with no profiles and no profile
+    file, then sets `keys` on it."""
+    def edit(tools):
+        tools["ffuf"].pop("profiles")
+        tools["ffuf"].update(keys)
+    return edit
+
+
 def test_a_web_exploit_tool_with_no_profiles_is_refused_once_it_can_run(check):
     # The gate classes a tool with no profiles map by the tool's own class (policy/gate.rego catalog_class), so a
     # proposed web exploit tool set to current is held to the same rule; the profile file it lacks is refused apart.
-    errors = check(lambda t: t["smugglex"].update(status="current"))
-    refused = [e for e in errors if e.startswith("catalog: smugglex is exploit class in lane web")]
+    # No web exploit tool is proposed with no profiles map, so ffuf stands in with its map
+    # taken away; it has no profile file.
+    errors = check(_bare_ffuf(status="current"))
+    refused = [e for e in errors if e.startswith("catalog: ffuf is exploit class in lane web")]
     assert len(refused) == 1
-    assert refused == [check.mod._web_exploit_unsigned("smugglex", "")]
-    assert check(lambda t: t["smugglex"].update(status="current", never_auto=["data_change"])) == [
-        check.mod._no_profile("smugglex", "web")]
+    assert refused == [check.mod._web_exploit_unsigned("ffuf", "")]
+    assert check(_bare_ffuf(status="current", never_auto=["data_change"])) == [check.mod._no_profile("ffuf", "web")]
 
 
 def test_a_web_exploit_profile_named_with_a_reason_passes(check, monkeypatch):

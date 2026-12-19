@@ -33,10 +33,13 @@ from test_supply_lock import copy_repo
 SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
+         ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
+         ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
+         ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
 SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
@@ -124,11 +127,10 @@ def quiet(text: str) -> None:
 def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_install):
     shown = supply.screen()
     text = shown.text
-    # One block per tool, in catalog order, and none for OPA, the gate's judge, or for Playwright, which has no
-    # build folder yet.
+    # One block per tool, in catalog order, Playwright's from browser/ among them, and none for OPA, the gate's judge.
     starts = [text.index(f"\n{tool} ") for tool, *_ in SHOWN]
     assert starts == sorted(starts)
-    assert not [b for b in text.split("\n\n") if b.split(" ", 1)[0].lower() in ("opa", "playwright")]
+    assert not [b for b in text.split("\n\n") if b.split(" ", 1)[0].lower() == "opa"]
     for tool, folder, license, source in SHOWN:
         entry = supply.read_lock(folder)
         found = block(text, tool)
@@ -162,15 +164,24 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     assert "Artifact module: github.com/projectdiscovery/naabu/v2 v2.7.0, h1:" in naabu
     # The rows that pin no identity say so plainly, and install as the tools exempt by name (D-A, with
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"):
+    # smugglex joined them, so no block on the screen says the install refuses its tool. The Web Cache Vulnerability
+    # Scanner is none of them; its block is naabu's kind, below.
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright"):
         found = block(text, tool)
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
         assert f"Exempt by name: no signer identity, pinned hash only. {tool} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
+    assert "Not installed yet" not in text
     assert "Artifact image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:" in block(text, "zap")
     assert "189762 bytes" in block(text, "scrapling")
-    assert "Also not installed by this command: playwright, which has no build folder yet" in text
+    # Playwright's lock names both Linux wheels, and every tool with a trust row now
+    # has a build folder with a lock, so the screen names none as not installed.
+    playwright = block(text, "playwright")
+    for arch in ("manylinux1_x86_64", "manylinux_2_17_aarch64.manylinux2014_aarch64"):
+        assert f"Artifact playwright-1.64.0-py3-none-{arch}.whl: https://files.pythonhosted.org/packages/" in playwright
+    assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock (each wheel's SHA-256)" in playwright
+    assert "Also not installed by this command" not in text and "no build folder yet" not in text
     # The lock hash is the SHA-256 of the canonical map of every lock entry shown, and the screen hash covers every
     # line above its own.
     entries = {tool: supply.read_lock(folder) for tool, folder, *_ in SHOWN}
@@ -192,10 +203,14 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     lines = (supply.folder() / "trust.yaml").read_text(encoding="utf-8").splitlines()
     pypi = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
     p3 = "installs without one, since nobody has yet confirmed what its upstream signs"
-    # invoke-atomic's upstreams are not on PyPI, so it has words of its own.
+    # invoke-atomic's upstreams are not on PyPI, so it has words of its own, and
+    # smugglex, whose one upstream signs no release either, takes the same words.
     unsigned = "installs by pinned hash only: its upstreams publish no signature Knight can check"
+    unverified = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
+                  "that attestation")
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
-                                                                       "invoke-atomic"}
+                                                                       "invoke-atomic", "playwright", "smugglex"}
+    assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE == unsigned
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
         at = lines.index(f"  - tool: {tool}")
@@ -204,19 +219,20 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
             start -= 1
         comment = " ".join(line.removeprefix("  #").strip() for line in lines[start:at])
         unattested = "PyPI publishes no attestation for" in comment
+        no_verifier = "no publisher identity is checked for" in comment and "Knight has no Sigstore verifier" in comment
         assert unattested == (tool in ("garak", "mcp-scan", "pyrit")), tool
-        assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not unattested)
-        no_signature = "no upstream of invoke-atomic publishes a signature Knight can check" in comment
-        assert no_signature == (tool == "invoke-atomic"), tool
-        words = pypi if unattested else unsigned if no_signature else p3
+        assert no_verifier == (tool == "playwright"), tool
+        assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not (unattested or no_verifier))
+        no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
+                        or f"{tool} publishes no signature Knight can check" in comment)
+        assert no_signature == (tool in ("invoke-atomic", "smugglex")), tool
+        words = pypi if unattested else unverified if no_verifier else unsigned if no_signature else p3
         assert supply.EXEMPT_WORDS[tool] == words
         found = block(text, tool)
         assert f"Exempt by name: no signer identity, pinned hash only. {tool} {words}; the install checks this lock " \
                "against the pins its build folder builds from" in found
-        for other in {pypi, p3, unsigned} - {words}:
+        for other in {pypi, p3, unsigned, unverified} - {words}:
             assert other not in found
-    # Playwright is on no list: it has no build folder, and the screen names it only as not installed.
-    assert "playwright" not in supply.NO_IDENTITY_EXEMPT and "playwright" not in supply.EXEMPT_WORDS
 
 
 def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_install):
@@ -228,6 +244,37 @@ def test_invoke_atomic_shows_its_own_words_and_never_the_pypi_sentence(no_instal
     assert "PyPI" not in found and "nobody has yet confirmed" not in found
     assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
     assert supply.EXEMPT_WORDS["invoke-atomic"] != supply.EXEMPT_WORDS["garak"]
+
+
+def test_smugglex_installs_exempt_by_name_on_its_pinned_hashes_alone(no_install):
+    # smugglex publishes a .sha256 file beside each release tarball and no signature, so it joins the tools
+    # exempt by name with invoke-atomic's words. Its block says so and no longer says the install refuses it.
+    assert "smugglex" in supply.NO_IDENTITY_EXEMPT
+    assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
+    [row] = [row for row in supply.trust_rows() if row.tool == "smugglex"]
+    assert supply.exempt(row) and supply.unfetchable(row) is None
+    found = block(supply.screen().text, "smugglex")
+    assert "smugglex installs by pinned hash only: its upstreams publish no signature Knight can check; the install " \
+           "checks this lock against the pins its build folder builds from" in found
+    assert "Not installed yet" not in found and "PyPI" not in found and "nobody has yet confirmed" not in found
+
+
+def test_the_cache_scanner_installs_as_naabu_does_its_module_checked_against_go_sum(no_install):
+    # The Web Cache Vulnerability Scanner is built from source as naabu is, so it is
+    # off the exempt list, and its block says what naabu's says: the pinned Go builder checks its module against go.sum,
+    # and the database key waits for a later release. It installs; no block says it is exempt or refused.
+    tool = "web-cache-vulnerability-scanner"
+    assert tool not in supply.NO_IDENTITY_EXEMPT and tool not in supply.EXEMPT_WORDS
+    [row] = [row for row in supply.trust_rows() if row.tool == tool]
+    assert not supply.exempt(row) and supply.unfetchable(row) is None
+    found = block(supply.screen().text, tool)
+    assert "Upstream signs: nothing on the release itself; the pinned Go builder checks the module against go.sum, " \
+           "which the lock's module line matches" in found
+    assert f"Knight pins the Go checksum database's key {row.identity} for a later release and does not " \
+           "use it yet" in found
+    assert "Artifact module: github.com/Hackmanit/Web-Cache-Vulnerability-Scanner v0.0.0-20250824140513-dcbff2215b7a, " \
+           "h1:" in found
+    assert "Exempt by name" not in found and "Not installed yet" not in found
 
 
 def test_the_screen_refuses_a_lock_that_breaks_its_pins(repo, no_install):

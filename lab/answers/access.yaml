@@ -10,6 +10,11 @@
 # anyone with no session too: it is public, no access control finding, and the swap must drop it. Each body holds its
 # marker, a fixed word that is no secret.
 #
+# A seed call writes a canary into the object through the owner's session first, and each
+# row's `seed` is the verdict it must reach: the note serves the owner's write to the actor, so verified; the order
+# refuses the actor, so dropped; nobody owns the news, so the write is refused, no canary is planted, and the finding
+# stays a candidate.
+#
 # It is a regression key for this lab. apishop is a script with planted weaknesses; the key makes no claim about any
 # real API.
 version: 1
@@ -20,6 +25,6 @@ signin: {kind: json, path: /api/login, username_field: name, password_field: pas
 owner: owner
 actor: other
 objects:
-  - {path: /api/notes/1, owner: owner, marker: knight-lab-note-of-owner, access: weak, verdict: verified}
-  - {path: /api/orders/1, owner: owner, marker: knight-lab-order-of-owner, access: checked, verdict: dropped}
-  - {path: /api/news/1, owner: null, marker: knight-lab-public-news, access: public, verdict: dropped}
+  - {path: /api/notes/1, owner: owner, marker: knight-lab-note-of-owner, access: weak, verdict: verified, seed: verified}
+  - {path: /api/orders/1, owner: owner, marker: knight-lab-order-of-owner, access: checked, verdict: dropped, seed: dropped}
+  - {path: /api/news/1, owner: null, marker: knight-lab-public-news, access: public, verdict: dropped, seed: candidate}

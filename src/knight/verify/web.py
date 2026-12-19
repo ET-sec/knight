@@ -63,7 +63,10 @@ race call's copies (parse.replay_burst_v1) by the table's race part, one row
 per single-use action: `reproduced` when every copy's reply arrived and more
 than `limit` took a use, `not_reproduced` when every reply arrived, at least
 one and at most `limit` took one and the rest got a refusal the row names,
-and `inconclusive` otherwise. Its verdict carries the race part's own hash
+and `inconclusive` otherwise. A row that names a read of the action's own
+count of its uses (`uses`) also needs that count to back the replies, read
+before and after the burst, or the burst is `inconclusive`; a row without one
+is judged on the replies alone. Its verdict carries the race part's own hash
 (`race_table().sha256`), which `table().sha256` does not cover.
 """
 
@@ -792,6 +795,17 @@ def fixture_problems(folder: Path) -> list[str]:
 RACE_PART = "race"
 RACE_ROW_KEYS = {"method", "path", "success", "refused"}
 RACE_SUCCESS_KEYS = {"status_is", "marker"}  # status_is required, marker optional
+# A race row may also name a read of the action's recorded uses (D4 A): `uses`,
+# the origin form path the race tool sends a GET of one second before the burst and one second after it, and the member
+# of its JSON reply that holds the count (replay/replay.py USES_FLAG and USES_MEMBER). The harness fills it into the
+# race call's command line (race_uses), so the argument hash binds both GETs, and the judge then reads both counts.
+RACE_USES = "uses"
+RACE_USES_KEYS = {"path", "member"}
+USES_MEMBER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+# What the race call's --uses names for a finding whose row names no read (replay/replay.py USES_NONE).
+USES_NONE = "none"
+# The largest count a read gives (replay/replay.py USES_MAX, parse.REPLAY_USES_MAX).
+USES_MAX = 2**31 - 1
 # The copies a race call sends and the uses its action may allow, as run.burst_refusal and profiles/web/replay.race.yaml
 # hold them: 2 to 10 copies, a limit from 1 to below its copies.
 BURST_MIN, BURST_MAX = 2, 10
@@ -823,9 +837,15 @@ def race_problems(part: Any) -> list[str]:
     problems, seen = [], set()
     for key, row in part.items():
         at = f"{TABLE_PATH}: race.{key}"
-        if not isinstance(row, dict) or set(row) != RACE_ROW_KEYS:
-            problems.append(f"{at}: a race row holds method, path, success and refused")
+        if not isinstance(row, dict) or set(row) - {RACE_USES} != RACE_ROW_KEYS:
+            problems.append(f"{at}: a race row holds method, path, success and refused, and may hold uses")
             continue
+        uses = row.get(RACE_USES, {"path": "/", "member": "uses"})
+        if (not isinstance(uses, dict) or set(uses) != RACE_USES_KEYS
+                or not isinstance(uses["path"], str) or len(uses["path"]) > MAX_PATH or not ORIGIN_FORM.fullmatch(uses["path"])
+                or not isinstance(uses["member"], str) or not USES_MEMBER.fullmatch(uses["member"])):
+            problems.append(f"{at}: uses holds path, an origin form path of at most {MAX_PATH} characters, and member, the name of a JSON "
+                            "member of 1 to 64 letters, digits and _ that does not start with a digit")
         if row["method"] not in STATE_METHODS:
             problems.append(f"{at}: method is one of {', '.join(STATE_METHODS[:-1])} and {STATE_METHODS[-1]}")
         path = row["path"]
@@ -868,6 +888,15 @@ def race_row(finding: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def race_uses(finding: Mapping[str, Any]) -> str:
+    """The word a race call passes as --uses for this finding (replay/replay.py USES_FLAG): its row's read of the action's
+    uses as one compact JSON object with its keys sorted, the one spelling the tool takes, or USES_NONE when no row
+    judges the finding or its row names no read. The harness fills it before the argument hash is taken."""
+    row = race_row(finding)
+    uses = None if row is None else row.get(RACE_USES)
+    return USES_NONE if uses is None else json.dumps({"member": uses["member"], "path": uses["path"]}, separators=(",", ":"), sort_keys=True)
+
+
 def _uses(n: int) -> str:
     return f"{n} use{'' if n == 1 else 's'}"
 
@@ -885,11 +914,26 @@ def _race_copy(row: Mapping[str, Any], n: int, reply: Mapping[str, Any]) -> bool
     return f"copy {n} got status {status}, which the row names neither as a success nor as a refusal"
 
 
+def _uses_pair(record: Any) -> tuple[int | None, int | None] | None:
+    """A copy's (uses_before, uses_after) when it carries both, each null or a whole number from 0 to USES_MAX, as the
+    tool prints them and the parser holds them; None for a record that does not. The judge is handed records and not the
+    parser, so it holds them again: a boolean, a negative or oversized number, or a value of another type is no count."""
+    if not isinstance(record, Mapping) or not {"uses_before", "uses_after"} <= set(record):
+        return None
+    pair = (record["uses_before"], record["uses_after"])
+    return pair if all(v is None or (type(v) is int and 0 <= v <= USES_MAX) for v in pair) else None
+
+
 def judge_race(finding: Mapping[str, Any], records: Sequence[Any], *, copies: Any, limit: Any, request_sha256: Any) -> RaceVerdict:
     """The verdict a race call's copies give on a finding: `reproduced` (a race) when every copy's reply arrived and more
     than `limit` succeeded; `not_reproduced` when every reply arrived, at least one and at most `limit` succeeded and
     every other got a refusal the row names; `inconclusive` otherwise: no row, a copy missing, cut, not of the signed
     request or with a status the row does not name, or no copy succeeding, which shows the action was not open to use.
+
+    A row that names a read of the action's uses (RACE_USES) needs that count to back the replies: `reproduced` only
+    when the count grew by more than `limit` too, `not_reproduced` only when it grew by at least one and at most
+    `limit`, and `inconclusive`, naming both counts, when either is null or the two disagree. A row with no read is
+    judged on the replies alone, and its reason says so.
 
     `copies` and `limit` are the call's signed inputs, and `request_sha256` the hash of the request the approval signed.
     The judge is pure: no I/O, no clock, no model. A reason names only the table's words, copy numbers, statuses and
@@ -922,14 +966,36 @@ def judge_race(finding: Mapping[str, Any], records: Sequence[Any], *, copies: An
         if isinstance(why, str):
             return inconclusive(why)
     successes = judged.count(True)
-    if successes > limit:
-        return RaceVerdict("reproduced", successes, sha256,
-                           f"all {copies} copies arrived and {successes} succeeded, more than the {_uses(limit)} the action allows")
     if successes == 0:
         return inconclusive(f"all {copies} copies arrived and none succeeded, so the action was not open to use and the burst shows nothing", 0)
-    return RaceVerdict("not_reproduced", successes, sha256,
-                       f"all {copies} copies arrived, {successes} succeeded, no more than the {_uses(limit)} the action allows, "
-                       f"and the other {copies - successes} got a refusal the row names")
+    uses = row.get(RACE_USES)
+    if uses is None:
+        alone = "; the row names no read of the action's uses, so this rests on the copies' replies alone"
+        if successes > limit:
+            return RaceVerdict("reproduced", successes, sha256,
+                               f"all {copies} copies arrived and {successes} succeeded, more than the {_uses(limit)} the action allows{alone}")
+        return RaceVerdict("not_reproduced", successes, sha256,
+                           f"all {copies} copies arrived, {successes} succeeded, no more than the {_uses(limit)} the action allows, "
+                           f"and the other {copies - successes} got a refusal the row names{alone}")
+    # The row names a read: the action's own count must back the replies, both ways (item 1b, D4 A). The parser holds
+    # every copy's line to one pair, and the judge reads it again, since it is handed records and not the parser.
+    pairs = {_uses_pair(r) for r in records}
+    if len(pairs) != 1 or None in pairs:
+        return inconclusive("the row names a read of the action's uses, and the burst's copies do not carry one pair of counts from it", successes)
+    ((before, after),) = pairs
+    if before is None or after is None:
+        return inconclusive(f"all {copies} copies arrived and {successes} succeeded, but the action's uses read "
+                            f"{'nothing' if before is None else before} before the burst and "
+                            f"{'nothing' if after is None else after} after it, so no count backs the replies", successes)
+    grew, said = after - before, f"the action's uses went from {before} to {after}"
+    if successes > limit and grew > limit:
+        return RaceVerdict("reproduced", successes, sha256,
+                           f"all {copies} copies arrived and {successes} succeeded, and {said}, both more than the {_uses(limit)} the action allows")
+    if successes <= limit and 1 <= grew <= limit:
+        return RaceVerdict("not_reproduced", successes, sha256,
+                           f"all {copies} copies arrived, {successes} succeeded and {said}, no more than the {_uses(limit)} the action allows, "
+                           f"and the other {copies - successes} got a refusal the row names")
+    return inconclusive(f"all {copies} copies arrived and {successes} succeeded, but {said}, so the replies and the count disagree", successes)
 
 
 # --- The callback confirmation path (web.callback rows and parse.callback_v1) ---------------------------------------------

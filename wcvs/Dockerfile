@@ -1,0 +1,48 @@
+# The Web Cache Vulnerability Scanner for the web lane, built by Knight: Hackmanit's WCVS at the commit it tagged 2.0.0,
+# and Knight's wrapper cache.py, which proves the cache keys the knightcb buster, runs WCVS through its own proxy and
+# prints WCVS's finished report with the proxy's counts put first. Upstream: https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
+# (Apache-2.0).
+#
+# Built from source, as naabu/ builds naabu. The 2.0.0 release binaries
+# carry golang.org/x/net v0.43.0 and golang.org/x/text v0.28.0, the release's own pins, each with a fixable High
+# advisory. go.mod names WCVS as a tool at the commit tagged 2.0.0, which the Go module proxy names
+# v0.0.0-20250824140513-dcbff2215b7a since the tag has no v, and raises those two modules past the release's pins;
+# go.sum pins every module by hash, and the download checks each against go.sum, as naabu's does
+# (config/supply/trust.yaml, kind gosumdb; the Go checksum database key it pins waits for a later release). The
+# download is the one step that reaches the network; every later step runs with --network=none, and the build runs
+# with GOPROXY=off, -mod=readonly and GOTOOLCHAIN=local, so it uses nothing go.sum does not list and fetches no other
+# toolchain. Bump WCVS with
+# `go get -tool github.com/Hackmanit/Web-Cache-Vulnerability-Scanner@<tag>` then `go mod tidy`, inside the builder image
+# below, and read the step that checks the release's pins.
+#
+# Both bases are pinned by the digest of their multi-platform index, so this builds on arm64 and amd64. The Go builder
+# is naabu's, by the same digest.
+FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+# The committed go.sum, kept aside so the step after the download can hold the image's go.sum to it.
+COPY go.sum /knight/go.sum
+ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org
+# The one step that reaches the network: every module go.mod names, each checked against go.sum, from the Go module
+# proxy alone, so nothing falls back to a fetch from a module's own host. The step after it holds go.sum unchanged and
+# checks every downloaded module against it, so the build reads exactly the committed sums (supply.pin_problems holds a
+# gosumdb folder to this shape: supply._go_runs).
+RUN go mod download
+RUN --network=none cmp go.sum /knight/go.sum && go mod verify
+# The release's own go.mod still requires each raised module at the pin go.mod raises, or the build stops: a WCVS bump
+# whose release raised them itself is read again, and the raise is dropped or moved past the new pin
+# (tests/test_wcvs.py test_the_build_stops_once_the_release_pins_the_raised_versions_itself).
+RUN --network=none up="$(go list -m -f '{{.Dir}}' github.com/Hackmanit/Web-Cache-Vulnerability-Scanner)/go.mod" && test "$(grep -cE '^[[:space:]]+golang\.org/x/net v0\.43\.0( |$)' "$up")" -eq 1 && test "$(grep -cE '^[[:space:]]+golang\.org/x/text v0\.28\.0( |$)' "$up")" -eq 1
+RUN --network=none GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/wcvs github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
+
+# The image Knight runs: the same base, standard library only, so nothing is installed. pip, ensurepip and every shell
+# are removed, and the build fails if pip or ensurepip is left. The cleanup runs after the binary is copied in, so it
+# is the last step that changes the base (scripts/check_repo.py check_python_cleanup).
+FROM python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+COPY --from=build /out/wcvs /opt/knight/bin/wcvs
+RUN --network=none std="$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')" && pure="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && python -m compileall -q "$std" && rm -rf /usr/local/bin/pip* "$pure/pip" "$pure"/pip-*.dist-info "$std/ensurepip" && python -c "import importlib.util, os, sys; left = [m for m in ('pip', 'ensurepip') if importlib.util.find_spec(m)] + sorted(os.path.join(d, f) for d, ds, fs in os.walk('/') if d.split('/')[1] not in ('dev', 'proc', 'sys') for f in fs + ds if (f.startswith('pip-') and f.endswith(('.whl', '.dist-info'))) or (d == '/usr/local/bin' and f.startswith('pip'))); sys.exit('pip remains in the image: ' + ', '.join(left) if left else 0)" && rm -f /usr/bin/sh /usr/bin/bash /usr/bin/dash /usr/bin/rbash /bin/sh /bin/bash /bin/dash
+# A fixed mode whatever the builder's umask: read and run, never written, by any user.
+COPY --chmod=0555 cache.py /opt/knight/cache.py
+USER 65534:65534
+ENTRYPOINT ["/opt/knight/cache.py"]

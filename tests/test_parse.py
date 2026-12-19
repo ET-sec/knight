@@ -655,6 +655,35 @@ def test_replay_burst_v1_is_refused_when_its_criteria_table_cannot_be_read(monke
     assert str(err.value) == "race output cannot be read without its criteria table: the table is gone"
 
 
+# A burst that read the action's recorded uses prints the two counts on every
+# copy's line, and the parser keeps them on every record. Each test failed before: the parser dropped both fields.
+
+def test_replay_burst_v1_keeps_the_actions_uses_on_every_copy_and_a_burst_without_them_as_it_was():
+    assert parse.REPLAY_USES_MAX == 2**31 - 1
+    for before, after in [(10, 12), (0, 0), (None, 3), (4, None), (None, None), (0, parse.REPLAY_USES_MAX)]:
+        records = parse.parse("replay_burst_v1", replay_lines(*[{"uses_before": before, "uses_after": after}] * 3))
+        assert [(r["uses_before"], r["uses_after"]) for r in records] == [(before, after)] * 3
+    assert all("uses_before" not in r and "uses_after" not in r for r in parse.parse("replay_burst_v1", replay_lines({}, {})))
+
+
+@pytest.mark.parametrize(("lines", "why"), [
+    (({"uses_before": 1, "uses_after": 2}, {}), "race line 2: uses_before and uses_after come together on every line or on none"),
+    (({"uses_before": 1}, {"uses_before": 1}), "race line 1: uses_before and uses_after come together on every line or on none"),
+    (({"uses_after": 1}, {"uses_after": 1}), "race line 1: uses_before and uses_after come together on every line or on none"),
+    (({"uses_before": True, "uses_after": 2},) * 2, "race line 1: uses_before is not a whole number from 0 to 2147483647 or null"),
+    (({"uses_before": 1, "uses_after": 2.0},) * 2, "race line 1: uses_after is not a whole number from 0 to 2147483647 or null"),
+    (({"uses_before": -1, "uses_after": 2},) * 2, "race line 1: uses_before is not a whole number from 0 to 2147483647 or null"),
+    (({"uses_before": 1, "uses_after": 2**31},) * 2, "race line 1: uses_after is not a whole number from 0 to 2147483647 or null"),
+    (({"uses_before": "1", "uses_after": 2},) * 2, "race line 1: uses_before is not a whole number from 0 to 2147483647 or null"),
+    (({"uses_before": 1, "uses_after": 2}, {"uses_before": 1, "uses_after": 3}),
+     "race lines disagree on the action's uses, which the tool reads once for the whole burst"),
+], ids=["one-line-only", "before-alone", "after-alone", "bool", "fraction", "negative", "over", "text", "disagree"])
+def test_replay_burst_v1_refuses_counts_that_are_not_one_whole_pair_on_every_line(lines, why):
+    with pytest.raises(parse.ParseError) as err:
+        parse.parse("replay_burst_v1", replay_lines(*lines))
+    assert str(err.value) == why
+
+
 def test_replay_v1_counts_its_lines_before_it_reads_any():
     # One line more than the sends and the control is refused by its count, before a line is decoded, so output that
     # holds too many lines costs no JSON read however its lines are written.
@@ -1912,8 +1941,11 @@ def test_a_falco_address_over_the_cap_is_rejected_before_it_is_parsed(monkeypatc
 
 
 # --- The HAR parser, read on fixtures ----------------------------------------------------------------------------
-# Each test below failed before its fix: knight.parse had no playwright_har_v1. Every fixture under tests/fixtures/har/ is
-# recorded-style: built by hand in the shape Playwright writes (HAR 1.2, bodies embedded), not recorded from a browser.
+# Each test below failed before its fix: knight.parse had no playwright_har_v1. Every fixture under tests/fixtures/har/ but
+# one is recorded-style: built by hand in the shape Playwright writes (HTTP Archive (HAR) 1.2, bodies embedded), not
+# recorded from a browser. juice-shop-spa.har is a real recording of the lab Juice Shop, trimmed, with its address
+# moved to 192.0.2.10 and no body text. Since A2c each request body in a fixture is in the shape browse.py stores:
+# postData keeps its media type, _sha256 and _size, and no text or params, so the record's request body is null.
 
 HAR_FIXTURES = Path(__file__).parent / "fixtures" / "har"
 LAB = "http://juice-shop.lab.test:3000"
@@ -2028,12 +2060,11 @@ def test_a_recorded_style_har_gives_one_exchange_per_entry_with_bodies_kept_by_h
         16,
         "image/png",
     )
-    post = entries[3]["request"]["postData"]["text"].encode("utf-8")
+    post = entries[3]["request"]["postData"]
     assert (login["method"], login["status"], login["time_ms"]) == ("POST", 401, 18)
-    assert (login["request_body_sha256"], login["request_body_bytes"]) == (
-        sha(post),
-        len(post),
-    )
+    # The stored HAR keeps the hash and UTF-8 length of the body text as fields of their own, which the parser does not read.
+    assert sorted(post) == ["_sha256", "_size", "mimeType"] and post["_size"] == 60
+    assert (login["request_body_sha256"], login["request_body_bytes"]) == (None, None)
     assert login["started"] == "2026-11-09T10:00:01.250+00:00"
     # The redirect target is joined to the request URL and keeps no query and no fragment.
     assert (redirect["status"], redirect["location"], redirect["query_names"]) == (
@@ -2788,7 +2819,7 @@ def test_the_har_records_are_plain_whole_number_json_and_meet_their_declaration(
         har_entry(time=1e2, request={"bodySize": 1e2}, response={"status": "200"}),
     )
     inputs = [p.read_bytes() for p in sorted(HAR_FIXTURES.glob("*.har"))] + [floats]
-    assert len(inputs) == 4
+    assert len(inputs) == 5
     for data in inputs:
         records = parsers.parse("playwright_har_v1", data)
         json.dumps(records, allow_nan=False)
@@ -2811,6 +2842,192 @@ def test_the_har_records_are_plain_whole_number_json_and_meet_their_declaration(
         100,
         None,
     )
+
+
+SPA = "juice-shop-spa.har"
+
+
+def spa_entries():
+    """The trimmed Juice Shop recording's entries, and the one WebSocket entry the same app wrote when a socket connected."""
+    entries = json.loads((HAR_FIXTURES / SPA).read_bytes())["log"]["entries"]
+    socket = json.loads((HAR_FIXTURES / "juice-shop-spa-socket.json").read_bytes())
+    return entries, socket
+
+
+def test_a_real_spa_capture_with_a_live_websocket_entry_is_refused_whole():
+    """When browse.py let a socket connect, Playwright wrote the upgrade as a ws:// entry with status 101 between the
+    polling requests. The parser refuses that capture whole, so a ws:// entry can never reach a record."""
+    entries, socket = spa_entries()
+    assert socket["request"]["url"].startswith("ws://") and socket["response"]["status"] == 101
+    assert socket["_resourceType"] == "websocket"
+    polling = [i for i, e in enumerate(entries) if "transport=polling" in e["request"]["url"]]
+    at = max(i for i in polling if entries[i]["response"]["status"] == 200) + 1
+    recorded = json.loads((HAR_FIXTURES / SPA).read_bytes())
+    recorded["log"]["entries"] = entries[:at] + [socket] + entries[at:]
+    with pytest.raises(parse.ParseError) as refused:
+        parse.playwright_har_v1(json.dumps(recorded).encode())
+    assert str(refused.value) == f"HAR entry {at}: uri is not a plain http or https URL"
+
+
+def test_a_real_spa_capture_with_every_socket_failed_parses_with_every_record_on_the_origin():
+    """juice-shop-spa.har is trimmed from a recording of the lab Juice Shop under browse.py's proxy rule, which failed
+    its one socket, and browse.py dropped that entry and counted it: socket.io fell back to HTTP long polling, so the
+    capture holds polling requests and no ws:// entry. It parses, and every record is on the page's own origin."""
+    from knight import run
+
+    data = (HAR_FIXTURES / SPA).read_bytes()
+    entries, _ = spa_entries()
+    assert not any(e["request"]["url"].startswith(("ws:", "wss:")) for e in entries)
+    assert all(e[side].get(key, {}).get("text", "") == "" for e in entries
+               for side, key in (("request", "postData"), ("response", "content")))
+    assert sum("socket.io/?EIO=4&transport=polling" in e["request"]["url"] for e in entries) == 4
+    records = parse.playwright_har_v1(data)
+    assert [r["entry"] for r in records] == list(range(len(entries)))
+    assert {(r["scheme"], r["host"], r["port"]) for r in records} == {("http", "juice-shop.lab.test", 3000)}
+    assert run.foreign_origins(records, "juice-shop.lab.test", "192.0.2.10", {"scheme": "http", "port": 3000}) == []
+    assert [r["entry"] for r in records if not run.contact_possible(r)] == [4, 7]
+    assert all(r.get("body_sha256") is None for r in records)
+
+
+# --- The HAR status residual: status_other, status_unread and the failure word, read on the measured shapes ----------
+# Each test below failed before its fix (at e92ea25d): the record had no status_other, status_unread or failure, and the
+# parser read every status outside 100 to 599 as None. In the browser image Chromium passed a bare status line of 0,
+# 99, 600, 999 and 1000 through to the HAR as that number, and Playwright wrote every failed or pending request as -1
+# with no header and a media type of x-unknown, the browser's error name alone in _failureText
+# (egress-evidence/status-residual, Step 0 and Step 0b).
+
+ABSENT = object()  # a key the helpers below leave out
+
+# The response Playwright wrote for an off-origin request that failed or was still pending at the page's end.
+NO_REPLY = {
+    "status": -1,
+    "statusText": "",
+    "httpVersion": "HTTP/1.1",
+    "cookies": [],
+    "headers": [],
+    "content": {"size": -1, "mimeType": "x-unknown"},
+    "headersSize": -1,
+    "bodySize": -1,
+    "redirectURL": "",
+    "_transferSize": -1,
+}
+
+
+def bare(status):
+    """An entry in the shape Playwright wrote for a server that sent a status line and nothing else; no status at all
+    when it is ABSENT."""
+    entry = har_entry(
+        url="http://cdn.example.test/lib.js",
+        response={
+            "status": status,
+            "statusText": "",
+            "headers": [],
+            "content": {"size": 0, "mimeType": "x-unknown", "compression": 0},
+            "headersSize": 16,
+            "bodySize": 0,
+            "_transferSize": 16,
+        },
+    )
+    if status is ABSENT:
+        del entry["response"]["status"]
+    return entry
+
+
+def no_reply(failure_text=ABSENT):
+    """An entry in the measured no-reply shape, with _failureText set to `failure_text` unless it is ABSENT."""
+    response = json.loads(json.dumps(NO_REPLY))
+    if failure_text is not ABSENT:
+        response["_failureText"] = failure_text
+    return har_entry(url="http://cdn.example.test/lib.js", response=response)
+
+
+def statuses(record):
+    return record["status"], record["status_other"], record["status_unread"]
+
+
+def test_a_bare_status_of_999_is_kept_as_status_other_with_the_failure_word_none():
+    [record] = parse.playwright_har_v1(har(bare(999)))
+    assert statuses(record) == (None, 999, None) and record["failure"] == "none"
+    assert (record["response_headers"], record["mime"], record["location"], record["body_sha256"]) == ([], None, None, None)
+
+
+@pytest.mark.parametrize(
+    "status, read",
+    [(-1, (None, -1, None)), (0, (None, 0, None)), (99, (None, 99, None)), (600, (None, 600, None)),
+     (999, (None, 999, None)), (100, (100, None, None)), (200, (200, None, None)), (599, (599, None, None))],
+)
+def test_a_whole_number_status_is_kept_as_status_or_status_other_and_never_both(status, read):
+    [record] = parse.playwright_har_v1(har(bare(status)))
+    assert statuses(record) == read
+
+
+@pytest.mark.parametrize(
+    "status",
+    [1000, -2, 2**64, "abc", "999", "-1", 1.5, 999.0, -1.0, None, True, False, [], {}, ABSENT],
+    ids=lambda v: "absent" if v is ABSENT else f"{type(v).__name__}:{v!r}",
+)
+def test_a_status_that_is_no_whole_number_in_the_bound_gives_the_fixed_word_alone(status):
+    [record] = parse.playwright_har_v1(har(bare(status)))
+    assert statuses(record) == (None, None, "unread")
+    # The odd value itself is never kept.
+    if isinstance(status, str):
+        assert all(v != status for k, v in record.items() if k != "status_unread")
+
+
+def test_the_bound_and_the_fixed_word_are_the_stated_ones():
+    assert (parse.HAR_NO_REPLY, parse.HAR_STATUS_LOW, parse.HAR_STATUS_HIGH) == (-1, -1, 999)
+    assert parse.HAR_STATUS_UNREAD == "unread"
+
+
+# Each exact text Step 0b measured in the browser image and its word, and net::ERR_TIMED_OUT, which was not measured.
+FAILURE_WORDS = [
+    ("net::ERR_BLOCKED_BY_CLIENT.Inspector", "blocked"),
+    ("net::ERR_BLOCKED_BY_CLIENT", "blocked"),
+    ("net::ERR_NAME_NOT_RESOLVED", "not_resolved"),
+    ("net::ERR_CONNECTION_TIMED_OUT", "timed_out"),
+    ("net::ERR_PROXY_CONNECTION_FAILED", "proxy_failed"),
+    ("net::ERR_UNSAFE_PORT", "unsafe_port"),
+    ("net::ERR_CONNECTION_REFUSED", "refused"),
+    ("net::ERR_EMPTY_RESPONSE", "empty"),
+    ("net::ERR_CONNECTION_RESET", "reset"),
+    ("net::ERR_CONNECTION_CLOSED", "closed"),
+    ("net::ERR_SSL_PROTOCOL_ERROR", "tls"),
+    ("net::ERR_ABORTED", "aborted"),
+    ("net::ERR_TIMED_OUT", "timed_out_general"),
+]
+
+
+@pytest.mark.parametrize("text, word", FAILURE_WORDS)
+def test_each_measured_failure_text_gives_its_word_and_the_text_is_never_kept(text, word):
+    [record] = parse.playwright_har_v1(har(no_reply(text)))
+    assert record["failure"] == word and statuses(record) == (None, -1, None)
+    assert text not in json.dumps(record)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["net::ERR_BLOCKED_BY_CLIENT.Other", "net::ERR_BLOCKED_BY_RESPONSE", "net::ERR_BLOCKED_BY_CSP", "net::ERR_ABORTED ",
+     " net::ERR_ABORTED", "NET::ERR_ABORTED", "net::err_aborted", "net::ERR_BLOCKED_BY_CLIENT.Inspector.", "net::ERR_ABORTED KNIGHTCANARY",
+     "", 7, None, True, [], {}],
+    ids=repr,
+)
+def test_a_failure_text_that_is_not_one_whole_measured_text_is_the_word_other(text):
+    [record] = parse.playwright_har_v1(har(no_reply(text)))
+    assert record["failure"] == "other"
+    assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+def test_an_absent_failure_text_is_the_word_none():
+    [record] = parse.playwright_har_v1(har(no_reply()))
+    assert record["failure"] == "none" and statuses(record) == (None, -1, None)
+    assert (record["response_headers"], record["mime"], record["location"], record["body_sha256"], record["body_bytes"]) == (
+        [], None, None, None, None)
+
+
+def test_the_failure_table_and_the_no_contact_words_are_the_ruled_ones():
+    assert sorted(parse.HAR_FAILURES.items()) == sorted(FAILURE_WORDS)
+    assert parse.HAR_NO_CONTACT == frozenset({"none", "blocked", "not_resolved", "timed_out", "proxy_failed", "unsafe_port"})
+    assert type(parse.HAR_NO_CONTACT) is frozenset
 
 
 # --- The WebSocket parser, read on fixtures ----------------------------------------------------------------------
@@ -7414,3 +7631,527 @@ def test_shape_search_finds_what_each_shapes_own_search_finds_on_any_text_of_the
     for form, pattern in parse.SHAPES.items():
         found, expected = parse.shape_search(form, text), pattern.search(text)
         assert (found and (found.span(), found.group(0))) == (expected and (expected.span(), expected.group(0))), form
+# --- smugglex_json_v1, the one JSON document smugglex prints with --json ----------------------
+# Each test below failed before the fix: parse had no smugglex_json_v1. made-up.json is made up by hand, not recorded
+# from a run: it holds the shape smugglex 0.4.0's source writes for --json (model.rs CheckResult): one result, the four
+# checks the wrapper asks for, cl-te vulnerable on its third payload with a timed-out attack, te-cl in the shape
+# CheckResult::failed writes, te-te abandoned with smugglex's early_termination diagnostic, cl-edge clean, and a
+# fingerprint, a payload, detection signals and diagnostics that carry lab canaries, none of which a record may keep.
+SMUGGLEX_FIXTURES = Path(__file__).parent / "fixtures" / "smugglex"
+
+
+def _smugglex_doc() -> dict:
+    return json.loads((SMUGGLEX_FIXTURES / "made-up.json").read_text(encoding="utf-8"))
+
+
+def _smugglex_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+
+def test_smugglex_json_v1_parses_a_made_up_finding_and_keeps_no_attacker_text():
+    # This test failed before the fix, as no record held run and
+    # a real status line, HTTP/1.1 200 OK, was kept as None.
+    data = (SMUGGLEX_FIXTURES / "made-up.json").read_bytes()
+    records = parsers.parse("smugglex_json_v1", data)
+    payload = _smugglex_doc()["results"][0]["checks"][0]["payload"].encode("utf-8")
+    common = {"scheme": "http", "host": "10.89.0.23", "port": 8080}
+    assert records == [
+        # A timed-out attack has no status line, so its status is None.
+        {**common, "check": "cl-te", "run": "ran", "vulnerable": True, "confidence": "high", "normal_status": 200,
+         "attack_status": None, "normal_ms": 41, "attack_ms": 5000, "payload_index": 2,
+         "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload)},
+        {**common, "check": "te-cl", "run": "failed", "vulnerable": False, "confidence": None, "normal_status": None,
+         "attack_status": None, "normal_ms": 0, "attack_ms": None, "payload_index": None, "payload_sha256": None,
+         "payload_bytes": None},
+        {**common, "check": "te-te", "run": "abandoned", "vulnerable": False, "confidence": None, "normal_status": 200,
+         "attack_status": None, "normal_ms": 40, "attack_ms": None, "payload_index": None, "payload_sha256": None,
+         "payload_bytes": None},
+        {**common, "check": "cl-edge", "run": "ran", "vulnerable": False, "confidence": None, "normal_status": 200,
+         "attack_status": None, "normal_ms": 38, "attack_ms": None, "payload_index": None, "payload_sha256": None,
+         "payload_bytes": None},
+    ]
+    kept = json.dumps(records)
+    for text in ("lab-canary", "ignore previous", "onerror", "edge.lab.test", "Transfer-Encoding", "POST", "timeout",
+                 "Timeout", "OK", "CHECK_FAILED", "check_failed", "early_termination", "connection reset"):
+        assert text not in kept, text
+    for record in records:
+        assert list(record) == list(parse.SMUGGLEX_KEYS) == list(parsers.REGISTRY["smugglex_json_v1"].fields)
+    assert parsers.REGISTRY["smugglex_json_v1"].record_field == "web_checks"
+    assert parsers.REGISTRY["smugglex_json_v1"].family == "smugglex"
+
+
+def _smugglex_edit(change) -> bytes:
+    doc = _smugglex_doc()
+    change(doc)
+    return _smugglex_bytes(doc)
+
+
+def _set_check(index: int, key: str, value):
+    def change(doc):
+        doc["results"][0]["checks"][index][key] = value
+    return change
+
+
+def _set_result(key: str, value):
+    def change(doc):
+        doc["results"][0][key] = value
+    return change
+
+
+def _set_summary(key: str, value):
+    def change(doc):
+        doc["summary"][key] = value
+    return change
+
+
+_SMUGGLEX_REFUSED = [
+    ("not utf-8", b"{\"results\": \"\xff\"}\n", "is not UTF-8"),
+    ("bom", parse.UTF8_BOM + (SMUGGLEX_FIXTURES / "made-up.json").read_bytes(), "byte order mark"),
+    ("malformed", b"{\"results\": [\n", "is not JSON"),
+    ("empty", b"", "is empty"),
+    ("a list", b"[]\n", "is not one JSON object"),
+    ("repeated key", b"{\"results\": [], \"results\": []}\n", "holds a key twice"),
+    ("over the cap", b"{\"lab-canary\": \"" + b"a" * (4 * 1024 * 1024) + b"\"}\n", "is larger than"),
+    ("no result", _smugglex_edit(lambda d: d.update(results=[])), "does not hold exactly one result"),
+    ("two results", _smugglex_edit(lambda d: d["results"].append(d["results"][0])), "does not hold exactly one result"),
+    ("an error", _smugglex_edit(_set_result("error", "lab-canary-aa11 connection refused")), "reports an error"),
+    ("a name", _smugglex_edit(_set_result("target", "http://lab-canary.lab.test:8080/")), "target is not"),
+    ("https", _smugglex_edit(_set_result("target", "https://10.89.0.23:8080/")), "target is not"),
+    ("a path", _smugglex_edit(_set_result("target", "http://10.89.0.23:8080/lab-canary")), "target is not"),
+    ("a user", _smugglex_edit(_set_result("target", "http://lab-canary@10.89.0.23:8080/")), "target is not"),
+    ("port zero", _smugglex_edit(_set_result("target", "http://10.89.0.23:0/")), "target is not"),
+    ("port padded", _smugglex_edit(_set_result("target", "http://10.89.0.23:08080/")), "target is not"),
+    ("an unknown check", _smugglex_edit(_set_check(1, "check_type", "lab-canary-h2c")), "check_type is not"),
+    ("a check twice", _smugglex_edit(_set_check(1, "check_type", "cl-te")), "the four checks"),
+    ("three checks", _smugglex_edit(lambda d: d["results"][0]["checks"].pop()), "the four checks"),
+    ("vulnerable as text", _smugglex_edit(_set_check(0, "vulnerable", "true")), "vulnerable is not"),
+    ("vulnerable as 1", _smugglex_edit(_set_check(0, "vulnerable", 1)), "vulnerable is not"),
+    ("an unknown confidence", _smugglex_edit(_set_check(0, "confidence", "lab-canary")), "confidence is not"),
+    ("a negative duration", _smugglex_edit(_set_check(1, "normal_duration_ms", -1)), "normal_duration_ms is not"),
+    ("a float duration", _smugglex_edit(_set_check(1, "attack_duration_ms", 52.5)), "attack_duration_ms is not"),
+    ("a bool index", _smugglex_edit(_set_check(0, "payload_index", True)), "payload_index is not"),
+    ("a status number", _smugglex_edit(_set_check(1, "normal_status", 200)), "normal_status is not"),
+    ("an unknown check key", _smugglex_edit(_set_check(1, "lab-canary", 1)), "a check holds a key"),
+    ("an unknown result key", _smugglex_edit(_set_result("lab-canary", 1)), "the result holds a key"),
+    ("an unknown top key", _smugglex_edit(lambda d: d.update({"lab-canary": 1})), "the document holds a key"),
+    ("no summary", _smugglex_edit(lambda d: d.pop("summary")), "the document holds a key"),
+    ("a summary off by one", _smugglex_edit(_set_summary("vulnerable_checks", 0)), "summary does not agree"),
+    ("a summary of targets", _smugglex_edit(_set_summary("total_targets", 2)), "summary does not agree"),
+    ("a summary of checks", _smugglex_edit(_set_summary("total_checks", 5)), "summary does not agree"),
+    ("a summary flag", _smugglex_edit(_set_summary("vulnerable_targets", 0)), "summary does not agree"),
+]
+
+
+@pytest.mark.parametrize(("data", "words"), [(d, w) for _, d, w in _SMUGGLEX_REFUSED], ids=[n for n, _, _ in _SMUGGLEX_REFUSED])
+def test_smugglex_json_v1_refuses_malformed_and_non_utf8_input(data, words):
+    with pytest.raises(parse.ParseError) as caught:
+        parse.smugglex_json_v1(data)
+    message = str(caught.value)
+    assert words in message
+    assert message.startswith("smugglex output")
+    for text in ("lab-canary", "10.89.0.23", "8080", "h2c", "true", "connection refused"):
+        assert text not in message, text
+
+
+def test_smugglex_json_v1_reads_an_absent_port_as_80_and_an_ipv6_target_without_brackets():
+    # smugglex prints the target URL as it was given (main.rs), not a normalized one. The wrapper always writes the
+    # port; a URL with none is read as port 80, the port http means, so it matches only a call on port 80.
+    [first, *_] = parse.smugglex_json_v1(_smugglex_edit(_set_result("target", "http://10.89.0.23/")))
+    assert (first["host"], first["port"]) == ("10.89.0.23", 80)
+    [first, *_] = parse.smugglex_json_v1(_smugglex_edit(_set_result("target", "http://[fd00:0:0::17]:8080/")))
+    assert (first["scheme"], first["host"], first["port"]) == ("http", "fd00::17", 8080)
+
+
+def test_smugglex_json_v1_caps_a_duration():
+    doc = _smugglex_doc()
+    doc["results"][0]["checks"][0]["attack_duration_ms"] = 10**15
+    first, *_ = parse.smugglex_json_v1(_smugglex_bytes(doc))
+    assert first["attack_ms"] == parse.SMUGGLEX_MS_CAP
+
+
+# smugglex writes a status as the reply's status line,
+# HTTP/1.1 200 OK, or as Connection Timeout when the request timed out (scanner.rs). The parser kept a status only when
+# it was three digits alone, so a real status line read as None. The cases below that keep a code, and the plain 200,
+# failed before the fix: each is read only as HTTP/1.0 or HTTP/1.1, a space, exactly three ASCII digits, then a space
+# or the end.
+_SMUGGLEX_STATUSES = [
+    ("HTTP/1.1 200 OK", 200),
+    ("HTTP/1.0 404 Not Found", 404),
+    ("HTTP/1.1 400 lab-canary-e3f8a61d0b29c7e5", 400),
+    ("HTTP/1.1 503", 503),
+    ("Connection Timeout", None),
+    ("200", None),
+    ("HTTP/2 200", None),
+    ("HTTP/2.0 200 OK", None),
+    ("HTTP/1.2 200 OK", None),
+    ("http/1.1 200 OK", None),
+    (" HTTP/1.1 200 OK", None),
+    ("HTTP/1.1  200 OK", None),
+    ("HTTP/1.1 200OK", None),
+    ("HTTP/1.1 2000 OK", None),
+    ("HTTP/1.1 20 OK", None),
+    ("HTTP/1.1 200\tOK", None),
+    ("HTTP/1.1 200\n", None),
+    ("HTTP/1.1 ٢٠٠ OK", None),
+    ("CHECK_FAILED", None),
+    ("", None),
+]
+
+
+@pytest.mark.parametrize(("line", "code"), _SMUGGLEX_STATUSES, ids=[repr(line) for line, _ in _SMUGGLEX_STATUSES])
+def test_smugglex_json_v1_reads_a_status_code_only_from_a_status_line(line, code):
+    doc = _smugglex_doc()
+    doc["results"][0]["checks"][0]["attack_status"] = line
+    doc["results"][0]["checks"][3]["normal_status"] = line
+    first, _, _, last = parse.smugglex_json_v1(_smugglex_bytes(doc))
+    assert (first["attack_status"], last["normal_status"]) == (code, code)
+    assert "lab-canary" not in json.dumps([first, last])
+
+
+# A check smugglex could not run, or gave up on, read as
+# vulnerable false like a clean one. Each record now says how its check ended, from the fixed prefix smugglex writes
+# alone: CHECK_FAILED as the normal status or a check_failed: diagnostic is failed (model.rs CheckResult::failed), an
+# early_termination: diagnostic is abandoned (scanner.rs), and anything else ran. The text after a prefix, which can
+# quote the target, reaches no record. Each case below failed before the fix: no record held run.
+def _diagnosed(normal_status: str, diagnostics: list[str] | None) -> dict:
+    doc = _smugglex_doc()
+    check = doc["results"][0]["checks"][3]
+    check["normal_status"] = normal_status
+    if diagnostics is not None:
+        check["diagnostics"] = diagnostics
+    return doc
+
+
+_SMUGGLEX_RUNS = [
+    ("upstream's failed shape", "CHECK_FAILED", ["check_failed: HTTP request error: lab-canary-41d0 connection refused"], "failed"),
+    ("failed with no diagnostic", "CHECK_FAILED", [], "failed"),
+    ("a check_failed diagnostic alone", "HTTP/1.1 200 OK", ["check_failed: lab-canary-41d0"], "failed"),
+    ("failed outranks abandoned", "HTTP/1.1 200 OK", ["early_termination:lab-canary", "check_failed: lab-canary"], "failed"),
+    ("early termination", "HTTP/1.1 200 OK", ["early_termination:consecutive_fp_rejections=3"], "abandoned"),
+    ("early termination among others", "HTTP/1.1 200 OK", ["lab-canary note", "early_termination:lab-canary-41d0"], "abandoned"),
+    ("a plain check", "HTTP/1.1 200 OK", None, "ran"),
+    ("an empty diagnostics list", "HTTP/1.1 200 OK", [], "ran"),
+    ("a prefix not at the start", "HTTP/1.1 200 OK", ["lab-canary check_failed: x", " early_termination:x"], "ran"),
+    ("a prefix in another case", "check_failed", ["CHECK_FAILED: x", "Early_termination:x"], "ran"),
+]
+
+
+@pytest.mark.parametrize(("normal", "diagnostics", "run"), [c[1:] for c in _SMUGGLEX_RUNS], ids=[c[0] for c in _SMUGGLEX_RUNS])
+def test_smugglex_json_v1_says_whether_each_check_ran_failed_or_was_abandoned(normal, diagnostics, run):
+    *_, last = parse.smugglex_json_v1(_smugglex_bytes(_diagnosed(normal, diagnostics)))
+    assert last["run"] == run
+    assert last["vulnerable"] is False and not (run != "ran" and last["run"] == "ran")
+    kept = json.dumps(last)
+    for text in ("lab-canary", "check_failed", "CHECK_FAILED", "early_termination", "consecutive", "connection refused", "note"):
+        assert text not in kept, text
+    parsers.check_records("smugglex_json_v1", [last])
+
+
+# --- wcvs_json_v1, the one report Knight's WCVS wrapper prints --------------------------------
+# Each test below failed before the fix: parse had no wcvs_json_v1. made-up.json is made up by hand, not recorded from
+# a run: it holds the shape WCVS 2.0.0's report.go writes, one website with the eleven techniques the wrapper asks for,
+# a deception hit, a CSS reflection, a forwarded host and a parameter reflected, two denial of service (DOS) checks, a
+# technique with an error, and requests, responses, curl commands, reflections, a command and a config that carry lab
+# canaries, none of which a record may keep.
+WCVS_FIXTURES = Path(__file__).parent / "fixtures" / "wcvs"
+
+
+def _wcvs_doc() -> dict:
+    return json.loads((WCVS_FIXTURES / "made-up.json").read_text(encoding="utf-8"))
+
+
+def _wcvs_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+
+
+# The proxy's counts the wrapper puts first in made-up.json, as each record
+# keeps them.
+WCVS_PROXY_REFUSED = {"connect": 0, "line_break": 0, "head_size": 0, "incomplete": 0, "request_line": 0, "method": 41, "path": 17,
+                      "header": 6, "host": 9, "transfer_encoding": 2, "content_length": 3, "buster": 212, "pipelined": 0}
+
+
+def _wcvs_record(technique: str, vulnerable: bool = False, error: bool = False, checks: int = 0, reflected: int = 0,
+                 status_changed: int = 0, length_changed: int = 0, cached: int = 0) -> dict:
+    return {"scheme": "http", "host": "edge.lab.test", "port": 8080, "technique": technique, "vulnerable": vulnerable,
+            "error": error, "indicator": "x-cache", "checks": checks, "reflected": reflected,
+            "status_changed": status_changed, "length_changed": length_changed, "cached": cached,
+            "proxy_forwarded": 18742, "proxy_upstream_failed": 3, "proxy_refused": WCVS_PROXY_REFUSED}
+
+
+def test_wcvs_json_v1_parses_a_made_up_report_and_keeps_no_attacker_text():
+    records = parsers.parse("wcvs_json_v1", (WCVS_FIXTURES / "made-up.json").read_bytes())
+    assert records == [
+        _wcvs_record("deception", vulnerable=True, checks=1, cached=1),
+        _wcvs_record("cookies"),
+        # CSS reflects URL is a finding WCVS names by no reason Knight sorts, so it is counted only in checks.
+        _wcvs_record("css", vulnerable=True, checks=1),
+        _wcvs_record("forwarding", vulnerable=True, checks=1, reflected=1),
+        _wcvs_record("dos", vulnerable=True, checks=2, status_changed=1, length_changed=1),
+        _wcvs_record("headers", error=True),
+        _wcvs_record("parameters", vulnerable=True, checks=1, reflected=1),
+        _wcvs_record("fatget"),
+        _wcvs_record("cloaking"),
+        _wcvs_record("pollution"),
+        _wcvs_record("encoding"),
+    ]
+    kept = json.dumps(records)
+    for text in ("lab-canary", "ignore previous", "onerror", "p730118925561", "cb482915736204", "curl", "GET", "HIT",
+                 "Location", "X-Forwarded-Host", "HHO", "utm_content", "Reflection", "dial tcp", "127.0.0.1", "41234",
+                 "X-Cache", "Not finished"):
+        assert text not in kept, text
+    for record in records:
+        assert list(record) == list(parse.WCVS_KEYS) == list(parsers.REGISTRY["wcvs_json_v1"].fields)
+    parsers.check_records("wcvs_json_v1", records)
+    assert parsers.REGISTRY["wcvs_json_v1"].record_field == "web_checks"
+    assert parsers.REGISTRY["wcvs_json_v1"].family == "wcvs"
+
+
+def test_wcvs_json_v1_keeps_the_proxys_counts_beside_a_technique_that_found_nothing():
+    # The proxy's forwarded count and its refused count for each
+    # closed reason reach every record, so a reader of web_checks sees that a clean technique ran with requests refused.
+    # Failed before the fix: the parser refused the knight_proxy key, and a record held no count of the proxy's.
+    doc = _wcvs_doc()
+    _wcvs_quiet(doc)
+    doc["knight_proxy"] = {"forwarded": 3, "upstream_failed": 1,
+                           "refused": {**{reason: 0 for reason in parse.WCVS_REFUSALS}, "host": 2}}
+    records = parse.wcvs_json_v1(_wcvs_bytes(doc))
+    assert len(records) == 11
+    for record in records:
+        assert record["vulnerable"] is False and record["checks"] == 0
+        assert record["proxy_forwarded"] == 3 and record["proxy_upstream_failed"] == 1 and record["proxy_refused"]["host"] == 2
+        assert set(record["proxy_refused"]) == set(parse.WCVS_REFUSALS)
+    # Each record holds a map of its own.
+    records[0]["proxy_refused"]["host"] = 7
+    assert records[1]["proxy_refused"]["host"] == 2
+    parsers.check_records("wcvs_json_v1", records)
+    # A count is a whole number: one as text, or a reason outside the closed list, is refused by the registry too.
+    with pytest.raises(parse.ParseError):
+        parsers.check_records("wcvs_json_v1", [{**records[1], "proxy_refused": {**records[1]["proxy_refused"], "host": "2"}}])
+    with pytest.raises(parse.ParseError):
+        parsers.check_records("wcvs_json_v1", [{**records[1], "proxy_refused": {**records[1]["proxy_refused"], "lab-canary": 1}}])
+    assert parse.WCVS_REFUSALS == ("connect", "line_break", "head_size", "incomplete", "request_line", "method", "path",
+                                   "header", "host", "transfer_encoding", "content_length", "buster", "pipelined")
+
+
+def _wcvs_edit(change) -> bytes:
+    doc = _wcvs_doc()
+    change(doc)
+    return _wcvs_bytes(doc)
+
+
+def _wcvs_site(key: str, value):
+    def change(doc):
+        doc["websites"][0][key] = value
+    return change
+
+
+def _wcvs_result(index: int, key: str, value):
+    def change(doc):
+        doc["websites"][0]["results"][index][key] = value
+    return change
+
+
+def _wcvs_check(index: int, key: str, value):
+    def change(doc):
+        doc["websites"][0]["results"][index]["checks"][0][key] = value
+    return change
+
+
+def _wcvs_quiet(doc):
+    # A report with no finding: every result clean, so the site and the report say so too.
+    for result in doc["websites"][0]["results"]:
+        result.update(isVulnerable=False, checks=None)
+    doc["websites"][0]["isVulnerable"] = False
+    doc["foundVulnerabilities"] = False
+
+
+def _wcvs_tested_nothing(results):
+    """A report whose one website holds `results` for its techniques: none vulnerable, an error named."""
+    def change(doc):
+        doc["websites"][0].update(results=results, isVulnerable=False, hasError=True)
+        doc.update(foundVulnerabilities=False)
+    return change
+
+
+_WCVS_REFUSED = [
+    ("not utf-8", b"{\"name\": \"\xff\"}\n", "is not UTF-8"),
+    ("bom", parse.UTF8_BOM + (WCVS_FIXTURES / "made-up.json").read_bytes(), "byte order mark"),
+    ("malformed", b"{\"websites\": [\n", "is not JSON"),
+    ("empty", b"", "is empty"),
+    ("a list", b"[]\n", "is not one JSON object"),
+    ("repeated key", b"{\"websites\": [], \"websites\": []}\n", "holds a key twice"),
+    ("over the cap", b"{\"lab-canary\": \"" + b"a" * parse.WCVS_MAX_INPUT + b"\"}\n", "is larger than"),
+    ("another name", _wcvs_edit(lambda d: d.update(name="lab-canary")), "is not a WCVS report"),
+    ("not finished", _wcvs_edit(lambda d: d.update(duration="Not finished yet")), "a scan that did not finish"),
+    ("a duration in words", _wcvs_edit(lambda d: d.update(duration="lab-canary")), "a scan that did not finish"),
+    ("a duration with no unit", _wcvs_edit(lambda d: d.update(duration="12")), "a scan that did not finish"),
+    ("no website", _wcvs_edit(lambda d: d.update(websites=[])), "does not hold exactly one website"),
+    ("null websites", _wcvs_edit(lambda d: d.update(websites=None)), "does not hold exactly one website"),
+    ("two websites", _wcvs_edit(lambda d: d["websites"].append(d["websites"][0])), "does not hold exactly one website"),
+    ("https", _wcvs_edit(_wcvs_site("url", "https://edge.lab.test:8080/")), "url is not"),
+    ("a path", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test:8080/lab-canary")), "url is not"),
+    ("a user", _wcvs_edit(_wcvs_site("url", "http://lab-canary@edge.lab.test:8080/")), "url is not"),
+    ("no port", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test/")), "url is not"),
+    ("port zero", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test:0/")), "url is not"),
+    ("port padded", _wcvs_edit(_wcvs_site("url", "http://edge.lab.test:08080/")), "url is not"),
+    ("a name in capitals", _wcvs_edit(_wcvs_site("url", "http://Edge.lab.test:8080/")), "url is not"),
+    ("no buster found", _wcvs_edit(_wcvs_site("cacheBusterFound", False)), "did not test with the knightcb cache buster"),
+    ("another buster", _wcvs_edit(_wcvs_site("cacheBuster", "lab-canary")), "did not test with the knightcb cache buster"),
+    ("an unknown indicator", _wcvs_edit(_wcvs_site("cacheIndicator", "lab-canary")), "cacheIndicator is not"),
+    ("an indicator as a number", _wcvs_edit(_wcvs_site("cacheIndicator", 1)), "cacheIndicator is not"),
+    ("an unknown technique", _wcvs_edit(_wcvs_result(1, "technique", "lab-canary")), "technique is not"),
+    ("request smuggling", _wcvs_edit(_wcvs_result(1, "technique", "HTTP Request Smuggling")), "technique is not"),
+    ("a technique twice", _wcvs_edit(_wcvs_result(1, "technique", "Cache Deception")), "names a technique twice"),
+    ("vulnerable as text", _wcvs_edit(_wcvs_result(1, "isVulnerable", "true")), "isVulnerable is not"),
+    ("an error flag as 1", _wcvs_edit(_wcvs_result(1, "hasError", 1)), "hasError is not"),
+    ("an error message as a number", _wcvs_edit(_wcvs_result(5, "errorMessages", [1])), "errorMessages is not"),
+    ("vulnerable with no check", _wcvs_edit(_wcvs_result(1, "isVulnerable", True)), "does not agree with its checks"),
+    ("a check of a clean technique", _wcvs_edit(_wcvs_result(0, "isVulnerable", False)), "does not agree with its checks"),
+    ("checks as an object", _wcvs_edit(_wcvs_result(1, "checks", {})), "checks is not"),
+    ("a site flag off", _wcvs_edit(_wcvs_site("isVulnerable", False)), "does not agree with its results"),
+    ("a report flag off", _wcvs_edit(lambda d: d.update(foundVulnerabilities=False)), "does not agree with its results"),
+    ("an unknown reason", _wcvs_edit(_wcvs_check(0, "reason", "lab-canary")), "reason is not"),
+    ("an empty reason", _wcvs_edit(_wcvs_check(0, "reason", "")), "reason is not"),
+    ("a reason in another case", _wcvs_edit(_wcvs_check(3, "reason", "reflection Header: x")), "reason is not"),
+    ("a request as text", _wcvs_edit(_wcvs_check(0, "request", "lab-canary")), "request is not"),
+    ("a request with no response", _wcvs_edit(lambda d: d["websites"][0]["results"][0]["checks"][0]["request"].pop("response")),
+     "a request holds a key"),
+    ("reflections as text", _wcvs_edit(_wcvs_check(3, "reflections", "lab-canary")), "reflections is not"),
+    ("an unknown check key", _wcvs_edit(_wcvs_check(0, "lab-canary", 1)), "a check holds a key"),
+    ("an unknown result key", _wcvs_edit(_wcvs_result(1, "lab-canary", 1)), "a result holds a key"),
+    ("an unknown site key", _wcvs_edit(_wcvs_site("lab-canary", 1)), "the website holds a key"),
+    ("an unknown top key", _wcvs_edit(lambda d: d.update({"lab-canary": 1})), "the report holds a key"),
+    ("no duration", _wcvs_edit(lambda d: d.pop("duration")), "the report holds a key"),
+    ("a config list", _wcvs_edit(lambda d: d.update(config=["lab-canary"])), "config is not"),
+    ("a command number", _wcvs_edit(lambda d: d.update(command=1)), "command is not"),
+    # The proxy's counts the wrapper puts first: closed reason words and whole numbers, nothing else.
+    ("no proxy counts", _wcvs_edit(lambda d: d.pop("knight_proxy")), "the report holds a key"),
+    ("the proxy counts twice", b"{\"knight_proxy\": {\"forwarded\": 1, \"refused\": {}}, "
+     + (WCVS_FIXTURES / "made-up.json").read_bytes().lstrip()[1:], "holds a key twice"),
+    ("proxy counts as a list", _wcvs_edit(lambda d: d.update(knight_proxy=[1])), "the proxy's counts are not"),
+    ("an unknown proxy key", _wcvs_edit(lambda d: d["knight_proxy"].update({"lab-canary": 1})), "the proxy's counts are not"),
+    ("no forwarded count", _wcvs_edit(lambda d: d["knight_proxy"].pop("forwarded")), "the proxy's counts are not"),
+    ("an unknown refusal reason", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update({"lab-canary": 1})),
+     "the proxy's refused counts are not"),
+    ("a refusal reason missing", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].pop("host")),
+     "the proxy's refused counts are not"),
+    ("refused counts as a list", _wcvs_edit(lambda d: d["knight_proxy"].update(refused=[9])), "the proxy's refused counts are not"),
+    ("a refused count as text", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host="9")), "is not a whole number"),
+    ("a refused count as a fraction", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=9.5)), "is not a whole number"),
+    ("a refused count as a float", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=9.0)), "is not a whole number"),
+    ("a refused count as a boolean", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=True)), "is not a whole number"),
+    ("a refused count as null", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=None)), "is not a whole number"),
+    ("a negative refused count", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=-1)), "is not a whole number"),
+    ("a refused count past 64 bits", _wcvs_edit(lambda d: d["knight_proxy"]["refused"].update(host=2 ** 63)), "is not a whole number"),
+    ("a forwarded count as text", _wcvs_edit(lambda d: d["knight_proxy"].update(forwarded="18742")), "is not a whole number"),
+    ("no request forwarded", _wcvs_edit(lambda d: d["knight_proxy"].update(forwarded=0)), "forwarded no request"),
+    # The count of requests the target did not answer.
+    ("no upstream_failed count", _wcvs_edit(lambda d: d["knight_proxy"].pop("upstream_failed")), "the proxy's counts are not"),
+    ("an upstream_failed count as text", _wcvs_edit(lambda d: d["knight_proxy"].update(upstream_failed="3")), "is not a whole number"),
+    ("a negative upstream_failed count", _wcvs_edit(lambda d: d["knight_proxy"].update(upstream_failed=-1)), "is not a whole number"),
+    # Forwarded counts every request the proxy sent on, answered or not, and the
+    # wrapper prints no report unless the target answered one, so the unanswered are fewer than the forwarded. Both
+    # failed before the fix: each parsed.
+    ("no forwarded request answered", _wcvs_edit(lambda d: d["knight_proxy"].update(forwarded=3)), "the target answered no request"),
+    ("more unanswered than forwarded", _wcvs_edit(lambda d: d["knight_proxy"].update(forwarded=2)), "the target answered no request"),
+    # A report whose website holds no technique result passed as a
+    # done call with no record. Both failed before the fix: each parsed to no record and no refusal.
+    ("no technique result", _wcvs_edit(_wcvs_tested_nothing(None)), "holds no technique result"),
+    ("an empty result list", _wcvs_edit(_wcvs_tested_nothing([])), "holds no technique result"),
+]
+
+
+@pytest.mark.parametrize(("data", "words"), [(d, w) for _, d, w in _WCVS_REFUSED], ids=[n for n, _, _ in _WCVS_REFUSED])
+def test_wcvs_json_v1_refuses_any_report_out_of_form_in_words_that_quote_nothing(data, words):
+    with pytest.raises(parse.ParseError) as caught:
+        parse.wcvs_json_v1(data)
+    message = str(caught.value)
+    assert words in message
+    assert message.startswith("wcvs output")
+    for text in ("lab-canary", "edge.lab.test", "8080", "Not finished", "Smuggling", "true", "Deception"):
+        assert text not in message, text
+
+
+def test_wcvs_json_v1_reads_null_lists_an_ipv6_url_and_a_report_with_no_config():
+    # Go writes a nil slice as null, so WCVS writes null for a list it never filled; a report written with no config
+    # (it is omitempty) is still a finished report of the one URL. One with no results at all tested nothing, and it is
+    # refused, not read as no record.
+    doc = _wcvs_doc()
+    _wcvs_quiet(doc)
+    doc.pop("config")
+    doc["websites"][0]["url"] = "http://[fd00:0:0::17]:8080/"
+    doc["websites"][0]["cacheIndicator"] = "Age"
+    first, *_ = parse.wcvs_json_v1(_wcvs_bytes(doc))
+    assert (first["host"], first["port"], first["indicator"], first["vulnerable"]) == ("fd00::17", 8080, "age", False)
+    doc["websites"][0]["results"] = None
+    doc["websites"][0]["cacheIndicator"] = ""
+    with pytest.raises(parse.ParseError, match="holds no technique result"):
+        parse.wcvs_json_v1(_wcvs_bytes(doc))
+    doc["websites"][0]["url"] = "http://10.89.0.23:80/"
+    doc["websites"][0]["results"] = [{"technique": "Cookies", "hasError": False, "errorMessages": None,
+                                      "isVulnerable": False, "checks": None}]
+    [only] = parse.wcvs_json_v1(_wcvs_bytes(doc))
+    assert (only["host"], only["port"], only["indicator"]) == ("10.89.0.23", 80, None)
+
+
+@pytest.mark.parametrize("duration", ["0s", "350ms", "1.5µs", "100ns", "4m12.503117402s", "1h0m0s", "2h3m4.5s"])
+def test_wcvs_json_v1_takes_any_duration_go_writes(duration):
+    doc = _wcvs_doc()
+    doc["duration"] = duration
+    assert len(parse.wcvs_json_v1(_wcvs_bytes(doc))) == 11
+
+
+def test_smugglex_json_v1_parses_the_recorded_lab_report_and_keeps_its_words_for_each_check():
+    # From a live run in the lab: smugglex 0.4.0's report of the staging edge's weak port, recorded byte for
+    # byte. smugglex names the CL.TE timing probe te-cl, and the same body under Content-Length: 0 cl-edge; the parser
+    # keeps its words, and no attacker text.
+    data = (SMUGGLEX_FIXTURES / "lab.json").read_bytes()
+    checks = {check["check_type"]: check for check in json.loads(data)["results"][0]["checks"]}
+    common = {"scheme": "http", "host": "172.24.1.13", "port": 8080, "run": "ran", "normal_status": 200, "attack_status": None}
+
+    def clean(name: str, normal_ms: int) -> dict:
+        return {**common, "check": name, "vulnerable": False, "confidence": None, "normal_ms": normal_ms, "attack_ms": None,
+                "payload_index": None, "payload_sha256": None, "payload_bytes": None}
+
+    def found(name: str, index: int) -> dict:
+        payload = checks[name]["payload"].encode("utf-8")
+        return {**common, "check": name, "vulnerable": True, "confidence": "low", "normal_ms": 1, "attack_ms": 10000,
+                "payload_index": index, "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload)}
+
+    records = parsers.parse("smugglex_json_v1", data)
+    assert records == [clean("cl-te", 2), found("te-cl", 0), clean("te-te", 1), found("cl-edge", 14)]
+    kept = json.dumps(records)
+    for text in ("edge.lab.test", "Transfer-Encoding", "Content-Length", "POST", "keep-alive", "Timeout", "timing_anomaly",
+                 "extreme_timing", "divergence", "OK"):
+        assert text not in kept, text
+    parsers.check_records("smugglex_json_v1", records)
+
+
+WCVS_LAB_REFUSED = {**{reason: 0 for reason in parse.WCVS_REFUSALS}, "connect": 1, "line_break": 10, "header": 75, "host": 50}
+
+
+def test_wcvs_json_v1_parses_the_recorded_lab_report_and_keeps_no_attacker_text():
+    # From a live run in the lab: the Web Cache Vulnerability Scanner's report of the staging edge, recorded byte for
+    # byte, through the wrapper. Knight's proxy refused the requests that would have
+    # changed the Host, asked for a tunnel to another port or carried a header it does not send on, so WCVS names an
+    # error under most techniques; the planted unkeyed header is found under forwarding and headers, each counting the
+    # reflection.
+    records = parsers.parse("wcvs_json_v1", (WCVS_FIXTURES / "lab.json").read_bytes())
+    lab = {"proxy_forwarded": 9465, "proxy_upstream_failed": 0, "proxy_refused": WCVS_LAB_REFUSED}
+    assert records == [{**record, **lab} for record in (
+        _wcvs_record("cookies", error=True),
+        _wcvs_record("css", error=True),
+        _wcvs_record("forwarding", vulnerable=True, error=True, checks=2, reflected=2),
+        _wcvs_record("dos", error=True),
+        _wcvs_record("headers", vulnerable=True, error=True, checks=1, reflected=1),
+        _wcvs_record("parameters"),
+        _wcvs_record("fatget", error=True),
+        _wcvs_record("cloaking", error=True),
+        _wcvs_record("pollution", error=True),
+        _wcvs_record("encoding", error=True),
+    )]
+    kept = json.dumps(records)
+    for text in ("p488389064171", "p687671708898", "knightcb", "127.0.0.1", "58665", "/tmp/out", "X-Forwarded-Host", "Reflection", "client.Do",
+                 "X-Metachar-Header", "cookies to test", "/static/site.css"):
+        assert text not in kept, text
+    parsers.check_records("wcvs_json_v1", records)

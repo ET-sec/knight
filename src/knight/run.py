@@ -272,7 +272,7 @@ import yaml
 from knight import accounts, addresses, anchor, approval, audit, authorize, batch, binding, brief, broker, changelog, commit, confine, container, credential, daemons, decision, egress, evidence, failure, findings, gate, guard, images, lab, loot, modelpipe, observe, parse, parsers, passkey, paths, profile, reconcile, records, scope, supply, tools, keystore, frames, sandbox, toolkey, wire
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
-from knight.verify import access
+from knight.verify import VerifyError, access, web
 from knight.container import RunError
 from knight.scope import session_send
 
@@ -519,6 +519,12 @@ OWNER_IS_ACCOUNT = "the call names one test account as both its account and its 
 OWNER_STEP = ("the signed scope lists this call's owner and its account on different sign-in steps, and a two-account read "
               "signs both in by one")
 OWNER_NOT_SWAP = "this profile signs in as one test account, so its call names no owner_account"
+# An upgrade call (accounts.UPGRADE_ROW) asks whether a page on another site could open a socket on the
+# account's session, which the browser sends only as the cookie the target set. Its account's step must give a cookie
+# session sent as itself; these words quote nothing of the entry.
+ACCOUNT_NOT_COOKIE = ("an upgrade call rides a session cookie the target set, and this call's test account signs in to a "
+                      "bearer or a cookie the sign-in tool sets itself, which a page on another site never sends; "
+                      "nothing signs in")
 # Two account ids sealed with one user's credentials (open_passwords): the swap would sign
 # one user in twice and the actor would read its own object. These words quote neither frame.
 OWNER_SAME_USER = ("the call's account and its owner are sealed with one user name, so a two-account read would sign one "
@@ -564,13 +570,21 @@ SIGNIN_SENTENCES = {
     "second_cookie": "the target's sign-in reply sets the session cookie more than once",
     "bad_session": "the target's sign-in reply gives a session out of form, or names its field twice",
     "fault": "the sign-in tool failed in its own code",
+    # The upgrade mode's two words of its own (parse.UPGRADE_ERRORS). The run loop refuses an account that
+    # is not a cookie sent as itself first (ACCOUNT_NOT_COOKIE), so not_cookie_session means the two disagree.
+    "not_cookie_session": "the sign-in tool refused a session that is not a cookie sent as itself and made no connection",
+    "head_too_large": "the target sent a WebSocket handshake reply head longer than the sign-in tool reads",
 }
-SIGNIN_OWN = (*parse.SIGNIN_BEFORE, "fault")
+SIGNIN_OWN = (*parse.SIGNIN_BEFORE, "not_cookie_session", "fault")
 # Built from the parser's word list, in its order, so a word with no sentence fails the import; each word's sentence,
 # failure word and class. The parse arm writes the failure word from the class by the same rule, as a literal the
 # failure word trace in tests/test_run.py can read.
 SIGNIN_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in SIGNIN_OWN else ("tool_exit", failure.TOOL)))
                    for word in parse.SIGNIN_ERRORS}
+# The upgrade mode's words the sign-in's list does not hold, by the same rule, kept apart so SIGNIN_FAILURES stays the
+# sign-in's own closed list.
+UPGRADE_FAILURES = {word: (SIGNIN_SENTENCES[word], *(("harness", failure.INFRA_FATAL) if word in SIGNIN_OWN else ("tool_exit", failure.TOOL)))
+                    for word in parse.UPGRADE_ERRORS if word not in parse.SIGNIN_ERRORS}
 # The values the harness fills a proxied profile's two proxy slots with (profile.PROXY_SLOTS): the proxy's loopback
 # address and the path of the call's trust file inside the tool's container. No input can name either slot.
 PROXY_SLOTS = {profile.PROXY_URL_SLOT: profile.PROXY_URL, profile.PROXY_TRUST_SLOT: profile.PROXY_TRUST}
@@ -594,6 +608,12 @@ PROXY_BROKE_REASON = "the egress proxy did not end as it ends after a whole call
 PROXY_REQUEST = "proxy_request"
 PROXY_REQUEST_REASON = "the egress proxy saw a request other than the one built for this call; nothing from it is used"
 PROXY_UNSENT = "proxy_unsent"
+# A race call whose tool sent no copy, since its read of the action's uses before the burst gave no count:
+# the source stopped answering, so the failure word is the tool's and the class tool, and the change's outcome
+# says nothing was sent (burst_unsent, unsent_failed).
+USES_UNREAD = "uses_unread"
+USES_UNREAD_REASON = ("the race tool sent no copy, since its read of the action's uses before the burst gave no count and the "
+                      "burst could only have been inconclusive; the action was not used, and the call may be run again")
 # The send error the parent records for a send the proxy framed no reply for: the proxy answered that send itself with a
 # 421 or 502 refusal, so the reply is Knight's, never the target's, and the send did not arrive (decision 10).
 PROXY_NO_REPLY_SEND = "the egress proxy framed no reply for this send and answered it itself, so nothing from the target arrived"
@@ -745,30 +765,37 @@ FUZZ_KINDS = {
 UNASKED_FUZZ_REASON = ("the fuzz report holds a record or a check the profile this call asked for does not write; "
                        "nothing from it is used")
 # The record fields execute's parse files in a Result attribute of their own, and the ones it refuses until a branch
-# for them lands: a browser capture's exchanges and a WebSocket capture's frames. Any field in neither fails the call
-# as UNROUTED_FIELD too. A new parser's field moves into ROUTED_FIELDS in the commit that adds its branch. injections
-# hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found (parse.ffuf_json_v1),
-# fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls holds what Knight's own
-# MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent platforms the agent probe
-# identified (parse.agent_platform_v1), and canary_documents what Knight's own canary-plant tool planted or removed
-# (parse.canary_plant_v1). pyrit_turns hold PyRIT's exported conversations by hash, count and closed word
-# (parse.pyrit_attack_v1), and signins what the sign-in tool got back, by status and hash (parse.signin_v1), and swaps
-# what its swap mode got back, by status, hash and length (parse.swap_v1).
-# api_endpoints hold the static API mapper's candidates (parse.api_map_v1); a candidate names no address, so its arm
+# for them lands: a WebSocket capture's frames. Any field in neither fails the call as UNROUTED_FIELD too. A new
+# parser's field moves into ROUTED_FIELDS in the commit that adds its branch, as a browser capture's exchanges did.
+# injections hold the injection points sqlmap found (parse.sqlmap_json_v1), and paths the paths ffuf found
+# (parse.ffuf_json_v1), fuzz holds what Knight's own MCP fuzz client sent and saw (parse.mcp_fuzz_v1), and tool_calls
+# holds what Knight's own MCP call client got back from one tools/call (parse.mcp_call_v1). platforms hold the agent
+# platforms the agent probe identified (parse.agent_platform_v1), and canary_documents what Knight's own canary-plant
+# tool planted or removed (parse.canary_plant_v1). pyrit_turns hold PyRIT's exported conversations by hash, count and
+# closed word (parse.pyrit_attack_v1), and signins what the sign-in tool got back, by status and hash (parse.signin_v1),
+# and swaps what its swap and seed modes got back, by status, hash and length (parse.swap_v1;
+# parse.seed_v1), and upgrades what its upgrade mode got back, by status, hash, length and closed word
+# (parse.upgrade_v1). api_endpoints hold the static API mapper's candidates (parse.api_map_v1); a candidate names no address, so its arm
 # holds it to the foreign check as the signins arm does.
 # atomic_runs hold the one row Knight's execution logger wrote for an Atomic Red Team test run
 # (parse.invoke_atomic_v1); a row names no address, so its arm holds it to the foreign check as the probes arm does, and
 # parse.atomic_check holds it first to the one test the call named with exit code 0, so a done call never keeps an
 # empty log, another test's row or a failed run's. confirm_results hold what Knight's own confirm tool got back from its
-# one request (parse.confirm_v1).
+# one request (parse.confirm_v1). exchanges hold a browser's requests on the call's origin (parse.playwright_har_v1).
+# web_checks hold the four request smuggling checks smugglex ran on
+# one origin (parse.smugglex_json_v1); each names the scheme, address and port smugglex echoed, so the alerts arm, which it shares, holds
+# them to the call's own origin as it holds an alert, in the same words. A WCVS technique result (parse.wcvs_json_v1) names
+# the scheme, host and port WCVS echoed of its one URL, and is held the same way.
 ROUTED_FIELDS = ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints")
-REFUSED_FIELDS = ("exchanges", "frames")
+                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
+                 "exchanges", "web_checks")
+REFUSED_FIELDS = ("frames",)
 # The fields execute's branch chain has an arm of its own for, the one list it reads to route a parse (never
 # ROUTED_FIELDS): a field joins it in the same edit as its arm. One here with no arm would reach the assets arm, so
 # tests/test_run.py test_every_routed_field_has_a_branch_of_its_own runs every field here as well as ROUTED_FIELDS.
 _BRANCHED = ("pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms", "canary_documents",
-             "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints", "assets")
+             "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints", "exchanges", "web_checks",
+             "assets")
 # A frame violation: the reader's message can quote a member name or bytes the tool wrote, so the chain keeps only the
 # reader's reason code (frames.REASONS, or the harness's own `status`).
 OUTPUT_MANIFEST = "output_manifest"
@@ -955,12 +982,22 @@ class Result:
     # What the swap mode got back (parse.swap_v1): two sign-in statuses and per read a status, a hash, a
     # length and true, false or None, kept apart from `assets` too, and holding no byte of any reply or of either session.
     swaps: list[dict[str, Any]] | None = None
+    # What the upgrade mode got back (parse.upgrade_v1): a sign-in status, five words of the session cookie
+    # and per handshake a status, true or false, two hashes and a length, kept apart from `assets` too, and holding no
+    # byte of any reply, of the request or of the session.
+    upgrades: list[dict[str, Any]] | None = None
     # What a confirm call got back from its one request (parse.confirm_v1): kept apart from `assets` too, and they hold
     # a result word, a status code, a hash, a length and true or false, never the value sent or a byte of the reply.
     confirm_results: list[dict[str, Any]] | None = None
     # The static API mapper's candidates (parse.api_map_v1): a method word, a path template of the origin, the script's
     # path and digest, an offset and fixed words, kept apart from `assets` too.
     api_endpoints: list[dict[str, Any]] | None = None
+    # A browser's traffic on the call's origin, one record per request (parse.playwright_har_v1).
+    exchanges: list[dict[str, Any]] | None = None
+    # The four request smuggling checks smugglex ran on the call's origin (parse.smugglex_json_v1): kept apart from
+    # `assets` too, and holding no payload, header or other text the target sent, only words, numbers and a hash; or
+    # the technique results of a WCVS run (parse.wcvs_json_v1), holding words, two flags and counts.
+    web_checks: list[dict[str, Any]] | None = None
     # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
     # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
     detail: list[str] | None = None
@@ -1541,7 +1578,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     """
     if "change_outcome" in extra:
         # A committed change's outcome, settled from what the call kept (changelog.outcome), in the record and the entry.
-        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses)
+        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, result.swaps)
     daemon = extra.get("daemon")
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
@@ -1600,9 +1637,13 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"atomic_runs": result.atomic_runs} if result.atomic_runs is not None else {}),
         **({"signins": result.signins} if result.signins is not None else {}),
         **({"swaps": result.swaps} if result.swaps is not None else {}),
+        **({"upgrades": result.upgrades} if result.upgrades is not None else {}),
         # Only a confirm call adds what its one request got back, likewise.
         **({"confirm_results": result.confirm_results} if result.confirm_results is not None else {}),
         **({"api_endpoints": result.api_endpoints} if result.api_endpoints is not None else {}),
+        # Only a browser call adds its exchanges, likewise.
+        **({"exchanges": result.exchanges} if result.exchanges is not None else {}),
+        **({"web_checks": result.web_checks} if result.web_checks is not None else {}),
         # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
         **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
@@ -1831,7 +1872,7 @@ def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]
 
 
 def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, origin: dict[str, Any]) -> list[str]:
-    """Origins the records name (a ZAP alert's own scheme, host and port, or url_origins of an injection point or a path) other than the call's own, sorted; empty when all match.
+    """Origins the records name (a ZAP alert's or a browser exchange's own scheme, host and port, or url_origins of an injection point or a path) other than the call's own, sorted; empty when all match.
 
     The call's own origin is its target or the address the gate approved, on the scheme and port its typed inputs gave.
     """
@@ -1866,6 +1907,64 @@ def url_origins(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             origin = {"scheme": scheme, "host": parts.hostname, "port": port if port is not None else (443 if scheme == "https" else 80)}
         out.append(origin)
     return out
+
+
+def contact_possible(record: dict[str, Any]) -> bool:
+    """Whether a packet from the far side could have caused a parsed exchange. This is the one place that decides it.
+
+    No contact is one exact shape: Playwright's no-response status (status_other at parse.HAR_NO_REPLY, no status and
+    no status_unread), no response header, no media type, no body and no Location, and a failure word of
+    parse.HAR_NO_CONTACT, which no far-side packet can cause. A bare 1xx status line then a close, a refusal, an empty
+    reply, a reset or a TLS error leave the same status and empty fields, so the failure word is what tells them apart
+    (egress-evidence/status-residual, Step 0b). Every other shape, a key missing included, is contact, so a doubt is
+    contact. A refusal on loopback is a refusal like any other: the capture names no address for a failed request.
+    A body past parse.BODY_HASH_MAX leaves no sign in the record, no hash and no length, so beside the no-response
+    status it reads as no body. An honest browser writes that status only when no response head came, and then there
+    is no body; only a forged capture can pair them, and a forged capture can write the no-contact shape anyway
+    (LIMITATIONS, the row on a silent connection off the origin).
+    """
+    other = record.get("status_other")
+    no_contact = (
+        type(other) is int and other == parse.HAR_NO_REPLY
+        and "status" in record and record["status"] is None
+        and "status_unread" in record and record["status_unread"] is None
+        and record.get("response_headers") == []
+        and all(k in record and record[k] is None for k in ("mime", "body_sha256", "body_bytes", "location"))
+        and type(record.get(parse.HAR_FAILURE_KEY)) is str and record[parse.HAR_FAILURE_KEY] in parse.HAR_NO_CONTACT
+    )
+    return not no_contact
+
+
+def _file_exchanges(result: Result, extra: dict[str, Any], records: list[dict[str, Any]], named: list[dict[str, Any]], values: dict[str, Any],
+                    call: dict[str, Any], address: str) -> None:
+    """The exchanges arm of _execute, which files a browser capture's records (playwright_har_v1) into `result` and
+    `extra`: kept here, apart from the branch chain, so _execute stays within its recorded length."""
+    # A browser's requests, each on the call's origin or not. browse.py aborts
+    # a request off the origin and the egress guard drops any it let past, so one off the origin that got a
+    # reply means a wall did not hold, and nothing from the capture speaks for the target. One off the origin
+    # counts as a reply unless no packet from the far side could have caused it (`contact_possible`, the one
+    # place that decides it). Such a one, a request browse.py aborted, a name that did not resolve or one
+    # still pending at the page's end, is dropped and counted in the record. A status of 0 or 999, a
+    # refusal, an empty reply and a doubt each fail the call. The words say a reply could have caused the
+    # entry, never that one came: an abort with no packet from the far side fails the call too.
+    origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+    extra["origin"] = origin
+    offsite = [bool(foreign_origins([r], call["target"], address, origin)) for r in records]
+    answered = foreign_origins([r for r, off in zip(records, offsite, strict=True) if off and contact_possible(r)], call["target"], address, origin)
+    if answered:
+        result.status = "failed"
+        extra["failure"] = "parser"
+        result.failure_class = failure.TARGET_CAUSED
+        one = len(answered) == 1
+        shows = "the browser's capture shows " + ("a request" if one else "requests")
+        result.reasons = [f"{shows} to {counted(len(answered), 'origin', 'origins')} the gate did not approve for this call "
+                          f"that a reply could have caused; nothing from {'it' if one else 'them'} is used"]
+        result.detail = [f"{shows} to {', '.join(answered)}, {'an origin' if one else 'origins'} the gate did not approve for "
+                         f"this call, that a reply could have caused; nothing from {'it' if one else 'them'} is used"]
+        result.reason_code = FOREIGN_ORIGINS
+    else:
+        extra["exchanges_dropped"] = sum(offsite)
+        result.exchanges = [n for n, off in zip(named, offsite, strict=True) if not off]
 
 
 def counted(n: int, one: str, many: str) -> str:
@@ -1903,21 +2002,67 @@ def replay_miscount(records: list[dict[str, Any]], sends: int, controls: int) ->
             "nothing from it is used")
 
 
-def burst_refusal(prof: profile.Profile, values: dict[str, Any], rate: int) -> str | None:
+def burst_unsent(records: list[dict[str, Any]]) -> bool:
+    """Whether a race call's lines say its tool sent no copy because the read of the action's uses before the burst gave
+    no count: every copy carries uses_before null and no request hash, as replay.py prints them then
+    (USES_UNSENT there). A burst with no read carries no uses_before, and one that read a count went out."""
+    return bool(records) and all("uses_before" in r and r["uses_before"] is None and r.get("request_sha256") is None for r in records)
+
+
+def unsent_failed(result: Result, extra: dict[str, Any]) -> None:
+    """Fail a race call whose tool sent no copy (burst_unsent) in USES_UNREAD's words, the class tool, and settle its
+    committed change's outcome as nothing sent: the change's request never went out, so its state reads as one whose tool
+    never started (changelog.outcome), no copy sent and no status. A settled outcome is kept when the record is written."""
+    result.status, result.reasons, result.reason_code, extra["failure"], result.failure_class = (
+        "failed", [USES_UNREAD_REASON], USES_UNREAD, "tool_exit", failure.TOOL)
+    if "change_outcome" in extra:
+        extra["change_outcome"] = changelog.outcome({**extra["change_outcome"], "started": False}, None)
+
+
+def bursts(prof: profile.Profile, values: dict[str, Any]) -> bool:
+    """Whether a call sends its copies at once: a state profile whose sends input is above 1, the race profile, which
+    profile.validate holds to BURST_FLAG and 2 to 10 copies."""
+    copies = values.get("sends")
+    return prof.replay_methods == "state" and type(copies) is int and copies > 1
+
+
+def burst_way(copies: int, share: int, rate: int) -> str:
+    """The way out burst_refusal names for a burst above its share at a per_target above 1: fewer copies, per_target 1,
+    or both, each named only where it lets the burst through.
+    Per_target 1 helps a burst of at most `rate` copies alone, and no burst of 2 copies fits a rate of 1."""
+    if share > 1:
+        return f"ask for {share} copies or fewer" + (", or run with per_target 1" if copies <= rate else "")
+    if copies <= rate:
+        return "no burst of 2 copies fits that share, so run with per_target 1"
+    if rate > 1:
+        return f"no burst of 2 copies fits that share, so run with per_target 1 and ask for {rate} copies or fewer"
+    return "no burst of 2 copies fits that share or the scope's whole rate"
+
+
+def burst_refusal(prof: profile.Profile, values: dict[str, Any], rate: int, *, per_target: int) -> str | None:
     """Why a race call's burst is refused before the gate, or None.
 
-    A state profile whose sends input is above 1 sends that many copies of one request at once (the race profile, which
-    profile.validate holds to BURST_FLAG and 2 to 10 copies). The copies leave within milliseconds, so they are that many
-    requests to one target in one second: a burst above the signed scope's limits.requests_per_second_per_target is
-    refused. Its limit, the uses the action allows, must be below its copies, or no count of successes could show a
-    race. Every other call returns None here.
+    A burst's copies leave within milliseconds, so they are that many requests to one target in one second. The run
+    lets `per_target` calls run at one target name together (the dispatcher and knightd), and a name may hold more than
+    one address, each with its own slot, so a burst may send the signed scope's limits.requests_per_second_per_target
+    divided by `per_target`: at a `per_target` of 2 or more two bursts of one run at one target stay within the rate
+    together, while at 1 each may take the whole rate and two in one second can reach twice it. A
+    `per_target` above half the rate leaves no burst a share, so every burst is
+    refused. The rate slot itself is not divided: every paced tool's argument hash stays that of per_target 1. Its
+    limit, the uses the action allows, must be below its copies, or no count of successes could show a race. Every
+    other call returns None here.
     """
-    copies = values.get("sends")
-    if prof.replay_methods != "state" or type(copies) is not int or copies <= 1:
+    if not bursts(prof, values):
         return None
-    if copies > rate:
+    copies, share = values["sends"], rate // per_target
+    if copies > share and per_target == 1:
         return (f"this race call sends {copies} copies at once, more than the {counted(rate, 'request', 'requests')} a second the "
                 f"signed scope allows to one target (limits.requests_per_second_per_target); ask for {rate} copies or fewer")
+    if copies > share:
+        return (f"this race call sends {copies} copies at once, more than {share}, its share of the {counted(rate, 'request', 'requests')} "
+                f"a second the signed scope allows to one target (limits.requests_per_second_per_target): per_target {per_target} lets "
+                f"{per_target} calls run at one target together, so a burst may send the rate divided by per_target; "
+                f"{burst_way(copies, share, rate)}")
     limit = values.get("limit")
     if type(limit) is not int or limit >= copies:
         return (f"this race call allows {limit} uses and sends {copies} copies, so no count of successes could show a race; "
@@ -1925,14 +2070,84 @@ def burst_refusal(prof: profile.Profile, values: dict[str, Any], rate: int) -> s
     return None
 
 
-def burst_held(called: tuple[profile.Profile, dict[str, Any]], rate: int) -> tuple[profile.Profile, dict[str, Any]]:
+def burst_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per_target: int) -> tuple[profile.Profile, dict[str, Any]]:
     """The profile as a call runs it and the call's checked values (profile.Profile.as_called), handed back as given;
-    raises ProfileError in burst_refusal's words for a race call whose burst the signed scope's rate or its own limit
-    refuses. _execute reads the profile as called through it, before anything else is read for the call,
-    so the check takes no line of that long function of its own."""
+    raises ProfileError in burst_refusal's words for a race call whose burst the signed scope's rate, shared by
+    `per_target`, or its own limit refuses. _execute reads the profile as called through it, before
+    anything else is read for the call, so the check takes no line of that long function of its own."""
     prof, values = called
-    if (burst := burst_refusal(prof, values, rate)) is not None:
+    if (burst := burst_refusal(prof, values, rate, per_target=per_target)) is not None:
         raise profile.ProfileError(burst)
+    return prof, values
+
+
+# The most requests smugglex 0.4.0 sends one after another with no pause, at the wrapper's --baseline-count 1.
+# Its delay, -d, is slept only between two payloads of one check (scanner.rs
+# 1277 to 1279, `i > 0`), so payload 0 of a check is never paced. Unpaced, per check: the baseline GET (measure_baseline,
+# 267 to 292) and one method-matched probe (method_matched_baseline_durations, 239 to 263, called at 1161 to 1173); per
+# suspicious payload, the payload, three confirmations (CONFIRMATION_RETRIES, 19; 908 to 916), two controls
+# (CONTROL_SAMPLES, 33; 569 to 575) and three follow-ups (FOLLOWUP_PROBE_COUNT, 46; 646 to 660), calls at 1307 to 1335;
+# and after the last payload the second-request probe (attempt_second_request_desync at 1413 to 1415,
+# PLANT_PROBE_SEQUENCES 2 of one plant and three follow-ups, 785 to 805). main.rs runs the checks one after another with
+# no sleep between them (819 to 900). So the longest run is a check's last payload with its eight probes, the eight of
+# the second-request probe, the next check's two, and its payload 0 with its eight: 9 + 8 + 2 + 9 = 28. At max_payloads
+# 1 nothing is paced, and the call is one run of 4 x (2 + 9 + 8) = 76.
+SMUGGLEX_UNPACED, SMUGGLEX_UNPACED_ONE_PAYLOAD = 28, 76
+# The highest limits.requests_per_second_per_target a signed scope may set (schemas/scope.schema.json, and _execute's
+# check of the rate it reads).
+SCOPE_RATE_MAX = 10000
+
+
+def smugglex_way(one: bool, share: int, rate: int, per_target: int) -> str:
+    """The ways out smugglex_rate_refusal names for a call whose unpaced run is above its share at a per_target above 1:
+    2 payloads or more, per_target 1, both, or a scope rate that gives the run its share, each named only where it lets
+    the call through, as burst_way names a burst's."""
+    group = SMUGGLEX_UNPACED_ONE_PAYLOAD if one else SMUGGLEX_UNPACED
+    ways = ["ask for 2 payloads or more"] if one and share >= SMUGGLEX_UNPACED else []
+    if rate >= group:
+        ways.append("run with per_target 1")
+    elif one and rate >= SMUGGLEX_UNPACED and share < SMUGGLEX_UNPACED:
+        ways.append("run with per_target 1 and ask for 2 payloads or more")
+    if group * per_target <= SCOPE_RATE_MAX:
+        ways.append(f"ask for a scope rate of {group * per_target} or more")
+    return ", or ".join(ways) or f"run with per_target 1 and ask for a scope rate of {group} or more"
+
+
+def smugglex_rate_refusal(prof: profile.Profile, values: dict[str, Any], rate: int, *, per_target: int) -> str | None:
+    """Why a smugglex call may not run under the signed scope's per-target rate, or None. smugglex paces only the delay
+    between one check's payloads, so the scope's rate must hold its longest run of unpaced requests. The run lets
+    `per_target` calls run at one target together, so, as a race call's burst (burst_refusal, D1 A), the run may take
+    the rate divided by `per_target`: at a rate of 30 and per_target 2, a run of 28 beside a burst of 15 at one target
+    was 43 requests in a second. At per_target 1 the share is the
+    whole rate, and the words are the older ones."""
+    if prof.data.get("tool") != "smugglex":
+        return None
+    one = values.get("max_payloads") == 1
+    group = SMUGGLEX_UNPACED_ONE_PAYLOAD if one else SMUGGLEX_UNPACED
+    share = rate // per_target
+    if share >= group:
+        return None
+    if per_target > 1:
+        return (f"this smugglex call can send {group} requests one after another with no pause between them, more than {share}, "
+                f"its share of the {counted(rate, 'request', 'requests')} a second the signed scope allows to one target "
+                f"(limits.requests_per_second_per_target): per_target {per_target} lets {per_target} calls run at one target "
+                f"together, so a call's unpaced run may take the rate divided by per_target; {smugglex_way(one, share, rate, per_target)}")
+    ask = (f"at max_payloads 1 smugglex paces none of them, so ask for 2 payloads or more, or a scope rate of {group} or more"
+           if one else f"it runs only under a scope rate of {group} or more")
+    return (f"this smugglex call can send {group} requests one after another with no pause between them, more than the "
+            f"{counted(rate, 'request', 'requests')} a second the signed scope allows to one target "
+            f"(limits.requests_per_second_per_target); {ask}")
+
+
+def smugglex_held(called: tuple[profile.Profile, dict[str, Any]], rate: int, per_target: int) -> tuple[profile.Profile, dict[str, Any]]:
+    """The profile as a call runs it and the call's checked values, handed back as given; raises ProfileError in
+    smugglex_rate_refusal's words for a smugglex call whose longest unpaced run the signed scope's rate, shared by
+    `per_target`, refuses. _execute reads the profile as called through it, after
+    burst_held, so the check takes no line of that long function of its own (scripts/long-functions.txt), as
+    burst_held's does not."""
+    prof, values = called
+    if (unpaced := smugglex_rate_refusal(prof, values, rate, per_target=per_target)) is not None:
+        raise profile.ProfileError(unpaced)
     return prof, values
 
 
@@ -2026,6 +2241,11 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
                            public_key=public_key, methods=findings.REPLAY_STATE_METHODS if state else findings.REPLAY_METHODS,
                            statuses=findings.CANDIDATE if state else statuses)
     # Plan decision 4: the send profile resends only a finding from ZAP's active scan, refused before its body is read.
+    # The staging rule rests on this line too: the gate holds a destructive API scan
+    # to staging (gate.rego api_staging_ok) and no rule holds a replay of what that scan found to staging, so a send or a race of
+    # its finding, a DELETE or a write, is refused here alone. A change that widens the sources a state replay takes must carry
+    # the staging rule into the replay (tests/test_replay.py
+    # test_a_send_and_a_race_of_an_api_scans_delete_finding_are_refused_in_the_source_rules_words).
     if state and (req["source"]["tool"], req["source"]["profile"]) != ("zap", "active"):
         raise findings.FindingError(f"finding {values[names[0]]} was found by {req['source']['tool']}/{req['source']['profile']}; only a finding from ZAP's active scan is resent by this profile")
     # A state-changing replay's body: the pinned member's checked bytes, bound into the request hash and, through the
@@ -2035,6 +2255,13 @@ def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str
     slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
     if state:
         slots["replay.body_encoded"] = findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii")
+    if bursts(prof, values):
+        # A race's read of the action's recorded uses: its finding's race row's
+        # read, or none, filled here so the argument hash binds both GETs (web.race_uses).
+        try:
+            slots["replay.uses"] = web.race_uses({"location": {"method": req["method"], "path": req["path"]}})
+        except VerifyError as exc:
+            raise profile.ProfileError(f"a race call's read of the action's uses comes from {web.TABLE_PATH}, which cannot be read: {exc}") from exc
     replay_of = {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
     # A call sends one control at most, and only ordinal 1 of a request sends it, whatever bound the profile names; the
     # run loop also holds it to a replay of exploit class work once it has read the catalog (control_refusal).
@@ -2964,7 +3191,8 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
                   slots: dict[str, Any], late: dict[str, Any], extra: dict[str, Any], signed_scope: dict[str, Any]) -> None:
     """Refuse (parse.ParseError) the records of a field whose parser holds them to the call that ran, as the parser's
     in fixed words: a canary-plant record of another op or document, a PyRIT export of another objective, brief,
-    attack, bound, obtain label or form, an Atomic row of another test. Records of any other field pass."""
+    attack, bound, obtain label or form, an Atomic row of another test, an api map candidate of a script the call did not
+    list. Records of any other field pass."""
     if field == "canary_documents":
         # The one record of a call that did what its profile asked, on the document id the harness handed the
         # tool: any other is the tool's word alone, refused as the parser's in fixed words.
@@ -2979,6 +3207,10 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
     elif field == "atomic_runs":
         # The one row of the test the call named, exit code 0; any other is the image's word alone (parse.atomic_check).
         parse.atomic_check(records, {**slots, **late}.get(parse.ATOMIC_TECHNIQUE_SLOT), {**slots, **late}.get(parse.ATOMIC_GUID_SLOT))
+    elif field == "api_endpoints":
+        # Each candidate's script is one the harness listed for this call; a script the tool names on its own word is
+        # refused (parse.api_map_check).
+        parse.api_map_check(records, call.get("api_map_scripts"))
 
 
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
@@ -3107,14 +3339,16 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     that names an account, NO_ACCOUNT for a call with no account id, ACCOUNT_UNLISTED for an id no one entry lists for
     the call's target, NO_SIGNIN_STEP for an entry with no sign-in step, ACCOUNT_PORT for a call to another port,
     ACCOUNT_SCHEME for one under another scheme, and ACCOUNT_HOST for a target that gives no header. A swap call
-    (accounts.SWAP_ROW) has its owner_account held by owner_check too, and any other call that names one is
-    refused in OWNER_NOT_SWAP or ACCOUNT_NOT_SIGNIN."""
+    (accounts.SWAP_ROW) and a seeded read (accounts.SEED_ROW) have their
+    owner_account held by owner_check too, and any other call that names one is
+    refused in OWNER_NOT_SWAP or ACCOUNT_NOT_SIGNIN. An upgrade call (accounts.UPGRADE_ROW) whose entry's
+    session is not a cookie sent as itself is refused in ACCOUNT_NOT_COOKIE, before any password is opened."""
     row = toolkey.Row(call["lane"], call["tool"], prof.data.get("catalog_profile"))
     if row not in accounts.PROFILES:
         if "account" in call or "owner_account" in call:
             raise profile.ProfileError(ACCOUNT_NOT_SIGNIN)
         return {}
-    if row != accounts.SWAP_ROW and "owner_account" in call:
+    if row not in accounts.TWO_ACCOUNTS and "owner_account" in call:
         raise profile.ProfileError(OWNER_NOT_SWAP)
     account = call.get("account")
     if not isinstance(account, str) or not account:
@@ -3127,7 +3361,9 @@ def account_slots(prof: profile.Profile, call: dict[str, Any], port: int | None,
     session = step.get("session") if isinstance(step, dict) else None
     if not isinstance(session, dict):
         raise profile.ProfileError(NO_SIGNIN_STEP)
-    if row == accounts.SWAP_ROW:
+    if row == accounts.UPGRADE_ROW and (session.get("kind") != "cookie" or session_send(session) != "header"):
+        raise profile.ProfileError(ACCOUNT_NOT_COOKIE)
+    if row in accounts.TWO_ACCOUNTS:
         owner_check(call, account, step, entries, signed_scope)
     out = {"account.kind": step.get("kind"), "account.path": step.get("path"), "account.username_field": step.get("username_field"),
            "account.pass_field": step.get("password_field"), "account.session_kind": session.get("kind"),
@@ -3429,11 +3665,22 @@ def passwords_gone(call: dict[str, Any], signed_scope: dict[str, Any], extra: di
 
 
 def signin_failure(records: Sequence[dict[str, Any]]) -> tuple[str, str, str] | None:
-    """The fixed sentence, failure word and class (SIGNIN_FAILURES) a sign-in call fails in when its record carries an
-    error word, or None for a record with none. The call fails once and files no sign-in record; nothing retries it.
-    parse.signin_v1 gives an error only from its own word list, so the fault entry it falls back on is never reached."""
+    """The fixed sentence, failure word and class (SIGNIN_FAILURES, UPGRADE_FAILURES) a sign-in call fails in when its
+    record carries an error word, or None for a record with none. The call fails once and files no sign-in record;
+    nothing retries it. Each parser gives an error only from its own word list, so the fault entry it falls back on is
+    never reached."""
     word = next((r.get("error") for r in records if r.get("error") is not None), None)
-    return None if word is None else SIGNIN_FAILURES.get(word, SIGNIN_FAILURES["fault"])
+    return None if word is None else (SIGNIN_FAILURES | UPGRADE_FAILURES).get(word, SIGNIN_FAILURES["fault"])
+
+
+def signin_failed(result: Result, extra: dict[str, Any], records: Sequence[dict[str, Any]], failed: tuple[str, str, str]) -> None:
+    """Fail the call on a sign-in, swap or seed line that ended in an error word (signin_failure): the line's records are
+    filed nowhere. A seeded read's committed change settles its outcome on them first (changelog.outcome), so a write
+    answered before a later read failed is named with its status in the change log, not left unknown;
+    a settled outcome is kept when the record is written."""
+    result.status, result.reasons, extra["failure"], result.failure_class = "failed", [failed[0]], "harness" if failed[2] == failure.INFRA_FATAL else "tool_exit", failed[2]
+    if "change_outcome" in extra:
+        extra["change_outcome"] = changelog.outcome(extra["change_outcome"], result.responses, list(records))
 
 
 def token_cut(proc: subprocess.CompletedProcess[bytes], output_cap: int, stopping: bool, mem_cut: bool) -> tuple[bool, bool]:
@@ -4237,8 +4484,7 @@ def _execute(
     public_key: Path,
     approval_doc: dict[str, Any] | None = None,
     ledger_path: Path | None = None,
-    allow_rootful: bool = False,
-    dry_run: bool = False,
+    allow_rootful: bool = False, dry_run: bool = False,
     lane_stopped: Callable[[], str | None] | None = None,
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
@@ -4246,8 +4492,7 @@ def _execute(
     run_killed: Callable[[], tuple[str, str] | None] | None = None,
     per_target: int = 1,
     reader: records.Reader | None = None,
-    *,
-    call_id: str,
+    *, call_id: str,
     held: Callable[[], bool] | None = None,
     kept: contextlib.ExitStack,
     statuses: tuple[str, ...] = findings.CANDIDATE,
@@ -4362,7 +4607,7 @@ def _execute(
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
         prof, _, raw = profile.read(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-        prof, values = burst_held(prof.as_called(inputs), rate)  # a race call's burst held to the scope's rate and its limit
+        prof, values = smugglex_held(burst_held(prof.as_called(inputs), rate, per_target), rate, per_target)  # a race call's burst and a smugglex call's unpaced run, each held to its share of the rate
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
         # The MCP server a lane mcp call reaches is the signed scope's entry for the call's target and this port.
@@ -5173,7 +5418,7 @@ def _execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
-                    address=address, per_target=per_target, budget=budget,
+                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values),
                 )
                 if verdict.reason is not None:
                     if verdict.failure_class is not None:
@@ -5807,7 +6052,7 @@ def _execute(
             if fields and routed:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
-                records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
+                records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields, scope=loot.SCOPES.get(entry.name))
         except sandbox.SandboxViolation:
             # The parser reached for something its sandbox denies. Output the target wrote can steer it there, and so can a
             # change to a parser, or to a library it loads, that needs a file, a sysctl or a Mach service the profile does
@@ -5894,7 +6139,7 @@ def _execute(
                 result.reasons, result.reason_code = [UNROUTED_REASON], UNROUTED_FIELD
             elif entry.record_field == "pages":
                 result.pages = named
-            elif entry.record_field == "alerts":
+            elif entry.record_field in ("alerts", "web_checks"):  # a ZAP alert, a smugglex check and a WCVS result each name their scheme, host and port, held alike
                 origin = {"scheme": values.get("scheme"), "port": values.get("port")}
                 extra["origin"] = origin
                 others = foreign_origins(records, call["target"], address, origin)
@@ -5907,7 +6152,7 @@ def _execute(
                     result.detail = [f"the scanner's report names {', '.join(others)}, an origin the gate did not approve for this call; nothing from it is used"]
                     result.reason_code = FOREIGN_ORIGINS
                 else:
-                    result.alerts = named
+                    result.alerts, result.web_checks = (named, None) if entry.record_field == "alerts" else (None, named)
             elif entry.record_field == "injections":
                 # An injection point speaks for the URL sqlmap tested, so that URL must be on the call's own origin. A
                 # profile whose typed inputs give no scheme or port leaves the origin unknown, and every record foreign.
@@ -5947,14 +6192,14 @@ def _execute(
                 miscount = None if bound.get("request_sha256") is None else replay_miscount(records, values["sends"], values.get("controls") or 0)
                 if otherwise:
                     # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
+                    result.status, extra["failure"] = "failed", "parser"
                     result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
                 elif miscount:
                     # Lines the call did not ask for, or fewer than it asked for, are not this call's replies, whatever hash each one carries.
-                    result.status = "failed"
-                    extra["failure"] = "parser"
-                    result.reasons = [miscount]
+                    result.status, extra["failure"], result.reasons = "failed", "parser", [miscount]
+                elif burst_unsent(records):
+                    # A race tool sends no copy when its read of the action's uses before the burst gave no count.
+                    unsent_failed(result, extra)
                 elif launch is not None and (witnessed := proxy_witness((call.get("replay_of") or {}).get("request_sha256"), extra.get("proxy"), records)) == PROXY_REQUEST:
                     # The proxy is the second witness: a replay whose proxy framed any request but the one built for
                     # the call, or fewer than the tool says it wrote, fails whatever the tool said, and keeps no reply.
@@ -6138,15 +6383,17 @@ def _execute(
                 result.pyrit_turns = named
             elif entry.record_field == "atomic_runs" and not foreign:
                 result.atomic_runs = named
-            elif entry.record_field in ("signins", "swaps") and not foreign and (failed := signin_failure(records)) is not None:
-                result.status, result.reasons, extra["failure"], result.failure_class = "failed", [failed[0]], "harness" if failed[2] == failure.INFRA_FATAL else "tool_exit", failed[2]
-            elif entry.record_field in ("signins", "swaps") and not foreign:
-                result.signins, result.swaps = (named, None) if entry.record_field == "signins" else (None, named)
+            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign and (failed := signin_failure(records)) is not None:
+                signin_failed(result, extra, records, failed)
+            elif entry.record_field in ("signins", "swaps", "upgrades") and not foreign:
+                result.signins, result.swaps, result.upgrades = (named if entry.record_field == f else None for f in ("signins", "swaps", "upgrades"))
             elif entry.record_field == "confirm_results" and not foreign:
                 # A confirm record names no address, so the foreign check below holds for it as for a probe.
                 result.confirm_results = named
             elif entry.record_field == "api_endpoints" and not foreign:
                 result.api_endpoints = named
+            elif entry.record_field == "exchanges":
+                _file_exchanges(result, extra, records, named, values, call, address)
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
@@ -6156,7 +6403,7 @@ def _execute(
                 result.detail = [f"the tool's output names {', '.join(foreign)}, an address the gate did not approve for this call; nothing from it is used"]
                 result.reason_code = FOREIGN_ADDRESSES
             else:
-                # Only the assets field reaches here: _BRANCHED admits seventeen fields and the arms above take the other sixteen.
+                # Only the assets field reaches here: every other field _BRANCHED admits has an arm above.
                 result.assets = named
     result.record = write_kept(result, extra, prof, values, model_pipe, signed_scope)
     return result

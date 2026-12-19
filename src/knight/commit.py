@@ -31,7 +31,10 @@ The address slot: an address holds at most `per_target` open commits of one
 engagement at a time. The check counts the starts nothing has closed yet
 (audit.open_starts) whose `address` is the call's, in one spelling
 (addresses.canonical), and refuses the call at `per_target`, naming each
-commit that holds the address and what frees it. It never waits. A call
+commit that holds the address and what frees it. It never waits. A race
+call's burst asks as though `per_target` were 1 and counts the starts at
+its target name too (burst_holders), so it starts only while no other call
+of the engagement is open at either. A call
 whose kill its daemon did not confirm keeps its start open (`unstopped`),
 so it holds its address until a halt reaches its daemon or knight reconcile
 confirms the kill and writes a `slot_release`. The call's own run asks that
@@ -212,6 +215,39 @@ def holders(entries: list[dict[str, Any]], address: str) -> list[int]:
     ]
 
 
+def _name(value: Any) -> str | None:
+    """A target name as the dispatcher keys it (dispatch._key: lower case, a trailing dot dropped), or None for a value
+    that is not text or holds no name."""
+    if not isinstance(value, str) or not value.rstrip("."):
+        return None
+    return value.lower().rstrip(".")
+
+
+def burst_holders(entries: list[dict[str, Any]], address: str, target: Any) -> list[int]:
+    """The chain entries of the open starts a race call's burst waits on, oldest first: each start `holders` counts at
+    its address, and each other start of the engagement, the osint lane's left out, whose target is the burst's target
+    name in the dispatcher's spelling. Another run's lookup of one name may give another address, so the address alone
+    would let two bursts at one name land together."""
+    own = _name(target)
+    named = {
+        e["seq"]
+        for e in audit.open_starts(entries)
+        if own is not None and isinstance(e.get("data"), dict) and e["data"].get("lane") != OSINT_LANE and _name(e["data"].get("target")) == own
+    }
+    return sorted(named | set(holders(entries, address)))
+
+
+def burst_busy(address: str, target: Any, held_by: list[int]) -> str:
+    """Why a race call's burst is refused while `held_by`, the commits at its address or at its target name, are open."""
+    calls = (f"the call at audit chain entry {held_by[0]} is" if len(held_by) == 1 else
+             "the calls at audit chain entries " + ", ".join(str(seq) for seq in held_by[:-1]) + f" and {held_by[-1]} are")
+    return (
+        f"{calls} open at this race call's address {address} or its target {target}, and a race call's burst starts only while"
+        " no other call of the engagement is open at either, whatever per_target allows; it may start once each such call's"
+        " outcome says its containers are gone, or knight reconcile or knight halt releases it"
+    )
+
+
 def busy(address: str, held_by: list[int], per_target: int) -> str:
     """Why a call is refused while `held_by`, the commits at its address, fill its `per_target` slots."""
     if len(held_by) == 1:
@@ -288,6 +324,7 @@ def check(
     address: str | None = None,
     per_target: int = 1,
     budget: Deadline | None = None,
+    burst: bool = False,
 ) -> Verdict:
     """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
@@ -295,8 +332,11 @@ def check(
     the plan record a batch approval was signed against, or None. `halted`, `halts_seen`, `window_now` and
     `approval_now` are read by the caller under the chain's lock (`last_moment`); left out, as the read-only check
     before the call's first container leaves them, they refuse nothing. `address` is the address the call's guard
-    opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted. `budget` is the
-    call's budget before its commit (`Deadline`), read last; one with nothing left refuses, as `infra_transient`.
+    opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted. A race call's burst
+    (`burst`, run.bursts) asks the slot as though `per_target` were 1, and its target name too (`burst_holders`), so it
+    starts only while no other call of the engagement is open at its address or at its target name, in any run of this
+    Knight home and under any `per_target`. `budget` is the call's
+    budget before its commit (`Deadline`), read last; one with nothing left refuses, as `infra_transient`.
     """
     late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
     if late is not None:
@@ -310,10 +350,14 @@ def check(
         reason, claim = decision.claim_check(entries, call, ref, verified_scope, expect_entry)
         if reason is not None:
             return Verdict(reason, claim_refused=True)
-    if address is not None:
+    # Knight's own scheduling, never the target's doing, so no run credential counts either slot's refusal (failure.counted).
+    if address is not None and burst:
+        held_by = burst_holders(entries, address, call.get("target"))
+        if held_by:
+            return Verdict(burst_busy(address, call.get("target"), held_by), failure_class=failure.INFRA_TRANSIENT)
+    elif address is not None:
         held_by = holders(entries, address)
         if len(held_by) >= per_target:
-            # Knight's own scheduling, never the target's doing, so no run credential counts it (failure.counted).
             return Verdict(busy(address, held_by, per_target), failure_class=failure.INFRA_TRANSIENT)
     if budget is not None and budget.left() <= 0:
         # Read last and under the lock, so a commit that waited on the lock past the budget's end is refused too, and

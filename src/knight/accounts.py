@@ -38,9 +38,16 @@ TOOL_KEY_ENTRY = toolkey.TOOL_KEY_ENTRY
 # The account route's table: the profiles that take a test account's sealed password on their standard input. It
 # stands beside toolkey.PROFILES, the token table; scripts/check_repo.py STDIN_KEY_PROFILES is the two together, held
 # equal by tests/test_profile.py.
-# The swap profile takes two, the owner's and the actor's, as a pair of frames (container.key_feed).
+# The swap profile takes two, the owner's and the actor's, as a pair of frames (container.key_feed). The
+# upgrade profile takes one, as the account profile does.
 SWAP_ROW = toolkey.Row("web", "signin", "swap")
-PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW)
+# The seed profile takes the same two frames, and writes one canary into the
+# owner's object before it reads.
+SEED_ROW = toolkey.Row("web", "signin", "seed")
+UPGRADE_ROW = toolkey.Row("web", "signin", "upgrade")
+PROFILES: tuple[toolkey.Row, ...] = (toolkey.Row("web", "signin", "account"), SWAP_ROW, SEED_ROW, UPGRADE_ROW)
+# The rows whose call names an owner beside its account and signs both in by one step (run.account_slots).
+TWO_ACCOUNTS: tuple[toolkey.Row, ...] = (SWAP_ROW, SEED_ROW)
 
 
 # The fewest bytes the password half of `<user name>:<password>` may hold. The tool splits

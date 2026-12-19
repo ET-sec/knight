@@ -489,6 +489,33 @@ def test_approve_call_fills_exec_sha256_from_a_dry_run(lab, keys, tmp_path, caps
     assert not out.exists()
 
 
+# A step list is shown whole, in the ASCII word its argv passes, before
+# a person signs it. Failed before the steps input existed: the browse profile refused the call's steps input, so the
+# dry run raised and approve --call wrote nothing.
+BROWSE_STEPS = [{"type": "open", "path": "/login"}, {"type": "click", "role": "button", "name": "Log in"}, {"type": "capture"}]
+BROWSE_WORD = '[{"path":"/login","type":"open"},{"name":"Log in","role":"button","type":"click"},{"type":"capture"}]'
+BROWSE_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "playwright", "profile": "browse", "target": "juice-shop.lab.test",
+               "inputs": {"scheme": "http", "port": 3000, "steps": BROWSE_STEPS}}
+
+
+def test_approve_call_shows_the_step_list_as_its_word_before_signing(lab, keys, tmp_path, capsys, monkeypatch):
+    call, out = tmp_path / "browse.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(file_call(lab, keys, BROWSE_CALL)))
+    capsys.readouterr()
+    seen = []
+    real = approval.sign
+    monkeypatch.setattr(approval, "sign", lambda *a, **k: seen.append(capsys.readouterr().out) or real(*a, **k))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    assert seen == [f"playwright on juice-shop.lab.test:  steps {BROWSE_WORD}\n"]
+    assert json.loads(out.read_text())["exec_sha256"] == binding.exec_sha256("web", "playwright", "browse", BROWSE_CALL["inputs"])
+
+
+def test_a_plan_candidate_or_call_shows_its_steps_in_the_word_form_and_nothing_for_no_steps():
+    assert cli._steps_shown(BROWSE_CALL) == f"  steps {BROWSE_WORD}" and BROWSE_WORD == profile.steps_word(BROWSE_STEPS)
+    assert BROWSE_WORD.isascii() and cli._steps_shown({**BROWSE_CALL, "inputs": {**BROWSE_CALL["inputs"], "steps": [{"type": "open", "path": "/\u00e9"}]}}) == ""
+    assert cli._steps_shown(ZAP_CALL) == "" and cli._steps_shown(None) == "" and cli._steps_shown({"inputs": []}) == ""
+
+
 def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, capsys):
     # knight run refuses metasploit, a tool on the catalog's grandfather list, so there is no call to bind.
     call, out = tmp_path / "call.json", tmp_path / "approval.json"

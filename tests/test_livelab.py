@@ -408,6 +408,74 @@ def test_agents_profile_removes_the_agents_services_when_the_body_fails_and_when
         pass
 
 
+# --- the staging profile removes its own services (the lab commit) ---------------------------------------
+# main's pinned down line leaves staging out as it leaves agents out, so the live test that starts the staging profile
+# removes the edge, the cache and the origin itself, through livelab.staging_profile, by the agents profile's rules
+# above. Each test below failed before livelab.staging_profile existed: there was no helper to find.
+# The calls that may name the staging profile in lab.up: livelab's own, and a unit test that runs it against a stand-in.
+STAGING_STARTERS = {
+    "livelab.py::staging_profile",
+    "test_lab.py::test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_status",
+}
+
+
+def _starts_staging(node: ast.AST) -> bool:
+    """Whether `node` is a call of lab.up that names the staging profile with anything but a literal False."""
+    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "lab.up"
+            and any(k.arg == "staging" and not (isinstance(k.value, ast.Constant) and k.value.value is False) for k in node.keywords))
+
+
+def test_only_livelab_starts_the_staging_profile():
+    found = set()
+    for path in sorted(TESTS.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(_starts_staging(n) for n in ast.walk(function)):
+                found.add(f"{path.relative_to(TESTS).as_posix()}::{function.name}")
+        if any(_starts_staging(n) for n in ast.walk(ast.Module(body=[n for n in tree.body if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))], type_ignores=[]))):
+            found.add(f"{path.relative_to(TESTS).as_posix()}::<module>")
+    assert found == STAGING_STARTERS
+
+
+def test_staging_profile_removes_the_staging_services_when_the_body_fails_and_when_the_lab_does_not_come_up(monkeypatch):
+    from knight import lab
+
+    asked: list[object] = []
+
+    def docker(*args: str, daemon: object = None, **options: object) -> types.SimpleNamespace:
+        asked.append(args)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", docker)
+    services = ["origin", "cache", "edge"]
+    assert livelab.profile_services(lab.STAGING) == services
+    removed = ("compose", "-p", lab.PROJECT, "-f", str(lab.compose_file()), "--profile", lab.STAGING,
+               "rm", "--stop", "--force", *services)
+    for profiles in ({}, {"injection": True}):
+        asked.clear()
+        with pytest.raises(BodyFailed), livelab.staging_profile(**profiles):
+            raise BodyFailed("forced in the middle of the test")
+        assert asked == [("up", {**profiles, "staging": True}), removed], profiles
+
+    def failed_up(**profiles: bool) -> None:
+        asked.append(("up", profiles))
+        raise lab.LabError("lab did not become healthy")
+
+    monkeypatch.setattr(lab, "up", failed_up)
+    asked.clear()
+    with pytest.raises(lab.LabError), livelab.staging_profile():
+        pass
+    assert asked == [("up", {"staging": True}), removed]
+    monkeypatch.setattr(lab, "up", up)
+    monkeypatch.setattr(livelab, "docker", lambda *a, **o: types.SimpleNamespace(returncode=1, stdout="", stderr="no such service"))
+    with pytest.raises(AssertionError, match="the staging services were not removed: no such service"), livelab.staging_profile():
+        pass
+
+
 # --- the mcp profile removes its own services -----------------------
 # main's pinned down line leaves mcp out as it leaves ai out, so a live test that starts the mcp profile removes its
 # services itself, through livelab.mcp_profile, by the ai profile's rules above. Each test below failed before
@@ -656,7 +724,7 @@ def test_an_install_that_fails_or_leaves_a_tool_out_fails_every_live_test_that_a
 
     monkeypatch.setattr(cli, "main", main)
     for _ in range(2):
-        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'invoke-atomic', 'mcp-scan', 'naabu', 'nmap', 'pyrit', 'scrapling', 'zap'\]"
+        with pytest.raises(pytest.fail.Exception, match=rf"exited {code} and left \['garak', 'invoke-atomic', 'mcp-scan', 'naabu', 'nmap', 'playwright', 'pyrit', 'scrapling', 'smugglex', 'web-cache-vulnerability-scanner', 'zap'\]"
                                                         r" out of the manifest:\nthe install said this"):
             livelab.installed_tools(tmp_path_factory)
     assert len(calls) == 1 and calls[0][:3] == ["tools", "install", "--accept-lock"]
@@ -882,3 +950,64 @@ def test_the_m3b_exit_tests_approve_signs_the_active_call_with_the_argument_hash
     signed = approval.load_json(out, "approval")
     assert signed["args_sha256"] == json.loads(shown.out)["args_sha256"]
     assert json.loads(call.read_text())["args_sha256"] == signed["args_sha256"]
+
+
+class _Session:
+    """What tests/conftest.py pytest_sessionstart reads of a session: its config, with a terminal reporter, a writer
+    that keeps each line and the cleanups pytest runs once it is done with the session."""
+
+    def __init__(self, terminal: bool = True, worker: bool = False) -> None:
+        self.config = self
+        self.lines: list[str] = []
+        self.cleanups: list = []
+        self.pluginmanager = types.SimpleNamespace(has_plugin=lambda name: terminal and name == "terminalreporter")
+        if worker:
+            self.workerinput = {"workerid": "gw0"}
+
+    def get_terminal_writer(self):
+        return types.SimpleNamespace(line=self.lines.append)
+
+    def add_cleanup(self, func) -> None:
+        self.cleanups.append(func)
+
+
+def test_the_disk_line_shows_at_the_sessions_start_and_end_with_the_lab_switch_alone(monkeypatch):
+    # The runner's disk for the browser image is the unknown that matters, so a lab
+    # session prints `df -h /` as it starts and once it is done, and no other session prints it.
+    # The same hook checks the OPA KNIGHT_TEST_OPA names first, which reads that file; with the
+    # variable unset the check passes at once, so this test reaches only the disk line.
+    monkeypatch.delenv("KNIGHT_TEST_OPA", raising=False)
+    monkeypatch.setenv("KNIGHT_LAB_TESTS", "1")
+    session = _Session()
+    conftest.pytest_sessionstart(session)
+    assert len(session.lines) == 1 and session.lines[0].startswith("df -h / at the session's start: "), session.lines
+    assert "Avail" in session.lines[0] and "\n" not in session.lines[0]
+    assert len(session.cleanups) == 1
+    session.cleanups[0]()
+    assert len(session.lines) == 2 and session.lines[1].startswith("df -h / at the session's end: "), session.lines
+    # A pytest-xdist worker writes to no terminal, and a session with no terminal reporter has none to write to.
+    for quiet in (_Session(worker=True), _Session(terminal=False)):
+        conftest.pytest_sessionstart(quiet)
+        assert quiet.lines == quiet.cleanups == []
+    for value in ("0", None):
+        if value is None:
+            monkeypatch.delenv("KNIGHT_LAB_TESTS")
+        else:
+            monkeypatch.setenv("KNIGHT_LAB_TESTS", value)
+        off = _Session()
+        conftest.pytest_sessionstart(off)
+        assert off.lines == off.cleanups == []
+
+
+def test_a_df_that_fails_says_so_on_its_line(monkeypatch):
+    def failed(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="df: /: No such file or directory\n")
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    assert livelab.disk_line("end") == "df -h / at the session's end: exited 1 with 'df: /: No such file or directory'"
+
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("df")
+
+    monkeypatch.setattr(subprocess, "run", missing)
+    assert livelab.disk_line("start") == "df -h / at the session's start: did not run (FileNotFoundError)"

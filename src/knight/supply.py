@@ -106,19 +106,35 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # which fetches each one by an ADD --checksum line the Docker build checks (`_checked_adds`), fetches nothing else at
 # build and nothing at run time. invoke-atomic leaves this set in the commit that pins a release whose upstream signs
 # it in a form Knight checks; PowerShell from Microsoft's signed apt repository, which needs a supply kind Knight does
-# not have, is still open.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
+# not have, is still open. playwright joined on the date in its trust row: browser/ builds from Microsoft's
+# Playwright image pinned by digest and installs its wheels pinned by hash, and browser/tool.lock names the two
+# Linux wheels by those hashes.
+# smugglex joined on 2026-12-07 because its upstream publishes no signature Knight can
+# check: release v0.4.0 carries only a .sha256 file beside each Linux tarball, and no .asc, .sig or Sigstore bundle.
+# The install trusts the prebuilt binary in those tarballs by its SHA-256 alone; Knight does not build smugglex from
+# source. Its control is smugglex/tool.lock, which pins both tarballs by SHA-256 and size, and smugglex/Dockerfile,
+# which fetches each by an ADD --checksum line the Docker build checks (`_checked_adds`) and fetches nothing else at
+# build and nothing at run time. The .sha256 files are the second place to compare a hash. smugglex leaves this set in
+# the commit that pins a release its upstream signs in a form Knight checks.
+# The Web Cache Vulnerability Scanner was on this set from 2026-12-10 until Knight built it from source
+# through the Go module proxy, as naabu is built: its trust row is gosumdb, and
+# it is held by go.sum, not by name.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex"})
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
-# says: garak, mcp-scan and pyrit have no signer to check, and ZAP and Scrapling wait for
-# spike P3.
+# says: garak, mcp-scan and pyrit have no signer to check, ZAP and Scrapling wait until somebody confirms what their
+# upstreams sign, and Playwright's wheels carry an attestation Knight has no Sigstore verifier to check.
 _NO_ATTESTATION = "installs by pinned hash only: PyPI publishes no attestation for its release, so there is no signer to check"
 _UNTIL_P3 = "installs without one, since nobody has yet confirmed what its upstream signs"
 # invoke-atomic's upstreams are not on PyPI, so the PyPI sentence would be false for it.
+# smugglex, a GitHub release, takes the same words.
 _NO_SIGNATURE = "installs by pinned hash only: its upstreams publish no signature Knight can check"
+_NO_VERIFIER = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
+                "that attestation")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
-                "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE}
+                "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
+                "smugglex": _NO_SIGNATURE}
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -632,9 +648,11 @@ def _catalog_tools(repo: Path) -> Any:
         raise LockError(f"catalog/tools.yaml: cannot be read: {exc}") from exc
 
 
-def lock_problems(root: Path | None = None) -> list[str]:
+def lock_problems(root: Path | None = None, today: datetime.date | None = None) -> list[str]:
     """Every problem with the tool locks in the checkout; empty when each folder that takes a lock holds one that
-    reads, names its trust row's tool and signer and the pins its folder builds from, and no other folder holds one."""
+    reads, names its trust row's tool and signer and the pins its folder builds from, and no other folder holds one.
+    Given `today`, any lock that came out inside its row's cooldown is one too (`cooldown`): a tool exempt by name's, an
+    openpgp tool's and a Go build's from source (kind gosumdb) alike."""
     repo = _repo(root)
     try:
         locked = locked_folders(repo)
@@ -662,6 +680,8 @@ def lock_problems(root: Path | None = None) -> list[str]:
             found.append(message)
             continue
         found.extend(pin_problems(repo / name, entry, rows[tool]))
+        if today is not None and (early := cooldown(entry, rows[tool], today)) is not None:
+            found.append(f"{name}/{LOCK}: {early}")
     return found
 
 
@@ -670,7 +690,9 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
 
     The lock names its row's tool and signer, every address it names is on one of the row's hosts, and each artifact
     is the one the folder builds today: for openpgp a file the Dockerfile copies from the verified artifacts, with no
-    ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod; for registry_digest the
+    ADD fetching anything during the build; for gosumdb the module line of go.sum and go.mod, with one download from the
+    Go module proxy alone, go.sum held unchanged across it, every other RUN sealed but a pinned Alpine package install
+    (`_go_runs`), every base pinned by digest (`_digest_bases`) and nothing else fetched (`_fetches`); for registry_digest the
     Dockerfile's base; for pypi_hash a hash requirements.txt pins for the same version; and for none, an upstream that
     signs nothing, an ADD line that fetches the artifact's url checked against its SHA-256 (`_checked_adds`), with no
     RUN that fetches (`_fetches`) and every base pinned by digest (`_digest_bases`). A folder whose kind pins
@@ -701,7 +723,7 @@ def pin_problems(path: Path, entry: dict[str, Any], row: TrustRow) -> list[str]:
         if row.kind == "openpgp":
             found.extend(_copied(path, shown, entry) + _file_versions(shown, entry))
         elif row.kind == "gosumdb":
-            found.extend(_modules(path, shown, entry))
+            found.extend(_modules(path, shown, entry) + _go_runs(path) + _digest_bases(path) + _fetches(path, go=True))
         elif row.kind == "registry_digest":
             found.extend(_bases(path, shown, entry) + _digest_bases(path) + _fetches(path))
         elif row.kind == "pypi_hash":
@@ -863,13 +885,17 @@ def _exec_form(line: str) -> list[str] | None:
     return argv if isinstance(argv, list) and all(isinstance(a, str) for a in argv) else None
 
 
-def _fetches(path: Path, *, adds_checked: bool = False) -> list[str]:
+def _fetches(path: Path, *, adds_checked: bool = False, go: bool = False) -> list[str]:
     """A build of a tool with no signer identity fetches nothing of its own: no RUN or ADD line of the Dockerfile at
     `path` names an address or curl, wget, apt-get or apk, no ADD takes a git address, and no RUN takes a
     here-document, whose lines are not RUN lines and so would go unread. Its pinned base and its hashed requirements
     are all it pulls. With `adds_checked`, for an upstream that signs nothing (kind none), the ADD lines are
-    `_checked_adds`'s to judge, and this reads the RUN lines alone."""
+    `_checked_adds`'s to judge, and this reads the RUN lines alone. With `go`, for a Go build from source (kind
+    gosumdb), an Alpine package install `_go_runs` lets through, every package pinned by version, and a sealed
+    `apk del`, which removes packages and fetches nothing, are the RUN lines that may name apk."""
     found = []
+    held = ("a Go build from source is held by go.sum and its one checked download" if go
+            else "a tool with no signer identity is held by its pins alone")
     for line in _logical_lines((path / "Dockerfile").read_text(encoding="utf-8")):
         words = line.split(" ")
         if words[0].upper() not in (("RUN",) if adds_checked else ("RUN", "ADD")):
@@ -878,14 +904,16 @@ def _fetches(path: Path, *, adds_checked: bool = False) -> list[str]:
             # A here-document's body follows on lines of its own, which this check reads as other
             # instructions.
             found.append(f"{path.name}/Dockerfile: RUN takes a here-document (<<), whose lines the pin check does not "
-                         f"read; a tool with no signer identity is held by its pins alone, so its build runs none: {line}")
+                         f"read; {held}, so its build runs none: {line}")
+        if go and (_pinned_apk(line) or _sealed_apk_del(line)):
+            continue
         named = FETCHES.search(line)
         what = named.group(0) if named is not None else None
         if what is None and words[0].upper() == "ADD" and any(GIT_ADDRESS.fullmatch(w) for w in words[1:]):
             what = "a URL"
         if what is not None:
-            found.append(f"{path.name}/Dockerfile: {words[0]} fetches during the build ({what}); a tool with no signer "
-                         f"identity is held by its pins alone, so its build fetches nothing: {line}")
+            found.append(f"{path.name}/Dockerfile: {words[0]} fetches during the build ({what}); {held}, "
+                         f"so its build fetches nothing: {line}")
     return found
 
 
@@ -923,6 +951,161 @@ def _sealed_runs(path: Path) -> list[str]:
             found.append(f"{path.name}/Dockerfile: a RUN without --network=none as its one flag; a tool whose upstream "
                          f"signs nothing fetches only by its checked ADD lines: {line}")
     return found
+
+
+# A Go build from source (kind gosumdb) reaches the network in one Go step: the download of every module go.mod names,
+# each checked against go.sum, from the Go module proxy alone, the host the trust row names, so nothing falls back to a
+# fetch from a module's own host (direct). Before it the stage keeps the committed go.sum aside, and right after it a
+# sealed step holds the image's go.sum to that copy and checks every downloaded module against it, so the offline
+# build reads exactly the committed sums.
+GO_DOWNLOAD = "RUN go mod download"
+GO_SUM_KEPT = "COPY go.sum /knight/go.sum"
+GO_SUM_CHECK = "RUN --network=none cmp go.sum /knight/go.sum && go mod verify"
+GO_PROXY = "https://proxy.golang.org"
+# An Alpine package a networked install step of a Go build from source may install, named with its exact version; such
+# steps are the only other ones with the network, and naabu has two. apk checks each package against the signing keys
+# of the base image, which is pinned by digest.
+APK_PINNED = re.compile(r"[a-z0-9][a-z0-9._+-]*=[0-9][0-9A-Za-z._+~-]*")
+
+
+def _pinned_apk(line: str) -> bool:
+    """`line` is an exec-form RUN with no flag of its own that runs `apk add --no-cache`, with at most `--upgrade` beside
+    it and one or more packages, each pinned by version (`APK_PINNED`)."""
+    if not line.startswith("RUN ["):
+        return False
+    argv = _exec_form(line)
+    if argv is None or argv[:3] != ["apk", "add", "--no-cache"]:
+        return False
+    packages = [arg for arg in argv[3:] if arg != "--upgrade"]
+    return bool(packages) and argv[3:].count("--upgrade") <= 1 and all(APK_PINNED.fullmatch(arg) for arg in packages)
+
+
+def _sealed_apk_del(line: str) -> bool:
+    """`line` is a sealed exec-form RUN of `apk del`, which removes packages and fetches nothing."""
+    if not line.startswith("RUN --network=none ["):
+        return False
+    argv = _exec_form(line)
+    return argv is not None and argv[:2] == ["apk", "del"] and not any("://" in arg for arg in argv)
+
+
+def _go_runs(path: Path) -> list[str]:
+    """A Go build from source (kind gosumdb) gives the network to one step alone, as kind none gives it to none
+    (`_sealed_runs`): exactly one `GO_DOWNLOAD`, whose stage keeps the committed go.sum aside (`GO_SUM_KEPT`) and sets
+    `GOPROXY` to the module proxy alone (`GO_PROXY`) by ENV before it, and which `GO_SUM_CHECK` follows at once. Every
+    other RUN starts `RUN --network=none` and takes no other flag, but an Alpine package install whose every package is
+    pinned by version (`_pinned_apk`), which naabu's build needs for its C library and the image it runs in. Up to
+    the download its stage holds only the lines `_go_stage` allows, and after it sets none of `GO_ENV_REFUSED`
+    (`_go_env`). No line is a parser directive or ends in a backslash, for the reasons `_sealed_runs` gives."""
+    shown = f"{path.name}/Dockerfile"
+    found = []
+    raw = (path / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    for number, line in enumerate(raw, start=1):
+        if PARSER_DIRECTIVE.match(line.strip()):
+            found.append(f"{shown}:{number}: a parser directive changes what the build pulls or how its lines are read; "
+                         "a Go build from source takes none")
+        if line.rstrip().endswith("\\"):
+            found.append(f"{shown}:{number}: a continued line; a Go build from source writes each instruction on one "
+                         "line, so the check reads what Docker runs")
+    lines = [line for line in _logical_lines("\n".join(raw)) if line and not line.startswith("#")]
+    downloads = [number for number, line in enumerate(lines) if line == GO_DOWNLOAD]
+    if len(downloads) != 1:
+        found.append(f"{shown}: holds {len(downloads)} `{GO_DOWNLOAD}` lines; a Go build from source downloads once, "
+                     "every module go.mod names, and nothing else it runs reaches the network")
+    for line in lines:
+        if line.split(" ")[0].upper() == "RUN" and line != GO_DOWNLOAD and not SEALED_RUN.fullmatch(line) \
+                and not _pinned_apk(line):
+            found.append(f"{shown}: a RUN with the network that is neither the one `go mod download` nor an Alpine "
+                         f"package install pinned by version; every other step runs with --network=none as its one "
+                         f"flag: {line}")
+    if len(downloads) == 1:
+        at = downloads[0]
+        stage = lines[max((n for n in range(at) if FROM_LINE.fullmatch(lines[n])), default=0):at]
+        if GO_SUM_KEPT not in stage:
+            found.append(f"{shown}: no `{GO_SUM_KEPT}` before the download in its stage, so nothing keeps the committed "
+                         "go.sum to hold the image's to")
+        proxies = [word.removeprefix("GOPROXY=") for line in stage if line.split(" ")[0].upper() == "ENV"
+                   for word in line.split(" ")[1:] if word.startswith("GOPROXY=")]
+        proxy = proxies[-1] if proxies else None
+        if proxy != GO_PROXY:
+            found.append(f"{shown}: the download's GOPROXY is {proxy or 'unset, so Go falls back to a direct fetch'}, "
+                         f"not {GO_PROXY} alone, the one host of the trust row the build fetches from")
+        if lines[at + 1:at + 2] != [GO_SUM_CHECK]:
+            found.append(f"{shown}: the step after `go mod download` is not `{GO_SUM_CHECK}`, so nothing holds go.sum "
+                         "unchanged across the download and checks every module against it")
+        start = max((n for n in range(at) if FROM_LINE.fullmatch(lines[n])), default=0)
+        end = next((n for n in range(at + 1, len(lines)) if FROM_LINE.fullmatch(lines[n])), len(lines))
+        found.extend(_go_stage(shown, lines[start:at]))
+        found.extend(_go_env(shown, lines[at + 1:end]))
+    return found
+
+
+# The lines the download's stage holds before the download.
+# A list of the variables to refuse let other ways to set where Go fetches modules
+# through: `go env -w` in a sealed step, a copy of the file Go reads its settings from, a `SHELL`, a quoted name, a stage
+# built on an earlier one, or another value in the one `GOFLAGS`. So the stage is held to the lines a Go build from source
+# needs before its download instead: a FROM naming an image by digest, a WORKDIR, these two copies, Alpine packages
+# pinned by version (`_pinned_apk`) and one ENV line that sets each of these settings once, to one of its values.
+GO_STAGE_COPIES = ("COPY go.mod go.sum ./", GO_SUM_KEPT)
+GO_STAGE_ENV = {"CGO_ENABLED": ("0", "1"), "GOFLAGS": ("-mod=readonly",), "GOTOOLCHAIN": ("local",),
+                "GOPROXY": (GO_PROXY,)}
+GO_STAGE_NEEDED = ("GOFLAGS", "GOTOOLCHAIN", "GOPROXY")
+GO_STAGE_SETTINGS = ", ".join(f"{name}={' or '.join(values)}" for name, values in GO_STAGE_ENV.items())
+# What changes where Go fetches a module or how it checks one. After the download its stage sets none of these: the
+# network is sealed there, so none of them could fetch a module. Before it `_go_stage` lets the download's ENV line set
+# only `GOPROXY` and `GOFLAGS` of them, each to the one value `GO_STAGE_ENV` holds, so that line stays the one place a
+# Go build from source sets them.
+GO_ENV_REFUSED = ("GOPROXY", "GOFLAGS", "GONOPROXY", "GOPRIVATE", "GONOSUMDB", "GOSUMDB", "GOINSECURE", "GOENV")
+
+
+def _go_stage(shown: str, stage: list[str]) -> list[str]:
+    """Each way the download's stage, from its FROM up to the download, holds a line `GO_STAGE_COPIES`,
+    `GO_STAGE_ENV` and `_pinned_apk` do not allow, or its one ENV line leaves a setting of `GO_STAGE_NEEDED` unset."""
+    found = []
+    base = FROM_LINE.fullmatch(stage[0]) if stage else None
+    if base is None or not DIGEST_REF.fullmatch(base["ref"]):
+        found.append(f"{shown}: the download's stage does not start from an image pinned by digest; a stage built on "
+                     f"an earlier one takes on settings this check does not read: {stage[0] if stage else ''}")
+    envs = [line for line in stage[1:] if line.split(" ")[0].upper() == "ENV"]
+    for line in stage[1:]:
+        if line.split(" ")[0].upper() not in ("ENV", "WORKDIR") and line not in GO_STAGE_COPIES and not _pinned_apk(line):
+            found.append(f"{shown}: before the download its stage holds a line a Go build from source does not need "
+                         f"there; it holds only a WORKDIR, `{GO_STAGE_COPIES[0]}`, `{GO_SUM_KEPT}`, Alpine packages "
+                         f"pinned by version and one ENV line: {line}")
+    found.extend(f"{shown}: before the download its stage holds a second ENV line; a Go build from source sets its "
+                 f"module settings in one: {line}" for line in envs[1:])
+    if not envs:
+        found.append(f"{shown}: before the download its stage holds no ENV line, so nothing sets "
+                     f"{', '.join(GO_STAGE_NEEDED)}")
+        return found
+    names = []
+    for word in envs[0].split(" ")[1:]:
+        name, equals, value = word.partition("=")
+        if not equals or value not in GO_STAGE_ENV.get(name, ()) or name in names:
+            found.append(f"{shown}: the download's ENV line holds `{word}`; it sets each of {GO_STAGE_SETTINGS} once "
+                         f"and nothing else: {envs[0]}")
+        names.append(name)
+    found.extend(f"{shown}: the download's ENV line does not set {name}: {envs[0]}"
+                 for name in GO_STAGE_NEEDED if name not in names)
+    return found
+
+
+def _env_settings(line: str) -> list[str]:
+    """The name of each variable an ENV or `ARG` instruction sets. ENV's other form, `ENV name value`, sets one variable
+    to the rest of the line; `ARG` sets build arguments, which a RUN sees as variables too."""
+    keyword, _, rest = line.partition(" ")
+    words = rest.split()
+    if keyword.upper() not in ("ENV", "ARG") or not words:
+        return []
+    if keyword.upper() == "ENV" and "=" not in words[0]:
+        return [words[0]]
+    return [word.split("=", 1)[0] for word in words]
+
+
+def _go_env(shown: str, after: list[str]) -> list[str]:
+    """Each ENV or `ARG` line of the download's stage after the download that sets one of `GO_ENV_REFUSED`."""
+    return [f"{shown}: after the download its stage sets {name}, which moves where Go fetches modules or how it checks "
+            f"them; a Go build from source sets none of {', '.join(GO_ENV_REFUSED)} after its download: {line}"
+            for line in after for name in _env_settings(line) if name in GO_ENV_REFUSED]
 
 
 def _checked_adds(path: Path, shown: str, entry: dict[str, Any]) -> list[str]:
@@ -1455,6 +1638,17 @@ def stage(folder: str, lock: bytes, workdir: Path, *, root: Path | None = None,
     return context
 
 
+def cooldown(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> str | None:
+    """Why lock `entry` came out too recently on `today` for its trust row's cooldown, or None. fetch refuses such a
+    lock, of kind openpgp or gosumdb, and so do the install of a tool exempt by name, which fetches nothing, and
+    scripts/check_repo.py for every lock."""
+    released = datetime.date.fromisoformat(entry["released"])
+    if (today - released).days < row.cooldown_days:
+        return (f"{row.tool} {entry['version']} came out on {released}, under the {row.cooldown_days}-day cooldown its "
+                f"trust row sets; it can be fetched from {released + datetime.timedelta(days=row.cooldown_days)}")
+    return None
+
+
 def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> list[dict[str, Any]]:
     """The file artifacts of `entry` to fetch on the host, once the lock and the row allow a fetch at all."""
     found = _lock_shape(entry)
@@ -1470,15 +1664,15 @@ def _fetchable(entry: dict[str, Any], row: TrustRow, today: datetime.date) -> li
         raise FetchError(f"{row.tool}: the trust row pins no identity (kind {row.kind}); nobody has confirmed "
                          "what its upstream signs, so Knight fetches nothing for it")
     if row.kind == "gosumdb":
-        # The pinned Go builder fetches the module and checks it against go.sum, which the lock's h1: line matches.
+        # The pinned Go builder fetches the module and checks it against go.sum, which the lock's h1: line matches. The
+        # cooldown holds it all the same.
+        if (early := cooldown(entry, row, today)) is not None:
+            raise FetchError(early)
         return []
     if row.kind != "openpgp":
         raise FetchError(f"{row.tool}: Knight has no verifier for kind {row.kind}, so it fetches nothing for it")
-    released = datetime.date.fromisoformat(entry["released"])
-    if (today - released).days < row.cooldown_days:
-        raise FetchError(f"{row.tool} {entry['version']} came out on {released}, under the {row.cooldown_days}-day "
-                         "cooldown its trust row sets; it can be fetched from "
-                         f"{released + datetime.timedelta(days=row.cooldown_days)}")
+    if (early := cooldown(entry, row, today)) is not None:
+        raise FetchError(early)
     files = entry["artifacts"]
     if len(files) != 1:
         raise FetchError(f"{row.tool}: an openpgp lock names one artifact, the file its detached signature signs, and "
@@ -2552,6 +2746,8 @@ def _install_one(listed: dict[str, str], folder_of: dict[str, str], rows: dict[s
     fetched: dict[str, Path] = {}
     lock = canonical_lock_bytes(lock_entry)
     context: str | None = None
+    if exempt(row) and (early := cooldown(lock_entry, row, today or datetime.datetime.now(datetime.UTC).date())):
+        return failed("fetch", early)
     if exempt(row):
         # No signer to check: the consented lock must name what the folder builds from, which the build then pulls
         # by digest or installs by hash. Nothing is fetched on the host. The context is hashed before the pins are

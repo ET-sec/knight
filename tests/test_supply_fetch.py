@@ -460,12 +460,8 @@ def test_an_openpgp_lock_names_the_one_file_its_signature_signs(keys, https):
 def test_a_row_with_no_identity_refuses_to_fetch(https):
     # Spike P3 has not confirmed what these upstreams sign, so their rows pin no identity and nothing is fetched.
     rows = {r.tool: r for r in supply.trust_rows(REPO)}
-    playwright = {"artifacts": [{"name": "chromium.zip", "sha256": "0" * 64, "size": None,
-                                 "url": "https://cdn.example.com/chromium.zip"}],
-                  "folder": "browser", "format": supply.LOCK_FORMAT, "released": "2026-10-01", "signature": "",
-                  "signer": {"identity": "", "kind": "none"}, "tier": "repo", "tool": "playwright", "version": "1.0"}
     for tool, lock in (("zap", supply.read_lock("zap", REPO)), ("scrapling", supply.read_lock("crawler", REPO)),
-                       ("playwright", playwright)):
+                       ("playwright", supply.read_lock("browser", REPO))):
         assert rows[tool].identity == ""
         with pytest.raises(supply.FetchError, match="pins no identity"):
             supply.fetch(lock, rows[tool], today=TODAY)

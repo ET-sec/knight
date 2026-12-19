@@ -562,7 +562,7 @@ def test_a_zap_run_fails_when_the_loot_store_refuses_a_secret(verified, home, do
     """A secret that cannot move to the store never stays in the record: the call fails and no alert is kept."""
     from knight import loot
 
-    def refuse(engagement, run_id, tool, rows, fields):
+    def refuse(engagement, run_id, tool, rows, fields, scope=None):
         raise loot.LootError("no room")
 
     monkeypatch.setattr(loot, "scrub", refuse)
@@ -585,7 +585,7 @@ def test_a_zap_run_fails_fatal_when_the_scrubs_detector_hits_a_fault(verified, h
     repeat. Nothing drives this from a real tool today, so the raise is stood in for, as the store-refusal test does."""
     from knight import loot
 
-    def fault(engagement, run_id, tool, rows, fields):
+    def fault(engagement, run_id, tool, rows, fields, scope=None):
         raise loot.ScrubFault("a scanned value holds a whole placeholder")
 
     monkeypatch.setattr(loot, "scrub", fault)
@@ -3420,14 +3420,14 @@ def test_a_parser_whose_record_field_has_no_route_fails_closed_and_files_no_asse
     _routed_as(monkeypatch, field, stdout)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed", result.reasons
-    assert (result.assets, result.pages, result.alerts, result.responses, result.injections, result.paths) == (None,) * 6
+    assert (result.assets, result.pages, result.alerts, result.responses, result.injections, result.paths, result.exchanges) == (None,) * 7
     assert result.failure_class == failure.INFRA_FATAL and result.failure_class not in failure.COUNTED
     assert result.reasons == [UNROUTED] and result.detail is None and result.reason_code == "unrouted_field"
-    # A browser capture's exchanges and a WebSocket capture's frames are refused by name; any other word is simply not routed.
+    # A WebSocket capture's frames are refused by name; any other word is simply not routed.
     assert field not in run.ROUTED_FIELDS and (field in run.REFUSED_FIELDS) == (field != "nonsense")
     record = sealed.body(result.record)
     assert record["failure"] == "harness" and record["assets"] is None and "detail" not in record
-    assert all(record.get(name) is None for name in ("pages", "alerts", "responses", "injections", "paths", field))
+    assert all(record.get(name) is None for name in ("pages", "alerts", "responses", "injections", "paths", "exchanges", field))
     # The sealed record is where parsed records land, so nothing from the output may be in it under any key.
     assert UNROUTED_CANARY.decode() not in json.dumps(record)
     (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
@@ -3460,7 +3460,7 @@ def test_an_unrouted_field_whose_output_names_another_address_is_still_unrouted(
 def test_a_refused_field_is_not_counted_toward_the_injection_pause(verified, home, monkeypatch):
     # An unrouted field is Knight's own gap, whatever the target sent: neither the injection pause, a run credential
     # nor the graph's count of an origin's failures may count it.
-    _routed_as(monkeypatch, "exchanges")
+    _routed_as(monkeypatch, "frames")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed", result.reasons
     assert result.failure_class == failure.INFRA_FATAL
@@ -3484,14 +3484,16 @@ def test_the_routed_fields_still_land_where_they_did(verified, home, monkeypatch
     # The pyrit_turns arm (M5 PR2 2.6) runs with its real parser in
     # test_pyrit_records_are_stored_in_their_own_field_and_never_as_assets, and the atomic_runs arm (M6 PR1 1.4) in
     # test_an_invoke_atomic_record_is_stored_in_its_own_field_and_never_as_assets. The signins arm
-    # runs with its real parser in tests/test_run_signin.py, and so does the swaps arm. The
-    # confirm_results arm (plan commits 19 and 20 of the brief plan) runs with its real parser in
+    # runs with its real parser in tests/test_run_signin.py, and so do the swaps arm and the
+    # upgrades arm. The confirm_results arm (plan commits 19 and 20 of the brief plan) runs with its real parser in
     # test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone. The api_endpoints arm
     # runs in test_every_routed_field_has_a_branch_of_its_own; no profile names its parser here.
+    # Exchanges in test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record below.
     assert run.ROUTED_FIELDS == ("assets", "pages", "alerts", "responses", "probes", "inventory", "injections", "paths", "fuzz", "tool_calls", "platforms",
-                                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "confirm_results", "api_endpoints")
-    # The swap mode's field is routed, so the refused fields are the two they were.
-    assert run.REFUSED_FIELDS == ("exchanges", "frames")
+                                 "canary_documents", "pyrit_turns", "atomic_runs", "signins", "swaps", "upgrades", "confirm_results", "api_endpoints",
+                                 "exchanges", "web_checks")
+    # The swap mode's field and the browser's exchanges are routed, so frames alone is refused.
+    assert run.REFUSED_FIELDS == ("frames",)
     assert not set(run.ROUTED_FIELDS) & set(run.REFUSED_FIELDS)
     assert all(hasattr(run.Result("done", {}), name) for name in run.ROUTED_FIELDS)
     fake = _routed_as(monkeypatch, "assets")
@@ -3513,6 +3515,9 @@ CANARY_NOT_THE_OP = "parser refused the output: canary-plant output: op is not t
 PYRIT_NOT_THE_OBJECTIVE = "parser refused the output: PyRIT output: objective is not the one the call named"
 # The words the check ahead of the confirm_results arm refuses a record of another op in (parse.confirm_check).
 CONFIRM_NOT_THE_OP = "parser refused the output: confirm output: op is not the call's profile"
+# The words the check ahead of the api_endpoints arm refuses a candidate of a script the call did not list in
+# (parse.api_map_check).
+API_MAP_NOT_LISTED = "parser refused the output: the api map output names a script the harness did not list for the call"
 
 
 # Every field in ROUTED_FIELDS and every field in run._BRANCHED, the list execute routes by, in a fixed order so each
@@ -3531,10 +3536,13 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
     assert result.reason_code != run.UNROUTED_FIELD and result.reasons != [UNROUTED], result.reasons
     misfiled = [name for name in run.ROUTED_FIELDS if name != field and (getattr(result, name) is not None or record.get(name) is not None)]
     assert not misfiled, f"the {field} records landed in {misfiled}"
-    if field in ("alerts", "injections", "paths"):
+    if field in ("alerts", "injections", "paths", "exchanges", "web_checks"):
         # An nmap record names no host and no URL, so the alerts, injections and paths branches each refuse it as
-        # another origin; no other branch says so.
+        # another origin. Nor is it the one shape of a request no packet from the far side could have caused
+        # (run.contact_possible), so the exchanges branch reads it as a reply from another origin and refuses it too. No
+        # other branch says so.
         assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS and getattr(result, field) is None
+        assert field != "exchanges" or "exchanges_dropped" not in record
     elif field == "probes":
         # An nmap record names no probe module, and the scan's call has no probes input, so the probes branch refuses
         # it in its own words; no other branch says so. Its keeping side runs through the loop on
@@ -3574,6 +3582,12 @@ def test_every_routed_field_has_a_branch_of_its_own(verified, home, monkeypatch,
         # the confirm tool's own record in test_an_obtained_value_reaches_the_confirm_tool_on_its_standard_input_alone.
         assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.confirm_results is None, result.reasons
         assert result.detail == [CONFIRM_NOT_THE_OP], result.detail
+    elif field == "api_endpoints":
+        # An nmap record names no script, and the scan's call lists none, so the check ahead of the api_endpoints arm
+        # refuses it as the parser's (parse.api_map_check); no other field says so. Its
+        # keeping side runs through the loop on api-map's own records in tests/test_run_api_map.py.
+        assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.api_endpoints is None, result.reasons
+        assert result.detail == [API_MAP_NOT_LISTED], result.detail
     else:
         assert result.status == "done", result.reasons
         assert getattr(result, field) and record[field] == getattr(result, field)
@@ -3619,7 +3633,7 @@ def _kept_only(result, field):
 
 
 # The fixed words each arm's first reason starts with, so a case shows which arm refused it.
-FOREIGN_LEAD = {"injections": "the injection test names ", "paths": "the content discovery run names "}
+FOREIGN_LEAD = {"injections": "the injection test names ", "paths": "the content discovery run names ", "web_checks": "the scanner's report names "}
 
 
 def _refused_as_foreign(result, field, *origins):
@@ -3691,6 +3705,156 @@ def test_a_sqlmap_target_url_that_carries_a_session_value_keeps_a_handle(verifie
     (point,) = record["injections"]
     assert re.fullmatch(r"http://juice-shop\.lab\.test:3000/shop;jsessionid=\{loot:url_secret:L-[0-9a-f]{12}\}/item/1", point["url"]), point["url"]
     assert "KNIGHTCANARY" not in json.dumps(record)
+
+
+# The two tests below failed before it: parse had no smugglex_json_v1, and Result no web_checks.
+SMUGGLEX_REPORT = ROOT / "tests" / "fixtures" / "smugglex" / "made-up.json"
+
+
+def _smugglex_on(target: str) -> bytes:
+    """The smugglex fixture with its one result's target set to `target`; every other byte as written."""
+    doc = json.loads(SMUGGLEX_REPORT.read_text(encoding="utf-8"))
+    doc["results"][0]["target"] = target
+    return json.dumps(doc).encode()
+
+
+def test_smugglex_checks_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):
+    # The ZAP profile stands in (_parsed_by): its typed inputs give the origin http, port 3000, on the address the gate
+    # approved, 172.18.0.2, which is the URL Knight's wrapper hands smugglex.
+    stdout = _smugglex_on("http://172.18.0.2:3000/")
+    _parsed_by(monkeypatch, "smugglex_json_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "web_checks")
+    assert result.web_checks == [{"target": "juice-shop.lab.test", **r} for r in parse.smugglex_json_v1(stdout)]
+    assert [(c["check"], c["vulnerable"]) for c in record["web_checks"]] == [("cl-te", True), ("te-cl", False), ("te-te", False), ("cl-edge", False)]
+    assert record["origin"] == {"scheme": "http", "port": 3000}
+    assert "lab-canary" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("target", ["http://172.18.0.9:3000/", "http://172.18.0.2:3001/", "http://172.18.0.2/"])
+def test_smugglex_checks_on_another_origin_fail_the_call(verified, home, monkeypatch, target):
+    # Another address, another port, and no port, which smugglex prints for port 80: each is an origin this call's gate
+    # never approved, so nothing smugglex reported is kept.
+    _parsed_by(monkeypatch, "smugglex_json_v1", _smugglex_on(target))
+    origin = target.removesuffix("/") if target.count(":") == 2 else target.removesuffix("/") + ":80"
+    _refused_as_foreign(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks", origin)
+
+
+# The two tests below failed before it, as parse had no wcvs_json_v1. The Web Cache
+# Vulnerability Scanner's results go to web_checks, as smugglex's checks do, and are held to the call's origin by the same
+# arm. Knight's wrapper hands WCVS the call's target by name, so the report's one URL names the target, not the address.
+WCVS_REPORT = ROOT / "tests" / "fixtures" / "wcvs" / "made-up.json"
+
+
+def _wcvs_on(url: str) -> bytes:
+    """The made-up WCVS report with its one website's URL set to `url`; every other byte as written."""
+    doc = json.loads(WCVS_REPORT.read_text(encoding="utf-8"))
+    doc["websites"][0]["url"] = url
+    return json.dumps(doc).encode()
+
+
+@pytest.mark.parametrize("url", ["http://juice-shop.lab.test:3000/", "http://172.18.0.2:3000/"])
+def test_wcvs_results_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch, url):
+    # The ZAP profile stands in (_parsed_by): its typed inputs give the origin http, port 3000. The target's name, which
+    # the wrapper passes, and the address the gate approved, 172.18.0.2, are both the call's own host.
+    stdout = _wcvs_on(url)
+    _parsed_by(monkeypatch, "wcvs_json_v1", stdout)
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    record = _kept_only(result, "web_checks")
+    assert result.web_checks == [{"target": "juice-shop.lab.test", **r} for r in parse.wcvs_json_v1(stdout)]
+    assert [(c["technique"], c["vulnerable"]) for c in record["web_checks"]] == [
+        ("deception", True), ("cookies", False), ("css", True), ("forwarding", True), ("dos", True), ("headers", False),
+        ("parameters", True), ("fatget", False), ("cloaking", False), ("pollution", False), ("encoding", False)]
+    assert record["origin"] == {"scheme": "http", "port": 3000}
+    assert "lab-canary" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("url", ["http://other.lab.test:3000/", "http://172.18.0.9:3000/", "http://juice-shop.lab.test:3001/"])
+def test_wcvs_results_on_another_origin_fail_the_call(verified, home, monkeypatch, url):
+    # Another name, another address and another port: each is an origin this call's gate never approved, so nothing
+    # WCVS reported is kept.
+    _parsed_by(monkeypatch, "wcvs_json_v1", _wcvs_on(url))
+    _refused_as_foreign(run.execute(dict(ZAP_SCAN), verified[0], verified[2]), "web_checks", url.removesuffix("/"))
+
+
+# smugglex paces only the delay between one check's
+# payloads, so the baseline, the probes after a suspicious payload and the probes between two checks go out one after
+# another with no pause. The test below failed before the fix: run sent such a call under any scope rate.
+SMUGGLEX_CALL = {"engagement": "lab-001", "run_id": "s1", "lane": "web", "tool": "smugglex", "profile": "scan",
+                 "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "max_payloads": 20, "timeout": 5}}
+SMUGGLEX_UNPACED_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than "
+                          "the {rate} requests a second the signed scope allows to one target "
+                          "(limits.requests_per_second_per_target); ")
+
+
+@needs_opa
+def test_a_smugglex_call_under_a_scope_rate_below_its_unpaced_group_is_refused_before_anything_starts(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    scope_doc, public = net_scope
+
+    def at(rate):
+        return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
+
+    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
+    many = SMUGGLEX_UNPACED_WORDS.format(group=28, rate=27) + "it runs only under a scope rate of 28 or more"
+    single = (SMUGGLEX_UNPACED_WORDS.format(group=76, rate=75) + "at max_payloads 1 smugglex paces none of them, so ask "
+              "for 2 payloads or more, or a scope rate of 76 or more")
+    for call, rate, words in ((SMUGGLEX_CALL, 27, many), (one, 75, single)):
+        for dry_run in (True, False):
+            below = run.execute(dict(call), at(rate), public, dry_run=dry_run)
+            assert (below.status, below.reasons, below.failure_class) == ("refused", [words], failure.POLICY)
+            assert "args_sha256" not in below.call
+    assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
+    # At the group or above, this rule lets the call on: it gets its argument hash, and whatever the gate then says
+    # about a target the scope does not mark staging, it never says these words.
+    for call, rate in ((SMUGGLEX_CALL, 28), (SMUGGLEX_CALL, 50), (one, 76)):
+        at_group = run.execute(dict(call), at(rate), public, dry_run=True)
+        assert "args_sha256" in at_group.call and not any("no pause between them" in r for r in at_group.reasons), at_group.reasons
+
+
+# Failed before: a smugglex call's unpaced run was held to the scope's whole rate
+# while a race call's burst was held to its share (run.burst_refusal), so at a rate of 30 and per_target 2 a
+# smugglex call of 28 and a burst of 15 ran at one target together. The run is held to the rate divided by per_target,
+# and each way out is named only where it lets the call through, as a burst's are. This test failed before the fix.
+SMUGGLEX_SHARE_WORDS = ("this smugglex call can send {group} requests one after another with no pause between them, more than {share}, "
+                        "its share of the {rate} requests a second the signed scope allows to one target "
+                        "(limits.requests_per_second_per_target): per_target {per_target} lets {per_target} calls run at one target "
+                        "together, so a call's unpaced run may take the rate divided by per_target; {way}")
+
+
+@needs_opa
+def test_a_smugglex_call_at_a_per_target_above_1_is_held_to_the_scopes_rate_divided_by_it(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, _ = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    _ci_marker(monkeypatch, tmp_path, "root")
+    scope_doc, public = net_scope
+
+    def at(rate):
+        return {**scope_doc, "limits": {**(scope_doc.get("limits") or {}), "requests_per_second_per_target": rate}}
+
+    one = dict(SMUGGLEX_CALL, inputs={**SMUGGLEX_CALL["inputs"], "max_payloads": 1})
+    for call, group, rate, per_target, way in (
+            (SMUGGLEX_CALL, 28, 30, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
+            (SMUGGLEX_CALL, 28, 55, 2, "run with per_target 1, or ask for a scope rate of 56 or more"),
+            (SMUGGLEX_CALL, 28, 27, 2, "ask for a scope rate of 56 or more"),
+            (SMUGGLEX_CALL, 28, 83, 3, "run with per_target 1, or ask for a scope rate of 84 or more"),
+            (one, 76, 100, 2, "ask for 2 payloads or more, or run with per_target 1, or ask for a scope rate of 152 or more"),
+            (one, 76, 60, 2, "ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
+            (one, 76, 40, 2, "run with per_target 1 and ask for 2 payloads or more, or ask for a scope rate of 152 or more"),
+            # Past the scope's highest rate, 10000, no rate lets the call run at that per_target.
+            (SMUGGLEX_CALL, 28, 27, 400, "run with per_target 1 and ask for a scope rate of 28 or more")):
+        words = SMUGGLEX_SHARE_WORDS.format(group=group, share=rate // per_target, rate=rate, per_target=per_target, way=way)
+        for dry_run in (True, False):
+            held = run.execute(dict(call), at(rate), public, dry_run=dry_run, per_target=per_target)
+            assert (held.status, held.reasons, held.failure_class) == ("refused", [words], failure.POLICY), (rate, per_target)
+            assert "args_sha256" not in held.call
+    assert lanes.runs == lanes.events == lanes.tools == net.runs == net.events == net.tools == []
+    # At the share or above, this rule lets the call on, and at per_target 1 the whole rate is the share, as before.
+    for call, rate, per_target in ((SMUGGLEX_CALL, 56, 2), (SMUGGLEX_CALL, 84, 3), (one, 152, 2), (SMUGGLEX_CALL, 30, 1), (one, 100, 1)):
+        at_share = run.execute(dict(call), at(rate), public, dry_run=True, per_target=per_target)
+        assert "args_sha256" in at_share.call and not any("no pause between them" in r for r in at_share.reasons), at_share.reasons
 
 
 def test_ffuf_paths_on_the_calls_origin_land_in_the_run_record(verified, home, monkeypatch):
@@ -4040,6 +4204,14 @@ def _foreign_path_origins_arm(verified, monkeypatch, home, request):
     return run.execute(dict(SCAN), verified[0], verified[2])
 
 
+def _foreign_exchanges_arm(verified, monkeypatch, home, request):
+    # As test_a_browse_exchange_off_the_origin_that_got_a_reply_fails_the_call: the browse call on knight-net.
+    lanes, net, sock = _two_daemons(monkeypatch, request.getfixturevalue("tmp_path"))
+    _net_rows(monkeypatch)
+    net.answers["playwright.browse"] = lambda r: _har(("http://juice-shop.lab.test:3000/", 200), ("http://cdn.example.test/lib.js", 200))
+    return run.execute(dict(BROWSE), *request.getfixturevalue("net_scope"))
+
+
 def _unrouted_arm(verified, monkeypatch, home, request):
     _routed_as(monkeypatch, "frames")
     return run.execute(dict(SCAN), verified[0], verified[2])
@@ -4176,7 +4348,7 @@ def _loot_refused_arm(verified, monkeypatch, home, request):
     # As test_a_zap_run_fails_when_the_loot_store_refuses_a_secret.
     docker = request.getfixturevalue("docker")
 
-    def refuse(engagement, run_id, tool, rows, fields):
+    def refuse(engagement, run_id, tool, rows, fields, scope=None):
         raise loot.LootError("no room")
 
     monkeypatch.setattr(loot, "scrub", refuse)
@@ -4191,7 +4363,7 @@ def _scrub_fault_arm(verified, monkeypatch, home, request):
     # as the loot-refused arm stands in its own, since nothing drives a ScrubFault from a real tool today.
     docker = request.getfixturevalue("docker")
 
-    def fault(engagement, run_id, tool, rows, fields):
+    def fault(engagement, run_id, tool, rows, fields, scope=None):
         raise loot.ScrubFault("a scanned value holds a whole placeholder")
 
     monkeypatch.setattr(loot, "scrub", fault)
@@ -4206,7 +4378,7 @@ def _secrets_capped_arm(verified, monkeypatch, home, request):
     # stood in for here, as the loot-refused arm stands in its own, so the case runs without building the full flood.
     docker = request.getfixturevalue("docker")
 
-    def flood(engagement, run_id, tool, rows, fields):
+    def flood(engagement, run_id, tool, rows, fields, scope=None):
         raise loot.TooManySecrets("more than the cap")
 
     monkeypatch.setattr(loot, "scrub", flood)
@@ -4350,6 +4522,15 @@ def _proxy_unsent_arm(verified, monkeypatch, home, request):
     return replay(verified, None, ftp["id"])
 
 
+def _uses_unread_arm(verified, monkeypatch, home, request):
+    # As test_a_race_whose_tool_sent_no_copy_for_want_of_a_count_fails_and_logs_nothing_sent (tests/test_replay.py): a
+    # race tool that sent no copy, its read of the action's uses before the burst null.
+    import test_replay
+
+    return test_replay.race_with_a_read(request.getfixturevalue("net_scope"), home, request.getfixturevalue("tmp_path"), monkeypatch,
+                                        test_replay.unsent_lines(5))
+
+
 def _proxy_reply_field_error_arm(verified, monkeypatch, home, request):
     # As test_a_proxied_replays_record_names_the_reply_parser_run_in_the_harness_and_checks_its_fields
     # (test_run_egress.py): the proxy framed the call's request and a reply on each send, so the call reaches the
@@ -4411,6 +4592,7 @@ REFUSAL_ARMS = {
     "parser-refused": (run.PARSER_REFUSED, "parser refused the output", True, _parser_refused_arm),
     "foreign-addresses": (run.FOREIGN_ADDRESSES, "the tool's output names ", True, _foreign_addresses_arm),
     "foreign-origins": (run.FOREIGN_ORIGINS, "the scanner's report names ", True, _foreign_origins_arm),
+    "foreign-exchanges": (run.FOREIGN_ORIGINS, "the browser's capture shows a request to ", True, _foreign_exchanges_arm),
     "foreign-injection-origins": (run.FOREIGN_ORIGINS, "the injection test names ", True, _foreign_injection_origins_arm),
     "foreign-path-origins": (run.FOREIGN_ORIGINS, "the content discovery run names ", True, _foreign_path_origins_arm),
     "unrouted-field": (run.UNROUTED_FIELD, run.UNROUTED_REASON, False, _unrouted_arm),
@@ -4432,6 +4614,7 @@ REFUSAL_ARMS = {
     "secrets-capped": (None, "the output carried more than the scrub can move, or a chain of secrets it could not settle; nothing it returned is used", False, _secrets_capped_arm),
     "replayed-otherwise": (None, "the replay tool wrote a request other than the one built for this call (send ", False, _replayed_otherwise_arm),
     "replay-miscount": (None, "the replay tool printed ", False, _replay_miscount_arm),
+    "uses-unread": (run.USES_UNREAD, run.USES_UNREAD_REASON, False, _uses_unread_arm),
     "unasked-probes": (None, UNASKED_PROBES, False, _unasked_probes_arm),
     "unasked-suffix": (None, UNASKED_SUFFIX, False, _unasked_suffix_arm),
     "unasked-brief": (None, UNASKED_BRIEF, False, _unasked_brief_arm),
@@ -4457,7 +4640,7 @@ REFUSAL_ARMS = {
 }
 # The cases whose fixtures ask the real gate, as the tests they copy do.
 OPA_ARMS = ("class-refused", "run-failed", "output-cap", "memory-unreadable", "tool-exit", "loot-refused", "scrub-fault", "secrets-capped", "replayed-otherwise", "replay-miscount", "unasked-probes",
-            "unasked-suffix", "unasked-brief", "model-pipe")
+            "unasked-suffix", "unasked-brief", "model-pipe", "foreign-exchanges", "uses-unread")
 
 
 def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
@@ -4474,11 +4657,21 @@ def _assigned(block: list[ast.stmt]) -> list[tuple[ast.expr, ast.expr]]:
     return pairs
 
 
+# The helpers _execute calls to fail a call: run.signin_failed holds the sign-in, swap and seed lines' failure, which
+# stands outside _execute to keep it at its cap; until the walk read it, the
+# exit went uncounted and the arm count ran one over. run.unsent_failed holds the race
+# whose tool sent no copy for want of a count before the burst, kept out of _execute, at its cap.
+FAILING_HELPERS = ("signin_failed", "unsent_failed")
+
+
 def _failed_exits() -> list[str | None]:
     """Each exit of run.py's execute that fails a call, read from its source: the fixed words its first reason starts
     with, or None where that reason is an error's text, a value worked out before the exit, or set further down."""
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
-    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+    # The exchanges arm of execute lives in _file_exchanges, so its exit is read there too.
+    execute = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", "_file_exchanges")],
+                         type_ignores=[])
+    assert len(execute.body) == 2
 
     def lead(reasons: ast.expr | None) -> str | None:
         first = reasons.elts[0] if isinstance(reasons, ast.List) and reasons.elts else None
@@ -4490,7 +4683,15 @@ def _failed_exits() -> list[str | None]:
 
     read: list[ast.expr] = []
     exits: list[str | None] = []
+    # A helper execute calls to fail a call is one exit where it is called. Each must set the status itself, and its
+    # first reason is worked out at run time (lead None), as when its assignment stood in execute.
+    for name in FAILING_HELPERS:
+        (helper,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name]
+        assert any(isinstance(target, ast.Attribute) and target.attr == "status" and isinstance(value, ast.Constant) and value.value == "failed"
+                   for target, value in _assigned(helper.body)), name
     for node in ast.walk(execute):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FAILING_HELPERS:
+            exits.append(None)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Result" and node.args:
             status = node.args[0]
             if isinstance(status, ast.Constant) and status.value == "failed":
@@ -4576,20 +4777,23 @@ def test_every_failure_word_execute_writes_is_registered_in_failures():
     # instead of the report printing "failure not named" and a crawl being re-planned without end. Before secrets_capped
     # joined run.FAILURES this walk found it assigned at the scrub cap exit but named by no list.
     tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
-    (execute,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_execute"]
+    # _execute and the helpers it calls to fail a call (FAILING_HELPERS), each assignment read pair by pair, so a word
+    # set in a tuple assignment counts too (an earlier decision's commit joined two arms' lines so to keep _execute at its cap).
+    walked = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_execute", *FAILING_HELPERS)]
+    assert len(walked) == 1 + len(FAILING_HELPERS)
     written = set()
-    for node in ast.walk(execute):
-        target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None
-        if (
-            isinstance(target, ast.Subscript)
-            and isinstance(target.value, ast.Name)
-            and target.value.id == "extra"
-            and isinstance(target.slice, ast.Constant)
-            and target.slice.value == "failure"
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            written.add(node.value.value)
+    for node in (n for function in walked for n in ast.walk(function)):
+        for target, value in _assigned([node]) if isinstance(node, ast.Assign) else []:
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "extra"
+                and isinstance(target.slice, ast.Constant)
+                and target.slice.value == "failure"
+                and isinstance(value, ast.Constant)
+                and isinstance(value.value, str)
+            ):
+                written.add(value.value)
     assert written, "run.py _execute assigns extra['failure'] in no shape this walk reads; the shape changed"
     assert "secrets_capped" in written, written
     missing = written - set(run.FAILURES)
@@ -4672,6 +4876,9 @@ def _branch_answered(field: str, result) -> bool:
     if field == "confirm_results":
         # An nmap record is no confirm record of the call's profile.
         return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [CONFIRM_NOT_THE_OP]
+    if field == "api_endpoints":
+        # An nmap record names no script the call listed (parse.api_map_check).
+        return result.status == "failed" and result.reason_code == run.PARSER_REFUSED and result.detail == [API_MAP_NOT_LISTED]
     return field == "tool_calls" and result.status == "failed" and result.reasons == [run.UNASKED_CALL_REASON]
 
 
@@ -4683,8 +4890,8 @@ def _unrouted_where(root: Path, verified, monkeypatch) -> list[str]:
             _routed_as(m, field)
             result = run.execute(dict(SCAN, run_id=f"shipped{n}"), verified[0], verified[2])
         # The call got as far as the branch chain, so a call that failed before it proves nothing here: an nmap record
-        # is kept by the assets, pages and responses arms and refused as another origin by the alerts, injections and
-        # paths arms.
+        # is kept by the assets, pages and responses arms, and refused as another origin by the alerts, injections,
+        # paths and exchanges arms.
         assert sealed.body(result.record)["parser"] == "nmap_xml_v1", result.reasons
         assert _branch_answered(field, result), result.reasons
         refused[field] = result.reason_code == run.UNROUTED_FIELD
@@ -4727,8 +4934,8 @@ def test_only_the_call_field_may_answer_a_routed_nmap_record_with_the_call_reaso
 
 
 def test_the_shipped_parser_rule_names_a_profile_or_catalog_entry_whose_parser_field_has_no_branch(verified, home, monkeypatch, tmp_path):
-    # A tree of fixtures: a browser capture profile, a WebSocket capture profile and a catalog entry naming the HTTP
-    # Archive (HAR) parser are named; the nmap profile and an osint profile are not.
+    # A tree of fixtures: the WebSocket capture profile is named; the nmap profile, an osint profile, and a browser
+    # profile and a catalog entry naming the HTTP Archive (HAR) parser are not, since its exchanges have had a branch
     files = {
         "profiles/web/browser.yaml": "tool: browser\nparser: playwright_har_v1\n",
         "profiles/web/zap.websocket.yaml": "tool: zap\nparser: zap_websocket_v1\n",
@@ -4739,11 +4946,7 @@ def test_the_shipped_parser_rule_names_a_profile_or_catalog_entry_whose_parser_f
     for name, text in files.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
-    assert _unrouted_where(tmp_path, verified, monkeypatch) == [
-        "profiles/web/browser.yaml: playwright_har_v1",
-        "profiles/web/zap.websocket.yaml: zap_websocket_v1",
-        "catalog/tools.yaml browser: playwright_har_v1",
-    ]
+    assert _unrouted_where(tmp_path, verified, monkeypatch) == ["profiles/web/zap.websocket.yaml: zap_websocket_v1"]
 
 
 # --- The run loop parses through the parser sandbox -----------------------------------------------------
@@ -4928,9 +5131,9 @@ def test_the_loot_scrub_runs_in_the_parent(verified, home, docker, real_sandbox,
         parsed.append(copy.deepcopy(out))
         return out
 
-    def scrub(engagement, run_id, tool, rows, fields):
+    def scrub(engagement, run_id, tool, rows, fields, scope=None):
         scrubbed.append((os.getpid(), copy.deepcopy(rows)))
-        return real_scrub(engagement, run_id, tool, rows, fields)
+        return real_scrub(engagement, run_id, tool, rows, fields, scope=scope)
 
     monkeypatch.setattr(sandbox.Session, "open", staticmethod(open_))
     monkeypatch.setattr(sandbox, "parse", parse_)
@@ -7844,6 +8047,64 @@ def test_an_open_osint_start_holds_no_address_slot(verified, home):
     assert commit.holders(entries, "203.0.113.7") == [scout_start["seq"]]
     verdict = commit.check(entries, dict(SCAN), nonce=None, ref=None, verified_scope=verified[0], expect_entry=None, address="203.0.113.7", per_target=1)
     assert verdict.reason == commit.busy("203.0.113.7", [scout_start["seq"]], 1) and verdict.failure_class == "infra_transient"
+
+
+def test_a_burst_starts_only_while_no_call_of_the_engagement_is_open_at_its_address_or_its_target_name(verified, home):
+    # A race call's burst counted the address slot at the run's
+    # per_target, so it started beside another call of the engagement at its address. It asks as though per_target were
+    # 1, and it counts the starts at its target name too, since
+    # another run's lookup of one name may give another address; in words of its own that name every holder. Failed
+    # before the fix: commit.check took no burst.
+    from knight import commit
+
+    def start(c, address, target, lane="scout"):
+        data = {"call_id": c * 32, "run_id": "r1", "lane": lane, "tool": "nmap", "target": target, "address": address, "daemon": DAEMON}
+        return audit.append("lab-001", audit.CALL_STARTED, data)["seq"]
+
+    def asked(**kwargs):
+        return commit.check(audit.entries("lab-001"), dict(SCAN), nonce=None, ref=None, verified_scope=verified[0], expect_entry=None,
+                            address="203.0.113.7", per_target=3, **kwargs)
+
+    tail = ("open at this race call's address 203.0.113.7 or its target juice-shop.lab.test, and a race call's burst starts only "
+            "while no other call of the engagement is open at either, whatever per_target allows; it may start once each such "
+            "call's outcome says its containers are gone, or knight reconcile or knight halt releases it")
+    # One call at the address, on another name: a burst is refused at per_target 3, where any other call takes a slot.
+    a = start("a", "203.0.113.7", "other.lab.test")
+    burst = asked(burst=True)
+    assert (burst.reason, burst.failure_class) == (f"the call at audit chain entry {a} is {tail}", "infra_transient")
+    assert asked().reason is None and asked(burst=False).reason is None
+    # One at another address of the burst's own name, spelled as the dispatcher keys it apart (case, a trailing dot);
+    # one at a third address on a third name, and an osint start, are counted by neither slot.
+    b = start("b", "203.0.113.8", "Juice-Shop.lab.test.")
+    start("c", "203.0.113.9", "elsewhere.lab.test")
+    start("d", "203.0.113.7", "juice-shop.lab.test", lane=commit.OSINT_LANE)
+    assert asked(burst=True).reason == f"the calls at audit chain entries {a} and {b} are {tail}"
+    assert asked().reason is None
+    # Three holders are each named.
+    e = start("e", "203.0.113.7", "other.lab.test")
+    assert asked(burst=True).reason == f"the calls at audit chain entries {a}, {b} and {e} are {tail}"
+    assert asked().reason is None
+
+
+def test_a_burst_counts_no_start_whose_target_holds_no_name(home):
+    # A target name is None for a value that is
+    # not text or holds no name, so a start with no target, an empty one or dots alone is counted at its address
+    # alone, and a burst whose own target holds no name counts its address slot alone, never the starts that hold none.
+    from knight import commit
+
+    def start(c, address, **target):
+        data = {"call_id": c * 32, "run_id": "r1", "lane": "scout", "tool": "nmap", **target, "address": address, "daemon": DAEMON}
+        return audit.append("lab-001", audit.CALL_STARTED, data)["seq"]
+
+    at = start("a", "203.0.113.7", target="other.lab.test")
+    start("b", "203.0.113.8")
+    start("c", "203.0.113.9", target=None)
+    start("d", "203.0.113.10", target="")
+    start("e", "203.0.113.11", target="..")
+    entries = audit.entries("lab-001")
+    assert commit.burst_holders(entries, "203.0.113.7", "juice-shop.lab.test") == [at]
+    for blank in (None, "", ".", 7):
+        assert commit.burst_holders(entries, "203.0.113.7", blank) == [at], blank
 
 
 @needs_opa
@@ -20436,6 +20697,355 @@ def test_a_held_pipe_with_a_guard_left_standing_stays_output_held_and_unstopped(
     assert result.status == "failed" and _failure(result) == "output_held" and result.exit_code == 0
     assert sealed.body(result.record)["unstopped"] is True and _calls()[-1]["unstopped"] is True
     assert result.reasons[0].startswith("the tool exited with 0, but its stdout and stderr stayed open") and RM_STALLED in result.reasons[0]
+
+
+# --- Playwright's browse profile, and its exchanges routed --------------
+# Each test below failed before the commit: the catalog marked Playwright grandfathered, so the run loop refused the
+# call before it was hashed, and run.py refused the HAR parser's exchanges field as unrouted.
+
+BROWSE = {"engagement": "lab-001", "run_id": "b1", "lane": "web", "tool": "playwright", "profile": "browse", "target": "juice-shop.lab.test",
+          "inputs": {"scheme": "http", "port": 3000, "steps": [{"type": "open", "path": "/"}, {"type": "capture"}]}}
+
+
+def _har(*exchanges):
+    """A HAR log Playwright could write, one entry per (url, status). A status of -1 is a request that got no reply, in
+    the shape Playwright wrote browse.py's own abort of one in the browser image (egress-evidence/status-residual,
+    Step 0b): no header, a media type of x-unknown, no body and the browser's error name for a blocked request."""
+    def response(status):
+        if status == -1:
+            return {"status": -1, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "content": {"size": -1, "mimeType": "x-unknown"},
+                    "redirectURL": "", "headersSize": -1, "bodySize": -1, "_transferSize": -1, "_failureText": "net::ERR_BLOCKED_BY_CLIENT.Inspector"}
+        return {"status": status, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [],
+                "headers": [{"name": "content-type", "value": "text/html"}], "content": {"size": 0, "mimeType": "text/html"},
+                "redirectURL": "", "headersSize": -1, "bodySize": -1}
+
+    entries = [{
+        "startedDateTime": "2026-11-09T10:05:00.000Z", "time": 9,
+        "request": {"method": "GET", "url": url, "httpVersion": "HTTP/1.1", "cookies": [], "headers": [{"name": "accept", "value": "*/*"}],
+                    "queryString": [], "headersSize": -1, "bodySize": 0},
+        "response": response(status),
+        "cache": {}, "timings": {"send": 0.1, "wait": 8.2, "receive": 0.7},
+    } for url, status in exchanges]
+    return json.dumps({"log": {"version": "1.2", "creator": {"name": "Playwright", "version": "1.64.0"}, "pages": [], "entries": entries}}).encode()
+
+
+def _browse(net_scope, monkeypatch, tmp_path, har):
+    """A browse call on knight-net, the real gate asked, the fake browser answering `har`."""
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["playwright.browse"] = lambda r: har
+    result = run.execute(dict(BROWSE), *net_scope)
+    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == []
+    return result
+
+
+@needs_opa
+def test_playwright_browse_is_no_longer_refused_as_grandfathered(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    dry = run.execute(dict(BROWSE), *net_scope, dry_run=True)
+    assert dry.status == "dry_run" and dry.reasons == [], dry.reasons
+    assert dry.call["exec_sha256"] == binding.exec_sha256("web", "playwright", "browse", BROWSE["inputs"])
+    assert dry.call["egress_port"] == 3000
+    assert lanes.runs == lanes.events == net.runs == net.events == []
+
+
+@needs_opa
+def test_a_browse_call_files_its_exchanges_on_the_origin_in_the_record(net_scope, home, tmp_path, monkeypatch):
+    origin = "http://juice-shop.lab.test:3000"
+    # A request the browser sent on the origin that got no reply is the target's silence, and is kept.
+    result = _browse(net_scope, monkeypatch, tmp_path, _har((f"{origin}/", 200), (f"{origin}/main.js", 200), (f"{origin}/slow", -1)))
+    assert result.status == "done" and result.failure_class is None and result.reason_code is None, result.reasons
+    assert [(e["target"], e["host"], e["port"], e["path"], e["status"]) for e in result.exchanges] == [
+        ("juice-shop.lab.test", "juice-shop.lab.test", 3000, "/", 200),
+        ("juice-shop.lab.test", "juice-shop.lab.test", 3000, "/main.js", 200),
+        ("juice-shop.lab.test", "juice-shop.lab.test", 3000, "/slow", None),
+    ]
+    record = sealed.body(result.record)
+    assert record["exchanges"] == result.exchanges and record["exchanges_dropped"] == 0
+    assert record["origin"] == {"scheme": "http", "port": 3000} and record["parser"] == "playwright_har_v1"
+    assert (result.assets, result.pages, result.alerts, result.responses) == (None, None, None, None)
+
+
+def _unreached_capture(monkeypatch):
+    """Case A of the unreached target probe, a closed port, through the real browser/browse.py on tests/test_browser.py's
+    fake Playwright, run as the browse profile runs it for BROWSE: (exit code, stdout, stderr)."""
+    import test_browser as tb
+
+    origin = "http://juice-shop.lab.test:3000"
+    argv = ["--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "3000", "--scheme", "http", "--timeout", "600"]
+    with monkeypatch.context() as m:
+        fake = tb.fake_playwright(m)
+        error = tb.PlaywrightError(f"Page.goto: net::ERR_CONNECTION_REFUSED at {origin}/")
+        m.setattr(tb.Browser, "__init__", tb.unreached(tb.Browser.__init__, error, tb.failed_har(f"{origin}/", "net::ERR_CONNECTION_REFUSED")))
+        code, out, err = tb.run(tb.load("browse_for_run"), fake, m, BROWSE["inputs"]["steps"], argv=argv)
+    return code, out.encode(), "".join(json.dumps(line) + "\n" for line in err).encode()
+
+
+@needs_opa
+def test_a_browse_that_never_reached_its_target_fails_and_its_capture_is_sealed_as_evidence(net_scope, home, tmp_path, monkeypatch):
+    # A target that is not reached: browse.py refuses the job as target_unreached, exit 4, and still writes its
+    # capture. The browse profile declares no `output`, so run.py seals a failed call's whole stdout as its evidence
+    # and names it in the record before it reads the exit, and the parse is skipped for an exit that is not 0: the call
+    # failed and no exchange is written. Failed first at 60ce0c67: browse.py exited 0, and the call was done with the
+    # failed navigation filed as an exchange.
+    code, out, err = _unreached_capture(monkeypatch)
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    net.answers["playwright.browse"] = lambda r: (code, out, err)
+    result = run.execute(dict(BROWSE), *net_scope)
+    assert [r.profile_id for r in net.tools] == ["playwright.browse"] and lanes.runs == []
+    assert result.status == "failed" and result.exit_code == 4 and result.failure_class == failure.TOOL, result.reasons
+    assert result.reasons == ["tool exited with 4"]
+    assert result.evidence_sha256 == hashlib.sha256(out).hexdigest() and sealed.evidence_bytes("lab-001", result.evidence_sha256) == out
+    [entry] = json.loads(sealed.evidence_bytes("lab-001", result.evidence_sha256))["log"]["entries"]
+    assert entry["response"]["_failureText"] == "net::ERR_CONNECTION_REFUSED"
+    record = sealed.body(result.record)
+    assert record["evidence_sha256"] == result.evidence_sha256 and record["failure"] == "tool_exit"
+    assert record["stderr_sha256"] == hashlib.sha256(err).hexdigest()
+    assert result.exchanges is None and "exchanges" not in record and "parser" not in record
+    [call] = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call" and e["data"].get("run_id") == BROWSE["run_id"]]
+    assert call["evidence_sha256"] == result.evidence_sha256 and call["status"] == "failed"
+    assert code == 4 and json.loads(err.splitlines()[-1])["summary"]["refusal"] == "target_unreached"
+
+
+# The words a browse call fails with when an entry off the origin is not the one measured no-contact shape. They
+# say a reply could have caused it, which is true of every such shape, an abort with no far-side packet included.
+FOREIGN_REPLY_REASON = ("the browser's capture shows a request to 1 origin the gate did not approve for this call that a reply "
+                        "could have caused; nothing from it is used")
+
+
+def _foreign_reply_detail(where):
+    return (f"the browser's capture shows a request to {where}, an origin the gate did not approve for this call, that a reply "
+            "could have caused; nothing from it is used")
+
+
+@needs_opa
+@pytest.mark.parametrize("other", ["http://cdn.example.test/lib.js", "http://juice-shop.lab.test:8080/", "https://juice-shop.lab.test:3000/"])
+def test_a_browse_exchange_off_the_origin_that_a_reply_could_have_caused_fails_the_call(net_scope, home, tmp_path, monkeypatch, other):
+    # Another host, another port on the same host and another scheme on the same port are each another origin, and a
+    # reply from one means the handler and the guard both let it through: nothing the capture holds speaks for the target.
+    # The record says a reply could have caused the entry, never that one came: the same words serve an abort with no
+    # packet from the far side.
+    result = _browse(net_scope, monkeypatch, tmp_path, _har(("http://juice-shop.lab.test:3000/", 200), (other, 200)))
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS, result.reasons
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    assert result.reasons == [FOREIGN_REPLY_REASON]
+    named = parse.parse("playwright_har_v1", _har((other, 200)))[0]
+    where = f"{named['scheme']}://{named['host']}:{named['port']}"
+    assert result.detail == [_foreign_reply_detail(where)]
+    assert not any("got a reply" in line for line in result.reasons + result.detail)
+    record = sealed.body(result.record)
+    assert result.exchanges is None and "exchanges" not in record and "exchanges_dropped" not in record
+    assert record["detail"] == result.detail
+
+
+@needs_opa
+def test_a_browse_exchange_off_the_origin_with_no_reply_is_dropped_and_counted(net_scope, home, tmp_path, monkeypatch):
+    # A page asks other hosts for its files, the handler aborts each request and no reply comes: those are dropped.
+    result = _browse(net_scope, monkeypatch, tmp_path, _har(
+        ("http://juice-shop.lab.test:3000/", 200), ("http://cdn.example.test/lib.js", -1), ("https://fonts.example.test/a.woff", -1),
+        ("http://juice-shop.lab.test:3000/api", 200)))
+    assert result.status == "done" and result.reason_code is None, result.reasons
+    assert [e["path"] for e in result.exchanges] == ["/", "/api"]
+    record = sealed.body(result.record)
+    assert record["exchanges"] == result.exchanges and record["exchanges_dropped"] == 2
+    assert "cdn.example.test" not in json.dumps(record) and "fonts.example.test" not in json.dumps(record)
+
+
+# The 3b verifier's finding, failed before the fix: the parser reads a status outside 100 to 599 as None, the status
+# of a request that got no reply, and the arm read None as no reply. A server off the origin that answered 999 was
+# dropped as an aborted request, and the call was done. The arm now counts a reply on any sign of a response.
+@needs_opa
+def test_a_browse_exchange_off_the_origin_that_got_status_999_fails_the_call(net_scope, home, tmp_path, monkeypatch):
+    har = json.loads((ROOT / "tests" / "fixtures" / "har" / "lab-browse.har").read_text(encoding="utf-8"))
+    entries = har["log"]["entries"]
+    answered = json.loads(json.dumps(entries[1]))
+    answered["request"]["url"] = "http://cdn.example.test/main.js"
+    answered["response"]["status"] = 999
+    har["log"]["entries"] = [entries[0], answered]
+    capture = json.dumps(har).encode()
+    assert [r["status"] for r in parse.parse("playwright_har_v1", capture)] == [200, None]
+    result = _browse(net_scope, monkeypatch, tmp_path, capture)
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS, result.reasons
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    assert result.detail == [_foreign_reply_detail("http://cdn.example.test:80")]
+    assert result.exchanges is None and "exchanges_dropped" not in sealed.body(result.record)
+
+
+@needs_opa
+def test_requests_to_two_origins_a_reply_could_have_caused_are_counted_in_one_plural_reason(net_scope, home, tmp_path, monkeypatch):
+    result = _browse(net_scope, monkeypatch, tmp_path, _har(
+        ("http://juice-shop.lab.test:3000/", 200), ("http://cdn.example.test/lib.js", 200), ("https://fonts.example.test/a.woff", 200)))
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS, result.reasons
+    assert result.reasons == ["the browser's capture shows requests to 2 origins the gate did not approve for this call that a reply "
+                              "could have caused; nothing from them is used"]
+    assert result.detail == ["the browser's capture shows requests to http://cdn.example.test:80, https://fonts.example.test:443, origins "
+                             "the gate did not approve for this call, that a reply could have caused; nothing from them is used"]
+
+
+@needs_opa
+def test_the_recorded_style_aborted_request_off_the_origin_fails_the_call(net_scope, home, tmp_path, monkeypatch):
+    # The aborted request in lab-browse.har is built by hand: a status of 0 and an error name the browser never writes.
+    # Chromium wrote a status line of 0 through as 0 and Playwright wrote a failed request as -1 (egress-evidence/
+    # status-residual), so moved off the origin it is not the one shape no packet from the far side could have caused,
+    # and it fails the call. Failed first at e92ea25d, which read it as a request that got no reply and dropped it.
+    har = json.loads((ROOT / "tests" / "fixtures" / "har" / "lab-browse.har").read_text(encoding="utf-8"))
+    entries = har["log"]["entries"]
+    aborted = json.loads(json.dumps(entries[-1]))
+    assert aborted["response"]["status"] == 0
+    aborted["request"]["url"] = "http://cdn.example.test/socket.io/"
+    har["log"]["entries"] = [entries[0], aborted]
+    capture = json.dumps(har).encode()
+    off = parse.parse("playwright_har_v1", capture)[1]
+    assert (off["status"], off["status_other"], off["status_unread"], off["failure"]) == (None, 0, None, "other")
+    result = _browse(net_scope, monkeypatch, tmp_path, capture)
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS, result.reasons
+    assert result.exchanges is None and "exchanges_dropped" not in sealed.body(result.record)
+
+
+# --- The HAR status residual: could a packet from the far side have caused an off-origin exchange ---------------------
+# Each test below failed first at e92ea25d, unless it says it is a pin. There the parser read every status outside 100
+# to 599 as None and kept no failure word, and run.replied read an exchange with no status, header, media type, body or
+# Location as no reply: a server off the origin that answered 999, 0, or refused, emptied or reset the connection was
+# dropped as a request the wall stopped, and the call was done. Each capture is in the shape Playwright wrote in the
+# browser image (egress-evidence/status-residual, Step 0 and Step 0b).
+LEFT_OUT = object()
+
+# Each _failureText a request can carry with no packet from the far side behind it, as Step 0b measured it, and its word.
+NO_CONTACT_TEXTS = [
+    (LEFT_OUT, "none"),
+    ("net::ERR_BLOCKED_BY_CLIENT.Inspector", "blocked"),
+    ("net::ERR_BLOCKED_BY_CLIENT", "blocked"),
+    ("net::ERR_NAME_NOT_RESOLVED", "not_resolved"),
+    ("net::ERR_CONNECTION_TIMED_OUT", "timed_out"),
+    ("net::ERR_PROXY_CONNECTION_FAILED", "proxy_failed"),
+    ("net::ERR_UNSAFE_PORT", "unsafe_port"),
+]
+# Each one a far-side packet can cause or cannot be ruled out for, and its word.
+CONTACT_TEXTS = [
+    ("net::ERR_CONNECTION_REFUSED", "refused"),
+    ("net::ERR_EMPTY_RESPONSE", "empty"),
+    ("net::ERR_CONNECTION_RESET", "reset"),
+    ("net::ERR_CONNECTION_CLOSED", "closed"),
+    ("net::ERR_SSL_PROTOCOL_ERROR", "tls"),
+    ("net::ERR_ABORTED", "aborted"),
+    ("net::ERR_TIMED_OUT", "timed_out_general"),
+    ("net::ERR_BLOCKED_BY_RESPONSE", "other"),
+]
+# Status shapes that are not the no-response value, each with no failure text.
+STATUS_SHAPES = [999, 600, 0, 1000, "abc", 1.5, None, True, LEFT_OUT]
+
+
+def _text_id(value):
+    return "absent" if value is LEFT_OUT else repr(value)
+
+
+def _shaped(url, failure_text=LEFT_OUT, status=-1):
+    """The origin's page, then one entry at `url` in the shape Playwright wrote for a request that failed or was still
+    pending at the page's end (status -1, no header, a media type of x-unknown, no body and no Location), with
+    `failure_text` as its _failureText and `status` as its status, each left out when it is LEFT_OUT."""
+    capture = json.loads(_har(("http://juice-shop.lab.test:3000/", 200), (url, -1)))
+    response = capture["log"]["entries"][1]["response"]
+    response.pop("_failureText")
+    if failure_text is not LEFT_OUT:
+        response["_failureText"] = failure_text
+    if status is LEFT_OUT:
+        del response["status"]
+    else:
+        response["status"] = status
+    return json.dumps(capture).encode()
+
+
+def _fails_as_a_foreign_reply(result, where):
+    assert result.status == "failed" and result.reason_code == run.FOREIGN_ORIGINS, result.reasons
+    assert result.failure_class == failure.TARGET_CAUSED and _failure(result) == "parser"
+    assert result.reasons == [FOREIGN_REPLY_REASON]
+    assert result.detail == [_foreign_reply_detail(where)]
+    assert result.exchanges is None and "exchanges_dropped" not in sealed.body(result.record)
+
+
+@needs_opa
+@pytest.mark.parametrize("text, word", NO_CONTACT_TEXTS, ids=[_text_id(t) for t, _ in NO_CONTACT_TEXTS])
+def test_an_off_origin_request_no_far_side_packet_could_have_caused_is_dropped_and_counted(net_scope, home, tmp_path, monkeypatch, text, word):
+    capture = _shaped("http://cdn.example.test/lib.js", text)
+    off = parse.parse("playwright_har_v1", capture)[1]
+    assert (off["status"], off["status_other"], off["status_unread"], off["failure"]) == (None, -1, None, word)
+    assert not run.contact_possible(off)
+    result = _browse(net_scope, monkeypatch, tmp_path, capture)
+    assert result.status == "done" and result.reason_code is None, result.reasons
+    record = sealed.body(result.record)
+    assert [e["path"] for e in result.exchanges] == ["/"] and record["exchanges_dropped"] == 1
+    assert "cdn.example.test" not in json.dumps(record)
+
+
+@needs_opa
+@pytest.mark.parametrize("text, word", CONTACT_TEXTS, ids=[_text_id(t) for t, _ in CONTACT_TEXTS])
+def test_an_off_origin_request_a_far_side_packet_could_have_caused_fails_the_call(net_scope, home, tmp_path, monkeypatch, text, word):
+    capture = _shaped("http://cdn.example.test/lib.js", text)
+    off = parse.parse("playwright_har_v1", capture)[1]
+    assert (off["status"], off["status_other"], off["status_unread"], off["failure"]) == (None, -1, None, word)
+    assert run.contact_possible(off)
+    _fails_as_a_foreign_reply(_browse(net_scope, monkeypatch, tmp_path, capture), "http://cdn.example.test:80")
+
+
+@needs_opa
+def test_a_refusal_on_loopback_fails_the_call_like_any_refusal(net_scope, home, tmp_path, monkeypatch):
+    # Step 0b: a refusal on 127.0.0.1 carries the same error name as the far side's, and no failed entry names the
+    # address it came from, so the HAR cannot tell them apart and no address is let off.
+    capture = _shaped("http://127.0.0.1:8089/c4-lo-ip", "net::ERR_CONNECTION_REFUSED")
+    _fails_as_a_foreign_reply(_browse(net_scope, monkeypatch, tmp_path, capture), "http://127.0.0.1:8089")
+
+
+@needs_opa
+@pytest.mark.parametrize("status", STATUS_SHAPES, ids=_text_id)
+def test_an_off_origin_exchange_with_any_status_but_the_no_response_value_fails_the_call(net_scope, home, tmp_path, monkeypatch, status):
+    capture = _shaped("http://cdn.example.test/lib.js", status=status)
+    off = parse.parse("playwright_har_v1", capture)[1]
+    assert (off["status"], off["response_headers"], off["mime"], off["body_sha256"], off["location"], off["failure"]) == (
+        None, [], None, None, None, "none")
+    assert run.contact_possible(off)
+    _fails_as_a_foreign_reply(_browse(net_scope, monkeypatch, tmp_path, capture), "http://cdn.example.test:80")
+
+
+@needs_opa
+@pytest.mark.parametrize(
+    "text, status",
+    [(t, -1) for t, _ in NO_CONTACT_TEXTS + CONTACT_TEXTS] + [(LEFT_OUT, s) for s in STATUS_SHAPES],
+    ids=[_text_id(t) for t, _ in NO_CONTACT_TEXTS + CONTACT_TEXTS] + [f"status {_text_id(s)}" for s in STATUS_SHAPES],
+)
+def test_an_exchange_in_each_shape_on_the_origin_is_kept(net_scope, home, tmp_path, monkeypatch, text, status):
+    # A pin: on the call's own origin the shape changes nothing, so the target's silence or odd answer is kept.
+    capture = _shaped("http://juice-shop.lab.test:3000/lib.js", text, status)
+    result = _browse(net_scope, monkeypatch, tmp_path, capture)
+    assert result.status == "done" and result.reason_code is None, result.reasons
+    record = sealed.body(result.record)
+    assert [(e["path"], e["status"]) for e in result.exchanges] == [("/", 200), ("/lib.js", None)] and record["exchanges_dropped"] == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"status_other": None}, {"status_other": 0}, {"status_other": 999}, {"status_other": -1.0}, {"status": 200}, {"status_unread": "unread"},
+     {"response_headers": [["server", None]]}, {"response_headers": None}, {"mime": "text/html"}, {"body_sha256": "0" * 64},
+     {"body_bytes": 0}, {"location": "http://cdn.example.test:80/"}, {"failure": "refused"}, {"failure": "aborted"},
+     {"failure": "other"}, {"failure": None}, {"failure": "BLOCKED"}]
+    + [{key: LEFT_OUT} for key in ("status", "status_other", "status_unread", "response_headers", "mime", "body_sha256", "body_bytes", "location", "failure")],
+    ids=lambda c: ", ".join(f"{k}={_text_id(v)}" for k, v in c.items()),
+)
+def test_contact_is_possible_for_every_shape_but_the_one_no_contact_shape(change):
+    no_contact = parse.parse("playwright_har_v1", _shaped("http://cdn.example.test/lib.js", "net::ERR_NAME_NOT_RESOLVED"))[1]
+    assert not run.contact_possible(no_contact)
+    changed = {k: v for k, v in {**no_contact, **change}.items() if v is not LEFT_OUT}
+    assert run.contact_possible(changed)
+
+
+def test_the_proxy_failed_word_rests_on_browse_py_sending_every_other_url_to_a_sink_that_never_resolves():
+    # What proxy_failed may say: the word means no contact only while browse.py's proxy rule names a
+    # proxy on a .invalid name (RFC 6761 section 6.4), which never resolves, so no socket is opened for it.
+    browse = (ROOT / "browser" / "browse.py").read_text(encoding="utf-8")
+    assert re.findall(r'^PROXY_RULES = "(.*)"$', browse, re.MULTILINE) == ["socks5://ws-sink.invalid:9"], (
+        "browse.py's PROXY_RULES moved: if that proxy ever becomes a real one, proxy_failed must leave parse.HAR_NO_CONTACT")
+    assert "proxy_failed" in parse.HAR_NO_CONTACT
 
 
 # --- --- A call whose output pipe was held open. Each test below failed before its fix: the held branch

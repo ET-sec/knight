@@ -10,7 +10,7 @@ Every other call writes neither key, and its entries keep their bytes.
 
 `change` holds a fixed set of keys (KEYS), each always present, taken from the
 call's hashed members and the request the harness built, never from a reply:
-the effect, the kind of call (KINDS: replay, scan, call or canary), lane, tool,
+the effect, the kind of call (KINDS: replay, scan, call, canary or seed), lane, tool,
 profile, target, scheme and port, and for a replay the finding, its source, the method, the path, the
 content type when a body was sent, the body's SHA-256 and length, and the
 request's SHA-256. `undo` is a word from a fixed table (UNDO); Knight undoes
@@ -26,13 +26,22 @@ characters, and the change is refused otherwise.
 
 `change_outcome` says whether the request went out. `sent` is true only when
 a reply record carries the request's hash, which the replay tool sets once it
-has written the request whole; false only when the tool's container never
+has written the request whole (for a seeded read, once its line names the
+write's status: below); false only when the tool's container never
 started; and null otherwise, since a container killed between its write and
 its line may have sent, and Knight cannot count which of a scan's requests
 landed. A null means: treat the target as changed. A race call's outcome adds
 `copies_sent`, the copies whose reply carries the request hash, and
 `statuses`, each copy's status in order, since `status` alone names one copy;
 every other outcome holds exactly OUTCOME_KEYS.
+
+A seeded read (the sign-in tool's seed profile) writes
+the method PATCH, its object's path, the one member it sets (`member`, its one
+key beyond KEYS), the JSON content type, the body's length and restore_prior;
+its canary is made after the entry, so no hash. Its outcome takes the write's
+status from the tool's line (`sent` and `replied` true once a status came back),
+the line the run filed or, for a call that failed on a later read's error
+word, the one it parsed and filed nowhere (run.signin_failed).
 """
 
 from __future__ import annotations
@@ -42,7 +51,7 @@ import binascii
 import hashlib
 from typing import Any
 
-from knight import findings
+from knight import findings, profile
 from knight.verify import web
 
 EFFECT = "data_change"
@@ -56,12 +65,20 @@ KINDS = {
     ("zap", "active"): "scan",
     # A web API scan is a scan: its requests are the definition's, read back from the evidence.
     ("zap", "api"): "scan",
+    # A smugglex scan is a scan too: its payloads are smugglex's, and the evidence holds its report.
+    ("smugglex", "scan"): "scan",
+    # A Web Cache Vulnerability Scanner scan is one as well: its probes are WCVS's, and the evidence holds
+    # its report.
+    ("web-cache-vulnerability-scanner", "scan"): "scan",
     ("mcp-call", "call"): "call",
     ("mcp-call", "call_token"): "call",
     # canary-plant's plant writes one synthetic document on the target and its remove deletes it: the
     # entry's profile says which, and the call entry's plants and removes fields pair them.
     ("canary-plant", "plant"): "canary",
     ("canary-plant", "remove"): "canary",
+    # The sign-in tool's seeded read writes one JSON member of the owner's object
+    # with one PATCH before it reads: one change, its canary made inside the container after this entry is written.
+    ("signin", "seed"): "seed",
 }
 # How to undo a replayed request, by method. Knight reads no prior value before a send and undoes nothing itself.
 UNDO = {"POST": "delete_created", "PUT": "restore_prior", "PATCH": "restore_prior", "DELETE": "restore_from_backup"}
@@ -89,6 +106,14 @@ METHOD_REFUSED = ("this send's method is not one the change log has an undo word
 # A race call's copies (profile.BURST_MIN to profile.BURST_MAX), which profile.validate and the tool hold too.
 BURST_MIN, BURST_MAX = 2, 10
 BURST_REFUSED = "this race call names no count of copies from 2 to 10 for its change log entry, so the call is refused"
+# A seeded read's write (the sign-in tool's seed profile): PATCH of the call's object, a JSON body of one member holding
+# the canary, 32 hexadecimal characters the tool makes after this entry is written, so the entry names the body's
+# length and never its hash. SEED_BODY_FIXED is the body's bytes but the member's name: {"", ":", "", the canary, "}.
+SEED_METHOD = "PATCH"
+SEED_CONTENT_TYPE = "application/json"
+SEED_BODY_FIXED = len('{"":""}') + 32
+SEED_REFUSED = ("this seeded read's change log entry cannot name the object it writes and the one member it sets, from "
+                "the call's typed inputs, so the call is refused")
 
 
 def effects(bound: dict[str, Any]) -> list[str]:
@@ -116,6 +141,8 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
     entry: dict[str, Any] = dict.fromkeys(KEYS)
     entry.update(effect=EFFECT, kind=kind, lane=call["lane"], tool=call["tool"], profile=call.get("profile"), target=call["target"],
                  scheme=scheme if scheme in ("http", "https") else None, port=port, undo=SEE_EVIDENCE)
+    if kind == "seed":
+        return _seed(entry, values)
     if kind != "replay":
         # A seeded scan's seeds, sorted as profile.values sorts them; written only when the call names one, so an
         # unseeded call's entry keeps its bytes.
@@ -164,6 +191,22 @@ def change(call: dict[str, Any], bound: dict[str, Any], slots: dict[str, str], v
     return entry, None
 
 
+def _seed(entry: dict[str, Any], values: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """A seeded read's change: the method, the object's path and
+    the one member the write sets, from the call's typed inputs, the body's content type and its length, which the
+    member's name fixes since the canary is always 32 characters, and the undo word of a PATCH. The canary is made
+    inside the container after this entry is written, so it holds no body hash and no request hash; the member is
+    written only for this kind, so every other entry keeps its bytes. The object is not read back or restored."""
+    path, member = values.get("object"), values.get("seed_field")
+    if (not isinstance(path, str) or len(path) > web.MAX_PATH or web.ORIGIN_FORM.fullmatch(path) is None
+            or not isinstance(member, str) or profile.SEED_FIELD.fullmatch(member) is None):
+        return None, SEED_REFUSED
+    entry.update(method=SEED_METHOD, path=path, content_type=SEED_CONTENT_TYPE, body_bytes=SEED_BODY_FIXED + len(member),
+                 undo=UNDO[SEED_METHOD])
+    entry["member"] = member
+    return entry, None
+
+
 def pending(entry: dict[str, Any]) -> dict[str, Any]:
     """What the run loop keeps once a call's commit with this change is written, until its record settles the outcome."""
     # The change's own request hash, null for a scan or a call, which outcome compares each reply's with. A race
@@ -178,9 +221,11 @@ def _status(reply: dict[str, Any]) -> int | None:
     return status if type(status) is int and 100 <= status <= 599 else None
 
 
-def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None) -> dict[str, Any]:
+def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None, seeds: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The `change_outcome` of a committed call: `state` is pending's, its `started` False once the tool is known never
-    to have started; `responses` are the reply records the run kept, or None. Settled once: a settled outcome is kept.
+    to have started; `responses` are the reply records the run kept, or None, and `seeds` a seeded read's record (the
+    run's swaps, or the parsed line of a seed call that failed: run.signin_failed), or None. Settled once: a settled
+    outcome is kept.
 
     A burst's outcome (a state that carries `burst`) adds BURST_OUTCOME_KEYS, since `status` is one copy's and each copy
     that landed is one change to undo: `copies_sent`, the replies that carry the change's own request hash, and
@@ -189,6 +234,14 @@ def outcome(state: dict[str, Any], responses: list[dict[str, Any]] | None) -> di
     if set(state) in (set(OUTCOME_KEYS), {*OUTCOME_KEYS, *BURST_OUTCOME_KEYS}):
         return state
     never = state.get("started") is False
+    if state.get("kind") == "seed":
+        # A seeded read's write carries no request hash a reply could name:
+        # its status is the one the tool printed for the write, which it reads only once the write went out whole.
+        # No record, or none with a status, says nothing, so the target is to be treated as changed.
+        written = next((r.get("seed_status") for r in seeds or [] if isinstance(r, dict)), None)
+        status = written if type(written) is int and 100 <= written <= 599 else None
+        answered = True if status is not None else (False if never else None)
+        return {"sent": answered, "status": status, "replied": answered}
     if state.get("kind") != "replay":
         return {"sent": False if never else None, "status": None, "replied": None}
     replies = [r for r in responses or [] if isinstance(r, dict) and not r.get("control")]

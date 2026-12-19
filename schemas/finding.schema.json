@@ -132,11 +132,11 @@
       }
     },
     "standards": {
-      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access for the finding a swap call of the sign-in tool files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/standards_web, or $defs/standards_access or $defs/standards_upgrade for the finding a swap or an upgrade call of the sign-in tool files (its type names it), an ai finding's $defs/standards_ai, an mcp finding's $defs/standards_mcp or $defs/standards_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/standards_scout; the lane branches below apply them.",
       "type": "object"
     },
     "severity": {
-      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access for the finding a swap call of the sign-in tool files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
+      "description": "A web finding's shape is $defs/severity_web, or $defs/severity_access or $defs/severity_upgrade for the finding a swap or an upgrade call of the sign-in tool files, an ai finding's $defs/severity_ai, an mcp finding's $defs/severity_mcp or $defs/severity_mcp_fuzz for a type Knight's own MCP client's records gave, a scout finding's $defs/severity_scout; the lane branches below apply them.",
       "type": "object"
     },
     "evidence_excerpt": {
@@ -154,7 +154,7 @@
       "maxLength": 256
     },
     "basis": {
-      "description": "derived for the web and ai lanes, whose findings are a tool's reading, but for the web lane's access finding, observed as the mcp lane's is, since it is what the server answered to Knight's own sign-in tool, held as statuses and hashes; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
+      "description": "derived for the web and ai lanes, whose findings are a tool's reading, but for the web lane's access and WebSocket Origin findings, observed as the mcp lane's is, since each is what the server answered to Knight's own sign-in tool, held as statuses, hashes and closed words; inferred for the scout lane, whose finding is read from no 401 or 403 on the platform's own fingerprint paths; observed for the mcp lane, whose finding is what the server served or answered, held as hashes and closed words.",
       "enum": [
         "derived",
         "observed",
@@ -285,6 +285,9 @@
                 "type": "null"
               },
               "swap": {
+                "type": "null"
+              },
+              "upgrade": {
                 "type": "null"
               }
             }
@@ -535,6 +538,9 @@
               },
               "swap": {
                 "type": "null"
+              },
+              "upgrade": {
+                "type": "null"
               }
             }
           }
@@ -608,7 +614,10 @@
             "properties": {
               "type": {
                 "not": {
-                  "const": "web.access_control"
+                  "enum": [
+                    "web.access_control",
+                    "web.websocket_origin"
+                  ]
                 }
               }
             }
@@ -677,6 +686,63 @@
                   "GET",
                   "HEAD"
                 ]
+              },
+              "param": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "lane",
+          "standards"
+        ],
+        "properties": {
+          "lane": {
+            "const": "web"
+          },
+          "standards": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "web.websocket_origin"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "standards": {
+            "$ref": "#/$defs/standards_upgrade"
+          },
+          "severity": {
+            "$ref": "#/$defs/severity_upgrade"
+          },
+          "evidence_excerpt": {
+            "type": "null"
+          },
+          "attack": {
+            "type": "null"
+          },
+          "basis": {
+            "const": "observed"
+          },
+          "location": {
+            "properties": {
+              "path_truncated": {
+                "type": "boolean",
+                "const": false
+              },
+              "method": {
+                "const": "GET"
               },
               "param": {
                 "type": "null"
@@ -1008,7 +1074,10 @@
             "properties": {
               "type": {
                 "not": {
-                  "const": "web.access_control"
+                  "enum": [
+                    "web.access_control",
+                    "web.websocket_origin"
+                  ]
                 }
               }
             }
@@ -1584,6 +1653,45 @@
         },
         "read_by": {
           "const": "another_account"
+        }
+      }
+    },
+    "standards_upgrade": {
+      "description": "The WebSocket Origin finding, a web finding an upgrade call of the sign-in tool files: its type, CWE 1385, and the id the call named for the account it signed in as, as the scope lists it. It names no head, cookie word, nonce or session.",
+      "type": "object",
+      "required": [
+        "type",
+        "cwe",
+        "account"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "web.websocket_origin"
+        },
+        "cwe": {
+          "const": 1385
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^(?!acct-)[a-z0-9_-]{1,64}$"
+        }
+      }
+    },
+    "severity_upgrade": {
+      "description": "The WebSocket Origin finding has no scanner risk. Its measure is who asked for the socket: a page on a foreign Origin.",
+      "type": "object",
+      "required": [
+        "scale",
+        "opened_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "websocket_origin"
+        },
+        "opened_by": {
+          "const": "foreign_origin"
         }
       }
     },
@@ -2485,7 +2593,7 @@
       }
     },
     "reproduce_web": {
-      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds.",
+      "description": "The reproduce block of a knight.finding/2 web finding: the eight fields of reproduce, each held to its rule there, and replays, the replay call entries the verdict rests on. Empty while the finding is a candidate, and when the tester of record rejected it before any replay; a finding the tester rejected after it was verified keeps the verifier's block. run_id, chain_seq and evidence_sha256 are the last replay entry's, which findings.problems() holds, as the schema cannot state it. A block a callback verdict filled holds callback, run_id, chain_seq and evidence_sha256 instead: the read of Knight's callback listener the verdict was judged on, and no replay field, which findings.problems() holds. A block a verdict on the two-account read's or the WebSocket Origin finding filled holds swap or upgrade, run_id, chain_seq and evidence_sha256 instead: the entry of the call whose own record knight verify judged it on, and no replay field, which findings.problems() holds.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -2550,6 +2658,20 @@
         },
         "swap": {
           "description": "Set only in a block a verdict on the two-account read's finding filled: the entry of the swap call whose own record knight verify judged it on, with no replay. run_id, chain_seq and evidence_sha256 are that call's, which findings.problems() holds.",
+          "type": "object",
+          "required": [
+            "source_entry"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source_entry": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "upgrade": {
+          "description": "Set only in a block a verdict on the WebSocket Origin finding filled: the entry of the upgrade call whose own record knight verify judged it on, with no replay. run_id, chain_seq and evidence_sha256 are that call's, which findings.problems() holds.",
           "type": "object",
           "required": [
             "source_entry"

@@ -139,20 +139,31 @@ test_needs_signature_follows_the_endpoint_rule if {
 	not plannable(harmful, g.scope)
 }
 
+# The stand-in for an ai-lane tool that is not endpoint_bound: playwright's catalog row on main
+# 04694f2e under a test-only name. playwright is held to the web lane and no catalog tool has this
+# shape today, so the rule for one stays pinned on this row, whatever the catalog holds.
+stand_in_tool := "stand-in-ai"
+
+stand_in_tools := object.union(data.catalog.tools, {stand_in_tool: {
+	"lanes": ["web", "ai", "identity"], "class": "scan", "status": "current", "grandfathered": "M3b",
+	"origin": "third_party", "license": "Apache-2.0", "upstream": "https://playwright.dev", "last_reviewed": "2026-10-13",
+	"notes": "the identity lane uses it to walk OAuth, OpenID Connect and SAML sign-in flows in a browser",
+}})
+
 test_playwright_ai_call_without_an_endpoint_is_still_allowed if {
-	# Playwright is not endpoint_bound, so no endpoint id is asked of it, whatever the scope lists.
-	not data.catalog.tools.playwright.endpoint_bound
-	call := object.union(g.recon, {"lane": "ai", "tool": "playwright"})
-	allowed(call, g.scope)
-	allowed(call, ai_scope)
-	allowed(object.union(call, {"ai_endpoint": "other"}), ai_scope)
-	count(reasons(call, ai_scope)) == 0
+	# The stand-in is not endpoint_bound, so no endpoint id is asked of it, whatever the scope lists.
+	not stand_in_tools[stand_in_tool].endpoint_bound
+	call := object.union(g.recon, {"lane": "ai", "tool": stand_in_tool})
+	allowed(call, g.scope) with data.catalog.tools as stand_in_tools
+	allowed(call, ai_scope) with data.catalog.tools as stand_in_tools
+	allowed(object.union(call, {"ai_endpoint": "other"}), ai_scope) with data.catalog.tools as stand_in_tools
+	count(reasons(call, ai_scope)) == 0 with data.catalog.tools as stand_in_tools
 }
 
 test_endpoint_bound_reads_only_in_the_ai_lane if {
 	# A tool marked endpoint_bound in another lane is judged without the rule; check_repo.py refuses the key there.
-	tools := object.union(data.catalog.tools, {"playwright": object.union(data.catalog.tools.playwright, {"endpoint_bound": true})})
-	call := object.union(g.recon, {"tool": "playwright"})
+	tools := object.union(stand_in_tools, {stand_in_tool: object.union(stand_in_tools[stand_in_tool], {"endpoint_bound": true})})
+	call := object.union(g.recon, {"tool": stand_in_tool})
 	gate.allow with input as object.union(call, {"lane": "web"}) with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as tools
 	not gate.allow with input as object.union(call, {"lane": "ai"}) with data.scope as g.scope with time.now_ns as g.noon with data.catalog.tools as tools
 }

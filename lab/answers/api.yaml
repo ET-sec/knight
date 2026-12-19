@@ -40,8 +40,12 @@ redirect: {path: /api/go, location: http://offscope.lab.test/}
 # it when it starts, each good for one use until the container starts again. A burst of copies of one redeem request
 # takes more than one use on the action that is not guarded, and exactly one on the guarded one. Each is also a weak
 # write operation above, so the API scan reports it; the race profile takes a finding from ZAP's active scan alone, so
-# that report is not what a race call resends today. No definition names a code, so a scan spends none.
-# tests/test_lab.py ties each row to the server's SINGLE_USE and to that race part.
+# that report is not what a race call resends today. No definition names a code, so a scan spends none. `uses` is the
+# action's own count of the uses it took: a GET of its path answers it as the JSON member named, and the race part's
+# row names the same read. No definition names a uses path either.
+# tests/test_lab.py ties each row to the server's SINGLE_USE and USES_PATHS and to that race part.
 race:
-  - {row: coupon_redeem, method: POST, path: /api/coupons/redeem, input: code, codes: [spring-01, spring-02, spring-03, spring-04], guarded: false}
-  - {row: gift_card_redeem, method: POST, path: /api/gift-cards/redeem, input: code, codes: [gift-01, gift-02, gift-03, gift-04], guarded: true}
+  - {row: coupon_redeem, method: POST, path: /api/coupons/redeem, input: code, codes: [spring-01, spring-02, spring-03, spring-04], guarded: false,
+     uses: {path: /api/coupons/uses, member: uses}}
+  - {row: gift_card_redeem, method: POST, path: /api/gift-cards/redeem, input: code, codes: [gift-01, gift-02, gift-03, gift-04], guarded: true,
+     uses: {path: /api/gift-cards/uses, member: uses}}

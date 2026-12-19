@@ -3382,7 +3382,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
     from knight import loot
 
     real = loot.scrub
-    monkeypatch.setattr(loot, "scrub", lambda engagement, run_id, tool, records, fields: (records, 0))
+    monkeypatch.setattr(loot, "scrub", lambda engagement, run_id, tool, records, fields, scope=None: (records, 0))
     result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
     assert result.status == "done", result.reasons
     record = sealed.text(result.record)

@@ -32,9 +32,15 @@ def varied(*actors) -> dict:
 
 
 def judge(rec):
-    """The judge on a record of a call whose marker is in none of its own read's text, as every call the run loop lets
-    through (run.MARKER_IN_REQUEST): the tests below are of the rounds alone."""
-    return access.judge(rec, echoed=False)
+    """The judge on a record of a call that named a marker in none of its own read's text, as every call the run loop
+    lets through (run.MARKER_IN_REQUEST): the tests below are of the rounds alone."""
+    return access.judge(rec, marked=True, echoed=False)
+
+
+def judge_unmarked(rec):
+    """The judge on a record of a call that named no marker, which the swap profile never makes today: its body hash
+    mode, read only when the call says so."""
+    return access.judge(rec, marked=False, echoed=False)
 
 
 def test_the_judge_speaks_the_verdict_words_findings_reads():
@@ -91,21 +97,21 @@ def unmarked(owner=None, actor=None, none=None) -> dict:
 
 
 def test_with_no_marker_the_actor_getting_the_owners_body_is_reproduced():
-    assert judge(unmarked()) == ("reproduced", access.ACTOR_READS)
+    assert judge_unmarked(unmarked()) == ("reproduced", access.ACTOR_READS)
 
 
 def test_with_no_marker_another_body_is_inconclusive_since_a_time_or_a_counter_may_differ():
-    assert judge(unmarked(actor=read(200, B, 40, None))) == ("inconclusive", access.BODIES_DIFFER)
+    assert judge_unmarked(unmarked(actor=read(200, B, 40, None))) == ("inconclusive", access.BODIES_DIFFER)
 
 
 def test_with_no_marker_a_refused_actor_is_not_reproduced_and_an_empty_body_proves_nothing():
-    assert judge(unmarked(actor=read(403, B, 20, None))) == ("not_reproduced", access.ACTOR_REFUSED)
+    assert judge_unmarked(unmarked(actor=read(403, B, 20, None))) == ("not_reproduced", access.ACTOR_REFUSED)
     empty = read(200, EMPTY, 0, None)
-    assert judge(unmarked(owner=empty, actor=empty)) == ("inconclusive", access.NO_BASELINE)
+    assert judge_unmarked(unmarked(owner=empty, actor=empty)) == ("inconclusive", access.NO_BASELINE)
 
 
 def test_with_no_marker_the_owners_body_read_with_no_session_is_public():
-    assert judge(unmarked(none=read(200, A, 40, None))) == ("not_reproduced", access.PUBLIC)
+    assert judge_unmarked(unmarked(none=read(200, A, 40, None))) == ("not_reproduced", access.PUBLIC)
 
 
 # --- what the judge reads and says -------------------------------------------------------------------------------------
@@ -115,17 +121,153 @@ def test_every_reason_is_a_fixed_sentence_and_quotes_no_value_of_the_record():
     reasons = (access.ACTOR_READS, access.ACTOR_REFUSED, access.PUBLIC, access.NO_BASELINE, access.ROUNDS_DISAGREE,
                access.UNFINISHED, access.BODIES_DIFFER, access.REDIRECTED, access.MARKER_ECHOED)
     assert len(set(reasons)) == len(reasons) and all(r.endswith(".") is False and len(r) <= findings.REASON_MAX for r in reasons)
-    for rec in (record(), record(actor=read(302, B, 0, False)), unmarked(actor=read(200, B, 40, None))):
-        word, reason = judge(rec)
+    judged = [judge(record()), judge(record(actor=read(302, B, 0, False))), judge_unmarked(unmarked(actor=read(200, B, 40, None))),
+              access.judge(record(), marked=True, echoed=True)]
+    for _word, reason in judged:
         assert reason in reasons and A not in reason and B not in reason
     # The echoed reason is held to the same rules.
-    assert access.judge(record(), echoed=True) == ("inconclusive", access.MARKER_ECHOED)
+    assert judged[-1] == ("inconclusive", access.MARKER_ECHOED)
+
+
+# The judge once took its mode from the record, so a
+# record of a call that named a marker, whose reads held no marker's answer, was judged on body hashes alone. The mode
+# is the call's now, and a record that answers another is refused, as one whose reads disagree is.
+def test_the_judge_takes_its_mode_from_the_call_and_refuses_a_record_that_answers_another():
+    for rec, marked in ((unmarked(), True), (record(), False), (unmarked(actor=read(403, B, 20, None)), True)):
+        with pytest.raises(access.JudgeError, match="as the call named it"):
+            access.judge(rec, marked=marked, echoed=False)
+    # The control: each record judged in the mode its call named.
+    assert access.judge(unmarked(), marked=False, echoed=False) == ("reproduced", access.ACTOR_READS)
+    assert access.judge(record(), marked=True, echoed=False) == ("reproduced", access.ACTOR_READS)
+    # A record that did not finish is inconclusive before its mode is read, as before.
+    assert access.judge(record(rounds=0, error="bad_reply"), marked=False, echoed=False) == ("inconclusive", access.UNFINISHED)
 
 
 def test_the_judge_refuses_a_record_that_is_no_swap_record():
     for bad in ({}, {"rounds": "three"}, record() | {"rounds": [{"owner": read()}] * 3}, [], None):
         with pytest.raises(access.JudgeError):
             judge(bad)
+
+
+# --- The seeded read's table --------- Each row is a test. Each failed before the fix: knight.verify.access had no
+# judge_seed.
+
+
+def seen(status=200, canary=True, sha=A, size=40) -> dict:
+    return {"status": status, "body_sha256": sha, "body_bytes": size, "canary_seen": canary}
+
+
+def seeded(owner=None, actor=None, none=None, written=204, rounds=3, error=None) -> dict:
+    one = {"owner": owner or seen(), "actor": actor or seen(), "none": none or seen(401, False, B, 30)}
+    return {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": written, "canary_sha256": "c" * 64,
+            "rounds": [one] * rounds, "error": error, "nonce": "c" * 64}
+
+
+def seeded_varied(*actors) -> dict:
+    rec = seeded()
+    rec["rounds"] = [{"owner": seen(), "actor": a, "none": seen(401, False, B, 30)} for a in actors]
+    return rec
+
+
+def test_the_actor_reading_the_canary_the_owner_wrote_in_every_round_is_reproduced():
+    assert access.judge_seed(seeded()) == ("reproduced", access.CANARY_READS)
+    # The canary in a refusal page counts too: only the owner's request carried it, so the target served the write.
+    assert access.judge_seed(seeded(actor=seen(403, True, B, 60))) == ("reproduced", access.CANARY_READS)
+
+
+@pytest.mark.parametrize("actor", [seen(401, False, B, 20), seen(403, False, B, 20), seen(404, False, B, 20), seen(200, False, B, 900)])
+def test_the_actor_refused_or_served_a_page_without_the_canary_in_every_round_is_not_reproduced(actor):
+    assert access.judge_seed(seeded(actor=actor)) == ("not_reproduced", access.CANARY_REFUSED)
+
+
+@pytest.mark.parametrize("none", [seen(200, True, A, 40), seen(401, True, B, 50)])
+def test_the_canary_read_with_no_session_is_public_and_never_reproduced(none):
+    assert access.judge_seed(seeded(none=none)) == ("not_reproduced", access.CANARY_PUBLIC)
+
+
+@pytest.mark.parametrize("written", [403, 302, 500, 100])
+def test_a_write_that_was_not_accepted_leaves_no_baseline_whatever_the_actor_got(written):
+    # A failed plant is never a drop: the actor refused in every round is still inconclusive.
+    assert access.judge_seed(seeded(written=written)) == ("inconclusive", access.CANARY_NOT_PLANTED)
+    assert access.judge_seed(seeded(written=written, actor=seen(403, False, B, 20))) == ("inconclusive", access.CANARY_NOT_PLANTED)
+
+
+@pytest.mark.parametrize("owner", [seen(200, False), seen(401, False, B, 20), seen(500, True)])
+def test_an_owner_who_does_not_read_the_canary_back_leaves_no_baseline(owner):
+    assert access.judge_seed(seeded(owner=owner)) == ("inconclusive", access.CANARY_NOT_PLANTED)
+    assert access.judge_seed(seeded(owner=owner, actor=seen(403, False, B, 20))) == ("inconclusive", access.CANARY_NOT_PLANTED)
+
+
+@pytest.mark.parametrize("who", ["owner", "actor", "none"])
+def test_a_redirect_in_any_read_is_inconclusive(who):
+    assert access.judge_seed(seeded(**{who: seen(302, False, B, 0 if who else 1)})) == ("inconclusive", access.REDIRECTED)
+
+
+def test_rounds_that_disagree_or_an_actor_neither_refused_nor_served_are_inconclusive():
+    assert access.judge_seed(seeded_varied(seen(), seen(403, False, B, 20), seen())) == ("inconclusive", access.ROUNDS_DISAGREE)
+    assert access.judge_seed(seeded(actor=seen(500, False, B, 20))) == ("inconclusive", access.ROUNDS_DISAGREE)
+
+
+# Commit 4's mutation: the judge holds a record with no error to all its rounds itself, though the parse refuses one
+# without them, so the last two rows are inconclusive too.
+@pytest.mark.parametrize("rec", [seeded(rounds=2, error="timeout"), seeded(rounds=0, error="bad_reply"),
+                                 {**seeded(), "rounds": None, "seed_status": None, "error": "timeout"},
+                                 seeded(rounds=2), {**seeded(), "rounds": None}])
+def test_a_seed_that_did_not_finish_its_rounds_is_inconclusive(rec):
+    assert access.judge_seed(rec) == ("inconclusive", access.UNFINISHED)
+
+
+def test_the_seed_judge_refuses_a_record_that_is_no_seed_record_and_the_marker_judge_refuses_a_seed_record():
+    for bad in ({}, None, [], record(), seeded() | {"rounds": [{"owner": seen()}] * 3},
+                seeded() | {"rounds": [{"owner": seen(canary=None), "actor": seen(), "none": seen(401, False)}] * 3}):
+        with pytest.raises(access.JudgeError):
+            access.judge_seed(bad)
+    with pytest.raises(access.JudgeError, match="judge_seed judges"):
+        access.judge(seeded(), marked=True, echoed=False)
+
+
+# Each rule reads every round, not one, and the write is read before
+# any redirect.
+
+
+def seeded_rounds(*rounds) -> dict:
+    """A seed record of the rounds given, each a dict naming the reads that differ from the planted default."""
+    rec = seeded()
+    rec["rounds"] = [{"owner": seen(), "actor": seen(), "none": seen(401, False, B, 30), **r} for r in rounds]
+    return rec
+
+
+def test_a_canary_a_sessionless_read_got_in_one_round_alone_is_public():
+    rec = seeded_rounds({}, {"none": seen(200, True, A, 40)}, {})
+    assert access.judge_seed(rec) == ("not_reproduced", access.CANARY_PUBLIC)
+
+
+def test_an_owner_who_missed_the_canary_in_one_round_alone_leaves_no_baseline():
+    rec = seeded_rounds({}, {"owner": seen(200, False, B, 40)}, {})
+    assert access.judge_seed(rec) == ("inconclusive", access.CANARY_NOT_PLANTED) and not access.planted(rec)
+
+
+def test_a_redirect_in_the_last_round_alone_is_inconclusive():
+    assert access.judge_seed(seeded_rounds({}, {}, {"actor": seen(302, False, B, 0)})) == ("inconclusive", access.REDIRECTED)
+
+
+def test_a_write_that_was_not_accepted_is_read_before_a_redirect():
+    assert access.judge_seed(seeded(written=403, actor=seen(302, False, B, 0))) == ("inconclusive", access.CANARY_NOT_PLANTED)
+
+
+def test_planted_holds_a_finished_read_whose_2xx_write_the_owner_read_back_in_every_round():
+    assert access.planted(seeded()) and access.planted(seeded(written=200, actor=seen(403, False, B, 20)))
+    for rec in (seeded(written=403), seeded(written=302), seeded(written=None), seeded(written=True),
+                seeded(owner=seen(500, True)), seeded(owner=seen(200, False)), seeded(rounds=2, error="timeout"),
+                {**seeded(), "error": "timeout"}, {**seeded(), "rounds": None}, {}, None, [], "seed"):
+        assert not access.planted(rec), rec
+
+
+def test_the_seeded_reads_reasons_are_fixed_sentences_apart_from_the_markers():
+    reasons = (access.CANARY_READS, access.CANARY_REFUSED, access.CANARY_PUBLIC, access.CANARY_NOT_PLANTED)
+    marker = (access.ACTOR_READS, access.ACTOR_REFUSED, access.PUBLIC, access.NO_BASELINE, access.MARKER_ECHOED)
+    assert len(set(reasons)) == len(reasons) and not set(reasons) & set(marker)
+    assert all(not r.endswith(".") and len(r) <= findings.REASON_MAX and "canary" in r for r in reasons)
 
 
 def test_a_round_whose_keys_a_stored_record_sorted_is_judged_as_the_tools_order_is():

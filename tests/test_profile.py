@@ -935,7 +935,20 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # each body and never sends. What they rest on is held at the end of this test.
     swap = "profiles/web/signin.swap.yaml"
     swap_inputs = {f"{swap}:object": "object_path", f"{swap}:marker": "marker"}
-    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs}
+    # The fifth named exception: the browse profile's steps, a step list a person writes for each call,
+    # whose open paths and click names the browser sends. It rests on the grammar held below, the call's own origin
+    # (browse.py aborts every other one), and a refusal of any step that holds a callback token's shape.
+    steps = {"profiles/web/playwright.browse.yaml:steps": "steps"}
+    # The sixth: the seeded read's object, as the
+    # swap's, and the one JSON member its write sets, a name of the tool's own closed pattern. What they rest on is held
+    # at the end of this test.
+    seed = "profiles/web/signin.seed.yaml"
+    seed_inputs = {f"{seed}:object": "object_path", f"{seed}:seed_field": "seed_field"}
+    # The seventh: the WebSocket upgrade check's socket, a path on the call's own origin the tool asks to
+    # open, of the same type as the swap's object. What it rests on is held at the end of this test.
+    upgrade = "profiles/web/signin.upgrade.yaml"
+    upgrade_inputs = {f"{upgrade}:socket": "object_path"}
+    named = {**send_body, **race_body, **seeds, **definition, **swap_inputs, **steps, **seed_inputs, **upgrade_inputs}
     free_text, replay_finding = {}, {}
     for f in sorted((ROOT / "profiles").glob("*/*.yaml")):
         data = yaml.safe_load(f.read_text(encoding="utf-8"))
@@ -952,6 +965,21 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     # Each exception is in exactly one profile: a second profile that takes a pinned body or a seed list fails above,
     # since its key is not a named one.
     assert free_text == named, free_text
+    # What the steps exception rests on: its grammar and caps, held as the seeds' are. An open path starts with
+    # one /, never //, holds printable ASCII with no backslash, at most 2048 characters; a click takes one of eight roles
+    # and a name of 1 to 256 characters with no control character; at most 32 steps, 16 opens and 8 captures, and 64 KiB
+    # of rendered word; and no open path or click name holds a callback token's shape.
+    assert (profile.STEPS_MAX_PATH, profile.STEPS_MAX_NAME, profile.STEPS_MAX, profile.STEPS_MAX_OPENS, profile.STEPS_MAX_CAPTURES,
+            profile.STEPS_MAX_BYTES) == (2048, 256, 32, 16, 8, 64 * 1024)
+    assert profile.STEP_ROLES == {"button", "checkbox", "link", "menuitem", "option", "radio", "switch", "tab"}
+    assert profile.load("web", "playwright", catalog_profile="browse").data["inputs"]["steps"]["type"] == "steps"
+    for refused in ([{"type": "open", "path": "//other.test/x"}], [{"type": "open", "path": "x"}], [{"type": "open", "path": "/a b"}],
+                    [{"type": "open", "path": "/a\\b"}], [{"type": "open", "path": "/" + "a" * 2048}],
+                    [{"type": "open", "path": "/"}, {"type": "click", "role": "textbox", "name": "x"}],
+                    [{"type": "open", "path": "/"}, {"type": "click", "role": "link", "name": "a\nb"}],
+                    [{"type": "open", "path": "/?t=0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d"}]):
+        assert profile.steps_refusal(refused) is not None, refused
+    assert profile.steps_refusal([{"type": "open", "path": "/rest/products?q=apple"}, {"type": "capture"}]) is None
     # The two id types are constrained on what they refuse, held on the loaded profiles that take them: the
     # shared refusals, plus each id's own upper case and a value one past its length cap.
     ids = ((profile.load("ai", "pyrit", catalog_profile="red_teaming"), "objective", "objective id", ("A" * 64, "a" * 65)),
@@ -1035,6 +1063,31 @@ def test_no_profile_input_lets_a_caller_place_free_text_in_a_request():
     for argv in held["argv_by_profile"].values():
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.object}"] == ["--request-path"], argv
         assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.marker}"] == ["--marker"], argv
+    # The seed exception stands on four things, each held here. One: it changes the owner's object, so it is exploit
+    # class with the never-auto effects credential_use and data_change in the catalog's row: knight-net alone, every
+    # call signed for, the object and the member inside the argument hash that signature binds.
+    planted = yaml.safe_load((ROOT / seed).read_text(encoding="utf-8"))
+    signin_row = tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["signin"]
+    assert planted["class"] == "exploit" and signin_row["profiles"]["seed"] == "exploit"
+    assert signin_row["profile_never_auto"]["seed"] == ["credential_use", "data_change"]
+    # Two: it takes no method and no marker, since the tool writes with PATCH and reads with GET alone.
+    assert set(planted["inputs"]) == {"scheme", "port", "object", "seed_field"}
+    # Three: the object is held as the swap's, and the member to the tool's own closed pattern, written again here.
+    assert planted["inputs"]["object"] == {"type": "object_path"} and planted["inputs"]["seed_field"] == {"type": "seed_field"}
+    assert profile.SEED_FIELD.pattern == r"[A-Za-z_][A-Za-z0-9_]{0,63}"
+    # Four: each reaches the command line once, as the value of its own flag.
+    for argv in planted["argv_by_profile"].values():
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.object}"] == ["--request-path"], argv
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.seed_field}"] == ["--seed-field"], argv
+    # The socket exception stands on the swap's first and third things, and one of its own, each held here:
+    # the catalog's row gives the upgrade profile credential_use, so every call is signed for with the socket in
+    # its argument hash; the socket is an object_path, the closed pattern above; and it reaches the command line once,
+    # as the value of --socket-path, which the tool opens on the address the gate approved alone.
+    held = yaml.safe_load((ROOT / upgrade).read_text(encoding="utf-8"))
+    assert tools.parse_catalog((ROOT / "catalog" / "tools.yaml").read_bytes())["signin"]["profile_never_auto"]["upgrade"] == ["credential_use"]
+    assert held["inputs"]["socket"] == {"type": "object_path"}
+    for argv in held["argv_by_profile"].values():
+        assert [argv[i - 1] for i, a in enumerate(argv) if a == "{inputs.socket}"] == ["--socket-path"], argv
 
 
 # A canonical UUID, built from its groups so the secret scan does not read the made-up value as a key.
@@ -1422,9 +1475,10 @@ OBJECTIVE_REFUSED = "the objective input is not an objective id: a lower-case le
 def test_an_objective_ref_input_takes_an_id_and_no_text():
     # The one new type names an id. plant_ref, canary-plant's remove input, names a plant call's id. seed_list,
     # main's, is the one type that takes text, and it is a named exception of the free text pin above
-    # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request).
+    # (test_no_profile_input_lets_a_caller_place_free_text_in_a_request). steps, the browser's step list, writes
+    # text too, and is the pin's fifth named exception.
     assert profile.INPUT_TYPES == {"enum", "port", "int", "port_list", "finding", "sha256", "mcp_server_ref", "objective_ref", "plant_ref", "brief_ref",
-                                   "obtain_ref", "seed_list", "word_set", "object_path", "marker"}
+                                   "obtain_ref", "seed_list", "word_set", "object_path", "marker", "steps", "seed_field"}
     data = _objective_data()
     profile.validate(data, "ai", "garak")
     prof = profile.Profile(data)
@@ -2127,13 +2181,15 @@ def test_no_profile_file_under_profiles_names_credential_delivery_stdin_outside_
     shipped = _shipped()
     assert len(shipped) >= 16
     named = [(rel, data) for rel, data in shipped if "credential_delivery" in data]
-    # The files of the two tables name it: the audience file since K3, the call_token file since K4 and the sign-in
-    # file
+    # The files of the two tables name it: the audience file, the call_token file, the sign-in file, the swap file, the
+    # seed file and the upgrade file
     assert [rel for rel, _ in named] == ["profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                                         "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"]
+                                         "profiles/web/signin.account.yaml", "profiles/web/signin.seed.yaml", "profiles/web/signin.swap.yaml",
+                                         "profiles/web/signin.upgrade.yaml"]
     for rel, data in named:
         assert rel in table, rel
-        if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml"):
+        if rel in ("profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
+                   "profiles/web/signin.upgrade.yaml"):
             # The account route's row: no row of the token table, so the token route refuses it, and the run loop
             # takes it on the account route instead (run.account_slots).
             assert toolkey.row(data["lane"], data["tool"], data["catalog_profile"]) is None
@@ -2214,7 +2270,10 @@ def test_the_signin_profile_loads_and_takes_its_password_on_standard_input_with_
         "--password-field"]
     # Commit 4b registers the tool's parser and names it here.
     assert (data["evidence"], data["parser"]) == (["stdout_jsonl"], "signin_v1")
-    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"), toolkey.Row("web", "signin", "swap")) == (accounts.PROFILES[0], accounts.SWAP_ROW)
+    # The upgrade profile is here too, which takes one frame as the account profile does.
+    assert accounts.PROFILES == (toolkey.Row("web", "signin", "account"), toolkey.Row("web", "signin", "swap"),
+                                 toolkey.Row("web", "signin", "seed"), toolkey.Row("web", "signin", "upgrade"))
+    assert accounts.PROFILES == (accounts.PROFILES[0], accounts.SWAP_ROW, accounts.SEED_ROW, accounts.UPGRADE_ROW)
 
 
 # --- The account slots ------------------------------------------------------------------------
@@ -2933,8 +2992,14 @@ MODE_INPUT_EXCEPTIONS: dict[str, tuple[str, ...]] = {
     # owner_account, which run.account_slots requires of a swap call and refuses on an account call, and it takes the
     # object and marker inputs the account profile refuses as unknown, so no call is read as the other's. Both carry
     # the never-auto effect credential_use, which no scope waives, so neither is on the menu and each runs only on its
-    # own signed approval.
-    "signin": ("signin/swap shares the value 'http' with account", "signin/swap shares the value 'https' with account"),
+    # own signed approval. The seed profile is the same: its call names an owner_account and
+    # a seed_field input no other profile takes, and it carries credential_use and data_change, signed for alone.
+    # The upgrade profile has the same scheme input: it takes the socket input the others refuse as unknown
+    # and names no owner_account, and it carries credential_use as well.
+    "signin": ("signin/swap shares the value 'http' with account", "signin/swap shares the value 'https' with account",
+               "signin/seed shares the value 'http' with account", "signin/seed shares the value 'https' with account",
+               "signin/upgrade shares the value 'http' with account",
+               "signin/upgrade shares the value 'https' with account"),
 }
 
 
@@ -3474,3 +3539,92 @@ def test_an_obtain_ref_input_is_for_an_ai_lane_profile_alone():
     with pytest.raises(profile.ProfileError,
                        match=r"^obtain_ref input obtain is for an ai lane profile, or the confirm tool's web profile, alone$"):
         profile.validate(data, "scout", "nmap")
+# Chromium's switches that turn its sandbox off are forbidden flags of the browse
+# profile in any spelling. Failed before the profile file was added: there was no playwright browse profile to read.
+@pytest.mark.parametrize("arg", ["--no-sandbox", "-no-sandbox", "--no-sandbox=1", "--disable-setuid-sandbox", "--disable-setuid-sandbox=true"])
+def test_every_forbidden_browser_flag_is_refused(arg):
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "playwright.browse.yaml").read_text())
+    assert {"no-sandbox", "disable-setuid-sandbox"} <= set(data["forbidden_flags"])
+    profile.validate(data, "web", "playwright")
+    for mode in data["argv_by_profile"]:
+        bad = dict(data, argv_by_profile={**data["argv_by_profile"], mode: data["argv_by_profile"][mode] + [arg]})
+        with pytest.raises(profile.ProfileError, match="is a forbidden flag"):
+            profile.validate(bad, "web", "playwright")
+
+
+# A steps input is the browser's step list, which a person writes for each call. Each
+# test below failed before profile.py had the steps type: validate refused the browse profile's steps input, whose type
+# was not in INPUT_TYPES.
+def browse_profile():
+    return yaml.safe_load((ROOT / "profiles" / "web" / "playwright.browse.yaml").read_text())
+
+
+def test_a_steps_input_takes_no_default():
+    data = browse_profile()
+    profile.validate(data, "web", "playwright")
+    data["inputs"]["steps"]["default"] = [{"type": "open", "path": "/"}]
+    with pytest.raises(profile.ProfileError, match="steps input steps takes no default; a person writes the step list for each call"):
+        profile.validate(data, "web", "playwright")
+
+
+def test_a_steps_input_must_be_passed_in_every_template():
+    data = browse_profile()
+    data["argv_by_profile"]["https"] = [w for w in data["argv_by_profile"]["https"] if w not in ("--steps", "{inputs.steps}")]
+    with pytest.raises(profile.ProfileError, match="steps input steps must be passed in every argument template, so args_sha256 binds it"):
+        profile.validate(data, "web", "playwright")
+
+
+def test_a_steps_value_is_checked_and_passed_as_its_word():
+    prof = profile.Profile(browse_profile())
+    steps = [{"type": "open", "path": "/login"}, {"type": "click", "role": "button", "name": "Log in"}, {"type": "capture"}]
+    word = '[{"path":"/login","type":"open"},{"name":"Log in","role":"button","type":"click"},{"type":"capture"}]'
+    assert profile.steps_word(steps) == word and prof.values({"steps": steps}) == {"scheme": "http", "port": 80, "steps": word}
+    # The argument hash is over the filled command line (run.execute), which holds the word, so one character of the
+    # list moves it.
+    other = [steps[0], {**steps[1], "name": "Log In"}, steps[2]]
+    assert profile.args_sha256(prof.argv({"steps": steps}, {"target": "shop.lab.test"})) != profile.args_sha256(
+        prof.argv({"steps": other}, {"target": "shop.lab.test"}))
+    for bad, why in [(None, "steps is required"), ([], "steps: the step list must be a JSON array of 1 to 32 steps"),
+                     (word, "steps: the step list must be a JSON array of 1 to 32 steps")]:
+        with pytest.raises(profile.ProfileError, match=re.escape(why)):
+            prof.values({} if bad is None else {"steps": bad})
+
+
+# --- A step that holds a callback token's shape is refused ------------------------------------------------
+# A step is text a caller chooses and a browser then sends, and a callback token inside it is the one text that could make
+# Knight count evidence it planted itself: a target that reflects the path could carry it to the listener. So the step
+# list refuses an open path or a click name that holds the token's shape, parse.CALLBACK_TOKEN (a canonical UUID), in any
+# case, wherever it stands in the text. Failed first: steps_refusal took both.
+UUID_SAMPLE = "0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5d"
+
+
+@pytest.mark.parametrize("step", [
+    {"type": "open", "path": "/?next=" + UUID_SAMPLE},
+    {"type": "open", "path": "/cb/" + UUID_SAMPLE.upper() + "/x"},
+    {"type": "open", "path": "/" + UUID_SAMPLE},
+    {"type": "click", "role": "link", "name": "go " + UUID_SAMPLE},
+])
+def test_a_step_that_holds_a_callback_tokens_shape_is_refused(step):
+    from knight import parse
+
+    assert parse.CALLBACK_TOKEN.fullmatch(UUID_SAMPLE)
+    steps = [step] if step["type"] == "open" else [{"type": "open", "path": "/"}, step]
+    why = profile.steps_refusal(steps)
+    assert why is not None and why.endswith("holds a callback token's shape, which a step may not carry"), why
+    with pytest.raises(profile.ProfileError, match="callback token's shape"):
+        profile.steps_word(steps)
+
+
+def test_a_step_with_a_near_token_is_taken():
+    # Not the shape: the last group a character short, a hex run of 32 with no hyphens, the first group a character short.
+    for text in ("0a1b2c3d-4e5f-4a6b-8c7d-0e1f2a3b4c5", "0a1b2c3d4e5f4a6b8c7d0e1f2a3b4c5d", "0a1b2c3-4e5f-4a6b-8c7d-0e1f2a3b4c5d"):
+        assert profile.steps_refusal([{"type": "open", "path": "/" + text}]) is None, text
+
+
+def test_the_step_token_pattern_is_the_callback_tokens_in_any_case():
+    import re as _re
+
+    from knight import parse
+
+    assert profile.STEP_TOKEN.pattern == parse.CALLBACK_TOKEN.pattern
+    assert profile.STEP_TOKEN.flags & _re.IGNORECASE

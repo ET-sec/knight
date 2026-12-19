@@ -1,0 +1,30 @@
+# The answer key for the WebSocket Origin check on the practice API: `knight lab up --api` with its test
+# accounts, of which the upgrade mode of the sign-in tool (signin, profile upgrade) signs in as one through apishop's
+# cookie sign-in, then asks each socket below for a socket three rounds in turn. Version 1, every value tied by
+# tests/test_lab.py to the one place it comes from: the host, port and scheme from lab/answers/api.yaml and
+# lab/apishop/server.py, the origin from the server's ORIGIN, the sign-in step from its cookie sign-in, cookie name and
+# cookie session paths, the role from its ACCOUNT_ROLES, each socket's Origin check from its SOCKETS, and each verdict
+# and reason from the judge's results and reasons in src/knight/verify/upgrade.py. tests/test_signin.py runs the tool
+# against the server's own handler and holds the judge's verdicts and the cookie's words to these rows.
+#
+# The origin is the lab's own: the tool sends scheme://host_header as its own Origin, so an account whose host header
+# is apishop.lab.test:8080 sends this one. The session cookie is SameSite=None with Path=/ and no Secure, as the lab is
+# http. Both sockets need the cookie session, so the handshake with no session is refused on each. The open socket
+# takes any Origin, so both foreign shapes open in every round, and the judge stops at the http arm of its cookie rule:
+# inconclusive, over_http, since a browser neither sets nor sends a SameSite=None cookie over http. The checked socket
+# takes the lab's own Origin alone and answers 403 to any other, so the judge says not_reproduced and the candidate is
+# dropped.
+#
+# It is a regression key for this lab. apishop is a script with planted weaknesses; the key makes no claim about any
+# real API or socket.
+version: 1
+host: apishop.lab.test
+port: 8080
+scheme: http
+origin: http://apishop.lab.test:8080
+signin: {kind: json, path: /api/login/cookie, username_field: name, password_field: password, session: {kind: cookie, name: shop_session}, check_path: /api/session/cookie, port: 8080, scheme: http}
+role: owner
+cookie: {samesite: none, secure: false, partitioned: false, path: covers, kept: true}
+endpoints:
+  - {path: /ws/open, origin_check: none, verdict: inconclusive, reason: over_http}
+  - {path: /ws/checked, origin_check: own, verdict: not_reproduced, reason: not_for_this_origin}

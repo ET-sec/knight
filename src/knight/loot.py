@@ -78,6 +78,20 @@ FIELDS: dict[str, dict[str, int]] = {
 KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]", "path_template", "source.path"})
 # The kind a KIND_ONLY field names for a value no detector finds in that field's own text.
 OTHER_KIND = "secret"
+
+
+# The place each record of a parser stands for when its scrub is scoped (scrub's `scope`): a value found in a place's
+# records is replaced in that place's records alone. The API map's place is the script a candidate came from, so a
+# value one script shows is never replaced in another script's candidates, and one script cannot blank the candidates
+# of every other. The count of distinct values against MAX_SECRETS
+# stays the call's, so one script that shows more than that many still fails the whole map, as a refusal that keeps
+# nothing parsed and counts as the target's. Every other parser's scrub is the whole batch.
+def _script_of(row: Mapping[str, Any]) -> object:
+    source = row.get("source")
+    return source.get("path") if isinstance(source, dict) else None
+
+
+SCOPES: dict[str, Callable[[Mapping[str, Any]], object]] = {"api_map_v1": _script_of}
 # What a KIND_ONLY field must still be once scrubbed, as its reader checks it: a path stays one absolute path (the finding
 # schema and graph._page), a crawl page's link stays one on its origin (parse._local, graph._link).
 VALID: dict[str, Callable[[str], bool]] = {
@@ -669,7 +683,56 @@ def _template_whole(text: str, best: Mapping[int, int], first: int, kept: str, r
     return "/".join("".join(WRITTEN.findall(part)) or part for part in hid.split("/"))
 
 
-def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
+class _Places:
+    """scrub's places, which its `scope` names: the place of each row of the batch, the places each secret was found
+    in, and for each place a scanner of the secrets found there. With no scope the whole batch is one place, and each
+    row's scanner is the batch's own."""
+
+    def __init__(self, rows: list[dict[str, Any]], scope: Callable[[Mapping[str, Any]], object] | None) -> None:
+        self.of = [scope(row) if scope is not None and isinstance(row, dict) else None for row in rows]
+        self.scoped = scope is not None
+        self.seen: dict[str, set[object]] = {}
+        self.cache: dict[object, _Scanner] = {}
+        # Whether this round found a secret in a place new to it: the scrub then takes another round, as it does for a
+        # new secret, so a known value that a replacement exposes in another place is never left bare there.
+        self.grew = False
+
+    def found(self, secret: str, i: int) -> None:
+        """Note that the detectors found `secret` in row `i`."""
+        at = self.seen.setdefault(secret, set())
+        if self.of[i] not in at:
+            at.add(self.of[i])
+            self.grew = True
+            self.cache.clear()
+
+    def scanner(self, i: int, whole: _Scanner) -> _Scanner:
+        """Row `i`'s scanner: `whole`, the batch's, when the scrub is not scoped; else one of the secrets found at its
+        place."""
+        if not self.scoped:
+            return whole
+        place = self.of[i]
+        if place not in self.cache:
+            self.cache[place] = _Scanner(secret for secret, at in self.seen.items() if place in at)
+        return self.cache[place]
+
+
+def _detect_round(rows: list[dict[str, Any]], fields: Mapping[str, int], handles: Mapping[str, Any], where: _Places) -> dict[str, str]:
+    """One round of scrub's detection on `rows`: each value a detector finds that `handles` does not hold yet, with its
+    kind, the first found first. Every place a value is found in is noted on `where`, whose `grew` says this round's."""
+    newly: dict[str, str] = {}
+    where.grew = False
+    for i, row in enumerate(rows):
+        if isinstance(row, dict):
+            for field in fields:
+                for _, _, value in _texts(row, field):
+                    for kind, secret in _detect_in(field, WRITTEN.sub(_MASK, value), row):
+                        if secret not in handles:
+                            newly.setdefault(secret, kind)
+                        where.found(secret, i)
+    return newly
+
+
+def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int], scope: Callable[[Mapping[str, Any]], object] | None = None) -> tuple[list[dict[str, Any]], int]:
     """The parsed records with every secret in `fields` (field name to its parser's cap, as FIELDS lists them) moved to the loot store, and how many distinct secrets moved.
 
     The detectors find the values across the whole batch, every occurrence of each is replaced in every text field, then
@@ -690,7 +753,7 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
     occurrence that begins exactly at it, which is the authority-end `/`, `?` or `#` before a foreign value that
     begins there, or the leading `/` before an own value at a page path's first character. A foreign value that begins in
     the scheme, userinfo, path, query or fragment is redacted, one running on from the scheme or userinfo into the host
-    included, and an own value anywhere is redacted (see `_emit_union` and the fallbacks below).
+    included, and an own value anywhere is redacted (see `_emit_union` and the fallbacks below). With `scope` (SCOPES), a value is replaced only in the rows of each place it was found in; the handles, the count against MAX_SECRETS and the one sealed write stay the call's.
     """
     handles: dict[str, tuple[str, str]] = {}
     secrets_found = _Scanner(handles)
@@ -806,11 +869,13 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         raise TooManySecrets(f"a url field still exposed a value another field showed after {SCRUB_ROUND_CAP} passes")
 
     def _apply(src: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal secrets_found
         out: list[dict[str, Any]] = []
-        for row in src:
+        for i, row in enumerate(src):
             if not isinstance(row, dict):
                 out.append(row)
                 continue
+            secrets_found = where.scanner(i, secrets_found)
             new = copy.deepcopy(row)
             for field in fields:
                 for container, slot, text in _texts(new, field):
@@ -830,18 +895,12 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
     # only a real exposed value chains; a detector splits its capture at any handle boundary so a real secret beside a
     # masked or planted handle is still isolated (`_pieces`); the rounds are capped.
     scrubbed: list[dict[str, Any]] = list(rows)
+    where = _Places(rows, scope)
     rounds = 0
     while True:
         rounds += 1
-        newly: dict[str, str] = {}
-        for row in scrubbed:
-            if isinstance(row, dict):
-                for field in fields:
-                    for _, _, value in _texts(row, field):
-                        for kind, secret in _detect_in(field, WRITTEN.sub(_MASK, value), row):
-                            if secret not in handles:
-                                newly.setdefault(secret, kind)
-        if not newly:
+        newly = _detect_round(scrubbed, fields, handles, where)
+        if not newly and not where.grew:
             # The fixed point is reached: seal every handle now, so a call refused below writes no loot object.
             if handles:
                 assert key is not None

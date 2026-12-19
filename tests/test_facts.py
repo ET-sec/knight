@@ -710,7 +710,7 @@ def test_a_key_given_twice_in_another_workflow_is_refused(repo):
 def test_the_real_workflows_name_no_required_check_outside_ci_yml():
     ci = facts.load_ci()
     assert facts.other_workflow_errors(ci) == []
-    assert facts.ci_check_names(ci) == {"policy", "lab", "lab-2", "lab-3", "lab-4", "repo-checks", "secrets", "workflow-audit"}
+    assert facts.ci_check_names(ci) == {"policy", "lab", "lab-2", "lab-3", "lab-4", "lab-5", "repo-checks", "secrets", "workflow-audit"}
 
 
 def test_another_workflow_these_checks_cannot_read_is_refused(repo):

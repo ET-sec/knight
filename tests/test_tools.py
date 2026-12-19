@@ -249,17 +249,19 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     # mcp/mcp-call/call_token (since K4), web/zap/active, web/replay/send (since M3b pull request 2,
     # with no hash until a call names its inputs), ai/canary-plant/plant, ai/canary-plant/remove and
     # ai/pyrit/red_teaming, ai/pyrit/crescendo, ai/pyrit/pair and ai/pyrit/suggest,
-    # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition)
-    # and web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles with a file,
-    # and say no capture class profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example
-    # names nuclei's kev-verify with a placeholder hash and no standing entry there names web/zap/active;
-    # docs/architecture.md's names grandfathered Metasploit. A new exploit or capture class profile with a hash fails
-    # here, so the scope.md example is checked against it.
+    # ai/garak/harmful-content, web/zap/api (with no hash until a call names its definition),
+    # web/smugglex/scan and web/web-cache-vulnerability-scanner/scan
+    # and web/confirm/bearer (refused by the gate while its tool is proposed) as the exploit class profiles
+    # with a file, and say no capture class
+    # profile has one. web/zap/active is signed-only, so docs/scope.md's standing-entry example names nuclei's
+    # kev-verify with a placeholder hash and no standing entry there names web/zap/active; docs/architecture.md's names
+    # grandfathered Metasploit. A new exploit or capture class profile with a hash fails here, so the scope.md example
+    # is checked against it.
     classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
     assert classes and {name for name, klass in classes.items() if klass in ("exploit", "capture")} == {
         "mcp/mcp-call/call", "mcp/mcp-call/call_token", "web/zap/active", "web/replay/send", "ai/canary-plant/plant", "ai/canary-plant/remove",
         "ai/pyrit/red_teaming", "ai/pyrit/crescendo", "ai/pyrit/pair", "ai/pyrit/suggest", "ai/garak/harmful-content", "web/zap/api",
-        "web/confirm/bearer", "web/replay/race"}
+        "web/confirm/bearer", "web/replay/race", "web/smugglex/scan", "web/web-cache-vulnerability-scanner/scan", "web/signin/seed"}
     scope_md = (ROOT / "docs" / "scope.md").read_text(encoding="utf-8")
     assert "<a placeholder until nuclei kev-verify has a profile file and knight tools list prints its hash>" in scope_md
     example = scope_md.split("\nstanding_approvals:\n", 1)[1].split("```", 1)[0]
@@ -272,9 +274,10 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     lead = "The exploit class profiles with a file today are "
     readme = (ROOT / "README.md").read_text(encoding="utf-8").split(lead, 1)[1].split(", and `/tmp/exploit.json`", 1)[0]
     # replay's send joined at the fold onto main, where it is an exploit class profile with a file; garak's
-    # harmful-content joined in M5 pull request 3, and confirm's bearer in plan commit 19 of the brief plan.
+    # harmful-content joined later, and so did confirm's bearer, smugglex's and the cache scanner's scans, and the sign-in tool's seed.
     owners = {"mcp-call": "mcp-call's", "zap": "ZAP's", "replay": "replay's", "canary-plant": "canary-plant's", "pyrit": "PyRIT's",
-              "garak": "garak's", "confirm": "confirm's"}
+              "garak": "garak's", "confirm": "confirm's", "smugglex": "smugglex's",
+              "web-cache-vulnerability-scanner": "the Web Cache Vulnerability Scanner's", "signin": "the sign-in tool's"}
     for name in exploit:
         lane_tool_profile = name.split("/")
         assert owners[lane_tool_profile[1]] in readme and f"`{lane_tool_profile[2]}`" in readme, name
@@ -557,7 +560,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 
 # Run in each image by its own Python, as its entrypoint, as root and with -B, so every folder can be read and the
-# probe's own imports write no bytecode: what the twenty-five Python images must not hold. The whole filesystem is
+# probe's own imports write no bytecode: what the Python images must not hold. The whole filesystem is
 # walked for a pip wheel, since ensurepip bundles one and a cleanup could leave one anywhere.
 PROBE = (
     "import glob, importlib.util, json, os\n"
@@ -574,25 +577,31 @@ PROBE = (
     " 'wheels': sorted(wheels), 'infos': sorted(infos), 'compiled': os.path.exists(importlib.util.cache_from_source(json.__file__))}))\n"
 )
 CLEAN = {"shells": [], "pip": False, "ensurepip": False, "commands": [], "wheels": [], "infos": []}
-# The twenty-five Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
+# The Python images, the list test_check_python_cleanup.py holds equal to what check_python_cleanup finds.
 PYTHON_IMAGES = test_check_python_cleanup.PYTHON_IMAGES
-# The images whose cleanup compiles the standard library first (the lab's nine do not).
+# The browser image is probed by tests/live/test_browser_egress_live.py, which runs in lab-5, so
+# its build is not one more of lab-2's.
+LAB_5_IMAGES = ("browser",)
+# The images whose cleanup compiles the standard library first (the lab's ten do not).
 COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint",
-            "pyrit", "replay", "signin"}
+            "pyrit", "replay", "signin", "smugglex", "wcvs"}
 
 
 def probed(tag: str) -> dict:
-    out = livelab.docker("run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", "/usr/local/bin/python", tag,
+    # The browser image is built on Playwright's Ubuntu image, whose Python is the distribution's /usr/bin/python3.
+    python = "/usr/bin/python3" if tag.startswith("knight-browser") else "/usr/local/bin/python"
+    out = livelab.docker("run", "--rm", "--network", "none", "--user", "0:0", "--entrypoint", python, tag,
                          "-B", "-c", PROBE)
     assert out.returncode == 0, out.stderr[-1500:]
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
 def python_image(name: str) -> str:
-    """The tag of one of the twenty-five Python images, built as it is built for real: the crawler, garak, PyRIT and Snyk
-    Agent Scan as the debut install's images (images.ensure), Knight's own eleven by images.ready, and the lab's nine by the
-    lab's compose file, as the lab job builds them (Q-B), under compose's own tags."""
-    if name in ("agent-scan", "crawler", "garak", "pyrit"):
+    """The tag of one of the Python images other than the browser's (LAB_5_IMAGES), built as it is built for real: the
+    crawler, garak, PyRIT and Snyk Agent Scan as the debut install's images and smugglex and wcvs as installed third-party
+    ones (images.ensure), Knight's own by images.ready, and the lab's by the lab's compose file, as the lab job builds
+    them (Q-B), under compose's own tags."""
+    if name in ("agent-scan", "crawler", "garak", "pyrit", "smugglex", "wcvs"):
         return images.ensure(name, daemon=daemons.lanes())
     if name in ("agent-probe", "api-map", "broker", "canary", "confirm", "egress", "mcp-call", "mcpfuzz", "oast", "osint", "replay", "signin"):
         return images.ready(name, daemon=daemons.lanes())
@@ -604,14 +613,15 @@ def python_image(name: str) -> str:
                     "lab/ledgerline": ("ledgerline", "knight-lab-ledgerline:local"),
                     "lab/agents": ("n8n", "knight-lab-agents:local"),
                     "lab/apishop": ("apishop", "knight-lab-apishop:local"),
-                    "lab/oast": ("oast-listener", "knight-lab-oast:local")}[name]
-    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts"))
+                    "lab/oast": ("oast-listener", "knight-lab-oast:local"),
+                    "lab/staging": ("origin", "knight-lab-staging:local")}[name]
+    built = lab._compose("build", service, profiles=("injection", "crash", "ai", "mcp", "agents", "oast", "api", "accounts", "staging"))
     assert built.returncode == 0, built.stderr[-1500:]
     return tag
 
 
 @live
-@pytest.mark.parametrize("name", PYTHON_IMAGES)
+@pytest.mark.parametrize("name", [n for n in PYTHON_IMAGES if n not in LAB_5_IMAGES])
 def test_each_built_python_image_has_no_shell_no_pip_no_ensurepip_and_no_pip_wheel(name):
     # Failed before its change: ensurepip and its bundled pip-25.0.1 wheel were left in every image.
     found = probed(python_image(name))
@@ -986,12 +996,14 @@ STRIPPED = ("apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busyb
 @pytest.mark.parametrize("folder", ["naabu", "nmap"])
 def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
     text = (ROOT / folder / "Dockerfile").read_text()
-    removal = [line for line in text.splitlines() if line.startswith('RUN ["apk", "del"')]
+    # naabu's removal runs sealed (supply._go_runs seals every step of its folder but the
+    # download and the pinned package installs); nmap's does not.
+    removal = [line for line in text.splitlines() if line.removeprefix("RUN --network=none ").removeprefix("RUN ").startswith('["apk", "del"')]
     assert len(removal) == 1
     for package in STRIPPED:
         assert f'"{package}"' in removal[0]
     # The removal is the last step that runs anything, so nothing installs a shell again after it.
-    assert text.rindex("RUN [") == text.index(removal[0])
+    assert max(text.rindex("RUN ["), text.rfind("RUN --network=none [")) == text.index(removal[0])
 
 
 @live

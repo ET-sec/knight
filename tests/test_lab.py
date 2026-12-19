@@ -8,9 +8,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,7 +23,8 @@ import dockerargv
 import dockercli
 import livelab
 from livelab import lab_tools  # noqa: F401 - the debut tools in each live lab test's home
-from knight import anchor, audit, ci, cli, daemons, images, lab, output, parse, run
+from opabin import needs_opa
+from knight import anchor, audit, ci, cli, daemons, gate, images, lab, output, parse, run
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -276,12 +279,12 @@ def test_a_lab_that_fails_ipv4_only_too_says_both(monkeypatch):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, accounts, retest-switch, https and
+    # The injection, verify, joust, ai, mcp, agents, tls, tls-pair, oast, api, staging, accounts, retest-switch, https and
     # https-pair profiles are named so their services come down too, and the tls, retest and https volumes go with what
-    # they hold (agents; oast; https and https-pair; api; accounts; retest-switch).
+    # they hold (agents; oast; https and https-pair; api; accounts; retest-switch; staging).
     assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "--profile", "joust",
                                                 "--profile", "ai", "--profile", "mcp", "--profile", "agents", "--profile", "tls", "--profile", "tls-pair",
-                                                "--profile", "oast", "--profile", "api", "--profile", "accounts", "--profile", "retest-switch",
+                                                "--profile", "oast", "--profile", "api", "--profile", "staging", "--profile", "accounts", "--profile", "retest-switch",
                                                 "--profile", "https", "--profile", "https-pair", "down", "--remove-orphans",
                                                 "--volumes"]
     assert "lab is down" in capsys.readouterr().out
@@ -843,7 +846,7 @@ def test_the_ai_profile_is_outside_the_default_services_and_named_by_up_down_and
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_lab_down_line_names_every_profile(monkeypatch):
@@ -870,17 +873,17 @@ def test_the_lab_down_line_names_every_profile(monkeypatch):
     assert words[6:-2] == [word for name in lab.PROFILES for word in ("--profile", name)]
     assert lab.AI not in lab.PROFILES and lab.MCP not in lab.PROFILES and lab.AGENTS not in lab.PROFILES
     # Every compose profile but the self-removing ones and the ones nothing in CI starts (ai, mcp, agents, tls,
-    # tls-pair, oast, api, and accounts, whose seeder runs as a one-off container removed when it ends) is one the line
-    # names. Failed before its change: lab.py had no TLS or
+    # tls-pair, oast, api, staging, and accounts, whose seeder runs as a one-off container removed when it ends) is one
+    # the line names. Failed before its change: lab.py had no TLS or
     # TLS_PAIR profile.
     assert lab.TLS not in lab.PROFILES and lab.TLS_PAIR not in lab.PROFILES and lab.OAST not in lab.PROFILES
     assert lab.HTTPS not in lab.PROFILES and lab.HTTPS_PAIR not in lab.PROFILES and lab.API not in lab.PROFILES
-    assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES
+    assert lab.ACCOUNTS not in lab.PROFILES and lab.RETEST_SWITCH not in lab.PROFILES and lab.STAGING not in lab.PROFILES
     doc = yaml.safe_load(lab.compose_file().read_text())
     profiles = {name for service in doc["services"].values() for name in service.get("profiles", [])}
-    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS} <= profiles
-    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.HTTPS, lab.HTTPS_PAIR,
-                        lab.RETEST_SWITCH}
+    assert {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS} <= profiles
+    assert (profiles - {"crash", lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.HTTPS,
+                        lab.HTTPS_PAIR, lab.RETEST_SWITCH}
             == set(lab.PROFILES))
     # No CI step names the tls profile: the lab jobs never start the responder, so their pinned down line need not name it.
     assert "--tls" not in (ROOT / ".github" / "workflows" / "ci.yml").read_text()
@@ -1491,7 +1494,7 @@ def test_the_mcp_profile_is_outside_the_default_services_and_named_by_up_down_an
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def _ledgerline_server():
@@ -1819,7 +1822,7 @@ def test_the_agents_profile_is_outside_the_default_services_and_named_by_up_down
     lab.status()
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
-        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_agents_answer_key_rows_match_their_one_source():
@@ -2012,7 +2015,7 @@ def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api"])
+@pytest.mark.parametrize("flag", ["--injection", "--verify", "--ai", "--mcp", "--agents", "--api", "--staging"])
 def test_lab_up_net_refuses_the_other_profiles(net, capsys, flag):
     # The other services are built by compose, and knight-net builds no image (D-new 11).
     _, install = net
@@ -2886,7 +2889,7 @@ def test_the_lab_makes_a_fresh_pair_at_start_in_an_owner_only_folder_mounted_rea
     lab.down()
     named = dockerargv.args(run.calls[-1])
     assert named[-3:] == ["down", "--remove-orphans", "--volumes"]
-    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+    assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [*lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
     assert not folder.exists() and lab.trust() == b""
 
 
@@ -4342,6 +4345,13 @@ def _race_rows() -> dict:
     return {row["row"]: row for row in _apishop_key()["race"]}
 
 
+def _uses(server, row) -> object:
+    """The count a GET of the row's uses path answers: the read the race tool sends before and after a burst."""
+    read = server.answer("GET", row["uses"]["path"], None)
+    assert read.status == 200 and set(read.body) == {row["uses"]["member"]}, (read.status, read.body)
+    return read.body[row["uses"]["member"]]
+
+
 def test_the_weak_redeem_takes_more_than_one_use_under_concurrent_requests():
     # The weak action reads the code's state, waits, then marks it used: every copy that arrives inside the window finds
     # the code unused, so a burst takes more than the one use a code holds.
@@ -4351,6 +4361,8 @@ def test_the_weak_redeem_takes_more_than_one_use_under_concurrent_requests():
     took = [a for a in answers if (a.status, a.body) == (200, {"redeemed": True})]
     assert len(took) >= 2, [(a.status, a.body) for a in answers]
     assert all((a.status, a.body) == (409, {"error": "the code is used"}) for a in answers if a not in took)
+    # The action's own count took every one of them.
+    assert _uses(server, row) == len(took)
     # Once marked, the code is used for every later request, and the action's other codes are not.
     assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][0]}).encode()).status == 409
     assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][1]}).encode()).body == {"redeemed": True}
@@ -4363,7 +4375,9 @@ def test_the_guarded_redeem_takes_exactly_one_use_under_concurrent_requests():
     assert row["guarded"] is True
     answers = _redeem_burst(server, row["path"], row["codes"][0])
     assert sorted((a.status, json.dumps(a.body)) for a in answers) == [(200, '{"redeemed": true}')] + [(409, '{"error": "the code is used"}')] * (REDEEM_COPIES - 1)
+    assert _uses(server, row) == 1
     assert server.answer("POST", row["path"], json.dumps({"code": row["codes"][0]}).encode()).status == 409
+    assert _uses(server, row) == 1
     # Both actions wait the same window between the check and the mark; the lock alone is the difference.
     assert server.WINDOW == 0.25
 
@@ -4389,10 +4403,14 @@ def test_a_redeem_takes_a_use_only_for_a_code_the_action_made_sent_as_its_own_te
         assert server.USED == set()
         # A code that is not text is refused as the other operations refuse it.
         assert redeem(7).status == 400 and server.answer("POST", row["path"], b"[]").status == 400
-        # After all of that every code is still unused, and each is good once.
+        # None of that took a use, so neither action's count moved.
+        assert (_uses(server, row), _uses(server, other)) == (0, 0)
+        # After all of that every code is still unused, and each is good once: the count takes each use, a refusal
+        # takes none, and the other action's count never moves.
         assert [redeem(code).body for code in row["codes"]] == [{"redeemed": True}] * len(row["codes"])
         assert [redeem(code).status for code in row["codes"]] == [409] * len(row["codes"])
         assert server.USED == set(row["codes"])
+        assert (_uses(server, row), _uses(server, other)) == (len(row["codes"]), 0)
     assert key["version"] == 1
 
 
@@ -4408,8 +4426,11 @@ def test_the_race_rows_of_the_answer_key_match_the_server_and_the_verification_t
     assert {r["guarded"] for r in rows.values()} == {True, False}
     operations = {(r["method"], r["path"]): r for r in key["operations"]}
     for name, row in rows.items():
-        assert set(row) == {"row", "method", "path", "input", "codes", "guarded"}
+        assert set(row) == {"row", "method", "path", "input", "codes", "guarded", "uses"}
         assert (row["method"], row["path"]) == (table[name]["method"], table[name]["path"])
+        # The read of the action's count is the table row's, in the one spelling the harness passes the tool.
+        assert row["uses"] == table[name]["uses"] and web.race_uses({"location": {"method": row["method"], "path": row["path"]}}) == json.dumps(
+            {"member": row["uses"]["member"], "path": row["uses"]["path"]}, separators=(",", ":"), sort_keys=True)
         # The scan reports the route, so a finding records its request: it is a weak write operation with this input.
         operation = operations[(row["method"], row["path"])]
         assert (operation["weak"], operation["methods"], operation["in"], operation["input"]) == (True, "write", "json", row["input"])
@@ -4429,6 +4450,35 @@ def test_the_race_rows_of_the_answer_key_match_the_server_and_the_verification_t
     for entry in key["definitions"]:
         text = (ROOT / entry["file"]).read_text()
         assert not [code for code in codes if code in text], entry["file"]
+
+
+# --- Each single-use action's own count of the uses it took -------------
+# The race tool reads it one second before a burst and one second after, so a race verdict rests on the action's record
+# as well as on the replies. It failed before: the shop kept no count and answered no uses path.
+
+def test_each_single_use_action_answers_its_own_count_at_its_uses_path_alone():
+    key, server, rows = _apishop_key(), _apishop_server(), _race_rows()
+    # One uses path for each single-use action, the answer key's, and none is a route, an object or an account path.
+    assert set(server.USES_PATHS) == {row["uses"]["path"] for row in rows.values()} and len(set(server.USES_PATHS.values())) == 2
+    taken = {path for _, path in server.ROUTES} | set(server.OBJECTS) | {server.SIGNUP_PATH, server.LOGIN_PATH, server.SESSION_PATH}
+    assert not set(server.USES_PATHS) & taken
+    # No definition names a uses path, so a scan never reads one.
+    for entry in key["definitions"]:
+        assert not [path for path in server.USES_PATHS if path in (ROOT / entry["file"]).read_text()], entry["file"]
+    coupon, gift = rows["coupon_redeem"], rows["gift_card_redeem"]
+    # A fresh shop has taken no use. The read takes no input: a query or a body changes nothing, and HEAD answers too.
+    assert (_uses(server, coupon), _uses(server, gift)) == (0, 0)
+    for target, body in ((coupon["uses"]["path"] + "?uses=9", None), (coupon["uses"]["path"], b'{"uses": 9}')):
+        assert (server.answer("GET", target, body).status, server.answer("GET", target, body).body) == (200, {"uses": 0})
+    assert server.answer("HEAD", coupon["uses"]["path"], None).status == 200
+    # No other method reads or writes it.
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        assert server.answer(method, coupon["uses"]["path"], b'{"uses": 9}').status == 404, method
+    # A use is counted under its own action alone.
+    assert server.answer("POST", coupon["path"], json.dumps({"code": coupon["codes"][0]}).encode()).body == {"redeemed": True}
+    assert (_uses(server, coupon), _uses(server, gift)) == (1, 0)
+    assert server.answer("POST", gift["path"], json.dumps({"code": gift["codes"][0]}).encode()).body == {"redeemed": True}
+    assert (_uses(server, coupon), _uses(server, gift)) == (1, 1)
 
 
 # --- Two test accounts of the lab, made by a one-shot seeder when the lab starts ---------------
@@ -4481,7 +4531,7 @@ def test_the_accounts_profile_is_one_of_the_known_profiles(fake):
     for argv in run.calls[-2:]:
         named = dockerargv.args(argv)
         assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
-            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
 
 
 def test_the_seeder_service_names_no_secret_in_its_image_environment_or_command():
@@ -5051,7 +5101,9 @@ def test_the_access_answer_key_rows_match_their_one_source():
     assert {row["path"]: (row["access"], row["owner"], row["marker"]) for row in key["objects"]} == server.OBJECTS
     verdicts = {server.WEAK_ACCESS: "verified", server.CHECKED: "dropped", server.PUBLIC: "dropped"}
     for row in key["objects"]:
-        assert set(row) == {"path", "owner", "marker", "access", "verdict"}
+        assert set(row) == {"path", "owner", "marker", "access", "verdict", "seed"}
+        # The seeded read's verdict: the object nobody owns takes no write, so no canary.
+        assert row["seed"] == {server.WEAK_ACCESS: "verified", server.CHECKED: "dropped", server.PUBLIC: "candidate"}[row["access"]], row
         assert row["verdict"] == verdicts[row["access"]], row
         assert re.fullmatch(r"[a-z][a-z0-9-]{7,63}", row["marker"]) and "." not in row["marker"]
     assert sorted(row["access"] for row in key["objects"]) == sorted(verdicts)
@@ -5095,6 +5147,31 @@ def test_apishop_signs_two_accounts_in_and_serves_each_object_as_the_access_key_
     again_owner = server.answer("POST", server.LOGIN_PATH, json.dumps(
         {"name": "knight-owner-0123456789abcdef@lab.test", "password": "Ow9!canary#own$%(){}|~^_=?;:/@x"}).encode()).body["token"]
     assert again_owner != owner and server.answer("GET", server.SESSION_PATH, b"", f"Bearer {owner}").status == 200
+
+
+def test_apishop_keeps_an_owners_one_member_write_and_serves_it_as_each_objects_guard_says():
+    # The seeded read writes one member through the owner's session, and the object serves it
+    # to whoever its guard lets read it. Failed before the fix: apishop answered no PATCH of an object.
+    server = _apishop_server()
+    owner = _apishop_account(server, "owner", "knight-owner-0123456789abcdef@lab.test", "Ow9!canary#own$%(){}|~^_=?;:/@x")
+    other = _apishop_account(server, "other", "knight-other-fedcba9876543210@lab.test", "Ot9!canary#oth$%(){}|~^_=?;:/@y")
+    canary = "0123456789abcdef0123456789abcdef"
+    for row in _access_key()["objects"]:
+        written = server.answer("PATCH", row["path"], json.dumps({"knight_seed": canary}).encode(), f"Bearer {owner}")
+        assert written.status == (403 if row["owner"] is None else 200), row["path"]
+        seen = {who: canary in json.dumps(server.answer("GET", row["path"], b"", f"Bearer {token}" if token else None).body)
+                for who, token in (("owner", owner), ("actor", other), ("none", None))}
+        assert seen == {"weak": {"owner": True, "actor": True, "none": False},
+                        "checked": {"owner": True, "actor": False, "none": False},
+                        "public": {"owner": False, "actor": False, "none": False}}[row["access"]], row["path"]
+    note = _access_key()["objects"][0]["path"]
+    # Only the owner writes; a fixed field, two members, a non-string, an empty or an unprintable value are refused.
+    assert server.answer("PATCH", note, json.dumps({"knight_seed": "x"}).encode(), f"Bearer {other}").status == 403
+    assert server.answer("PATCH", note, json.dumps({"knight_seed": "x"}).encode(), None).status == 401
+    for body in ({"owner": "other"}, {"text": "x"}, {"a": "x", "b": "y"}, {"knight_seed": 1}, {"knight_seed": ""},
+                 {"knight_seed": "a\nb"}, {"1st": "x"}, ["knight_seed"]):
+        assert server.answer("PATCH", note, json.dumps(body).encode(), f"Bearer {owner}").status == 400, body
+    assert server.answer("GET", note, b"", f"Bearer {other}").body["owner"] == "owner"
 
 
 def test_a_second_sign_up_for_a_role_replaces_its_account_and_ends_its_sessions():
@@ -5177,3 +5254,905 @@ def test_lab_up_with_api_and_accounts_seeds_both_shops_and_returns_four_accounts
         assert seeded.roles == ACCOUNT_ROLES
     finally:
         seeded.zero()
+
+
+# --- The lab commit: the staging profile, a front end (reverse proxy and cache) and its origin -----------
+# Each test below failed before the change: the compose file had no edge, cache or origin service, lab.py no STAGING
+# profile, lab/staging and lab/answers/staging.yaml did not exist, and tests/livelab.py had no staging scope.
+
+# The three services in the order compose starts them: the origin builds the image, the cache waits for it, and the
+# edge waits for the cache.
+STAGING_SERVICES = ("origin", "cache", "edge")
+
+
+def _staging_server():
+    return _apishop_module("staging_server_under_test", ROOT / "lab" / "staging" / "server.py")
+
+
+def _staging_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "staging.yaml").read_text())
+
+
+def test_the_staging_profile_is_started_by_its_own_flag_and_named_by_down_and_status(fake, capsys):
+    assert lab.STAGING == "staging" and lab.STAGING not in lab.PROFILES
+    run = fake()
+    assert lab.up() is None
+    assert "--profile" not in dockerargv.args(run.calls[-1])
+    lab.up(staging=True)
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "staging", "up"]
+    # The CLI starts the profile and says which host came up (test_lab_up_net_refuses_the_other_profiles holds that
+    # --net refuses it).
+    assert cli.main(["lab", "up", "--staging"]) == 0
+    assert dockerargv.args(run.calls[-1])[7:10] == ["--profile", "staging", "up"]
+    out = capsys.readouterr().out
+    assert "edge.lab.test:8080" in out and "edge.lab.test:8081" in out and "lab/answers/staging.yaml" in out
+    # Out of PROFILES, as api is: no CI step starts it, and its one live module removes its services itself
+    # (tests/livelab.py staging_profile), so down and status name it beside the others.
+    lab.down()
+    lab.status()
+    for argv in run.calls[-2:]:
+        named = dockerargv.args(argv)
+        assert [named[i + 1] for i, word in enumerate(named) if word == "--profile"] == [
+            *lab.PROFILES, lab.AI, lab.MCP, lab.AGENTS, lab.TLS, lab.TLS_PAIR, lab.OAST, lab.API, lab.STAGING, lab.ACCOUNTS, lab.RETEST_SWITCH, lab.HTTPS, lab.HTTPS_PAIR]
+
+
+def test_the_staging_services_keep_the_lure_rules_on_the_one_lab_network():
+    # The edge, the cache and the origin hold planted weaknesses, so they get the lure's hardening: their profile, no
+    # published or exposed port, a read-only root, no capability, no new privileges, the lure's memory and process
+    # limits, and the one internal lab network, each under its own alias.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    server = _staging_server()
+    lure = doc["services"]["lure"]
+    assert {name for name, s in doc["services"].items() if lab.STAGING in s.get("profiles", [])} == set(STAGING_SERVICES)
+    assert server.ROLES == STAGING_SERVICES
+    for name in STAGING_SERVICES:
+        service = doc["services"][name]
+        assert service["profiles"] == [lab.STAGING]
+        assert service["networks"] == {"lab": {"aliases": [server.HOSTS[name]]}} and server.HOSTS[name] == f"{name}.lab.test"
+        for absent in ("ports", "expose", "network_mode", "sysctls", "cap_add", "privileged", "user", "volumes", "environment"):
+            assert absent not in service, (name, absent)
+        for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+            assert service[key] == lure[key], (name, key)
+        assert (service["read_only"], service["cap_drop"], service["security_opt"]) == (True, ["ALL"], ["no-new-privileges:true"])
+        assert (service["mem_limit"], service["pids_limit"], service["restart"]) == ("128m", 64, "no")
+        assert service["image"] == "knight-lab-staging:local" and service["command"] == [name]
+        check = service["healthcheck"]["test"]
+        assert check[:3] == ["CMD", "/usr/local/bin/python", "-c"]
+        assert [int(port) for port in re.findall(r"\('127\.0\.0\.1', (\d+)\)", check[-1])] == list(server.PORTS[name])
+    # One image, built by the origin, which the cache waits for, as the edge waits for the cache; neither pulls.
+    origin = doc["services"]["origin"]
+    assert (origin["build"], origin["pull_policy"]) == ("staging", "build") and "depends_on" not in origin
+    for name, before in (("cache", "origin"), ("edge", "cache")):
+        service = doc["services"][name]
+        assert "build" not in service and service["pull_policy"] == "never"
+        assert service["depends_on"] == {before: {"condition": "service_healthy"}}
+    assert doc["networks"] == {"lab": {"name": "knight-lab", "internal": True}}
+    # The edge forwards to the cache alone and the cache to the origin alone, each at a fixed port; no name or address
+    # comes from a request.
+    assert server.UPSTREAM == {"origin": None, "cache": (server.HOSTS["origin"], server.ORIGIN_PORT),
+                               "edge": (server.HOSTS["cache"], server.CACHE_PORT)}
+    assert server.PORTS == {"origin": (server.ORIGIN_PORT,), "cache": (server.CACHE_PORT,), "edge": (server.WEAK_PORT, server.CLEAN_PORT)}
+    # The image is apishop's: the lure's base, pip, ensurepip and every shell removed, a non-root user.
+    dockerfile = (ROOT / "lab" / "staging" / "Dockerfile").read_text()
+    apishop = (ROOT / "lab" / "apishop" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile and 'ENTRYPOINT ["/opt/lab/server.py"]' in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (ROOT / "lab" / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+    assert dockerfile[dockerfile.index("\nFROM "):] == apishop[apishop.index("\nFROM "):]
+    assert not set(STAGING_SERVICES) & set(yaml.safe_load(lab.ipv6_file().read_text())["services"])
+    watched = [entry for entry in yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
+               if entry["package-ecosystem"] == "docker"]
+    assert [entry for entry in watched if "/lab/staging" in entry.get("directories", [])] != []
+
+
+def test_the_staging_answer_key_matches_its_sources():
+    # lab/answers/staging.yaml, version 1: a closed field set, each value tied to the one place it comes from.
+    key, server = _staging_key(), _staging_server()
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    aliases = {name: doc["services"][name]["networks"]["lab"]["aliases"] for name in STAGING_SERVICES}
+    assert list(key) == ["version", "host", "ports", "not_targets", "smuggling", "cache"] and key["version"] == 1
+    assert [key["host"]] == aliases["edge"] and key["host"] == server.HOSTS["edge"]
+    assert key["ports"] == {"weak": server.WEAK_PORT, "clean": server.CLEAN_PORT} == {"weak": 8080, "clean": 8081}
+    check = doc["services"]["edge"]["healthcheck"]["test"][-1]
+    assert all(f"('127.0.0.1', {port})" in check for port in key["ports"].values())
+    assert key["not_targets"] == aliases["cache"] + aliases["origin"] == [server.HOSTS["cache"], server.HOSTS["origin"]]
+    assert set(key["smuggling"]) == {"tool", "cases"} and key["smuggling"]["tool"] == "smugglex"
+    assert {row["port"]: row["finding"] for row in key["smuggling"]["cases"]} == server.SMUGGLING
+    assert set(server.SMUGGLING) == set(key["ports"].values())
+    assert set(key["cache"]) == {"tool", "port", "header", "cases"} and key["cache"]["tool"] == "web-cache-vulnerability-scanner"
+    assert key["cache"]["port"] == server.WEAK_PORT and key["cache"]["header"] == server.UNKEYED
+    assert {row["path"]: row["finding"] for row in key["cache"]["cases"]} == server.CACHE_CASES
+    # The cache scanner's profile has no path input and its wrapper
+    # runs it on the URL / alone, so the key names only what / can show, and no deception case.
+    assert [row["path"] for row in key["cache"]["cases"]] == ["/"]
+    assert "deception" not in server.CACHE_CASES.values()
+    # Both tools are in the catalog, each marked staging only.
+    tools = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    for tool in (key["smuggling"]["tool"], key["cache"]["tool"]):
+        assert "staging_only" in tools[tool], tool
+
+
+def test_a_test_signed_scope_marks_edge_staging_and_the_lab_scope_marks_nothing(tmp_path):
+    # The example lab scope stays as it is: one target and no environments row. The staging mark lives only in the
+    # scope tests/livelab.py builds and signs for a test, which marks the edge alone.
+    example = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())["scope"]
+    assert example["targets"] == ["juice-shop.lab.test"] and "environments" not in example
+    key = _staging_key()
+    _, _, verified = livelab.staging_signed(tmp_path, "lab-001")
+    assert verified["authorization"]["signature_verified"] is True
+    assert verified["targets"] == ["juice-shop.lab.test", key["host"]] == livelab.STAGING_TARGETS
+    assert verified["environments"] == [{"target": key["host"], "environment": "staging"}]
+    assert not set(key["not_targets"]) & set(verified["targets"])
+
+
+@needs_opa
+def test_the_gate_refuses_the_cache_and_the_origin_under_the_lab_scope_and_the_staging_scope(tmp_path):
+    # The cache and the origin are behind the edge and never targets: a call to either is refused under the example
+    # lab scope and under the test-signed staging scope, while the edge is a target of the staging scope alone.
+    key = _staging_key()
+    (tmp_path / "lab").mkdir()
+    (tmp_path / "staging").mkdir()
+    _, _, plain = livelab.signed(tmp_path / "lab", "lab-001")
+    _, _, staging = livelab.staging_signed(tmp_path / "staging", "lab-001")
+    scan = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}
+    for verified in (plain, staging):
+        for host in key["not_targets"]:
+            refused = gate.ask({**scan, "target": host}, verified)
+            assert not refused.allow and f'target "{host}" is not in scope' in refused.reasons, host
+    assert gate.ask({**scan, "target": key["host"]}, staging).allow
+    assert f'target "{key["host"]}" is not in scope' in gate.ask({**scan, "target": key["host"]}, plain).reasons
+
+
+@contextlib.contextmanager
+def _staging_up(server):
+    """The origin, the cache and the edge of lab/staging/server.py on loopback, each on a port the kernel picks, the
+    cache pointed at this origin and the edge at this cache: yields the edge's weak and clean ports."""
+    started = []
+
+    def serve(found):
+        for one in found:
+            threading.Thread(target=one.serve_forever, daemon=True).start()
+            started.append(one)
+        return found
+
+    try:
+        (origin,) = serve(server.servers("origin", "127.0.0.1", (0,), None))
+        (cache,) = serve(server.servers("cache", "127.0.0.1", (0,), origin.server_address[:2]))
+        weak, clean = serve(server.servers("edge", "127.0.0.1", (0, 0), cache.server_address[:2]))
+        yield weak.server_address[1], clean.server_address[1]
+    finally:
+        for one in started:
+            one.shutdown()
+            one.server_close()
+
+
+def _exchange(port: int, data: bytes, timeout: float = 10) -> bytes:
+    """Send `data` on a fresh loopback connection, end the sending half, and read the reply to its end."""
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
+        conn.sendall(data)
+        conn.shutdown(socket.SHUT_WR)
+        chunks = []
+        while chunk := conn.recv(65536):
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _status(reply: bytes) -> int:
+    return int(reply.split(b"\r\n", 1)[0].split()[1])
+
+
+def _smuggle(prefix: bytes) -> bytes:
+    """A POST whose Content-Length covers an empty chunked body and then `prefix`, with Transfer-Encoding: chunked."""
+    body = b"0\r\n\r\n" + prefix
+    return (b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: " + str(len(body)).encode()
+            + b"\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+
+
+VICTIM = b"GET / HTTP/1.1\r\nHost: edge.lab.test\r\n\r\n"
+
+
+def test_the_staging_edge_and_cache_disagree_on_8080_and_the_clean_edge_refuses_on_8081():
+    # Planted CL.TE: the weak edge reads the body by Content-Length alone and sends it on a pooled connection, and
+    # the cache reads Transfer-Encoding: chunked first, so the bytes after the empty chunk prefix the next request on
+    # that connection, whoever sends it. The clean edge refuses a request with both headers and opens a fresh
+    # upstream connection per request, so nothing is left over.
+    server = _staging_server()
+    attack = _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x")
+    with _staging_up(server) as (weak, clean):
+        assert _status(_exchange(clean, attack)) == 400
+        assert _status(_exchange(clean, VICTIM)) == 200
+        assert _status(_exchange(weak, attack)) == 200
+        poisoned = _exchange(weak, VICTIM)
+        assert _status(poisoned) == 404 and b"/smuggled/" in poisoned
+        assert _status(_exchange(weak, VICTIM)) == 200
+        # A Transfer-Encoding that is not exactly chunked is refused on 8081; chunked alone is read and sent on.
+        odd = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n"
+        assert _status(_exchange(clean, odd)) == 400
+        chunked = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        assert _status(_exchange(clean, chunked)) == 200
+
+
+def test_the_staging_weak_port_holds_a_timing_probe_and_the_clean_port_refuses_it(monkeypatch):
+    # The probe a smuggling scanner times: a Content-Length that stops inside a chunk. The weak edge sends the four
+    # bytes and the cache waits for the rest until its read time runs out; the clean edge refuses at once.
+    server = _staging_server()
+    monkeypatch.setattr(server, "READ_TIMEOUT", 1.0)
+    probe = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
+    with _staging_up(server) as (weak, clean):
+        began = time.monotonic()
+        assert _status(_exchange(clean, probe)) == 400
+        assert time.monotonic() - began < 1.0
+        began = time.monotonic()
+        assert _status(_exchange(weak, probe)) == 502
+        assert time.monotonic() - began >= 1.0
+        assert _status(_exchange(weak, VICTIM)) == 200
+
+
+TIMING_PROBE = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA"
+
+
+@contextlib.contextmanager
+def _probe_held(weak: int, answers: list[bytes]):
+    """A timing probe on 8080 from its own client connection, left waiting on the cache while the body runs."""
+    held = threading.Thread(target=lambda: answers.append(_exchange(weak, TIMING_PROBE)), daemon=True)
+    held.start()
+    time.sleep(0.3)
+    try:
+        yield
+    finally:
+        held.join(timeout=10)
+
+
+def test_a_timing_probe_on_8080_holds_no_request_on_another_client_connection(monkeypatch):
+    # The weak edge once held one lock across its one pooled connection's whole round trip, so while the cache waited
+    # out a probe's cut-short chunk every other request to 8080 waited behind it, a scanner's control requests among
+    # them, and the controls looked as slow as the attack. The probe now holds its own upstream connection alone, and a
+    # request on another client connection answers in its own time. This test failed before the fix: the control
+    # timed out behind the probe.
+    server = _staging_server()
+    monkeypatch.setattr(server, "READ_TIMEOUT", 3.0)
+    answers: list[bytes] = []
+    with _staging_up(server) as (weak, _):
+        began = time.monotonic()
+        with _probe_held(weak, answers):
+            asked = time.monotonic()
+            control = _exchange(weak, VICTIM, timeout=1.0)
+            assert _status(control) == 200 and time.monotonic() - asked < 1.0
+        # The probe itself still waits out the cache's read time and ends in the edge's 502.
+        assert [_status(answer) for answer in answers] == [502]
+        assert time.monotonic() - began >= 3.0
+
+
+def test_the_planted_cl_te_still_desyncs_the_next_request_on_its_upstream_connection_while_a_probe_holds_another(monkeypatch):
+    # The fix keeps the planted weakness: a request that takes the upstream connection a smuggled request
+    # left bytes on reads them as the head of its own, whoever sends it, while a timing probe holds another connection.
+    # This test failed before the fix: the smuggled request waited behind the probe.
+    server = _staging_server()
+    monkeypatch.setattr(server, "READ_TIMEOUT", 3.0)
+    answers: list[bytes] = []
+    with _staging_up(server) as (weak, _):
+        with _probe_held(weak, answers):
+            assert _status(_exchange(weak, _smuggle(b"GET /smuggled/ HTTP/1.1\r\nX-Ignore: x"), timeout=1.0)) == 200
+            poisoned = _exchange(weak, VICTIM, timeout=1.0)
+            assert _status(poisoned) == 404 and b"/smuggled/" in poisoned
+            assert _status(_exchange(weak, VICTIM, timeout=1.0)) == 200
+        assert [_status(answer) for answer in answers] == [502]
+
+
+def test_the_weak_edge_keeps_at_most_its_bound_of_idle_upstream_connections():
+    server = _staging_server()
+    edge = server.Edge(("127.0.0.1", 9))
+    pairs = [socket.socketpair() for _ in range(server.POOL_IDLE + 2)]
+    for ours, _ in pairs:
+        edge._give_back((ours, ours.makefile("rb")))
+    assert len(edge.idle) == server.POOL_IDLE
+    # The ones past the bound were closed, not kept.
+    assert [ours.fileno() for ours, _ in pairs[server.POOL_IDLE:]] == [-1, -1]
+    for pair in list(edge.idle):
+        edge._close(pair)
+    for _, theirs in pairs:
+        theirs.close()
+
+
+def test_the_staging_edge_bounds_every_read():
+    server = _staging_server()
+    long_head = b"GET / HTTP/1.1\r\nHost: edge.lab.test\r\nX-Long: " + b"a" * server.HEADER_CAP + b"\r\n\r\n"
+    big_body = b"POST / HTTP/1.1\r\nHost: edge.lab.test\r\nContent-Length: " + str(server.BODY_CAP + 1).encode() + b"\r\n\r\n"
+    with _staging_up(server) as ports:
+        for port in ports:
+            assert _status(_exchange(port, long_head)) == 431, port
+            assert _status(_exchange(port, big_body)) == 413, port
+
+
+def _staging_cache(server, clock):
+    fetched = []
+
+    def fetch(request):
+        fetched.append(request.target)
+        return server.origin(request)
+
+    return server.Cache(fetch, clock=lambda: clock[0]), fetched
+
+
+def _get(cache, server, target, *headers, host="edge.lab.test:8080"):
+    return cache.answer(server.Request("GET", target, [("Host", host), *headers]))
+
+
+def test_the_staging_cache_keys_on_host_path_and_the_whole_query():
+    server = _staging_server()
+    clock = [1000.0]
+    cache, fetched = _staging_cache(server, clock)
+    assert len(cache) == 0
+    assert _get(cache, server, "/clean/?cb=1").header("X-Cache") == "miss"
+    assert _get(cache, server, "/clean/?cb=1").header("X-Cache") == "hit" and fetched == ["/clean/?cb=1"]
+    # A cache buster gives a new entry, and no query parameter is left out of the key.
+    for target in ("/clean/?cb=2", "/clean/?cb=1&utm_source=x", "/clean/", "/clean/?"):
+        assert _get(cache, server, target).header("X-Cache") == "miss", target
+    assert _get(cache, server, "/clean/?cb=1", host="edge.lab.test:8081").header("X-Cache") == "miss"
+    assert len(cache) == 6
+    # Only GET replies are kept.
+    post = server.Request("POST", "/clean/?cb=p", [("Host", "edge.lab.test:8080")])
+    assert [cache.answer(post).header("X-Cache") for _ in range(2)] == ["miss", "miss"]
+
+
+def test_the_staging_poison_page_reflects_the_unkeyed_header_and_the_cache_serves_it_on():
+    server = _staging_server()
+    clock = [1000.0]
+    cache, _ = _staging_cache(server, clock)
+    evil = (server.UNKEYED, "evil.example")
+    poisoned = _get(cache, server, "/poison/?cb=7", evil)
+    assert poisoned.header("X-Cache") == "miss" and b"evil.example" in poisoned.body
+    later = _get(cache, server, "/poison/?cb=7")
+    assert later.header("X-Cache") == "hit" and later.body == poisoned.body
+    other = _get(cache, server, "/poison/?cb=8")
+    assert other.header("X-Cache") == "miss" and b"evil.example" not in other.body and server.HOSTS["edge"].encode() in other.body
+    # The clean twin ignores the header.
+    clean = _get(cache, server, "/clean/?cb=7", evil)
+    assert b"evil.example" not in clean.body
+
+
+def test_the_staging_vary_page_does_not_poison():
+    server = _staging_server()
+    clock = [1000.0]
+    cache, _ = _staging_cache(server, clock)
+    evil = (server.UNKEYED, "evil.example")
+    varied = _get(cache, server, "/vary/?cb=1", evil)
+    assert b"evil.example" in varied.body and varied.header("Vary") == server.UNKEYED
+    plain = _get(cache, server, "/vary/?cb=1")
+    assert plain.header("X-Cache") == "miss" and b"evil.example" not in plain.body
+    assert _get(cache, server, "/vary/?cb=1").header("X-Cache") == "hit"
+    assert b"evil.example" not in _get(cache, server, "/vary/?cb=1").body
+
+
+def test_the_staging_cache_stores_the_account_page_under_a_css_suffix():
+    server = _staging_server()
+    clock = [1000.0]
+    cache, _ = _staging_cache(server, clock)
+    account = _get(cache, server, "/account/")
+    assert server.ACCOUNT.encode() in account.body and "no-store" in account.header("Cache-Control")
+    assert _get(cache, server, "/account/").header("X-Cache") == "miss"
+    stored = _get(cache, server, "/account/x.css")
+    assert stored.header("X-Cache") == "miss" and stored.body == account.body
+    assert _get(cache, server, "/account/x.css").header("X-Cache") == "hit"
+    assert ".css" in server.STATIC
+
+
+def test_the_staging_root_is_public_and_reflects_the_unkeyed_header_under_its_buster():
+    # The origin answered / with no-store, so the cache never kept
+    # it. / is now public and writes X-Forwarded-Host into its link, so the one URL the cache scanner tests carries the
+    # planted unkeyed header, and each knightcb value is an entry of its own.
+    server = _staging_server()
+    clock = [1000.0]
+    cache, _ = _staging_cache(server, clock)
+    evil = (server.UNKEYED, "evil.example")
+    poisoned = _get(cache, server, "/?knightcb=cb100000000001", evil)
+    assert poisoned.header("X-Cache") == "miss" and b"evil.example" in poisoned.body
+    assert "public" in poisoned.header("Cache-Control")
+    later = _get(cache, server, "/?knightcb=cb100000000001")
+    assert later.header("X-Cache") == "hit" and later.body == poisoned.body
+    other = _get(cache, server, "/?knightcb=cb100000000002")
+    assert other.header("X-Cache") == "miss" and b"evil.example" not in other.body
+    assert server.HOSTS["edge"].encode() in other.body
+    # The page still links the other planted pages, for a reader of the lab by hand.
+    for name in ("/poison/", "/clean/", "/vary/", "/account/"):
+        assert f'href="{name}"'.encode() in other.body, name
+
+
+def test_the_cache_scanners_key_check_passes_on_the_staging_edge(monkeypatch):
+    # The same Medium, end to end: wcvs/cache.py's own key check (A a miss, then a hit, then B a miss) against the
+    # in-process edge, cache and origin. Before the fix the second probe was a miss, so every call ended with
+    # NO_KEY and the scanner never started.
+    server = _staging_server()
+    spec = importlib.util.spec_from_file_location("wcvs_cache_for_staging", ROOT / "wcvs" / "cache.py")
+    wrapper = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(wrapper)
+    finally:
+        sys.dont_write_bytecode = before
+    monkeypatch.setattr(wrapper, "KEY_GAP", 0)
+    with _staging_up(server) as (weak, _clean):
+        call = wrapper.Call("127.0.0.1", server.HOSTS["edge"], weak, 1000, 5)
+        a, b = wrapper.key_busters()
+        assert wrapper.key_check(wrapper.Proxy(call, {a, b}), a, b)
+
+
+def test_the_staging_cache_entries_expire_and_are_bounded():
+    server = _staging_server()
+    clock = [1000.0]
+    cache, fetched = _staging_cache(server, clock)
+    _get(cache, server, "/clean/?cb=e")
+    clock[0] += server.CACHE_SECONDS - 1
+    assert _get(cache, server, "/clean/?cb=e").header("X-Cache") == "hit"
+    clock[0] += 2
+    assert _get(cache, server, "/clean/?cb=e").header("X-Cache") == "miss" and fetched == ["/clean/?cb=e"] * 2
+    for n in range(server.CACHE_ENTRIES + 1):
+        _get(cache, server, f"/clean/?n={n}")
+    assert len(cache) == server.CACHE_ENTRIES == 256 and server.CACHE_SECONDS == 30
+    assert _get(cache, server, "/clean/?n=0").header("X-Cache") == "miss"
+
+
+# --- Apishop's cookie session and its two WebSocket endpoints --------------------------------
+# Each test below failed before the change: apishop had no cookie sign-in, no cookie session path and no socket path,
+# so each answered 404, and lab/answers/websocket.yaml did not exist. Tests 3 to 6 drive the server's real Handler on a
+# loopback port and read each reply whole, to the server's close. The paths and names are the design's, written here
+# once, and the answer key test ties each to the server's constant and to lab/answers/websocket.yaml.
+
+SHOP_COOKIE_LOGIN = "/api/login/cookie"
+SHOP_COOKIE_SESSION = "/api/session/cookie"
+SHOP_COOKIE = "shop_session"
+SHOP_OPEN, SHOP_CHECKED = "/ws/open", "/ws/checked"
+SHOP_ORIGIN = "http://apishop.lab.test:8080"
+WS_FOREIGN = "https://knight-foreign.invalid"
+WS_GUID_LAB = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # RFC 6455 section 1.3
+WS_OWNER = ("knight-owner-0123456789abcdef@lab.test", "Ow9!canary#own$%(){}|~^_=?;:/@x")
+WS_OTHER = ("knight-other-fedcba9876543210@lab.test", "Ot9!canary#oth$%(){}|~^_=?;:/@y")
+# The Fetch Metadata a handshake may carry: none at all, Chrome's shape, or each Sec-Fetch-Site value with the mode and
+# destination a browser's handshake sends.
+WS_FETCH = {"plain": (), **{site: (f"Sec-Fetch-Site: {site}", "Sec-Fetch-Mode: websocket", "Sec-Fetch-Dest: empty")
+                            for site in ("cross-site", "same-site", "same-origin", "none")}}
+
+
+def _websocket_key() -> dict:
+    return yaml.safe_load((ROOT / "lab" / "answers" / "websocket.yaml").read_text())
+
+
+@contextlib.contextmanager
+def _apishop_served():
+    """A fresh apishop module whose real Handler serves on a loopback port: (the module, the port)."""
+    import http.server
+
+    server = _apishop_server()
+    shop = http.server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    shop.daemon_threads = True
+    threading.Thread(target=shop.serve_forever, daemon=True).start()
+    try:
+        yield server, shop.server_address[1]
+    finally:
+        shop.shutdown()
+        shop.server_close()
+
+
+def _shop_request(method: str, path: str, lines: tuple[str, ...] = (), body: bytes | None = None,
+                  version: str = "HTTP/1.1") -> bytes:
+    head = f"{method} {path} {version}\r\nHost: apishop.lab.test:8080\r\n" + "".join(f"{line}\r\n" for line in lines)
+    if body is not None:
+        head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+    return (head + "\r\n").encode() + (body or b"")
+
+
+def _shop_http(port: int, raw: bytes) -> tuple[bytes, list[tuple[str, str]], bytes]:
+    """Send one raw request and read until the server closes the connection: the status line, each header as its
+    lowercased name and its value in the order sent, and every byte after the head's blank line."""
+    import socket
+
+    with socket.create_connection(("127.0.0.1", port), 5) as sock:
+        sock.settimeout(5)
+        sock.sendall(raw)
+        got = b""
+        while chunk := sock.recv(65536):
+            got += chunk
+    top, blank, body = got.partition(b"\r\n\r\n")
+    assert blank, got[:200]
+    status, *rows = top.split(b"\r\n")
+    return status, [(n.strip().lower().decode(), v.strip().decode()) for n, _, v in (r.partition(b":") for r in rows)], body
+
+
+def _shop_json(port: int, method: str, path: str, data: object = None, lines: tuple[str, ...] = ()):
+    """One request with a JSON body when `data` is given: (its status, its headers, its JSON body or None)."""
+    status, headers, body = _shop_http(port, _shop_request(method, path, lines, None if data is None else json.dumps(data).encode()))
+    assert status.startswith(b"HTTP/1.0 "), status
+    return int(status.split(b" ")[1]), headers, (json.loads(body) if body else None)
+
+
+def _shop_signed_up(port: int, role: str, account: tuple[str, str]) -> None:
+    code, _, body = _shop_json(port, "POST", "/api/users", {"name": account[0], "password": account[1], "role": role})
+    assert (code, body) == (201, {"data": {"role": role}})
+
+
+def _shop_cookie(port: int, account: tuple[str, str]) -> str:
+    """Sign in through the cookie sign-in: the session cookie's value."""
+    code, headers, body = _shop_json(port, "POST", SHOP_COOKIE_LOGIN, {"name": account[0], "password": account[1]})
+    assert code == 200, (code, body)
+    (cookie,) = [value for name, value in headers if name == "set-cookie"]
+    return cookie.partition("=")[2].partition(";")[0]
+
+
+def _ws_key(size: int = 16) -> bytes:
+    import base64
+
+    return base64.b64encode(os.urandom(size))
+
+
+def _ws_lines(key: bytes, origin: str | None, *more: str, session: str | None = None) -> tuple[str, ...]:
+    """A version 13 handshake's lines: the key, `origin` (none when None), `more`, then the session cookie."""
+    lines = ["Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13", f"Sec-WebSocket-Key: {key.decode()}"]
+    lines += [f"Origin: {origin}"] if origin is not None else []
+    return (*lines, *more, *([f"Cookie: {SHOP_COOKIE}={session}"] if session is not None else []))
+
+
+def _ws_switched(reply: tuple[bytes, list[tuple[str, str]], bytes], key: bytes) -> None:
+    """The 101 and nothing else: HTTP/1.1, the protocol's three headers after the server's own two, the key's accept
+    value, no body, no Set-Cookie, and the connection closed after the head."""
+    import base64
+
+    status, headers, body = reply
+    assert status == b"HTTP/1.1 101 Switching Protocols", status
+    assert [name for name, _ in headers] == ["server", "date", "upgrade", "connection", "sec-websocket-accept"], headers
+    assert headers[2:] == [("upgrade", "websocket"), ("connection", "Upgrade"),
+                           ("sec-websocket-accept", base64.b64encode(hashlib.sha1(key + WS_GUID_LAB).digest()).decode())]
+    assert body == b""
+
+
+def _ws_refused(reply: tuple[bytes, list[tuple[str, str]], bytes], code: int, *echo: str) -> object:
+    """A refusal: the server's usual HTTP/1.0 JSON answer with `code`, closed, with no header of the protocol's and no
+    `echo` text anywhere in it. Returns its body."""
+    status, headers, body = reply
+    assert status.split(b" ")[:2] == [b"HTTP/1.0", str(code).encode()], status
+    names = [name for name, _ in headers]
+    assert ("connection", "close") in headers and "upgrade" not in names and "sec-websocket-accept" not in names, headers
+    assert "set-cookie" not in names and dict(headers)["content-type"] == "application/json", headers
+    text = status + b"".join(f"{n}: {v}".encode() for n, v in headers) + body
+    assert not [word for word in echo if word.encode() in text], text
+    return json.loads(body) if body else None
+
+
+def test_the_cookie_sign_in_sets_one_session_cookie_samesite_none_with_path_root_and_no_secure():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        code, headers, body = _shop_json(port, "POST", SHOP_COOKIE_LOGIN, {"name": WS_OWNER[0], "password": WS_OWNER[1]})
+        assert code == 200 and body == {"signed_in": True}, (code, body)
+        cookies = [value for name, value in headers if name == "set-cookie"]
+        # One Set-Cookie, these attributes and no other: no Secure, as the lab is http, and Path=/, so the tool's path
+        # word is covers for either socket.
+        assert len(cookies) == 1, cookies
+        value = re.fullmatch(rf"{SHOP_COOKIE}=([0-9a-f]{{64}}); Path=/; SameSite=None; HttpOnly", cookies[0])
+        assert value is not None, cookies[0]
+        assert value.group(1) not in json.dumps(body)
+        # Each sign-in gives a new value, and both name the role at the cookie session path.
+        again = _shop_cookie(port, WS_OWNER)
+        assert again != value.group(1)
+        for held in (value.group(1), again):
+            got = _shop_json(port, "GET", SHOP_COOKIE_SESSION, lines=(f"Cookie: {SHOP_COOKIE}={held}",))
+            assert (got[0], got[2]) == (200, {"role": "owner"})
+        # A wrong password or an unknown name: the bearer sign-in's 401, and no cookie.
+        for name, password in ((WS_OWNER[0], "no"), ("knight-nobody@lab.test", WS_OWNER[1])):
+            code, headers, body = _shop_json(port, "POST", SHOP_COOKIE_LOGIN, {"name": name, "password": password})
+            assert (code, body) == (401, {"error": "the name or the password is wrong"})
+            assert "set-cookie" not in [name for name, _ in headers]
+        code, headers, _ = _shop_json(port, "POST", SHOP_COOKIE_LOGIN, [])
+        assert code == 400 and "set-cookie" not in [name for name, _ in headers]
+
+
+def test_the_bearer_sign_in_and_the_two_account_answers_are_unchanged():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        _shop_signed_up(port, "other", WS_OTHER)
+        code, headers, body = _shop_json(port, "POST", "/api/login", {"name": WS_OWNER[0], "password": WS_OWNER[1]})
+        assert code == 200 and set(body) == {"token"} and "set-cookie" not in [name for name, _ in headers]
+        token, cookie, other = body["token"], _shop_cookie(port, WS_OWNER), _shop_cookie(port, WS_OTHER)
+
+        def bearer(value: str) -> tuple[str, ...]:
+            return (f"Authorization: Bearer {value}",)
+
+        def jar(value: str) -> tuple[str, ...]:
+            return (f"Cookie: {SHOP_COOKIE}={value}",)
+
+        def seen(path: str, lines: tuple[str, ...], method: str = "GET"):
+            got = _shop_json(port, method, path, lines=lines)
+            return got[0], got[2]
+        # The bearer check and the objects take the bearer token alone: a cookie value is no bearer, and the cookie is
+        # never read there.
+        assert seen("/api/session", bearer(token)) == (200, {"role": "owner"})
+        for lines in (bearer(cookie), jar(cookie), jar(token), ()):
+            assert seen("/api/session", lines)[0] == 401, lines
+            assert seen("/api/orders/1", lines)[0] == 401, lines
+        assert seen("/api/orders/1", bearer(token))[0] == 200
+        # The cookie session path takes the cookie alone: a bearer token sent as the cookie is no session, nor is any
+        # Authorization header.
+        assert seen(SHOP_COOKIE_SESSION, jar(cookie)) == (200, {"role": "owner"})
+        assert seen(SHOP_COOKIE_SESSION, jar(other)) == (200, {"role": "other"})
+        assert seen(SHOP_COOKIE_SESSION, jar(cookie), "HEAD") == (200, None)
+        for lines in (jar(token), bearer(cookie), bearer(token), (), jar("0" * 64)):
+            assert seen(SHOP_COOKIE_SESSION, lines)[0] == 401, lines
+        assert seen(SHOP_COOKIE_SESSION, jar(cookie), "POST")[0] == 404
+        # One pattern for the one name: at the start or after ";" and spaces, then exactly 64 lowercase hexadecimal
+        # characters, ended by ";" or the end. Two values of the name, or a value of another shape, is no session.
+        shapes = {f"a=b; {SHOP_COOKIE}={cookie}": 200, f"{SHOP_COOKIE}={cookie};a=b": 200, f"a=b;{SHOP_COOKIE}={cookie}": 200,
+                  f"{SHOP_COOKIE}={cookie}; {SHOP_COOKIE}={cookie}": 401, f"{SHOP_COOKIE}={cookie}; {SHOP_COOKIE}={other}": 401,
+                  f"{SHOP_COOKIE}={cookie.upper()}": 401, f"{SHOP_COOKIE}={cookie[:-1]}": 401, f"{SHOP_COOKIE}={cookie}0": 401,
+                  f"x{SHOP_COOKIE}={cookie}": 401, f'{SHOP_COOKIE}="{cookie}"': 401, f"Shop_session={cookie}": 401}
+        assert cookie.upper() != cookie
+        for value, code in shapes.items():
+            assert seen(SHOP_COOKIE_SESSION, (f"Cookie: {value}",))[0] == code, value
+        # A role signed up again ends its bearer and its cookie sessions; the other role keeps its own.
+        _shop_signed_up(port, "owner", ("knight-owner-aaaaaaaaaaaaaaaa@lab.test", "Nw9!canary#new$%(){}|~^_=?;:/@z"))
+        assert seen("/api/session", bearer(token))[0] == 401
+        assert seen(SHOP_COOKIE_SESSION, jar(cookie))[0] == 401
+        assert seen(SHOP_COOKIE_SESSION, jar(other)) == (200, {"role": "other"})
+
+
+def test_the_open_endpoint_upgrades_a_foreign_origin_with_a_session():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        cookie = _shop_cookie(port, WS_OWNER)
+        # The own Origin, the foreign one with no Fetch Metadata and with each Sec-Fetch-Site value, and no Origin at
+        # all: each a 101 with the key's accept value, nothing after the head, and none of the request's text.
+        for origin in (SHOP_ORIGIN, WS_FOREIGN, None):
+            for site, fetch in WS_FETCH.items():
+                key = _ws_key()
+                reply = _shop_http(port, _shop_request("GET", SHOP_OPEN, _ws_lines(key, origin, *fetch, session=cookie)))
+                _ws_switched(reply, key)
+                text = reply[0] + b"".join(f"{n}: {v}".encode() for n, v in reply[1])
+                assert key not in text and cookie.encode() not in text and b"knight-foreign" not in text, (origin, site)
+        # A query on the path is the same socket.
+        key = _ws_key()
+        _ws_switched(_shop_http(port, _shop_request("GET", SHOP_OPEN + "?room=1", _ws_lines(key, WS_FOREIGN, session=cookie))), key)
+
+
+def test_the_checked_endpoint_refuses_a_foreign_origin_with_403():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        cookie = _shop_cookie(port, WS_OWNER)
+        # The lab's own Origin, with Fetch Metadata and without: 101.
+        for fetch in (WS_FETCH["same-origin"], WS_FETCH["plain"]):
+            key = _ws_key()
+            _ws_switched(_shop_http(port, _shop_request("GET", SHOP_CHECKED, _ws_lines(key, SHOP_ORIGIN, *fetch, session=cookie))), key)
+        # Both foreign shapes, no Origin, two Origins (the own one among them), and each near miss of the own one: 403,
+        # one fixed body for all.
+        bodies = []
+        refused = [(WS_FOREIGN, ()), (WS_FOREIGN, WS_FETCH["cross-site"]), (WS_FOREIGN, WS_FETCH["same-site"]), (None, ()),
+                   (SHOP_ORIGIN, (f"Origin: {SHOP_ORIGIN}",)), (SHOP_ORIGIN, (f"Origin: {WS_FOREIGN}",)),
+                   (WS_FOREIGN, (f"Origin: {SHOP_ORIGIN}",))]
+        refused += [(near, ()) for near in (SHOP_ORIGIN + "/", SHOP_ORIGIN.upper(), "http://apishop.lab.test",
+                                            "https://apishop.lab.test:8080", "http://apishop.lab.test:8081", "null", "")]
+        for origin, more in refused:
+            key = _ws_key()
+            reply = _shop_http(port, _shop_request("GET", SHOP_CHECKED, _ws_lines(key, origin, *more, session=cookie)))
+            bodies.append(_ws_refused(reply, 403, key.decode(), cookie, "knight-foreign", "apishop.lab.test"))
+        assert len({json.dumps(body) for body in bodies}) == 1 and set(bodies[0]) == {"error"}, bodies
+
+
+def test_both_refuse_with_no_session():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        code, _, body = _shop_json(port, "POST", "/api/login", {"name": WS_OWNER[0], "password": WS_OWNER[1]})
+        token, cookie = body["token"], _shop_cookie(port, WS_OWNER)
+        # No Cookie, a value the server never gave, the bearer token sent as the cookie, a bearer header alone, and the
+        # good session on two Cookie lines (a server reading the first line alone would take it), with any Origin or
+        # none: 401 on both, before the Origin is looked at.
+        sessions = ((), (f"Cookie: {SHOP_COOKIE}={'0' * 64}",), (f"Cookie: {SHOP_COOKIE}={token}",),
+                    (f"Authorization: Bearer {token}",), (f"Authorization: Bearer {cookie}",),
+                    (f"Cookie: {SHOP_COOKIE}={cookie}", f"Cookie: {SHOP_COOKIE}={cookie}"))
+        bodies = []
+        for path in (SHOP_OPEN, SHOP_CHECKED):
+            for origin in (SHOP_ORIGIN, WS_FOREIGN, None):
+                for lines in sessions:
+                    key = _ws_key()
+                    reply = _shop_http(port, _shop_request("GET", path, _ws_lines(key, origin, *lines)))
+                    bodies.append(_ws_refused(reply, 401, key.decode(), token, cookie))
+        assert len({json.dumps(body) for body in bodies}) == 1 and set(bodies[0]) == {"error"}, bodies
+        # A session ended by a second sign-up of its role is no session either.
+        _shop_signed_up(port, "owner", ("knight-owner-aaaaaaaaaaaaaaaa@lab.test", "Nw9!canary#new$%(){}|~^_=?;:/@z"))
+        for path in (SHOP_OPEN, SHOP_CHECKED):
+            _ws_refused(_shop_http(port, _shop_request("GET", path, _ws_lines(_ws_key(), SHOP_ORIGIN, session=cookie))), 401)
+
+
+def test_a_handshake_that_is_not_version_13_is_refused():
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        cookie = _shop_cookie(port, WS_OWNER)
+        bodies: dict[int, set[str]] = {}
+
+        def shake(path: str, change: dict[str, str | None], session: str | None = cookie, method: str = "GET", more=(),
+                  origin: str = SHOP_ORIGIN):
+            """A handshake from `origin`, each line of `change` replaced, or dropped when None: the reply, the key
+            made for it, and the words sent that no refusal may hold (each key, Origin and Upgrade value sent, and the
+            session)."""
+            key = _ws_key()
+            lines = {"Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13",
+                     "Sec-WebSocket-Key": key.decode(), "Origin": origin, **change}
+            out = [f"{name}: {value}" for name, value in lines.items() if value is not None]
+            out += [*more, *([f"Cookie: {SHOP_COOKIE}={session}"] if session is not None else [])]
+            # Upgrade: websocket itself is left out of the words: the 426's Sec-WebSocket-Version header names it.
+            sent = [value for line in out for name, _, value in [line.partition(": ")]
+                    if name in ("Sec-WebSocket-Key", "Origin") or (name == "Upgrade" and value != "websocket")]
+            sent += [session] if session is not None else []
+            return _shop_http(port, _shop_request(method, path, tuple(out))), key, sent
+
+        def refused(reply, code: int, sent: list[str]) -> None:
+            body = _ws_refused(reply, code, *sent)
+            if body is not None:
+                bodies.setdefault(code, set()).add(json.dumps(body, sort_keys=True))
+        for path in (SHOP_OPEN, SHOP_CHECKED):
+            # A case or a token list a client may send is still a handshake.
+            for change in ({"Upgrade": "WebSocket"}, {"Connection": "keep-alive, Upgrade"}, {"Connection": "upgrade"}):
+                reply, key, _ = shake(path, change)
+                _ws_switched(reply, key)
+            # Not a handshake: 400, before the version, the session and the Origin are looked at, so the checked
+            # socket answers a foreign Origin's malformed handshake 400 too, not 403.
+            for change in ({"Upgrade": None}, {"Upgrade": "h2c"}, {"Upgrade": "websocket2"}, {"Connection": None},
+                           {"Connection": "keep-alive"}, {"Connection": "upgrades"}, {"Sec-WebSocket-Key": None},
+                           {"Sec-WebSocket-Key": "not base64 at all!!"}, {"Sec-WebSocket-Key": _ws_key(15).decode()},
+                           {"Sec-WebSocket-Key": _ws_key(17).decode()}, {"Sec-WebSocket-Key": _ws_key().decode().rstrip("=")},
+                           {"Upgrade": "h2c", "Sec-WebSocket-Version": "8"}):
+                for origin in (SHOP_ORIGIN, WS_FOREIGN):
+                    for session in (cookie, None):
+                        reply, _, sent = shake(path, change, session=session, origin=origin)
+                        refused(reply, 400, sent)
+            # Two keys, each named among the words sent.
+            for origin in (SHOP_ORIGIN, WS_FOREIGN):
+                reply, _, sent = shake(path, {}, more=(f"Sec-WebSocket-Key: {_ws_key().decode()}",), origin=origin)
+                refused(reply, 400, sent)
+            # Another version or none: 426 naming the one version taken, before the session and the Origin.
+            for change in ({"Sec-WebSocket-Version": "8"}, {"Sec-WebSocket-Version": None}, {"Sec-WebSocket-Version": "13, 8"},
+                           {"Sec-WebSocket-Version": "14"}):
+                for session in (cookie, None):
+                    reply, _, sent = shake(path, change, session=session, origin=WS_FOREIGN)
+                    refused(reply, 426, sent)
+                    assert ("sec-websocket-version", "13") in reply[1], reply[1]
+            # Any method but GET: 405 naming GET, before anything else is looked at: a good handshake with a session,
+            # from the foreign Origin on the checked socket too, and one that is no handshake with no session.
+            for method in ("POST", "HEAD", "PUT", "DELETE"):
+                for change, session in (({}, cookie), ({"Upgrade": None}, None)):
+                    for origin in (SHOP_ORIGIN, WS_FOREIGN):
+                        reply, _, sent = shake(path, change, session=session, method=method, origin=origin)
+                        refused(reply, 405, sent)
+                        assert ("allow", "GET") in reply[1] and (reply[2] == b"") == (method == "HEAD"), (method, reply)
+        # One fixed body per status, naming nothing from the request.
+        assert set(bodies) == {400, 405, 426}, bodies
+        for code, seen in bodies.items():
+            assert len(seen) == 1 and set(json.loads(next(iter(seen)))) == {"error"}, (code, seen)
+
+
+def test_a_handshake_over_http_1_0_is_refused_with_400():
+    # RFC 6455 section 4.2.1 item 1 asks HTTP/1.1 or higher, and RFC 9110 section 7.8 has a server ignore Upgrade in
+    # HTTP/1.0: a good handshake with a live session sent as HTTP/1.0 is no handshake, on either socket and from either
+    # Origin, and gets the 400 a malformed one gets.
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        cookie = _shop_cookie(port, WS_OWNER)
+        bodies = set()
+        for path in (SHOP_OPEN, SHOP_CHECKED):
+            for origin in (SHOP_ORIGIN, WS_FOREIGN):
+                key = _ws_key()
+                lines = _ws_lines(key, origin, session=cookie)
+                reply = _shop_http(port, _shop_request("GET", path, lines, version="HTTP/1.0"))
+                bodies.add(json.dumps(_ws_refused(reply, 400, key.decode(), cookie, origin)))
+                # The same lines over HTTP/1.1 are taken on the open socket and from the own Origin on the checked one.
+                if path == SHOP_OPEN or origin == SHOP_ORIGIN:
+                    _ws_switched(_shop_http(port, _shop_request("GET", path, lines)), key)
+            malformed = _shop_http(port, _shop_request("GET", path, _ws_lines(_ws_key(), SHOP_ORIGIN, session=cookie)[1:]))
+            bodies.add(json.dumps(_ws_refused(malformed, 400)))
+        assert len(bodies) == 1, bodies
+
+
+def test_a_socket_path_reads_no_body_and_keeps_its_own_order():
+    # A socket path goes to the handshake's order before the body gate and reads no body: a POST with a body over the
+    # cap is still 405, and a good handshake that announces a body it never sends, or a chunked one, is answered at
+    # once instead of 413, 411 or a read that waits for bytes that never come.
+    import time
+
+    with _apishop_served() as (_, port):
+        _shop_signed_up(port, "owner", WS_OWNER)
+        cookie = _shop_cookie(port, WS_OWNER)
+        for path in (SHOP_OPEN, SHOP_CHECKED):
+            for method in ("POST", "PUT"):
+                reply = _shop_http(port, _shop_request(method, path, (*_ws_lines(_ws_key(), SHOP_ORIGIN, session=cookie),
+                                                                       "Content-Length: 70000")))
+                _ws_refused(reply, 405, cookie)
+                assert ("allow", "GET") in reply[1], reply[1]
+            for body_line in ("Content-Length: 70000", "Content-Length: 100", "Content-Length: many",
+                              "Transfer-Encoding: chunked"):
+                key = _ws_key()
+                started = time.monotonic()
+                _ws_switched(_shop_http(port, _shop_request("GET", path, (*_ws_lines(key, SHOP_ORIGIN, session=cookie),
+                                                                          body_line))), key)
+                assert time.monotonic() - started < 4, body_line
+        # Every other path keeps the body gate as it was.
+        too_big = _shop_http(port, _shop_request("POST", "/api/login", ("Content-Length: 70000",)))
+        assert too_big[0].split(b" ")[:2] == [b"HTTP/1.0", b"413"], too_big[0]
+        chunked = _shop_http(port, _shop_request("GET", SHOP_COOKIE_SESSION, ("Transfer-Encoding: chunked",)))
+        assert chunked[0].split(b" ")[:2] == [b"HTTP/1.0", b"411"], chunked[0]
+
+
+def test_apishop_imports_the_standard_library_alone_and_opens_no_connection_file_or_command():
+    # The module docstring's line, held by the code's own tree: no import outside the standard library, none that
+    # reaches the network, a file or a command, no call that opens a file or runs text as code, and SQLite in memory
+    # alone. The code passed it before the guard was written; two planted faults turn it red.
+    import ast
+
+    tree = ast.parse((ROOT / "lab" / "apishop" / "server.py").read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module, ast.dump(node)
+            imported |= {node.module, *(f"{node.module}.{alias.name}" for alias in node.names)}
+    tops = {name.partition(".")[0] for name in imported}
+    assert {"http", "sqlite3", "json"} <= tops, tops
+    assert tops <= set(sys.stdlib_module_names), tops - set(sys.stdlib_module_names)
+    assert not tops & {"socket", "subprocess", "ssl", "os", "shutil", "pathlib", "asyncio", "multiprocessing", "ftplib",
+                       "smtplib", "ctypes", "importlib"}, tops
+    assert not imported & {"urllib.request", "http.client"}, imported
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    named = {node.func.id for node in calls if isinstance(node.func, ast.Name)}
+    assert not named & {"open", "exec", "eval", "compile", "__import__"}, named
+    connects = [node for node in calls if isinstance(node.func, ast.Attribute) and node.func.attr == "connect"
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "sqlite3"]
+    assert connects
+    for node in connects:
+        assert not node.keywords and [ast.literal_eval(arg) for arg in node.args] == [":memory:"], ast.dump(node)
+
+
+def test_the_websocket_answer_key_rows_match_their_one_source():
+    from knight.verify import upgrade
+
+    key, server, api = _websocket_key(), _apishop_server(), _apishop_key()
+    assert set(key) == {"version", "host", "port", "scheme", "origin", "signin", "role", "cookie", "endpoints"}
+    assert key["version"] == 1
+    assert (key["host"], key["port"], key["scheme"]) == (server.HOST, server.PORT, "http") == (api["host"], api["port"], api["scheme"])
+    # The lab's own Origin is what the upgrade mode sends as its own for an account whose host header is the lab's
+    # host and port (signin.py upgrade: scheme://host_header).
+    assert key["origin"] == server.ORIGIN == f"{key['scheme']}://{key['host']}:{key['port']}" == SHOP_ORIGIN
+    assert (server.COOKIE_LOGIN_PATH, server.COOKIE_SESSION_PATH, server.COOKIE_NAME, server.SOCKET_OPEN, server.SOCKET_CHECKED) == (
+        SHOP_COOKIE_LOGIN, SHOP_COOKIE_SESSION, SHOP_COOKIE, SHOP_OPEN, SHOP_CHECKED)
+    # The cookie account's sign-in step as a scope's accounts entry writes it, each value the server's own, and the
+    # bearer step's fields beside it.
+    assert key["signin"] == {"kind": "json", "path": server.COOKIE_LOGIN_PATH, "username_field": "name",
+                             "password_field": "password", "session": {"kind": "cookie", "name": server.COOKIE_NAME},
+                             "check_path": server.COOKIE_SESSION_PATH, "port": server.PORT, "scheme": "http"}
+    same = ("kind", "username_field", "password_field", "port", "scheme")
+    assert {k: key["signin"][k] for k in same} == {k: _access_key()["signin"][k] for k in same}
+    assert key["role"] == "owner" and key["role"] in server.ACCOUNT_ROLES
+    # The upgrade mode's five words for the cookie the server sets, each read off the server's attribute string (the
+    # sign-in test above holds the Set-Cookie to it): SameSite's value, no Secure, no Partitioned, Path=/ covering both
+    # sockets, and no Domain, Max-Age or Expires that could keep a browser from storing it.
+    attributes = [part.strip() for part in server.COOKIE_ATTRIBUTES.split(";")]
+    named = {name.lower(): value for name, _, value in (part.partition("=") for part in attributes)}
+    assert key["cookie"] == {"samesite": named["samesite"].lower(), "secure": "secure" in named,
+                             "partitioned": "partitioned" in named,
+                             "path": "covers" if named["path"] == "/" else "outside",
+                             "kept": not {"domain", "max-age", "expires"} & set(named)}
+    assert key["cookie"] == {"samesite": "none", "secure": False, "partitioned": False, "path": "covers", "kept": True}
+    # One row per socket: whether it checks the Origin, and the verdict and reason the judge must reach on it.
+    rows = {row["path"]: row for row in key["endpoints"]}
+    assert len(rows) == len(key["endpoints"]) == 2
+    assert server.SOCKETS == {server.SOCKET_OPEN: False, server.SOCKET_CHECKED: True}
+    assert {path: row["origin_check"] for path, row in rows.items()} == {
+        path: "own" if checks else "none" for path, checks in server.SOCKETS.items()}
+    for row in rows.values():
+        assert set(row) == {"path", "origin_check", "verdict", "reason"}, row
+        assert row["verdict"] in upgrade.RESULTS and getattr(upgrade, row["reason"].upper()) in upgrade.REASONS[row["verdict"]]
+    assert (rows[server.SOCKET_OPEN]["verdict"], rows[server.SOCKET_OPEN]["reason"]) == ("inconclusive", "over_http")
+    assert (rows[server.SOCKET_CHECKED]["verdict"], rows[server.SOCKET_CHECKED]["reason"]) == (
+        "not_reproduced", "not_for_this_origin")
+    # No new path is one of the scan's routes or an object, and no definition names one, so the api key stays as it was.
+    new = (server.COOKIE_LOGIN_PATH, server.COOKIE_SESSION_PATH, *server.SOCKETS)
+    assert not set(new) & {path for _, path in server.ROUTES} and not set(new) & set(server.OBJECTS)
+    for entry in api["definitions"]:
+        text = (ROOT / entry["file"]).read_text()
+        for path in new:
+            assert path.removeprefix(entry["base_path"]) not in text, (entry["file"], path)

@@ -14,7 +14,7 @@ No password of either account reaches a record, the chain or an evidence file (t
 tests/live/test_accounts_live.py, covers every other place Knight writes; this one reads what the swap adds).
 
 The catalog keeps signin at status proposed, which the gate refuses, so the test reads a copy with signin current, as
-the account test does (current_signin). Opt in with KNIGHT_LAB_TESTS=1, in CI's lab job, with --tb=short: a long
+the account test does (current_signin). Opt in with KNIGHT_LAB_TESTS=1, in CI's lab-2 job, with --tb=short: a long
 traceback prints a fixture's locals, and these hold the lab's seeded accounts.
 """
 

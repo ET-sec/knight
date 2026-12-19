@@ -3162,6 +3162,12 @@ def plant_record_only(case: str, tmp_path, monkeypatch) -> str:
         output = NMAP_LAB.read_bytes().replace(b'<service name="ppp"', b'<service name="ppp" product="Zzproduct httpd"')
         record_of("n1", lane="scout", tool="nmap", profile=None, assets=[{"target": SCAN["target"], **a} for a in parse.nmap_xml_v1(output)])
         return "Zzproduct httpd"
+    if case == "exchange_path":
+        har = json.loads((ROOT / "tests" / "fixtures" / "har" / "lab-browse.har").read_text())
+        har["log"]["entries"][2]["request"]["url"] = "http://juice-shop.lab.test:3000/zzbrowseonly/backup"
+        exchanges = [{"target": SCAN["target"], **r} for r in parse.playwright_har_v1(json.dumps(har).encode())]
+        record_of("c2", tool="playwright", profile="browse", exchanges=exchanges)
+        return "/zzbrowseonly/backup"
     if case == "failed_detail":
         record_of("f1", status="failed", tool="zap", profile="baseline", reasons=["the tool exited with an error"], failure_class="tool_exit",
                   detail=["zzdetail the target closed the stream"])
@@ -3170,12 +3176,13 @@ def plant_record_only(case: str, tmp_path, monkeypatch) -> str:
     return "zzfactvalue"
 
 
-@pytest.mark.parametrize("case", ["crawl_page", "replay_header_value", "nmap_product", "failed_detail", "osint_fact"])
+@pytest.mark.parametrize("case", ["crawl_page", "replay_header_value", "nmap_product", "exchange_path", "failed_detail", "osint_fact"])
 def test_a_value_only_a_run_record_holds_is_not_in_the_sanitized_tier(home, tmp_path, signed, monkeypatch, case):
     # Hole 4 of row X-sanitized-tier: a crawl's pages, a replay's replies, nmap's service text, a failed call's detail
     # and an OSINT record's facts were never read for the sanitized tier, so a value only they hold, quoted in a halt
-    # or the tester's prose, stood in it as written. Now every list field of a vouched record's result is learned.
-    # A browser capture or a WebSocket capture has no case: run.REFUSED_FIELDS keeps both out of every run record.
+    # or the tester's prose, stood in it as written. Now every list field of a vouched record's result is learned, a
+    # browser capture's exchanges among them. A WebSocket capture has no case: run.REFUSED_FIELDS keeps its frames out
+    # of every run record.
     report = importlib.import_module("knight.report")
     scan()
     value = plant_record_only(case, tmp_path, monkeypatch)
@@ -3210,6 +3217,41 @@ def test_a_result_field_added_to_run_result_is_learned(monkeypatch):
     assert report.Value("zzprobeanswer", "param") not in report._record_values([({}, {}, body)], [], [], set())
     monkeypatch.setattr(run, "Result", Wider)
     assert report.Value("zzprobeanswer", "param") in report._record_values([({}, {}, body)], [], [], set())
+
+
+def test_a_browser_record_leaves_the_tester_s_none_and_other_as_written(home, tmp_path, signed):
+    # A browser capture's exchanges hold the HTTP Archive
+    # (HAR) parser's own words, "none" for a request with no failure and "other" for a failure text it does not know,
+    # and the record walk learned them as target values, so the sanitized tier replaced the words in the tester's own
+    # sentence.
+    report = importlib.import_module("knight.report")
+    scan()
+    exchanges = [{"target": SCAN["target"], **r} for r in parse.playwright_har_v1((ROOT / "tests" / "fixtures" / "har" / "lab-browse.har").read_bytes())]
+    assert {e["failure"] for e in exchanges} == {parse.HAR_FAILURE_NONE, parse.HAR_FAILURE_OTHER}
+    record_of("c2", tool="playwright", profile="browse", exchanges=exchanges)
+    sentence = "The tester found none of the pages open other than the login page."
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = sentence
+    notes_path = tmp_path / "notes.yaml"
+    notes_path.write_text(yaml.safe_dump(notes))
+    path, pub = signed
+    model = report.build(ENGAGEMENT, scope.verify(path, pub), None, report.load_notes(notes_path))
+    raw = report.render(report.sanitize(model, ENGAGEMENT), "sanitized").decode("utf-8")
+    assert sentence in raw
+
+
+def test_every_fixed_word_the_har_parser_writes_is_a_record_word():
+    # The words playwright_har_v1 writes in place of what the browser saw (parse.py's own constants): the method, the
+    # failure, an unread status and the basis. Each is Knight's, so the record walk never learns it as a target value.
+    # A header name is not among them: a page's script can name a request header anything.
+    report = importlib.import_module("knight.report")
+    words = report._record_words([], [])
+    fixed = {*parse.HTTP_METHODS, parse.HAR_METHOD_OTHER, *parse.HAR_FAILURES.values(), parse.HAR_FAILURE_NONE, parse.HAR_FAILURE_OTHER,
+             parse.HAR_STATUS_UNREAD, parse.HAR_OBSERVED}
+    assert {w for w in fixed if w.lower() not in words} == set()
+    out = parse.playwright_har_v1((ROOT / "tests" / "fixtures" / "har" / "lab-browse.har").read_bytes())
+    written = {e[k] for e in out for k in ("method", "failure", "status_unread") if e[k] is not None} | {v for e in out for v in e["basis"].values()}
+    assert written <= fixed
 
 
 def test_a_short_value_only_a_record_holds_is_left_alone_unless_it_reads_as_a_path(home, signed):

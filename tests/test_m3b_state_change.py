@@ -323,6 +323,8 @@ def test_the_race_on_the_weak_redeem_is_refused_unsigned_and_signed_is_judged_a_
     # anything, the code would have been spent and no copy here could have taken it.
     verdict = web.judge_race(found, replies, copies=COPIES, limit=1, request_sha256=change["request_sha256"])
     assert verdict.result == "reproduced" and verdict.successes >= 2, (verdict.reason, statuses)
+    # It rests on the shop's own count too, which the row names and the harness passed.
+    assert "and the action's uses went from" in verdict.reason, verdict.reason
     assert verdict.criteria_sha256 == web.race_table().sha256
     # Nothing records a race verdict yet, so the finding is still the candidate it was.
     assert {f["id"]: f["status"] for f in findings.collect(eng)}[found["id"]] == "candidate"
@@ -349,6 +351,7 @@ def test_the_race_on_the_guarded_redeem_takes_one_use_and_is_judged_not_a_race(r
     assert sorted(statuses) == [200] + [409] * (COPIES - 1), statuses
     verdict = web.judge_race(found, replies, copies=COPIES, limit=1, request_sha256=logged["change"]["request_sha256"])
     assert (verdict.result, verdict.successes) == ("not_reproduced", 1), verdict.reason
+    assert "and the action's uses went from" in verdict.reason, verdict.reason
 
 
 # 9. The same two bursts with each real piece joined by the test, wherever Docker and the lab run, as
@@ -381,7 +384,8 @@ def burst_by_hand(row: dict[str, Any], code: str) -> tuple[list[dict[str, Any]],
             "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={REPLAY_SECCOMP}", "--memory", "128m", "--pids-limit", "16", tag,
             "--address", address, "--host-header", host, "--target", API_HOST, "--scheme", "http", "--port", str(API_PORT),
             "--method", row["method"], "--path", row["path"], "--sends", str(COPIES), "--ordinal", "1", "--gap", "0", "--state", "--burst",
-            "--limit", "1", "--body-b64", findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii"),
+            "--limit", "1", "--uses", web.race_uses({"location": {"method": row["method"], "path": row["path"]}}),
+            "--body-b64", findings.REPLAY_BODY_PREFIX + base64.b64encode(body).decode("ascii"),
             "--body-sha256", hashlib.sha256(body).hexdigest(), "--content-type", "application/json",
             daemon=lanes, text=False, timeout=120,
         )
@@ -404,7 +408,13 @@ def test_the_replay_images_burst_behind_the_guard_races_the_weak_redeem_and_not_
         assert verdict.successes == 1 and sorted(statuses) == [200] + [409] * (COPIES - 1), statuses
     else:
         assert verdict.successes >= 2 and set(statuses) <= {200, 409}, statuses
-    # The code is spent: the same burst again finds no use to take, which the judge leaves a candidate.
+    # The shop's own count grew by exactly the copies that took the use, read once for the whole burst.
+    # The module's other tests share this shop, so the growth is read, not the count.
+    ((before, after),) = {(r["uses_before"], r["uses_after"]) for r in replies}
+    assert type(before) is int and after - before == verdict.successes, (before, after, verdict.reason)
+    # The code is spent: the same burst again finds no use to take and the count stays, which the judge leaves a
+    # candidate.
     again, _ = burst_by_hand(row, row["codes"][1])
     spent = web.judge_race(finding, again, copies=COPIES, limit=1, request_sha256=sha256)
     assert (spent.result, spent.successes, [r["status"] for r in again]) == ("inconclusive", 0, [409] * COPIES), spent.reason
+    assert {(r["uses_before"], r["uses_after"]) for r in again} == {(after, after)}

@@ -16,6 +16,8 @@ import importlib.util
 import inspect
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -1275,6 +1277,10 @@ def test_emit_calls_writes_the_three_calls_a_replay_approval_signs(verified, hom
     assert sorted(p.name for p in calls.iterdir()) == names
     out = capsys.readouterr().out
     assert all(str(calls / name) in out for name in names)
+    # A plain --emit-calls that wrote files keeps its own next step,
+    # not the retest's command.
+    assert out.splitlines()[-1] == ("sign each with knight approve --call, keep each approval under its call file's name, then run "
+                                    "knight verify --run-id v1 --approvals <folder>")
     filed = [json.loads((calls / name).read_text()) for name in names]
     for n, doc in enumerate(filed, 1):
         assert {k: v for k, v in doc.items() if k != "args_sha256"} == {
@@ -6812,6 +6818,64 @@ def test_a_retest_shows_a_verified_finding_fixed_and_a_later_one_reproduces_it(v
     assert retest_cli(verified, "r2", f["id"], "--workers", "1", "--approvals", str(approvals)) == 0
     assert [x["kind"] for x in retests()] == ["finding_retest_fixed", "finding_retest_reproduced"]
     assert {g["id"]: g for g in findings.collect(ENGAGEMENT)}[f["id"]]["status"] == "verified"
+
+
+@needs_opa
+def test_the_next_step_knight_verify_prints_after_emitting_a_retests_calls_names_the_retest(verified, home, docker, monkeypatch, tmp_path, capsys):
+    # After knight verify --emit-calls --retest F, the line printed the next step as
+    # knight verify --run-id <id> --approvals <folder>, with no --retest. Run as printed it is a plain verify, which plans
+    # candidates alone, so the signed approvals go unused and the retest never runs; and a retest that wrote no call was
+    # told no candidate needs a signature, though its finding is verified or fixed. Failed before the fix.
+    # The retest's line is the whole command (engagement, scope and key included), and it
+    # is run here as printed; a retest that wrote no file claims nothing of its calls' approvals.
+    # Each value is quoted for the shell, so the line runs as printed with the scope
+    # and the key in a folder whose name holds a space, read here as a shell reads it; and the line carries the scope pin
+    # --expect-scope when the first step named it, and only then.
+    f = sql_verified_by_knight(verified, docker, monkeypatch, tmp_path)
+    spaced = tmp_path / "client work"
+    spaced.mkdir()
+    scope_file, key = spaced / verified[3].name, spaced / verified[2].name
+    for source in (verified[3], scope.signature_path(verified[3]), verified[2]):
+        shutil.copy(source, spaced / source.name)
+    pin = decision.scope_sha256(verified[0])
+
+    def base(run_id):
+        return ["verify", ENGAGEMENT, "--scope", str(scope_file), "--pub", str(key), "--run-id", run_id]
+
+    def printed(line, after):
+        argv = shlex.split(line.split(after, 1)[1])
+        assert argv[0] == "knight"
+        return argv[1:]
+
+    capsys.readouterr()
+    assert cli.main([*base("r1"), "--expect-scope", pin, "--emit-calls", str(tmp_path / "calls-r1"), "--retest", f["id"]]) == 0
+    line = capsys.readouterr().out.splitlines()[-1]
+    assert line == ("sign each with knight approve --call, keep each approval under its call file's name, then run knight verify "
+                    f"{ENGAGEMENT} --scope '{scope_file}' --pub '{key}' --run-id r1 --expect-scope {pin} --retest {f['id']} "
+                    "--approvals <folder>")
+    # The line as printed is the retest: with the approvals signed from those files, it records the retest's entry.
+    approve_each(verified, tmp_path / "calls-r1", tmp_path / "approvals-r1", tmp_path)
+    sql_replays(verified, monkeypatch, "fixed", [])
+    run = [str(tmp_path / "approvals-r1") if word == "<folder>" else word for word in printed(line, "then run ")]
+    assert cli.main([*run, "--workers", "1"]) == 0
+    assert [e["kind"] for e in retests()] == ["finding_retest_fixed"]
+    # A retest that writes no file (here emit_calls made to write none) gets a line of its own, the whole retest command,
+    # which claims no call needs no signature: run as printed, this exploit class finding's calls are skipped, named.
+    with monkeypatch.context() as m:
+        m.setattr(verifier, "emit_calls", lambda *args, **kwargs: [])
+        capsys.readouterr()
+        assert cli.main([*base("r2"), "--emit-calls", str(tmp_path / "calls-r2"), "--retest", f["id"]]) == 0
+        (line,) = capsys.readouterr().out.splitlines()
+        # Here the first step named no --expect-scope, so the line names none.
+        assert line == (f"no call file was written for the retest; run knight verify {ENGAGEMENT} --scope '{scope_file}' --pub '{key}' "
+                        f"--run-id r2 --retest {f['id']}, which replays each call that needs no signed approval and names why it skips "
+                        "any other")
+        # The control: with no --retest, the words are as they were.
+        assert cli.main([*base("r3"), "--emit-calls", str(tmp_path / "calls-r3")]) == 0
+        assert capsys.readouterr().out.splitlines() == ["no candidate needs a signed approval for its replay calls"]
+    assert cli.main([*printed(line.rsplit(",", 1)[0], "; run "), "--workers", "1"]) == 1
+    assert verifier.NEEDS_APPROVALS in capsys.readouterr().out
+    assert [e["kind"] for e in retests()] == ["finding_retest_fixed"]
 
 
 @needs_opa

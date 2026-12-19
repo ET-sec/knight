@@ -1,0 +1,857 @@
+"""Knight's recording proxy, `proxy/relay.py` (plan B, commit B1a: the relay and its framing).
+
+The proxy is the browser's one door out. It listens on 127.0.0.1 alone, dials only the address and
+port its own arguments name (C1), reads Hypertext Transfer Protocol (HTTP) 1.1 through h11 with Knight's own framing
+check on top of it in both directions (C2), honours one upgrade, websocket on the origin (C3), and writes an HTTP
+Archive (HAR) 1.2 capture that holds hashes and lengths and no text of any body. Each test here failed before this
+commit: `proxy/relay.py` did not exist.
+
+Every test runs the relay in a thread of the test process against the test's own loopback target, `Upstream`, which
+logs each connection and every byte it read. A browser is a raw socket that writes bytes the test chose, so a test
+can send what no real browser sends. The framing tests name who refuses each shape, h11 or Knight, so an h11 bump
+that changes a behaviour fails a test instead of opening a hole.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import childenv
+import pytest
+
+pytestmark = pytest.mark.usefixtures("threads_end_with_their_test")
+
+ROOT = Path(__file__).resolve().parents[1]
+RELAY = ROOT / "proxy" / "relay.py"
+NAME = "app.example.test"
+OTHER = "other.example.test"
+LOOPBACK = "127.0.0.1"
+WAIT = 5.0
+
+
+def load_relay():
+    if importlib.util.find_spec("h11") is None:
+        pytest.fail("h11 is not installed: install the dev requirements, "
+                    "pip install --require-hashes -r requirements-dev.txt")
+    spec = importlib.util.spec_from_file_location("knight_proxy_relay", RELAY)
+    mod = importlib.util.module_from_spec(spec)
+    # No __pycache__ in the proxy folder: a later image build hashes the folder.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def reply(body: bytes = b"ok", status: bytes = b"200 OK", extra: bytes = b"") -> bytes:
+    return (b"HTTP/1.1 " + status + b"\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n" % len(body) + extra
+            + b"Connection: close\r\n\r\n" + body)
+
+
+WEBSOCKET = object()  # a reply marker: answer 101, then echo every byte back
+
+
+class Staged:
+    """A reply marker: send `first`, wait until the test has read it through the relay, then send `rest`."""
+
+    def __init__(self, first: bytes, rest: bytes) -> None:
+        self.first, self.rest = first, rest
+        self.go = threading.Event()
+
+
+def read_message(conn: socket.socket, buf: bytearray, log: bytearray) -> tuple[bytes, bytes] | None:
+    """One request as the target read it: its head and its body with any chunked framing removed. The fixture
+    parses only what the proxy wrote, which h11 framed."""
+
+    def more() -> bool:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return False
+        buf.extend(chunk)
+        log.extend(chunk)
+        return True
+
+    while b"\r\n\r\n" not in buf:
+        if not more():
+            return None
+    end = buf.index(b"\r\n\r\n") + 4
+    head = bytes(buf[:end])
+    del buf[:end]
+    lower = head.lower()
+    body = bytearray()
+    if b"\r\ntransfer-encoding: chunked\r\n" in lower:
+        while True:
+            while b"\r\n" not in buf:
+                if not more():
+                    return head, bytes(body)
+            line_end = buf.index(b"\r\n")
+            size = int(bytes(buf[:line_end]), 16)
+            del buf[:line_end + 2]
+            while len(buf) < size + 2:
+                if not more():
+                    return head, bytes(body)
+            body += buf[:size]
+            del buf[:size + 2]
+            if size == 0:
+                break
+    else:
+        length = 0
+        for line in lower.split(b"\r\n"):
+            if line.startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1])
+        while len(buf) < length:
+            if not more():
+                break
+        body += buf[:length]
+        del buf[:length]
+    return head, bytes(body)
+
+
+class Upstream:
+    """The test's own loopback target. It counts connections, keeps every byte it read, and answers each request
+    with the next scripted reply, closing the connection after it."""
+
+    def __init__(self, replies: list | None = None) -> None:
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind((LOOPBACK, 0))
+        self.listener.listen(16)
+        self.listener.settimeout(0.1)
+        self.port = self.listener.getsockname()[1]
+        self.replies = list(replies or [])
+        self.connections: list[bytearray] = []
+        self.requests: list[tuple[bytes, bytes]] = []
+        self.echoed = bytearray()
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.conns: list[socket.socket] = []
+        self.threads: list[threading.Thread] = []
+        self.thread = threading.Thread(target=self._accept, name="upstream-accept")
+        self.thread.start()
+
+    def _accept(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            log = bytearray()
+            with self.lock:
+                self.connections.append(log)
+                self.conns.append(conn)
+            t = threading.Thread(target=self._serve, args=(conn, log), name="upstream-conn")
+            self.threads.append(t)
+            t.start()
+
+    def _serve(self, conn: socket.socket, log: bytearray) -> None:
+        conn.settimeout(WAIT)
+        buf = bytearray()
+        try:
+            message = read_message(conn, buf, log)
+            if message is None:
+                return
+            with self.lock:
+                self.requests.append(message)
+                answer = self.replies.pop(0) if self.replies else reply()
+            if answer is WEBSOCKET:
+                conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+                if buf:
+                    self.echoed += buf
+                    conn.sendall(bytes(buf))
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    log.extend(chunk)
+                    self.echoed += chunk
+                    conn.sendall(chunk)
+            if isinstance(answer, Staged):
+                conn.sendall(answer.first)
+                answer.go.wait(WAIT)
+                answer = answer.rest
+            conn.sendall(answer)
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+    @property
+    def bytes_read(self) -> int:
+        with self.lock:
+            return sum(len(c) for c in self.connections)
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.listener.close()
+        with self.lock:
+            for c in self.conns:
+                try:
+                    c.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self.thread.join(WAIT)
+        for t in self.threads:
+            t.join(WAIT)
+
+
+def connect(port: int) -> socket.socket:
+    # A bare connect to an address literal: no name lookup, so a test that takes lookups away still reaches it.
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(WAIT)
+    s.connect((LOOPBACK, port))
+    return s
+
+
+def read_all(s: socket.socket) -> bytes:
+    out = bytearray()
+    while True:
+        try:
+            chunk = s.recv(65536)
+        except (TimeoutError, ConnectionResetError):
+            break
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out)
+
+
+def read_head(s: socket.socket) -> bytes:
+    out = bytearray()
+    while b"\r\n\r\n" not in out:
+        chunk = s.recv(1)
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out)
+
+
+def talk(port: int, data: bytes) -> bytes:
+    with connect(port) as s:
+        s.sendall(data)
+        return read_all(s)
+
+
+def status(answer: bytes) -> int:
+    return int(answer.split(b" ", 2)[1]) if answer.startswith(b"HTTP/1.1 ") else 0
+
+
+class Proxy:
+    def __init__(self, relay, capture: Path) -> None:
+        self.relay = relay
+        self.capture = capture
+        self.port = relay.port
+
+    def url(self, upstream: Upstream, path: str = "/", name: str = NAME) -> bytes:
+        return f"http://{name}:{upstream.port}{path}".encode()
+
+    def har(self) -> dict:
+        self.relay.stop()
+        return json.loads(self.capture.read_text())
+
+
+@pytest.fixture
+def relay_mod():
+    return load_relay()
+
+
+@pytest.fixture
+def upstream():
+    u = Upstream()
+    yield u
+    u.close()
+
+
+def start(relay_mod, upstream: Upstream, tmp_path: Path) -> Proxy:
+    capture = tmp_path / "capture.har"
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, str(capture), listen_port=0)
+    relay.start()
+    return Proxy(relay, capture)
+
+
+@pytest.fixture
+def proxy(relay_mod, upstream, tmp_path):
+    p = start(relay_mod, upstream, tmp_path)
+    yield p
+    p.relay.stop()
+
+
+def get(proxy: Proxy, upstream: Upstream, path: str = "/", extra: bytes = b"") -> bytes:
+    host = f"{NAME}:{upstream.port}".encode()
+    return b"GET " + proxy.url(upstream, path) + b" HTTP/1.1\r\nHost: " + host + b"\r\n" + extra + b"\r\n"
+
+
+def tunnel(proxy: Proxy, upstream: Upstream) -> socket.socket:
+    s = connect(proxy.port)
+    authority = f"{NAME}:{upstream.port}".encode()
+    s.sendall(b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n")
+    head = read_head(s)
+    assert status(head) == 200, head
+    return s
+
+
+def refusals(har: dict) -> list[dict]:
+    return har["log"]["_proxy"]["refusals"]
+
+
+# K1, condition C1: the destination is never read from a request.
+
+
+def test_a_request_for_the_origin_reaches_the_approved_address_with_no_name_lookup(relay_mod, upstream, tmp_path,
+                                                                                    monkeypatch):
+    def no_lookup(*args, **kwargs):
+        raise AssertionError("the proxy looked a name up")
+
+    for fn in ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "create_connection"):
+        monkeypatch.setattr(socket, fn, no_lookup)
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/a?b=1"))
+        assert status(answer) == 200 and answer.endswith(b"\r\n\r\nok")
+        assert len(upstream.connections) == 1
+        head, _ = upstream.requests[0]
+        assert head.startswith(b"GET /a?b=1 HTTP/1.1\r\nHost: " + f"{NAME}:{upstream.port}".encode() + b"\r\n")
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+    entry, = har["log"]["entries"]
+    assert entry["request"]["url"] == f"http://{NAME}:{upstream.port}/a?b=1"
+    assert entry["response"]["status"] == 200
+    assert har["log"]["_proxy"]["counts"]["upstream_connections"] == 1
+    assert har["log"]["_proxy"]["failed"] is None
+
+
+def ask(method: str, target: str, host: str) -> bytes:
+    return f"{method} {target} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+
+
+def k1_outside(port: int) -> list[tuple[str, bytes]]:
+    right, other, other_port, bare = f"{NAME}:{port}", f"{OTHER}:{port}", f"{NAME}:{port + 1}", f"{LOOPBACK}:{port}"
+    return [
+        ("url_other_name", ask("GET", f"http://{other}/", other)),
+        ("url_other_port", ask("GET", f"http://{other_port}/", other_port)),
+        ("url_bare_address", ask("GET", f"http://{bare}/", bare)),
+        ("url_user_info", ask("GET", f"http://user@{right}/", right)),
+        ("url_other_scheme", ask("GET", f"https://{right}/", right)),
+        ("host_other_name", ask("GET", f"http://{right}/", other)),
+        ("host_other_port", ask("GET", f"http://{right}/", other_port)),
+        ("host_bare_address", ask("GET", f"http://{right}/", bare)),
+        ("origin_form_outside_a_tunnel", ask("GET", "/", right)),
+        ("connect_other_name", ask("CONNECT", other, other)),
+        ("connect_other_port", ask("CONNECT", other_port, other_port)),
+        ("connect_bare_address", ask("CONNECT", bare, bare)),
+        ("connect_host_other_name", ask("CONNECT", right, other)),
+    ]
+
+
+@pytest.mark.parametrize("case", range(13))
+def test_another_authority_or_host_outside_a_tunnel_is_refused_and_nothing_is_dialled(proxy, upstream, case):
+    name, data = k1_outside(upstream.port)[case]
+    answer = talk(proxy.port, data)
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["direction"], refusal["tunnel"]) == (
+        "authority_refused", "knight", "browser", False), name
+    assert har["log"]["_proxy"]["failed"] is None
+    entry, = har["log"]["entries"]
+    assert entry["_refused"] == "authority_refused" and entry["response"]["status"] == 0
+
+
+def k1_inside(port: int) -> list[tuple[str, bytes]]:
+    return [
+        ("host_other_name", ask("GET", "/", f"{OTHER}:{port}")),
+        ("host_other_port", ask("GET", "/", f"{NAME}:{port + 1}")),
+        ("host_bare_address", ask("GET", "/", f"{LOOPBACK}:{port}")),
+        ("url_other_name", ask("GET", f"http://{OTHER}:{port}/", f"{NAME}:{port}")),
+    ]
+
+
+@pytest.mark.parametrize("case", range(4))
+def test_another_authority_or_host_inside_a_tunnel_is_refused_and_nothing_is_dialled(proxy, upstream, case):
+    name, data = k1_inside(upstream.port)[case]
+    with tunnel(proxy, upstream) as s:
+        s.sendall(data)
+        answer = read_all(s)
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["direction"], refusal["tunnel"]) == ("authority_refused", "browser", True)
+    assert har["log"]["_proxy"]["counts"]["tunnels"] == 1
+
+
+def test_the_origin_inside_a_tunnel_reaches_the_approved_address(proxy, upstream):
+    with tunnel(proxy, upstream) as s:
+        s.sendall(b"GET /in HTTP/1.1\r\nHost: " + f"{NAME}:{upstream.port}".encode() + b"\r\n\r\n")
+        answer = read_all(s)
+    assert status(answer) == 200
+    assert upstream.requests[0][0].startswith(b"GET /in HTTP/1.1\r\n")
+    har = proxy.har()
+    entry, = har["log"]["entries"]
+    assert entry["request"]["url"] == f"http://{NAME}:{upstream.port}/in" and entry["_tunnel"] is True
+    assert refusals(har) == []
+
+
+def test_the_destination_comes_from_the_arguments_alone(relay_mod):
+    # The parser takes an address literal and a port; nothing in the program reads a destination from anywhere else.
+    good = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http", "--capture", "/tmp/x.har"]
+    args = relay_mod.parse_args(good)
+    assert (args.address, args.port, args.name, args.listen_port) == ("192.0.2.10", 8080, NAME, 3128)
+    for flag, value in (("--address", NAME), ("--port", "0"), ("--name", "a b"), ("--scheme", "https"),
+                        ("--capture", "x.har")):
+        argv = list(good)
+        argv[argv.index(flag) + 1] = value
+        with pytest.raises(SystemExit):
+            relay_mod.parse_args(argv)
+
+
+# K2a to K2h, condition C2: framing that reads two ways, in both directions, each naming who refuses it.
+
+SHAPES = [
+    # (test id, who refuses, shape, framing header lines, body)
+    ("K2a", "knight", "length_and_chunked", b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+     b"5\r\nhello\r\n0\r\n\r\n"),
+    ("K2b", "h11", "transfer_encoding_twice", b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+     b"5\r\nhello\r\n0\r\n\r\n"),
+    ("K2c", "h11", "coding_not_chunked", b"Transfer-Encoding: gzip, chunked\r\n", b"5\r\nhello\r\n0\r\n\r\n"),
+    ("K2c-alone", "h11", "coding_not_chunked", b"Transfer-Encoding: identity\r\n", b"hello"),
+    ("K2d", "h11", "two_lengths", b"Content-Length: 5\r\nContent-Length: 6\r\n", b"hello!"),
+    ("K2d-equal", "knight", "length_repeated", b"Content-Length: 5\r\nContent-Length: 5\r\n", b"hello"),
+    ("K2d-list", "knight", "length_repeated", b"Content-Length: 5, 5\r\n", b"hello"),
+    ("K2e-plus", "h11", "length_not_digits", b"Content-Length: +5\r\n", b"hello"),
+    ("K2e-minus", "h11", "length_not_digits", b"Content-Length: -5\r\n", b"hello"),
+    ("K2f-trailing", "knight", "length_spaces", b"Content-Length: 5 \r\n", b"hello"),
+    ("K2f-leading", "knight", "length_spaces", b"Content-Length:  5\r\n", b"hello"),
+    ("K2f-tab", "knight", "length_spaces", b"Content-Length:\t5\r\n", b"hello"),
+    ("K2f-inner", "h11", "length_not_digits", b"Content-Length: 5 5\r\n", b"hello"),
+    ("K2f-before-colon", "h11", "header_line_malformed", b"Content-Length : 5\r\n", b"hello"),
+    ("K2g", "knight", "chunk_extension", b"Transfer-Encoding: chunked\r\n", b"5;x=1\r\nhello\r\n0\r\n\r\n"),
+    ("K2g-last", "knight", "chunk_extension", b"Transfer-Encoding: chunked\r\n", b"5\r\nhello\r\n0;x=1\r\n\r\n"),
+    ("K2g-spaces", "knight", "chunk_line_spaces", b"Transfer-Encoding: chunked\r\n", b"5 \r\nhello\r\n0\r\n\r\n"),
+    ("K2g-trailer-lf", "knight", "bare_lf", b"Transfer-Encoding: chunked\r\n", b"5\r\nhello\r\n0\r\n\n"),
+    ("K2g-trailer", "knight", "trailer", b"Transfer-Encoding: chunked\r\n", b"5\r\nhello\r\n0\r\nX-Trailer: a\r\n\r\n"),
+    ("K2h", "knight", "obs_fold", b"Content-Length: 5\r\nX-Folded: a\r\n b\r\n", b"hello"),
+    ("K2h-bare-lf", "knight", "bare_lf", b"Content-Length: 5\nX-Plain: a\r\n", b"hello"),
+]
+SHAPE_IDS = [s[0] for s in SHAPES]
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
+def test_a_browser_request_framed_two_ways_fails_the_call_and_reaches_no_target(proxy, upstream, shape):
+    tid, who, name, framing, body = shape
+    host = f"{NAME}:{upstream.port}".encode()
+    head = b"POST " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host + b"\r\n" + framing + b"\r\n"
+    answer = talk(proxy.port, head + body)
+    assert status(answer) == 400, tid
+    assert len(upstream.connections) == 0 and upstream.bytes_read == 0, tid
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
+        "browser_framing_ambiguous", who, name, "browser"), tid
+    assert har["log"]["_proxy"]["failed"] == "browser_framing_ambiguous"
+    assert har["log"]["_proxy"]["counts"]["upstream_connections"] == 0
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=SHAPE_IDS)
+def test_a_target_reply_framed_two_ways_is_refused_recorded_and_never_reaches_the_browser(relay_mod, tmp_path,
+                                                                                            shape):
+    tid, who, name, framing, body = shape
+    marker = b"TARGETBODYMARKER"
+    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" + framing + b"Connection: close\r\n\r\n"
+    upstream = Upstream([head + body + marker])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/r"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert status(answer) == 502, tid
+    assert b"hello" not in answer and marker not in answer, tid
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
+        "target_framing_ambiguous", who, name, "target"), tid
+    assert (refusal["_raw_header_sha256"], refusal["_raw_header_size"]) == (sha(head), len(head)), tid
+    entry, = har["log"]["entries"]
+    assert entry["_refused"] == "target_framing_ambiguous"
+    assert (entry["response"]["_raw_header_sha256"], entry["response"]["_raw_header_size"]) == (sha(head), len(head))
+    assert har["log"]["_proxy"]["failed"] is None
+
+
+def test_a_chunk_extension_after_the_first_chunk_is_never_forwarded(proxy, upstream):
+    host = f"{NAME}:{upstream.port}".encode()
+    head = (b"POST " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host
+            + b"\r\nTransfer-Encoding: chunked\r\n\r\n")
+    answer = talk(proxy.port, head + b"5\r\nhello\r\n6;x=1\r\nSECOND\r\n0\r\n\r\n")
+    assert status(answer) == 400
+    # The head and the first chunk went out before the second chunk line was read; the chunk with the extension did
+    # not, and the target never got a whole request.
+    assert b"SECOND" not in b"".join(bytes(c) for c in upstream.connections)
+    assert all(not body.endswith(b"SECOND") for _, body in upstream.requests)
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("browser_framing_ambiguous", "knight",
+                                                                      "chunk_extension")
+    assert har["log"]["_proxy"]["failed"] == "browser_framing_ambiguous"
+
+
+def test_after_a_browser_framing_refusal_nothing_more_goes_upstream(proxy, upstream):
+    host = f"{NAME}:{upstream.port}".encode()
+    bad = (b"POST " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host
+           + b"\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    assert status(talk(proxy.port, bad)) == 400
+    assert status(talk(proxy.port, get(proxy, upstream))) == 502
+    assert len(upstream.connections) == 0
+    har = proxy.har()
+    assert [r["refusal"] for r in refusals(har)] == ["browser_framing_ambiguous", "request_refused"]
+    assert refusals(har)[1]["shape"] == "call_failed"
+
+
+# K2t: ambiguous framing from the target is refused and recorded, and the browse goes on.
+
+
+def test_k2t_a_target_reply_with_a_length_and_chunking_is_refused_and_the_other_exchanges_stay(relay_mod, tmp_path):
+    ambiguous_head = (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n"
+                      b"Connection: close\r\n\r\n")
+    upstream = Upstream([reply(b"first"), ambiguous_head + b"5\r\nSMUGG\r\n0\r\n\r\n", reply(b"third")])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        answers = [talk(proxy.port, get(proxy, upstream, p)) for p in ("/one", "/two", "/three")]
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert [status(a) for a in answers] == [200, 502, 200]
+    assert b"SMUGG" not in answers[1]
+    one, two, three = har["log"]["entries"]
+    assert one["response"]["content"]["_sha256"] == sha(b"first") and one["_refused"] is None
+    assert three["response"]["content"]["_sha256"] == sha(b"third") and three["_refused"] is None
+    assert two["_refused"] == "target_framing_ambiguous" and two["response"]["status"] == 0
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("target_framing_ambiguous", "knight",
+                                                                      "length_and_chunked")
+    assert (refusal["_raw_header_sha256"], refusal["_raw_header_size"]) == (sha(ambiguous_head), len(ambiguous_head))
+    assert refusal["entry"] == 1
+    assert har["log"]["_proxy"]["failed"] is None
+
+
+def test_k2t_a_reply_refused_after_its_head_reached_the_browser_keeps_the_status_the_browser_was_sent(relay_mod,
+                                                                                                     tmp_path):
+    # The head and two sound chunks reach the browser before the third chunk's
+    # extension is refused, so the browser saw 200 and read body bytes; the entry keeps 200 with its refusal word.
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n"
+            b"Connection: close\r\n\r\n")
+    staged = Staged(head + b"5\r\nfirst\r\n6\r\nsecond\r\n", b"5;x=1\r\nthird\r\n0\r\n\r\n")
+    upstream = Upstream([staged])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(get(proxy, upstream, "/cut"))
+            seen = bytearray(read_head(s))
+            while b"second\r\n" not in seen:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                seen += chunk
+            staged.go.set()
+            seen += read_all(s)
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert status(bytes(seen)) == 200 and b"second" in seen
+    assert b"third" not in seen
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("target_framing_ambiguous", "knight",
+                                                                      "chunk_extension")
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (200, "target_framing_ambiguous")
+    assert entry["response"]["content"]["_sha256"] == sha(b"firstsecond")
+
+
+def test_a_request_forwarded_before_the_browser_went_leaves_its_entry(proxy, upstream):
+    # The browser closes after the relay sent the request head and part of the
+    # body upstream; the capture keeps the request with the word browser_gone.
+    host = f"{NAME}:{upstream.port}".encode()
+    head = (b"POST " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host
+            + b"\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\n")
+    with connect(proxy.port) as s:
+        s.sendall(head + b"abc")
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline and not any(bytes(c).endswith(b"\r\n\r\nabc") for c in upstream.connections):
+            time.sleep(0.01)
+    assert any(bytes(c).endswith(b"\r\n\r\nabc") for c in upstream.connections)
+    har = proxy.har()
+    entry, = har["log"]["entries"]
+    assert (entry["request"]["method"], entry["_refused"], entry["response"]["status"]) == ("POST", "browser_gone", 0)
+    assert entry["request"]["_headers_sha256"] is not None
+    assert (entry["request"]["postData"]["_sha256"], entry["request"]["postData"]["_size"]) == (sha(b"abc"), 3)
+    assert refusals(har) == []
+    assert har["log"]["_proxy"]["counts"]["requests_forwarded"] == 1
+
+
+# K3, condition C3: one upgrade only, and nothing opens upstream before one whole valid request head.
+
+STUN = bytes.fromhex("000300082112a442") + b"\x01" * 12 + bytes.fromhex("0019000411000000")
+TLS_HELLO = bytes.fromhex("1603010200010001fc0303") + b"\x00" * 32
+
+
+def upgrade_cases(port: int) -> list[tuple[str, bytes]]:
+    host = f"{NAME}:{port}".encode()
+    url = b"http://" + host + b"/"
+    return [
+        ("h2c", b"GET " + url + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+                b"Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"),
+        ("made_up", b"GET " + url + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                    b"Upgrade: knight-test/1\r\n\r\n"),
+        ("websocket_and_another", b"GET " + url + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                                  b"Upgrade: websocket, h2c\r\n\r\n"),
+        ("websocket_twice", b"GET " + url + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                            b"Upgrade: websocket\r\nUpgrade: websocket\r\n\r\n"),
+        ("websocket_on_post", b"POST " + url + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                              b"Upgrade: websocket\r\nContent-Length: 0\r\n\r\n"),
+    ]
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["outside", "tunnel"])
+@pytest.mark.parametrize("case", range(5))
+def test_any_upgrade_but_websocket_is_refused_and_the_target_sees_nothing(proxy, upstream, case, inside):
+    name, data = upgrade_cases(upstream.port)[case]
+    if inside:
+        with tunnel(proxy, upstream) as s:
+            s.sendall(data)
+            answer = read_all(s)
+    else:
+        answer = talk(proxy.port, data)
+    assert status(answer) == 403, name
+    assert len(upstream.connections) == 0, name
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["tunnel"]) == ("upgrade_refused", "knight", inside), name
+    assert har["log"]["_proxy"]["failed"] is None
+
+
+def test_a_connect_inside_a_tunnel_is_refused_and_the_target_sees_nothing(proxy, upstream):
+    authority = f"{NAME}:{upstream.port}".encode()
+    with tunnel(proxy, upstream) as s:
+        s.sendall(b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\n\r\n")
+        answer = read_all(s)
+    assert status(answer) == 403
+    assert len(upstream.connections) == 0
+    refusal, = refusals(proxy.har())
+    assert (refusal["refusal"], refusal["who"], refusal["tunnel"]) == ("connect_in_tunnel", "knight", True)
+
+
+@pytest.mark.parametrize("first", [STUN, TLS_HELLO, b"get / HTTP/1.1\r\n\r\n", b" GET / HTTP/1.1\r\n\r\n"],
+                         ids=["stun", "tls", "lower_case", "space"])
+def test_a_first_byte_that_is_not_http_is_refused_outside_a_tunnel(proxy, upstream, first):
+    answer = talk(proxy.port, first)
+    assert answer == b"" or status(answer) == 400
+    assert len(upstream.connections) == 0
+    refusal, = refusals(proxy.har())
+    assert (refusal["refusal"], refusal["who"], refusal["tunnel"]) == ("not_http", "knight", False)
+
+
+@pytest.mark.parametrize("first", [STUN, TLS_HELLO], ids=["stun", "tls"])
+def test_a_stream_in_a_tunnel_that_is_not_http_is_refused_before_any_upstream_byte(proxy, upstream, first):
+    with tunnel(proxy, upstream) as s:
+        s.sendall(first)
+        answer = read_all(s)
+    assert answer == b"" or status(answer) == 400
+    assert len(upstream.connections) == 0 and upstream.bytes_read == 0
+    har = proxy.har()
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["tunnel"]) == ("tunnel_refused", "knight", True)
+    assert har["log"]["_proxy"]["counts"]["tunnels_refused"] == 1
+
+
+def test_a_request_line_h11_cannot_read_is_refused_as_not_http(proxy, upstream):
+    answer = talk(proxy.port, b"GET  http://x/ HTTP/1.1\r\n\r\n")
+    assert status(answer) == 400
+    assert len(upstream.connections) == 0
+    refusal, = refusals(proxy.har())
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("not_http", "h11", "request_line_malformed")
+
+
+def test_nothing_opens_upstream_before_one_whole_request_head(proxy, upstream):
+    data = get(proxy, upstream, "/slow")
+    with connect(proxy.port) as s:
+        s.sendall(data[:-2])
+        time.sleep(0.5)
+        assert len(upstream.connections) == 0
+        s.sendall(data[-2:])
+        assert status(read_all(s)) == 200
+    assert len(upstream.connections) == 1
+
+
+@pytest.mark.parametrize("inside", [False, True], ids=["outside", "tunnel"])
+def test_a_websocket_upgrade_on_the_origin_is_honoured_and_relayed_unchanged(relay_mod, tmp_path, inside):
+    upstream = Upstream([WEBSOCKET])
+    proxy = start(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    target = b"/ws" if inside else proxy.url(upstream, "/ws")
+    handshake = (b"GET " + target + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                 b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                 b"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n")
+    frames = bytes.fromhex("818537fa213d7f9f4d5158") + b"\x00\xff\x10"
+    try:
+        s = tunnel(proxy, upstream) if inside else connect(proxy.port)
+        with s:
+            s.sendall(handshake)
+            head = read_head(s)
+            assert status(head) == 101
+            s.sendall(frames)
+            got = bytearray()
+            while len(got) < len(frames):
+                chunk = s.recv(65536)
+                assert chunk
+                got += chunk
+        assert bytes(got) == frames
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    sent_head, _ = upstream.requests[0]
+    assert b"\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n" in sent_head
+    entry, = har["log"]["entries"]
+    assert entry["response"]["status"] == 101 and entry["_webSocketMessages"] == []
+    assert entry["_stream"]["sent"] == {"_sha256": sha(frames), "_size": len(frames)}
+    assert entry["_stream"]["received"] == {"_sha256": sha(frames), "_size": len(frames)}
+    assert har["log"]["_proxy"]["counts"]["socket_channels"] == 1
+    assert refusals(har) == []
+
+
+# The hash-only capture: every body by the hash and length of the bytes the proxy wrote, and no text of any body.
+
+
+def test_the_capture_is_a_hash_only_har_written_to_its_path_and_never_to_standard_output(relay_mod, tmp_path, capsys):
+    request_marker = b"REQUESTBODYMARKER-" * 40
+    chunk_marker = b"CHUNKBODYMARKER"
+    response_marker = b"RESPONSEBODYMARKER" * 10
+    upstream = Upstream([reply(response_marker), reply(b"")])
+    proxy = start(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    try:
+        first = (b"POST " + proxy.url(upstream, "/a") + b" HTTP/1.1\r\nHost: " + host
+                 + b"\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n" % len(request_marker)
+                 + request_marker)
+        second = (b"PUT " + proxy.url(upstream, "/b") + b" HTTP/1.1\r\nHost: " + host
+                  + b"\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nCHUN\r\nb\r\nKBODYMARKER\r\n0\r\n\r\n")
+        assert status(talk(proxy.port, first)) == 200
+        assert status(talk(proxy.port, second)) == 200
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    text = proxy.capture.read_text()
+    for marker in (b"REQUESTBODYMARKER", chunk_marker, b"RESPONSEBODYMARKER"):
+        assert marker.decode() not in text
+    assert stat.S_IMODE(os.stat(proxy.capture).st_mode) == 0o600
+    assert capsys.readouterr().out == ""
+    log = har["log"]
+    assert log["version"] == "1.2" and log["creator"]["name"] == "knight-proxy"
+    a, b = log["entries"]
+    (head_a, body_a), (head_b, body_b) = upstream.requests
+    assert body_a == request_marker and body_b == chunk_marker
+    assert a["request"]["postData"] == {"mimeType": "application/octet-stream", "_sha256": sha(body_a),
+                                        "_size": len(body_a)}
+    assert b["request"]["postData"]["_sha256"] == sha(chunk_marker) and b["request"]["postData"]["_size"] == 15
+    header_lines_a = head_a[head_a.index(b"\r\n") + 2:]
+    assert a["request"]["_headers_sha256"] == sha(header_lines_a)
+    assert a["request"]["headers"] == [] and a["response"]["headers"] == []
+    assert a["response"]["content"]["_sha256"] == sha(response_marker)
+    assert a["response"]["content"]["_size"] == len(response_marker)
+    assert "text" not in a["response"]["content"] and "text" not in a["request"]["postData"]
+    for entry in (a, b):
+        for key in ("startedDateTime", "time", "request", "response", "cache", "timings"):
+            assert key in entry
+    counts = log["_proxy"]["counts"]
+    assert counts["requests_forwarded"] == 2 and counts["upstream_connections"] == 2
+    assert counts["bytes_to_target"] == upstream.bytes_read
+
+
+# K5, condition C5, unit part: 127.0.0.1 alone, and no abstract socket.
+
+
+def test_there_is_no_argument_for_the_listening_address(relay_mod):
+    assert relay_mod.LISTEN_HOST == "127.0.0.1"
+    with pytest.raises(SystemExit):
+        relay_mod.parse_args(["--address", "192.0.2.10", "--port", "80", "--name", NAME, "--scheme", "http",
+                              "--capture", "/tmp/x.har", "--listen-host", "0.0.0.0"])
+
+
+def socket_inodes(pid: int) -> set[str]:
+    inodes = set()
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:["):
+            inodes.add(target[8:-1])
+    return inodes
+
+
+def table(pid: int, name: str) -> list[list[str]]:
+    path = Path(f"/proc/{pid}/net/{name}")
+    if not path.exists():
+        return []
+    return [line.split() for line in path.read_text().splitlines()[1:]]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the process's sockets from /proc")
+def test_the_program_listens_on_loopback_alone_and_holds_no_abstract_socket(upstream, tmp_path):
+    capture = tmp_path / "capture.har"
+    # The child finds h11 where this test process found it.
+    h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
+    env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
+        [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
+    proc = subprocess.Popen(
+        [sys.executable, str(RELAY), "--address", LOOPBACK, "--port", str(upstream.port), "--name", NAME,
+         "--scheme", "http", "--capture", str(capture), "--listen-port", "0"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=tmp_path)
+    try:
+        deadline = time.monotonic() + 15
+        listening = []
+        while time.monotonic() < deadline and not listening:
+            assert proc.poll() is None, proc.stderr.read()
+            inodes = socket_inodes(proc.pid)
+            listening = [row for row in table(proc.pid, "tcp") if row[9] in inodes and row[3] == "0A"]
+            time.sleep(0.05)
+        inodes = socket_inodes(proc.pid)
+        row, = listening
+        address, port = row[1].split(":")
+        assert address == "0100007F"  # 127.0.0.1, little-endian
+        for other in ("tcp6", "udp", "udp6", "raw", "raw6"):
+            assert not [r for r in table(proc.pid, other) if len(r) > 9 and r[9] in inodes], other
+        unix = [r for r in table(proc.pid, "unix") if len(r) > 6 and r[6] in inodes]
+        assert unix == [], "the proxy holds a unix socket"
+        answer = talk(int(port, 16), b"GET http://" + f"{NAME}:{upstream.port}".encode() + b"/k5 HTTP/1.1\r\nHost: "
+                      + f"{NAME}:{upstream.port}".encode() + b"\r\n\r\n")
+        assert status(answer) == 200
+    finally:
+        proc.terminate()
+        out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, err
+    assert out == b""
+    har = json.loads(capture.read_text())
+    assert har["log"]["entries"][0]["request"]["url"].endswith("/k5")

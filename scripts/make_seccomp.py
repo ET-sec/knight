@@ -5,12 +5,22 @@ writes `seccomp/<name>.json`: the vendored `seccomp/docker-default.json` with
 those names taken out of every rule whose action is SCMP_ACT_ALLOW, and a
 rule left with no name dropped. Every other rule, and every key beside the
 rules, is the default's own, in the default's order. The default's action
-for a name no rule allows is an error, so a removed name is refused. Run:
+for a name no rule allows is an error, so a removed name is refused.
+
+Each `seccomp/<name>.add` lists, the same way, names from ADD_RULES: the
+system calls Chromium's own sandbox makes to build its namespaces, which the
+default allows only to a container that holds CAP_SYS_ADMIN or
+CAP_SYS_CHROOT. `seccomp/<name>.json` is then the default, every rule and
+key kept as it is, with the rules ADD_RULES holds for those names appended
+after the default's, each held to the arguments Chromium passes where a
+filter can read them. No added rule names a capability, so each applies with
+every capability dropped. A name has an add list or a removal list, never
+both. Run:
 
     python scripts/make_seccomp.py
 
-scripts/check_repo.py check_seccomp calls `cut` the same way and fails while
-a committed profile differs from what it returns.
+scripts/check_repo.py check_seccomp calls `cut` and `extend` the same way and
+fails while a committed profile differs from what they return.
 """
 from __future__ import annotations
 
@@ -23,6 +33,41 @@ ROOT = Path(__file__).resolve().parent.parent
 FOLDER = "seccomp"
 DEFAULT = "docker-default.json"
 ALLOW = "SCMP_ACT_ALLOW"
+# Namespace flags of clone(2) and unshare(2), from <linux/sched.h>.
+CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET = 0x10000000, 0x20000000, 0x40000000
+# The flags the default's own clone rule masks: every namespace flag (CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS,
+# CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET). A rule matches when the masked flags equal its value, so
+# any namespace beyond the ones it names is refused.
+NAMESPACES = 0x7E020000
+S390 = ["s390", "s390x"]
+# Chromium's source at commit 8644f2d9196582149391741005eb4c2653c3c803; seccomp/README.md names each line.
+CHROMIUM = "Chromium's sandbox (seccomp/README.md)"
+
+
+def _clone(flags: int, why: str) -> list[dict[str, Any]]:
+    """Allow clone(2) when its namespace flags are exactly `flags`. Its flags are the first argument, except on s390,
+    where they are the second, as the default's own clone rules say."""
+    rules = []
+    for index, arches in ((0, {"excludes": {"arches": S390}}), (1, {"includes": {"arches": S390}})):
+        rules.append({"names": ["clone"], "action": ALLOW,
+                      "args": [{"index": index, "value": NAMESPACES, "valueTwo": flags, "op": "SCMP_CMP_MASKED_EQ"}],
+                      "comment": f"{CHROMIUM}: {why}", **arches})
+    return rules
+
+
+# The only names an add list may hold, with the rules each adds. Docker's default allows clone with no namespace
+# flag and unshare and chroot not at all, without CAP_SYS_ADMIN or CAP_SYS_CHROOT; Chromium's sandbox needs:
+ADD_RULES: dict[str, list[dict[str, Any]]] = {
+    "clone": (_clone(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET, "the sandboxed zygote starts in new user, PID and network namespaces")
+              + _clone(CLONE_NEWUSER, "the check that a new user namespace can be made")
+              + _clone(CLONE_NEWPID, "the zygote forks each renderer into a new PID namespace")),
+    "unshare": [{"names": ["unshare"], "action": ALLOW, "args": [{"index": 0, "value": CLONE_NEWUSER, "op": "SCMP_CMP_EQ"}],
+                 "comment": f"{CHROMIUM}: a process moves into a new user namespace and nothing else"}],
+    # chroot's one argument is a path, which a filter cannot read; the kernel still asks for CAP_SYS_CHROOT in the
+    # caller's own user namespace, which only a process in a new one holds.
+    "chroot": [{"names": ["chroot"], "action": ALLOW,
+                "comment": f"{CHROMIUM}: a sandboxed process drops its view of the file system"}],
+}
 
 
 def names(text: str) -> list[str]:
@@ -52,12 +97,33 @@ def cut(default: bytes, removed: list[str]) -> bytes:
     return (json.dumps(doc, indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def extend(default: bytes, added: list[str]) -> bytes:
+    """The profile `default` with the rules ADD_RULES holds for each name in `added` appended after its own, in the
+    order of `added`, as the bytes this script writes. Raises KeyError for a name ADD_RULES does not hold."""
+    doc = json.loads(default)
+    doc["syscalls"] = doc["syscalls"] + [rule for name in added for rule in ADD_RULES[name]]
+    return (json.dumps(doc, indent="\t", ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def main() -> int:
     folder = ROOT / FOLDER
     default = (folder / DEFAULT).read_bytes()
+    both = sorted({p.stem for p in folder.glob("*.remove")} & {p.stem for p in folder.glob("*.add")})
+    if both:
+        print(f"refused: {', '.join(both)} has both an add list and a removal list", file=sys.stderr)
+        return 1
     for remove in sorted(folder.glob("*.remove")):
         out = remove.with_suffix(".json")
         out.write_bytes(cut(default, names(remove.read_text(encoding="utf-8"))))
+        print(f"wrote {out.relative_to(ROOT).as_posix()}")
+    for add in sorted(folder.glob("*.add")):
+        listed = names(add.read_text(encoding="utf-8"))
+        unknown = [n for n in listed if n not in ADD_RULES]
+        if unknown:
+            print(f"refused: {add.name} names {', '.join(unknown)}, not one of {', '.join(ADD_RULES)}", file=sys.stderr)
+            return 1
+        out = add.with_suffix(".json")
+        out.write_bytes(extend(default, listed))
         print(f"wrote {out.relative_to(ROOT).as_posix()}")
     return 0
 

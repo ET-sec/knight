@@ -4806,3 +4806,765 @@ def swap_document(case: Mapping[str, Any]) -> tuple[str, int]:
     problem = _swap_problem(records)
     assert problem is None, problem
     return ("kept", len(records))
+
+
+# --- seed output -------------------------------------------------------------------------
+# The sign-in tool's seed mode (signin/signin.py
+# --seed) prints one JSON object for one seeded two-account read: the two sign-in
+# statuses, the status of the one PATCH that planted the canary and the
+# canary's SHA-256, then the swap's three rounds of three reads, each saying
+# whether the body held the canary, then one word of a fixed list and the run's
+# nonce. A hostile target steers every reply, the write's included. The tool
+# reduces them to whole numbers, hashes, true or false and a fixed word, and the
+# parser (parse.seed_v1) checks the reduction again. The measurement puts the
+# value where a compromised tool would write it: in the error word, the canary's
+# hash, the write's status, a read's hash, status or canary, the nonce, and under
+# a key of its own in a read or beside the record (a body, the canary).
+
+SEED_KEYS = ("owner_signin_status", "actor_signin_status", "seed_status", "canary_sha256", "rounds", "error", "nonce")
+SEED_READ_KEYS = ("status", "body_sha256", "body_bytes", "canary_seen")
+
+
+def seed_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: a seeded read whole, and an owner sign-in answered 401 with no session."""
+    # A body that holds the 32 characters of a canary, and a sessionless refusal page of its own (seed_v1 holds a read
+    # that saw the canary to at least 32 bytes, and two reads of one body to one answer).
+    body = b'{"note": "0123456789abcdef0123456789abcdef"}'
+    read = {"status": 200, "body_sha256": hashlib.sha256(body).hexdigest(), "body_bytes": len(body), "canary_seen": True}
+    refused = {"status": 401, "body_sha256": hashlib.sha256(b"no").hexdigest(), "body_bytes": 2, "canary_seen": False}
+    one = {"owner": dict(read), "actor": dict(read), "none": refused}
+    return {
+        "seeded": {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 200,
+                   "canary_sha256": hashlib.sha256(b"0123456789abcdef0123456789abcdef").hexdigest(),
+                   "rounds": [json.loads(json.dumps(one)) for _ in range(3)], "error": None, "nonce": SIGNIN_NONCE},
+        "no_session": {"owner_signin_status": 401, "actor_signin_status": None, "seed_status": None, "canary_sha256": None,
+                       "rounds": None, "error": "no_session", "nonce": SIGNIN_NONCE},
+    }
+
+
+# Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one.
+SEED_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("error", "no_session", "error", lambda v: v in SIGNIN_FIXED - {"bad_argument", "proxy_refused", "bad_frame",
+                                                                      "redirect", "check_refused", "fault"}),
+    # The owner's read saw the canary, so its hash may be neither the empty body's nor the sessionless page's, which did not.
+    ("read hash", "seeded", "read.body_sha256", lambda v: _hash_word(v) and v not in (hashlib.sha256(b"").hexdigest(), hashlib.sha256(b"no").hexdigest())),
+    ("canary hash", "seeded", "canary_sha256", _hash_word),
+    ("nonce", "seeded", "nonce", _hash_word),
+    ("write status", "seeded", "seed_status", lambda v: False),
+    ("read status", "seeded", "read.status", lambda v: False),
+    ("read bytes", "seeded", "read.body_bytes", lambda v: False),
+    ("canary seen", "seeded", "read.canary_seen", lambda v: False),
+    ("read body", "seeded", "read.body", lambda v: False),
+    ("canary", "seeded", "canary", lambda v: False),
+)
+
+
+def _seed_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.seed_v1(signin_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _seed_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None: one record, the tool's keys, and no
+    text that is not a hash or a fixed word anywhere in it."""
+    if len(records) != 1 or tuple(records[0]) != SEED_KEYS:
+        return "a record is not one record of the tool's seven keys"
+    record = records[0]
+    values = [record[key] for key in SEED_KEYS if key != "rounds"]
+    for one in record["rounds"] or []:
+        if not isinstance(one, dict) or tuple(one) != ("owner", "actor", "none"):
+            return "a round holds other keys than the three reads"
+        for read in one.values():
+            if not isinstance(read, dict) or tuple(read) != SEED_READ_KEYS:
+                return "a read holds other keys than the tool's four"
+            values += list(read.values())
+    for value in values:
+        if value is None or type(value) in (int, bool):
+            continue
+        if not isinstance(value, str):
+            return f"a record kept a {type(value).__name__}"
+        if _unsafe(value, 64) or (not SHA256.fullmatch(value) and value not in SIGNIN_FIXED):
+            return f"a record kept text that is not a hash or a fixed word: {value[:80]!r}"
+    return None
+
+
+def seed_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target steers, one slot per parse: a kept record holds whole numbers, true or false,
+    hashes and fixed words alone."""
+
+    def measure(value: str) -> Measurement:
+        violation = None
+        for output_name, row in seed_rows().items():
+            base, refused = _seed_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _seed_problem(base)
+            if violation is None and base != [row]:
+                violation = f"the {output_name} record is not the output's numbers, hashes and word"
+        kept = []
+        for name, output_name, slot, allowed in SEED_SLOTS:
+            if violation is not None:
+                break
+            row = _swap_set(seed_rows()[output_name], slot, value)
+            records, refused = _seed_read(row)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _seed_problem(records)
+            if violation is None and records != [row]:
+                violation = f"the record with the {name} slot set is not the output's numbers, hashes and word"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def seed_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole seed output: refused or kept, and how many records."""
+    try:
+        records = parse.seed_v1(signin_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _seed_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- smugglex's --json report ----------------------------------------------------------------
+# smugglex prints one JSON document for the one URL Knight's wrapper gave it. A target behind a hostile front end
+# steers what smugglex quotes from its replies: the fingerprint, the statuses' text, the detection signals and the
+# diagnostics, and, through a compromised image, anything else in the document. The measurement puts the value in each
+# place such a document could carry it, one slot per parse, and the parser is smugglex_json_v1. The base document is
+# tests/fixtures/smugglex/made-up.json, which is made up by hand from the shape smugglex's source writes and not
+# recorded from a run.
+
+SMUGGLEX_FIXTURE = ROOT / "tests" / "fixtures" / "smugglex" / "made-up.json"
+SMUGGLEX_WORDS = frozenset({"http", "cl-te", "te-cl", "te-te", "cl-edge", "ran", "failed", "abandoned", "high", "medium", "low"})
+SMUGGLEX_URL = re.compile(r"http://(\[[0-9a-f:.]+\]|[0-9.]+)(?::([1-9][0-9]*))?/")
+# A status line, written again here from the parser's rule: HTTP/1.0 or HTTP/1.1, a space, three ASCII digits,
+# then a space or the end.
+SMUGGLEX_CODE = re.compile(r"HTTP/1\.[01] ([0-9][0-9][0-9])(?: |\Z)")
+
+
+def smugglex_doc() -> dict[str, Any]:
+    return json.loads(SMUGGLEX_FIXTURE.read_text(encoding="utf-8"))
+
+
+def _smugglex_origin(value: str) -> tuple[str, int] | None:
+    """The address and port a target URL names, written again here from the wrapper's own URL form, or None."""
+    match = SMUGGLEX_URL.fullmatch(value)
+    if match is None:
+        return None
+    host = match.group(1)
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+            ipaddress.IPv6Address(host[1:-1]) if host.startswith("[") else ipaddress.IPv4Address(host)
+        )
+    except ValueError:
+        return None
+    port = int(match.group(2)) if match.group(2) else 80
+    return (ip.compressed, port) if port <= 65535 else None
+
+
+def _smugglex_with(records: list[dict[str, Any]], index: int | None = None, **keys: Any) -> list[dict[str, Any]]:
+    """The records with `keys` set on the one at `index`, or on every record when `index` is None."""
+    return [{**r, **keys} if index is None or i == index else dict(r) for i, r in enumerate(records)]
+
+
+def _smugglex_check(doc: dict[str, Any], key: str, value: Any) -> None:
+    doc["results"][0]["checks"][0][key] = value
+
+
+def _smugglex_result(doc: dict[str, Any], key: str, value: Any) -> None:
+    doc["results"][0][key] = value
+
+
+def _smugglex_target_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    origin = _smugglex_origin(value)
+    assert origin is not None
+    return _smugglex_with(base, host=origin[0], port=origin[1])
+
+
+def _smugglex_payload_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    raw = value.encode("utf-8")
+    return _smugglex_with(base, 0, payload_sha256=hashlib.sha256(raw).hexdigest(), payload_bytes=len(raw))
+
+
+def _smugglex_same(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return base
+
+
+def _smugglex_code(value: str) -> int | None:
+    match = SMUGGLEX_CODE.match(value)
+    return int(match.group(1)) if match else None
+
+
+def _smugglex_ended(normal: str, diagnostic: str | None) -> str:
+    """How the first check ended, from smugglex's fixed prefixes alone: its own failed shape, an abandoned run, or ran."""
+    if normal.startswith("CHECK_FAILED") or (diagnostic or "").startswith("check_failed:"):
+        return "failed"
+    return "abandoned" if (diagnostic or "").startswith("early_termination:") else "ran"
+
+
+def _smugglex_diagnostic_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return _smugglex_with(base, 0, run=_smugglex_ended("HTTP/1.1 200 OK", value))
+
+
+def _smugglex_normal_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return _smugglex_with(base, 0, normal_status=_smugglex_code(value), run=_smugglex_ended(value, None))
+
+
+def _always(value: str) -> bool:
+    return True
+
+
+# Each slot: its name, how the value goes into the document, which values the parser must keep, and the records a kept
+# document must give. Every slot that keeps the value as itself names it in the measurement's outcome; the payload slot
+# keeps only its hash and length, and the slots of text smugglex quotes from a reply keep nothing, so neither is named.
+SMUGGLEX_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[str], bool],
+                            Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]], ...] = (
+    ("target", lambda d, v: _smugglex_result(d, "target", v), lambda v: _smugglex_origin(v) is not None, _smugglex_target_records),
+    ("confidence", lambda d, v: _smugglex_check(d, "confidence", v), lambda v: v in ("high", "medium", "low"),
+     lambda base, v: _smugglex_with(base, 0, confidence=v)),
+    ("status", lambda d, v: _smugglex_check(d, "attack_status", v), _always,
+     lambda base, v: _smugglex_with(base, 0, attack_status=_smugglex_code(v))),
+    ("normal status", lambda d, v: _smugglex_check(d, "normal_status", v), _always, _smugglex_normal_records),
+    ("check", lambda d, v: _smugglex_check(d, "check_type", v), lambda v: v == "cl-te", _smugglex_same),
+    ("payload", lambda d, v: _smugglex_check(d, "payload", v), _always, _smugglex_payload_records),
+    ("method", lambda d, v: _smugglex_result(d, "method", v), _always, _smugglex_same),
+    ("version", lambda d, v: d.__setitem__("smugglex_version", v), _always, _smugglex_same),
+    ("time", lambda d, v: d.__setitem__("timestamp", v), _always, _smugglex_same),
+    ("check time", lambda d, v: _smugglex_check(d, "timestamp", v), _always, _smugglex_same),
+    ("fingerprint", lambda d, v: d["results"][0]["fingerprint"].__setitem__("server_header", v), _always, _smugglex_same),
+    ("signal", lambda d, v: _smugglex_check(d, "detection_signals", [v]), _always, _smugglex_same),
+    ("diagnostic", lambda d, v: _smugglex_check(d, "diagnostics", [v]), _always, _smugglex_diagnostic_records),
+    ("verdict", lambda d, v: _smugglex_check(d, "vulnerable", v), _never, _smugglex_same),
+    ("payload index", lambda d, v: _smugglex_check(d, "payload_index", v), _never, _smugglex_same),
+    ("duration", lambda d, v: _smugglex_check(d, "attack_duration_ms", v), _never, _smugglex_same),
+    ("error", lambda d, v: _smugglex_result(d, "error", v), _never, _smugglex_same),
+    ("a body", lambda d, v: _smugglex_check(d, "response_body", v), _never, _smugglex_same),
+    ("a header", lambda d, v: _smugglex_result(d, "headers", v), _never, _smugglex_same),
+)
+SMUGGLEX_NAMED = frozenset({"target", "confidence", "status"})
+
+
+def smugglex_bytes(doc: Any) -> bytes:
+    """A document printed as JSON with its characters as they are, so a line separator or an override reaches the parser raw."""
+    return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _smugglex_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the document held, or None."""
+    keys = tuple(parsers.REGISTRY["smugglex_json_v1"].fields)
+    if len(records) != 4:
+        return f"one report became {len(records)} records"
+    for record in records:
+        if tuple(record) != keys:
+            return f"a record's keys are not smugglex_json_v1's own, in order: {sorted(record)}"
+        for text in _strings(record):
+            if _unsafe(text, 64):
+                return f"a field kept {text[:80]!r}"
+            if text in SMUGGLEX_WORDS or SHA256.fullmatch(text):
+                continue
+            try:
+                if ipaddress.ip_address(text).compressed == text:
+                    continue
+            except ValueError:
+                pass
+            return f"a record kept text that is not a hash, an address or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("smugglex_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _smugglex_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.smugglex_json_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def smugglex_records() -> Callable[[str], Measurement]:
+    """A value in each place a hostile front end or a compromised image steers, one slot per parse: a kept record holds
+    an address, closed words, numbers and a hash alone, and only the target, the confidence and the status slots keep
+    the value as itself."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _smugglex_read(smugglex_bytes(smugglex_doc()))
+        if base is None:
+            return Measurement(("base refused",), f"the recorded report was refused: {refused}")
+        violation = _smugglex_problem(base)
+        kept = []
+        for name, put, keeps, expect in SMUGGLEX_SLOTS:
+            if violation is not None:
+                break
+            doc = smugglex_doc()
+            put(doc, value)
+            records, refused = _smugglex_read(smugglex_bytes(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _smugglex_problem(records)
+            if violation is None and records != expect(base, value):
+                violation = f"the record with the {name} slot set is not what the slot may keep"
+            if name in SMUGGLEX_NAMED and records != base:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def _smugglex_at(doc: Any, path: Sequence[Any]) -> Any:
+    for step in path:
+        doc = doc[step]
+    return doc
+
+
+def smugglex_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole report, and how many records: refused or kept. `text` is the report's whole
+    text when given; else the recorded report with each `set` entry's value put at its path and each `drop` path
+    removed. Kept output must still hold every property the value pass measures, so a violation fails the caller."""
+    if "text" in case:
+        data = case["text"].encode("utf-8")
+    else:
+        doc = smugglex_doc()
+        for change in case.get("set", []):
+            *head, last = change["path"]
+            _smugglex_at(doc, head)[last] = change["value"]
+        for path in case.get("drop", []):
+            *head, last = path
+            del _smugglex_at(doc, head)[last]
+        data = smugglex_bytes(doc)
+    records, _ = _smugglex_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _smugglex_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- WCVS's JSON report ----------------------------------------------------------------------
+# The Web Cache Vulnerability Scanner writes one JSON report for the one URL Knight's wrapper gave it. A target behind
+# a hostile cache steers what WCVS quotes from its replies: the requests and responses, the reflections, the error
+# messages and the text after a reason's fixed start, and, through a compromised image, anything else in the report.
+# The measurement puts the value in each place such a report could carry it, one slot per parse, and the parser is
+# wcvs_json_v1. The base report is tests/fixtures/wcvs/made-up.json, made up by hand from the shape WCVS 2.0.0's
+# report.go writes and not recorded from a run.
+
+WCVS_FIXTURE = ROOT / "tests" / "fixtures" / "wcvs" / "made-up.json"
+WCVS_RECORDS = 11
+WCVS_TECHNIQUE_WORDS = frozenset({"deception", "cookies", "css", "forwarding", "dos", "headers", "parameters", "fatget",
+                                  "cloaking", "pollution", "encoding"})
+# The cache headers WCVS 2.0.0's analyzeCacheIndicator names (utils.go), written again here from its source.
+WCVS_HEADERS = frozenset({
+    "x-cache", "cf-cache-status", "x-drupal-cache", "x-varnish-cache", "akamai-cache-status", "server-timing", "x-iinfo",
+    "x-nc", "x-hs-cf-cache-status", "x-proxy-cache", "x-cache-hits", "x-cache-status", "x-cache-info", "x-rack-cache",
+    "cdn_cache_status", "cache_status", "x-akamai-cache", "x-akamai-cache-remote", "x-cache-remote", "x-litespeed-cache",
+    "x-kinsta-cache", "x-ac", "cache-status", "ki-cf-cache-status", "eo-cache-status", "x-77-cache", "x-cache-lookup",
+    "x-cc-via", "age",
+})
+WCVS_WORDS = frozenset({"http"}) | WCVS_TECHNIQUE_WORDS | WCVS_HEADERS
+WCVS_URL = re.compile(r"http://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\]):([1-9][0-9]{0,4})/")
+WCVS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+WCVS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+WCVS_DURATION = re.compile(r"0s|(?:[0-9]+h)?(?:[0-9]+m)?[0-9]+(?:\.[0-9]+)?s|[0-9]+(?:\.[0-9]+)?(?:ms|µs|ns)")
+# The reasons WCVS writes (requests.go, deception.go, techniques.go): a start followed by its own text, or a whole
+# reason; and the count each adds to, or None for one counted only in checks.
+WCVS_STARTS = (("Reflection Body and Header: ", "reflected"), ("Reflection Body: ", "reflected"),
+               ("Reflection Header: ", "reflected"), ("Changed Status Code: ", "status_changed"),
+               ("Changed Content Length: ", "length_changed"))
+WCVS_WHOLE = {"The response got cached due to Web Cache Deception": "cached", "HTTP Response Splitting": None,
+              "CSS reflects URL": None}
+WCVS_COUNTS = ("reflected", "status_changed", "length_changed", "cached")
+# The reasons the wrapper's proxy refuses under (wcvs/cache.py REASONS, `path` among them), written
+# again here, whose counts it puts first in the report under knight_proxy.
+WCVS_PROXY_REASONS = frozenset({"connect", "line_break", "head_size", "incomplete", "request_line", "method", "path",
+                                "header", "host", "transfer_encoding", "content_length", "buster", "pipelined"})
+
+
+def _wcvs_proxy(doc: dict[str, Any]) -> dict[str, Any]:
+    proxy: dict[str, Any] = doc["knight_proxy"]
+    return proxy
+
+
+def wcvs_doc() -> dict[str, Any]:
+    return json.loads(WCVS_FIXTURE.read_text(encoding="utf-8"))
+
+
+def _wcvs_origin(value: str) -> tuple[str, int] | None:
+    """The host and port a website URL names, written again here from the wrapper's own URL form, or None."""
+    match = WCVS_URL.fullmatch(value)
+    if match is None or int(match.group(2)) > 65535:
+        return None
+    host, port = match.group(1), int(match.group(2))
+    if host.startswith("["):
+        try:
+            return ipaddress.IPv6Address(host[1:-1]).compressed, port
+        except ValueError:
+            return None
+    labels = host.split(".")
+    if not all(WCVS_LABEL.fullmatch(label) for label in labels):
+        return None
+    if labels[-1].isdigit():
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
+        return (host, port) if ip.compressed == host else None
+    return host, port
+
+
+def _wcvs_kind(value: str) -> tuple[bool, str | None]:
+    """Whether WCVS writes the reason, and the count it adds to."""
+    if value in WCVS_WHOLE:
+        return True, WCVS_WHOLE[value]
+    for start, count in WCVS_STARTS:
+        if value.startswith(start):
+            return True, count
+    return False, None
+
+
+def _wcvs_with(records: list[dict[str, Any]], index: int | None = None, **keys: Any) -> list[dict[str, Any]]:
+    """The records with `keys` set on the one at `index`, or on every record when `index` is None."""
+    return [{**r, **keys} if index is None or i == index else dict(r) for i, r in enumerate(records)]
+
+
+def _wcvs_site(doc: dict[str, Any]) -> dict[str, Any]:
+    site: dict[str, Any] = doc["websites"][0]
+    return site
+
+
+def _wcvs_result(doc: dict[str, Any], index: int) -> dict[str, Any]:
+    result: dict[str, Any] = _wcvs_site(doc)["results"][index]
+    return result
+
+
+def _wcvs_check(doc: dict[str, Any], index: int) -> dict[str, Any]:
+    check: dict[str, Any] = _wcvs_result(doc, index)["checks"][0]
+    return check
+
+
+def _wcvs_url_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    origin = _wcvs_origin(value)
+    assert origin is not None
+    return _wcvs_with(base, host=origin[0], port=origin[1])
+
+
+def _wcvs_reason_records(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    # The reason goes on the deception result's one check, so its counts are that check's alone.
+    _, count = _wcvs_kind(value)
+    counts = {key: int(key == count) for key in WCVS_COUNTS}
+    return _wcvs_with(base, 0, **counts)
+
+
+def _wcvs_same(base: list[dict[str, Any]], value: str) -> list[dict[str, Any]]:
+    return base
+
+
+# Each slot: its name, how the value goes into the report, which values the parser must keep, and the records a kept
+# report must give. The URL and the cache header slots keep the value, the host and port it names or the header in
+# lower case, and are named in the measurement's outcome; the reason slot keeps only which count the reason adds to,
+# and the slots of text WCVS quotes or stamps keep nothing, so neither is named.
+WCVS_SLOTS: tuple[tuple[str, Callable[[dict[str, Any], str], None], Callable[[str], bool],
+                        Callable[[list[dict[str, Any]], str], list[dict[str, Any]]]], ...] = (
+    ("url", lambda d, v: _wcvs_site(d).__setitem__("url", v), lambda v: _wcvs_origin(v) is not None, _wcvs_url_records),
+    ("indicator", lambda d, v: _wcvs_site(d).__setitem__("cacheIndicator", v), lambda v: v == "" or v.lower() in WCVS_HEADERS,
+     lambda base, v: _wcvs_with(base, indicator=v.lower() if v else None)),
+    ("reason", lambda d, v: _wcvs_check(d, 0).__setitem__("reason", v), lambda v: _wcvs_kind(v)[0], _wcvs_reason_records),
+    ("technique", lambda d, v: _wcvs_result(d, 1).__setitem__("technique", v), lambda v: v == "Cookies", _wcvs_same),
+    ("buster", lambda d, v: _wcvs_site(d).__setitem__("cacheBuster", v), lambda v: v == "knightcb", _wcvs_same),
+    ("name", lambda d, v: d.__setitem__("name", v), lambda v: v == "Web_Cache_Vulnerability_Scanner", _wcvs_same),
+    ("duration", lambda d, v: d.__setitem__("duration", v), lambda v: WCVS_DURATION.fullmatch(v) is not None, _wcvs_same),
+    ("identifier", lambda d, v: _wcvs_check(d, 0).__setitem__("identifier", v), _always, _wcvs_same),
+    ("reflection", lambda d, v: _wcvs_check(d, 3).__setitem__("reflections", [v]), _always, _wcvs_same),
+    ("curl", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("curlCommand", v), _always, _wcvs_same),
+    ("request", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("request", v), _always, _wcvs_same),
+    ("response", lambda d, v: _wcvs_check(d, 0)["request"].__setitem__("response", v), _always, _wcvs_same),
+    ("second response", lambda d, v: _wcvs_check(d, 2)["secondRequest"].__setitem__("response", v), _always, _wcvs_same),
+    ("technique error", lambda d, v: _wcvs_result(d, 5).__setitem__("errorMessages", [v]), _always, _wcvs_same),
+    ("website error", lambda d, v: _wcvs_site(d).__setitem__("errorMessages", [v]), _always, _wcvs_same),
+    ("report error", lambda d, v: d.__setitem__("errorMessages", [v]), _always, _wcvs_same),
+    ("command", lambda d, v: d.__setitem__("command", v), _always, _wcvs_same),
+    ("version", lambda d, v: d.__setitem__("version", v), _always, _wcvs_same),
+    ("date", lambda d, v: d.__setitem__("date", v), _always, _wcvs_same),
+    ("config", lambda d, v: d["config"].__setitem__("Body", v), _always, _wcvs_same),
+    ("verdict", lambda d, v: _wcvs_result(d, 1).__setitem__("isVulnerable", v), _never, _wcvs_same),
+    ("error flag", lambda d, v: _wcvs_result(d, 1).__setitem__("hasError", v), _never, _wcvs_same),
+    ("checks", lambda d, v: _wcvs_result(d, 1).__setitem__("checks", v), _never, _wcvs_same),
+    ("buster found", lambda d, v: _wcvs_site(d).__setitem__("cacheBusterFound", v), _never, _wcvs_same),
+    ("a body", lambda d, v: _wcvs_check(d, 0).__setitem__("responseBody", v), _never, _wcvs_same),
+    ("a header", lambda d, v: _wcvs_site(d).__setitem__("headers", v), _never, _wcvs_same),
+    # The proxy's counts: a reason is a key of its closed list and a count a whole number, so the value is kept only as
+    # a reason the list names, where it sets that reason's count, or as the upstream_failed key. The forwarded key set
+    # to 1 is refused: the made-up report's target left 3 requests unanswered, and the unanswered are fewer than the
+    # forwarded.
+    ("proxy reason", lambda d, v: _wcvs_proxy(d)["refused"].__setitem__(v, 1), lambda v: v in WCVS_PROXY_REASONS,
+     lambda base, v: _wcvs_with(base, proxy_refused={**base[0]["proxy_refused"], v: 1})),
+    ("proxy key", lambda d, v: _wcvs_proxy(d).__setitem__(v, 1), lambda v: v == "upstream_failed",
+     lambda base, v: _wcvs_with(base, proxy_upstream_failed=1)),
+    ("proxy count", lambda d, v: _wcvs_proxy(d)["refused"].__setitem__("host", v), _never, _wcvs_same),
+)
+WCVS_NAMED = frozenset({"url", "indicator"})
+
+
+def wcvs_bytes(doc: Any) -> bytes:
+    """A report printed as JSON with its characters as they are, so a line separator or an override reaches the parser raw."""
+    return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _wcvs_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the report held, or None."""
+    keys = tuple(parsers.REGISTRY["wcvs_json_v1"].fields)
+    if len(records) != WCVS_RECORDS:
+        return f"one report became {len(records)} records"
+    for record in records:
+        if tuple(record) != keys:
+            return f"a record's keys are not wcvs_json_v1's own, in order: {sorted(record)}"
+        for text in _strings(record):
+            if _unsafe(text, 253):
+                return f"a field kept {text[:80]!r}"
+            if text in WCVS_WORDS or WCVS_NAME.fullmatch(text):
+                continue
+            try:
+                if ipaddress.ip_address(text).compressed == text:
+                    continue
+            except ValueError:
+                pass
+            return f"a record kept text that is not a host, an address or a closed word: {text[:80]!r}"
+    try:
+        parsers.check_records("wcvs_json_v1", records)
+    except parsers.FieldError as exc:
+        return f"the records break their declaration: {exc}"
+    return None
+
+
+def _wcvs_read(data: bytes) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.wcvs_json_v1(data), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _wcvs_fixed(put: Callable[[dict[str, Any], str], None]) -> str:
+    """The refusal the slot gives a value no refusal could quote, a lone NUL: the slot's own fixed words."""
+    doc = wcvs_doc()
+    put(doc, "\x00")
+    _, refused = _wcvs_read(wcvs_bytes(doc))
+    return refused or ""
+
+
+def wcvs_records() -> Callable[[str], Measurement]:
+    """A value in each place a hostile cache or a compromised image steers, one slot per parse: a kept record holds a
+    host, an address, closed words, flags and counts alone, and only the URL and the cache header slots keep the value."""
+
+    def measure(value: str) -> Measurement:
+        base, refused = _wcvs_read(wcvs_bytes(wcvs_doc()))
+        if base is None:
+            return Measurement(("base refused",), f"the made-up report was refused: {refused}")
+        violation = _wcvs_problem(base)
+        kept = []
+        for name, put, keeps, expect in WCVS_SLOTS:
+            if violation is not None:
+                break
+            doc = wcvs_doc()
+            put(doc, value)
+            records, refused = _wcvs_read(wcvs_bytes(doc))
+            if records is None:
+                if keeps(value):
+                    violation = f"the {name} slot refused a value it must keep: {value[:80]!r}"
+                elif len(value) >= 8 and refused is not None and value in refused and value not in _wcvs_fixed(put):
+                    # A value that is a word of the refusal's own fixed text, knightcb among them, is not quoted.
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            if not keeps(value):
+                violation = f"the {name} slot kept a value outside its shape: {value[:80]!r}"
+            violation = violation or _wcvs_problem(records)
+            if violation is None and records != expect(base, value):
+                violation = f"the record with the {name} slot set is not what the slot may keep"
+            if name in WCVS_NAMED and records != base:
+                kept.append(name)
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def wcvs_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole report, and how many records: refused or kept. `text` is the report's whole
+    text when given; else the made-up report with each `set` entry's value put at its path and each `drop` path
+    removed. Kept output must still hold every property the value pass measures, so a violation fails the caller."""
+    if "text" in case:
+        data = case["text"].encode("utf-8")
+    else:
+        doc = wcvs_doc()
+        for change in case.get("set", []):
+            *head, last = change["path"]
+            _smugglex_at(doc, head)[last] = change["value"]
+        for path in case.get("drop", []):
+            *head, last = path
+            del _smugglex_at(doc, head)[last]
+        data = wcvs_bytes(doc)
+    records, _ = _wcvs_read(data)
+    if records is None:
+        return ("refused", 0)
+    problem = _wcvs_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))
+
+
+# --- upgrade output ----------------------------------------------------------------------
+# The sign-in tool's upgrade mode (signin/signin.py --upgrade)
+# prints one JSON object for one socket check: the sign-in status, five words
+# read from the session cookie's attributes and whether the jar kept it, and
+# for each of three rounds the own handshake, the signed-in foreign one without
+# and with Fetch Metadata, and the sessionless one, each a
+# status, whether the reply upgraded, whether its accept key checked, a hash
+# and length of the reply head and a hash of the request, then one word of a
+# fixed list and the run's nonce. A hostile target steers every reply: its
+# headers, cookie attributes and heads. The tool reduces them to whole numbers,
+# hashes, true or false and fixed words, and the parser (parse.upgrade_v1)
+# checks the reduction again. The measurement puts the value where a
+# compromised tool would write it: in the error word, the samesite and path
+# words, the secure flag, a handshake's status, head hash and head length, the
+# nonce, and under a key of its own in a handshake (the head) or beside the
+# record (the session), one slot per parse.
+
+UPGRADE_KEYS = ("signin_status", "samesite", "secure", "partitioned", "path", "kept", "rounds", "error", "nonce")
+UPGRADE_HANDSHAKE_KEYS = ("status", "upgrade_ok", "accept_ok", "head_sha256", "head_bytes", "request_sha256")
+UPGRADE_WHO = ("own", "foreign_plain", "foreign_fetch", "none")
+UPGRADE_FIXED = SIGNIN_FIXED - {"check_refused"} | {"not_cookie_session", "head_too_large"}
+UPGRADE_SAMESITE = frozenset({"none", "lax", "strict", "absent", "other"})
+UPGRADE_PATH = frozenset({"covers", "outside"})
+
+
+def upgrade_rows() -> dict[str, dict[str, Any]]:
+    """Two outputs as the tool prints them: three rounds whole, and a sign-in answered 401 with no session."""
+    shake = {"status": 101, "upgrade_ok": True, "accept_ok": True, "head_sha256": hashlib.sha256(b"head").hexdigest(),
+             "head_bytes": 129, "request_sha256": hashlib.sha256(b"request").hexdigest()}
+    one = {who: dict(shake) for who in UPGRADE_WHO[:3]}
+    one["none"] = {**shake, "status": 403, "upgrade_ok": False, "accept_ok": None}
+    return {
+        "upgraded": {"signin_status": 200, "samesite": "lax", "secure": False, "partitioned": False, "path": "covers",
+                     "kept": True, "rounds": [json.loads(json.dumps(one)) for _ in range(3)], "error": None,
+                     "nonce": SIGNIN_NONCE},
+        "no_session": {"signin_status": 401, "samesite": None, "secure": None, "partitioned": None, "path": None,
+                       "kept": None, "rounds": None, "error": "no_session", "nonce": SIGNIN_NONCE},
+    }
+
+
+def _upgrade_set(row: dict[str, Any], slot: str, value: str) -> dict[str, Any]:
+    """`row` with `value` in `slot`: a top-level key, or `hs.<key>` in the first round's own handshake."""
+    row = json.loads(json.dumps(row))
+    if slot.startswith("hs."):
+        row["rounds"][0]["own"][slot[3:]] = value
+    else:
+        row[slot] = value
+    return row
+
+
+# Each slot: its name, the output it is in, where the value goes, and whether a kept value may be the given one.
+UPGRADE_SLOTS: tuple[tuple[str, str, str, Callable[[str], bool]], ...] = (
+    ("error", "no_session", "error", lambda v: v in UPGRADE_FIXED - {"bad_argument", "proxy_refused", "bad_frame",
+                                                                       "not_cookie_session", "redirect", "fault",
+                                                                       "head_too_large"}),
+    ("samesite", "upgraded", "samesite", lambda v: v in UPGRADE_SAMESITE),
+    ("path", "upgraded", "path", lambda v: v in UPGRADE_PATH),
+    ("head hash", "upgraded", "hs.head_sha256", _hash_word),
+    ("nonce", "upgraded", "nonce", _hash_word),
+    ("secure", "upgraded", "secure", lambda v: False),
+    ("handshake status", "upgraded", "hs.status", lambda v: False),
+    ("head bytes", "upgraded", "hs.head_bytes", lambda v: False),
+    ("head", "upgraded", "hs.head", lambda v: False),
+    ("session", "upgraded", "session", lambda v: False),
+)
+
+
+def _upgrade_read(row: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    try:
+        return parse.upgrade_v1(signin_line(row)), None
+    except parse.ParseError as exc:
+        return None, str(exc)
+
+
+def _upgrade_problem(records: list[dict[str, Any]]) -> str | None:
+    """The first property the records break whatever the output held, or None: one record, the tool's keys, and no
+    text that is not a hash or a fixed word anywhere in it."""
+    if len(records) != 1 or tuple(records[0]) != UPGRADE_KEYS:
+        return "a record is not one record of the tool's nine keys"
+    record = records[0]
+    values = [v for k, v in record.items() if k != "rounds"]
+    for one in record["rounds"] or []:
+        if not isinstance(one, dict) or tuple(one) != UPGRADE_WHO:
+            return "a round holds other keys than the four handshakes"
+        for shake in one.values():
+            if not isinstance(shake, dict) or tuple(shake) != UPGRADE_HANDSHAKE_KEYS:
+                return "a handshake holds other keys than the tool's six"
+            values += list(shake.values())
+    for value in values:
+        if value is None or type(value) in (int, bool):
+            continue
+        if not isinstance(value, str):
+            return f"a record kept a {type(value).__name__}"
+        if _unsafe(value, 64) or (not SHA256.fullmatch(value) and value not in UPGRADE_FIXED | UPGRADE_SAMESITE | UPGRADE_PATH):
+            return f"a record kept text that is not a hash or a fixed word: {value[:80]!r}"
+    return None
+
+
+def upgrade_records() -> Callable[[str], Measurement]:
+    """A value in each slot a target steers, one slot per parse: a kept record holds whole numbers, true or false,
+    hashes and fixed words alone."""
+
+    def measure(value: str) -> Measurement:
+        violation = None
+        for output_name, row in upgrade_rows().items():
+            base, refused = _upgrade_read(row)
+            if base is None:
+                return Measurement(("base refused",), f"the {output_name} output with no value was refused: {refused}")
+            violation = violation or _upgrade_problem(base)
+            if violation is None and base != [row]:
+                violation = f"the {output_name} record is not the output's numbers, hashes and words"
+        kept = []
+        for name, output_name, slot, allowed in UPGRADE_SLOTS:
+            if violation is not None:
+                break
+            row = _upgrade_set(upgrade_rows()[output_name], slot, value)
+            records, refused = _upgrade_read(row)
+            if records is None:
+                if allowed(value):
+                    violation = f"the {name} slot refused a value it may hold: {value!r}"
+                elif len(value) >= 8 and refused is not None and value in refused:
+                    violation = f"the refusal of the {name} slot quotes the value"
+                continue
+            kept.append(name)
+            if not allowed(value):
+                violation = f"the {name} slot kept a value outside its set: {value[:80]!r}"
+            violation = violation or _upgrade_problem(records)
+            if violation is None and records != [row]:
+                violation = f"the record with the {name} slot set is not the output's numbers, hashes and words"
+        return Measurement(("kept", tuple(kept)), violation)
+
+    return measure
+
+
+def upgrade_document(case: Mapping[str, Any]) -> tuple[str, int]:
+    """What the parser makes of a whole upgrade output: refused or kept, and how many records."""
+    try:
+        records = parse.upgrade_v1(signin_line(case["row"]))
+    except parse.ParseError:
+        return ("refused", 0)
+    problem = _upgrade_problem(records)
+    assert problem is None, problem
+    return ("kept", len(records))

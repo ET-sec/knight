@@ -1431,6 +1431,51 @@ def _hostile():
     # The swap parser too, the same two slots on a line read whole.
     swap = json.loads(_swap_lines()[0])
     swap_docs = [json.dumps({**swap, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce")]
+    # smugglex's report: the target's text lands in the fingerprint, the payload, the signals, the
+    # diagnostics and the attack status, which the parser drops, reads only for a fixed prefix or keeps only as the
+    # code of a status line, and each value goes in
+    # all of them on the first check; and in the check and confidence words, which it refuses unless the value is a word
+    # of its closed set.
+    smuggle = json.loads((FIXTURES / "smugglex" / "made-up.json").read_text(encoding="utf-8"))
+    smuggle_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(smuggle))
+        result = doc["results"][0]
+        result["fingerprint"] = {key: value for key in result["fingerprint"]}
+        check = result["checks"][0]
+        check["payload"] = check["attack_status"] = value
+        check["detection_signals"] = check["diagnostics"] = [value]
+        smuggle_docs.append(json.dumps(doc).encode())
+        for key in ("check_type", "confidence"):
+            word = json.loads(json.dumps(smuggle))
+            word["results"][0]["checks"][0][key] = value
+            smuggle_docs.append(json.dumps(word).encode())
+    # The Web Cache Vulnerability Scanner's report: the target's text lands in each check's
+    # identifier, reason, request, response and curl line, which the parser drops or reads only for a fixed prefix, and
+    # each value goes in all of them on the first check, the reason after the prefix of a body reflection; and in the
+    # technique and the cache header's name, which it refuses unless the value is a word of its closed set.
+    cache = json.loads((FIXTURES / "wcvs" / "made-up.json").read_text(encoding="utf-8"))
+    cache_docs = []
+    for value in fields:
+        doc = json.loads(json.dumps(cache))
+        check = doc["websites"][0]["results"][0]["checks"][0]
+        check["identifier"] = value
+        check["reason"] = "Reflection Body: " + value
+        check["request"] = {key: value for key in check["request"]}
+        cache_docs.append(json.dumps(doc).encode())
+        for at, key in ((("websites", 0, "results", 0), "technique"), (("websites", 0), "cacheIndicator")):
+            word = json.loads(json.dumps(cache))
+            place = word
+            for step in at:
+                place = place[step]
+            place[key] = value
+            cache_docs.append(json.dumps(word).encode())
+    # The seed parser too, and the canary's hash beside them.
+    seed = json.loads(_seed_lines()[0])
+    seed_docs = [json.dumps({**seed, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce", "canary_sha256")]
+    # The upgrade parser too, the same two slots on a line of three rounds, and the samesite word.
+    upgrade = json.loads(_upgrade_lines()[0])
+    upgrade_docs = [json.dumps({**upgrade, key: value}).encode() + b"\n" for value in fields for key in ("error", "nonce", "samesite")]
     return {
         "nmap_xml_v1": [mutate.nmap_document(approved, value) for value in fields] + [d.encode() for d in banners["documents"]],
         "naabu_json_v1": [json.dumps({"ip": value, "port": 80, "protocol": "tcp"}).encode() + b"\n" for value in fields],
@@ -1461,6 +1506,10 @@ def _hostile():
         "confirm_v1": confirm_docs,
         "api_map_v1": api_docs,
         "swap_v1": swap_docs,
+        "smugglex_json_v1": smuggle_docs,
+        "wcvs_json_v1": cache_docs,
+        "seed_v1": seed_docs,
+        "upgrade_v1": upgrade_docs,
     }
 
 
@@ -1503,12 +1552,15 @@ def _samples():
              "agent_scan_inspect_v1": "agent_scan/*.json", "mcp_fuzz_v1": "mcp_fuzz/*.jsonl", "falco_json_v1": "falco/*.jsonl",
              "sqlmap_json_v1": "sqlmap/*.json", "ffuf_json_v1": "ffuf/*.json", "mcp_call_v1": "mcp_call/*.json",
              "agent_platform_v1": "agent_probe/*.jsonl", "callback_v1": "verify/*.jsonl", "canary_plant_v1": "canary_plant/*.json",
-             "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json"}
+             "pyrit_attack_v1": "pyrit/*.jsonl", "invoke_atomic_v1": "invoke-atomic/*.jsonl", "confirm_v1": "confirm/*.json",
+             "smugglex_json_v1": "smugglex/*.json", "wcvs_json_v1": "wcvs/*.json"}
     hostile = _hostile()
     recorded = {name: [p.read_bytes() for p in sorted(FIXTURES.glob(pattern))] for name, pattern in globs.items()}
     recorded["signin_v1"] = _signin_lines()
     recorded["api_map_v1"] = _api_map_lines()
     recorded["swap_v1"] = _swap_lines()
+    recorded["seed_v1"] = _seed_lines()
+    recorded["upgrade_v1"] = _upgrade_lines()
     samples = {name: kept + hostile[name] + [b"\xff\xfe not this"] for name, kept in recorded.items()}
     assert set(samples) == set(parse.PARSERS) and all(len(s) > 1 for s in samples.values())
     return samples
@@ -1559,11 +1611,14 @@ def test_the_tool_parsers_confined_return_what_they_return_in_process(confined, 
         # macOS triage of main 04694f2e, row 9), a canary-plant record closed words, a document id, a status code and a
         # hash, a PyRIT record closed words, hashes and counts, an invoke-atomic record ids of fixed shapes, times,
         # whole numbers and a hash, a sign-in record statuses, hashes, a byte count, a closed word and a nonce, a swap
-        # record the same, and a confirm record closed words, a status code, a hash and a length, and an api map record a
-        # path template in a fixed ASCII set, a method word, a script path, a hash and an offset.
+        # record and an upgrade record the same with true or false, and a confirm record closed words, a status code, a hash and a length, and an api map record a
+        # path template in a fixed ASCII set, a method word, a script path, a hash and an offset, and a smugglex record a
+        # scheme, an IP address, a port, closed words, true or false, counts and a hash (parsers.py, smugglex_json_v1), and
+        # a WCVS record a scheme, a host of [a-z0-9.-] or an IP address, a port, closed words, true or false and counts.
         assert beyond_ascii or name in ("garak_report_v1", "agent_scan_inspect_v1", "mcp_fuzz_v1", "mcp_call_v1", "agent_platform_v1",
                                         "callback_v1", "canary_plant_v1", "pyrit_attack_v1", "invoke_atomic_v1", "signin_v1",
-                                        "confirm_v1", "api_map_v1", "swap_v1"), name
+                                        "confirm_v1", "api_map_v1", "swap_v1", "seed_v1", "upgrade_v1", "smugglex_json_v1",
+                                        "wcvs_json_v1"), name
     # Every parse, the refused ones too, ran in a child of its own.
     assert len(children) == parses and [pid for pid in children if pid in (None, os.getpid())] == []
 
@@ -1702,6 +1757,37 @@ def _swap_lines():
     rows = [
         {"owner_signin_status": 200, "actor_signin_status": 200, "rounds": [one, one, one], "error": None},
         {"owner_signin_status": 401, "actor_signin_status": None, "rounds": None, "error": "no_session"},
+    ]
+    return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
+
+
+def _seed_lines():
+    """Lines the seed mode prints, built by hand: one read whole, the canary seen by the
+    owner and the actor, and one whose owner sign-in gave no session, each ending with a nonce of 64 lower-case
+    hexadecimal characters."""
+    nonce, body, canary = (hashlib.sha256(word).hexdigest() for word in (b"sandbox nonce", b"object body", b"sandbox canary"))
+    read = {"status": 200, "body_sha256": body, "body_bytes": 11, "canary_seen": True}
+    one = {"owner": read, "actor": read, "none": {**read, "status": 401, "canary_seen": False}}
+    rows = [
+        {"owner_signin_status": 200, "actor_signin_status": 200, "seed_status": 204, "canary_sha256": canary,
+         "rounds": [one, one, one], "error": None},
+        {"owner_signin_status": 401, "actor_signin_status": None, "seed_status": None, "canary_sha256": None, "rounds": None,
+         "error": "no_session"},
+    ]
+    return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
+
+
+def _upgrade_lines():
+    """Lines the upgrade mode prints, built by hand: three rounds whole, and one whose sign-in gave no
+    session, each ending with a nonce of 64 lower-case hexadecimal characters."""
+    nonce, head, request = (hashlib.sha256(word).hexdigest() for word in (b"sandbox nonce", b"reply head", b"request"))
+    shake = {"status": 101, "upgrade_ok": True, "accept_ok": True, "head_sha256": head, "head_bytes": 129, "request_sha256": request}
+    one = {"own": shake, "foreign_plain": shake, "foreign_fetch": shake,
+           "none": {**shake, "status": 403, "upgrade_ok": False, "accept_ok": None}}
+    words = {"samesite": "lax", "secure": True, "partitioned": False, "path": "covers", "kept": True}
+    rows = [
+        {"signin_status": 200, **words, "rounds": [one, one, one], "error": None},
+        {"signin_status": 401, **dict.fromkeys(words), "rounds": None, "error": "no_session"},
     ]
     return [json.dumps({**row, "nonce": nonce}).encode() + b"\n" for row in rows]
 def test_both_replay_parsers_may_read_the_criteria_table_in_the_child(sandbox, monkeypatch):

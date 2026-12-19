@@ -61,7 +61,19 @@ def test_a_tracked_go_mod_in_another_folder_fails(tmp_path):
     errors = checked(tmp_path, base(**{"go.mod": "module knight\n", "tools__go.mod": "module knight/tools\n",
                                        "wrapper__inner__go.mod": "module knight/wrapper/inner\n"}))
     assert [e.split(":", 1)[0] for e in errors] == ["go.mod", "tools/go.mod", "wrapper/inner/go.mod"], errors
-    assert all("a Go module file outside wrapper/go.mod and naabu/go.mod" in e for e in errors), errors
+    assert all("a Go module file outside wrapper/go.mod, wcvs/go.mod and naabu/go.mod" in e for e in errors), errors
+
+
+def test_the_cache_scanner_module_file_passes_and_no_go_source_beside_it(tmp_path):
+    # wcvs/ builds the Web Cache Vulnerability Scanner from source as naabu/ builds
+    # naabu, so wcvs/go.mod and go.sum may be tracked. The folder holds a module file alone: Go source there still
+    # fails, so no Go of Knight's own lands beside it. Failed before the fix: wcvs/go.mod was refused.
+    mod = "module knight/wcvs\n\ngo 1.27.3\n\ntool example.com/scanner\n\nrequire example.com/scanner v0.0.0-20250824140513-dcbff2215b7a\n"
+    assert checked(tmp_path / "ok", base(**{"wcvs__go.mod": mod, "wcvs__go.sum": "example.com/scanner v0.0.0 h1:AAAA=\n"})) == []
+    errors = checked(tmp_path / "source", base(**{"wcvs__go.mod": mod, "wcvs__main.go": "package main\n"}))
+    assert len(errors) == 1 and errors[0].startswith("wcvs/main.go: a Go source file outside wrapper/ and naabu/"), errors
+    errors = checked(tmp_path / "nested", base(**{"wcvs__inner__go.mod": "module knight/wcvs/inner\n"}))
+    assert len(errors) == 1 and errors[0].startswith("wcvs/inner/go.mod: a Go module file outside"), errors
 
 
 def test_a_wrapper_requirement_fails(tmp_path):

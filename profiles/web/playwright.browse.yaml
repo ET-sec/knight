@@ -1,0 +1,59 @@
+# Playwright browse profile for the web lane: one headless Chromium job on one
+# origin, with Chromium's own sandbox on. Field reference: docs/tools/web.md.
+#
+# Built by Knight from browser/ (Playwright pinned by version and hash, the
+# base image by digest). browse.py launches Chromium with its sandbox on by
+# name, in a fresh context with downloads and file choosers refused, and its
+# request handler aborts every request to another scheme, host or port; the
+# egress guard drops anything else anyway. The catalog marks this profile as
+# a browser (browser_profiles), so the gate runs it only on knight-net, in the
+# web lane. It runs under seccomp/browser.json, Docker's default profile with
+# the namespace calls Chromium's sandbox needs, and under runc: gVisor is
+# never named here.
+#
+# The job is the typed step list (open, click, capture) in the `steps`
+# input, which a person writes for each call and the advisor never proposes.
+# profile.py checks it by the grammar browse.py checks again, and passes it as
+# one argument, --steps, sorted-key compact JSON in ASCII, so the argument
+# hash and exec_sha256 both bind it. browse.py reads it from that argument,
+# never from stdin, and refuses the whole job, before the browser starts,
+# when one step is outside that set.
+id: playwright.browse
+tool: playwright
+lane: web
+catalog_profile: browse
+class: scan
+build: browser
+binary: /opt/knight/browse.py
+upstream: https://playwright.dev
+license: Apache-2.0
+attack: [T1594, T1592]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: browser
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+  steps: {type: steps}
+argv_by_profile:
+  http: [playwright, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --timeout, "{timeout_seconds}", --steps, "{inputs.steps}"]
+  https: [playwright, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --timeout, "{timeout_seconds}", --steps, "{inputs.steps}"]
+# Chromium's switches that turn its sandbox or its setuid layer off, written without their dashes, since
+# profile.py refuses a forbidden flag in any spelling of dashes and scripts/check_repo.py refuses the
+# switch itself anywhere in this folder.
+forbidden_flags: [no-sandbox, disable-setuid-sandbox]
+capabilities: []
+# browse.py stops its job 30 seconds before this (--timeout), writes the HAR it has, and exits.
+timeout_seconds: 600
+# What `knight plan --estimate` counts (decision 0017): the first open step's request at least.
+estimate:
+  requests_at_least: {http: 1, https: 1}
+  more_when: each open or click step loads a page and the files it asks for from the one origin, at most 512 requests in one job
+# Chromium's processes and threads, and the HAR and Chromium's own files in /tmp.
+memory: 2g
+pids: 512
+tmp_mb: 256
+parser: playwright_har_v1
+evidence: [stdout_json, stderr_summary]

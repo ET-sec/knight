@@ -18,7 +18,7 @@ import data.knight.gate_test as g
 # 10.20.0.5 under the 10.20.0.0/24 entry; every other call names juice-shop.
 calls := {
 	"recon": g.recon,
-	"scan": object.union(g.recon, {"lane": "web", "tool": "playwright"}),
+	"scan": object.union(g.recon, {"lane": "web", "tool": "zap", "profile": "baseline", "egress_port": 3000}),
 	"analyze": object.union(g.recon, {"lane": "identity", "tool": "jwt_tool", "profile": "offline"}),
 	"verify": rp.replay,
 	"exploit": g.with_approval(g.signoff),

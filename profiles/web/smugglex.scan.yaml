@@ -1,0 +1,85 @@
+# smugglex profile for one request smuggling scan of one port of a staging
+# target (exploit class, never-auto data_change). Field reference:
+# docs/tools/web.md.
+#
+# Every call needs its own signed approval. The catalog classes this profile
+# exploit and gives it the never-auto effect data_change, since a smuggled
+# request can reach another user's request on a shared front end, so the
+# gate's rule for exploit class web work that changes data applies
+# (gate.rego, d9_signed_only): no standing approval, autonomy level or
+# allow_never_auto entry runs it. The catalog marks smugglex staging_only, so
+# the gate runs it only on a target the signed scope marks staging under
+# environments, and only on knight-net, as it runs all exploit class web work.
+#
+# Built by Knight from smugglex/: the pinned smugglex 0.4.0 release binary
+# and Knight's wrapper, smuggle.py, standard library only, on a base pinned
+# by digest with pip, ensurepip and every shell removed. The wrapper checks
+# each flag below and runs exactly one smugglex command: the URL
+# http://<the approved address>:<port>/, the call's target as the Host
+# header (--vhost), --json, the four HTTP/1.1 checks cl-te, te-cl, te-te and
+# cl-edge, the timeout and payload count below, one baseline request and a
+# delay sized for two of the longest unpaced runs, 2 x 28 x 1000 / rate
+# milliseconds, rounded up. It passes
+# no proxy, raw request, exploit mode, header, cookie, output file, trust
+# store or TLS flag, no verbose output, fuzzer or fingerprinter; each of
+# smugglex's flags for those is in forbidden_flags below. smugglex gets
+# nothing on standard input, and its standard error is dropped.
+#
+# What the rate paces. smugglex sleeps the delay only between two payloads
+# of one check. The baseline request and a method-matched probe before each
+# check, payload 0 of each check, the three confirmation, two control and
+# three follow-up probes after a suspicious payload, and the eight requests
+# of the second-request probe after a check's last payload all go out with
+# no pause: at most 28 in a row, or 76 at max_payloads 1, when nothing is
+# paced. The harness refuses a call whose scope rate is below that
+# (run.smugglex_rate_refusal). The delay is sized for two runs of 28, so
+# the runs one second can touch carry no more requests than the rate.
+#
+# The time it may take. Detection is timing based, and a call sends at most
+# 4 x (10 + 9 x max_payloads) requests, each waited on up to the timeout. At
+# the caps a slow target can hold a run past 3600 s; the wrapper stops
+# smugglex there, and the timeout below is 60 s above that.
+#
+# Runs under seccomp/smugglex.json, Docker's default seccomp profile less the
+# calls one process uses to trace or read another. The file's SHA-256 is
+# bound into exec_sha256.
+id: smugglex.scan
+tool: smugglex
+lane: web
+catalog_profile: scan
+class: exploit
+build: smugglex
+binary: /opt/knight/smuggle.py
+version: "0.4.0"
+upstream: https://github.com/hahwul/smugglex
+license: MIT
+attack: [T1190]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+seccomp: smugglex
+inputs:
+  # http only: smugglex's checks here are HTTP/1.1, and an https target would need a trust store the image does not hold.
+  scheme: {type: enum, values: [http], default: http}
+  port: {type: port, default: 80}
+  # Payloads smugglex tries per check, at most 78.
+  max_payloads: {type: int, min: 1, max: 78, default: 20}
+  # Seconds smugglex waits on one request before it counts a timeout.
+  timeout: {type: int, min: 1, max: 10, default: 5}
+argv_by_profile:
+  http: [smugglex, --address, "{resolved_ip}", --host-header, "{target}", --port, "{inputs.port}", --scheme, http, --rate, "{limits.requests_per_second_per_target}", --max-payloads, "{inputs.max_payloads}", --timeout, "{inputs.timeout}"]
+# Every smugglex flag Knight never passes. The wrapper builds smugglex's command line itself, so none can reach it
+# from here; the list holds any template edit to the same rule.
+forbidden_flags: [-x, --proxy, --raw-request, --raw-request-proto, -e, --exploit, --smuggle-request, -H, --header, --cookies, -o, --output, --export-payloads, --cacert, -k, --insecure, -V, --verbose, --fuzz, --fuzz-seed, --fingerprint]
+capabilities: []
+timeout_seconds: 3660
+memory: 256m
+tmp_mb: 16
+pids: 32
+parser: smugglex_json_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017).
+estimate:
+  requests_at_least: {http: 1}
+  more_when: "for each of its four checks smugglex sends one baseline request and one method-matched probe, then up to max_payloads payloads with a delay between two payloads sized for two unpaced runs of up to 28 requests at the scope's rate (2 x 28 x 1000 / rate milliseconds, rounded up), each suspicious one followed by up to eight probes with no delay, and at the check's end up to eight more for its second-request probe, so at most 4 x (10 + 9 x max_payloads) requests; the baselines, probes and each check's first payload are not paced, at most 28 in a row, or 76 at max_payloads 1"

@@ -45,8 +45,8 @@ needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason
 # Every lane/class pair the catalog has: a letter mode scope lists the pairs the client's rules of engagement allow.
 TECHNIQUES = [
     "ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon", "cloud-audit/scan", "emulate/analyze",
-    "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan", "infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan",
-    "osint/recon", "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
+    "emulate/exploit", "identity/analyze", "identity/exploit", "infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon",
+    "re/analyze", "scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
 ]
 
 

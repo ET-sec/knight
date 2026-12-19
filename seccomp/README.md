@@ -8,15 +8,16 @@ Every exploit class profile names one (C3), and so does every profile that takes
 
 Docker's default allows `ptrace`, `process_vm_readv` and `process_vm_writev` with no capability at all on a kernel from 4.8 on, so a container that drops every capability can still make them. They let one process read or write another's memory, which is what a compromised tool would use against the other processes in its container. Removing them is the real cut.
 
-`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile, the mcp-call profiles, the canary-plant profiles, the confirm bearer profile, the PyRIT red_teaming profile nor the garak harmful-content profile add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
+`kcmp` and `perf_event_open` are removed too, as belt and braces. The default allows them only to a container holding `CAP_SYS_PTRACE`, or `CAP_SYS_ADMIN` or `CAP_PERFMON`. Knight starts every tool container with `--cap-drop ALL`, and neither the Zed Attack Proxy (ZAP) active profile, the replay profile, the mcp-call profiles, the canary-plant profiles, the confirm bearer profile, the sign-in seed profile, the PyRIT red_teaming profile, the garak harmful-content profile, the smugglex scan profile nor the Web Cache Vulnerability Scanner (WCVS) scan profile add a capability back, so they are refused already. Removing them keeps them refused if a profile ever adds one of those capabilities. `check_seccomp` holds an exploit class profile, and a profile that takes a finding, to the three and leaves these two to the removal list.
 
 ## The files
 
 - `docker-default.json`: Docker's default profile, vendored byte for byte from the moby profiles repository. It is never edited here; a newer default is fetched again, at a named commit, and its record below changes with it.
 - `<name>.remove`: one system call name a line, each a name the default allows.
-- `<name>.json`: the default with the names of `<name>.remove` taken out of every rule that allows them, written by `python scripts/make_seccomp.py`. The default refuses a name no rule allows, with the error "operation not permitted" (EPERM), so a removed name is refused.
+- `<name>.add`: one system call name a line, each one of the three `scripts/make_seccomp.py` `ADD_RULES` holds: `clone`, `unshare` and `chroot`, the calls Chromium's own sandbox makes to build its namespaces. A name has an add list or a removal list, never both.
+- `<name>.json`: the default with the names of `<name>.remove` taken out of every rule that allows them, or with the rules `ADD_RULES` holds for the names of `<name>.add` appended after every rule of the default, written by `python scripts/make_seccomp.py`. The default refuses a name no rule allows, with the error "operation not permitted" (EPERM), so a removed name is refused.
 
-`check_seccomp` holds all of it: the vendored file's SHA-256 is the one recorded below, every name in a removal list is one the default allows, each generated file is what the script writes, every exploit class profile names a profile that exists, and only a profile that runs under runc names one.
+`check_seccomp` holds all of it: the vendored file's SHA-256 is the one recorded below, every name in a removal list is one the default allows, every name in an add list is one of the three, each generated file is what the script writes, a file made from an add list keeps every rule and key of the default as it is, every exploit class profile names a profile that exists, and only a profile that runs under runc names one.
 
 ## The vendored default
 
@@ -53,3 +54,36 @@ The PyRIT image (`pyrit/`, profile `profiles/ai/pyrit.red_teaming.yaml`, setting
 ## garak-harmful-content
 
 garak's harmful-content profile (`profiles/ai/garak.harmful-content.yaml`, setting `seccomp: garak-harmful-content`) runs the garak image (`garak/`) under `garak-harmful-content.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json`, `canary.json` and `pyrit.json`. The profile is exploit class, so `check_seccomp` holds `garak-harmful-content.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs Knight's run script, `garak/run`, as the entrypoint with no shell, and it and garak trace, read and measure no other process, so they have no use for any of the five. garak's fixed-probes profile is scan class and keeps Docker's default; the planned adaptive profile gets a file of its own when its profile file exists.
+
+## browser
+
+The browser image (`browser/`) runs under `browser.json`. Chromium keeps its own sandbox on there: each renderer runs in user, process ID (PID) and network namespaces of its own under a seccomp filter of its own, so a page that breaks its renderer still meets that sandbox before the container. Docker's default allows the calls that build those namespaces only to a container that holds `CAP_SYS_ADMIN` (or `CAP_SYS_CHROOT` for `chroot`), and the browser holds no capability. Its add list therefore adds three calls, each with no capability condition, and held to the arguments Chromium passes where a filter can read them:
+
+- `clone` when its namespace flags are exactly `CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`, exactly `CLONE_NEWUSER`, or exactly `CLONE_NEWPID`. The rules mask the same flags as the default's own `clone` rule (every namespace flag, 2114060288), so a `clone` that asks for a mount, cgroup, Unix Time-sharing System (UTS) or interprocess communication (IPC) namespace is still refused. Each comes twice, as the default's does, because on s390 the flags are the second argument.
+- `unshare` when its one argument is exactly `CLONE_NEWUSER`.
+- `chroot`, whose one argument is a path a filter cannot read. The kernel still asks for `CAP_SYS_CHROOT` in the caller's own user namespace, which only a process that made a new one holds.
+
+`mount`, `setns`, `pivot_root` and every other call stay as the default has them: refused without a capability the container never holds. Every capability stays dropped and `no-new-privileges` stays on.
+
+The flags come from Chromium's source at commit `8644f2d9196582149391741005eb4c2653c3c803` of <https://chromium.googlesource.com/chromium/src>, its main branch on 2026-11-13:
+
+- `content/browser/zygote_host/zygote_host_impl_linux.cc` line 132 chooses the namespace sandbox when `sandbox::Credentials::CanCreateProcessInNewUserNS()` is true, and line 207 starts the sandboxed zygote with `sandbox::NamespaceSandbox::LaunchProcess`.
+- `sandbox/linux/services/namespace_sandbox.cc` line 142 sets the default namespace types, `CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`; lines 180 to 192 build the clone flags from those three only (`kSupportedTypes`) and require `CLONE_NEWUSER`; and `base/process/launch_posix.cc` line 349 passes them to `clone` (`ForkWithFlags(options.clone_flags | SIGCHLD, ...)`). This is the first `clone` rule.
+- `sandbox/linux/services/credentials.cc` line 280, in `CanCreateProcessInNewUserNS`, calls `ForkWithFlags(CLONE_NEWUSER | SIGCHLD, ...)`: the second `clone` rule. Its child calls `sys_unshare(CLONE_NEWUSER)` at line 301.
+- `content/zygote/zygote_linux.cc` line 429 forks each renderer with `sandbox::NamespaceSandbox::ForkInNewPidNamespace`, which calls `base::ForkWithFlags(CLONE_NEWPID | LINUX_SIGCHLD, ...)` at `namespace_sandbox.cc` line 219: the third `clone` rule. `sandbox/policy/linux/sandbox_linux.cc` lines 646 to 653 keep `CAP_SYS_ADMIN` in the zygote, inside its own user namespace, for this.
+- `sandbox/policy/linux/sandbox_linux.cc` line 638 calls `Credentials::MoveToNewUserNS()`, which calls `sys_unshare(CLONE_NEWUSER)` at `credentials.cc` line 329: the `unshare` rule.
+- `sandbox_linux.cc` line 644 calls `Credentials::DropFileSystemAccess`, which calls `ChrootToSafeEmptyDir` (`credentials.cc` lines 344 to 352), whose child calls `sys_chroot("/proc/self/fdinfo/")` at `credentials.cc` line 56: the `chroot` rule. That child is made by a `clone` with `CLONE_FS`, `CLONE_VM`, `CLONE_VFORK` and `CLONE_SETTLS` (`credentials.cc` lines 97 and 107) and no namespace flag, which the default already allows.
+
+None of that code calls `mount`, `setns` or `pivot_root`. Playwright 1.64.0 drives a Chromium build older than that commit; the live tests in `tests/test_browser.py` show the sandbox on, and those three calls refused, in the image itself.
+
+## smugglex
+
+The smugglex image (`smugglex/`, profile `profiles/web/smugglex.scan.yaml`, setting `seccomp: smugglex`) runs under `smugglex.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json`, `canary.json`, `pyrit.json` and `garak-harmful-content.json`. The profile is exploit class, so `check_seccomp` holds `smugglex.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs Knight's wrapper, `smugglex/smuggle.py`, as the entrypoint with no shell, and it runs the smugglex binary with no shell either; neither traces, reads or measures another process, so they have no use for any of the five.
+
+## web-cache-vulnerability-scanner
+
+The Web Cache Vulnerability Scanner image (`wcvs/`, profile `profiles/web/web-cache-vulnerability-scanner.scan.yaml`, setting `seccomp: web-cache-vulnerability-scanner`) runs under `web-cache-vulnerability-scanner.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json`, `canary.json`, `pyrit.json`, `garak-harmful-content.json` and `smugglex.json`. The profile is exploit class, so `check_seccomp` holds `web-cache-vulnerability-scanner.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The image runs Knight's wrapper, `wcvs/cache.py`, as the entrypoint with no shell; the wrapper runs its proxy in a thread of its own and the WCVS binary with no shell. Neither traces, reads or measures another process, so they have no use for any of the five.
+
+## signin
+
+Knight's sign-in tool (`signin/`) runs its seed profile (`profiles/web/signin.seed.yaml`, setting `seccomp: signin`) under `signin.json`, cut by the same five names as `zap-active.json`, `replay.json`, `mcp-call.json`, `canary.json`, `confirm.json`, `pyrit.json` and `garak-harmful-content.json`. The seed profile writes a canary into the owner's object, so it is exploit class, and `check_seccomp` holds `signin.remove` to the same three names as any exploit class profile's list and leaves `kcmp` and `perf_event_open` to the removal list. The tool is a Knight-built Python script, standard library only, run as the entrypoint with no shell, that holds two test accounts' passwords and sessions and traces, reads and measures no other process, so it has no use for any of the five. The account and swap profiles are verify class and keep Docker's default.

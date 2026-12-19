@@ -44,6 +44,15 @@
 #         sets provider_risk_accepted to true and, for a single_port
 #         profile, is on the call's port.
 #         scripts/check_repo.py accepts it only on a tool with the ai lane.
+# browser_profiles: optional list of the tool's catalog profiles that drive a
+#         browser. The gate runs a call to one only on knight-net and only in
+#         the web lane, whatever daemon the signed scope names for web work and whatever the
+#         profile's class, so outside the web lane it runs on no daemon.
+#         scripts/check_repo.py fails a profile file that builds a browser
+#         image folder (one built from Playwright's image) and is not listed
+#         here, and a listed profile whose file builds from any other folder.
+#         The mark is part of exec_sha256 (binding.projection's browser key),
+#         so taking it off ends every approval of a browser call it covered.
 # planned_profiles: optional list of catalog profiles that are classed but
 #         have no profile file yet, so knight run refuses them. Every other
 #         profile of a current or deprecated tool needs its file.
@@ -58,8 +67,9 @@
 #         allows but that has no profile file yet. knight run, knight tools
 #         and the advisor menu refuse it even once a file appears, and the
 #         milestone that builds its lane takes the key off. The list only
-#         shrinks: scripts/check_repo.py holds the nine tools that had the key
-#         when it was made (GRANDFATHER_CEILING) and refuses any other.
+#         shrinks: scripts/check_repo.py holds the eight tools that still have
+#         the key of the nine that had it when it was made (GRANDFATHER_CEILING)
+#         and refuses any other.
 # capabilities_allowed: optional list of Linux capabilities the tool's
 #         profile files may add, empty when absent. Never NET_ADMIN, NET_RAW,
 #         SYS_ADMIN or ALL. A profile handed a key, or one that opts in to
@@ -153,15 +163,19 @@ catalog:
       last_reviewed: 2026-10-16
       notes: Knight runs ZAP 2.17.1 inside its own images. The baseline profile (zap/baseline.py) runs the spider and passive scanner only, sending only GET and HEAD to one origin, from an image that keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile (zap-active/active.py) adds the active scanner with one named scan policy on one origin and port, from the zap-active image, which keeps the released active scan rules too; it is exploit class, so the gate refuses it without an approval and on any daemon but knight-net's. The api profile, from the same image, reads one API definition the signed scope pins by its SHA-256, builds the requests it names on the one origin and runs the same scanner on each, under the in-image wrapper; it is exploit class too
     playwright:
-      lanes: [web, ai, identity]
+      lanes: [web]
       class: scan
       status: current
-      grandfathered: M3b
       origin: third_party
+      wrapper: browser/
       license: Apache-2.0
       upstream: https://playwright.dev
+      profiles:
+        browse: scan
+      single_port: [browse]
+      browser_profiles: [browse]
       last_reviewed: 2026-10-13
-      notes: the identity lane uses it to walk OAuth, OpenID Connect and SAML sign-in flows in a browser
+      notes: Knight runs Playwright's headless Chromium from its own image (browser/browse.py) with Chromium's own sandbox on. The browse profile drives one origin and port, aborts every request to another, and runs only on knight-net in the web lane. The ai and identity lanes, where it is to walk OAuth, OpenID Connect and SAML sign-in flows, come back with profiles of their own in later parts
     scrapling:
       lanes: [web]
       class: recon
@@ -383,7 +397,7 @@ catalog:
         race: [data_change]
       single_port: [request, active, send, race]
       last_reviewed: 2026-10-29
-      notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net. The race profile resends that same request as a burst of 2 to 10 copies released together over plain http, at most the scope's requests a second, under the same signed approval rule, so a single-use action that takes more than one shows a race
+      notes: Knight's own standard library replay tool (replay/replay.py), whose request and active profiles resend one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge. The request and active profiles send no body. The send profile is the signed profile for a request that changes state on the target (exploit class, never-auto data_change), which resends one POST, PUT, PATCH or DELETE request once, with a body of at most 8192 bytes pinned by its hash, and runs only on its own signed approval, on knight-net. The race profile resends that same request as a burst of 2 to 10 copies released together over plain http, at most the scope's requests a second divided by the run's per_target, under the same signed approval rule, so a single-use action that takes more than one shows a race; when the finding's race row names a read of the action's own count of its uses, it also sends one GET of that path a second before the burst and another a second after, with no session and no body
     signin:
       lanes: [web]
       class: verify
@@ -395,12 +409,16 @@ catalog:
       profiles:
         account: verify
         swap: verify
-      single_port: [account, swap]
+        seed: exploit
+        upgrade: verify
+      single_port: [account, swap, seed, upgrade]
       profile_never_auto:
         account: [credential_use]
         swap: [credential_use]
+        seed: [credential_use, data_change]
+        upgrade: [credential_use]
       last_reviewed: 2026-12-01
-      notes: Knight's own sign-in step, built from signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account of the practice lab that the signed scope lists, takes that account's sealed password once on its standard input and records only digests
+      notes: Knight's own sign-in step, built from signin/ (in an image of its own, so the client that carries a password trusts the pinned bundle alone), which signs in as one test account of the practice lab that the signed scope lists, takes that account's sealed password once on its standard input and records only digests. Its seed profile (exploit class, never-auto credential_use and data_change) writes a canary of 128 random bits into one object through the owner's session with one PATCH, then reads the object as the owner, the actor and with no session, so an access finding rests on a witness the target did not choose
     api-map:
       lanes: [web]
       class: recon
@@ -441,25 +459,37 @@ catalog:
     smugglex:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: smugglex/
       license: MIT
       upstream: https://github.com/hahwul/smugglex
-      last_reviewed: 2026-11-09
+      profiles:
+        scan: exploit
+      profile_never_auto:
+        scan: [data_change]
+      single_port: [scan]
+      last_reviewed: 2026-12-07
       staging_only:
         reason: request smuggling can poison the requests of other users of a shared front end
-      notes: request smuggling checks, written in Rust with JSON output; a young project, so it is reviewed before any profile is written. No profile or image exists yet
+      notes: Knight runs smugglex 0.4.0 inside its own image, through its wrapper (smugglex/smuggle.py). The scan profile runs four HTTP/1.1 smuggling checks (cl-te, te-cl, te-te and cl-edge) against one address and one port and prints smugglex's JSON report. The scope's rate paces only the delay between two payloads of one check; the baseline and method probes, each check's first payload and the confirmation, control, follow-up and second-request probes go out with no pause, at most 28 in a row, or 76 at max_payloads 1, so the harness refuses a call whose scope rate is below that, and the delay is sized for two such runs, 2 x 28 x 1000 / rate milliseconds, so the runs one second can touch carry no more requests than the rate. A call sends at most 4 x (10 + 9 x max_payloads) requests. No proxy, raw request, exploit mode, extra header, cookie or file is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
     web-cache-vulnerability-scanner:
       lanes: [web]
       class: exploit
-      status: proposed
+      status: current
       origin: third_party
+      wrapper: wcvs/
       license: Apache-2.0
       upstream: https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner
-      last_reviewed: 2026-11-09
+      profiles:
+        scan: exploit
+      profile_never_auto:
+        scan: [data_change]
+      single_port: [scan]
+      last_reviewed: 2026-12-10
       staging_only:
         reason: a poisoned cache serves the poisoned response to real users
-      notes: Hackmanit's Web Cache Vulnerability Scanner, for cache poisoning and cache deception. No profile or image exists yet
+      notes: Knight runs Hackmanit's Web Cache Vulnerability Scanner 2.0.0 inside its own image, through its wrapper (wcvs/cache.py). Before any probe the wrapper proves the cache keys the knightcb query parameter (GET with knightcb=A twice, a miss then a hit, then knightcb=B, a miss, A and B random per run); without that the call ends as not tested, with no isolating cache key, and WCVS never runs. WCVS then runs every technique but request smuggling and response splitting, one thread at the scope's rate, through the wrapper's proxy, which takes only a CONNECT to the call's target and port, forwards one parsed and rewritten GET, HEAD or POST at a time to the approved address, refuses Transfer-Encoding, a second Content-Length, a bare line break, an oversize head and a malformed knightcb, and adds the run's one random knightcb to a request with none. No header, cookie, parameter, body, wordlist, crawl or file of the caller's is ever passed. It is exploit class and can change data, so the gate runs it only on a target the signed scope marks staging, on knight-net, under a signed approval of its own
     sqlmap:
       lanes: [web]
       class: exploit

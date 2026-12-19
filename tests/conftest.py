@@ -58,8 +58,14 @@ opa.py's table and whose `version` matches is copied owner-only into a
 session folder, and `_installed_opa` points every test's `opa.path` at the
 copy, so opa.verified runs unchanged on it, whoever owns the original. A
 test that needs the binary is marked with tests/opabin.py `needs_opa`: it
-skips when none was found, and fails under `CI`. A test of where the binary
-lives asks for `real_opa_path`.
+skips when none was found, and fails under `CI`. A `KNIGHT_TEST_OPA` set to a
+path with no file there, or to a file that is not that release binary by its
+SHA-256 or its version, stops the session before collection, with pytest's
+usage error (`_named_opa_problem`, read when the session starts): every
+such test would skip and the run
+would read green. Set but empty, it names no OPA on
+purpose, and the session runs. A test of where the binary lives asks for
+`real_opa_path`.
 
 Knight's DNS over HTTPS client, `knight.doh.https`, fails every test the
 same way, so no unit test sends a name, real or fake, to a public resolver:
@@ -137,6 +143,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -426,6 +433,44 @@ def _opa_candidates() -> list[tuple[str, Path]]:
     if on_path:
         found.append(("PATH", Path(on_path)))
     return found
+
+
+def _named_opa_problem() -> str | None:
+    """Why the session must not start when `KNIGHT_TEST_OPA` names no release binary the session takes, or None.
+
+    Such a session found no OPA, so every test marked needs_opa skipped and the run read green: a path with no file
+    there, or a file that is not the release binary, which `_first_release_opa`
+    checks by its SHA-256 and its version as the session's fixture does, in a folder of its own that is then removed.
+    Set but empty, the variable names no OPA on purpose, and that session runs.
+    """
+    named = os.environ.get("KNIGHT_TEST_OPA")
+    if not named:
+        return None
+    fix = f"name the OPA {opa.VERSION} release binary, as ~/.knight/bin/opa-{opa.VERSION} after knight opa install"
+    if not Path(named).is_file():
+        return (f"KNIGHT_TEST_OPA names {named}, and there is no file there, so every test that needs OPA would skip "
+                f"and the run would read green; {fix}")
+    with tempfile.TemporaryDirectory(prefix="knight-opa-check-") as into:
+        taken, why = _first_release_opa([("KNIGHT_TEST_OPA", Path(named))], lambda: Path(into))
+    if taken is None:
+        return (f"KNIGHT_TEST_OPA names {named}, which is no OPA {opa.VERSION} release binary ({why}), so every test "
+                f"that needs OPA would skip and the run would read green; {fix}")
+    return None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session):
+    """Stops the session before collection, and before any xdist worker starts, when `KNIGHT_TEST_OPA` names no file
+    or a file that is not the OPA release binary. Then, with KNIGHT_LAB_TESTS=1, the runner's free disk at the session's
+    start, and at its end by a cleanup (tests/livelab.py report_disk).
+
+    Its own hook, never pytest_configure, which this module binds to tests/shardcount.py's for CI's shard count. A
+    module holds one function of a name, so the disk report is the second step of this one and no second
+    pytest_sessionstart: a second definition would replace this one, and the OPA check
+    with it."""
+    if (problem := _named_opa_problem()) is not None:
+        raise pytest.UsageError(problem)
+    livelab.report_disk(session.config)
 
 
 @pytest.fixture(scope="session")

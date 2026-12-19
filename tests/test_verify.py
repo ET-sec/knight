@@ -2066,12 +2066,14 @@ def race_finding(path=RACE_PATH, method="POST", scheme="http"):
     return finding(40018, method=method, path=path, scheme=scheme, evidence=LAB_EVIDENCE, tool="zap", profile="active")
 
 
-def race_copies(*answers, request=RACE_HASH, changes=None):
-    """The records parse.replay_burst_v1 makes of a burst whose copies got these (status, body) answers, in order."""
+def race_copies(*answers, request=RACE_HASH, changes=None, uses=None):
+    """The records parse.replay_burst_v1 makes of a burst whose copies got these (status, body) answers, in order, each
+    line carrying the action's uses read before and after the burst when `uses` names the pair."""
     lines = []
     for n, (status, body) in enumerate(answers, 1):
         line = {"send": n, "request_sha256": request, "status": status, "headers": [["Content-Type", "application/json"]],
-                "body_b64": base64.b64encode(body).decode(), "body_truncated": False, "started": "2026-12-07T09:00:00.000000Z"}
+                "body_b64": base64.b64encode(body).decode(), "body_truncated": False, "started": "2026-12-07T09:00:00.000000Z",
+                **({} if uses is None else {"uses_before": uses[0], "uses_after": uses[1]})}
         line.update((changes or {}).get(n, {}))
         lines.append(json.dumps(line))
     return parse.parse("replay_burst_v1", ("\n".join(lines) + "\n").encode())
@@ -2081,18 +2083,24 @@ def judge_race(records, finding=None, copies=None, limit=1, request=RACE_HASH):
     return web.judge_race(finding or race_finding(), records, copies=len(records) if copies is None else copies, limit=limit, request_sha256=request)
 
 
+# What a verdict on a row that names no read of the action's uses says it rests on.
+REPLIES_ALONE = "; the row names no read of the action's uses, so this rests on the copies' replies alone"
+
+
 def test_two_successes_with_limit_one_is_a_race():
-    v = judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED), (409, USED), (409, USED)))
+    # Since 5c each lab row names a read of its action's count, so the copies carry the pair the tool read.
+    v = judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED), (409, USED), (409, USED), uses=(0, 2)))
     assert v.result == "reproduced" and v.successes == 2
-    assert v.reason == "all 5 copies arrived and 2 succeeded, more than the 1 use the action allows"
-    assert judge_race(race_copies(*[(200, REDEEMED)] * 5), limit=4).result == "reproduced"
+    assert v.reason == "all 5 copies arrived and 2 succeeded, and the action's uses went from 0 to 2, both more than the 1 use the action allows"
+    assert judge_race(race_copies(*[(200, REDEEMED)] * 5, uses=(3, 8)), limit=4).result == "reproduced"
 
 
 def test_one_success_and_the_rest_refused_drops_the_finding():
-    v = judge_race(race_copies((200, REDEEMED), (409, USED), (409, USED), (409, USED), (409, USED)), finding=race_finding(GUARDED_PATH))
+    v = judge_race(race_copies((200, REDEEMED), (409, USED), (409, USED), (409, USED), (409, USED), uses=(4, 5)), finding=race_finding(GUARDED_PATH))
     assert v.result == "not_reproduced" and v.successes == 1
-    assert v.reason == "all 5 copies arrived, 1 succeeded, no more than the 1 use the action allows, and the other 4 got a refusal the row names"
-    assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED)), limit=2).result == "not_reproduced"
+    assert v.reason == ("all 5 copies arrived, 1 succeeded and the action's uses went from 4 to 5, no more than the 1 use the action allows, "
+                        "and the other 4 got a refusal the row names")
+    assert judge_race(race_copies((200, REDEEMED), (200, REDEEMED), (409, USED), uses=(0, 2)), limit=2).result == "not_reproduced"
 
 
 def test_a_missing_or_cut_reply_leaves_the_finding_a_candidate():
@@ -2163,6 +2171,10 @@ def test_the_race_rows_are_the_lab_fixtures_weak_and_guarded_actions():
     assert {(r["method"], r["path"]) for r in rows.values()} == {("POST", RACE_PATH), ("POST", GUARDED_PATH)}
     for row in rows.values():
         assert row["success"] == {"status_is": "200", "marker": '"redeemed": true'} and row["refused"] == ["409"]
+    # Each names a read of its action's own count, the lab's uses path beside its redeem path (failed
+    # before 5c).
+    assert {r["path"]: r["uses"] for r in rows.values()} == {RACE_PATH: {"path": "/api/coupons/uses", "member": "uses"},
+                                                            GUARDED_PATH: {"path": "/api/gift-cards/uses", "member": "uses"}}
     # The parser looks for a race row's marker in every replay reply, so a copy's record says whether it held it.
     assert '"redeemed": true' in web.table().markers
     assert [r["markers"] for r in race_copies((200, REDEEMED), (409, USED))] == [['"redeemed": true'], []]
@@ -2174,6 +2186,10 @@ def race_doc(**row):
     return doc
 
 
+USES_PROBLEM = ("uses holds path, an origin form path of at most 1024 characters, and member, the name of a JSON member of 1 to 64 "
+                "letters, digits and _ that does not start with a digit")
+
+
 @pytest.mark.parametrize(("change", "problem"), [
     ({"method": "GET"}, "method is one of POST, PUT, PATCH and DELETE"),
     ({"path": "api/x"}, "path is an origin form path of at most 1024 characters"),
@@ -2182,7 +2198,13 @@ def race_doc(**row):
     ({"success": {"status_is": "200", "marker": "x" * 257}}, "success holds status_is, a 2xx status such as 2xx or 200, and may hold marker, a fixed string of 1 to 256 characters"),
     ({"refused": ["200"]}, "refused lists one or more statuses outside 2xx, such as 409 or 4xx"),
     ({"refused": []}, "refused lists one or more statuses outside 2xx, such as 409 or 4xx"),
-    ({"extra": 1}, "a race row holds method, path, success and refused"),
+    ({"extra": 1}, "a race row holds method, path, success and refused, and may hold uses"),
+    # A row's read of the action's uses, held to the form the tool takes.
+    *[({"uses": uses}, USES_PROBLEM) for uses in (
+        "/api/coupons/uses", {"path": "/api/coupons/uses"}, {"member": "uses"}, {"path": "/api/coupons/uses", "member": "uses", "x": 1},
+        {"path": "api/coupons/uses", "member": "uses"}, {"path": "/" + "u" * 1024, "member": "uses"}, {"path": "/a#b", "member": "uses"},
+        {"path": "/api/coupons/uses", "member": "1uses"}, {"path": "/api/coupons/uses", "member": "a" * 65},
+        {"path": "/api/coupons/uses", "member": 7}, {"path": 7, "member": "uses"})],
 ])
 def test_a_race_row_the_judge_cannot_use_is_refused(change, problem):
     kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA).read_text(encoding="utf-8")))
@@ -2191,6 +2213,129 @@ def test_a_race_row_the_judge_cannot_use_is_refused(change, problem):
     two = race_doc()
     two["verification"]["race"]["again"] = dict(two["verification"]["race"]["coupon_redeem"])
     assert web.table_problems(two, kinds) == [f"{web.TABLE_PATH}: race.again: a second row for POST {RACE_PATH}"]
+
+
+# --- A race row's read of the action's recorded uses -----------------------
+# A race's copies are one signed request, so the second witness can only be the action's own record, which the race tool
+# reads one second before and after the burst. Each test failed before: no row named a read, the parser kept no count,
+# race_uses did not exist and the judge read the replies alone.
+
+USES = {"path": "/api/coupons/uses", "member": "uses"}
+
+
+def with_uses(monkeypatch, uses=USES):
+    """The race part with the weak action's row naming `uses`, every other row as committed."""
+    table = web.race_table()
+    rows = {key: ({**row, "uses": uses} if key == "coupon_redeem" else row) for key, row in table.rows.items()}
+    monkeypatch.setattr(web, "race_table", lambda: table._replace(rows=rows))
+
+
+def without_uses(monkeypatch):
+    """The race part with no row naming a read: a table of another lab, judged on the replies alone."""
+    table = web.race_table()
+    rows = {key: {k: v for k, v in row.items() if k != web.RACE_USES} for key, row in table.rows.items()}
+    monkeypatch.setattr(web, "race_table", lambda: table._replace(rows=rows))
+
+
+def test_a_race_row_may_name_a_read_of_the_actions_uses():
+    kinds = web.schema_kinds(json.loads((ROOT / web.FINDING_SCHEMA).read_text(encoding="utf-8")))
+    assert web.table_problems(race_doc(uses=dict(USES)), kinds) == []
+    assert web.table_problems(race_doc(uses={"path": "/api/coupons/uses?x=1", "member": "_n0"}), kinds) == []
+    # A path of exactly 1024 characters is taken, as the tool takes it.
+    assert web.table_problems(race_doc(uses={"path": "/" + "u" * 1023, "member": "uses"}), kinds) == []
+
+
+def test_race_uses_is_the_rows_read_in_its_one_spelling_or_none(monkeypatch):
+    # The committed rows name their actions' reads (since 5c), each in the one spelling the tool takes.
+    assert web.race_uses(race_finding()) == '{"member":"uses","path":"/api/coupons/uses"}'
+    assert web.race_uses(race_finding(GUARDED_PATH)) == '{"member":"uses","path":"/api/gift-cards/uses"}'
+    # A finding no row judges has none, and so has a row that names no read.
+    assert web.race_uses(race_finding("/api/items")) == web.USES_NONE == "none"
+    without_uses(monkeypatch)
+    assert web.race_uses(race_finding()) == web.race_uses(race_finding(GUARDED_PATH)) == "none"
+
+
+TWO_OF_FIVE = ((200, REDEEMED), (200, REDEEMED), (409, USED), (409, USED), (409, USED))
+ONE_OF_FIVE = ((200, REDEEMED), (409, USED), (409, USED), (409, USED), (409, USED))
+
+
+@pytest.mark.parametrize(("answers", "uses", "result", "reason"), [
+    (TWO_OF_FIVE, (10, 12), "reproduced",
+     "all 5 copies arrived and 2 succeeded, and the action's uses went from 10 to 12, both more than the 1 use the action allows"),
+    (ONE_OF_FIVE, (10, 11), "not_reproduced",
+     "all 5 copies arrived, 1 succeeded and the action's uses went from 10 to 11, no more than the 1 use the action allows, "
+     "and the other 4 got a refusal the row names"),
+    (TWO_OF_FIVE, (10, 11), "inconclusive",
+     "all 5 copies arrived and 2 succeeded, but the action's uses went from 10 to 11, so the replies and the count disagree"),
+    (ONE_OF_FIVE, (10, 13), "inconclusive",
+     "all 5 copies arrived and 1 succeeded, but the action's uses went from 10 to 13, so the replies and the count disagree"),
+    (ONE_OF_FIVE, (10, 10), "inconclusive",
+     "all 5 copies arrived and 1 succeeded, but the action's uses went from 10 to 10, so the replies and the count disagree"),
+    (TWO_OF_FIVE, (12, 10), "inconclusive",
+     "all 5 copies arrived and 2 succeeded, but the action's uses went from 12 to 10, so the replies and the count disagree"),
+    (TWO_OF_FIVE, (None, 12), "inconclusive",
+     "all 5 copies arrived and 2 succeeded, but the action's uses read nothing before the burst and 12 after it, so no count backs the replies"),
+    (TWO_OF_FIVE, (10, None), "inconclusive",
+     "all 5 copies arrived and 2 succeeded, but the action's uses read 10 before the burst and nothing after it, so no count backs the replies"),
+    (TWO_OF_FIVE, None, "inconclusive",
+     "the row names a read of the action's uses, and the burst's copies do not carry one pair of counts from it"),
+], ids=["race", "drop", "replies-alone-say-race", "count-alone-says-race", "count-still", "count-shrank", "no-count-before",
+        "no-count-after", "no-counts"])
+def test_a_race_row_that_names_a_read_needs_the_actions_count_to_back_the_replies(monkeypatch, answers, uses, result, reason):
+    with_uses(monkeypatch)
+    v = judge_race(race_copies(*answers, uses=uses))
+    assert (v.result, v.reason) == (result, reason)
+    assert v.successes == answers.count((200, REDEEMED))
+
+
+@pytest.mark.parametrize(("answers", "uses", "limit", "result"), [
+    # Each side is held to the limit, not to the other. The count grew past
+    # a limit of 1 by more than the two copies that said so: still a race.
+    (TWO_OF_FIVE, (10, 13), 1, "reproduced"),
+    # Five copies took a use past a limit of 4, but the count grew by 3, within it: the two disagree.
+    (((200, REDEEMED),) * 5, (3, 6), 4, "inconclusive"),
+    # One copy took a use and the count grew by 2, both within a limit of 2: no race.
+    (((200, REDEEMED), (409, USED), (409, USED)), (0, 2), 2, "not_reproduced"),
+], ids=["count-past-the-limit", "count-within-a-limit-of-4", "both-within-a-limit-of-2"])
+def test_the_count_is_held_to_the_limit_and_not_to_the_number_of_copies_that_took_a_use(monkeypatch, answers, uses, limit, result):
+    with_uses(monkeypatch)
+    v = judge_race(race_copies(*answers, uses=uses), limit=limit)
+    assert v.result == result, v.reason
+
+
+@pytest.mark.parametrize("pair", [(True, 3), (0, False), (-5, 0), (0, 2**31), ([0], 2), (0, {"n": 2}), ("0", 2), (0.0, 2)],
+                         ids=["bool-before", "bool-after", "negative", "past-the-max", "list", "map", "text", "fraction"])
+def test_a_count_the_tool_could_not_have_printed_backs_no_verdict(monkeypatch, pair):
+    # The judge is handed records and not the parser,
+    # so it holds each count to null or a whole number from 0 to 2^31 - 1 again, and a value of another type does not
+    # stop it.
+    with_uses(monkeypatch)
+    records = [{**r, "uses_before": pair[0], "uses_after": pair[1]} for r in race_copies(*TWO_OF_FIVE, uses=(0, 2))]
+    v = judge_race(records)
+    assert (v.result, v.reason) == ("inconclusive", "the row names a read of the action's uses, and the burst's copies do not carry one pair of counts from it")
+
+
+def test_a_race_row_that_names_a_read_takes_one_pair_from_every_copy(monkeypatch):
+    # The parser holds every line to one pair; the judge holds the records it is handed to that again.
+    with_uses(monkeypatch)
+    records = race_copies(*TWO_OF_FIVE, uses=(10, 12))
+    assert judge_race(records).result == "reproduced"
+    mixed = [records[0], *({**r, "uses_after": 13} for r in records[1:])]
+    assert judge_race(mixed).reason == "the row names a read of the action's uses, and the burst's copies do not carry one pair of counts from it"
+    one_short = [records[0], *({k: v for k, v in r.items() if k != "uses_before"} for r in records[1:])]
+    assert judge_race(one_short).result == "inconclusive"
+    # No copy succeeding is still read first: the action was not open to use, whatever its count says.
+    assert judge_race(race_copies(*[(409, USED)] * 5, uses=(10, 12))).reason == (
+        "all 5 copies arrived and none succeeded, so the action was not open to use and the burst shows nothing")
+
+
+def test_a_race_row_with_no_read_says_its_verdict_rests_on_the_replies_alone(monkeypatch):
+    without_uses(monkeypatch)
+    for answers, result in ((TWO_OF_FIVE, "reproduced"), (ONE_OF_FIVE, "not_reproduced")):
+        v = judge_race(race_copies(*answers), finding=race_finding(GUARDED_PATH))
+        assert v.result == result and v.reason.endswith(REPLIES_ALONE)
+    # A burst that read counts on a row with no read is judged on its replies alone too: the row is the rule.
+    assert judge_race(race_copies(*TWO_OF_FIVE, uses=(10, 10))).reason.endswith(REPLIES_ALONE)
 
 
 def test_a_table_without_the_race_part_judges_no_race_and_a_broken_one_stops_the_replay_parser(tmp_path, monkeypatch):

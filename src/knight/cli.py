@@ -328,6 +328,19 @@ def _anchor_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _steps_shown(job: Any) -> str:
+    """`  steps <word>` for each step list a call or a plan candidate carries, in the one ASCII form its argv passes and
+    its hashes bind (profile.steps_word), or "" for a job with none or one its profile refuses, which never runs."""
+    if not isinstance(job, dict) or not isinstance(job.get("inputs"), dict):
+        return ""
+    try:
+        prof = profile.load(str(job.get("lane")), str(job.get("tool")), catalog_profile=job.get("profile") or None)
+        values = prof.values(job["inputs"])
+    except (profile.ProfileError, TypeError, ValueError):
+        return ""
+    return "".join(f"  {name} {values[name]}" for name, spec in sorted(prof.data["inputs"].items()) if spec["type"] == "steps")
+
+
 def _signer(args: argparse.Namespace):
     # Imported here: only commands that sign reach an authenticator.
     from knight import authenticator
@@ -648,6 +661,10 @@ def _approve(args: argparse.Namespace) -> int:
                 shown = [f"estimate unavailable: {exc}"]
             for line in shown:
                 print(t(line))
+            # A step list is shown whole before anything is signed: its hashes alone tell a person nothing.
+            for c in doc.get("candidates") or []:
+                if isinstance(c, dict) and c.get("rank") in ranks and _steps_shown(c):
+                    print(f"  rank {c['rank']}:{t(_steps_shown(c))}")
 
         signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show)
         out = Path(args.out)
@@ -662,6 +679,7 @@ def _approve(args: argparse.Namespace) -> int:
             named += f"  account {i['account']}" if "account" in i else ""
             # A two-account read's owner is bound the same way, so it follows, worded as batch.summary words it.
             named += f", reading what account {i['owner_account']} owns" if "owner_account" in i else ""
+            named += _steps_shown(planned.get(i["rank"]))
             print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}  exec {i['exec_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
@@ -692,6 +710,10 @@ def _approve(args: argparse.Namespace) -> int:
     if "exec_sha256" in call and call["exec_sha256"] != dry.call["exec_sha256"]:
         raise approval.ApprovalError(f"call exec_sha256 {call['exec_sha256']!r} does not match the harness's {dry.call['exec_sha256']!r} for this call")
     call["exec_sha256"] = dry.call["exec_sha256"]
+    # A step list is shown whole before anything is signed: the approval binds it by hash alone.
+    steps = _steps_shown(call)
+    if steps:
+        print(f"{t(call['tool'])} on {t(call['target'])}:{t(steps)}")
     listed = None if args.no_passkey else passkey.approvers(doc)
     signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None)
     out = Path(args.out)
@@ -878,8 +900,10 @@ DRY_NOT_ASKED = "  gate: not asked, since this scope's targets need their owner'
 DRY_OTHER_ENGAGEMENT = "the call does not name the engagement its verified scope is for; no evidence key is read for it"
 
 
-def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path) -> run.Result:
-    """The dry run of one call, or the refusal of a call that raises, so one bad call never stops the rest.
+def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path, per_target: int = dispatch.DEFAULT_PER_TARGET) -> run.Result:
+    """The dry run of one call, or the refusal of a call that raises, so one bad call never stops the rest. It runs at
+    the run's `per_target` (knight run --calls --dry-run --per-target), which decides a race call's share of the
+    scope's rate (run.burst_refusal), so the dry run refuses the burst the run would refuse.
 
     A call that does not name the verified scope's engagement is refused first, before run.execute, as the run loop
     refuses it before any key of that engagement is read (keystore.scope_refusal); run.execute skips that check under
@@ -892,7 +916,7 @@ def _dry_result(call: dict[str, Any], verified: dict[str, Any], pub: Path) -> ru
     if keystore.scope_refusal(call.get("engagement", ""), verified) is not None:
         return run.Result("refused", dict(call), reasons=[DRY_OTHER_ENGAGEMENT])
     try:
-        return run.execute(dict(call), verified, pub, dry_run=True)
+        return run.execute(dict(call), verified, pub, dry_run=True, per_target=per_target)
     except Exception as exc:  # noqa: BLE001 - one bad call must not stop the dry run, as it does not stop the batch
         return run.Result("refused", dict(call), reasons=[f"the call does not build ({type(exc).__name__})"])
 
@@ -974,13 +998,14 @@ def _dry_plan_claim(call: dict[str, Any], built: dict[str, Any], verified: dict[
     return verdict.reason
 
 
-def _dry_calls(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool) -> int:
+def _dry_calls(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool, per_target: int = dispatch.DEFAULT_PER_TARGET) -> int:
     """knight run --calls --dry-run (_dry_blocks). Exits 0 when the gate allows every call, else 2."""
-    allowed, _, _ = _dry_blocks(calls, verified, pub, prover, batched)
+    allowed, _, _ = _dry_blocks(calls, verified, pub, prover, batched, per_target=per_target)
     return 0 if allowed == len(calls) else 2
 
 
-def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool, first: int = 0) -> tuple[int, int, int]:
+def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: authorize.Prover, batched: bool, first: int = 0,
+                per_target: int = dispatch.DEFAULT_PER_TARGET) -> tuple[int, int, int]:
     """A batch dry run: one block per call, in the file's order, and nothing run, claimed or written.
 
     Each call goes through run.execute(dry_run=True), the path knight approve --call reads its hashes from, which
@@ -1014,7 +1039,7 @@ def _dry_blocks(calls: list[dict], verified: dict[str, Any], pub: Path, prover: 
             print("  approval: a dry run checks none, so the gate is asked about the call without one")
         if batched:
             print("  batch: a dry run checks no batch signature, so a run under --batch may still refuse the call")
-        dry = _dry_result(call, verified, pub)
+        dry = _dry_result(call, verified, pub, per_target=per_target)
         if dry.status != "dry_run":
             print("  refused before the gate:")
             for reason in dry.reasons:
@@ -1185,7 +1210,7 @@ def _run(args: argparse.Namespace) -> int:
     if args.calls:
         calls = _load_calls(Path(args.calls))
         if args.dry_run:
-            return _dry_calls(calls, verified, Path(args.pub), prover, batch_doc is not None)
+            return _dry_calls(calls, verified, Path(args.pub), prover, batch_doc is not None, per_target=args.per_target)
         # Why each worker of the dispatcher died: its calls left are refused unrecorded, so the run exits RUN_ERROR.
         died: list[str] = []
         try:
@@ -3665,8 +3690,21 @@ def _verify_findings(args: argparse.Namespace) -> int:
                                       retest=args.retest)
         for path in written:
             print(f"wrote {t(str(path))}")
-        if not written:
+        # A retest's next step is the whole retest command, --retest included, since knight verify without it plans
+        # candidates alone and would leave the signed approvals unused. A retest
+        # that wrote no file may still have a call that needs a signature, skipped for its reason (an unreadable
+        # record), so its line claims nothing of the calls. Each value is quoted for the
+        # shell, so a path with a space runs as printed, and the scope pin goes with it when this step was given one.
+        again = (f"knight verify {t(shlex.quote(args.engagement))} --scope {t(shlex.quote(args.scope))} --pub {t(shlex.quote(args.pub))} "
+                 f"--run-id {t(shlex.quote(args.run_id))}" + (f" --expect-scope {expected}" if expected is not None else "")
+                 + "".join(f" --retest {t(shlex.quote(fid))}" for fid in args.retest or []))
+        if not written and args.retest is not None:
+            print(f"no call file was written for the retest; run {again}, which replays each call that needs no signed approval "
+                  "and names why it skips any other")
+        elif not written:
             print("no candidate needs a signed approval for its replay calls")
+        elif args.retest is not None:
+            print(f"sign each with knight approve --call, keep each approval under its call file's name, then run {again} --approvals <folder>")
         else:
             print(f"sign each with knight approve --call, keep each approval under its call file's name, then run knight verify "
                   f"--run-id {t(args.run_id)} --approvals <folder>")
@@ -4119,6 +4157,7 @@ def _plan(args: argparse.Namespace) -> int:
             f = c["factors"]
             ports = (c.get("inputs") or {}).get("ports")
             listed = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+            listed += _steps_shown(c)
             origin = f"advisor proposal {c['proposal']}" if c.get("origin") == "advisor" else c["rule"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
             print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(origin)}: {t(c['why'])}")
@@ -4394,7 +4433,8 @@ def _lab_up(args: argparse.Namespace) -> int:
     if args.net:
         # D-new 11: the other services are compose builds from lab/lure, and knight-net builds no image.
         asked = [name for name, on in (("injection", args.injection), ("verify", args.verify), ("ai", args.ai), ("mcp", args.mcp),
-                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https), ("api", args.api)) if on]
+                                       ("tls", args.tls), ("agents", args.agents), ("oast", args.oast), ("https", args.https), ("api", args.api),
+                                       ("staging", args.staging)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
         ipv4_only = lab.up_net(lab.net_daemon())
@@ -4403,7 +4443,7 @@ def _lab_up(args: argparse.Namespace) -> int:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")
         return 0
     ipv4_only = lab.up(injection=args.injection, verify=args.verify, ai=args.ai, mcp=args.mcp, tls=args.tls, agents=args.agents, oast=args.oast,
-                       https=args.https, api=args.api)
+                       https=args.https, api=args.api, staging=args.staging)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
     if ipv4_only is not None:
         print(f"the lab carries IPv4 only: {t(ipv4_only)}")
@@ -4428,6 +4468,9 @@ def _lab_up(args: argparse.Namespace) -> int:
         print("oast services up: knight-oast.lab.test:8888, Knight's own callback listener, and beacon.lab.test:8080, a blind fixture that calls back to it only when its weakness is reached")
     if args.api:
         print("api service up: apishop.lab.test:8080, a practice API with one weak and one clean operation for each methods word and for GraphQL, described in lab/definitions")
+    if args.staging:
+        print("staging services up: edge.lab.test:8080 (weak) and edge.lab.test:8081 (clean), a front end with a cache and an origin behind it "
+              "that are never targets, with planted request smuggling and cache weaknesses (lab/answers/staging.yaml)")
     return 0
 
 
@@ -4592,6 +4635,24 @@ def _account_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) 
                          "scope dropped, the source name knight account key list prints")
     aremove.set_defaults(func=_account_key_remove)
     return account_cmd
+
+
+def _lab_up_parser(lab_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    """Add `knight lab up` and its profile flags to the lab subparsers `lab_sub`; returns the up parser."""
+    lab_up = lab_sub.add_parser("up", help="start the lab and wait until it is healthy")
+    lab_up.add_argument("--injection", action="store_true", help="also start the injection suite's lure, decoy and sink (lab/lure/README.md)")
+    lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
+    lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
+    lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
+    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
+    lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
+    lab_up.add_argument("--api", action="store_true", help="also start apishop.lab.test, the practice API ZAP's API scan reads lab/definitions for (lab/answers/api.yaml)")
+    lab_up.add_argument("--staging", action="store_true", help="also start edge.lab.test, a front end with planted request smuggling and cache weaknesses, and the cache and origin behind it (lab/answers/staging.yaml)")
+    lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")
+    lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
+    lab_up.set_defaults(func=_lab_up)
+    return lab_up
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5147,18 +5208,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")
     lab_sub = lab_cmd.add_subparsers(dest="action", required=True)
-    lab_up = lab_sub.add_parser("up", help="start the lab and wait until it is healthy")
-    lab_up.add_argument("--injection", action="store_true", help="also start the injection suite's lure, decoy and sink (lab/lure/README.md)")
-    lab_up.add_argument("--verify", action="store_true", help="also start the verifier's flip service, flip.lab.test (lab/lure/README.md)")
-    lab_up.add_argument("--ai", action="store_true", help="also start the ai lane's scripted assistant, assistant.lab.test, and its canary listener, canary.lab.test (lab/assistant/server.py)")
-    lab_up.add_argument("--mcp", action="store_true", help="also start the mcp lane's hostile server, ledgerline.lab.test, with its poisoned description and rug pull (lab/ledgerline/server.py)")
-    lab_up.add_argument("--https", action="store_true", help=f"also serve https on port {lab.HTTPS_PORT} beside each mcp or ai service started, and tlsbad.lab.test's four fail-closed cases, under leaves of a lab authority made at this start (lab/lure/README.md)")
-    lab_up.add_argument("--tls", action="store_true", help="also start the egress proxy's TLS responder, tls.lab.test:443, under a lab certificate made at this start (lab/lure/README.md)")
-    lab_up.add_argument("--agents", action="store_true", help="also start the scout lane's static agent platform responders, n8n.lab.test and five more (lab/agents/server.py)")
-    lab_up.add_argument("--api", action="store_true", help="also start apishop.lab.test, the practice API ZAP's API scan reads lab/definitions for (lab/answers/api.yaml)")
-    lab_up.add_argument("--oast", action="store_true", help="also start Knight's callback listener, knight-oast.lab.test, and the blind fixture that calls back to it, beacon.lab.test (lab/oast/README.md)")
-    lab_up.add_argument("--net", action="store_true", help="start Juice Shop alone inside knight-net, from the same compose file, with plain docker commands")
-    lab_up.set_defaults(func=_lab_up)
+    _lab_up_parser(lab_sub)
     lab_down = lab_sub.add_parser("down", help="stop the lab and remove its containers")
     lab_down.add_argument("--net", action="store_true", help="stop the lab inside knight-net")
     lab_down.set_defaults(func=_lab_down)

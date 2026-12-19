@@ -138,7 +138,7 @@ from typing import Any
 from knight import (approval, audit, authorize, batch, credential, daemons, decision, dispatch, failure, findings, gate, keystore, lab, notes,
                     parse, profile, records, run, scope, toolkey, tools)
 from knight import plan as plans
-from knight.verify import access, ai, web
+from knight.verify import access, ai, web  # noqa: F401  # access: the swap judge findings runs, kept reachable as verifier.access
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
 Key = tuple[str, int, str, str, str]
@@ -362,6 +362,8 @@ class Report:
     callbacks: list[dict[str, Any]] = field(default_factory=list)
     # The two-account read's candidates (swaps): judged on each one's swap call's own record, never replayed.
     swaps: list[dict[str, Any]] = field(default_factory=list)
+    # The WebSocket Origin candidates (upgrades): judged on each one's upgrade call's own record, never replayed.
+    upgrades: list[dict[str, Any]] = field(default_factory=list)
 
 
 def refusal(engagement: str) -> str | None:
@@ -387,8 +389,12 @@ RETEST_LANE = "finding {fid} is of lane {lane}, and only web findings are retest
 RETEST_CALLBACK = "finding {fid} was confirmed by a callback, and callback rows are not retested yet (decision R6)"
 # A two-account read's finding is judged on its swap call's own record, and a retest replays one request
 # with no account's session, so it is never retested: refused by name, not left to the replay table.
-RETEST_ACCESS = ("finding {fid} is a two-account read's finding, judged on its swap call's record, and a retest replays a "
-                 "request, so it is not retested")
+RETEST_ACCESS = ("finding {fid} is a two-account read's finding, judged on its swap or seed call's record, and a retest "
+                 "replays a request, so it is not retested")
+# A WebSocket Origin finding is judged on its upgrade call's own record in the same way, so it is refused
+# by name too.
+RETEST_UPGRADE = ("finding {fid} is a WebSocket Origin finding, judged on its upgrade call's record, and a retest replays a "
+                  "request, so it is not retested")
 RETEST_NO_CONTROL = ("finding {fid}'s row takes no control send, so nothing would show the target answered normally and a "
                      "retest could never show it fixed; it is not retested until its row in catalog/verification.yaml has a "
                      "retest control (decision R2)")
@@ -433,6 +439,8 @@ def plan_retest(engagement: str, finding_ids: list[str], verified_scope: dict[st
         raise VerifierError(RETEST_CALLBACK.format(fid=fid))
     if findings.is_access(f):
         raise VerifierError(RETEST_ACCESS.format(fid=fid))
+    if findings.judged_kind(f) is findings.UPGRADE_KIND:
+        raise VerifierError(RETEST_UPGRADE.format(fid=fid))
     why = web.replayable(f)
     if why is not None:
         raise VerifierError(RETEST_NOT_REPLAYABLE.format(fid=fid, why=why))
@@ -492,9 +500,10 @@ def plan(engagement: str, only: list[str] | None = None, *,
     groups: dict[tuple[str, Key, tuple[str, str], str | None], list[dict[str, Any]]] = {}
     skipped: list[tuple[dict[str, Any], str]] = []
     for f in candidates:
-        if _by_callback(f) or _by_swap(f):
+        if _by_callback(f) or _by_judged(f):
             # A blind finding only a callback confirms gets no replay call: verify judges it on a read of the listener. Nor
-            # does an access finding: verify judges it on its swap call's own record (_judge_swaps).
+            # does a finding of a kind of findings.RECORD_JUDGED: verify judges it on its call's own
+            # record (_judge_judged).
             continue
         hook = findings.lane_row(f.get("lane"), f"finding {f['id']}").replayable
         if hook is None:
@@ -774,7 +783,8 @@ def verify(
         built.append(g)
     groups = built
     report = Report(groups, skipped, callbacks=callbacks(engagement, only, public_key=public_key) if retesting is None else [],
-                    swaps=swaps(engagement, only, public_key=public_key) if retesting is None else [])
+                    swaps=swaps(engagement, only, public_key=public_key) if retesting is None else [],
+                    upgrades=judged(engagement, findings.UPGRADE_KIND, only, public_key=public_key) if retesting is None else [])
     if dry_run:
         report.skipped += [(f, Why(CALLBACK_DRY, SKIP_CALLBACK_ONLY)) for f in report.callbacks]
         return report
@@ -782,6 +792,7 @@ def verify(
         # No request to replay; the candidates only a callback confirms are still judged, on one read of the listener.
         report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
         report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key)
+        report.outcomes += _judge_judged(findings.UPGRADE_KIND, engagement, run_id, report.upgrades, public_key)
         return report
     # Every call replays a finding: the root is unwrapped here, once, and the run loop reads through this reader.
     reader = records.open(engagement).unlock()
@@ -827,6 +838,7 @@ def verify(
     # After the replays, so a halt or a pause they met is already in the chain: a halted engagement reads no listener.
     report.outcomes += _judge_callbacks(engagement, run_id, verified_scope, report.callbacks, public_key)
     report.outcomes += _judge_swaps(engagement, run_id, report.swaps, public_key)
+    report.outcomes += _judge_judged(findings.UPGRADE_KIND, engagement, run_id, report.upgrades, public_key)
     return report
 
 
@@ -1114,30 +1126,46 @@ def _append_callback(engagement: str, f: dict[str, Any], source: int, read: dict
     return Outcome(fid, verdict.result, verdict.reason, written)
 
 
+def _by_judged(f: dict[str, Any]) -> bool:
+    """Whether this candidate is of a kind of findings.RECORD_JUDGED: a web finding knight
+    verify judges on its source call's own record, never on a replay."""
+    return f.get("lane") == JUDGED and findings.judged_kind(f) is not None
+
+
 def _by_swap(f: dict[str, Any]) -> bool:
     """Whether this candidate is the two-account read's: a web finding knight verify judges on its swap
     call's own record, never on a replay."""
     return f.get("lane") == JUDGED and findings.is_access(f)
 
 
-def swaps(engagement: str, only: list[str] | None = None, *, public_key: Path | None = None) -> list[dict[str, Any]]:
-    """The access candidates, ordered by id; with `only`, the ones named. plan leaves them out of its groups and its
-    skips, since no call replays them, and has already refused a name in `only` that is no candidate. `public_key` is
-    plan's, as callbacks takes it."""
-    found = [f for f in findings.collect_complete(engagement, public_key=public_key) if f["status"] == "candidate" and _by_swap(f)]
+def judged(engagement: str, row: findings.RecordJudged, only: list[str] | None = None, *,
+           public_key: Path | None = None) -> list[dict[str, Any]]:
+    """The candidates of kind `row`, ordered by id; with `only`, the ones named. plan leaves them out of its groups and
+    its skips, since no call replays them, and has already refused a name in `only` that is no candidate. `public_key`
+    is plan's, as callbacks takes it."""
+    found = [f for f in findings.collect_complete(engagement, public_key=public_key)
+             if f["status"] == "candidate" and f.get("lane") == JUDGED and findings.judged_kind(f) is row]
     if only:
         found = [f for f in found if f["id"] in set(only)]
     return sorted(found, key=lambda f: str(f["id"]))
 
 
-def _judge_swaps(engagement: str, run_id: str, found: list[dict[str, Any]], public_key: Path | None = None) -> list[Outcome]:
-    """One verdict entry for each access candidate, judged on the swap record of the newest swap call that reported
-    it.
+def swaps(engagement: str, only: list[str] | None = None, *, public_key: Path | None = None) -> list[dict[str, Any]]:
+    """The access candidates (judged with the swap's row)."""
+    return judged(engagement, findings.SWAP_KIND, only, public_key=public_key)
 
-    Nothing is sent to the target and no call is made: verify/access.judge reads the vouched record alone. The call
-    must be one findings.swap_source_problem accepts, a done swap call of the finding's own engagement and target that
-    read the same object as the same two accounts, whose record holds a finished read; a record whose parse failed
-    holds none, so it gives no verdict. A halted engagement writes no verdict.
+
+def _judge_judged(row: findings.RecordJudged, engagement: str, run_id: str, found: list[dict[str, Any]],
+                  public_key: Path | None = None) -> list[Outcome]:
+    """One verdict entry for each candidate of kind `row`, judged on the record of the source findings.access_source
+    names: the newest call of the kind that reported it, except that of an access candidate's
+    swap and seed calls a seed call that planted its canary comes first.
+
+    Nothing is sent to the target and no call is made: the kind's judge reads the vouched record alone, the access kind's
+    by the judge its call's profile names (findings.access_verdict). The call must be one findings.source_problem accepts,
+    a done call of the kind's profile, a swap or seed call for an access candidate, of the finding's own engagement and
+    target, that reached the same place as the same accounts, whose record holds a finished result; a record whose
+    parse failed holds none, so it gives no verdict. A halted engagement writes no verdict.
     """
     if not found:
         return []
@@ -1151,42 +1179,58 @@ def _judge_swaps(engagement: str, run_id: str, found: list[dict[str, Any]], publ
         return [Outcome(f["id"], "unrecorded", f"findings.collect lists no finding at the head, so no verdict is written: {exc}") for f in found]
     reader = records.open(engagement).unlock()
     by_seq = {e["seq"]: e for e in entries}
+    name = row.block
     out = []
     for f in found:
         f = listed.get(f["id"], f)
-        source = max(s["chain_seq"] for s in f["sources"])
-        call = by_seq.get(source)
+        try:
+            # The newest seed call that planted its canary, else the newest source (findings.access_source); the verdict
+            # is appended after the head `at`, so every source the finding holds is before it.
+            source = findings.access_source(reader, f, by_seq, at + 1)
+        except records.RecordError as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"a record of a seeded read that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"))
+            continue
+        call = by_seq.get(source) if source is not None else None
         try:
             body = reader.read_record(call["data"]) if call is not None and isinstance(call.get("data"), dict) else None
         except records.RecordError as exc:
-            out.append(Outcome(f["id"], "unrecorded", f"the record of the swap call that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"))
+            out.append(Outcome(f["id"], "unrecorded", f"the record of the {name} call that reported finding {f['id']} cannot be read, so no verdict is written: {exc}"))
             continue
-        wrong = "it is not in the audit chain" if call is None else findings.swap_source_problem(f, call, body)
+        wrong = "it is not in the audit chain" if call is None else findings.source_problem(row, f, call, body)
         if wrong is not None:
-            out.append(Outcome(f["id"], "unrecorded", f"source entry {source} of finding {f['id']} is no swap record it may be judged on ({wrong}), "
+            out.append(Outcome(f["id"], "unrecorded", f"source entry {source} of finding {f['id']} is no {name} record it may be judged on ({wrong}), "
                                                       "so no verdict is written"))
             continue
         if call is None or not isinstance(body, dict):
             continue
         try:
-            # A marker the read's own request carries counts for nothing (findings.swap_marker_echoed).
-            result, reason = access.judge(body["swaps"][0], echoed=findings.swap_marker_echoed(body["call"]))
-        except access.JudgeError as exc:
-            out.append(Outcome(f["id"], "unrecorded", f"the swap record of finding {f['id']} is one the judge refuses, so no verdict is written: {exc}"))
+            # The kind's judge: for the swap's row the judge its call's profile names, where a swap's mode is its call's and
+            # a marker its own read carries counts for nothing (findings.access_verdict
+            # and swap_marker).
+            result, reason = row.judge(body)
+        except findings.JUDGE_ERRORS as exc:
+            out.append(Outcome(f["id"], "unrecorded", f"the {name} record of finding {f['id']} is one the judge refuses, so no verdict is written: {exc}"))
             continue
         evidence = reader.evidence_digest(body, call["data"]["record"])
-        out.append(_append_swap(engagement, f, call, evidence, result, reason, run_id, listed, at))
+        # Built at call time, so a test may patch either append, and a row with no append here fails with KeyError.
+        append = {findings.SWAP_KIND: _append_swap, findings.UPGRADE_KIND: _append_upgrade}[row]
+        out.append(append(engagement, f, call, evidence, result, reason, run_id, listed, at))
     return out
 
 
-def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str, reason: str, run_id: str,
-                 listed: dict[str, dict[str, Any]], at: int) -> Outcome:
-    """Append one verdict entry on an access finding, under a check that no verdict moved the finding first, that the
-    swap call it cites is in the chain, that no call that could report the finding again landed after entry `at`, and
+def _judge_swaps(engagement: str, run_id: str, found: list[dict[str, Any]], public_key: Path | None = None) -> list[Outcome]:
+    """_judge_judged with the swap's row: one verdict entry for each access candidate."""
+    return _judge_judged(findings.SWAP_KIND, engagement, run_id, found, public_key)
+
+
+def _append_judged(row: findings.RecordJudged, engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str,
+                   reason: str, run_id: str, listed: dict[str, dict[str, Any]], at: int) -> Outcome:
+    """Append one verdict entry on a finding of kind `row`, under a check that no verdict moved the finding first, that
+    the call it cites is in the chain, that no call that could report the finding again landed after entry `at`, and
     that the finding as the verdict would move it still fits its schema.
 
-    The entry holds a `swap` block in place of a replay's fields, naming the swap call's entry, and that call's
-    evidence. An inconclusive verdict moves nothing."""
+    The entry holds the kind's block (a `swap` or an `upgrade` block) in place of a replay's fields, naming the call's
+    entry, and that call's evidence. An inconclusive verdict moves nothing."""
     fid, source = f["id"], call["seq"]
     if fid not in listed:
         return Outcome(fid, "unrecorded", f"finding {fid} is not one findings.collect lists at audit entry {at}, so no verdict is written")
@@ -1197,24 +1241,28 @@ def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evide
         "record": None,
         "record_sha256": None,
         "evidence_sha256": evidence,
-        "swap": {"source_entry": source},
+        row.block: {"source_entry": source},
         "result": result,
         "reason": reason,
         "by": dict(findings.VERIFIER),
         **(_severity(listed[fid]) if KINDS[result] == VERIFIES else {}),
     }
-    row = findings.lane_row(f.get("lane"), f"finding {fid}")
+    lane = findings.lane_row(f.get("lane"), f"finding {fid}")
 
     def check(entries: list[dict[str, Any]]) -> str | None:
         moved = [e for e in entries if e.get("kind") in MOVES and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
         if moved:
             last = moved[-1]
             reopened = last.get("kind") == "finding_dropped" and any(s["chain_seq"] > last["seq"] for s in f["sources"])
-            if not reopened:
+            # A finding verified on a swap call that a seeded read which planted its canary followed: the reader listed it
+            # a candidate at `at` (findings._seed_reopens), and that read is the source judged here.
+            seeded = f["status"] == "candidate" and source > last["seq"] and \
+                (call["data"].get("tool"), call["data"].get("profile")) == findings.SEED_SOURCE
+            if not (reopened or seeded):
                 return f"finding {fid} was already moved by audit entry {last['seq']}, so no second verdict is written"
         if not any(e.get("seq") == source and e.get("kind") == "call" and e.get("hash") == call.get("hash") for e in entries):
             return f"source entry {source} for finding {fid} is not that call in the audit chain, so no verdict is written"
-        later = row.reported_after(f, at, entries, None)
+        later = lane.reported_after(f, at, entries, None)
         if later is not None:
             return (f"finding {fid} may have been reported again by audit entry {later}, after its sources were read at entry {at}, so no verdict "
                     "is written; it stays a candidate for the next knight verify")
@@ -1222,7 +1270,7 @@ def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evide
         if not to:
             return None
         seq = entries[-1]["seq"] + 1 if entries else 0
-        reproduce, verification = findings.swap_blocks(source, call["data"]["run_id"], evidence, result, reason, audit._now(), seq)
+        reproduce, verification = findings.judged_blocks(row, source, call["data"]["run_id"], evidence, result, reason, audit._now(), seq)
         wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
         if wrong:
             return f"finding {fid} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
@@ -1233,6 +1281,18 @@ def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evide
     except audit.AuditError as exc:
         return Outcome(fid, "unrecorded", str(exc))
     return Outcome(fid, result, reason, written)
+
+
+def _append_swap(engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str, reason: str, run_id: str,
+                 listed: dict[str, dict[str, Any]], at: int) -> Outcome:
+    """_append_judged with the swap's row: one verdict entry on an access finding."""
+    return _append_judged(findings.SWAP_KIND, engagement, f, call, evidence, result, reason, run_id, listed, at)
+
+
+def _append_upgrade(engagement: str, f: dict[str, Any], call: dict[str, Any], evidence: str, result: str, reason: str, run_id: str,
+                    listed: dict[str, dict[str, Any]], at: int) -> Outcome:
+    """_append_judged with the upgrade's row: one verdict entry on a WebSocket Origin finding."""
+    return _append_judged(findings.UPGRADE_KIND, engagement, f, call, evidence, result, reason, run_id, listed, at)
 
 
 def _calls(engagement: str, run_id: str) -> dict[str, dict[str, Any]]:

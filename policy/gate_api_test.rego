@@ -6,8 +6,9 @@ package knight.gate_api_test
 # call's typed inputs, defaults applied, and api_sha256 and api_scheme to its pin and scheme, and discards a caller's
 # values (profile.py api_fields). The gate allows the call only when that id names one entry for the call's target and
 # egress_port whose pin and scheme are the call's, the entry allows the methods and values words, and a destructive
-# scan, which sends DELETE, runs on a target the scope marks staging alone. Each refusal test first holds that the same
-# call is allowed before the one change it makes.
+# scan, which sends DELETE, runs on a target the scope marks staging alone and, as a staging-only call does, only while
+# every scope target not marked staging that is no address or range has a key in the scope's resolved record. Each
+# refusal test first holds that the same call is allowed before the one change it makes.
 
 import rego.v1
 
@@ -31,7 +32,11 @@ entry := {
 
 with_entries(s, entries) := object.union(s, {"api_definitions": entries})
 
-api_scope := with_entries(g.scope, [entry])
+# The tests' scope with a resolved record for its two names, as the staging tests' scope has it: a destructive scan
+# fails closed while a scope target not marked staging that is no address or range has no key there.
+recorded := object.union(g.scope, {"resolved": {"juice-shop": ["10.20.0.6"], "keycloak": ["10.20.0.9"]}})
+
+api_scope := with_entries(recorded, [entry])
 
 envs(s, rows) := object.union(s, {"environments": rows})
 
@@ -54,6 +59,8 @@ A(i, s) if gate.allow with input as i with data.scope as s with time.now_ns as g
 
 D(i, s) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as g.noon
 
+W(i, s) if gate.run_wide with input as i with data.scope as s with time.now_ns as g.noon
+
 no_id := "\"zap\" reads an API definition and the call carries no api_definition; Knight sets it only when exactly one api_definitions entry of the signed scope lists the call's definition for its target, port and scheme"
 
 unlisted(id) := sprintf("\"zap\" may read only an API definition the signed scope lists, and api_definition %q is not in its api_definitions", [id])
@@ -71,6 +78,10 @@ examples_refused(id) := sprintf("api_definition %q of the signed scope does not 
 staging_target(t, e) := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and target %q matches scope target %q, which is not marked staging in the scope's environments", [t, e])
 
 staging_address(a, t, e) := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [a, t, e])
+
+staging_shared(a, t, e) := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and resolved address %q of %q is in the scope's resolved record for scope target %q, which is not marked staging in the scope's environments, so one front end may serve both", [a, t, e])
+
+staging_unrecorded(e) := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and scope target %q, which is not marked staging in the scope's environments, has no key in the scope's resolved record, so the gate cannot tell whether it shares the call's front end; list its A and AAAA addresses under resolved and sign the scope again, until knight scope resolve writes them", [e])
 
 test_the_catalog_classes_zap_api_exploit_with_one_port_and_data_change_never_auto if {
 	data.catalog.tools.zap.profiles.api == "exploit"
@@ -190,7 +201,7 @@ test_examples_the_entry_does_not_list_are_denied if {
 	examples_refused("apishop") in D(with_call({"api_values": "examples"}), fixed_only)
 }
 
-# Destructive passes only when the entry lists it AND the target carries the staging marker. Six
+# Destructive passes only when the entry lists it AND the target carries the staging marker. Seven
 # ways the marker is missing, each refused with its own words; the same call is allowed on the staged scope first.
 destructive := with_call({"api_methods": "destructive"})
 
@@ -215,6 +226,85 @@ test_a_destructive_scan_whose_address_is_in_an_unstaged_target_is_denied if {
 	staging_address("10.20.0.5", "juice-shop", "10.20.0.0/24") in D(at, half)
 }
 
+# The address rule reads the scope's resolved record, so a production name the record
+# gives the call's own address refuses a destructive scan too. Failed before the fix: the scan was allowed.
+test_a_destructive_scan_whose_address_the_resolved_record_gives_an_unstaged_name_is_denied if {
+	at := object.union(destructive, {"resolved_address": "10.20.0.5"})
+
+	# The production name's record lists another address, as a destructive scan needs.
+	both := object.union(staged, {"targets": array.concat(api_scope.targets, ["dvwa"]), "resolved": {"dvwa": ["10.20.0.7"]}})
+	A(at, both)
+	shared := object.union(both, {"resolved": {"dvwa": ["10.20.0.5"]}})
+	not A(at, shared)
+	D(at, shared) == {staging_shared("10.20.0.5", "juice-shop", "dvwa")}
+
+	# A production range that holds the address and a production name the record gives it are each named once, each in
+	# its own words; the call's own production name, which the record gives its own address, is named once, by its
+	# name.
+	half := object.union(shared, {"environments": [row("juice-shop", "staging")]})
+	D(at, half) == {staging_address("10.20.0.5", "juice-shop", "10.20.0.0/24"), staging_shared("10.20.0.5", "juice-shop", "dvwa")}
+	own := object.union(envs(api_scope, [row("10.20.0.0/24", "staging")]), {"resolved": {"juice-shop": ["10.20.0.5"]}})
+	A(at, object.union(own, {"environments": [row("10.20.0.0/24", "staging"), row("juice-shop", "staging")]}))
+	D(at, own) == {staging_target("juice-shop", "juice-shop")}
+
+	# A destructive scan outside the scope gets no shared front end reason, and a read scan on the shared address none
+	# at all.
+	outside := object.union(at, {"target": "bank.example"})
+	not A(outside, shared)
+	every r in D(outside, shared) {
+		not contains(r, "resolved record")
+	}
+	A(with_call({"resolved_address": "10.20.0.5"}), shared)
+	count(D(with_call({"resolved_address": "10.20.0.5"}), shared)) == 0
+}
+
+# A destructive scan beside a production name with no key in the resolved
+# record ran, since the API rule read the two older staging sets alone, and the answer that picks the address the DELETE
+# lands on can be that name's own. It now fails closed as a staging-only call does, in its own words, and the refusal
+# is the scope's, so it is run-wide unless the scan's own target or address is refused for staging too. Failed before
+# the fix: the scan was allowed.
+test_a_destructive_scan_fails_closed_while_a_production_name_has_no_record if {
+	bare := object.union(staged, {"targets": array.concat(api_scope.targets, ["dvwa"])})
+	recorded_bare := object.union(bare, {"resolved": {"dvwa": ["10.20.0.7"]}})
+	A(destructive, recorded_bare)
+	not W(destructive, recorded_bare)
+	not A(destructive, bare)
+	D(destructive, bare) == {staging_unrecorded("dvwa")}
+	W(destructive, bare)
+
+	# An entry the gate reads as no address or range needs a key too.
+	wild := object.union(staged, {"targets": array.concat(api_scope.targets, ["*.shop.example"])})
+	D(destructive, wild) == {staging_unrecorded("*.shop.example")}
+	W(destructive, wild)
+
+	# A key with no address, or a staging mark, lets the scan run; a read or write scan, or another zap profile that
+	# carries the word, needs neither and is not run-wide.
+	A(destructive, object.union(bare, {"resolved": {"dvwa": []}}))
+	A(destructive, object.union(bare, {"environments": [row("juice-shop", "staging"), row("10.20.0.0/24", "staging"), row("dvwa", "staging")]}))
+	A(call, bare)
+	not W(call, bare)
+	A(with_call({"api_methods": "write"}), bare)
+	active := object.union(d.on(d.signed_active, "knight-net"), {"api_methods": "destructive"})
+	A(active, bare)
+	count(D(active, bare)) == 0
+	not W(active, bare)
+
+	# A scan whose own target or address is refused for staging gives that reason too, which counts toward the pause, and
+	# its own target with no key is named once, by its target words. A scan outside the scope gets no staging reason.
+	half := object.union(bare, {"environments": [row("juice-shop", "staging")]})
+	at := object.union(destructive, {"resolved_address": "10.20.0.5"})
+	D(at, half) == {staging_address("10.20.0.5", "juice-shop", "10.20.0.0/24"), staging_unrecorded("dvwa")}
+	not W(at, half)
+	own := envs(with_entries(object.union(g.scope, {"resolved": {"keycloak": ["10.20.0.9"]}}), [entry]), [row("10.20.0.0/24", "staging")])
+	D(destructive, own) == {staging_target("juice-shop", "juice-shop")}
+	not W(destructive, own)
+	outside := object.union(destructive, {"target": "bank.example"})
+	every r in D(outside, bare) {
+		not startswith(r, "a destructive API scan sends DELETE")
+	}
+	not W(outside, bare)
+}
+
 test_a_destructive_scan_whose_name_is_unstaged_though_its_network_is_staged_is_denied if {
 	A(destructive, staged)
 	net_only := envs(api_scope, [row("10.20.0.0/24", "staging")])
@@ -231,7 +321,7 @@ test_a_destructive_scan_when_another_target_is_staged_is_denied if {
 
 test_a_destructive_scan_the_entry_does_not_list_is_denied_even_on_staging if {
 	A(destructive, staged)
-	listed := envs(with_entries(g.scope, [object.union(entry, {"methods": ["read", "write"]})]), [row("juice-shop", "staging"), row("10.20.0.0/24", "staging")])
+	listed := envs(with_entries(recorded, [object.union(entry, {"methods": ["read", "write"]})]), [row("juice-shop", "staging"), row("10.20.0.0/24", "staging")])
 	not A(destructive, listed)
 	every r in D(destructive, listed) {
 		not startswith(r, "a destructive API scan sends DELETE")

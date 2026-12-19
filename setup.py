@@ -1,4 +1,4 @@
-"""Build hook: bundle the gate, catalog, profiles, guard, crawler, both zap folders, the seccomp
+"""Build hook: bundle the gate, catalog, profiles, guard, browser, crawler, both zap folders, the seccomp
 profiles, garak, osint fetcher, replay tool, lab, schemas, example scopes, config, the recorded
 demo bundle and the stand-alone bundle checker into the package.
 
@@ -13,7 +13,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "egress", "crawler", "zap", "zap-active", "seccomp", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo", "checker"]
+RESOURCES = ["policy", "catalog", "profiles", "guard", "broker", "egress", "browser", "crawler", "zap", "zap-active", "seccomp", "garak", "osint", "replay", "lab", "schemas", "examples/scope", "config", "demo", "checker"]
 
 
 class BundleResources(build_py):

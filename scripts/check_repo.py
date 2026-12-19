@@ -299,7 +299,7 @@ MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
 
 # The tools the gate allows that had no profile file when the grandfather list was made. knight run refuses each of
 # them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.
-GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+GRANDFATHER_CEILING = frozenset({"garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
 
 # Decision D9 (policy/gate.rego d9_signed_only): exploit class work in lane web runs only on its own signed approval
 # when the catalog lists data_change or credential_use for it, in the tool's never_auto or the profile's
@@ -323,11 +323,13 @@ KEY_PLACES = frozenset({"env", "environment", "key_file"})
 # these two profiles of tools that do (the decision's note of 2026-11-23), and check_key_delivery refuses
 # credential_delivery on every other profile of a lane whose tools speak HTTP. The audience file ships since
 # M5-key-route K3 and the call_token file is the key route's call_token half. A third is the sign-in profile, which
-# takes a lab test account's sealed password on its standard input.
+# takes a lab test account's sealed password on its standard input; the swap profile
+# and the seed profile take two, the owner's and the actor's, and the upgrade profile takes one.
 # src/knight/toolkey.py PROFILES and src/knight/accounts.py PROFILES together are the same list, held equal by
 # tests/test_profile.py.
 STDIN_KEY_PROFILES = ("profiles/mcp/mcp-call.call_token.yaml", "profiles/mcp/mcp-fuzz.audience.yaml",
-                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml")
+                      "profiles/web/signin.account.yaml", "profiles/web/signin.swap.yaml", "profiles/web/signin.seed.yaml",
+                      "profiles/web/signin.upgrade.yaml")
 HTTP_LANES = ("ai", "mcp", "osint", "web")
 STDIN_KEY_RULE = ("names credential_delivery, which among the profiles of a tool that speaks HTTP only "
                   f"{' and '.join(STDIN_KEY_PROFILES)} may name (decision 0043, note of 2026-11-23)")
@@ -587,6 +589,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     statuses = {"current", "deprecated", "proposed", "retired"}
     tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in under(ROOT / "docs/tools", "*.md"))
     known = tracked.files(ROOT)
+    browsers = browser_folders(ROOT)
     lanes: set[str] = set()
     for name, t in data["tools"].items():
         missing = required - t.keys()
@@ -648,6 +651,18 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             most, cap = t["max_output_mb"], max_output_mb()
             if isinstance(most, bool) or not isinstance(most, int) or not 1 <= most <= cap:
                 errors.append(f"catalog: {name} max_output_mb {most!r} must be a whole number of MiB from 1 to {cap}")
+        # The gate runs a profile listed under browser_profiles only on knight-net, in the web lane.
+        # The list names the tool's own profiles, at least one. The gate reads a key that is present and null,
+        # as `browser_profiles:` with nothing after it is, as no mark at all, so an emptied mark has its own reason.
+        browser_marks = t.get("browser_profiles")
+        if "browser_profiles" in t and browser_marks is None:
+            errors.append(f"catalog: {name} browser_profiles is present and null, which the gate reads as no mark at all; "
+                          "list the tool's browser profiles under it or remove the key")
+        elif "browser_profiles" in t and not (isinstance(browser_marks, list) and browser_marks
+                                            and all(isinstance(p, str) for p in browser_marks)
+                                            and set(browser_marks) <= set(t.get("profiles") or {})):
+            errors.append(f"catalog: {name} browser_profiles must be a non-empty list of profiles the tool's profiles map names")
+        browser_set = {p for p in browser_marks if isinstance(p, str)} if isinstance(browser_marks, list) else set()
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
@@ -668,6 +683,20 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 built = {str(t.get(key, "")).rstrip("/")} | ({str(e) for e in extras} if key == "wrapper" and isinstance(extras, list) else set())
                 if "build" in data and data["build"] not in built:
                     errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s {key} folder")
+                # A profile that builds a browser image folder is marked, and a marked one builds from such a folder, so
+                # the gate's daemon rule knows every browser: a new one without the mark fails here, not in the gate.
+                build = str(data["build"]).rstrip("/") if "build" in data else None
+                is_marked = isinstance(cp, str) and cp in browser_set
+                if build in browsers and cp is None:
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {build}/, a browser image folder, so it needs a catalog_profile "
+                                  f"that {name}'s browser_profiles lists; the gate runs a browser only on knight-net, in the web lane")
+                elif build in browsers and not is_marked:
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {build}/, a browser image folder, so {name}'s browser_profiles "
+                                  f"must list its catalog profile {cp}; the gate runs a browser only on knight-net, in the web lane")
+                elif is_marked and build not in browsers:
+                    folders = ", ".join(f"{b}/" for b in sorted(browsers)) or "none in this tree"
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {f'{build}/' if build else 'no folder'} as {name}'s browser profile "
+                                  f"{cp}, and a browser profile builds from a browser image folder ({folders})")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
         single = t.get("single_port", [])
         if not isinstance(single, list) or not set(single) <= set(t.get("profiles") or {}):
@@ -2133,14 +2162,21 @@ def check_trust_roots(errors: list[str]) -> None:
             errors.append(f"{table}: {name} names no third-party tool in catalog/tools.yaml")
 
 
+def utc_today() -> dt.date:
+    """Today's date in Coordinated Universal Time, the date supply.fetch holds a lock's cooldown to; a test sets it."""
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def check_tool_locks(errors: list[str]) -> None:
     """Each build folder with a trust row holds a tracked tool lock that matches its row and its folder's pins.
 
     The lock sits in the folder, so the folder hash covers it (launch plan D3, option A); supply.lock_problems reads
     each lock as the run time does, and a lock git does not track would be covered by a local build's hash and by no
-    one else's.
+    one else's. A lock that came out inside its trust row's cooldown is reported in fetch's words: an exempt tool's, as
+    its install refuses it, and every other lock's too,
+    a Go build's from source among them.
     """
-    found = supply.lock_problems(ROOT)
+    found = supply.lock_problems(ROOT, today=utc_today())
     names = set(tracked.files(ROOT))
     for path in ROOT.glob(f"*/{supply.LOCK}"):
         name = f"{path.parent.name}/{supply.LOCK}"
@@ -2286,14 +2322,19 @@ def check_techniques(errors: list[str], text: str | None = None) -> None:
 
 
 def check_seccomp(errors: list[str]) -> None:
-    """Knight's seccomp profiles are Docker's default less a removal list, and every exploit class profile names one.
+    """Knight's seccomp profiles are Docker's default less a removal list, or plus an add list, and every exploit class
+    profile names one.
 
     The vendored seccomp/docker-default.json has the SHA-256 seccomp/README.md records, from moby's profiles repository
     at the commit it records. Each seccomp/<name>.remove names system calls the default allows, each once, and
-    seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two; every other JSON
-    file there has a removal list. A profile file naming `seccomp` names one of those files, is a runc profile, has no
+    seccomp/<name>.json beside it is byte for byte what scripts/make_seccomp.py writes from the two. Each
+    seccomp/<name>.add names, each once, only calls of make_seccomp.ADD_RULES, the namespace calls Chromium's sandbox
+    needs, has no removal list beside it, and its seccomp/<name>.json is what the script writes and keeps every rule
+    and key of the default as it is, its own rules after them. Every other JSON file there has one of the two lists.
+    A profile file naming `seccomp` names one of those files, is a runc profile, has no
     `resolve_argv` of its own and never names the default itself; an exploit class profile, and a profile that takes a
-    finding (seccomp_holder), names one, whose removal list takes out at least SECCOMP_FLOOR (C3). profile.validate holds the key to a plain name, the runc class and no resolve step of its own at load, and
+    finding (seccomp_holder), names one, whose removal list takes out at least SECCOMP_FLOOR (C3). profile.validate
+    holds the key to a plain name, the runc class and no resolve step of its own at load, and
     binding.members and container._seccomp_copy, which Docker._run calls before the call's commit, refuse a named file
     that is gone.
     """
@@ -2350,8 +2391,46 @@ def check_seccomp(errors: list[str]) -> None:
             errors.append(f"{at}: has no {out_at} beside it; run scripts/make_seccomp.py")
         elif out.read_bytes() != make_seccomp.cut(default, names):
             errors.append(f"{out_at}: is not what scripts/make_seccomp.py writes from {default_at} and {at}; run it")
+    added = {p.stem for p in under(folder, "*.add")}
+    allowed_adds = ", ".join(make_seccomp.ADD_RULES)
+    for add in under(folder, "*.add"):
+        at = add.relative_to(ROOT).as_posix()
+        try:
+            names = make_seccomp.names(add.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            errors.append(f"{at}: cannot be read: {exc}")
+            continue
+        if not names:
+            errors.append(f"{at}: names no syscall")
+        for name in sorted({n for n in names if names.count(n) > 1}):
+            errors.append(f"{at}: names {name} more than once")
+        unknown = [n for n in names if n not in make_seccomp.ADD_RULES]
+        for name in unknown:
+            errors.append(f"{at}: {name} is not one of the namespace calls Chromium's sandbox needs ({allowed_adds})")
+        if add.stem in cut:
+            errors.append(f"{at}: {make_seccomp.FOLDER}/{add.stem}.remove sits beside it; a Knight seccomp profile "
+                          "either adds to the default or removes from it")
+        if default is None:
+            continue
+        out = add.with_suffix(".json")
+        out_at = out.relative_to(ROOT).as_posix()
+        if not out.is_file():
+            errors.append(f"{at}: has no {out_at} beside it; run scripts/make_seccomp.py")
+            continue
+        written = out.read_bytes()
+        if unknown or written != make_seccomp.extend(default, names):
+            errors.append(f"{out_at}: is not what scripts/make_seccomp.py writes from {default_at} and {at}; run it")
+        try:
+            base, doc = json.loads(default), json.loads(written)
+            kept = (isinstance(doc, dict) and {k: v for k, v in doc.items() if k != "syscalls"} == {k: v for k, v in base.items() if k != "syscalls"}
+                    and isinstance(doc.get("syscalls"), list) and doc["syscalls"][:len(base["syscalls"])] == base["syscalls"])
+        except ValueError:
+            kept = False
+        if not kept:
+            errors.append(f"{out_at}: drops or changes a rule or key of {default_at}; an add list only appends rules "
+                          "after the default's")
     shipped = {p.stem for p in under(folder, "*.json") if p.name != make_seccomp.DEFAULT}
-    for stem in sorted(shipped - cut):
+    for stem in sorted(shipped - cut - added):
         errors.append(f"{make_seccomp.FOLDER}/{stem}.json: has no {make_seccomp.FOLDER}/{stem}.remove; every Knight seccomp profile is cut from {default_at} by one")
     for f in under(ROOT / "profiles", "*/*.yaml"):
         at = f.relative_to(ROOT).as_posix()
@@ -2380,6 +2459,60 @@ def check_seccomp(errors: list[str]) -> None:
         if "resolve_argv" in data:
             # run.resolve runs such a profile as its own lookup, under an Isolation that binds no seccomp hash.
             errors.append(f"{at}: seccomp {named!r} is refused on a profile with its own resolve_argv; its name lookup runs the same profile under no bound seccomp hash")
+
+
+# --- Chromium's own sandbox -----------------------------
+
+# The spellings that turn Chromium's sandbox, or its setuid layer, off: a command line switch, or Playwright's launch
+# option set false in Python or in JavaScript, bare or as a quoted key.
+SANDBOX_OFF = re.compile(
+    r"(?<![\w-])--(?:no-sandbox|disable-setuid-sandbox)(?![\w-])"
+    r"|[\"']?\b(?:chromium_sandbox|chromiumSandbox)\b[\"']?\s*[=:]\s*(?:False|false)\b"
+)
+
+
+# A browser image folder is a build folder whose Dockerfile or Containerfile builds from an image of Playwright's own
+# repository, at any tag or digest, as FROM or as COPY --from: the image that carries the Chromium build Playwright
+# drives. browser/ is the one today. A folder that installs the playwright package with no browser, as crawler/ does,
+# is not one. check_catalog holds the catalog's browser_profiles mark to it, and check_browser_sandbox reads every
+# build folder, these among them. Docker reads a registry's host name in any case and with a port, so the registry is
+# compared in lower case with its port left off.
+BROWSER_IMAGE = ("mcr.microsoft.com", "playwright")
+
+
+def _registry_host(registry: str) -> str:
+    """A registry as its host name in lower case, with any :port left off."""
+    host, colon, port = registry.rpartition(":")
+    return (host if colon and port.isdigit() else registry).lower()
+
+
+def browser_folders(root: Path) -> set[str]:
+    """The build folders, from the repository root, that build from an image of Playwright's repository."""
+    registry, repository = BROWSER_IMAGE
+    return {str(PurePosixPath(p.file).parent) for p in pins.dockerfile_pins(root)
+            if _registry_host(p.registry) == registry
+            and (p.repository == repository or p.repository.startswith(repository + "/"))}
+
+
+def check_browser_sandbox(errors: list[str]) -> None:
+    """No tracked file of a build folder, a profile or a script turns Chromium's own sandbox off.
+
+    browser/browse.py launches Chromium with chromium_sandbox=True, and a renderer a hostile page breaks must still
+    meet that sandbox before the container. Each line of a file in a folder that holds a Dockerfile or Containerfile,
+    under profiles/ or under scripts/ that names --no-sandbox, --disable-setuid-sandbox, or chromium_sandbox or
+    chromiumSandbox set false, fails, named with its line. This file names the spellings, so it is not read.
+    """
+    folders = sorted({folder for folder, _ in pins.build_files(ROOT) if folder != "."} | {"profiles", "scripts"})
+    names = [n for n in tracked.files(ROOT) if n != "scripts/check_repo.py" and any(n.startswith(f + "/") for f in folders)]
+    for name in names:
+        try:
+            text = (ROOT / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for m in SANDBOX_OFF.finditer(line):
+                errors.append(f"{name}:{number}: {m.group(0)} turns Chromium's own sandbox off; the browser launches with "
+                              "chromium_sandbox=True and no switch that disables it")
 
 
 # --- recommended local models (decision 0017, point 5) ----------------------
@@ -2657,8 +2790,9 @@ LIVE_MODS = r"(?P<mods>(?: tests/[A-Za-z0-9_./-]+\.py)+)"
 LIVE_RUN_DUMP = re.compile(re.escape("timeout --signal=ABRT --kill-after=60 2520 python -X faulthandler -u -m pytest -q -rs -v")
                            + r"(?P<short> --tb=short)?" + LIVE_MODS + r" --durations=\d+" + re.escape(" -o faulthandler_timeout=900"))
 # Live modules whose step must print short tracebacks: pytest's long form prints each frame's
-# arguments, and the lab account test's frames hold the lab's seeded accounts.
-SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py")
+# arguments, and the frames of the lab account test, of the swap test beside it and of the WebSocket test, hold the
+# lab's seeded accounts. The WebSocket test runs in lab-3, whose step prints short tracebacks for it.
+SHORT_TRACEBACK_MODULES = ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py", "tests/live/test_websocket_live.py")
 # The live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF). An install builds
 # every debut image again (images.ready with installing set), which may move a tag to another image id, while every
 # other live module in the pytest process carries the ids the session's first install recorded (tests/livelab.py
@@ -2903,12 +3037,12 @@ LAB_STEPS = [
     },
 ]
 
-# The lab jobs that are required checks, as the sets of names the rule accepts; any other set of lab jobs is refused.
+# The lab jobs that are required checks, as the one set of names the rule accepts; any other set of lab jobs is refused.
 # A new lab job widens this to two sets in a pull request of its own that merges before the ci.yml change that adds it,
 # since the workflow guard judges with main's copy, and the pull request that adds the job narrows it back to one
-# (docs/maintenance.md, The workflow guard). lab-4 joined, after the widen that accepted it. Two
-# sets while lab-5 lands: this widen merges first, and the train that adds lab-5 narrows it.
-LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4'}), frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5'}))
+# (docs/maintenance.md, The workflow guard). lab-4 joined, and lab-5 later, each after this check was widened to accept
+# it.
+LAB_JOB_NAME_SETS = (frozenset({'lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5'}),)
 LAB_RUNS_ON = 'ubuntu-24.04'
 LAB_TIMEOUT = 45
 
@@ -5272,6 +5406,7 @@ LOCKED_MODULES: dict[str, tuple[str, ...]] = {
     "dnspython": ("dns",),
     "execnet": ("execnet",),
     "fido2": ("fido2",),
+    "h11": ("h11",),
     "hypothesis": ("_hypothesis_ftz_detector", "_hypothesis_globals", "_hypothesis_pytestplugin", "hypothesis"),
     "iniconfig": ("iniconfig",),
     "jsonschema": ("jsonschema",),
@@ -6037,8 +6172,11 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
-# The folders that may hold Go: the in-image wrapper's module, and the module file naabu's image builds from.
+# The folders that may hold Go: the in-image wrapper's module, and the module file naabu's image builds from. A folder
+# of GO_MODULE_ONLY holds a module file and no Go source: the one the Web Cache Vulnerability Scanner's image builds
+# from.
 GO_FOLDERS = ("wrapper", "naabu")
+GO_MODULE_ONLY = ("wcvs",)
 WRAPPER_GO_MOD = "wrapper/go.mod"
 GO_MOD_DIRECTIVE = re.compile(r"^\s*(require|toolchain)\b")
 # Go's lexical tokens as far as the import check needs them: comments, the three string forms, rune literals,
@@ -6094,20 +6232,21 @@ def check_go_sources(errors: list[str]) -> None:
     """Go lives only in wrapper/ and naabu/, and the in-image wrapper is standard library Go with cgo off (3.6, architecture decision record 0041 item 9).
 
     Fails a tracked `.go` file outside the folders GO_FOLDERS names, a `go.mod` anywhere but at the top of one of
-    them, a `require` or `toolchain` line in wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
+    them or of a GO_MODULE_ONLY folder, a `require` or `toolchain` line in wrapper/go.mod (a requirement is a dependency; a toolchain line lets Go
     fetch another release), and a wrapper source that imports "C" in any form Go's parser reads: one spec, a
     parenthesized list, specs split by semicolons, or a comment between the keyword and the path. Comments in go.mod
     are ignored.
     """
     names = tracked.files(ROOT)
-    allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS}
+    allowed_mods = {f"{folder}/go.mod" for folder in GO_FOLDERS + GO_MODULE_ONLY}
+    shown_mods = sorted(allowed_mods, reverse=True)
     for name in names:
         top = name.split("/", 1)[0]
         if name.endswith(".go") and ("/" not in name or top not in GO_FOLDERS):
             errors.append(f"{name}: a Go source file outside {' and '.join(f + '/' for f in GO_FOLDERS)}; Knight's own Go is the "
                           "in-image wrapper, standard library only, in wrapper/")
         if PurePosixPath(name).name == "go.mod" and name not in allowed_mods:
-            errors.append(f"{name}: a Go module file outside {' and '.join(sorted(allowed_mods, reverse=True))}; "
+            errors.append(f"{name}: a Go module file outside {', '.join(shown_mods[:-1])} and {shown_mods[-1]}; "
                           "a Go module of its own would escape the wrapper's standard library rule")
     if WRAPPER_GO_MOD in names:
         for n, line in enumerate((ROOT / WRAPPER_GO_MOD).read_text(encoding="utf-8").splitlines(), 1):
@@ -7703,6 +7842,7 @@ def run(args: argparse.Namespace) -> int:
     check_extra_builds(errors)
     check_seccomp(errors)
     check_techniques(errors)
+    check_browser_sandbox(errors)
     check_authority_tls(errors)
     check_tool_trust(errors)
     check_models(errors)

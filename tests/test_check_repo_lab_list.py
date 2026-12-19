@@ -66,8 +66,9 @@ def _set_live_modules(job, modules):
 def _live_run(modules, durations):
     """The live step's run over `modules` in the hang dump form, the one form check_lab_list takes,
     built from constants."""
-    # A step that runs the lab account test carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
-    short = "--tb=short " if "tests/live/test_accounts_live.py" in modules else ""
+    # A step that runs the lab account test, or the WebSocket test, which runs in lab-3 apart from it,
+    # carries --tb=short (check_repo.py SHORT_TRACEBACK_MODULES).
+    short = "--tb=short " if {"tests/live/test_accounts_live.py", "tests/live/test_websocket_live.py"} & set(modules) else ""
     return DUMP_OPEN + short + " ".join(modules) + f" --durations={durations}" + DUMP_CLOSE
 
 
@@ -328,8 +329,9 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
     assert len(holding) == 1 and " -m pytest -q -rs -v --tb=short tests/" in holding[0][1], holding
     # The lab account test first ran in the lab job, which then had the room under the advisory line; it moved to
     # lab-3, where the move of the API scan left lab
-    # past the line with it and lab-3 under it. Failed before: lab-3 ran it, and then, after 1146, the lab job did.
-    assert holding[0][0] == "lab-3", holding
+    # past the line with it and lab-3 under it; then it moved to lab-2, with the swap test beside it, when the staging
+    # live test took lab-3 past the line. Failed before: lab-3 ran it.
+    assert holding[0][0] == "lab-2", holding
     assert lab_list() == []
     # --tb=short alone is allowed on a step that runs no such module: the lab job's, since the account test left it.
     def short_elsewhere(d):
@@ -349,6 +351,23 @@ def test_the_shipped_lab_account_test_runs_with_short_tracebacks_and_a_step_with
     assert errors == [f"{CI}: the {job} job's live step runs {module} without --tb=short; pytest's long"
                       " traceback prints each frame's arguments, which hold the lab's seeded accounts there"
                       for module in ("tests/live/test_accounts_live.py", "tests/live/test_swap_live.py")], errors
+    # The WebSocket test, whose frames hold a seeded account too, runs in lab-3, where it stood beside the account and
+    # swap tests before those two moved to lab-2. It stays there, and lab-3's live step has --tb=short. Failed before:
+    # lab-3's step had no --tb=short.
+    (running,) = [(n, str(s["run"])) for n, s in steps if "tests/live/test_websocket_live.py" in str(s["run"]).split()]
+    assert running[0] == "lab-3" and " -m pytest -q -rs -v --tb=short tests/" in running[1], running
+    websocket = running[0]
+
+    def drop_websocket(d):
+        # Each edit keeps the one before it, so lab-2's step gets its --tb=short back and lab-3's loses it.
+        for name, short in ((job, True), (websocket, False)):
+            step = _live_step(d["jobs"][name]["steps"])
+            run = str(step["run"]).replace(" --tb=short", "")
+            step["run"] = run.replace("-q -rs -v tests/", "-q -rs -v --tb=short tests/") if short else run
+
+    assert lab_list.edit(drop_websocket) == [
+        f"{CI}: the lab-3 job's live step runs tests/live/test_websocket_live.py without --tb=short; pytest's long"
+        " traceback prints each frame's arguments, which hold the lab's seeded accounts there"]
 
 
 # The one live module that runs knight tools install for itself (tests/test_livelab.py INSTALLS_ITSELF).
@@ -557,18 +576,18 @@ def test_a_self_hosted_runner_in_both_lab_jobs_is_refused(lab_list):
     assert sum("not the pinned 'ubuntu-24.04'" in e for e in errors) >= 2, errors
 
 
-# The two sets of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job) and lab-4,
-# with or without lab-5. A new lab job widens the rule to two sets first, as the guard
-# judges with main's copy (docs/maintenance.md, The workflow guard), as this one does, and the pull request that adds
-# the job narrows it back to one.
-LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4"}), frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}))
+# The one set of lab jobs the rule accepts: lab, lab-2, lab-3 (ZAP's job), lab-4 and
+# lab-5. A new lab job widens the rule to two sets first, as the guard
+# judges with main's copy (docs/maintenance.md, The workflow guard), and the pull
+# request that adds the job narrows it back to one, as this one does.
+LAB_JOB_NAME_SETS = (frozenset({"lab", "lab-2", "lab-3", "lab-4", "lab-5"}),)
 
 
 def _names_refused(*names):
     return [f"{CI}: the lab jobs are {tuple(sorted(names))!r}, not one of the pinned sets ('lab', 'lab-2', 'lab-3',"
-            " 'lab-4') or ('lab', 'lab-2', 'lab-3', 'lab-4', 'lab-5') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a"
-            " lab-<n> is named there in a pull request that merges before the ci.yml change that adds it, since the"
-            " workflow guard judges with main's copy"]
+            " 'lab-4', 'lab-5') (LAB_JOB_NAME_SETS in scripts/check_repo.py); a lab-<n> is named there in a pull"
+            " request that merges before the ci.yml change that adds it, since the workflow guard judges with main's"
+            " copy"]
 
 
 def _move_to(name):
@@ -588,7 +607,7 @@ def _fold_into(doc, name, into):
     del doc["jobs"][name]
 
 
-def test_the_lab_job_name_sets_are_lab_to_lab_4_with_or_without_lab_5():
+def test_the_lab_job_name_set_is_lab_to_lab_5():
     assert _module(REPO).LAB_JOB_NAME_SETS == LAB_JOB_NAME_SETS
 
 
@@ -598,76 +617,57 @@ def test_the_real_lab_jobs_are_one_of_the_sets():
 
 
 def test_the_lab_jobs_pass_in_any_order(lab_list):
-    # A set, not a sequence: lab-4 written first and lab last passes as the sorted order does.
-    def reorder(doc):
-        lab = {n: doc["jobs"].pop(n) for n in ("lab-4", "lab-3", "lab-2", "lab")}
-        doc["jobs"].update(lab)
-    assert lab_list.edit(reorder) == []
-
-
-def test_a_lab_5_beside_lab_to_lab_4_passes(lab_list):
-    # lab-5 is named in LAB_JOB_NAME_SETS before the train that adds it, so a ci.yml that
-    # adds it, with a live module moved onto it, passes main's copy of the rule.
-    assert lab_list.edit(_move_to("lab-5")) == []
-
-
-def test_the_five_lab_jobs_pass_in_any_order(lab_list):
     # A set, not a sequence: lab-5 written first and lab last passes as the sorted order does.
     def reorder(doc):
-        _move_to("lab-5")(doc)
         lab = {n: doc["jobs"].pop(n) for n in ("lab-5", "lab-4", "lab-3", "lab-2", "lab")}
         doc["jobs"].update(lab)
     assert lab_list.edit(reorder) == []
 
 
-def test_a_lab_6_beside_lab_5_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: (_move_to("lab-5")(doc), _move_to("lab-6")(doc)))
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", "lab-6"), errors
+def test_lab_to_lab_4_alone_are_refused(lab_list):
+    # The set before lab-5, which the rule accepted only while lab-5 landed.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-5", "lab-4"))
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4"), errors
 
 
 def test_lab_5_without_lab_4_is_refused(lab_list):
-    # The widen names lab-5 only beside lab-4: lab-4 renamed lab-5 is a set neither names.
-    def swap(doc):
-        doc["jobs"]["lab-5"] = doc["jobs"].pop("lab-4")
-        for s in doc["jobs"]["lab-5"]["steps"]:
-            if "upload-artifact" in str(s.get("uses", "")):
-                s["with"]["name"] = "capture-witness-lab-5"
-    errors = lab_list.edit(swap)
+    # lab-5 is named only beside lab-4: lab-4 folded into lab-5 is a set the rule does not name.
+    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-4", "lab-5"))
     assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-5"), errors
 
 
 def test_lab_to_lab_3_alone_are_refused(lab_list):
     # The set before lab-4, which the rule accepted only while lab-4 landed.
-    errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-4", "lab-3"))
+    errors = lab_list.edit(lambda doc: (_fold_into(doc, "lab-5", "lab-3"), _fold_into(doc, "lab-4", "lab-3")))
     assert errors == _names_refused("lab", "lab-2", "lab-3"), errors
 
 
 def test_lab_and_lab_2_alone_are_refused(lab_list):
     # The set before lab-3, which the rule accepted only while lab-3 landed.
-    errors = lab_list.edit(lambda doc: (_fold_into(doc, "lab-4", "lab-2"), _fold_into(doc, "lab-3", "lab-2")))
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab-2") for name in ("lab-5", "lab-4", "lab-3")])
     assert errors == _names_refused("lab", "lab-2"), errors
 
 
 @pytest.mark.parametrize("name", ["lab-6", "lab-30", "lab-05"])
 def test_a_lab_n_off_the_pinned_sets_is_refused(lab_list, name):
-    # M5: a lab-<n> no set names (lab-6 beside lab-4 among them) is refused, so it cannot take a module off lab's
+    # M5: a lab-<n> no set names (lab-6 beside lab-5 among them) is refused, so it cannot take a module off lab's
     # list without being named.
     errors = lab_list.edit(_move_to(name))
-    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", name), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-3", "lab-4", "lab-5", name), errors
 
 
 def test_lab_4_without_lab_3_is_refused(lab_list):
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-3", "lab-4"))
-    assert errors == _names_refused("lab", "lab-2", "lab-4"), errors
+    assert errors == _names_refused("lab", "lab-2", "lab-4", "lab-5"), errors
 
 
 def test_lab_3_without_lab_2_is_refused(lab_list):
     errors = lab_list.edit(lambda doc: _fold_into(doc, "lab-2", "lab-3"))
-    assert errors == _names_refused("lab", "lab-3", "lab-4"), errors
+    assert errors == _names_refused("lab", "lab-3", "lab-4", "lab-5"), errors
 
 
 def test_lab_alone_is_refused(lab_list):
-    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4")])
+    errors = lab_list.edit(lambda doc: [_fold_into(doc, name, "lab") for name in ("lab-2", "lab-3", "lab-4", "lab-5")])
     assert errors == _names_refused("lab"), errors
 
 
@@ -756,19 +756,20 @@ def test_the_real_lab_minutes_pass(lab_minutes):
 
 
 def test_a_lab_job_over_the_stop_line_is_an_error(lab_minutes):
-    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3213 s) passes the 2400 s stop line.
+    # One module's seconds are raised so lab's recorded total (1500 puts it at ~3328 s) passes the 2400 s stop line.
     errors, _ = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 1500.0'))
     assert any("the lab job's recorded minutes total" in e and "stop line" in e for e in errors), errors
 
 
 def test_over_the_warning_line_is_a_warning_not_an_error(lab_minutes):
-    # 487 puts lab at ~2200 s, inside the 2160 to 2400 band (lab's recorded base is 1999 s as check_lab_minutes totals
-    # it, since an earlier decision moved tests/live/test_crash_points_live.py to lab-4; it was 2114 s, when this value
-    # was 372, after U3 moved that module into lab and an earlier decision tests/live/test_zap_api_live.py, and 1829 s after
-    # tests/test_run.py moved to lab-3, when this value was 660). It is chosen close to 2160 so that
-    # dropping setup_seconds (79) or install_seconds (445.6) from the total would fall below 2160: both are
-    # load-bearing in the check.
-    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 487.0'))
+    # 372 puts lab at ~2200 s, inside the 2160 to 2400 band (lab's recorded base is 2114 s as check_lab_minutes totals
+    # it, since an earlier decision took tests/live/test_crash_points_live.py back into lab; it was 1999 s, when this value
+    # was 487, after an earlier decision had moved that module to lab-4, 2114 s before that, when it was 372, after U3
+    # moved the module into lab and an earlier decision tests/live/test_zap_api_live.py, and 1829 s after tests/test_run.py
+    # moved to lab-3, when this value was 660). It is chosen close to 2160 so that dropping
+    # setup_seconds (79) or install_seconds (445.6) from the total would fall below 2160: both are load-bearing in the
+    # check (at 487, lab would come to ~2315 s, and less its setup_seconds still to ~2236 s, over the line).
+    errors, warnings = lab_minutes.toml(lambda t: t.replace('"tests/test_m3_exit.py" = 286.094', '"tests/test_m3_exit.py" = 372.0'))
     assert any("the lab job's recorded minutes total" in w and "warning line" in w for w in warnings), (errors, warnings)
     assert not any("stop line" in e for e in errors), errors
 
@@ -807,10 +808,11 @@ def test_a_lab_job_with_no_minutes_table_is_an_error(lab_minutes):
 
 
 def test_a_minutes_table_for_a_missing_lab_job_is_an_error(lab_minutes):
-    # A stale [lab-5] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger.
-    extra = '\n[lab-5]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-5.modules]\n"tests/test_zap.py" = 1.0\n'
+    # A stale [lab-6] table for a lab job ci.yml does not hold is reported, so a deleted job's budget cannot linger. It
+    # named lab-5 until that job was added.
+    extra = '\n[lab-6]\nsetup_seconds = 31\ninstall_seconds = 253\n\n[lab-6.modules]\n"tests/test_zap.py" = 1.0\n'
     errors, _ = lab_minutes.toml(lambda t: t + extra)
-    assert any("[lab-5]" in e and "does not hold" in e for e in errors), errors
+    assert any("[lab-6]" in e and "does not hold" in e for e in errors), errors
 
 
 def test_run_wires_in_check_lab_minutes():

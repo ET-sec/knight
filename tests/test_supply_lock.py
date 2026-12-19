@@ -38,7 +38,8 @@ from knight import binding, supply
 REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
-          "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic"}
+          "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic", "browser": "playwright",
+          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -2084,9 +2085,28 @@ def test_the_garak_profile_hands_the_scopes_rate_to_garak_run_on_every_arm():
 
 
 def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
-    # tests/livelab.py installs every tool the screen lists, once, before the live tests.
-    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "scrapling", "garak", "pyrit", "mcp-scan",
-                                                                 "invoke-atomic"]
+    # tests/livelab.py installs every tool the screen lists, once, before the live tests, smugglex included since it
+    # installs exempt by name, and the Web Cache Vulnerability Scanner too, which builds from source as
+    # naabu does.
+    assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "scrapling", "garak", "pyrit",
+                                                                  "mcp-scan", "smugglex", "web-cache-vulnerability-scanner",
+                                                                  "invoke-atomic"]
+
+
+def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest():
+    # The live install test held the Web Cache Vulnerability Scanner to the "exempt" marker after it was built from
+    # source and taken off supply.NO_IDENTITY_EXEMPT, and that
+    # test runs only in a lab job. This one reads its two tuples from the source, without running it, and holds them
+    # to the screen: the tools exempt by name in `EXEMPT`, every other screen tool in `VERIFIED`. Failed before: the
+    # scanner was in `EXEMPT`, so the lab job's chain check would have failed on its tool_installed entry.
+    source = (REPO / "tests" / "live" / "test_tools_install_live.py").read_text(encoding="utf-8")
+    [value] = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
+               and ast.unparse(node.targets[0]) == "(VERIFIED, EXEMPT)"]
+    verified, exempt = ast.literal_eval(value)
+    screened = [t["tool"] for t in supply.screen(REPO).tools]
+    assert set(exempt) == {tool for tool in screened if tool in supply.NO_IDENTITY_EXEMPT}, exempt
+    assert set(verified) == {tool for tool in screened if tool not in supply.NO_IDENTITY_EXEMPT}, verified
+    assert len(exempt) + len(verified) == len(set(exempt) | set(verified)) == len(screened)
 
 
 AGENT_SCAN = REPO / "agent-scan"
@@ -2253,6 +2273,40 @@ def test_a_marked_requirement_in_the_garak_lock_is_refused(repo):
     assert supply._hashed_tree(repo / "garak", garak_row().hosts) == [
         "garak/requirements.txt: accelerate==1.15.0 carries a platform_machine marker that garak/overrides.txt does not "
         "name on a line of its own, and a requirement installs on one architecture only by such a line"]
+
+
+def test_the_browser_lock_names_playwrights_linux_wheels_and_a_moved_hash_or_base_is_refused(repo):
+    # The catalog names browser/ as Playwright's wrapper, so the folder takes a lock of
+    # the hash-only kind. It names the two Linux wheels of the release by the SHA-256 browser/requirements.txt pins,
+    # and the base image's index digest stays in browser/Dockerfile alone, which the pin check holds to a digest.
+    assert supply.lock_problems(REPO) == []
+    entry = supply.read_lock("browser", REPO)
+    assert (entry["tool"], entry["folder"], entry["version"]) == ("playwright", "browser", "1.64.0")
+    assert entry["signer"] == {"kind": "pypi_hash", "identity": ""} and entry["signature"] == ""
+    names = [a["name"] for a in entry["artifacts"]]
+    assert names == ["playwright-1.64.0-py3-none-manylinux1_x86_64.whl",
+                     "playwright-1.64.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"]
+    requirements = (REPO / "browser" / "requirements.txt").read_text(encoding="utf-8")
+    for artifact in entry["artifacts"]:
+        assert f"--hash=sha256:{artifact['sha256']}" in requirements
+        assert artifact["url"].startswith("https://files.pythonhosted.org/packages/")
+        assert artifact["url"].endswith("/" + artifact["name"]) and artifact["size"] > 0
+    [base] = [line.split(" ", 1)[1] for line in (REPO / "browser" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+              if line.startswith("FROM ")]
+    assert re.fullmatch(rf"mcr\.microsoft\.com/playwright/python:v{re.escape(entry['version'])}-noble@sha256:[0-9a-f]{{64}}",
+                        base), base
+    # A wheel hash the requirements file does not pin is refused, naming the wheel.
+    edit_lock(repo, "browser", lambda e: e["artifacts"][0].update(sha256="0" * 64))
+    assert supply.lock_problems(repo) == [
+        "browser/tool.lock: artifact playwright-1.64.0-py3-none-manylinux1_x86_64.whl is not a hash "
+        "browser/requirements.txt pins for playwright==1.64.0"]
+    write_lock(repo, "browser", supply.read_lock("browser", REPO))
+    assert supply.lock_problems(repo) == []
+    # A base that is no longer pinned by its digest is refused too, though the lock itself did not move.
+    replace(repo / "browser" / "Dockerfile", base, base.split("@", 1)[0])
+    assert supply.lock_problems(repo) == [
+        f"browser/Dockerfile: base {base.split('@', 1)[0]} is not pinned by digest (@sha256), so the build can pull "
+        "another image under its tag"]
 
 
 def test_the_lock_hash_is_the_sha256_of_its_canonical_bytes_as_binding_encodes_them():
@@ -2482,6 +2536,44 @@ def test_check_tool_locks_refuses_what_lock_problems_refuses_and_an_untracked_lo
     mod.check_tool_locks(errors)
     assert errors == ["naabu/tool.lock: not tracked by git; commit it with the folder it locks",
                       "zap/tool.lock: version 2.17.2 is not the tag of the image it names, 2.17.1"]
+
+
+# scripts/check_repo.py reports a lock of a tool exempt by
+# name that came out inside its trust row's cooldown, in fetch's words, as the install refuses it
+# (tests/test_supply_install.py). Its clock is utc_today, which this test sets. The first test failed before the fix:
+# check_tool_locks reported nothing. The second passed before it and holds the boundary.
+EXEMPT_FOLDERS = sorted(name for name, tool in LOCKED.items() if tool in supply.NO_IDENTITY_EXEMPT)
+
+
+def _check_released(repo: Path, monkeypatch, released: datetime.date, today: datetime.date) -> list[str]:
+    for name in EXEMPT_FOLDERS:
+        edit_lock(repo, name, lambda e: e.update(released=released.isoformat()))
+    gitrepo.init(repo)
+    gitrepo.stage(repo, ".")
+    mod = load_check_repo(repo, monkeypatch)
+    monkeypatch.setattr(mod, "utc_today", lambda: today, raising=False)
+    errors: list[str] = []
+    mod.check_tool_locks(errors)
+    return errors
+
+
+def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(repo, monkeypatch):
+    today = datetime.date(2026, 12, 7)
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    # Eight: seven with smugglex, and playwright is the eighth.
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 8
+    want = []
+    for name in EXEMPT_FOLDERS:
+        tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days
+        want.append(f"{name}/{supply.LOCK}: {tool} {lock(repo, name)['version']} came out on {today}, under the {days}-day "
+                    f"cooldown its trust row sets; it can be fetched from {today + datetime.timedelta(days=days)}")
+    assert _check_released(repo, monkeypatch, today, today) == want
+
+
+def test_check_tool_locks_takes_an_exempt_lock_on_the_day_its_cooldown_ends(repo, monkeypatch):
+    today = datetime.date(2026, 12, 7)
+    assert {row.cooldown_days for row in supply.trust_rows(repo) if row.tool in supply.NO_IDENTITY_EXEMPT} == {7}
+    assert _check_released(repo, monkeypatch, today - datetime.timedelta(days=7), today) == []
 
 
 def test_a_lock_in_a_folder_the_catalog_no_longer_names_for_its_tool_fails(repo):
@@ -2993,3 +3085,305 @@ def test_the_context_refuses_renegotiation(garak_requests, monkeypatch, tmp_path
     run = load_garak_run()
     monkeypatch.setattr(run, "BUNDLE", str(Authority(tmp_path).bundle))
     assert run.tls_context(run.Peers()).options & run.ssl.OP_NO_RENEGOTIATION
+
+
+# --- kind gosumdb: the Dockerfile guards --------------------------
+# Kind gosumdb once held its folder to go.sum and go.mod alone, so its Dockerfile could take
+# a base by tag, give any RUN the network or fetch with curl, where kind none held all three. It now holds what kind
+# none holds, with the one networked step a Go build from source needs: exactly one `RUN go mod download`, from the Go
+# module proxy alone (note 1), after which a sealed step holds go.sum unchanged and runs go mod verify. naabu's
+# Alpine packages, each pinned by version, are the one other networked step. Each test below failed before the fix.
+GOSUMDB = {"naabu": "naabu", "wcvs": "web-cache-vulnerability-scanner"}
+
+
+def gosumdb_problems(folder: Path, name: str) -> list[str]:
+    [row] = [row for row in supply.trust_rows(REPO) if row.tool == GOSUMDB[name]]
+    return supply.pin_problems(folder, supply.read_lock(name, REPO), row)
+
+
+def gosumdb_copy(tmp_path: Path, name: str, edit=None) -> Path:
+    """A copy of the build folder `name`, its Dockerfile changed by `edit`, which must change it."""
+    folder = tmp_path / name
+    shutil.copytree(REPO / name, folder, ignore=shutil.ignore_patterns("__pycache__"))
+    if edit is not None:
+        text = (folder / "Dockerfile").read_text(encoding="utf-8")
+        changed = edit(text)
+        assert changed != text, "the edit changed nothing"
+        (folder / "Dockerfile").write_text(changed, encoding="utf-8")
+    return folder
+
+
+def _instructions(folder: Path) -> list[str]:
+    return [line for line in supply._logical_lines((folder / "Dockerfile").read_text(encoding="utf-8"))
+            if line and not line.startswith("#")]
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+def test_each_gosumdb_folder_downloads_once_from_the_proxy_alone_and_holds_go_sum_across_it(name):
+    assert gosumdb_problems(REPO / name, name) == []
+    lines = _instructions(REPO / name)
+    assert lines.count("RUN go mod download") == 1
+    at = lines.index("RUN go mod download")
+    # Before it, in its stage: the committed go.sum kept aside, and the module proxy alone as `GOPROXY`.
+    stage = lines[max(i for i, line in enumerate(lines[:at]) if line.startswith("FROM ")):at]
+    assert "COPY go.sum /knight/go.sum" in stage
+    assert [word for line in stage if line.startswith("ENV ") for word in line.split(" ") if word.startswith("GOPROXY=")] \
+        == ["GOPROXY=https://proxy.golang.org"]
+    # Right after it, sealed: go.sum unchanged across the download, and every downloaded module checked against it.
+    assert lines[at + 1] == "RUN --network=none cmp go.sum /knight/go.sum && go mod verify"
+    # Every other RUN is sealed, but an Alpine package install whose every package is pinned by version.
+    networked = [line for line in lines if line.startswith("RUN ") and not line.startswith("RUN --network=none ")]
+    apk = [line for line in networked if line != "RUN go mod download"]
+    assert len(networked) == len(apk) + 1
+    for line in apk:
+        argv = json.loads(line.removeprefix("RUN "))
+        assert argv[:3] == ["apk", "add", "--no-cache"] and all(
+            arg == "--upgrade" or re.fullmatch(r"[a-z0-9][a-z0-9._+-]*=[0-9][0-9A-Za-z._+~-]*", arg) for arg in argv[3:]), line
+    assert (len(apk), name) in ((2, "naabu"), (0, "wcvs"))
+
+
+_PROXY = "GOPROXY=https://proxy.golang.org"
+_CHECK = "RUN --network=none cmp go.sum /knight/go.sum && go mod verify\n"
+GOSUMDB_EDITS = {
+    "a base by tag": (lambda t: re.sub(r"(FROM golang:\S+)@sha256:[0-9a-f]{64}", r"\1", t, count=1),
+                      "is not pinned by digest"),
+    "a sealed step given the network": (lambda t: t.replace("RUN --network=none GOPROXY=off go build", "RUN GOPROXY=off go build", 1)
+                                        .replace("RUN --network=none go mod edit", "RUN go mod edit", 1),
+                                        "a RUN with the network"),
+    "a second download": (lambda t: t.replace(_CHECK, _CHECK + "RUN go mod download\n", 1), "`RUN go mod download` lines"),
+    "the download of one module": (lambda t: t.replace("RUN go mod download\n", "RUN go mod download golang.org/x/net\n", 1),
+                                   "`RUN go mod download` lines"),
+    "no go.sum check after it": (lambda t: t.replace(_CHECK, "", 1), "the step after `go mod download`"),
+    "a check that skips verify": (lambda t: t.replace(" && go mod verify\n", "\n", 1), "the step after `go mod download`"),
+    "no go.sum kept": (lambda t: t.replace("COPY go.sum /knight/go.sum\n", "", 1), "COPY go.sum /knight/go.sum"),
+    "the proxy's fallback to direct": (lambda t: t.replace(_PROXY, _PROXY + ",direct", 1), "not https://proxy.golang.org alone"),
+    "no proxy named": (lambda t: t.replace(" " + _PROXY, "", 1), "not https://proxy.golang.org alone"),
+    "a fetch by ADD": (lambda t: t.replace("WORKDIR /src\n", "WORKDIR /src\nADD https://lab-canary.example.test/x /x\n", 1),
+                       "fetches during the build"),
+    "a fetch in a sealed step": (lambda t: t.replace(_CHECK, _CHECK + "RUN --network=none wget -q -O /x lab-canary.example.test\n", 1),
+                                 "fetches during the build"),
+    "a here-document": (lambda t: t.replace(_CHECK, _CHECK + "RUN --network=none <<EOT\ntrue\nEOT\n", 1), "here-document"),
+    "a continued line": (lambda t: t.replace(_CHECK, _CHECK.replace(" && ", " \\\n && "), 1), "a continued line"),
+    "a parser directive": (lambda t: "# syntax=lab-canary.example.test/frontend\n" + t, "a parser directive"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+@pytest.mark.parametrize("edit", sorted(GOSUMDB_EDITS))
+def test_a_gosumdb_folder_that_breaks_a_guard_is_refused(tmp_path, name, edit):
+    change, words = GOSUMDB_EDITS[edit]
+    problems = gosumdb_problems(gosumdb_copy(tmp_path, name, change), name)
+    assert any(words in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("package", ["libpcap-dev", "libpcap-dev=", "libpcap-dev>=1.10", "lab-canary=1.0 extra"])
+def test_naabus_alpine_packages_must_each_be_pinned_by_version(tmp_path, package):
+    folder = gosumdb_copy(tmp_path, "naabu", lambda t: t.replace('"libpcap-dev=1.10.7-r0"', json.dumps(package), 1))
+    problems = gosumdb_problems(folder, "naabu")
+    assert any("a RUN with the network" in problem for problem in problems), problems
+
+
+def test_an_alpine_install_in_shell_form_or_with_another_flag_is_refused(tmp_path):
+    for old, new in ((['"apk", "add", "--no-cache", ', '"apk", "add", "--no-cache", "--allow-untrusted", ']),
+                     (['RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]',
+                       "RUN apk add --no-cache build-base=0.5-r4 libpcap-dev=1.10.7-r0"])):
+        folder = gosumdb_copy(tmp_path / str(len(old)), "naabu", lambda t, old=old, new=new: t.replace(old, new, 1))
+        problems = gosumdb_problems(folder, "naabu")
+        assert any("a RUN with the network" in problem for problem in problems), (new, problems)
+
+
+# The run of supply.py's changed lines at c82a2a80b left eight mutants alive in the guards above; each
+# test below kills one or more of them (the line it names).
+@pytest.mark.parametrize("line", [
+    # Not apk add, though its later words look like pinned packages (_pinned_apk's first test of argv, 972, 973).
+    'RUN ["env", "a=1", "b=2", "c=3"]',
+    # An apk add with a RUN flag of its own: _pinned_apk takes no flagged line (970).
+    'RUN --security=insecure ["apk", "add", "--no-cache", "libpcap=1.10.7-r0"]',
+    # A line that opens like the exec form and is no JSON (972).
+    'RUN ["apk", "add", "--no-cache", libpcap=1.10.7-r0]',
+])
+def test_only_a_flagless_exec_form_apk_add_of_pinned_packages_gets_the_network(tmp_path, line):
+    folder = gosumdb_copy(tmp_path, "wcvs", lambda t: t.replace(_CHECK, _CHECK + line + "\n", 1))
+    problems = gosumdb_problems(folder, "wcvs")
+    assert any("a RUN with the network" in problem and line in problem for problem in problems), problems
+    assert not supply._pinned_apk(line)
+
+
+@pytest.mark.parametrize("line", [
+    # A sealed exec-form RUN that names a fetch program is still a fetch to name (983).
+    'RUN --network=none ["wget", "-q", "-O", "/x", "lab-canary.example.test"]',
+    # apk del is let through only sealed (981).
+    'RUN ["apk", "del", "--purge", "--no-cache", "busybox"]',
+])
+def test_a_go_build_names_apk_only_in_a_pinned_apk_add_or_a_sealed_apk_del(tmp_path, line):
+    folder = gosumdb_copy(tmp_path, "wcvs", lambda t: t.replace(_CHECK, _CHECK + line + "\n", 1))
+    found = supply._fetches(folder, go=True)
+    assert any("fetches during the build" in problem and line in problem for problem in found), found
+    assert not supply._sealed_apk_del(line)
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+@pytest.mark.parametrize("between", ["# a note between the two steps\n", "\n"], ids=["a comment", "a blank line"])
+def test_a_comment_or_a_blank_line_may_sit_between_the_download_and_its_check(tmp_path, name, between):
+    # The check reads instructions, so a comment or a blank line between the two keeps the check "the step after" (1003).
+    folder = gosumdb_copy(tmp_path, name, lambda t: t.replace("RUN go mod download\n", "RUN go mod download\n" + between, 1))
+    assert gosumdb_problems(folder, name) == []
+
+
+def test_the_proxy_message_names_the_proxy_it_found_or_says_it_is_unset(tmp_path):
+    # The words name what the Dockerfile set, so a reader sees which fallback it was (1024).
+    fallback = gosumdb_copy(tmp_path / "fallback", "wcvs", lambda t: t.replace(_PROXY, _PROXY + ",direct", 1))
+    assert any("GOPROXY is https://proxy.golang.org,direct, not https://proxy.golang.org alone" in problem
+               for problem in gosumdb_problems(fallback, "wcvs"))
+    unset = gosumdb_copy(tmp_path / "unset", "wcvs", lambda t: t.replace(" " + _PROXY, "", 1))
+    assert any("GOPROXY is unset, so Go falls back to a direct fetch" in problem for problem in gosumdb_problems(unset, "wcvs"))
+
+
+# _go_runs read only the `GOPROXY=` words of ENV lines, so
+# another way to set where Go fetches modules, or how it checks them, passed in the download's stage. Each edit adds one
+# such line before the download, the ENV line that names the proxy kept, and each failed before the fix. `_go_stage`
+# refuses each of them there; the test after the next holds `_go_env` to
+# the stage after the download.
+_DOWNLOAD = "RUN go mod download\n"
+GO_ENV_EDITS = {
+    "GOPROXY in ENV's other form": ("ENV GOPROXY direct", "GOPROXY"),
+    "GOPROXY by ARG": ("ARG GOPROXY=direct", "GOPROXY"),
+    "GONOPROXY": ("ENV GONOPROXY=*", "GONOPROXY"),
+    "GOPRIVATE": ("ENV GOPRIVATE=*", "GOPRIVATE"),
+    "GOPRIVATE by ARG": ("ARG GOPRIVATE=*", "GOPRIVATE"),
+    "GONOSUMDB": ("ENV GONOSUMDB=*", "GONOSUMDB"),
+    "GOSUMDB off": ("ENV GOSUMDB=off", "GOSUMDB"),
+    "GOSUMDB in ENV's other form": ("ENV GOSUMDB off", "GOSUMDB"),
+    "GOINSECURE": ("ENV GOINSECURE=*", "GOINSECURE"),
+    "GOENV": ("ENV GOENV=/src/go.env", "GOENV"),
+    "a second GOFLAGS": ("ENV GOFLAGS=-mod=mod", "GOFLAGS"),
+    "a second GOFLAGS by ARG": ("ARG GOFLAGS=-mod=mod", "GOFLAGS"),
+    "GOPROXY after another name in one ARG line": ("ARG KNIGHT_NOTE GOPROXY=direct", "GOPROXY"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+@pytest.mark.parametrize("edit", sorted(GO_ENV_EDITS))
+def test_the_download_stage_sets_gos_module_source_and_checks_one_way_alone(tmp_path, name, edit):
+    line, variable = GO_ENV_EDITS[edit]
+    folder = gosumdb_copy(tmp_path, name, lambda t: t.replace(_DOWNLOAD, line + "\n" + _DOWNLOAD, 1))
+    problems = gosumdb_problems(folder, name)
+    assert any(variable in problem and problem.endswith(line) for problem in problems), problems
+
+
+def test_the_one_proxy_line_of_each_gosumdb_folder_still_passes(tmp_path):
+    # The guard reads the stage, not the folder's other stages: naabu's and the cache scanner's builds set GOPROXY=off
+    # inline in their sealed build steps, and naabu's wrapper stage builds with none of these set.
+    for name in sorted(GOSUMDB):
+        assert gosumdb_problems(gosumdb_copy(tmp_path / name, name), name) == []
+
+
+# A list of the variables to refuse let other ways to set them through, so up to
+# the download the stage is held to the lines a Go build from source needs there: a FROM naming an image by digest, a
+# WORKDIR, the two copies of the module files, Alpine packages pinned by version and one ENV line of CGO_ENABLED,
+# GOFLAGS=-mod=readonly, GOTOOLCHAIN=local and `GOPROXY` at the module proxy. Each edit failed before the fix.
+_PROXY_ENV = re.compile(r"^ENV .*GOPROXY=https://proxy\.golang\.org$", re.MULTILINE)
+_BUILD_FROM = re.compile(r"^(FROM golang:\S+@sha256:[0-9a-f]{64}) AS build$", re.MULTILINE)
+GO_STAGE_EDITS = {
+    "go env -w in a sealed step": lambda t: t.replace(_DOWNLOAD, "RUN --network=none go env -w GOPRIVATE=*\n" + _DOWNLOAD, 1),
+    "a SHELL that sets the variables": lambda t: t.replace(
+        _DOWNLOAD, 'SHELL ["/usr/bin/env", "GONOPROXY=*", "/bin/sh", "-c"]\n' + _DOWNLOAD, 1),
+    "a copy of a Go settings file": lambda t: t.replace(_DOWNLOAD, "COPY go.env /root/.config/go/env\n" + _DOWNLOAD, 1),
+    "a quoted name": lambda t: t.replace(_DOWNLOAD, 'ENV "GONOPROXY"=*\n' + _DOWNLOAD, 1),
+    "a name from a build argument": lambda t: t.replace(_DOWNLOAD, "ARG N=GONOPROXY\nENV ${N}=*\n" + _DOWNLOAD, 1),
+    "a second ENV line of an allowed setting": lambda t: t.replace(_DOWNLOAD, "ENV CGO_ENABLED=0\n" + _DOWNLOAD, 1),
+    "a proxy for every fetch": lambda t: t.replace(_DOWNLOAD, "ENV HTTPS_PROXY=http://proxy.example:3128\n" + _DOWNLOAD, 1),
+    "another module file in GOFLAGS": lambda t: t.replace("GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https",
+                                                          "GOFLAGS=-modfile=alt.mod GOTOOLCHAIN=local GOPROXY=https", 1),
+    "GOFLAGS that may change go.mod": lambda t: t.replace("GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https",
+                                                          "GOFLAGS=-mod=mod GOTOOLCHAIN=local GOPROXY=https", 1),
+    "a toolchain Go may fetch": lambda t: t.replace("GOTOOLCHAIN=local GOPROXY=https", "GOTOOLCHAIN=auto GOPROXY=https", 1),
+    "no GOTOOLCHAIN": lambda t: t.replace("GOTOOLCHAIN=local GOPROXY=https", "GOPROXY=https", 1),
+    "GOPROXY a word of ENV's other form": lambda t: _PROXY_ENV.sub("ENV NOTE x GOPROXY=https://proxy.golang.org", t, 1),
+    "a stage built on an earlier one": lambda t: _BUILD_FROM.sub(r"\1 AS base\nENV GOPRIVATE=*\nFROM base AS build", t, 1),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+@pytest.mark.parametrize("edit", sorted(GO_STAGE_EDITS))
+def test_up_to_the_download_the_stage_holds_only_the_lines_a_go_build_needs_there(tmp_path, name, edit):
+    original = (REPO / name / "Dockerfile").read_text(encoding="utf-8")
+    folder = gosumdb_copy(tmp_path, name, GO_STAGE_EDITS[edit])
+    added = set((folder / "Dockerfile").read_text(encoding="utf-8").splitlines()) - set(original.splitlines())
+    problems = gosumdb_problems(folder, name)
+    assert any(problem.endswith(line) for problem in problems for line in added), (added, problems)
+
+
+_SUM_CHECK = "RUN --network=none cmp go.sum /knight/go.sum && go mod verify\n"
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+@pytest.mark.parametrize("edit", sorted(GO_ENV_EDITS))
+def test_after_the_download_its_stage_sets_none_of_gos_module_settings(tmp_path, name, edit):
+    # The network is sealed after the download, so none of these could fetch a module there; the download's ENV line
+    # stays the one place a Go build from source sets any of them, and it may set only `GOPROXY` and `GOFLAGS`
+    # (`_go_stage`).
+    line, variable = GO_ENV_EDITS[edit]
+    folder = gosumdb_copy(tmp_path, name, lambda t: t.replace(_SUM_CHECK, _SUM_CHECK + line + "\n", 1))
+    problems = gosumdb_problems(folder, name)
+    assert any(variable in problem and "after the download" in problem and problem.endswith(line)
+               for problem in problems), problems
+
+
+# A mutation run left three mutants of supply.py alive, each
+# killed by a test below or by the `ARG` row above. With the early return of a stage that holds no ENV line deleted,
+# the check went on to read an ENV line that is not there. With `_env_settings`' test of ENV's other form inverted, an
+# `ARG` line whose first name takes no value hid the names after it (the row above); inverted or with its return
+# deleted, ENV's other form named a word of its value as a variable.
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+def test_a_download_stage_with_no_env_line_is_refused_once_for_the_settings_it_leaves_unset(tmp_path, name):
+    folder = gosumdb_copy(tmp_path, name, lambda t: _PROXY_ENV.sub("", t, 1))
+    problems = [problem for problem in gosumdb_problems(folder, name) if "ENV line" in problem]
+    assert problems == [f"{name}/Dockerfile: before the download its stage holds no ENV line, so nothing sets "
+                        "GOFLAGS, GOTOOLCHAIN, GOPROXY"], problems
+
+
+@pytest.mark.parametrize("name", sorted(GOSUMDB))
+def test_envs_other_form_after_the_download_names_only_the_variable_it_sets(tmp_path, name):
+    # ENV's other form sets one variable to the rest of its line, so a word of that value is no variable.
+    line = "ENV GOFLAGS GOPROXY=direct"
+    folder = gosumdb_copy(tmp_path, name, lambda t: t.replace(_SUM_CHECK, _SUM_CHECK + line + "\n", 1))
+    after = [problem for problem in gosumdb_problems(folder, name) if "after the download" in problem]
+    assert len(after) == 1 and "sets GOFLAGS," in after[0] and after[0].endswith(line), after
+
+
+# No path held a gosumdb lock to its cooldown. The cache scanner
+# had the check while it was exempt by name and lost it in the move to kind gosumdb (3ef0914ee); naabu's gap is older.
+# Both tests failed before the fix: _fetchable returned no artifact and read no date, and check_tool_locks read the
+# cooldown of an exempt tool's lock alone.
+GOSUMDB_FOLDERS = ("naabu", "wcvs")
+
+
+def test_the_fetch_refuses_a_gosumdb_lock_released_inside_its_cooldown(repo):
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    for name in GOSUMDB_FOLDERS:
+        row, entry = rows[LOCKED[name]], lock(repo, name)
+        assert row.kind == "gosumdb"
+        released = datetime.date.fromisoformat(entry["released"])
+        with pytest.raises(supply.FetchError, match=re.escape(f"came out on {released}, under the {row.cooldown_days}-day cooldown")):
+            supply._fetchable(entry, row, released)
+        assert supply._fetchable(entry, row, released + datetime.timedelta(days=row.cooldown_days)) == []
+
+
+def test_check_tool_locks_reports_a_gosumdb_lock_released_inside_its_cooldown(repo, monkeypatch):
+    today = datetime.date(2026, 12, 7)
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    for name in GOSUMDB_FOLDERS:
+        edit_lock(repo, name, lambda e: e.update(released=today.isoformat()))
+    gitrepo.init(repo)
+    gitrepo.stage(repo, ".")
+    mod = load_check_repo(repo, monkeypatch)
+    monkeypatch.setattr(mod, "utc_today", lambda: today, raising=False)
+    errors: list[str] = []
+    mod.check_tool_locks(errors)
+    want = []
+    for name in GOSUMDB_FOLDERS:
+        tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days
+        want.append(f"{name}/{supply.LOCK}: {tool} {lock(repo, name)['version']} came out on {today}, under the {days}-day "
+                    f"cooldown its trust row sets; it can be fetched from {today + datetime.timedelta(days=days)}")
+    assert errors == want

@@ -21,7 +21,18 @@ FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf3
 RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
 WORKDIR /src
 COPY go.mod go.sum ./
-ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
+# The committed go.sum, kept aside so the step after the download can hold the image's go.sum to it.
+COPY go.sum /knight/go.sum
+ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org
+# The one Go step that reaches the network: every module go.mod names, each checked against go.sum, from the Go module
+# proxy alone, so nothing falls back to a fetch from a module's own host. The step after it holds go.sum unchanged and
+# checks every downloaded module against it, and every later Go step runs with --network=none, so the build reads
+# exactly the committed sums (supply.pin_problems
+# holds a gosumdb folder to this shape: supply._go_runs). The two Alpine package installs, each package pinned by
+# version, are the only other steps with the network; apk checks each package against the keys of the base, which is
+# pinned by digest.
+RUN go mod download
+RUN --network=none cmp go.sum /knight/go.sum && go mod verify
 # naabu raises -rate 1000 to 1500 when it runs unprivileged, as Knight runs it
 # (pkg/runner/validate.go, ValidateOptions: options.Rate == DefaultRateSynScan
 # becomes DefaultRateConnectScan), so a scope rate of 1000 would send 1500
@@ -35,17 +46,11 @@ ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
 # place that raises the rate to it is read before it ships. Neither check
 # finds a raise written another way: on every naabu bump, read the release's
 # rate handling (where options.Rate is set) whether or not the build passes.
-RUN go mod download github.com/projectdiscovery/naabu/v2 \
- && cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu \
- && chmod -R u+w naabu
+RUN --network=none cp -R "$(go list -m -f '{{.Dir}}' github.com/projectdiscovery/naabu/v2)" naabu && chmod -R u+w naabu
 WORKDIR /src/naabu
-RUN test "$(grep -rlF DefaultRateConnectScan . | grep '\.go$' | grep -v '_test\.go$' | sort | tr '\n' ' ')" = './pkg/runner/default.go ./pkg/runner/validate.go '
+RUN --network=none test "$(grep -rlF DefaultRateConnectScan . | grep '\.go$' | grep -v '_test\.go$' | sort | tr '\n' ' ')" = './pkg/runner/default.go ./pkg/runner/validate.go '
 WORKDIR /src/naabu/pkg/runner
-RUN test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 \
- && sed -e 's/} else if !privileges\.IsPrivileged && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new \
- && mv validate.go.new validate.go \
- && test "$(grep -cF '} else if false {' validate.go)" -eq 1 \
- && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
+RUN --network=none test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == DefaultRateSynScan {' validate.go)" -eq 1 && sed -e 's/} else if !privileges\.IsPrivileged && options\.Rate == DefaultRateSynScan {/} else if false {/' validate.go > validate.go.new && mv validate.go.new validate.go && test "$(grep -cF '} else if false {' validate.go)" -eq 1 && ! grep -qF 'options.Rate == DefaultRateSynScan' validate.go
 # A replace in the image's copy of go.mod points the build at the patched
 # copy; this folder's go.mod and go.sum stay as committed, and every other
 # module is still checked against go.sum. (A Go workspace would not do: it
@@ -55,8 +60,7 @@ RUN test "$(grep -cF '} else if !privileges.IsPrivileged && options.Rate == Defa
 # with no sum, so an image scan cannot match naabu's own advisories
 # (LIMITATIONS.md).
 WORKDIR /src
-RUN go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu \
- && go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu
+RUN --network=none go mod edit -replace=github.com/projectdiscovery/naabu/v2=./naabu && GOPROXY=off go build -trimpath -ldflags='-s -w' -o /out/naabu github.com/projectdiscovery/naabu/v2/cmd/naabu
 
 # The in-image wrapper (wrapper/), which Knight starts as the first process
 # of a call whose profile declares output (src/knight/container.py). The
@@ -69,7 +73,7 @@ FROM golang:1.27.3-alpine3.24@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf3
 WORKDIR /src
 COPY wrapper/ ./
 ENV CGO_ENABLED=0 GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOPROXY=off
-RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
+RUN --network=none ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/knight-wrapper", "."]
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.10-r0", "libssl3=3.5.10-r0", "zlib=1.4-r0"]
@@ -82,6 +86,6 @@ COPY --from=wrapper --chmod=0555 /out/knight-wrapper /usr/local/bin/knight-wrapp
 # /etc/protocols, /tmp) and the CA bundle. Neither tool reads them (scans
 # match the unstripped image, uid 65534 needs no passwd entry, Knight mounts
 # /tmp). apk's database is kept, so a scanner still sees every package left.
-RUN ["apk", "del", "--purge", "--no-cache", "apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout"]
+RUN --network=none ["apk", "del", "--purge", "--no-cache", "apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout"]
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/naabu"]

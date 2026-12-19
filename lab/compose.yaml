@@ -802,6 +802,84 @@ services:
       retries: 3
       start_period: 10s
 
+  # The staging profile's front end (lab/staging/server.py): an origin, a cache in front of it and an edge
+  # proxy in front of the cache, which smugglex and the web cache scanner are checked against (lab/answers/staging.yaml).
+  # They start only with the `staging` profile: `knight lab up --staging`. One image, built here from lab/staging (base
+  # pinned by digest, the lure's) by the origin, which starts first; the cache waits for it and the edge for the cache.
+  # All three sit on the one internal lab network, each under its own alias, and run under the lure's rules: no
+  # published or exposed port, no capabilities, read-only root, a non-root user. The edge sends on only to
+  # cache.lab.test and the cache only to origin.lab.test, at fixed ports; the edge is the one target, and the cache and
+  # the origin are never targets. The cache keeps its entries in memory only, so none needs a writable layer.
+  origin:
+    profiles: [staging]
+    build: staging
+    image: knight-lab-staging:local
+    pull_policy: build
+    command: [origin]
+    networks:
+      lab:
+        aliases: [origin.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  cache:
+    profiles: [staging]
+    image: knight-lab-staging:local
+    pull_policy: never
+    command: [cache]
+    networks:
+      lab:
+        aliases: [cache.lab.test]
+    depends_on:
+      origin:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  edge:
+    profiles: [staging]
+    image: knight-lab-staging:local
+    pull_policy: never
+    command: [edge]
+    networks:
+      lab:
+        aliases: [edge.lab.test]
+    depends_on:
+      cache:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2); socket.create_connection(('127.0.0.1', 8081), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   # The Joust's sensor: Falco, watching the kernel the lab shares through its eBPF probe. It starts only
   # with the `joust` profile, which lab.up(joust=True) names for the live Joust test alone; `knight lab up` never
   # starts it, and lab.up refuses the profile on a rootless daemon. Its settings are the load test's run 3 set and

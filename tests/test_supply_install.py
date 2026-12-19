@@ -6,6 +6,7 @@ through the real SHA-256 check, and every docker command goes to an image store 
 on any command that would remove an image.
 """
 
+import datetime
 import hashlib
 import json
 import os
@@ -27,8 +28,9 @@ BODY = b"nmap source tarball, a stand-in\n"
 BODY_SHA = hashlib.sha256(BODY).hexdigest()
 TARBALL = "nmap-7.993.tar.bz2"
 # The tools the consent screen lists, in catalog order, with each one's build folder.
-FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "scrapling": "crawler", "garak": "garak", "pyrit": "pyrit",
-           "mcp-scan": "agent-scan", "invoke-atomic": "invoke-atomic"}
+FOLDERS = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "playwright": "browser", "scrapling": "crawler", "garak": "garak",
+           "pyrit": "pyrit", "mcp-scan": "agent-scan", "smugglex": "smugglex", "web-cache-vulnerability-scanner": "wcvs",
+           "invoke-atomic": "invoke-atomic"}
 ROW_KEYS = {"tool", "version", "lock_entry_sha256", "context_sha256", "tag", "image_id", "daemon", "built"}
 FAILED_KEYS = {"tool", "version", "stage", "reason"}
 REAL_FETCH = supply.fetch
@@ -167,12 +169,14 @@ def test_a_consented_install_records_each_image_id_in_the_manifest(repo, store):
     assert supply.machine_lock() == {tool: lock(repo, folder) for tool, folder in FOLDERS.items()}
     entries = install_entries()
     assert [(e["kind"], e["data"]["tool"]) for e in entries] == [(supply.INSTALLED, tool) for tool in FOLDERS]
-    # ZAP, Scrapling, garak, mcp-scan, pyrit and invoke-atomic pin no signer identity, and install as the tools exempt by
-    # name (default D-A): their tools chain entries say so, and the others' carry the
-    # manifest row alone.
+    # ZAP, Scrapling, garak, mcp-scan, pyrit, smugglex, invoke-atomic and Playwright pin no signer identity, and install
+    # as the tools exempt by name (default D-A; smugglex; Playwright too): their
+    # tools chain entries say so, and the others' carry the manifest row alone. The Web Cache
+    # Vulnerability Scanner was exempt and left the list, which builds it from source as
+    # naabu is built.
     for e in entries:
         tool = e["data"]["tool"]
-        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"):
+        if tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright"):
             assert e["data"] == rows[tool].as_dict() | {"exempt": supply.EXEMPT_BY_NAME}, e["data"]
         else:
             assert set(e["data"]) == ROW_KEYS and e["data"] == rows[tool].as_dict()
@@ -184,7 +188,9 @@ def test_only_the_tools_exempt_by_name_install_without_a_signer_identity(repo, s
     # it refuses at the fetch stage, not installable, with the screen's reason, fetching and building nothing, while
     # ZAP, still on the list, installs with no identity. A listed tool that has an identity, nmap here, is fetched and
     # verified like any other, and its entry says nothing of an exemption.
-    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic"})
+    assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
+                                                   "playwright", "smugglex"})
+    assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     monkeypatch.setattr(supply, "NO_IDENTITY_EXEMPT", frozenset({"zap", "nmap"}))
     found = install(repo)
     assert found["zap"]["status"] == found["nmap"]["status"] == "installed", found
@@ -443,6 +449,43 @@ def test_an_exempt_folder_edited_while_its_pins_are_checked_refuses(repo, store,
     assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - {"scrapling"}
 
 
+# Fetch held a signed tool's lock to its trust row's
+# cooldown, and a tool exempt by name fetches nothing on the host, so it never reached that check. The install now
+# holds each of the seven to it with fetch's own words. The first test failed before the fix: every exempt tool whose
+# lock came out that day installed. The second passed before it and holds the boundary: on the day the cooldown ends,
+# fetch takes a signed lock, and the install takes an exempt one.
+COOLDOWN_DAY = datetime.date(2026, 12, 7)
+
+
+def _released(repo: Path, released: datetime.date) -> dict[str, dict]:
+    """Each exempt tool's lock dated `released`, installed on COOLDOWN_DAY."""
+    for tool in supply.NO_IDENTITY_EXEMPT:
+        edit_lock(repo, FOLDERS[tool], lambda entry: entry.update(released=released.isoformat()))
+    return {r["tool"]: r for r in supply.install(consent(repo), repo, docker=daemons.lanes(), today=COOLDOWN_DAY)}
+
+
+def test_a_tool_exempt_by_name_released_inside_its_cooldown_refuses_in_fetchs_words(repo, store):
+    rows = {row.tool: row for row in supply.trust_rows(repo)}
+    found = _released(repo, COOLDOWN_DAY)
+    for tool in sorted(supply.NO_IDENTITY_EXEMPT):
+        refused, days = found[tool], rows[tool].cooldown_days
+        assert days >= 1
+        words = (f"{tool} {lock(repo, FOLDERS[tool])['version']} came out on {COOLDOWN_DAY}, under the {days}-day "
+                 f"cooldown its trust row sets; it can be fetched from {COOLDOWN_DAY + datetime.timedelta(days=days)}")
+        assert (refused["status"], refused["stage"], refused["not_installable"], refused["reason"]) == (
+            "failed", "fetch", False, words), refused
+        assert not [t for t in store.built() if t.startswith(f"knight-{FOLDERS[tool]}:")]
+        assert tool not in supply.manifest() and tool not in supply.machine_lock()
+    assert {t for t, r in found.items() if r["status"] == "installed"} == set(FOLDERS) - supply.NO_IDENTITY_EXEMPT
+
+
+def test_a_tool_exempt_by_name_installs_on_the_day_its_cooldown_ends(repo, store):
+    days = {row.tool: row.cooldown_days for row in supply.trust_rows(repo) if row.tool in supply.NO_IDENTITY_EXEMPT}
+    assert set(days.values()) == {7}
+    found = _released(repo, COOLDOWN_DAY - datetime.timedelta(days=7))
+    assert {t: r["status"] for t, r in found.items()} == dict.fromkeys(FOLDERS, "installed"), found
+
+
 def test_the_exempt_list_is_one_constant_that_nothing_extends():
     # To 2e's D-A (e). The list is supply.NO_IDENTITY_EXEMPT, a frozenset literal, and the daily
     # scan reads that same constant (tests/test_tool_freshness.py). Nothing in Knight or its scripts binds the name
@@ -463,7 +506,8 @@ def test_the_exempt_list_is_one_constant_that_nothing_extends():
             if isinstance(node, ast.Call) and getattr(node.func, "attr", None) in {"add", "update", "union", "__or__"} \
                     and getattr(node.func.value, "attr", getattr(node.func.value, "id", None)) == "NO_IDENTITY_EXEMPT":
                 bound.append((path.relative_to(root).as_posix(), ast.unparse(node)))
-    assert bound == [("src/knight/supply.py", "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic'})")], bound
+    assert bound == [("src/knight/supply.py",
+                      "frozenset({'zap', 'scrapling', 'garak', 'mcp-scan', 'pyrit', 'invoke-atomic', 'playwright', 'smugglex'})")], bound
     assert type(supply.NO_IDENTITY_EXEMPT) is frozenset
     body = inspect.getsource(supply.exempt)
     assert not any(word in body for word in ("environ", "getenv", "open(", "read_", "argv", "config")), body

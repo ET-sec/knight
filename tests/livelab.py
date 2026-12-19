@@ -51,6 +51,8 @@ LOCK = Path(f"/tmp/knight-lab-tests-{os.getuid()}.lock")
 LAB_DOWN_TEST = "test_real_lab_comes_up_isolated_and_goes_down"
 # The default limit on one docker command a helper sends; a probe container that runs a scan passes its own.
 DOCKER_SECONDS = 120
+# How long `df -h /` may take before the disk line says it did not answer.
+DF_SECONDS = 10
 
 
 @contextmanager
@@ -66,6 +68,33 @@ def hold(lock: Path | None = None):
             yield
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def disk_line(when: str) -> str:
+    """What `df -h /` prints, as one line that names `when` in the session. The browser image is the largest a lab job
+    builds, and the runner's free disk is what the line shows a reader of the job's log."""
+    head = f"df -h / at the session's {when}:"
+    try:
+        out = subprocess.run(["df", "-h", "/"], capture_output=True, text=True, timeout=DF_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"{head} did not run ({type(exc).__name__})"
+    rows = [" ".join(line.split()) for line in out.stdout.splitlines() if line.strip()]
+    if out.returncode != 0 or not rows:
+        return f"{head} exited {out.returncode} with {out.stderr.strip()[-200:]!r}"
+    return f"{head} {' | '.join(rows)}"
+
+
+def report_disk(config: pytest.Config) -> None:
+    """With KNIGHT_LAB_TESTS=1, write the disk line once as the session starts, and once more when pytest is done with
+    the session, after its summary. Called from tests/conftest.py pytest_sessionstart. Under pytest-xdist only the
+    process that writes the terminal reports it, and a session with no terminal reporter gets no line."""
+    if os.environ.get("KNIGHT_LAB_TESTS") != "1" or hasattr(config, "workerinput"):
+        return
+    if not config.pluginmanager.has_plugin("terminalreporter"):
+        return
+    writer = config.get_terminal_writer()
+    writer.line(disk_line("start"))
+    config.add_cleanup(lambda: writer.line(disk_line("end")))
 
 
 def engagement(tag: str = "lab") -> str:
@@ -186,6 +215,37 @@ def agents_profile(**profiles: bool):
         yield
     finally:
         remove_services(lab.AGENTS)
+
+
+@contextmanager
+def staging_profile(**profiles: bool):
+    """The lab up with the staging profile and `profiles` for the block, and the edge, the cache and the origin removed
+    after it.
+
+    Main's pinned down line names lab.PROFILES and leaves staging out, as it leaves agents out, so the live test that
+    starts the staging profile does it here, and the removal is in a finally, so it runs when the block raises and when
+    the lab does not come up (tests/test_livelab.py test_only_livelab_starts_the_staging_profile).
+    """
+    try:
+        lab.up(staging=True, **profiles)
+        yield
+    finally:
+        remove_services(lab.STAGING)
+
+
+# The staging scope's targets: Juice Shop as in the lab scope, and the staging profile's edge, the one target of its
+# three services (lab/answers/staging.yaml names the cache and the origin as never targets).
+STAGING_TARGETS = ["juice-shop.lab.test", "edge.lab.test"]
+
+
+def staging_signed(tmp_path: Path, engagement_id: str, **changes: Any) -> tuple[Path, Path, dict[str, Any]]:
+    """The lab scope with the staging targets and the edge alone marked staging, under this engagement, with changes,
+    signed by a new operator key (`signed`): path, public key, verified scope. examples/scope/lab.yaml marks nothing
+    staging; this is the one place a test builds the staging mark."""
+    staging = {"targets": list(STAGING_TARGETS), "environments": [{"target": STAGING_TARGETS[1], "environment": "staging"}]}
+    return signed(tmp_path, engagement_id, **{**staging, **changes})
+
+
 def mcp_services() -> list[str]:
     """The services of the lab's mcp profile, in the compose file's order."""
     doc = yaml.safe_load(lab.compose_file().read_text(encoding="utf-8"))

@@ -9,8 +9,10 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
 - `catalog`: the catalog entry as it bears on the call's profile: its class,
   status, lanes, `isolation_min`, `capabilities_allowed`, whether the
   profile is one-port, the never-auto effects of the tool and of the
-  profile, and an osint source's `egress_port`. Freshness and provenance
-  keys (`last_reviewed`, `notes`, `license`, `upstream`, `origin`,
+  profile, an osint source's `egress_port`, and `browser`, present and true
+  only for a call the gate reads as a browser call (`browser_profiles`), so
+  a mark taken off moves the hash. Freshness and provenance keys
+  (`last_reviewed`, `notes`, `license`, `upstream`, `origin`,
   `wrapper`, `code`, `planned_profiles`, `grandfathered`) are left out, so a
   review bump leaves the hash alone. The harness reads catalog/tools.yaml
   once per call (`read_catalog`), hashes the entry from those bytes and hands
@@ -70,13 +72,22 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   container_argv hands Docker, so an edit to the file moves the hash of
   every call run under it. A named file that is gone is a BindingError. A
   profile that names none has no such member, so its hash is the one it had
+  before;
 - `egress_proxy`: only for a profile that opts in to the egress proxy
   with a `proxy` map (profile.py), the proxy's mode, its
   image, `build:egress@<hash of every file in the folder>`, and the four
   caps it runs under, so a call approved without the proxy is not covered
   with it, and an edit to the proxy program or to a cap moves the hash. A
   profile with no map has no such member, so its hash is the one it had
-  before.
+  before;
+- `steps_sha256`: only for a profile with a steps input (profile.py), a
+  map of each such input's name to the SHA-256, in lower-case hex, of the
+  argv word profile.steps_word renders for it, one shape for one input or
+  several; never the text a person wrote. A standing approval binds
+  exec_sha256 and no argument hash (policy/gate.rego standing_ok), so the
+  step list is bound here, as the egress port is in `network_mode`. A
+  profile with no steps input has no such member, so its hash is the one it
+  had before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -174,7 +185,9 @@ def members(
             prof, _, raw = profile.read(lane, tool, root, catalog_profile)
         else:
             prof, raw = read
-        prof.values(inputs)
+        values = prof.values(inputs)
+        # The SHA-256 of each browser step list's argv word, by input name; never the text.
+        steps = {k: hashlib.sha256(values[k].encode("utf-8")).hexdigest() for k, spec in prof.data["inputs"].items() if spec["type"] == "steps"}
         port = prof.egress_port(inputs)
         image = _image(prof, root)
         guard_image = _build_ref(GUARD_FOLDER, root)
@@ -241,6 +254,8 @@ def members(
         bound["seccomp_sha256"] = seccomp
     if proxied is not None:
         bound["egress_proxy"] = proxied
+    if steps:
+        bound["steps_sha256"] = steps
     return bound
 
 
@@ -291,7 +306,13 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
     if catalog_profile is not None and catalog_profile not in profiles:
         raise BindingError(f"{tool} has no catalog profile {catalog_profile!r}")
     osint = entry.get("osint")
+    # The gate's browser_call (policy/gate.rego): the profile is listed under browser_profiles, or the mark is present,
+    # not null and not a list of names, which makes every call to the tool a browser call. The key is there only for a
+    # browser call, so a mark taken off after an approval moves the hash, and no other call's hash moves.
+    marks = entry.get("browser_profiles")
+    browser = marks is not None and (not (isinstance(marks, list) and all(isinstance(m, str) for m in marks)) or catalog_profile in marks)
     projected = {
+        **({"browser": True} if browser else {}),
         "class": profiles[catalog_profile] if catalog_profile is not None else entry.get("class"),
         "status": entry.get("status"),
         "lanes": list(entry.get("lanes") or []),

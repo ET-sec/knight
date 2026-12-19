@@ -3,22 +3,25 @@ debut tool on consent, and a scout call then runs on the installed nmap image ag
 
 This is the only test that fetches a tool for real: nmap's tarball and its signature from nmap.org, naabu's module
 through the Go module proxy and checksum database, and, through the image builds, the bases pinned by digest and
-Scrapling's wheels by hash. It runs
+Scrapling's and Playwright's wheels by hash. It runs
 with KNIGHT_LAB_TESTS=1 and Docker, in CI's `lab` job, and never on a workstation by an agent.
 
 1. `knight tools install` with no terminal and no `--accept-lock` is the dry run: it prints the consent screen, records
-   nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Scrapling, garak,
-   PyRIT, mcp-scan (Snyk Agent Scan) and invoke-atomic (Invoke-AtomicRedTeam), each with its version, official source,
-   license, what its upstream signs, its build folder and the lock hash, which the test reads from the screen.
+   nothing, installs nothing and exits 2. The screen lists nmap, naabu, the Zed Attack Proxy (ZAP), Playwright, Scrapling, garak,
+   PyRIT, mcp-scan (Snyk Agent Scan), smugglex, the Web Cache Vulnerability Scanner and invoke-atomic
+   (Invoke-AtomicRedTeam), each with its version, official source, license, what its upstream signs, its build folder
+   and the lock hash, which the test reads from the screen.
 2. `knight tools install --accept-lock <that hash>` consents in continuous integration (CI) mode, records one
    `tool_consent` entry with "how": "ci_marker", then one entry per tool in the tools chain. nmap (OpenPGP signature
-   checked with gpgv against the pinned key) and naabu (Go checksum database) are fetched, verified, built and written
-   to the manifest with the id the Docker daemon gives each image. ZAP, Scrapling, garak, mcp-scan, PyRIT and
-   invoke-atomic have no pinned signer identity yet and install exempt by name (supply.NO_IDENTITY_EXEMPT;
-   invoke-atomic): each lock is held to its build folder's pins, the build pulls ZAP's base by digest, installs the
-   wheels of Scrapling, garak, mcp-scan and PyRIT by hash, and fetches invoke-atomic's PowerShell tarball, modules,
-   technique file and Ubuntu packages each by its SHA-256, and each `tool_installed` entry says "exempt". The command
-   exits 0.
+   checked with gpgv against the pinned key), naabu (Go checksum database) and the Web Cache Vulnerability Scanner
+   (built from source as naabu is, its modules checked against go.sum by the Go checksum database)
+   are fetched, verified, built and written to the manifest with the id the Docker daemon gives each image. ZAP,
+   Playwright, Scrapling, garak, mcp-scan, PyRIT, smugglex and invoke-atomic have no pinned signer identity yet and
+   install exempt by name (supply.NO_IDENTITY_EXEMPT; invoke-atomic, smugglex): each
+   lock is held to its build folder's pins, the builds pull ZAP's and Playwright's bases by digest, install the wheels
+   of Playwright, Scrapling, garak, mcp-scan and PyRIT by hash, and fetch the two release tarballs of smugglex and
+   invoke-atomic's PowerShell tarball, modules, technique file and Ubuntu packages each by its SHA-256, and
+   each `tool_installed` entry says "exempt". The command exits 0.
 3. A scout call (nmap) against the bundled lab, under an engagement of the test's own, runs on the installed image, and
    its chain holds a `tool_set` entry naming the lock hash before the call starts.
 
@@ -57,13 +60,17 @@ live = pytest.mark.skipif(
 SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("naabu", "naabu", "MIT", "https://github.com/projectdiscovery/naabu"),
          ("zap", "zap", "Apache-2.0", "https://github.com/zaproxy/zaproxy"),
+         ("playwright", "browser", "Apache-2.0", "https://playwright.dev"),
          ("scrapling", "crawler", "BSD-3-Clause", "https://github.com/D4Vinci/Scrapling"),
          ("garak", "garak", "Apache-2.0", "https://github.com/NVIDIA/garak"),
          ("pyrit", "pyrit", "MIT", "https://github.com/microsoft/PyRIT"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
+         ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
+         ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
          ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
-VERIFIED, EXEMPT = ("nmap", "naabu"), ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic")
+VERIFIED, EXEMPT = ("nmap", "naabu", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
+                                                                         "pyrit", "smugglex", "invoke-atomic")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

@@ -398,6 +398,7 @@ from knight.scope import public_pair
 from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
 from knight.verify import mcp_fuzz
+from knight.verify import upgrade as verify_upgrade
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 from knight.canary import PATTERN as CANARY_MARKER
@@ -736,8 +737,9 @@ def _finding_values(found: list[dict[str, Any]]) -> list[Value]:
         # version is kept, not learned.
         # The two-account read's finding names the two account ids its swap call named, which the full tier
         # prints and the sanitized tier never does: they are learned as parameters, so free text that quotes one is
-        # scrubbed too, unless one is short or one of Knight's or a tool's own words, as a query value is.
-        if findings.is_access(f):
+        # scrubbed too, unless one is short or one of Knight's or a tool's own words, as a query value is. The WebSocket
+        # Origin finding names the one account its upgrade call signed in as, and no owner.
+        if findings.judged_kind(f) is not None:
             out += [Value(v, "param") for v in _values_at(f, "standards.account") + _values_at(f, "standards.owner_account")
                     if not _short(v) and v not in words]
         if f.get("lane") == "scout":
@@ -891,8 +893,9 @@ def _ai_closed_words(renderer: str = RENDERER) -> set[str]:
 def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any]]) -> set[str]:
     """The words a record holds that are Knight's or a scanner's own, in lower case, which the sanitized tier never
     replaces: the verifier's criteria table, the parsers' field names (a basis lists them), ZAP's risk and confidence
-    words, nmap's state words (`NMAP_WORDS`), the OSINT fact and subject kinds and source names, the failure words, URL
-    schemes, and each finding's title,
+    words, nmap's state words (`NMAP_WORDS`), the HTTP Archive (HAR) parser's method, failure, unread status and
+    basis words, the OSINT fact and subject kinds and source names, the failure words, URL schemes, and each finding's
+    title,
     a ZAP rule's name, which the sanitized tier prints by design. PyRIT's and the canary plant tool's closed words are
     not among them: they are Knight's own only where those tools' records hold them (`_ai_closed_words`)."""
     words = {w for w in _strings(verify_web.table().doc)}
@@ -921,6 +924,11 @@ def _record_words(osint_records: list[dict[str, Any]], found: list[dict[str, Any
     ids = {p.id for p in parse.AGENT_PLATFORMS}
     words |= {f["standards"]["platform"] for f in found
               if f.get("lane") == "scout" and isinstance(f.get("standards"), dict) and f["standards"].get("platform") in ids}
+    # The words a browser capture's exchanges hold in place of what the browser saw, read from the HAR parser's own
+    # constants: the method, the failure, an unread status and the
+    # basis. A header name is not among them, since a page's script can name a request header anything.
+    words |= {*parse.HTTP_METHODS, parse.HAR_METHOD_OTHER, *parse.HAR_FAILURES.values(), parse.HAR_FAILURE_NONE, parse.HAR_FAILURE_OTHER,
+              parse.HAR_STATUS_UNREAD, parse.HAR_OBSERVED}
     # A finding's states, the entry kinds that move it and the verifier's results (fix round, candidate 4): a query
     # value such as "verified" otherwise replaced the word in Knight's and the tester's sentences.
     words |= {*findings.STATUSES, *(row[1] for row in findings.TRANSITIONS), *findings.VERDICTS, *findings.VERDICTS.values()}
@@ -1055,8 +1063,9 @@ def _replay_entries(rep: dict[str, Any], renderer: str) -> list[tuple[int, Any, 
 
 def web_replay_seqs(f: dict[str, Any], renderer: str) -> list[int]:
     """The chain entries of the replays a web finding's reproduce block rests on (the web row of findings.LANES)."""
-    if "swap" in f["reproduce"]:
-        # The one entry a verdict on an access finding rests on: the swap call whose own record it was judged on.
+    if "swap" in f["reproduce"] or "upgrade" in f["reproduce"]:
+        # The one entry a verdict on an access or a WebSocket Origin finding rests on: the swap or upgrade call whose own
+        # record it was judged on.
         return [f["reproduce"]["chain_seq"]]
     if "callback" in f["reproduce"]:
         # The one entry a callback verdict's block rests on: the read of Knight's callback listener.
@@ -1249,9 +1258,12 @@ def _findings(chain: _Chain, verified: list[dict[str, Any]], life: dict[str, lis
 def web_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
     """Section 4's lines for one verified web finding, between its heading and the tester's notes: where ZAP saw it, its
     weakness, sources, the replay calls that reproduced it and the verdicts (the web row of findings.LANES). An access
-    finding prints through access_section4."""
-    if findings.is_access(f):
+    finding prints through access_section4, and a WebSocket Origin finding through upgrade_section4."""
+    kind = findings.judged_kind(f)
+    if kind is findings.SWAP_KIND:
         return access_section4(chain, f, life, renderer)
+    if kind is findings.UPGRADE_KIND:
+        return upgrade_section4(chain, f, life, renderer)
     lines: list[Line] = []
     loc, std, sev, by = f["location"], f["standards"], f["severity"], f["found_by"]
     rep, ver = f["reproduce"], f["verification"]
@@ -1397,6 +1409,12 @@ def _callback_lines(chain: _Chain, f: dict[str, Any], sources: list[int], render
 SWAP_LIMIT = ("The two-account read signs in as both test accounts and reads one object three times as the owner, as the other "
               "account and with no session, all in one call; it reads only, and shows what those two lab accounts could read, "
               "not what every account can.")
+# The same for an access finding whose verdict rests on a seeded read: that call wrote into
+# the client's object, so the report says so and never that it read only.
+SEED_LIMIT = ("The seeded read signs in as both test accounts, writes a random canary into one member of the object with "
+              "one PATCH through the owner's session, which Knight does not undo, and then reads the object three times as "
+              "the owner, as the other account and with no session, all in one call; it shows what those two lab accounts "
+              "could read, not what every account can.")
 
 
 def access_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
@@ -1408,6 +1426,8 @@ def access_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[
     sources = [s["chain_seq"] for s in f["sources"]]
     seen = chain.claim("finding", sources, [s.get("evidence_sha256") for s in f["sources"]])
     source = rep["swap"]["source_entry"]
+    judged = (chain.by_seq.get(source) or {}).get("data") or {}
+    seeded = (judged.get("tool"), judged.get("profile")) == findings.SEED_SOURCE
     lines: list[Line] = [
         _fact(seen, "Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url"), "."),
         _fact(seen, "Accounts: account ", _v(std["account"], "param"), " read what account ", _v(std["owner_account"], "param"), " owns.", full_only=True),
@@ -1423,9 +1443,81 @@ def access_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[
         lines += _isolation(chain, sources)
     lines.append(_fact(chain.claim("finding", [ver["chain_seq"], source], [ver.get("evidence_sha256")]),
                        "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
-                       _v(ver["time"], "time"), f", judged on the swap call's own record at audit chain entry {source}, with no request sent again: ",
-                       _v(ver["reason"], "text"), "."))
-    lines.append(_text(SWAP_LIMIT))
+                       _v(ver["time"], "time"), f", judged on the {'seed' if seeded else 'swap'} call's own record at audit chain entry {source}, "
+                       "with no request sent again: ", _v(ver["reason"], "text"), "."))
+    if not seeded:
+        lines += _unplanted(chain, f, ver["chain_seq"])
+    lines.append(_text(SEED_LIMIT if seeded else SWAP_LIMIT))
+    return lines
+
+
+def _unplanted(chain: _Chain, f: dict[str, Any], verdict: int) -> list[Line]:
+    """One line for each seed call among the sources of access finding `f`, which stands verified on a swap call at entry
+    `verdict`: each such call planted no canary. One before the verdict that planted would make the verdict stale (the
+    reader holds it to the newest seed call that planted, findings.access_source), and one after it that planted would
+    return the finding to a candidate (findings._seed_reopens), so none decided anything and the verdict rests on the
+    target's marker all the same. A seeded read before the verdict and one after it each get words for their place."""
+    out = []
+    for s in f["sources"]:
+        data = (chain.by_seq.get(s["chain_seq"]) or {}).get("data") or {}
+        if (data.get("tool"), data.get("profile")) != findings.SEED_SOURCE:
+            continue
+        claim = chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")])
+        if s["chain_seq"] < verdict:
+            out.append(_fact(claim, f"The seeded read at audit chain entry {s['chain_seq']} planted no canary, so it decided nothing, and "
+                                    "this verdict rests on the swap call's marker, a word the target serves."))
+        else:
+            out.append(_fact(claim, f"A seeded read after this verdict, at audit chain entry {s['chain_seq']}, planted no canary, so the "
+                                    "verdict still rests on the swap call's marker."))
+    return out
+
+
+# What every WebSocket Origin finding says of its proof, in both tiers: what the upgrade call's rounds show
+# and what they do not.
+UPGRADE_LIMIT = ("The WebSocket Origin check signs in as one test account and asks one endpoint for a socket three times, "
+                 "each round with four handshakes: with the target's own Origin, from a foreign Origin with and without the "
+                 "Fetch Metadata a browser sends, and with no session, all in one call. It sends no frame, and shows that a "
+                 "page on one foreign Origin could open a socket as that lab account, not what the socket would let it read "
+                 "or do.")
+
+
+def _judged_reason(f: dict[str, Any], result: Any, reason: Any) -> Part:
+    """A verdict's reason as a report part: for a WebSocket Origin finding whose reason is one of the upgrade judge's own
+    fixed sentences for that result, Knight's words as a plain part, which the sanitized tier prints whole; any other
+    reason a value of kind text, as before."""
+    if findings.judged_kind(f) is findings.UPGRADE_KIND and isinstance(result, str) and isinstance(reason, str) \
+            and reason in verify_upgrade.REASONS.get(result, ()):
+        return reason
+    return _v(reason, "text")
+
+
+def upgrade_section4(chain: _Chain, f: dict[str, Any], life: dict[str, list[dict[str, Any]]], renderer: str) -> list[Line]:
+    """Section 4's lines for one verified WebSocket Origin finding: where the upgrade call asked, the account
+    in the full tier alone, the weakness, the sources, the upgrade call whose own record the verdict was judged on, the
+    verdict, and what the rounds show. No line names a head, a cookie word, a nonce or a session."""
+    loc, std, by = f["location"], f["standards"], f["found_by"]
+    rep, ver = f["reproduce"], f["verification"]
+    sources = [s["chain_seq"] for s in f["sources"]]
+    seen = chain.claim("finding", sources, [s.get("evidence_sha256") for s in f["sources"]])
+    source = rep["upgrade"]["source_entry"]
+    lines: list[Line] = [
+        _fact(seen, "Affected: ", _v(f["target"], "host"), ", ", _v(loc["method"], "name"), " ", _v(loc["url"], "url"), "."),
+        _fact(seen, "Account: account ", _v(std["account"], "name"), " signed in, and the handshake was asked from a foreign Origin.",
+              full_only=True),
+        _fact(seen, f"Weakness: CWE-{std['cwe']}."),
+        _fact(seen, "Basis: ", _v(f["basis"], "name"), "; reported by lane ", _v(by["lane"], "name"), ", tool ", _v(by["tool"], "name"),
+              ", profile ", _v(by.get("profile"), "name"), "."),
+    ]
+    for s in f["sources"]:
+        lines.append(_fact(chain.claim("call", [s["chain_seq"]], [s.get("record_sha256"), s.get("evidence_sha256")]),
+                           "Source: run ", _v(s["run_id"], "id"), ", record ", _v(s["record"], "name"), ", evidence ", _v(s.get("evidence_sha256"), "hash"), "."))
+    if renderer not in BEFORE_THE_BASIS:
+        lines += _isolation(chain, sources)
+    lines.append(_fact(chain.claim("finding", [ver["chain_seq"], source], [ver.get("evidence_sha256")]),
+                       "Verified: result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}, written ",
+                       _v(ver["time"], "time"), f", judged on the upgrade call's own record at audit chain entry {source}, with no request sent again: ",
+                       _judged_reason(f, ver["result"], ver["reason"]), "."))
+    lines.append(_text(UPGRADE_LIMIT))
     return lines
 
 
@@ -2634,7 +2726,12 @@ def _covers(entry: str, target: str) -> bool:
 
 def web_section10(chain: _Chain, f: dict[str, Any], renderer: str) -> list[Line]:
     """Section 10's line for one web candidate: where ZAP saw it, its ZAP risk and sources (the web row of findings.LANES).
+    The WebSocket Origin candidate names the one account its upgrade call signed in as.
     The two-account read's candidate names the two accounts in place of a ZAP risk, in the full tier alone."""
+    if findings.judged_kind(f) is findings.UPGRADE_KIND:
+        return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
+                      _v(f["title"], TITLE), " at ", _v(f["location"]["url"], "url"), ", account ", _v(f["standards"]["account"], "name"),
+                      f" signed in, asked from a foreign Origin, {_plural(len(f['sources']), 'source', 'sources')}.", full_only=True)]
     if findings.is_access(f):
         std = f["standards"]
         return [_fact(chain.claim("finding", _finding_seqs([f], renderer), _finding_hashes([f])), "Candidate ", _v(f["id"], "id"), ": ",
@@ -2708,7 +2805,7 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
         ver = f.get("verification")
         if f["status"] == "dropped" and ver:
             said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
-                                f" at audit chain entry {ver['chain_seq']}: ", _v(ver["reason"], "text"), "."]
+                                f" at audit chain entry {ver['chain_seq']}: ", _judged_reason(f, ver["result"], ver["reason"]), "."]
             seqs.append(ver["chain_seq"])
         elif rejected is not None:
             said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
@@ -2716,7 +2813,7 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
         elif f["status"] == "fixed" and ver:
             # A verified finding a retest showed fixed: the retest's entry and its reason, never a candidate's.
             said = ["Fixed:", *head, "shown fixed by ", _v(ver["by"]["name"], "name"), f" at audit chain entry {ver['chain_seq']}: ",
-                    _v(ver["reason"], "text"), "."]
+                    _judged_reason(f, ver["result"], ver["reason"]), "."]
             seqs.append(ver["chain_seq"])
         else:
             said, more = _why_candidate(chain, f, named, table, renderer)
@@ -2724,14 +2821,14 @@ def web_section6(chain: _Chain, rows: list[dict[str, Any]], life: dict[str, list
             seqs += more
             used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
-        if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced" and not findings.is_access(f):
+        if renderer not in BEFORE_THE_BASIS and f["status"] == "dropped" and ver and ver.get("result") == "not_reproduced" and findings.judged_kind(f) is None:
             lines.append(_text(REPLAY_APART))
         if renderer not in BEFORE_THE_BASIS:
             # As section 4 does, the basis the calls that reported it recorded, and that a stand-in's is test evidence only;
             # a drop by replays adds the replay entries it rests on, as a verdict does there.
             calls = [s["chain_seq"] for s in f["sources"]]
             if f["status"] == "dropped" and ver:
-                calls += web_replay_seqs(f, renderer) if findings.is_access(f) else [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
+                calls += web_replay_seqs(f, renderer) if findings.judged_kind(f) is not None else [seq for seq, _run, _evidence, _sends in _replay_entries(f["reproduce"], renderer)]
             lines += _isolation(chain, calls)
     return lines, (table if used else None)
 
@@ -3409,7 +3506,7 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         d = last.get("data") or {}
         cited = _verdict_cites(last, renderer)
         if last["kind"] == "finding_replay_inconclusive":
-            return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
+            return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _judged_reason(f, "inconclusive", d.get("reason")), "."], cited
         # Under DROPS_FINAL the reader reopens no drop, so these lines are left out and the line reads as it did then.
         reopens = renderer not in DROPS_FINAL
         again = _reopened_by(f, last) if reopens else None
@@ -3426,10 +3523,15 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         if again is not None:
             # A drop a later scan reported again is a candidate once more (findings._verdicts): the drop moved it, and the scan reopened it.
             said: list[Part] = [f"the verdict at audit chain entry {last['seq']} dropped it, result ", _v(d.get("result"), "name"), ": ",
-                                _v(d.get("reason"), "text"), "; "]
+                                _judged_reason(f, d.get("result"), d.get("reason")), "; "]
             if stood:
                 entries_said = f"entry {stood[0]}" if len(stood) == 1 else "entries " + ", ".join(map(str, stood[:-1])) + f" and {stood[-1]}"
                 said.append(f"the verdict{'s' if len(stood) > 1 else ''} at audit chain {entries_said} moved nothing while the drop stood; ")
+            kind = findings.judged_kind(f)
+            if kind is not None:
+                # A finding knight verify judges on its call's own record is never replayed: its next verdict is knight verify's.
+                return [*said, f"{findings._an(kind.block)} call at audit chain entry {again} reported it again, so it is a candidate for the "
+                        "next knight verify."], [*cited, again]
             said.append(f"a scan at audit chain entry {again} reported it again, ")
             since = [e for e in replays if e["seq"] > again]
             if not since:
@@ -3437,6 +3539,11 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
             calls = [since[-1]["seq"]] if renderer == CITES_ONE_REPLAY else [e["seq"] for e in since]
             return [*said, f"and it was replayed at audit chain entry {since[-1]['seq']} with no verdict recorded as of audit chain entry "
                     f"{chain.head['seq']}."], [*cited, again, *calls]
+        kind = findings.judged_kind(f)
+        if kind is not None:
+            # Judged on a call's own record, it moved nothing as that call was older than a source (findings._record_judged_again).
+            return [f"the verdict at audit chain entry {last['seq']} moved nothing, since the {kind.block} call it was judged on was older "
+                    "than a source the finding had."], cited
         return [f"the verdict at audit chain entry {last['seq']} moved nothing, since its replay was older than a source the finding had."], cited
     if replays:
         last = replays[-1]
@@ -3444,8 +3551,13 @@ def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]]
         calls = [last["seq"]] if renderer == CITES_ONE_REPLAY else [e["seq"] for e in replays]
         return [f"replayed at audit chain entry {last['seq']}, and no verdict was recorded as of audit chain entry {chain.head['seq']}."], calls
     if findings.is_access(f):
-        # The two-account read's candidate is never replayed: knight verify judges it on its swap call's own record.
-        return [f"not yet judged by knight verify on its swap call's own record as of audit chain entry {chain.head['seq']}."], []
+        # The two-account read's candidate is never replayed: knight verify judges it on its swap or seed call's own record.
+        return [f"not yet judged by knight verify on its swap or seed call's own record as of audit chain entry {chain.head['seq']}."], []
+    kind = findings.judged_kind(f)
+    if kind is not None:
+        # The WebSocket Origin candidate is never replayed either: knight verify judges it on its upgrade
+        # call's own record (an access candidate is answered just above, in its swap or seed call's words).
+        return [f"not yet judged by knight verify on its {kind.block} call's own record as of audit chain entry {chain.head['seq']}."], []
     try:
         why = verify_web.replayable(f)
     except VerifyError as exc:
@@ -3470,17 +3582,32 @@ def _reopened_by(f: dict[str, Any], drop: dict[str, Any]) -> int | None:
     """The scan entry that reopened a candidate whose last verdict is a drop, or None when that drop moved nothing.
 
     The drop moved the finding unless its first replay entry is no later than a source the finding had before it
-    (findings._judged_again); a drop that moved it leaves a candidate only once a source newer than the drop arrives,
-    and the first such source is the scan that reopened it."""
+    (findings._judged_again); a drop judged on a call's own record moved it only when that call is the newest source
+    the finding had before it (findings._record_judged_again). A drop that moved it leaves a candidate only once a
+    source newer than the drop arrives, and the first such source is the scan that reopened it."""
     if drop.get("kind") != "finding_dropped":
         return None
     d = drop.get("data") or {}
     refs = d.get("replay_entries") if isinstance(d.get("replay_entries"), list) else [d.get("replay_entry")]
     earlier: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < drop["seq"]]
     later: list[int] = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] > drop["seq"]]
+    source = _judged_source(f, d)
+    if source is not None:
+        return min(later) if later and earlier and source == max(earlier) else None
     if not later or not refs or type(refs[0]) is not int or (earlier and refs[0] <= max(earlier)):
         return None
     return min(later)
+
+
+def _judged_source(f: dict[str, Any], d: dict[str, Any]) -> int | None:
+    """The call entry a verdict judged on a call's own record names in its block (findings.RECORD_JUDGED), the row
+    picked by the block the verdict's data holds as findings._judged_again picks it; None for any other verdict."""
+    if "callback" in d:
+        return None
+    row = findings._verdict_kind(f, d)
+    block = d.get(row.block) if row is not None else None
+    source = block.get("source_entry") if isinstance(block, dict) else None
+    return source if type(source) is int else None
 
 
 def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes, renderer: str) -> Section:

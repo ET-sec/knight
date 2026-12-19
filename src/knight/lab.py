@@ -85,6 +85,13 @@ up as before, runs the seeder once as a one-off container removed when it
 ends, reads its two lines from its standard output, and returns them in
 memory as LabAccounts. No address or password is in the repository, an image,
 an environment value or a command line, and Knight writes and logs none.
+
+The profile `staging` holds a front end with planted
+request smuggling and cache weaknesses: edge.lab.test, the one target, a
+cache behind it and an origin behind that, one image of lab/staging in three
+roles on the one lab network. `up(staging=True)` starts them, and
+lab/answers/staging.yaml says what smugglex and the web cache scanner must
+find there.
 """
 
 from __future__ import annotations
@@ -128,6 +135,10 @@ OAST = "oast"
 # Out of PROFILES, as oast is: no CI step starts it, and the pinned down line does not name it. down and status name it
 # beside, so `knight lab up --api` has a teardown.
 API = "api"
+# The staging profile: the edge, the cache and the origin, a front end smugglex and the web cache scanner
+# are checked against (lab/answers/staging.yaml). Out of PROFILES, as api is: no CI step starts it, and the pinned down
+# line does not name it. down and status name it beside, so `knight lab up --staging` has a teardown.
+STAGING = "staging"
 JOUST = "joust"
 # The profiles CI's lab jobs name when they take the lab down with main's pinned line (tests/test_lab.py
 # test_the_lab_down_line_names_every_profile), joust among them since the lab jobs run the live Joust test. crash, ai
@@ -368,22 +379,23 @@ class SeederOutput:
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
        oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       accounts: Literal[False] = ...) -> str | None: ...
+       staging: bool = ..., accounts: Literal[False] = ...) -> str | None: ...
 
 
 @overload
 def up(*, injection: bool = ..., verify: bool = ..., ai: bool = ..., mcp: bool = ..., agents: bool = ...,
        oast: bool = ..., joust: bool = ..., tls: bool = ..., https: bool = ..., api: bool = ...,
-       accounts: Literal[True]) -> tuple[str | None, LabAccounts]: ...
+       staging: bool = ..., accounts: Literal[True]) -> tuple[str | None, LabAccounts]: ...
 
 
 def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: bool = False, agents: bool = False,
        oast: bool = False, joust: bool = False, tls: bool = False, https: bool = False, api: bool = False,
-       accounts: bool = False) -> str | None | tuple[str | None, LabAccounts]:
+       staging: bool = False, accounts: bool = False) -> str | None | tuple[str | None, LabAccounts]:
     """Start the lab and return once every service reports healthy; with `injection`, the hostile services too, with
     `verify`, the flip service, with `ai`, the scripted assistant and its canary listener, with `mcp`, the hostile
     server ledgerline, with `agents`, the six static agent platform responders, with `oast`, Knight's callback
-    listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `tls`, the egress proxy's TLS responder under a fresh
+    listener and the blind fixture that calls back to it, with `api`, the practice API apishop, with `staging`, the
+    edge, the cache and the origin of the staging front end, with `tls`, the egress proxy's TLS responder under a fresh
     lab pair, with `https`, tlsbad and an https listener beside the http port of each mcp or ai service started, under
     leaves of a lab authority made at this start (_start_https), and with `joust`, Falco, after the lanes daemon says
     it runs rootful.
@@ -404,7 +416,8 @@ def up(*, injection: bool = False, verify: bool = False, ai: bool = False, mcp: 
     """
     if joust:
         _refuse_rootless()
-    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast), (API, api))
+    asked = ((INJECTION, injection), (VERIFY, verify), (AI, ai), (MCP, mcp), (AGENTS, agents), (OAST, oast), (API, api),
+             (STAGING, staging))
     if any(on for name, on in asked if name in HTTPS_SERVICES):
         _make_https_slots()
     why = _up_lab(tuple(name for name, on in asked if on))
@@ -914,7 +927,7 @@ def down() -> None:
     """Stop the lab and remove its containers, network and the tls volume with its pair, then the lab certificate's
     folder on the host. The next `up` starts clean, and the next `up(tls=True)` makes a new pair."""
     # The profiles are named so their services, if started, come down too.
-    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
+    proc = _compose("down", "--remove-orphans", "--volumes", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, STAGING, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"lab did not stop: {proc.stderr.strip()}")
     folder = tls_folder()
@@ -929,7 +942,7 @@ def down() -> None:
 
 def status() -> dict[str, str]:
     """Map each lab service to its health: healthy, starting, unhealthy, or the container state."""
-    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
+    proc = _compose("ps", "--all", "--format", "json", profiles=(*PROFILES, AI, MCP, AGENTS, TLS, TLS_PAIR, OAST, API, STAGING, ACCOUNTS, RETEST_SWITCH, HTTPS, HTTPS_PAIR))
     if proc.returncode != 0:
         raise LabError(f"cannot read lab status: {proc.stderr.strip()}")
     services: dict[str, str] = {}

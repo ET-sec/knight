@@ -24,7 +24,7 @@ address_proofs := {"10.20.0.5": {"attested": true, "strength": "attested_private
 # Every lane/class pair the catalog has, so the client's rules of engagement allow each call the tests send.
 techniques := [
 	"ai/exploit", "ai/scan", "capture/analyze", "capture/capture", "cicd/analyze", "cicd/recon",
-	"cloud-audit/scan", "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit", "identity/scan",
+	"cloud-audit/scan", "emulate/analyze", "emulate/exploit", "identity/analyze", "identity/exploit",
 	"infra/exploit", "infra/scan", "mcp/exploit", "mcp/scan", "osint/recon", "re/analyze",
 	"scout/recon", "scout/scan", "web/exploit", "web/recon", "web/scan", "web/verify",
 ]
@@ -113,10 +113,19 @@ test_retired_tool_denied if {
 		with data.catalog.tools as tools
 }
 
-test_playwright_allowed_in_three_lanes if {
-	allowed(object.union(recon, {"lane": "web", "tool": "playwright"}))
-	allowed(object.union(recon, {"lane": "ai", "tool": "playwright"}))
-	allowed(object.union(recon, {"lane": "identity", "tool": "playwright"}))
+test_playwright_browse_allowed_in_the_web_lane_only if {
+	browse := object.union(recon, {"lane": "web", "tool": "playwright", "profile": "browse", "egress_port": 3000, "daemon": "knight-net"})
+	allowed(browse)
+	not allowed(object.union(browse, {"lane": "ai"}))
+	not allowed(object.union(browse, {"lane": "identity"}))
+}
+
+# On the shipped catalog entry and no fixture: its own browser mark is what sends the browse call to knight-net, so
+# the same call on the lanes daemon is refused with the browser reason alone. Emptying the real mark fails this test.
+test_playwright_browse_on_the_lanes_daemon_is_refused_by_the_real_mark if {
+	browse := object.union(recon, {"lane": "web", "tool": "playwright", "profile": "browse", "egress_port": 3000, "daemon": "lanes"})
+	not allowed(browse)
+	reasons(browse) == {"playwright/browse drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon lanes"}
 }
 
 test_playwright_refused_outside_its_lanes if not allowed(object.union(recon, {"lane": "infra", "tool": "playwright"}))

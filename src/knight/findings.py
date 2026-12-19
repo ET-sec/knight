@@ -181,13 +181,13 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from knight import loot, parse, records, schema
 from knight.output import terminal
 from knight.gate import repo_root
 from knight.profile import OBJECT_PATH as _OBJECT_PATH
-from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, web
+from knight.verify import VerifyError, access, ai, mcp, mcp_fuzz, scout, upgrade, web
 
 if TYPE_CHECKING:
     # Only for the types of a row's report printers: report.py imports this module.
@@ -1175,9 +1175,13 @@ def _mcp_problems(f: dict[str, Any]) -> list[str]:
 def _web_problems(f: dict[str, Any]) -> list[str]:
     """The web row's rules beyond the schema: the replay rules every finding/1 document keeps too (`_replay_problems`),
     then the rules of a knight.finding/2 web finding (`_web_finding_2_problems`)."""
-    if is_access(f):
+    kind = judged_kind(f)
+    if kind is SWAP_KIND:
         # The two-account read's finding has no replay: its own rules are _access_problems'.
         return _access_problems(f)
+    if kind is UPGRADE_KIND:
+        # The WebSocket Origin finding has no replay either: its own rules are _upgrade_problems'.
+        return _upgrade_problems(f)
     return _replay_problems(f) + _web_finding_2_problems(f)
 
 
@@ -2311,6 +2315,13 @@ def mcp_fuzz_unquiet(f: dict[str, Any]) -> set[int]:
 
 ACCESS_SOURCE = ("signin", "swap")
 ACCESS_PARSER = "swap_v1"
+# The two profiles whose call files an access finding, each with its parser: the
+# swap, judged on a marker the target serves, and the seed, judged on a canary the tool wrote through the owner's
+# session. One finding, named by its place and its two accounts, may take sources of both.
+SEED_SOURCE = ("signin", "seed")
+ACCESS_SOURCES = {ACCESS_SOURCE: ACCESS_PARSER, SEED_SOURCE: "seed_v1"}
+# The two pairs as a tuple, for a membership test that hashes nothing a record holds (a list there compares unequal).
+ACCESS_PAIRS = tuple(ACCESS_SOURCES)
 ACCESS_TYPE = "web.access_control"
 ACCESS_TITLE = "One account may read an object another account owns"
 ACCESS_CWE = 639
@@ -2320,7 +2331,7 @@ ACCESS_SEVERITY = {"scale": "access", "read_by": "another_account"}
 # An account id as the scope's schema holds it.
 ACCESS_ID = re.compile(r"(?!acct-)[a-z0-9_-]{1,64}")
 ACCESS_SAME_ACCOUNT = "finding.standards.account: it is the owner_account too, and an access finding names two accounts"
-ACCESS_NOT_SWAP = "finding.found_by: an access finding comes from the sign-in tool's swap profile and its parser alone"
+ACCESS_NOT_SWAP = "finding.found_by: an access finding comes from the sign-in tool's swap or seed profile and its parser alone"
 ACCESS_URL = "finding.location.url: it is not the url the finding's own fields give"
 ACCESS_UNJUDGED = "finding.reproduce: no verdict fills an access finding's reproduce block yet"
 
@@ -2346,18 +2357,83 @@ def access_place(call: Any) -> dict[str, Any] | None:
     return {"url": _url(place), **place}
 
 
-def swap_marker_echoed(call: Any) -> bool:
-    """Whether a swap call's marker is in the text its own read sent (verify/access.echoed): its method, its object's
-    path with its query, and its Host header, built from its place as the run loop builds it (run.account_slots). A
-    page that echoes the request would hold such a marker, so the judge counts it for nothing.
-    The session's name is the signed scope's, not the record's, so the run loop checks that one before the
-    call. False for a call that names no marker, or whose place is out of form, which swap_source_problem refuses first."""
+def swap_marker(call: Any) -> tuple[bool, bool]:
+    """What verify/access.judge takes from a swap call, (marked, echoed), so both its callers say the same.
+
+    marked: the call names a marker. The judge takes its mode from this, never from the record.
+
+    echoed: that marker is in the text the call's own read sent (verify/access.echoed): its method, its object's path
+    with its query, and its Host header, built from its place as the run loop builds it (run.account_slots). A page that
+    echoes the request would hold such a marker, so the judge counts it for nothing.
+    The session's name is the signed scope's, not the record's, so the run loop checks that one before the call.
+    False for a call whose place is out of form, which swap_source_problem refuses first."""
     inputs = call.get("inputs") if isinstance(call, dict) else None
     marker = inputs.get("marker") if isinstance(inputs, dict) else None
+    if not isinstance(marker, str):
+        return False, False
     place = access_place(call)
-    if place is None or not isinstance(marker, str):
+    if place is None:
+        return True, False
+    return True, access.echoed(marker, place["method"], place["path"], host_header(place["host"], place["scheme"], place["port"]))
+
+
+def access_verdict(body: dict[str, Any]) -> tuple[str, str]:
+    """The verdict on one access source's vouched record, so both its callers (knight verify's _judge_swaps and the
+    reader's _swap_judged_again) say the same. The judge is the call's profile's, never the keys its line holds:
+    a seeded read's record by access.judge_seed, a swap's by access.judge
+    with the call's marker (swap_marker). Which source a verdict rests on is access_source's. Raises access.JudgeError
+    as the judges do."""
+    call = body["call"]
+    if (call.get("tool"), call.get("profile")) == SEED_SOURCE:
+        return access.judge_seed(body["swaps"][0])
+    marked, echoed = swap_marker(call)
+    return access.judge(body["swaps"][0], marked=marked, echoed=echoed)
+
+
+def planted_seed(reader: records.Reader, entry: Any) -> bool:
+    """Whether call entry `entry` is a seed call (SEED_SOURCE) whose record shows its canary planted (access.planted):
+    a finished read whose write was 2xx and whose owner read the canary back in every round. Raises records.RecordError
+    for a record that cannot be read."""
+    data = entry.get("data") if isinstance(entry, dict) else None
+    if not isinstance(data, dict) or (data.get("tool"), data.get("profile")) != SEED_SOURCE:
         return False
-    return access.echoed(marker, place["method"], place["path"], host_header(place["host"], place["scheme"], place["port"]))
+    body = reader.read_record(data)
+    rows = body.get("swaps") if isinstance(body, dict) else None
+    return isinstance(rows, list) and len(rows) == 1 and access.planted(rows[0])
+
+
+def access_source(reader: records.Reader, f: dict[str, Any], by_seq: Mapping[int, dict[str, Any]], before: int) -> int | None:
+    """The source entry a verdict on access finding `f` written at entry `before` rests on, so knight verify and the
+    reader choose the same: of the finding's sources before it, the newest seed call that planted its canary
+    (planted_seed), else the newest source of any kind; None when it has none before it.
+
+    The rule is not that a swap's reproduced turns inconclusive once any seed call is a source: a marker is the target's
+    word and a planted canary is Knight's own, so once a seeded read planted its canary on the finding no swap call
+    decides it, whichever ran last; a seeded read that planted nothing showed nothing, so a swap still decides. Raises
+    records.RecordError as planted_seed does."""
+    earlier = sorted((s["chain_seq"] for s in f.get("sources") or [] if isinstance(s, dict) and type(s.get("chain_seq")) is int
+                      and s["chain_seq"] < before), reverse=True)
+    for n in earlier:
+        if planted_seed(reader, by_seq.get(n)):
+            return n
+    return earlier[0] if earlier else None
+
+
+def _seed_reopens(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: Mapping[int, dict[str, Any]]) -> bool:
+    """Whether call entry `entry`, a source of `f`, returns it to a candidate: `f` is an access finding verified on a call
+    that is no seed call, and `entry` is a seed call that planted its canary (planted_seed), so the next verdict rests on
+    it (access_source). Raises FindingError for a record that cannot be read."""
+    if not is_access(f) or f["status"] != "verified":
+        return False
+    swap = f["reproduce"].get("swap") if isinstance(f.get("reproduce"), dict) else None
+    judged = by_seq.get(swap.get("source_entry")) if isinstance(swap, dict) else None
+    data = judged.get("data") if isinstance(judged, dict) else None
+    if isinstance(data, dict) and (data.get("tool"), data.get("profile")) == SEED_SOURCE:
+        return False
+    try:
+        return planted_seed(reader, entry)
+    except records.RecordError as exc:
+        raise FindingError(f"audit entry {entry['seq']}, a seeded read of finding {f['id']}, has a record that cannot be read: {exc}") from exc
 
 
 def access_finding_id(engagement: str, target: str, place: dict[str, Any], account: str, owner: str) -> str:
@@ -2377,7 +2453,7 @@ def access_unread(body: dict[str, Any]) -> str | None:
     account, owner = call.get("account"), call.get("owner_account")
     swaps = body.get("swaps")
     row = swaps[0] if isinstance(swaps, list) and len(swaps) == 1 and isinstance(swaps[0], dict) else None
-    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) != ACCESS_SOURCE:
+    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) not in ACCESS_PAIRS:
         return "call"
     if not (isinstance(account, str) and ACCESS_ID.fullmatch(account) and isinstance(owner, str) and ACCESS_ID.fullmatch(owner)) or account == owner:
         return "accounts"
@@ -2409,34 +2485,11 @@ def candidate_access(engagement: str, call: dict[str, Any], source: dict[str, An
         "evidence_excerpt": None,
         "attack": None,
         "basis": "observed",
-        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": ACCESS_PARSER},
+        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": ACCESS_SOURCES[(call["tool"], call["profile"])]},
         "sources": [source],
         "reproduce": {},
         "verification": None,
     }
-
-
-def _web_swap_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
-                         swaps: Any) -> list[dict[str, Any]]:
-    """The web row's candidate from one vouched swap record's `swaps` (candidate_access), naming the record's chain entry
-    as its one source; a record access_unread names gives none and stops no listing."""
-    if access_unread(body) is not None:
-        return []
-    call = body["call"]
-    source = {
-        "run_id": data["run_id"],
-        "chain_seq": entry["seq"],
-        "record": data["record"],
-        "record_sha256": data["record_sha256"],
-        "evidence_sha256": reader.evidence_digest(body, data["record"]),
-        "resolved_address": call.get("resolved_address"),
-    }
-    return [candidate_access(engagement, call, source)]
-
-
-def _web_swap_stands(f: dict[str, Any]) -> bool:
-    """Every access candidate the web row holds once every record is folded stands: one swap record makes it."""
-    return True
 
 
 def _access_problems(f: dict[str, Any]) -> list[str]:
@@ -2445,7 +2498,8 @@ def _access_problems(f: dict[str, Any]) -> list[str]:
     out: list[str] = []
     std, by, loc = f["standards"], f.get("found_by"), f.get("location")
     by = by if isinstance(by, dict) else {}
-    if (by.get("tool"), by.get("profile"), by.get("parser")) != (*ACCESS_SOURCE, ACCESS_PARSER):
+    pair = (by.get("tool"), by.get("profile"))
+    if pair not in ACCESS_PAIRS or ACCESS_SOURCES[pair] != by.get("parser"):
         out.append(ACCESS_NOT_SWAP)
     if std.get("account") is not None and std.get("account") == std.get("owner_account"):
         out.append(ACCESS_SAME_ACCOUNT)
@@ -2456,121 +2510,421 @@ def _access_problems(f: dict[str, Any]) -> list[str]:
     return out + _access_reproduce_problems(f)
 
 
-def _access_reproduce_problems(f: dict[str, Any]) -> list[str]:
-    """The rules a reproduce block a verdict on an access finding filled keeps that the schema cannot state: exactly the
-    swap block and the swap call's run, entry and evidence, no replay field; the call it names is one of the finding's
-    sources and, under a verdict, the newest the finding had before it; the block's entry is that call's, and the
-    verdict comes after it on the same evidence. An empty block belongs to a candidate or a finding the tester rejected."""
+
+
+# --- the WebSocket Origin finding ------------------------------------------------
+# A finished upgrade call (the sign-in tool's upgrade profile, its line read by parse.upgrade_v1 and filed by the run
+# loop in the record field `upgrades`) files one candidate of the web lane through the web row's further reading, as a
+# swap call files one access candidate. Whatever its rounds say, it is a candidate: knight verify alone moves it,
+# judging it on the upgrade call's own record with verify/upgrade.judge and the call's own signed scheme, and sending
+# nothing. The finding names the socket the call asked for, the account id the call named and fixed standards; it
+# holds no head, cookie word, nonce or session, and no word a target wrote.
+
+UPGRADE_SOURCE = ("signin", "upgrade")
+UPGRADE_PARSER = "upgrade_v1"
+UPGRADE_TYPE = "web.websocket_origin"
+# The title says what the call saw, and never that a socket was taken over.
+UPGRADE_TITLE = "A signed-in WebSocket handshake from a foreign Origin"
+# Missing Origin Validation in WebSockets, a variant the catalog of weaknesses allows to map to; no `OWASP` list is given.
+UPGRADE_CWE = 1385
+UPGRADE_SEVERITY = {"scale": "websocket_origin", "opened_by": "foreign_origin"}
+UPGRADE_NOT_UPGRADE = "finding.found_by: a WebSocket Origin finding comes from the sign-in tool's upgrade profile and its parser alone"
+
+
+def upgrade_place(call: Any) -> dict[str, Any] | None:
+    """The location an upgrade call asked for a socket at: its target as the host, its scheme and port, `GET`, and the
+    socket's path (inputs.socket), with no parameter; None when any of them is out of the profile's form."""
+    inputs = call.get("inputs") if isinstance(call, dict) else None
+    if not isinstance(inputs, dict) or not isinstance(call.get("target"), str):
+        return None
+    scheme, port, path = inputs.get("scheme"), inputs.get("port"), inputs.get("socket")
+    if scheme not in ORIGIN_SCHEMES or type(port) is not int or not 1 <= port <= 65535 or not isinstance(path, str) \
+            or not _OBJECT_PATH.fullmatch(path):
+        return None
+    place = {"scheme": scheme, "host": records.canonical_target(call["target"]), "port": port, "path": path, "path_truncated": False,
+             "method": "GET", "param": None}
+    return {"url": _url(place), **place}
+
+
+def upgrade_finding_id(engagement: str, target: str, place: dict[str, Any], account: str) -> str:
+    """The same account asking for the same socket in the same engagement gives the same id, whatever upgrade call
+    asked; the type in the key keeps it apart from every other finding's id."""
+    key = {"engagement": engagement, "target": target, "type": UPGRADE_TYPE, "scheme": place["scheme"], "port": place["port"],
+           "path": place["path"], "account": account}
+    return "F-" + hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
+def upgrade_unread(body: dict[str, Any]) -> str | None:
+    """Why a vouched upgrade record files no candidate, or None: a call that did not finish, one that is not the upgrade
+    profile's or names no account id, a place out of form, or upgrades that are not one finished run of three rounds
+    on the call's own target with no error word."""
+    call = body.get("call") if isinstance(body.get("call"), dict) else {}
+    account = call.get("account")
+    rows = body.get("upgrades")
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict) else None
+    if body.get("status") != "done" or (call.get("tool"), call.get("profile")) != UPGRADE_SOURCE:
+        return "call"
+    if not (isinstance(account, str) and ACCESS_ID.fullmatch(account)):
+        return "account"
+    if upgrade_place(call) is None:
+        return "place"
+    if row is None or row.get("error") is not None or not isinstance(row.get("rounds"), list) or len(row["rounds"]) != upgrade.ROUNDS \
+            or row.get("target") != call.get("target"):
+        return "upgrades"
+    return None
+
+
+def candidate_upgrade(engagement: str, call: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """The WebSocket Origin candidate of one finished upgrade call (upgrade_unread None), naming its chain entry as its
+    one source."""
+    place = upgrade_place(call)
+    if place is None:
+        raise FindingError("an upgrade call out of the profile's form files no WebSocket Origin finding")
+    target = records.canonical_target(call["target"])
+    return {
+        "schema": SCHEMA_ID,
+        "lane": call["lane"],
+        "id": upgrade_finding_id(engagement, target, place, call["account"]),
+        "engagement": engagement,
+        "status": "candidate",
+        "title": UPGRADE_TITLE,
+        "target": target,
+        "location": place,
+        "standards": {"type": UPGRADE_TYPE, "cwe": UPGRADE_CWE, "account": call["account"]},
+        "severity": dict(UPGRADE_SEVERITY),
+        "evidence_excerpt": None,
+        "attack": None,
+        "basis": "observed",
+        "found_by": {"lane": call["lane"], "tool": call["tool"], "profile": call["profile"], "parser": UPGRADE_PARSER},
+        "sources": [source],
+        "reproduce": {},
+        "verification": None,
+    }
+
+
+def _upgrade_problems(f: dict[str, Any]) -> list[str]:
+    """The rules a WebSocket Origin finding keeps that the schema cannot state, read from the document alone: it comes
+    from the upgrade profile, and its url is the one its own fields give."""
+    out: list[str] = []
+    by, loc = f.get("found_by"), f.get("location")
+    by = by if isinstance(by, dict) else {}
+    if (by.get("tool"), by.get("profile"), by.get("parser")) != (*UPGRADE_SOURCE, UPGRADE_PARSER):
+        out.append(UPGRADE_NOT_UPGRADE)
+    loc = loc if isinstance(loc, dict) else {}
+    whole = isinstance(loc.get("host"), str) and loc.get("scheme") in ORIGIN_SCHEMES and type(loc.get("port")) is int and isinstance(loc.get("path"), str)
+    if whole and loc.get("url") != _url(loc):
+        out.append(ACCESS_URL)
+    return out + _judged_reproduce_problems(UPGRADE_KIND, f)
+
+
+def _upgrade_listing(f: dict[str, Any]) -> list[str]:
+    """The lines `knight findings` prints for one WebSocket Origin finding: its id, status and title, the socket the
+    upgrade call asked for, the account, its weakness and its sources. Each field is escaped for the terminal."""
+    t = terminal
+    loc, std = f["location"], f["standards"]
+    seen = len(f["sources"])
+    lines = [f"{f['id']}  {f['status']:<9} {'websocket':<13} {'':<14} {t(f['title'])}",
+             f"{'':<28}{loc['method']} {t(loc['url'])}  account {t(std['account'])} signed in, asked from a foreign Origin  "
+             f"CWE-{std['cwe']}  seen in {seen} record{'' if seen == 1 else 's'}"]
+    ver, rep = f["verification"], f["reproduce"]
+    if ver is not None and "chain_seq" in rep:
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on upgrade call entry {rep['chain_seq']}: "
+                     f"{t(ver['reason'] or '')}")
+    return lines
+
+
+# --- the kinds knight verify judges on their call's own record -------------------------------------------
+# One row per kind: the swap first, with its chain shape, its block and its words as they were, then the upgrade. The
+# candidates, the source check, the blocks a verdict fills and the fold's second judgment are each one function that
+# takes the row. A row also names the standards type a finding is matched to it by, the
+# two builders of its candidate and the place a call of the kind reached.
+
+
+class RecordJudged(NamedTuple):
+    """A kind of finding knight verify judges on its source call's own record and never replays."""
+
+    type: str  # standards.type, which names a finding's kind
+    field: str  # the record field the run loop files the call's line in
+    source: tuple[str, str]  # the call's tool and profile, in the web lane
+    parser: str  # the parser that reads the line
+    judge: Callable[[dict[str, Any]], tuple[str, str]]  # (result, reason) from the vouched record body
+    block: str  # the reproduce and verdict block's name
+    unread: Callable[[dict[str, Any]], str | None]  # why a record files no candidate
+    candidate: Callable[..., dict[str, Any]]  # the kind's candidate
+    place: Callable[[Any], dict[str, Any] | None]  # the location a call of the kind reached
+
+
+
+class JudgedParts(NamedTuple):
+    """A kind's own words in the refusals the shared functions write, so the swap's stay as they were, and the id a
+    call of the kind gives."""
+
+    finding: str  # what a finding of the kind is called
+    read: str  # what its record holds when it may be judged
+    other: str  # why a record that gives another id is not the finding's
+    judge: str  # the judge, as a refusal names it
+    retest: str  # the finding, as a refused retest names it
+    finding_id: Callable[[str, str, dict[str, Any], dict[str, Any]], str]  # the id from engagement, target, place and call
+
+
+def _judge_swap(body: dict[str, Any]) -> tuple[str, str]:
+    """access_verdict on an access source's record, looked up when called: a seeded read's by access.judge_seed, a
+    swap's by access.judge with the call's marker (swap_marker; a marker the read's own request carries counts for
+    nothing), so knight verify and the reader judge as access_verdict does."""
+    return access_verdict(body)
+
+
+def _judge_upgrade(body: dict[str, Any]) -> tuple[str, str]:
+    """verify/upgrade.judge on an upgrade record's one row, with the call's own signed scheme."""
+    return upgrade.judge(body["upgrades"][0], body["call"]["inputs"]["scheme"])
+
+
+def _access_id(engagement: str, target: str, place: dict[str, Any], call: dict[str, Any]) -> str:
+    return access_finding_id(engagement, target, place, call["account"], call["owner_account"])
+
+
+def _upgrade_id(engagement: str, target: str, place: dict[str, Any], call: dict[str, Any]) -> str:
+    return upgrade_finding_id(engagement, target, place, call["account"])
+
+
+SWAP_KIND = RecordJudged(ACCESS_TYPE, "swaps", ACCESS_SOURCE, ACCESS_PARSER, _judge_swap, "swap", access_unread, candidate_access, access_place)
+UPGRADE_KIND = RecordJudged(UPGRADE_TYPE, "upgrades", UPGRADE_SOURCE, UPGRADE_PARSER, _judge_upgrade, "upgrade", upgrade_unread, candidate_upgrade,
+                            upgrade_place)
+RECORD_JUDGED = (SWAP_KIND, UPGRADE_KIND)
+JUDGED_PARTS = {
+    "swap": JudgedParts("access", "no finished read of one object", "read another object or as another pair of accounts", "verify/access.judge",
+                        "two-account read's finding", _access_id),
+    "upgrade": JudgedParts("WebSocket Origin", "no finished upgrade of one socket", "asked for another socket or as another account",
+                           "verify/upgrade.judge", "WebSocket Origin finding", _upgrade_id),
+}
+# What a judge raises for a record out of its form.
+JUDGE_ERRORS = (access.JudgeError, upgrade.JudgeError)
+
+
+def judged_pairs(row: RecordJudged) -> tuple[tuple[str, str], ...]:
+    """The tool and profile of the calls a finding of kind `row` takes its sources from: an access finding's are the
+    sign-in tool's swap and seed profiles (ACCESS_PAIRS), and every other kind's is its
+    row's one profile."""
+    return ACCESS_PAIRS if row is SWAP_KIND else (row.source,)
+# The block a verdict on a kind of RECORD_JUDGED holds in place of a replay's fields: the entry of the call whose own
+# record it was judged on. The reproduce block it fills holds that block and the call's run, entry and evidence.
+JUDGED_FIELDS = ("source_entry",)
+SWAP_FIELDS = JUDGED_FIELDS
+SWAP_REPRODUCE_FIELDS = ("swap", "run_id", "chain_seq", "evidence_sha256")
+
+
+def _an(word: str) -> str:
+    return f"an {word}" if word[:1] in "aeiou" else f"a {word}"
+
+
+def _reproduce_fields(row: RecordJudged) -> tuple[str, ...]:
+    return (row.block, *SWAP_REPRODUCE_FIELDS[1:])
+
+
+def judged_kind(f: Any) -> RecordJudged | None:
+    """The row of RECORD_JUDGED whose type finding `f`'s standards name, or None."""
+    std = f.get("standards") if isinstance(f, dict) else None
+    kind = std.get("type") if isinstance(std, dict) else None
+    return next((row for row in RECORD_JUDGED if row.type == kind), None)
+
+
+def _verdict_kind(f: Any, data: dict[str, Any]) -> RecordJudged | None:
+    """The row of RECORD_JUDGED a verdict entry's `data` is judged again by: the first whose block it holds, so a block
+    on a finding of another kind is refused by that row's own checks, else the finding's own kind, or None."""
+    held = [row for row in RECORD_JUDGED if row.block in data]
+    return held[0] if held else judged_kind(f)
+
+
+def _record_candidates(row: RecordJudged, engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any],
+                       body: dict[str, Any]) -> list[dict[str, Any]]:
+    """The web row's candidate of kind `row` from one vouched record, naming the record's chain entry as its one source;
+    a record row.unread names gives none and stops no listing."""
+    if row.unread(body) is not None:
+        return []
+    call = body["call"]
+    source = {
+        "run_id": data["run_id"],
+        "chain_seq": entry["seq"],
+        "record": data["record"],
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": reader.evidence_digest(body, data["record"]),
+        "resolved_address": call.get("resolved_address"),
+    }
+    return [row.candidate(engagement, call, source)]
+
+
+def _web_swap_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                         swaps: Any) -> list[dict[str, Any]]:
+    """The web row's access candidate from one vouched swap record's `swaps` (candidate_access)."""
+    return _record_candidates(SWAP_KIND, engagement, reader, entry, data, body)
+
+
+def _web_upgrade_candidates(engagement: str, reader: records.Reader, entry: dict[str, Any], data: dict[str, Any], body: dict[str, Any],
+                            upgrades: Any) -> list[dict[str, Any]]:
+    """The web row's WebSocket Origin candidate from one vouched upgrade record's `upgrades` (candidate_upgrade)."""
+    return _record_candidates(UPGRADE_KIND, engagement, reader, entry, data, body)
+
+
+def _web_swap_stands(f: dict[str, Any]) -> bool:
+    """Every candidate of a kind of RECORD_JUDGED the web row holds once every record is folded stands: one record makes it."""
+    return True
+
+
+def _judged_reproduce_problems(row: RecordJudged, f: dict[str, Any]) -> list[str]:
+    """The rules a reproduce block a verdict on a finding of kind `row` filled keeps that the schema cannot state:
+    exactly the kind's block and its call's run, entry and evidence, no replay field; the call it names is one of the
+    finding's sources and, under a verdict, the newest the finding had before it, except an access finding's, which is
+    before its verdict and which source the chain reader holds it to is access_source's, since this document does not say
+    which source is a seed call; the block's entry is that call's, and
+    the verdict comes after it on the same evidence. An empty block belongs to a candidate or a finding the tester
+    rejected."""
     rep, ver = f.get("reproduce"), f.get("verification")
     result = ver.get("result") if isinstance(ver, dict) else None
+    name = row.block
     if not isinstance(rep, dict):
         return []
     if not rep:
-        return [] if f.get("status") == "candidate" or result == "rejected" else [ACCESS_UNJUDGED]
-    if sorted(rep) != sorted(SWAP_REPRODUCE_FIELDS):
-        return [f"finding.reproduce: a block a swap verdict filled holds exactly {', '.join(SWAP_REPRODUCE_FIELDS)}"]
-    sw = rep["swap"]
-    if not isinstance(sw, dict) or sorted(sw) != sorted(SWAP_FIELDS) or type(sw["source_entry"]) is not int:
-        return [f"finding.reproduce.swap: does not hold exactly {', '.join(SWAP_FIELDS)}, a chain entry"]
+        unjudged = f"finding.reproduce: no verdict fills {_an(JUDGED_PARTS[name].finding)} finding's reproduce block yet"
+        return [] if f.get("status") == "candidate" or result == "rejected" else [unjudged]
+    fields = _reproduce_fields(row)
+    if sorted(rep) != sorted(fields):
+        return [f"finding.reproduce: a block {_an(name)} verdict filled holds exactly {', '.join(fields)}"]
+    sw = rep[name]
+    if not isinstance(sw, dict) or sorted(sw) != sorted(JUDGED_FIELDS) or type(sw["source_entry"]) is not int:
+        return [f"finding.reproduce.{name}: does not hold exactly {', '.join(JUDGED_FIELDS)}, a chain entry"]
     out: list[str] = []
     source = sw["source_entry"]
     if rep.get("chain_seq") != source:
-        out.append(f"finding.reproduce.chain_seq: {rep.get('chain_seq')} is not the swap call's entry {source}")
+        out.append(f"finding.reproduce.chain_seq: {rep.get('chain_seq')} is not the {name} call's entry {source}")
     sources = f.get("sources")
     seqs = [s["chain_seq"] for s in sources if isinstance(s, dict) and type(s.get("chain_seq")) is int] if isinstance(sources, list) else []
     seq = ver.get("chain_seq") if isinstance(ver, dict) else None
     verdict = result in ("reproduced", "not_reproduced")
     if source not in seqs:
-        out.append(f"finding.reproduce.swap.source_entry: {source} is not a swap call that reported the finding")
-    elif verdict and type(seq) is int and source != max(n for n in seqs if n < seq or n == source):
-        out.append(f"finding.reproduce.swap.source_entry: {source} is not the last swap call that reported the finding before its verdict")
+        out.append(f"finding.reproduce.{name}.source_entry: {source} is not {_an(name)} call that reported the finding")
+    elif verdict and row is not SWAP_KIND and type(seq) is int and source != max(n for n in seqs if n < seq or n == source):
+        # An access verdict rests on the source access_source names, which may be an earlier seed call, so the chain
+        # reader holds it there; every other kind's rests on its newest call before it.
+        out.append(f"finding.reproduce.{name}.source_entry: {source} is not the last {name} call that reported the finding before its verdict")
     if (verdict or result == "rejected") and (type(seq) is not int or seq <= source):
-        out.append(f"finding.verification.chain_seq: {seq} is not after the swap call's entry {source}")
+        out.append(f"finding.verification.chain_seq: {seq} is not after the {name} call's entry {source}")
     if verdict and isinstance(ver, dict) and ver.get("evidence_sha256") != rep.get("evidence_sha256"):
-        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the swap call's evidence {rep.get('evidence_sha256')}")
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the {name} call's evidence {rep.get('evidence_sha256')}")
     return out
 
 
-
-# The swap block a verdict on an access finding holds in place of a replay's fields: the entry of the swap call whose
-# own record it was judged on. The reproduce block it fills holds that block and the call's run, entry and evidence.
-SWAP_FIELDS = ("source_entry",)
-SWAP_REPRODUCE_FIELDS = ("swap", "run_id", "chain_seq", "evidence_sha256")
+def _access_reproduce_problems(f: dict[str, Any]) -> list[str]:
+    """The reproduce rules of an access finding (_judged_reproduce_problems with the swap's row)."""
+    return _judged_reproduce_problems(SWAP_KIND, f)
 
 
-def swap_source_problem(f: dict[str, Any], entry: Any, body: Any) -> str | None:
-    """Why the call at chain entry `entry`, whose vouched record is `body`, is not one an access finding's verdict may
-    be judged on, or None: a done call of the swap profile, a source of the finding, of the finding's own
-    engagement and target, whose record holds one finished read (access_unread) and gives the finding's own id, so the
-    same pair of accounts read the same object. A record whose parse failed holds no swaps and is refused here."""
+def source_problem(row: RecordJudged, f: dict[str, Any], entry: Any, body: Any) -> str | None:
+    """Why the call at chain entry `entry`, whose vouched record is `body`, is not one a verdict on a finding of kind
+    `row` may be judged on, or None: a done call of the kind's profile, a source of the finding,
+    of the finding's own engagement and target, whose record row.unread accepts and gives the finding's own id, so the
+    same accounts reached the same place. A record whose parse failed holds no results and is refused here."""
+    parts = JUDGED_PARTS[row.block]
     data = entry.get("data") if isinstance(entry, dict) else None
     if not isinstance(data, dict) or entry.get("kind") != "call" or data.get("status") != "done":
         return "it is not a done call the audit chain vouches for"
-    if (data.get("lane"), data.get("tool"), data.get("profile")) != ("web", *ACCESS_SOURCE):
-        return "it is not a call of the sign-in tool's swap profile"
+    # An access finding's sources are swap and seed calls (ACCESS_PAIRS); every other kind's
+    # are its row's one profile.
+    if data.get("lane") != "web" or (data.get("tool"), data.get("profile")) not in judged_pairs(row):
+        return ("it is not a call of the sign-in tool's swap or seed profile" if row is SWAP_KIND
+                else f"it is not a call of the sign-in tool's {row.source[1]} profile")
     if entry.get("seq") not in [s["chain_seq"] for s in f["sources"]]:
-        return "it is not a swap call that reported the finding"
+        return f"it is not {_an(row.block)} call that reported the finding"
     call = body.get("call") if isinstance(body, dict) else None
     if not isinstance(call, dict) or call.get("engagement") != f["engagement"] or not isinstance(call.get("target"), str) \
             or records.canonical_target(call["target"]) != f["target"]:
         return "its record is not of the finding's engagement and target"
-    if access_unread(body) is not None:
-        return "its record holds no finished read of one object"
-    place = access_place(call)
-    if place is None or access_finding_id(f["engagement"], f["target"], place, call["account"], call["owner_account"]) != f["id"]:
-        return "its record read another object or as another pair of accounts"
+    if row.unread(body) is not None:
+        return f"its record holds {parts.read}"
+    place = row.place(call)
+    if place is None or parts.finding_id(f["engagement"], f["target"], place, call) != f["id"]:
+        return f"its record {parts.other}"
     return None
 
 
-def swap_blocks(source: int, run_id: Any, evidence: Any, result: str, reason: str, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
-    """The reproduce and verification blocks a verdict on an access finding at entry `seq` fills: the swap block, and
-    the run, the entry and the evidence of the swap call it was judged on."""
-    reproduce = {"swap": {"source_entry": source}, "run_id": run_id, "chain_seq": source, "evidence_sha256": evidence}
+def swap_source_problem(f: dict[str, Any], entry: Any, body: Any) -> str | None:
+    """source_problem with the swap's row: why a call is not one an access finding's verdict may be judged on."""
+    return source_problem(SWAP_KIND, f, entry, body)
+
+
+def judged_blocks(row: RecordJudged, source: int, run_id: Any, evidence: Any, result: str, reason: str, time: str,
+                  seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict on a finding of kind `row` at entry `seq` fills: the kind's
+    block, and the run, the entry and the evidence of the call it was judged on."""
+    reproduce = {row.block: {"source_entry": source}, "run_id": run_id, "chain_seq": source, "evidence_sha256": evidence}
     verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
     return reproduce, verification
 
 
-def _swap_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """The blocks a verdict on an access finding fills once it holds; FindingError says why it does not.
+def swap_blocks(source: int, run_id: Any, evidence: Any, result: str, reason: str, time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """judged_blocks with the swap's row: the blocks a verdict on an access finding fills."""
+    return judged_blocks(SWAP_KIND, source, run_id, evidence, result, reason, time, seq)
 
-    The verdict names the swap call it was judged on, and nothing else: no replay. That call must be one
-    swap_source_problem accepts, before the verdict, and its record, opened and checked against its hash here, must
-    give the same result and reason when verify/access.judge judges it again. None for an inconclusive verdict, which
-    moves nothing, and for a verdict on a swap call that is not the newest that reported the finding before it, which
-    speaks for an earlier state of the target and is stale, not forged."""
+
+def _record_judged_again(row: RecordJudged, reader: records.Reader, f: dict[str, Any], entry: dict[str, Any],
+                         by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The blocks a verdict of kind `row` fills once it holds; FindingError says why it does not.
+
+    The verdict names the call it was judged on in the kind's block, and nothing else: no replay, and no block of
+    another kind. The finding must be of that kind. The call must be one source_problem accepts, before the verdict, and
+    its record, opened and checked against its hash here, must give the same result and reason when the kind's judge
+    judges it again. None for an inconclusive verdict, which moves nothing, and for a verdict on a call that is not the
+    newest that reported the finding before it, or for an access finding not the source access_source names before it
+    (the newest seed call that planted its canary, else the newest source), which speaks for
+    an earlier state of the target and is stale, not forged."""
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
-    sw = data.get("swap")
-    if not is_access(f):
-        raise FindingError(f"{where} holds a swap block, and the finding is no access finding")
-    if not isinstance(sw, dict) or sorted(sw) != sorted(SWAP_FIELDS):
-        raise FindingError(f"{where} holds a swap block that does not hold exactly {', '.join(SWAP_FIELDS)}")
+    parts, name = JUDGED_PARTS[row.block], row.block
+    held = [other.block for other in RECORD_JUDGED if other.block in data]
+    if len(held) > 1:
+        raise FindingError(f"{where} holds both {' and '.join(_an(b) for b in held)} block; a verdict rests on one call's record")
+    sw = data.get(name)
+    if judged_kind(f) is not row:
+        raise FindingError(f"{where} holds {_an(name)} block, and the finding is no {parts.finding} finding")
+    if not isinstance(sw, dict) or sorted(sw) != sorted(JUDGED_FIELDS):
+        raise FindingError(f"{where} holds {_an(name)} block that does not hold exactly {', '.join(JUDGED_FIELDS)}")
     if data.get("replay_entry") is not None or "replay_entries" in data or "callback" in data:
-        raise FindingError(f"{where} holds a swap block and names a replay or a callback; a verdict rests on one of them")
+        raise FindingError(f"{where} holds {_an(name)} block and names a replay or a callback; a verdict rests on one of them")
     source = sw["source_entry"]
     scan = by_seq.get(source) if type(source) is int and 0 <= source < seq else None
     try:
         body = reader.read_record(scan["data"]) if scan is not None and isinstance(scan.get("data"), dict) else None
     except records.RecordError as exc:
         raise FindingError(f"{where} names source entry {source}, whose record cannot be read: {exc}") from exc
-    wrong = "it is not an entry before the verdict" if scan is None else swap_source_problem(f, scan, body)
+    wrong = "it is not an entry before the verdict" if scan is None else source_problem(row, f, scan, body)
     if wrong is not None:
         raise FindingError(f"{where} names source entry {source!r}, and {wrong}")
     evidence = reader.evidence_digest(body, scan["data"]["record"])
     if data.get("evidence_sha256") != evidence:
-        raise FindingError(f"{where} names evidence that is not its swap call's")
+        raise FindingError(f"{where} names evidence that is not its {name} call's")
     try:
-        result, reason = access.judge(body["swaps"][0], echoed=swap_marker_echoed(body["call"]))
-    except access.JudgeError as exc:
-        raise FindingError(f"{where} names a swap record the judge refuses: {exc}") from exc
+        result, reason = row.judge(body)  # the swap's row judges by access_verdict (_judge_swap)
+    except JUDGE_ERRORS as exc:
+        raise FindingError(f"{where} names {_an(name)} record the judge refuses: {exc}") from exc
     if [result, reason] != [data.get("result"), data.get("reason")]:
-        raise FindingError(f"{where} does not hold when its swap call's record is judged again: verify/access.judge gives {result}")
+        raise FindingError(f"{where} does not hold when its {name} call's record is judged again: {parts.judge} gives {result}")
     if kind == "finding_replay_inconclusive":
         return None
-    earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
-    if source != max(earlier):
+    try:
+        rests = access_source(reader, f, by_seq, seq)
+    except records.RecordError as exc:
+        raise FindingError(f"{where} rests on sources one of whose records cannot be read: {exc}") from exc
+    if source != rests:
         return None
-    return swap_blocks(source, scan["data"]["run_id"], evidence, result, reason, entry["time"], seq)
+    return judged_blocks(row, source, scan["data"]["run_id"], evidence, result, reason, entry["time"], seq)
+
+
+def _swap_judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any],
+                       by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """_record_judged_again with the swap's row: the blocks a verdict on an access finding fills once it holds."""
+    return _record_judged_again(SWAP_KIND, reader, f, entry, by_seq)
+
+
+
 def _access_listing(f: dict[str, Any]) -> list[str]:
     """The lines `knight findings` prints for one access finding: its id, status and title, the place the swap call
     read, the actor and the owner, its standards and its sources. Each field is escaped for the terminal."""
@@ -2582,7 +2936,7 @@ def _access_listing(f: dict[str, Any]) -> list[str]:
              f"CWE-{std['cwe']}  {' '.join(std['owasp_top10_2021'])}  {' '.join(std['owasp_api_2023'])}  seen in {seen} record{'' if seen == 1 else 's'}"]
     ver, rep = f["verification"], f["reproduce"]
     if ver is not None and "chain_seq" in rep:
-        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on swap call entry {rep['chain_seq']}: "
+        lines.append(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, judged on the call entry {rep['chain_seq']}: "
                      f"{t(ver['reason'] or '')}")
     return lines
 
@@ -2591,7 +2945,9 @@ def _access_listing(f: dict[str, Any]) -> list[str]:
 # output too, whose findings are the mcp lane's, folded and printed through the mcp row.
 EXTRA_READINGS: dict[str, tuple[Reading, ...]] = {
     # The two-account read's records, whose access control candidates are the web lane's.
-    "web": (Reading(field="swaps", parsers={ACCESS_SOURCE[0]: ACCESS_PARSER}, build=_web_swap_candidates, stands=_web_swap_stands),),
+    "web": (Reading(field="swaps", parsers={ACCESS_SOURCE[0]: ACCESS_PARSER}, build=_web_swap_candidates, stands=_web_swap_stands),
+            # The upgrade call's records, whose WebSocket Origin candidates are the web lane's too.
+            Reading(field="upgrades", parsers={UPGRADE_SOURCE[0]: UPGRADE_PARSER}, build=_web_upgrade_candidates, stands=_web_swap_stands)),
     "mcp": (Reading(field="fuzz", parsers={MCP_FUZZ_SOURCE: MCP_FUZZ_PARSER}, build=_mcp_fuzz_candidates, stands=_mcp_fuzz_stands),),
     # PyRIT's red_teaming records, read with the ai row's parts.
     "ai": (Reading(field="pyrit_turns", parsers={PYRIT_SOURCE[0]: PYRIT_PARSER}, build=_ai_pyrit_candidates, stands=_ai_pyrit_stands),),
@@ -3110,6 +3466,10 @@ def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays:
                 if fid in reopenable and (fid in others or entry["seq"] not in quiet(found[fid])):
                     reopenable.discard(fid)
                     found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
+                elif reopen and fid in found and _seed_reopens(reader, found[fid], entry, by_seq):
+                    # A finding verified on a swap call returns to a candidate at a seeded read that planted its canary
+                    # after the verdict, since the next verdict rests on that read (access_source).
+                    found[fid]["status"], found[fid]["reproduce"], found[fid]["verification"] = "candidate", {}, None
             continue
         if kind == REJECTED:
             f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
@@ -3330,10 +3690,10 @@ def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, An
     if "callback" in data:
         # A verdict a callback gave cites no replay: it is judged again from the scan's own record and the sealed log.
         return _callback_judged_again(reader, f, entry, by_seq)
-    if "swap" in data or is_access(f):
-        # A verdict on the two-account read's finding cites no replay: it is judged again on the swap call's own
-        # record, and an access finding is never judged on a replay.
-        return _swap_judged_again(reader, f, entry, by_seq)
+    judged = _verdict_kind(f, data)
+    if judged is not None:
+        # A kind of RECORD_JUDGED cites no replay: it is judged again on its call's own record.
+        return _record_judged_again(judged, reader, f, entry, by_seq)
     loc, by = f["location"], f["found_by"]
     # The web lane has two replay profiles pooled in its row.replay_calls (the proxied request and the non-proxied
     # active), so a cited entry must be the one the verifier chooses for this finding's source, not merely one of the
@@ -3447,16 +3807,18 @@ def _retest_readable(f: dict[str, Any], entry: dict[str, Any]) -> bool:
     retest row starts from (a candidate, or one dropped since the retest read it, as by a tester's rejection that landed
     between the retest's read and its append), so the entry moves nothing and the chain stays readable.
     FindingError when the entry cannot stand at all: a retest of a finding of another lane than web
-    or of a two-account read's finding, or, of a verified or fixed finding, one that names another reproduce block than the finding holds or no SHA-256 of
+    or of a two-account read's or a WebSocket Origin finding, or, of a verified or fixed finding, one that names another reproduce block than the finding holds or no SHA-256 of
     the scope it ran under."""
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} entry for finding {f['id']},"
     if f.get("lane") != REPLAY_CALL[0]:
         raise FindingError(f"{where} is a retest of a finding of lane {lane_text(f.get('lane'))}, and only web findings are retested")
-    if is_access(f):
-        # A two-account read's finding is judged on its swap call's record and never retested (verifier.RETEST_ACCESS),
-        # so a retest entry on one cannot stand, whatever state the finding is in.
-        raise FindingError(f"{where} is a retest of a two-account read's finding, which is judged on its swap call's record and never retested")
+    judged = judged_kind(f)
+    if judged is not None:
+        # A finding of a kind of RECORD_JUDGED is judged on its call's record and never retested (verifier.RETEST_ACCESS
+        # and RETEST_UPGRADE), so a retest entry on one cannot stand, whatever state the finding is in.
+        raise FindingError(f"{where} is a retest of {_an(JUDGED_PARTS[judged.block].retest)}, which is judged on its {judged.block} call's record "
+                           "and never retested")
     if f["status"] not in RETESTED:
         return False
     if data.get("reproduce_sha256") != reproduce_sha256(f):
@@ -3608,18 +3970,19 @@ def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]],
     A call of a tool whose alerts become findings (ALERT_PARSERS), on the
     finding's target, may add a source the replay is older than, and a
     verdict judged on that replay then moves nothing when it is read. An
-    access finding takes its sources from the sign-in tool's swap profile
-    alone (ACCESS_SOURCE), so for it a swap call is the one call counted and
-    a ZAP call is not. It is read from chain entries alone, so `knight verify`
+    access finding takes its sources from the sign-in tool's swap and seed
+    profiles alone (ACCESS_PAIRS), so for it a swap or seed call is counted and
+    a ZAP call is not; a finding of another kind of RECORD_JUDGED counts a
+    call of its own row's source alone in the same way (judged_pairs). It is read from chain entries alone, so `knight verify`
     can check it under the append lock and write no such verdict; `read` is
     never used. A target that does not read as one counts as the finding's.
     """
-    swap = is_access(f)
+    kind = judged_kind(f)
     for e in entries:
         d, seq = e.get("data"), e.get("seq")
         if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
             continue
-        counted = (d.get("lane"), d.get("tool"), d.get("profile")) == ("web", *ACCESS_SOURCE) if swap else d.get("tool") in ALERT_PARSERS
+        counted = d.get("lane") == "web" and (d.get("tool"), d.get("profile")) in judged_pairs(kind) if kind is not None else d.get("tool") in ALERT_PARSERS
         if d.get("status") != "done" or not counted:
             continue
         try:
@@ -3814,8 +4177,11 @@ def request(engagement: str, finding_id: str, target: str, approved: str | None,
 def _web_listing(f: dict[str, Any]) -> list[str]:
     """The lines `knight findings` prints for one web finding: its id, status, ZAP risk and title, where ZAP saw it, and
     the verdict and replay entry that moved it. Each field the target wrote is escaped for the terminal."""
-    if is_access(f):
+    kind = judged_kind(f)
+    if kind is SWAP_KIND:
         return _access_listing(f)
+    if kind is UPGRADE_KIND:
+        return _upgrade_listing(f)
     t = terminal
     loc, std, sev = f["location"], f["standards"], f["severity"]
     cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"

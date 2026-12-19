@@ -122,3 +122,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | MB | Megabyte |
 | SARIF | Static Analysis Results Interchange Format, the JSON format code scanning tools read |
 | SOAP | Simple Object Access Protocol, an XML format for web services |
+| QUIC | Quick UDP Internet Connections, the transport HTTP/3 runs on, over UDP; the browser image switches it off |
+| STUN | Session Traversal Utilities for network address translation: the UDP requests a WebRTC page sends to learn its public address |
+| TURN | Traversal Using Relays around network address translation: a WebRTC relay server a page can send its media through |
+| WCVS | Web Cache Vulnerability Scanner, the cache poisoning and cache deception scanner Knight runs through `wcvs/cache.py` |

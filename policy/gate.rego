@@ -437,7 +437,8 @@ mcp_server_ok if {
 # when that id names one entry for the call's target and egress_port whose pin
 # and scheme are the call's, the entry lists both words, and a destructive
 # scan, which sends DELETE, runs on a target the scope marks staging, by the
-# same marker the staging-only tools read. Targets are
+# same marker the staging-only tools read, and under their
+# rule for the resolved record. Targets are
 # compared as written, as the harness compares them. Any other call is judged
 # without it.
 default scope_api_definitions := []
@@ -476,6 +477,7 @@ api_staging_ok if {
 	target_in_scope
 	count(unstaged_targets) == 0
 	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) == 0
 }
 
 api_definition_ok if not api_scan_call
@@ -518,11 +520,14 @@ isolation_ok if isolation_rank[call_isolation] >= isolation_rank[isolation_floor
 # the signed scope plans for the call's lane, read with no Docker command, and
 # at the second the one the call's identity names by its socket. Web exploit
 # class work, and every web call of an engagement whose scope names knight-net
-# as its web_daemon, runs only on knight-net, and no other lane runs there. A
-# call that names no daemon reads "unnamed", which no rule wants, and only a
-# daemon the call names can be one the gate does not know, so an OSINT ask,
-# which names none, is judged as before. The scope and the harness are
-# Knight's own, so every refusal here is run-wide.
+# as its web_daemon, runs only on knight-net, and no other lane runs there.
+# So does a profile the catalog marks as a browser, in every lane, whatever
+# the scope's web_daemon says and whatever its class, so outside the web lane
+# it runs on no daemon at all. A call that names no daemon reads "unnamed",
+# which no rule wants, and only a daemon the call names can be one the gate
+# does not know, so an OSINT ask, which names none, is judged as before. The
+# scope, the catalog and the harness are Knight's own, so every refusal here
+# is run-wide.
 known_daemons := {"lanes", "knight-net", "knight-re"}
 
 call_daemon := object.get(input, "daemon", "unnamed")
@@ -543,9 +548,33 @@ scope_names_net if {
 	object.get(data.scope, "web_daemon", "lanes") == "knight-net"
 }
 
+# A profile the catalog lists under its tool's browser_profiles drives a
+# browser. scripts/check_repo.py fails a profile file that builds a browser
+# image folder and is not listed there, so a new browser profile without the
+# mark fails that check rather than running here as plain scan work.
+browser_call if input.profile in object.get(tools[input.tool], "browser_profiles", [])
+
+# The mark counts whenever it is not null, as staging_only does, and one the
+# gate cannot read as a list of profile names makes every call to the tool a
+# browser call, so a mark the gate cannot read refuses more, never less.
+browser_call if {
+	key := object.get(tools[input.tool], "browser_profiles", null)
+	key != null
+	not browser_profiles_listed(key)
+}
+
+browser_profiles_listed(key) if {
+	is_array(key)
+	every p in key {
+		is_string(p)
+	}
+}
+
 daemon_wanted := "knight-net" if web_exploit
 
 daemon_wanted := "knight-net" if scope_names_net
+
+daemon_wanted := "knight-net" if browser_call
 
 net_off_web if {
 	call_daemon == "knight-net"
@@ -561,6 +590,7 @@ daemon_ok if {
 daemon_ok if {
 	daemon_known
 	call_daemon == daemon_wanted
+	not net_off_web
 }
 
 # The non-proxied replay.active profile (a web active-scan finding's replay) runs on knight-net alone.
@@ -1969,9 +1999,11 @@ techniques_text := "no technique" if count(listed_techniques) == 0
 # with no row is production. The mark is the operator's claim, signed with the
 # scope, and Knight cannot check it. A call reaches its host through every scope
 # target that matches it and every one that holds the address the harness
-# resolved, so each of those must be marked staging, and a staging name cannot
-# lead into a production range. The rule holds whatever the tool's status, so
-# promoting a tool alone never opens production to it.
+# resolved, as an entry or through the scope's resolved record, so each of
+# those must be marked staging, a staging name cannot lead into a production
+# range, and a staging name cannot share a front end with a production name
+# whose addresses the record lists. The rule holds whatever the tool's status,
+# so promoting a tool alone never opens production to it.
 environment_words := {"staging", "production"}
 
 environments_sound if not "environments" in object.keys(data.scope)
@@ -2119,6 +2151,7 @@ staging_ok if {
 	target_in_scope
 	count(unstaged_targets) == 0
 	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) == 0
 }
 
 unstaged_targets contains e if {
@@ -2127,11 +2160,41 @@ unstaged_targets contains e if {
 	not marked_staging(e)
 }
 
+# A scope target holds the resolved address as the exclusion, decoy and cover
+# rules read one: as that address, a range that holds it, or a name the scope's
+# resolved record gives it. Two hosts behind one load balancer or CDN share its
+# addresses, so a staging name on a production name's address reaches the front
+# end that serves production.
 unstaged_address_targets contains e if {
 	a := resolved_address
 	some e in data.scope.targets
-	address_in(e, a)
+	address_in_entry_or_resolved(e, a)
 	not marked_staging(e)
+}
+
+# A scope target not marked staging, other than an address or a range, that
+# the signed scope's resolved record holds no key for. The gate looks no name
+# up, so it cannot tell whether that target shares a staging target's front
+# end, and with no record that they do not, a staging-only call and a
+# destructive API scan fail closed.
+# A key with no address is the
+# operator's signed word that the name has none. An address or a range entry is
+# judged by its own value; any other, a wildcard, a URL or a range that does not
+# parse among them, needs a key as a name does.
+unrecorded_targets contains e if {
+	some e in data.scope.targets
+	not net_entry(e)
+	not marked_staging(e)
+	not resolved_key(e)
+}
+
+# A scope entry the gate reads as an address or a range: one that parses as a
+# network, since every network function fails quietly on one that does not.
+net_entry(e) if net.cidr_is_valid(net_of(canonical(e)))
+
+resolved_key(e) if {
+	some name, _ in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
 }
 
 staging_reason := r if {
@@ -2606,7 +2669,29 @@ deny contains msg if {
 	target_in_scope
 	some e in unstaged_address_targets
 	not e in unstaged_targets
+	address_in(e, resolved_address)
 	msg := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [resolved_address, input.target, e])
+}
+
+deny contains msg if {
+	api_scan_call
+	input.api_methods == "destructive"
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	not address_in(e, resolved_address)
+	msg := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and resolved address %q of %q is in the scope's resolved record for scope target %q, which is not marked staging in the scope's environments, so one front end may serve both", [resolved_address, input.target, e])
+}
+
+# A scope target the resolved record leaves out refuses a destructive scan as it
+# does a staging-only call, and is run-wide as that one is.
+deny contains msg if {
+	api_scan_call
+	input.api_methods == "destructive"
+	target_in_scope
+	some e in unrecorded_targets
+	not e in unstaged_targets
+	msg := sprintf("a destructive API scan sends DELETE, so it runs only on a target the scope marks staging, and scope target %q, which is not marked staging in the scope's environments, has no key in the scope's resolved record, so the gate cannot tell whether it shares the call's front end; list its A and AAAA addresses under resolved and sign the scope again, until knight scope resolve writes them", [e])
 }
 
 deny contains msg if {
@@ -2648,6 +2733,12 @@ deny contains msg if {
 	input.profile == "active"
 	not replay_source_name in replay_active_sources
 	msg := sprintf("the replay.active profile replays a finding from ZAP's active scan or its API scan, so its replay_of must be zap/active or zap/api, not %s", [replay_source_name])
+}
+
+deny contains msg if {
+	browser_call
+	call_daemon != "knight-net"
+	msg := sprintf("%s/%s drives a browser, which runs only on knight-net and only in the web lane; the harness reports daemon %v", [input.tool, input.profile, call_daemon])
 }
 
 deny contains msg if {
@@ -2851,6 +2942,27 @@ run_wide if {
 	not environments_sound
 }
 
+# A scope target the resolved record leaves out is the scope's own, and fails
+# every staging-only call alike, unless the call's own target or address is
+# refused for staging too, and every destructive API scan the
+# same way.
+run_wide if {
+	staging_only_call
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) > 0
+}
+
+run_wide if {
+	api_scan_call
+	input.api_methods == "destructive"
+	target_in_scope
+	count(unstaged_targets) == 0
+	count(unstaged_address_targets) == 0
+	count(unrecorded_targets) > 0
+}
+
 # No confirmed phone callback is the run's, never a target's, and fails every
 # call alike, so it never counts toward the injection pause.
 run_wide if {
@@ -3002,7 +3114,25 @@ deny contains msg if {
 	target_in_scope
 	some e in unstaged_address_targets
 	not e in unstaged_targets
+	address_in(e, resolved_address)
 	msg := sprintf("%q runs only against staging (%s), and resolved address %q of %q is in scope target %q, which is not marked staging in the scope's environments", [input.tool, staging_reason, resolved_address, input.target, e])
+}
+
+deny contains msg if {
+	staging_only_call
+	target_in_scope
+	some e in unstaged_address_targets
+	not e in unstaged_targets
+	not address_in(e, resolved_address)
+	msg := sprintf("%q runs only against staging (%s), and resolved address %q of %q is in the scope's resolved record for scope target %q, which is not marked staging in the scope's environments, so one front end may serve both", [input.tool, staging_reason, resolved_address, input.target, e])
+}
+
+deny contains msg if {
+	staging_only_call
+	target_in_scope
+	some e in unrecorded_targets
+	not e in unstaged_targets
+	msg := sprintf("%q runs only against staging (%s), and scope target %q, which is not marked staging in the scope's environments, has no key in the scope's resolved record, so the gate cannot tell whether it shares the call's front end; list its A and AAAA addresses under resolved and sign the scope again, until knight scope resolve writes them", [input.tool, staging_reason, e])
 }
 
 deny contains msg if {

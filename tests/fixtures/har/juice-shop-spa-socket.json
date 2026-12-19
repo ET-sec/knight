@@ -1,0 +1,118 @@
+{
+  "pageref": "page@933abe426511b4c68790e16c0b846e13",
+  "startedDateTime": "2026-11-14T20:19:20.959Z",
+  "time": 170.212158203125,
+  "request": {
+    "method": "GET",
+    "url": "ws://juice-shop.lab.test:3000/socket.io/?EIO=4&transport=websocket&sid=GmqVyN0ibe3VP6OtAAAG",
+    "httpVersion": "HTTP/1.1",
+    "cookies": [],
+    "headers": [
+      {
+        "name": "Upgrade",
+        "value": "websocket"
+      },
+      {
+        "name": "Origin",
+        "value": "http://juice-shop.lab.test:3000"
+      },
+      {
+        "name": "Cache-Control",
+        "value": "no-cache"
+      },
+      {
+        "name": "Pragma",
+        "value": "no-cache"
+      },
+      {
+        "name": "Connection",
+        "value": "Upgrade"
+      },
+      {
+        "name": "Sec-WebSocket-Key",
+        "value": "iVtT3Q1WjOPwr6BdV88ZEg=="
+      },
+      {
+        "name": "Accept-Encoding",
+        "value": "gzip, deflate"
+      },
+      {
+        "name": "User-Agent",
+        "value": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.8078.4 Safari/537.36"
+      },
+      {
+        "name": "Sec-WebSocket-Version",
+        "value": "13"
+      },
+      {
+        "name": "Host",
+        "value": "juice-shop.lab.test:3000"
+      },
+      {
+        "name": "Sec-WebSocket-Extensions",
+        "value": "permessage-deflate; client_max_window_bits"
+      }
+    ],
+    "queryString": [
+      {
+        "name": "EIO",
+        "value": "4"
+      },
+      {
+        "name": "transport",
+        "value": "websocket"
+      },
+      {
+        "name": "sid",
+        "value": "GmqVyN0ibe3VP6OtAAAG"
+      }
+    ],
+    "headersSize": 483,
+    "bodySize": -1
+  },
+  "response": {
+    "status": 101,
+    "statusText": "Switching Protocols",
+    "httpVersion": "HTTP/1.1",
+    "cookies": [],
+    "headers": [
+      {
+        "name": "Upgrade",
+        "value": "websocket"
+      },
+      {
+        "name": "Access-Control-Allow-Origin",
+        "value": "http://localhost:4200"
+      },
+      {
+        "name": "Sec-WebSocket-Accept",
+        "value": "vhm7FMaPWZS9jDz6gh4E6aQy7cI="
+      },
+      {
+        "name": "Connection",
+        "value": "Upgrade"
+      },
+      {
+        "name": "Vary",
+        "value": "Origin"
+      }
+    ],
+    "content": {
+      "size": -1,
+      "mimeType": "x-unknown"
+    },
+    "headersSize": 195,
+    "bodySize": -1,
+    "redirectURL": "",
+    "_transferSize": 207
+  },
+  "cache": {},
+  "timings": {
+    "send": -1,
+    "wait": -1,
+    "receive": -1
+  },
+  "_frameref": "frame@77c291ffa018846f1286ac47efd1a46c",
+  "_monotonicTime": 3787.297,
+  "_resourceType": "websocket"
+}

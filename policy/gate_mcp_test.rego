@@ -3,6 +3,7 @@ package knight.gate_mcp_test
 import rego.v1
 
 import data.knight.gate
+import data.knight.gate_ai_test as ai_test
 import data.knight.gate_test as g
 
 # Every call in lane mcp reaches one Model Context Protocol (MCP) server, and the signed scope lists each server under
@@ -192,10 +193,11 @@ test_an_ai_lane_call_is_unchanged_by_the_mcp_rule if {
 	allowed(object.union(probe, {"mcp_server": "other"}), ai_scope)
 	count(reasons(probe, object.union(ai_scope, {"mcp_servers": [server]}))) == 0
 
-	# Playwright's ai call and nmap's scout call carry no server and need none.
-	playwright := object.union(g.recon, {"lane": "ai", "tool": "playwright"})
-	allowed(playwright, g.scope)
-	allowed(playwright, mcp_scope)
+	# An ai-lane call of a tool that is not endpoint_bound (the stand-in of gate_ai_test, for playwright's ai
+	# lane, which it no longer has) and nmap's scout call carry no server and need none.
+	stand_in := object.union(g.recon, {"lane": "ai", "tool": ai_test.stand_in_tool})
+	allowed(stand_in, g.scope) with data.catalog.tools as ai_test.stand_in_tools
+	allowed(stand_in, mcp_scope) with data.catalog.tools as ai_test.stand_in_tools
 	allowed(g.recon, mcp_scope)
 	allowed(object.union(g.recon, {"mcp_server": "ledgerline"}), g.scope)
 }

@@ -69,7 +69,11 @@ KNOWN_SLOTS |= {"replay.control_path"}
 # input pins, which the harness read and checked against that pin (run.replay_request). No other profile may use it.
 BODY_SLOT = "{replay.body_encoded}"
 KNOWN_SLOTS |= {"replay.body_encoded"}
-REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.control_path}", BODY_SLOT)
+# The race row's read of the action's recorded uses, or `none` (verify/web.py race_uses), which the harness fills for a
+# bursting profile alone (run.replay_request).
+USES_SLOT = "{replay.uses}"
+KNOWN_SLOTS |= {"replay.uses"}
+REPLAY_SLOTS = ("{replay.host_header}", "{replay.method}", "{replay.path}", "{replay.control_path}", BODY_SLOT, USES_SLOT)
 # The methods a profile that takes a finding resends: `read`, GET and HEAD, unless it names `state`, the four that
 # change state on the target (verify/web.py STATE_METHODS). Only an exploit class profile may name state, and it sends
 # once.
@@ -89,9 +93,15 @@ BURST_MIN, BURST_MAX = 2, 10
 LIMIT_FLAG, LIMIT_SLOT = "--limit", "{inputs.limit}"
 LIMIT_RULE = (f"a profile that passes {BURST_FLAG} passes {LIMIT_FLAG} {LIMIT_SLOT} once in every argument template, and no other profile "
               f"passes {LIMIT_FLAG}, so args_sha256 binds the limit an approval covers")
+# The flag that passes the race row's read of the action's uses (replay/replay.py USES_FLAG): a bursting profile passes
+# it with USES_SLOT once in every template, so args_sha256 binds the two GETs a race verdict's count rests on.
+USES_FLAG = "--uses"
+USES_RULE = (f"a profile that passes {BURST_FLAG} passes {USES_FLAG} {USES_SLOT} once in every argument template, and no other profile "
+             f"passes {USES_FLAG} or {USES_SLOT}, so args_sha256 binds the read of the action's uses a race verdict rests on")
 # The replay tool's flags that say how many requests go out, which method, and which body: a replay profile spells each
 # whole, as a word of its own (_held_spelling), since the tool's parser takes an abbreviation or a joined value.
-REPLAY_HELD_FLAGS = (STATE_FLAG, BURST_FLAG, LIMIT_FLAG, "--sends", "--ordinal", "--controls", "--control-path", "--body-b64", "--body-sha256", "--content-type")
+REPLAY_HELD_FLAGS = (STATE_FLAG, BURST_FLAG, LIMIT_FLAG, USES_FLAG, "--sends", "--ordinal", "--controls", "--control-path", "--body-b64",
+                     "--body-sha256", "--content-type")
 # The ai lane's slots (run.ai_slots): the path and the API shape of the ai_endpoints entry of the signed scope that the
 # harness matched to the call's target, and the Host header built from that entry's target and port as the replay's is
 # (findings.host_header). Only the harness fills them, never the call, and only for an ai lane profile.
@@ -225,6 +235,32 @@ INPUT_TYPES |= {"object_path", "marker"}
 OBJECT_PATH = re.compile(r"(?![^?]*//)(?![^?]*/\.\.?(?:[/?]|$))/[A-Za-z0-9._~/-]{0,512}(?:\?[A-Za-z0-9._~=&-]{1,256})?")
 OBJECT_PATH_MAX = 1024
 MARKER = re.compile(r"[A-Za-z0-9_-]{8,64}")
+# A steps input is a browser job: a typed step list of open, click and capture steps, which a person
+# writes, never the advisor. It is checked here by the grammar browser/browse.py read_steps checks again in the image,
+# with the same caps, and passed as one argv word, its `steps_word`, so args_sha256 binds it, and binding.members binds
+# the word's SHA-256 into exec_sha256 too. browse.py runs in the image and is not imported here, so its caps and words are
+# written again, and tests/test_browser.py runs both checks over one table, tests/fixtures/browser/steps.json.
+INPUT_TYPES |= {"steps"}
+STEPS_MAX_BYTES = 64 * 1024  # browse.MAX_INPUT, the most bytes of the word
+STEPS_MAX = 32  # browse.MAX_STEPS
+STEPS_MAX_OPENS = 16  # browse.MAX_PAGES
+STEPS_MAX_CAPTURES = 8  # browse.MAX_CAPTURES
+STEPS_MAX_PATH = 2048  # browse.MAX_PATH
+STEPS_MAX_NAME = 256  # browse.MAX_NAME
+STEP_TYPES = ("open", "click", "capture")  # browse.TYPES
+STEP_ROLES = frozenset({"button", "checkbox", "link", "menuitem", "option", "radio", "switch", "tab"})  # browse.ROLES
+# A callback token's shape, parse.CALLBACK_TOKEN's canonical UUID, in any case and anywhere in the text: a
+# step is text a caller writes and a browser sends, and a token in it could make Knight count evidence it planted
+# itself, so no open path or click name may hold one. Written here, as profile imports no parser module; tests/test_profile.py
+# holds it to parse.CALLBACK_TOKEN.
+STEP_TOKEN = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+STEP_TOKEN_REFUSED = "holds a callback token's shape, which a step may not carry"
+# The seeded two-account read names the one JSON member its write sets by a
+# seed_field input, the tool's own pattern (signin.py SEED_FIELD): a letter or _ first, then letters, digits and _, so
+# the member needs no escaping in the body and reads as no number, path or address. tests/test_signin.py holds the two
+# equal.
+INPUT_TYPES |= {"seed_field"}
+SEED_FIELD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -554,6 +590,13 @@ class Profile:
                                    "with no // and no . or .. segment, and an optional ? query of letters, digits and . _ ~ = & -")
             if kind == "marker" and not (isinstance(value, str) and MARKER.fullmatch(value)):
                 raise ProfileError(f"the {name} input must be a marker of 8 to 64 letters, digits, _ and -")
+            if kind == "steps":
+                if value is None:
+                    raise ProfileError(f"{name} is required: the step list a person writes for the job")
+                # The word, never the list: argv and args_sha256 take it whole, and exec_sha256 binds its SHA-256 (binding.members).
+                value = steps_word(value, name)
+            if kind == "seed_field" and not (isinstance(value, str) and SEED_FIELD.fullmatch(value)):
+                raise ProfileError(f"the {name} input must be one JSON member name: a letter or _, then at most 63 letters, digits or _")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -659,6 +702,69 @@ def _is_set(data: dict[str, Any], name: str, values: dict[str, Any]) -> bool:
         return name in values
     value = values[name]
     return len(value) > 0 if isinstance(value, list) else value > 0
+
+
+def steps_refusal(value: Any) -> str | None:
+    """Why browse.py read_steps would refuse the step list `value` once rendered as `steps_word` renders it, in its own
+    words, or None when it would take it. The checks run in its order: the rendered bytes, the list, each step, then
+    the first step and the counts of opens and captures."""
+    word = _steps_render(value)
+    if word is None:
+        return "the step list is not JSON"
+    if len(word.encode("ascii")) > STEPS_MAX_BYTES:
+        return f"the step list is over {STEPS_MAX_BYTES} bytes"
+    if not isinstance(value, list) or not 1 <= len(value) <= STEPS_MAX:
+        return f"the step list must be a JSON array of 1 to {STEPS_MAX} steps"
+    for n, step in enumerate(value, 1):
+        if not isinstance(step, dict):
+            return f"step {n}: each step must be a JSON object"
+        kind = step.get("type")
+        if kind not in STEP_TYPES:
+            return f"step {n}: type {kind!r} is not one of {', '.join(STEP_TYPES)}"
+        if kind == "open":
+            if set(step) != {"type", "path"}:
+                return f"step {n}: an open step holds type and path and nothing else"
+            path = step["path"]
+            if not (isinstance(path, str) and 1 <= len(path) <= STEPS_MAX_PATH and path.startswith("/") and not path.startswith("//")
+                    and "\\" not in path and all(0x21 <= ord(c) <= 0x7E for c in path)):
+                return f"step {n}: path must start with one / and hold printable ASCII only, at most {STEPS_MAX_PATH} characters"
+            if STEP_TOKEN.search(path):
+                return f"step {n}: path {STEP_TOKEN_REFUSED}"
+        elif kind == "click":
+            if set(step) != {"type", "role", "name"}:
+                return f"step {n}: a click step holds type, role and name and nothing else"
+            if not isinstance(step["role"], str) or step["role"] not in STEP_ROLES:
+                return f"step {n}: role {step['role']!r} is not one a click takes"
+            name = step["name"]
+            if not (isinstance(name, str) and 1 <= len(name) <= STEPS_MAX_NAME and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name)):
+                return f"step {n}: name must be 1 to {STEPS_MAX_NAME} characters with no control character"
+            if STEP_TOKEN.search(name):
+                return f"step {n}: name {STEP_TOKEN_REFUSED}"
+        elif set(step) != {"type"}:
+            return f"step {n}: a capture step holds type and nothing else"
+    if value[0]["type"] != "open":
+        return "the first step must be open"
+    if sum(s["type"] == "open" for s in value) > STEPS_MAX_OPENS:
+        return f"the step list opens more than {STEPS_MAX_OPENS} pages"
+    if sum(s["type"] == "capture" for s in value) > STEPS_MAX_CAPTURES:
+        return f"the step list captures more than {STEPS_MAX_CAPTURES} screenshots"
+    return None
+
+
+def steps_word(value: Any, name: str = "steps") -> str:
+    """The one argv word a steps input passes: the checked list as sorted-key compact JSON in ASCII, at most
+    STEPS_MAX_BYTES bytes. Raises ProfileError, naming the input, for a list browse.py would refuse."""
+    why, word = steps_refusal(value), _steps_render(value)
+    if why is not None or word is None:
+        raise ProfileError(f"{name}: {why}")
+    return word
+
+
+def _steps_render(value: Any) -> str | None:
+    try:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+    except (TypeError, ValueError):
+        return None
 
 
 def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
@@ -1154,10 +1260,24 @@ def _validate_brief_ref(data: dict[str, Any], lane: str) -> None:
 
 def _validate_operator_refs(data: dict[str, Any], lane: str) -> None:
     """The rules of the inputs that name an entry of the signed scope and reach the command line through their own
-    argv_when_set entry alone: a brief_ref (_validate_brief_ref) and an obtain_ref (_validate_obtain_ref)."""
+    argv_when_set entry alone: a brief_ref (_validate_brief_ref) and an obtain_ref (_validate_obtain_ref). It also runs
+    the rules of a steps input (_validate_steps), kept out of validate so validate stays within its recorded length."""
     _validate_brief_ref(data, lane)
     _validate_obtain_ref(data, lane)
     _validate_confirm(data, lane)
+    _validate_steps(data)
+
+
+def _validate_steps(data: dict[str, Any]) -> None:
+    """A steps input's rules: a person writes the step list for each call, so the call names it
+    (no default), and every argument template passes it, so args_sha256 binds the word."""
+    for name, spec in data["inputs"].items():
+        if spec["type"] != "steps":
+            continue
+        if "default" in spec:
+            raise ProfileError(f"steps input {name} takes no default; a person writes the step list for each call")
+        if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+            raise ProfileError(f"steps input {name} must be passed in every argument template, so args_sha256 binds it")
 
 
 def _validate_obtain_ref(data: dict[str, Any], lane: str) -> None:
@@ -1557,7 +1677,7 @@ def _validate_burst(specs: dict[str, Any]) -> None:
     """A state profile that passes BURST_FLAG (the race profile): its sends input counts the copies, a whole
     number from at least BURST_MIN to at most BURST_MAX; its ordinal is 1 to 1; it has no controls input; and its limit
     input, the uses the action allows, is a whole number from 1 to below the most copies it may send. run.burst_refusal
-    holds each call's limit below its own copies, and its copies to the scope's rate."""
+    holds each call's limit below its own copies, and its copies to the scope's rate divided by the run's per_target."""
     sends, ordinal, limit = (specs.get(name) or {} for name in ("sends", "ordinal", "limit"))
     ints = all(spec.get("type") == "int" for spec in (sends, ordinal, limit))
     ok = (ints and BURST_MIN <= sends["min"] <= sends["max"] <= BURST_MAX and (ordinal["min"], ordinal["max"]) == (1, 1)
@@ -1577,6 +1697,17 @@ def _limit_ok(argvs: list[Any], flag_lists: list[Any], *, bursting: bool) -> boo
         return not any(isinstance(argv, list) and LIMIT_FLAG in argv for argv in argvs)
     return all(isinstance(argv, list) and argv.count(LIMIT_FLAG) == 1 and argv[argv.index(LIMIT_FLAG) + 1:argv.index(LIMIT_FLAG) + 2] == [LIMIT_SLOT]
                and argv.count(LIMIT_SLOT) == 1 for argv in argvs)
+
+
+def _uses_ok(argvs: list[Any], flag_lists: list[Any], *, bursting: bool) -> bool:
+    """Whether USES_FLAG and USES_SLOT are passed as USES_RULE says: in a bursting profile, the flag once in every
+    template and followed by the slot, which appears nowhere else; in any other profile and in a flag list, neither."""
+    if any(isinstance(extra, list) and (USES_FLAG in extra or USES_SLOT in extra) for extra in flag_lists):
+        return False
+    if not bursting:
+        return not any(isinstance(argv, list) and (USES_FLAG in argv or USES_SLOT in argv) for argv in argvs)
+    return all(isinstance(argv, list) and argv.count(USES_FLAG) == 1 and argv[argv.index(USES_FLAG) + 1:argv.index(USES_FLAG) + 2] == [USES_SLOT]
+               and argv.count(USES_SLOT) == 1 for argv in argvs)
 
 
 def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templates: list[list[str]], takes_finding: bool) -> None:
@@ -1613,6 +1744,7 @@ def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templa
     # profile's shape first.
     bursting = named == "state" and bool(argvs) and set(bursts) == {1}
     limit_ok = _limit_ok(argvs, [*(data.get("argv_when_set") or {}).values(), *family], bursting=bursting)
+    uses_ok = _uses_ok(argvs, [*(data.get("argv_when_set") or {}).values(), *family], bursting=bursting)
     if named != "state":
         if any(BODY_SLOT in argv for argv in templates):
             raise ProfileError(f"the slot {BODY_SLOT} is filled only for a profile whose replay_methods is state")
@@ -1620,6 +1752,8 @@ def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templa
             raise ProfileError(flag_refused)
         if not limit_ok:
             raise ProfileError(LIMIT_RULE)
+        if not uses_ok:
+            raise ProfileError(USES_RULE)
         return
     if data["class"] != "exploit" or not takes_finding:
         raise ProfileError("replay_methods state is for an exploit class profile that takes a finding")
@@ -1633,6 +1767,8 @@ def _validate_replay_methods(data: dict[str, Any], specs: dict[str, Any], templa
             raise ProfileError("a profile whose replay_methods is state sends once: its sends and ordinal inputs are whole numbers from 1 to 1, and it has no controls input")
     if not limit_ok:
         raise ProfileError(LIMIT_RULE)
+    if not uses_ok:
+        raise ProfileError(USES_RULE)
     if len([name for name, spec in specs.items() if spec["type"] == "sha256"]) != 1:
         raise ProfileError("a profile whose replay_methods is state names exactly one sha256 input, its request body")
     # Without the slot the tool would get no body while the request hash binds one, and only the run's request hash

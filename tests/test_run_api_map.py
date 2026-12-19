@@ -8,15 +8,17 @@ dropped before anything reads it. Each test here failed before the fix: no api-m
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
 
 import conftest
+import fakebackend
 import sealed
-from knight import keystore, profile, records, run, tools
+from knight import keystore, parse, parsers, profile, records, run, tools
 from opabin import needs_opa
-from test_run import docker, home, verified  # noqa: F401 (fixtures)
+from test_run import SCAN, docker, home, verified  # noqa: F401 (fixtures)
 
 ENGAGEMENT = "lab-001"
 TARGET = "juice-shop.lab.test"
@@ -342,3 +344,55 @@ def test_a_call_a_control_refuses_is_recorded_with_what_its_list_found(home, ver
     result, body = _refused_record(verified, monkeypatch)
     assert result.status == "refused" and result.reasons == ["pinned: a control refuses this call"] and docker.calls == []
     assert body["api_map"] == {"found": 96, "cut": True}
+
+
+# run._hold_to_call once had no arm for the API map, so
+# a candidate could name a script the harness never listed for the call, and it was filed. Each candidate's script is
+# now held to the call's own list. Failed before: nothing was refused.
+def test_a_candidate_of_a_script_the_call_did_not_list_refuses_the_output():
+    def candidate(script):
+        return {"method": "GET", "path_template": "/api/me", "template_truncated": False,
+                "source": {"path": script, "sha256": "0" * 64}, "offset": 6, "via": "static",
+                "basis": {"path_template": "inferred", "method": "inferred"}}
+
+    def hold(found, call):
+        run._hold_to_call("api_endpoints", found, call, None, {}, {}, {}, {}, {})
+
+    listed = {"api_map_scripts": ["/static/app.js", "/static/vendor.js"]}
+    hold([candidate("/static/app.js"), candidate("/static/vendor.js")], listed)
+    for found, call in (([candidate("/static/app.js"), candidate("/static/other.js")], listed),
+                        ([candidate("/static/app.js")], {}),
+                        ([{**candidate("/static/app.js"), "source": "/static/app.js"}], listed)):
+        with pytest.raises(parse.ParseError, match="names a script the harness did not list for the call"):
+            hold(found, call)
+
+
+# Through the run loop: the record Knight files keeps another script's candidate
+# whole. An nmap call whose parser is the api map's stands in for an api-map call, which the gate refuses while its row
+# is proposed; the stand-in's script list is the two scripts its output names, set where the run loop sets an api-map
+# call's, so the hold of that list (the test above) runs as it does for a real map, before the scrub. The test first
+# stood the hold down, so a hold that lost the
+# list would have refused every honest map and no test would have seen it. Failed before: the second template read
+# /{loot:secret}/{}/orders in the record.
+def test_the_run_loop_scrubs_an_api_map_output_by_script(home, verified, monkeypatch):
+    lines = []
+    for script, template in (("/static/upload.js", "/a&key=api/v1/users"), ("/static/app.js", "/api/v1/users/{}/orders")):
+        digest = hashlib.sha256(script.encode()).hexdigest()
+        lines += [{"kind": "script", "path": script, "status": 200, "content_type": "text/javascript", "sha256": digest,
+                   "size": 1, "truncated": False},
+                  {"kind": "endpoint", "script": script, "script_sha256": digest, "path": template, "method": None,
+                   "offset": 0}]
+    lines.append({"kind": "summary", "scripts": 2, "answered": 2, "endpoints": 2, "reached": True, "stopped": None})
+    output = b"".join(json.dumps(line).encode() + b"\n" for line in lines)
+    monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", parsers.REGISTRY["api_map_v1"])
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
+    def listed(prof, call, values, port, reader, noted):
+        call["api_map_scripts"] = ["/static/upload.js", "/static/app.js"]
+        return {}
+
+    monkeypatch.setattr(run, "api_map_slots", listed)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: output
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert [c["path_template"] for c in result.api_endpoints] == ["/a&key={loot:url_secret}", "/api/v1/users/{}/orders"]

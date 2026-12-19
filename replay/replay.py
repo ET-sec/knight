@@ -34,7 +34,17 @@ address over plain http. Every copy's connection is opened first, each copy is
 written but for its last byte, and then the last bytes go out together, so a
 single-use action on the target can be seen to take more than one (burst). It
 also passes --limit (LIMIT_FLAG), the uses the action allows, from 1 to below
-the copies, which the tool holds and the race judge reads. Three of the four
+the copies, which the tool holds and the race judge reads, and --uses
+(USES_FLAG): `none`, or the race row's read of the action's recorded uses as
+one compact JSON object, {"member":...,"path":...} with its keys sorted. With
+a read, the tool sends a GET of its path, with no body, one second before the
+burst and one second after its last reply, and keeps of each reply one whole
+number from 0 to 2^31 - 1, the top-level member it names, or null for
+anything else: a reply that is not 2xx, a body over 64 KiB or not JSON, a
+member missing, a boolean or a fraction, or no reply in USES_SECONDS. When the
+read before the burst is null the tool sends no copy and makes no read after
+it: every copy's line names USES_UNSENT, with no request hash and both counts
+null, and the harness fails the call. Three of the four
 (BODY_METHODS) may carry a body, handed over as --body-b64 with its hash in
 --body-sha256 and its type in --content-type, the three flags together or not
 at all. The value of --body-b64 is `b64:` and then the standard base64 of the
@@ -76,7 +86,9 @@ which is the exact bytes written except for an http request line in absolute
 form (null when the request was not written whole), `status`, `headers` as
 [name, value] pairs in arrival order,
 `body_b64` (at most MAX_BODY bytes) with `body_truncated`, `started`, and
-`error` when the send failed. A watchdog ends each send at its deadline
+`error` when the send failed. A burst that read the action's uses adds
+`uses_before` and `uses_after` to every copy's line, the same two on each.
+A watchdog ends each send at its deadline
 however slowly the target drips bytes, and what arrived is kept. The harness
 parses the lines (src/knight/parse.py, replay_v1) and keeps header values
 only for the names the criteria read.
@@ -125,6 +137,22 @@ BURST_PLAIN = "a burst goes straight to the approved address over plain http, ne
 # it; the tool only holds it from 1 to below the copies, and the race judge reads it.
 LIMIT_FLAG = "--limit"
 BURST_LIMIT = f"a burst names {LIMIT_FLAG}, the uses the action allows, from 1 to below its --sends copies, and no other run names {LIMIT_FLAG}"
+# The read of the action's recorded uses, which the race profile passes beside --burst:
+# `none`, or the race row's read as one compact JSON object, {"member":...,"path":...} with its keys sorted, which
+# the harness fills from the table so the argument hash an approval signs binds both GETs. The tool sends that GET one
+# second before the burst and one second after it, so the burst's second holds the burst alone, and keeps of each reply
+# one whole number or null, never a byte more.
+USES_FLAG = "--uses"
+USES_NONE = "none"
+USES_MEMBER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+USES_MAX = 2**31 - 1  # the largest count kept; anything larger is null
+USES_BODY_MAX = 64 * 1024  # bytes of one uses reply read; a longer reply is null
+USES_SECONDS = 10  # one uses read, however slowly the target answers
+USES_GAP_SECONDS = 1.0  # from the read before the burst to its release, and from its last reply to the read after it
+# Every copy's error when the read before the burst gave no count, so no copy was sent.
+USES_UNSENT = "the read of the action's uses before the burst gave no count, so no copy was sent"
+BURST_USES = (f"a burst names {USES_FLAG}, {USES_NONE} or the action's uses read as one compact JSON object of a member and an origin form path, "
+              f"and no other run names {USES_FLAG}")
 CONTENT_TYPES = ("application/json", "application/x-www-form-urlencoded", "text/plain")
 BODY_MAX = 8192  # bytes of one request body
 BODY_B64_MAX = 4 * ((BODY_MAX + 2) // 3)  # the length of the base64 of a body at the cap, checked before any decoding
@@ -302,6 +330,13 @@ class Capture(http.client.HTTPConnection):
         self.written += data
 
 
+def unsent(a: argparse.Namespace) -> list[dict]:
+    """One record for each of the burst's --sends copies before any goes out: no request hash, no status, no reply."""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return [{"send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False, "started": now}
+            for n in range(1, a.sends + 1)]
+
+
 def burst(a: argparse.Namespace) -> list[dict]:
     """One record per copy of a burst of --sends copies of the request.
 
@@ -317,9 +352,7 @@ def burst(a: argparse.Namespace) -> list[dict]:
     write_request(capture, a, a.path)
     request = bytes(capture.written)
     sha256 = hashlib.sha256(request).hexdigest()
-    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    records: list[dict] = [{"send": n, "request_sha256": None, "status": None, "headers": [], "body_b64": "", "body_truncated": False,
-                            "started": now} for n in range(1, a.sends + 1)]
+    records = unsent(a)
     socks: list[socket.socket] = []
     cut = threading.Event()
 
@@ -367,6 +400,89 @@ def burst(a: argparse.Namespace) -> list[dict]:
         for sock in socks:
             sock.close()
     return records
+
+
+def uses_read(value: str | None) -> dict | None | bool:
+    """The uses read --uses names: None for `none`, the read as {"member": ..., "path": ...}, or False for a value that
+    is neither, which the caller refuses. The JSON must be its one compact spelling with its keys sorted, so one read has
+    one argument and one argument hash, and the path is held to the form --path is."""
+    if value == USES_NONE:
+        return None
+    try:
+        read = json.loads(value) if isinstance(value, str) else None
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(read, dict) or set(read) != {"member", "path"} or json.dumps(read, separators=(",", ":"), sort_keys=True) != value:
+        return False
+    member, path = read["member"], read["path"]
+    if not isinstance(member, str) or not USES_MEMBER.fullmatch(member):
+        return False
+    if not isinstance(path, str) or len(path) > MAX_PATH or not PATH.fullmatch(path):
+        return False
+    return read
+
+
+def uses_value(body: bytes, member: str) -> int | None:
+    """The count a uses reply's body gives: its top-level JSON object's `member` when that is a whole number from 0 to
+    USES_MAX, else None. A body that is not JSON, nests deeper than the decoder takes, is not an object, or holds a
+    boolean, a fraction or a number out of range there is None too: a target's text reaches the verdict as one number
+    or as nothing."""
+    try:
+        doc = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    found = doc.get(member) if isinstance(doc, dict) else None
+    return found if type(found) is int and 0 <= found <= USES_MAX else None
+
+
+def read_uses(a: argparse.Namespace) -> int | None:
+    """One read of the action's recorded uses: a GET of the read's path to the approved address, with the Host header,
+    User-Agent and Accept every send writes and `Connection: close`, and no body. A 2xx reply whose body is at most
+    USES_BODY_MAX bytes gives uses_value; any other reply, an error, or a reply still arriving after USES_SECONDS is
+    None. It raises nothing; a None before the burst sends no copy (main)."""
+    read = a.uses_read
+    request = (f"GET {read['path']} HTTP/1.1\r\nHost: {a.host_header}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\n"
+               "Connection: close\r\n\r\n").encode("ascii")
+    socks: list[socket.socket] = []
+    cut = threading.Event()
+
+    def watchdog() -> None:
+        cut.set()
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + USES_SECONDS
+    timer = threading.Timer(USES_SECONDS, watchdog)
+    timer.daemon = True
+    timer.start()
+    data = bytearray()
+    try:
+        sock = socket.create_connection((a.address, a.port), max(0.01, min(SOCKET_SECONDS, deadline - time.monotonic())))
+        socks.append(sock)
+        # The watchdog sets `cut` before it shuts what `socks` holds, so a connect that finished as it fired is
+        # either shut by it or stopped here: no read outlives USES_SECONDS.
+        if cut.is_set():
+            return None
+        sock.settimeout(SOCKET_SECONDS)
+        sock.sendall(request)
+        resp = http.client.HTTPResponse(sock, method="GET")
+        resp.begin()
+        if not 200 <= resp.status <= 299:
+            return None
+        while chunk := resp.read1(65536):
+            data += chunk
+            if len(data) > USES_BODY_MAX:
+                return None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        timer.cancel()
+        for sock in socks:
+            sock.close()
+    return None if cut.is_set() else uses_value(bytes(data), read["member"])
 
 
 def _read_reply(sock: socket.socket, record: dict, method: str) -> None:
@@ -474,6 +590,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     ap.add_argument(STATE_FLAG, action="store_true", help="given by the send and race profiles alone, with a state-changing method and no other")
     ap.add_argument(BURST_FLAG, action="store_true", help="given by the race profile alone: --sends copies of the request, released together")
     ap.add_argument(LIMIT_FLAG, type=int, help="given by the race profile alone, beside --burst: the uses the action allows, below --sends")
+    ap.add_argument(USES_FLAG, help="given by the race profile alone, beside --burst: none, or the action's uses read as JSON")
     a = ap.parse_args(argv)
     # The image holds the verify profiles to GET and HEAD itself: their templates never pass STATE_FLAG.
     if (a.method in STATE_METHODS) != a.state:
@@ -481,6 +598,7 @@ def arguments(argv: list[str]) -> argparse.Namespace:
     if a.burst and not a.state:
         ap.error(BURST_STATE)
     a.body = body(ap, a)
+    a.uses_read = None
     if a.burst:
         if not BURST_MIN <= a.sends <= BURST_MAX or (a.ordinal, a.controls) != (1, 0) or a.control_path is not None:
             ap.error(BURST_BOUNDS)
@@ -488,8 +606,13 @@ def arguments(argv: list[str]) -> argparse.Namespace:
             ap.error(BURST_PLAIN)
         if a.limit is None or not 1 <= a.limit < a.sends:
             ap.error(BURST_LIMIT)
+        a.uses_read = uses_read(a.uses)
+        if a.uses_read is False:
+            ap.error(BURST_USES)
     elif a.limit is not None:
         ap.error(BURST_LIMIT)
+    elif a.uses is not None:
+        ap.error(BURST_USES)
     elif a.method in STATE_METHODS and (a.sends, a.ordinal, a.controls) != (1, 1, 0):
         ap.error("a state-changing method is sent once: --sends 1, --ordinal 1 and no control")
     a.proxy_port = None
@@ -564,7 +687,25 @@ def main(argv: list[str]) -> int:
         print(f"replay.py: cannot load the --trust bundle: {type(exc).__name__}", file=sys.stderr)
         return 2
     if a.burst:
-        for record in burst(a):
+        # The action's recorded uses, read one second before the burst and one second after its last reply, and set on
+        # every copy's line (a burst named --uses none reads nothing and its lines carry neither field).
+        before = read_uses(a) if a.uses_read is not None else None
+        if a.uses_read is not None and before is None:
+            # With no count before it the verdict could only be inconclusive, and the burst would still spend the action,
+            # so no copy is sent and nothing more is read: every line names USES_UNSENT.
+            # The harness fails the call on these lines (run.burst_unsent).
+            for record in unsent(a):
+                print(json.dumps({**record, "error": USES_UNSENT, "uses_before": None, "uses_after": None}), flush=True)
+            return 0
+        if a.uses_read is not None:
+            time.sleep(USES_GAP_SECONDS)
+        records = burst(a)
+        if a.uses_read is not None:
+            time.sleep(USES_GAP_SECONDS)
+            after = read_uses(a)
+            for record in records:
+                record["uses_before"], record["uses_after"] = before, after
+        for record in records:
             print(json.dumps(record), flush=True)
         return 0
     for n in range(1, a.sends + 1):
