@@ -15,6 +15,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -206,6 +207,100 @@ def test_the_default_gateway_is_read_from_the_kernels_route_table_on_linux() -> 
     )
     # A default route with the gateway flag names its gateway; one with no gateway flag (a link route) names none.
     assert netrelay.proc_route_gateways(table) == frozenset({ipaddress.IPv4Address("10.0.0.1")})
+
+
+def _inet(address: str) -> bytes:
+    """One IPv4 socket address as macOS lays it out: its length, the family, a port, the address, eight zero bytes."""
+    return bytes([16, socket.AF_INET, 0, 0]) + ipaddress.IPv4Address(address).packed + bytes(8)
+
+
+# A link level socket address (family 18, AF_LINK on macOS), as a route through an interface names its gateway.
+_LINK = bytes([20, 18, 20, 0]) + bytes(16)
+
+
+def _route_message(flags: int, sockaddrs: dict[int, bytes], *, version: int = 5) -> bytes:
+    """One routing message as macOS's sysctl NET_RT_DUMP writes it.
+
+    The 92 byte header (length, version, type, index, flags, the address mask), then one socket address for each bit
+    of the mask, lowest bit first, each padded to four bytes; an empty one (a default route's netmask) is four zeros.
+    """
+    body = b""
+    mask = 0
+    for bit in sorted(sockaddrs):
+        mask |= 1 << bit
+        raw = sockaddrs[bit]
+        body += raw + bytes(-len(raw) % 4) if raw else bytes(4)
+    head = struct.pack("=HBBH2xii", 92 + len(body), version, 4, 0, flags, mask)
+    return head + bytes(92 - len(head)) + body
+
+
+def test_the_default_gateway_is_read_from_the_kernels_routing_messages_on_macos() -> None:
+    # The open Low: on the Mac, where the relay runs, the default gateway was not read, so the relay
+    # did not refuse it there. The route table is read as the kernel's own routing messages, parsed here.
+    up_gateway_static, up_cloning = 0x803, 0x901
+    dump = b"".join([
+        # A default route with the gateway flag names its gateway.
+        _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("172.20.20.1"), 2: b"", 5: _inet("172.20.20.20")}),
+        # A default route through an interface (a tunnel) has a link level gateway and no gateway flag: none.
+        _route_message(up_cloning, {0: _inet("0.0.0.0"), 1: _LINK, 2: b"", 5: _inet("100.64.0.9")}),
+        # A route to one network through a router is not a default route.
+        _route_message(up_gateway_static, {0: _inet("10.0.0.0"), 1: _inet("10.0.0.9"), 2: _inet("255.0.0.0")}),
+        # A message of another version is not read.
+        _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("198.51.100.1"), 2: b""}, version=4),
+        # A second interface's default route names its gateway too.
+        _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("192.168.1.1"), 2: b""}),
+    ])
+    both = frozenset({ipaddress.IPv4Address("172.20.20.1"), ipaddress.IPv4Address("192.168.1.1")})
+    assert netrelay.route_dump_gateways(dump) == both
+    assert netrelay.route_dump_gateways(b"") == frozenset()
+    # A cut message at the end, a message that claims no length and bytes that are no route table give what was read
+    # before them and never an error: a table that cannot be read gives no gateway.
+    cut = _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("203.0.113.1"), 2: b""})[:-6]
+    assert netrelay.route_dump_gateways(dump + cut) == both
+    assert netrelay.route_dump_gateways(dump + bytes(92) + cut) == both
+    assert netrelay.route_dump_gateways(bytes(range(256)) * 3) == frozenset()
+    # A message whose address mask names more socket addresses than its length holds is read as far as it goes.
+    short = struct.pack("=HBBH2xii", 96, 5, 4, 0, up_gateway_static, 0x7) + bytes(76) + bytes([16, socket.AF_INET, 0, 0])
+    assert netrelay.route_dump_gateways(short) == frozenset()
+
+
+def _told_gateways() -> frozenset[ipaddress.IPv4Address]:
+    """The IPv4 default gateways macOS's own netstat prints: the rows named default whose flags carry G."""
+    out = subprocess.run(["/usr/sbin/netstat", "-rn", "-f", "inet"], capture_output=True, text=True, check=True, timeout=30).stdout
+    told: set[ipaddress.IPv4Address] = set()
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] == "default" and "G" in fields[2]:
+            try:
+                told.add(ipaddress.IPv4Address(fields[1]))
+            except ValueError:
+                continue
+    return frozenset(told)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads macOS's route table, on the machine the relay runs on")
+def test_the_relays_own_read_finds_every_default_gateway_macos_reports() -> None:
+    told = _told_gateways()
+    if not told:
+        pytest.skip("this Mac has no IPv4 default gateway")
+    assert told <= netrelay.default_gateways()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="runs macOS's sandbox-exec with the relay's own profile")
+def test_the_default_gateway_is_read_under_the_relays_own_profile_which_starts_no_process(home: Path) -> None:
+    # The relay's profile denies every fork and every process start but its own Python, so the route table is read in
+    # the relay's process (sysctl), never by a command. The profile names the Python by its real path.
+    told = _told_gateways()
+    if not told:
+        pytest.skip("this Mac has no IPv4 default gateway")
+    code = "from knight import netrelay; print(*sorted(str(a) for a in netrelay.default_gateways()))"
+    proc = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-D", f"PYTHON={os.path.realpath(sys.executable)}", "-D", "PORT=443", "-f", str(PROFILE),
+         sys.executable, "-B", "-c", code],
+        capture_output=True, text=True, timeout=60, env=childenv.child_env(home), cwd=ROOT, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert told <= {ipaddress.IPv4Address(a) for a in proc.stdout.split()}
 
 
 def test_the_approval_of_the_command_line_refuses_this_machines_own_address(home: Path) -> None:

@@ -30,11 +30,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import ipaddress
 import json
 import os
 import signal
 import socket
+import struct
 import sys
 import threading
 from collections.abc import Callable
@@ -169,15 +171,104 @@ def proc_route_gateways(text: str) -> frozenset[ipaddress.IPv4Address]:
     return frozenset(found)
 
 
+# macOS's routing messages (net/route.h) as sysctl NET_RT_DUMP writes them: a header of ROUTE_HEADER bytes, then one
+# socket address for each bit of the header's address mask, lowest bit first, each padded to four bytes. The
+# destination is the mask's first bit and the gateway its second, so they are the first two addresses.
+ROUTE_NAME = (4, 17, 0, socket.AF_INET, 1, 0)  # CTL_NET, PF_ROUTE, any protocol, IPv4 alone, NET_RT_DUMP, every flag
+ROUTE_VERSION = 5
+ROUTE_HEADER = 92
+ROUTE_FIELDS = struct.Struct("=HBBH2xii")  # the message's length, version, type, interface index, flags, address mask
+ROUTE_DESTINATION = 0x1
+ROUTE_GATEWAY = 0x2
+ROUTE_SLACK = 4096  # room for routes added between asking the table's size and reading it
+ANY = ipaddress.IPv4Address("0.0.0.0")
+
+
+def _route_pair(body: bytes, mask: int) -> tuple[ipaddress.IPv4Address | None, ipaddress.IPv4Address | None]:
+    """The destination and the gateway of one routing message's socket addresses, each when it is IPv4 and whole.
+
+    A socket address begins with its length and its family, one byte each; an IPv4 one carries its address after two
+    port bytes. A length of zero (a default route's netmask) takes four bytes. An address the message's own length
+    cuts short ends the read.
+    """
+    found: dict[int, ipaddress.IPv4Address] = {}
+    at = 0
+    for bit in (ROUTE_DESTINATION, ROUTE_GATEWAY):
+        if not mask & bit:
+            continue
+        if at + 2 > len(body):
+            break
+        size, family = body[at], body[at + 1]
+        if at + size > len(body):
+            break
+        if family == socket.AF_INET and size >= 8:
+            found[bit] = ipaddress.IPv4Address(body[at + 4:at + 8])
+        at += (size + 3) & ~3 if size else 4
+    return found.get(ROUTE_DESTINATION), found.get(ROUTE_GATEWAY)
+
+
+def route_dump_gateways(dump: bytes) -> frozenset[ipaddress.IPv4Address]:
+    """The gateways of the default routes in macOS's routing messages: destination 0.0.0.0 with the gateway flag.
+
+    The same rule as proc_route_gateways holds on Linux. A default route through an interface (a tunnel) names a link
+    level gateway and no gateway flag, so it names none here. A message of another version is not read. A message
+    that claims no length, or more than is left, ends the read with what was found before it: bytes that are no
+    route table give no gateway and never an error.
+    """
+    found: set[ipaddress.IPv4Address] = set()
+    offset = 0
+    while offset + ROUTE_HEADER <= len(dump):
+        length, version, _kind, _index, flags, mask = ROUTE_FIELDS.unpack_from(dump, offset)
+        if length < ROUTE_HEADER or offset + length > len(dump):
+            break
+        if version == ROUTE_VERSION and flags & RTF_GATEWAY:
+            destination, gateway = _route_pair(dump[offset + ROUTE_HEADER:offset + length], mask)
+            if destination == ANY and gateway is not None and gateway != ANY:
+                found.add(gateway)
+        offset += length
+    return frozenset(found)
+
+
+def route_dump() -> bytes:
+    """macOS's IPv4 route table as the kernel's routing messages, read with sysctl in this process; OSError otherwise.
+
+    In this process and with no command, as own_addresses reads the interfaces: the relay's profile starts no process
+    and allows sysctl reads. The table's size is asked first, then the table is read into that much and some slack;
+    a table that grew past the slack between the two is asked again.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    sysctl = libc.sysctl
+    sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                       ctypes.c_void_p, ctypes.c_size_t]
+    sysctl.restype = ctypes.c_int
+    name = (ctypes.c_int * len(ROUTE_NAME))(*ROUTE_NAME)
+    for _ in range(3):
+        size = ctypes.c_size_t(0)
+        if sysctl(name, len(ROUTE_NAME), None, ctypes.byref(size), None, 0) != 0:
+            raise OSError(ctypes.get_errno(), "sysctl NET_RT_DUMP: the route table's size")
+        table = ctypes.create_string_buffer(size.value + ROUTE_SLACK)
+        size.value = len(table)
+        if sysctl(name, len(ROUTE_NAME), table, ctypes.byref(size), None, 0) == 0:
+            return table.raw[:size.value]
+        if ctypes.get_errno() != errno.ENOMEM:
+            raise OSError(ctypes.get_errno(), "sysctl NET_RT_DUMP: the route table")
+    raise OSError(errno.ENOMEM, "sysctl NET_RT_DUMP: the route table kept growing")
+
+
 def default_gateways() -> frozenset[ipaddress.IPv4Address]:
     """This machine's IPv4 default gateways where they can be read in this process with no command; empty otherwise.
 
-    On Linux from /proc/net/route. On macOS the route table is read only through routing messages (sysctl
-    NET_RT_DUMP), which this version does not parse: there the gateway is left to the run loop, which refuses every
-    address on a prefix this machine is on unless the scope names it (authorize.own_networks), and it is a check
-    for the Mac before pull request 13's run loop commit. A table that cannot be read gives no gateway, never a
-    refusal of every call: the own addresses above are the check that must read.
+    On Linux from /proc/net/route. On macOS, where the relay runs, from the kernel's routing messages (route_dump,
+    sysctl NET_RT_DUMP), so the relay refuses the Mac's router itself, beside the
+    run loop, which refuses every address on a prefix this machine is on unless the scope names it
+    (authorize.own_networks). A table that cannot be read gives no gateway, never a refusal of every call: the own
+    addresses above are the check that must read.
     """
+    if sys.platform == "darwin":
+        try:
+            return route_dump_gateways(route_dump())
+        except OSError:
+            return frozenset()
     if sys.platform != "linux":
         return frozenset()
     try:
