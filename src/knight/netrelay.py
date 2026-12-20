@@ -58,6 +58,8 @@ BUFFER = 65536
 POLL_SECONDS = 0.2  # how often the accept loop looks for a close
 EXIT_REFUSED = 2
 EXIT_TAKEN = 3
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+PROFILE = ("vm", "sandbox-netrelay.sb")  # under the checkout the gate reads (gate.repo_root)
 
 
 class RelayError(Exception):
@@ -309,6 +311,37 @@ def default_gateways(platform: str | None = None) -> frozenset[ipaddress.IPv4Add
     except (OSError, UnicodeDecodeError, RouteTableError) as exc:
         raise RelayError(f"cannot read this machine's default gateways, so the relay cannot refuse its router: {exc}") from None
     raise RelayError(f"cannot read this machine's default gateways on {platform}: the relay reads them on macOS and Linux alone")
+
+
+def sandboxed_argv(address: str, port: int, *, python: str | None = None) -> list[str]:
+    """The command that starts one call's relay under its own profile, vm/sandbox-netrelay.sb, on macOS.
+
+    The profile's two parameters come first. `PYTHON` is the one program the profile lets sandbox-exec start, as a
+    literal path, and sandbox-exec starts the interpreter by its resolved path, so `PYTHON` is the interpreter's real
+    path, every link resolved here (the Mac's check 5: a venv's link named as `PYTHON` fails, exit
+    71). A link is never passed through as `PYTHON`. The program the command runs is still the interpreter as given, a
+    venv's link among them, so that venv's packages are the ones the relay imports. `python` is this interpreter unless
+    named; it must be an absolute path that resolves to a file this user may run, or the command is refused.
+
+    `PORT` stands in the profile's one outbound rule as `"*:" PORT`, so it is one whole TCP port, checked here as
+    approved() checks it, never text that could widen the rule. The address is checked by the relay itself, in
+    main(), before it binds anything.
+    """
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise RelayError(f"the relay dials one TCP port, a whole number from 1 to 65535, and {port!r} is not one")
+    given = sys.executable if python is None else python
+    if not given or not os.path.isabs(given):
+        raise RelayError(f"the relay's interpreter must be named by an absolute path, and {given!r} is not one")
+    real = os.path.realpath(given)
+    if not os.path.isfile(real) or not os.access(real, os.X_OK):
+        raise RelayError(f"the relay's interpreter {given!r} resolves to {real!r}, which is not a program this user may run")
+    from knight.gate import repo_root
+
+    profile = repo_root().joinpath(*PROFILE)
+    if not profile.is_file():
+        raise RelayError(f"the relay's sandbox profile {profile} is not there, and the relay never runs without it")
+    return [SANDBOX_EXEC, "-D", f"PYTHON={real}", "-D", f"PORT={port}", "-f", str(profile),
+            given, "-B", "-m", "knight.netrelay", address, str(port)]
 
 
 def dial(address: str, port: int) -> socket.socket:

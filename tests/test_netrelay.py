@@ -412,6 +412,74 @@ def test_the_default_gateway_is_read_under_the_relays_own_profile_which_starts_n
     assert told <= {ipaddress.IPv4Address(a) for a in proc.stdout.split()}
 
 
+def _interpreter_behind_links(tmp_path: Path) -> tuple[Path, Path]:
+    """A stand-in interpreter, a program file, reached through two links as a venv's bin/python reaches its base."""
+    real = tmp_path / "base" / "bin" / "python3.12"
+    real.parent.mkdir(parents=True)
+    real.write_text("#!/bin/sh\n", encoding="ascii")
+    real.chmod(0o755)
+    middle = tmp_path / "base" / "bin" / "python3"
+    middle.symlink_to(real)
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(middle)
+    return link, real
+
+
+def test_the_relays_sandboxed_command_names_the_interpreters_real_path_and_runs_the_link(tmp_path: Path) -> None:
+    # The profile allows the exec of `PYTHON` as a literal, and sandbox-exec
+    # execs the interpreter's resolved path, so `PYTHON` named by a venv's link fails (exit 71). The command resolves
+    # it itself; the link is never passed as `PYTHON`, and stays the program the command runs, so the venv holds.
+    link, real = _interpreter_behind_links(tmp_path)
+    argv = netrelay.sandboxed_argv(GLOBAL, 443, python=str(link))
+    assert argv == [netrelay.SANDBOX_EXEC, "-D", f"PYTHON={os.path.realpath(real)}", "-D", "PORT=443", "-f", str(PROFILE),
+                    str(link), "-B", "-m", "knight.netrelay", GLOBAL, "443"]
+    defines = [argv[i + 1] for i, word in enumerate(argv) if word == "-D"]
+    middle = tmp_path / "base" / "bin" / "python3"
+    assert defines == [f"PYTHON={os.path.realpath(real)}", "PORT=443"]
+    assert not [d for d in defines if d.endswith((f"={link}", f"={middle}"))]
+    assert netrelay.SANDBOX_EXEC == "/usr/bin/sandbox-exec"
+    # With no interpreter named, it is this one, resolved the same way.
+    own = netrelay.sandboxed_argv(GLOBAL, 443)
+    assert own[2] == f"PYTHON={os.path.realpath(sys.executable)}" and own[7] == sys.executable
+
+
+@pytest.mark.parametrize("which", ["dangling", "relative", "folder", "not_a_program", "empty"])
+def test_the_relays_sandboxed_command_refuses_an_interpreter_it_cannot_resolve_to_a_program(tmp_path: Path, which: str) -> None:
+    link, real = _interpreter_behind_links(tmp_path)
+    if which == "dangling":
+        real.unlink()
+        python = str(link)
+    elif which == "relative":
+        python = "venv/bin/python"
+    elif which == "folder":
+        python = str(tmp_path)
+    elif which == "not_a_program":
+        real.chmod(0o644)
+        python = str(link)
+    else:
+        python = ""
+    with pytest.raises(netrelay.RelayError, match="interpreter"):
+        netrelay.sandboxed_argv(GLOBAL, 443, python=python)
+
+
+@pytest.mark.parametrize("port", ["*", "443", "443) (allow default", 0, 65536, True, 443.0])
+def test_the_relays_sandboxed_command_puts_one_whole_port_in_the_profile_and_nothing_else(port: object) -> None:
+    # `PORT` stands in the profile's one outbound rule, `"*:" PORT`, so anything but one whole port would widen it.
+    with pytest.raises(netrelay.RelayError, match="one TCP port"):
+        netrelay.sandboxed_argv(GLOBAL, port)  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="runs macOS's sandbox-exec with the relay's own profile")
+def test_the_relays_sandboxed_command_starts_the_relay_under_its_profile(home: Path) -> None:
+    # The command as built, run for real: the relay starts under its profile through the venv's own interpreter link
+    # and refuses an address it may not dial before it binds anything.
+    proc = subprocess.run(netrelay.sandboxed_argv("127.0.0.1", 443), capture_output=True, text=True, timeout=60,
+                          env=childenv.child_env(home), cwd=ROOT, check=False)
+    assert proc.returncode == netrelay.EXIT_REFUSED, proc.stderr
+    assert json.loads(proc.stdout.splitlines()[0])["event"] == "refused"
+
+
 def test_the_approval_of_the_command_line_refuses_this_machines_own_address(home: Path) -> None:
     own = next((str(a) for a in netrelay.own_addresses() if not a.is_loopback and not a.is_link_local
                 and addresses.never_kind(a) is None and a not in netrelay.LIMA_NETWORK), None)
