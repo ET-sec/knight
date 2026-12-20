@@ -237,6 +237,51 @@ def test_decision_0020_carries_the_knight_net_amendment_and_its_recreate_rule():
         assert phrase in note, f"decision 0007's note does not say {phrase!r}"
 
 
+def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_relay_as_decided_not_built():
+    """Point 6 of decision 0020 records the route off
+    the lab for knight-net as decided and not built. The sandbox cannot name an address, so the limit to one address is
+    the net relay, a process outside the VM and its sandbox reached through one static loopback allow in a profile of
+    knight-net's own; the turn in the guest is the inner layer and fails closed when removed; off-lab calls are IPv4
+    only, with no out-of-band callback, one at a time. The amendment of 2026-11-07 and the Context's guest firewall
+    line stay word for word, the alternatives name what a test excluded, and runtime.md says the same in one
+    sentence beside the refusal that still holds."""
+    folder = ROOT / "docs" / "decisions"
+    text = (folder / "0020-knight-re-confined-vm.md").read_text()
+    point = re.sub(r"\s+", " ", text.split("\n6. **", 1)[1].split("\n7. **", 1)[0])
+    assert KNIGHT_NET_AMENDMENT in point, "point 6 no longer carries the knight-net amendment word for word"
+    start = "The route off the lab for `knight-net` (2026-12-20, M3b pull request 13)."
+    assert point.count(start) == 1, "point 6 does not record knight-net's route off the lab once"
+    route = point.split(start, 1)[1]
+    for phrase in ("Decided here and not yet built: until M3b pull request 13 merges, `knight-net` has no route off the lab",
+                   "macOS 27.0.1", "refuses a literal address in a network rule", "only `*` or `localhost` may stand as the host",
+                   "the sandbox can never name a target", "outside the VM and its sandbox", "the net relay",
+                   "as the operator's user", "listens on `127.0.0.1` at one fixed port, 60023",
+                   "dials only the call's approved IPv4 address and port", "parses nothing",
+                   "exits when its parent's pipe closes", "`vm/sandbox-net-run.sb`", "TCP to `localhost:60023`",
+                   "`knight-re`'s profile does not change", "the turn", "one named chain on `OUTPUT`",
+                   "the host alias `192.168.5.2`", "the inner layer, not the boundary", "the call fails closed",
+                   "reaches only the approved address", "IPv4 only", "no out-of-band callback (owner decision D5)",
+                   "one at a time", "on any Mac address", "two escape hunts on `knight-net`", "no open high finding",
+                   "decision 0023's note of 2026-12-20"):
+        assert phrase in route, f"point 6's route off the lab does not say {phrase!r}"
+    # The Context's reason, which the turn being only the inner layer rests on, is unchanged.
+    assert "\n- A guest firewall does not hold, because VM root removes it.\n" in text
+    alternatives = re.sub(r"\s+", " ", text.split("\n## Alternatives considered\n", 1)[1].split("\n## ", 1)[0])
+    for phrase in ("A literal address in `knight-net`'s run profile, or a pf anchor per call", "held by pf alone",
+                   "would no longer hold the host agent"):
+        assert phrase in alternatives, f"the alternatives do not say {phrase!r}"
+    # runtime.md keeps today's refusal and adds one sentence that points to the decision.
+    runtime = re.sub(r"\s+", " ", (ROOT / "docs" / "runtime.md").read_text())
+    checks = runtime.split("### What a knight-net call checks", 1)[1].split("###", 1)[0]
+    assert ("knight-net has no route off the lab before M3b pull request 13, so a knight-net call whose network is not "
+            "`knight-lab` is refused, as policy, and the refusal stops the run") in checks
+    for phrase in ("The route M3b pull request 13 is to build is decided and not built", "a net relay on the Mac",
+                   "one static loopback allow", "a turn in the guest as the inner layer",
+                   "[decision 0020](decisions/0020-knight-re-confined-vm.md), point 6",
+                   "[decision 0023](decisions/0023-network-modes.md), note of 2026-12-20"):
+        assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"
+
+
 def test_adr_0023_names_the_oast_listener_as_a_second_guard_address_never_a_target():
     """Decision 0023 gains an out-of-band application security testing (OAST) ingress note - a
     Knight-run callback listener on the lab network inside knight-net, a second guard address the gate opens alongside
@@ -920,6 +965,42 @@ def test_decision_0023_notes_that_the_scans_guard_opens_no_second_address():
     from knight import container
 
     assert (container.Isolation.__dataclass_fields__["callback"].default, container.Isolation.__dataclass_fields__["oast"].default) == (None, False)
+
+
+def test_decision_0023_notes_how_a_knight_net_call_will_leave_the_lab_and_that_todays_refusal_holds():
+    """Decision 0023's last note says how a knight-net
+    call is to leave the lab, with plan r2's three corrections: what stays refused off the lab is refused per call and
+    the run goes on, a second off-lab call waits in the commit's slot, and the out-of-band case is the call, not the
+    profile. It says nothing is built yet and the note of 2026-11-07 holds until the pull request merges, and the code
+    still refuses as that note says."""
+    adr = (ROOT / "docs" / "decisions" / "0023-network-modes.md").read_text()
+    notes = [line for line in adr.split("\n## Notes\n", 1)[1].splitlines() if line.startswith("- Note, ")]
+    start = "- Note, 2026-12-20: M3b pull request 13 decides how a call on `knight-net` leaves the lab"
+    assert notes[-1].startswith(start), "decision 0023's last note is not the one of 2026-12-20 for M3b pull request 13"
+    assert adr.count(start) == 1
+    note = notes[-1]
+    for phrase in ("how a call on `knight-net` leaves the lab", "Nothing of it is built yet",
+                   "the note of 2026-11-07 holds as written", "`run.NET_OFF_LAB`",
+                   "the net relay on the Mac and the turn in the guest", "[decision 0020](0020-knight-re-confined-vm.md), point 6",
+                   "one IPv4 address", "the sandbox cannot name an address",
+                   "the refusal that stops the run is lifted for that call",
+                   "refused per call, as class `policy`, and the run's other calls go on", "an IPv6 target",
+                   "`run.is_oast_call`", "its `oast` input set", "owner decision D5", "its callback inert",
+                   "names no `egress_port`", "one address and one port",
+                   "one at a time", "one more slot", "as a busy address does", "`infra_transient`",
+                   "no run credential counts", "until `knight reconcile` abandons its start or `knight halt` frees it",
+                   "the relay's pid and start time", "never signalled", "Items 1 to 3 are unchanged"):
+        assert phrase in note, f"the note of 2026-12-20 does not say {phrase!r}"
+    # The note of 2026-11-07 it builds on is still there, word for word where it starts.
+    assert "- Note, 2026-11-07: M3b pull request 1a adds knight-net" in adr
+    assert "knight-net has no route off the lab before M3b pull request 13." in adr
+    # Until the pull request merges the code refuses as the note of 2026-11-07 says: policy, run-wide.
+    from knight import run
+
+    assert run.NET_OFF_LAB == "knight-net has no route off the lab before M3b pull request 13"
+    source = (ROOT / "src" / "knight" / "run.py").read_text()
+    assert "refuse([NET_OFF_LAB], failure.POLICY, run_wide=True)" in source
+    assert callable(run.is_oast_call)
 
 
 def test_the_pages_say_what_the_security_fix_round_changed_in_the_callback_path():
