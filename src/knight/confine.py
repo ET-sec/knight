@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 NAME = "knight-re"
 NET = "knight-net"
 SSH_PORT = 60022
+# The net relay's one loopback port (netrelay.RELAY_PORT, which a test holds equal), read by relay_listener_problems.
+RELAY_PORT = 60023
 # How long doctor gives knight-re's daemon to answer docker info.
 DOCKER_INFO_SECONDS = 20
 DOCKER_SOCKET = "/var/run/docker.sock"
@@ -273,6 +275,34 @@ def listener_problems(inst: dict) -> list[str]:
             continue
         if int(fields[1]) not in tree:
             problems.append(f"{fields[0]} (pid {fields[1]}) holds port {SSH_PORT}, which the sandbox lets the guest reach")
+    return problems
+
+
+def relay_listener_problems() -> list[str]:
+    """Every socket on the net relay's port that is not a TCP listener on 127.0.0.1 itself.
+
+    The relay's profile, and knight-net's run profile, name its port as `localhost`, which a sandbox rule reads as
+    every address the Mac owns, so the profile would let a listener there hold 0.0.0.0 or an address on the local network. The relay's
+    own code binds 127.0.0.1 alone (netrelay.listen_refusal); this reads what the kernel says each socket on the port
+    holds and asks the same rule. Any UDP socket on the port, and an lsof line about it that
+    cannot be read, is a problem. A client connected to the port holds a port of its own and is not read here. Whether
+    the listener is Knight's relay, and whether a call runs, are the doctor row's.
+    """
+    from knight import netrelay
+
+    problems = []
+    for line in _lsof(["-nP", f"-iTCP:{RELAY_PORT}", "-sTCP:LISTEN", f"-iUDP:{RELAY_PORT}"], f"the holders of port {RELAY_PORT}")[1:]:
+        fields = line.split()
+        if len(fields) < 9 or not fields[1].isdigit() or fields[7] not in ("TCP", "UDP"):
+            problems.append(f"an lsof line about port {RELAY_PORT} cannot be read: {line.strip()!r}")
+            continue
+        local = " ".join(fields[8:]).split("->")[0].split(" ")[0]
+        host, _, port = local.rpartition(":")
+        if port != str(RELAY_PORT):
+            continue
+        refused = netrelay.listen_refusal(host) if fields[7] == "TCP" else f"UDP on port {RELAY_PORT} is no relay's, which listens on TCP at 127.0.0.1 alone"
+        if refused:
+            problems.append(f"{fields[0]} (pid {fields[1]}) holds port {RELAY_PORT} on {fields[7]} {host}: {refused}")
     return problems
 
 

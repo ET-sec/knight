@@ -64,6 +64,20 @@ class RelayError(Exception):
     """The relay was refused: an address or port it may not dial, or a port it cannot hold alone."""
 
 
+def listen_refusal(host: object) -> str | None:
+    """None when `host` is 127.0.0.1 itself; the words that refuse it otherwise.
+
+    The relay's own sandbox profile allows a bind on RELAY_PORT at every address the Mac owns, 0.0.0.0 among them,
+    since `localhost` in a sandbox rule matches them all (the Mac's check 5). So this check, in the
+    relay's own code, is what holds its listener to loopback: open() asks it of LISTEN before the bind and of the
+    address the kernel reports after it, and doctor's reader (confine.relay_listener_problems) asks the same of every
+    socket on the port. No other loopback address, no name and no wildcard passes.
+    """
+    if host == "127.0.0.1":
+        return None
+    return f"the relay listens on 127.0.0.1 alone, and {host!r} is not it: its profile would let it listen on every address the Mac owns"
+
+
 def approved(address: object, port: object) -> tuple[str, int]:
     """The address in its one spelling and the port, when the relay may dial them; a RelayError naming why otherwise.
 
@@ -325,15 +339,31 @@ class Relay:
             return dict(self._counts)
 
     def open(self) -> None:
-        """Listen on LISTEN at the port, alone: a port another socket holds is a RelayError, never another port."""
+        """Listen on LISTEN at the port, alone: a port another socket holds is a RelayError, never another port.
+
+        LISTEN must be 127.0.0.1 (listen_refusal), and so must the address the kernel reports once the socket is
+        bound; either refusal comes before the socket listens.
+        """
+        refused = listen_refusal(LISTEN)
+        if refused:
+            raise RelayError(refused)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind((LISTEN, self._listen_port))
-            sock.listen(MAX_OPEN)
-            sock.settimeout(POLL_SECONDS)
         except OSError as exc:
             sock.close()
             raise RelayError(f"{LISTEN}:{self._listen_port} is taken or cannot be held ({exc.strerror or exc}); the relay never moves to another port") from None
+        try:
+            refused = listen_refusal(sock.getsockname()[0])
+            if not refused:
+                sock.listen(MAX_OPEN)
+                sock.settimeout(POLL_SECONDS)
+        except OSError as exc:
+            sock.close()
+            raise RelayError(f"{LISTEN}:{self._listen_port} is taken or cannot be held ({exc.strerror or exc}); the relay never moves to another port") from None
+        if refused:
+            sock.close()
+            raise RelayError(refused)
         self._listener = sock
 
     def serve(self) -> None:

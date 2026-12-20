@@ -134,6 +134,46 @@ def test_the_relay_listens_on_one_fixed_loopback_port_beside_limas_ssh_forwarder
     assert netrelay.LISTEN == "127.0.0.1"
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "", "127.0.0.2", "::1", "localhost", "192.0.2.1"])
+def test_the_listen_address_is_127_0_0_1_and_nothing_else(host: str) -> None:
+    # The relay's profile allows a bind on 0.0.0.0:60023 too, since `localhost`
+    # in a sandbox rule matches every address the Mac owns. So the relay's own code alone holds it to loopback.
+    assert netrelay.listen_refusal("127.0.0.1") is None
+    words = netrelay.listen_refusal(host)
+    assert words is not None and "127.0.0.1 alone" in words and repr(host) in words
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "", "127.0.0.2"])
+def test_a_relay_told_to_listen_anywhere_but_127_0_0_1_refuses_before_it_binds(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    monkeypatch.setattr(netrelay, "LISTEN", host)
+    box = netrelay.Relay(GLOBAL, 443, listen_port=0)
+    with pytest.raises(netrelay.RelayError, match="127.0.0.1 alone"):
+        box.open()
+    with pytest.raises(netrelay.RelayError, match="not listening"):
+        _ = box.port
+
+
+def test_a_relay_whose_bound_socket_reports_another_address_closes_it_and_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The address the kernel reports for the bound socket is read back too, so a bind that landed anywhere but
+    # 127.0.0.1 is closed before it listens.
+    closed: list[bool] = []
+    real_close = socket.socket.close
+
+    def close(self: socket.socket) -> None:
+        closed.append(True)
+        real_close(self)
+
+    box = netrelay.Relay(GLOBAL, 443, listen_port=0)
+    with monkeypatch.context() as patched:
+        patched.setattr(socket.socket, "getsockname", lambda self: ("0.0.0.0", 60023))
+        patched.setattr(socket.socket, "close", close)
+        with pytest.raises(netrelay.RelayError, match="127.0.0.1 alone"):
+            box.open()
+    assert closed
+    with pytest.raises(netrelay.RelayError, match="not listening"):
+        _ = box.port
+
+
 @pytest.mark.parametrize(("address", "words"), [
     ("example.com", "one address literal"),
     ("203.0.113.0/24", "prefix"),

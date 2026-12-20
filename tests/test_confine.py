@@ -311,6 +311,61 @@ def test_lsof_exit_1_with_a_partial_match_still_counts(monkeypatch, tmp_path):
     assert any("pid 4242" in p and "holds port 60022" in p for p in problems), problems
 
 
+def _relay_lsof(monkeypatch, out, status=0):
+    seen = []
+
+    def run(argv, timeout=20):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, status, out, "")
+    monkeypatch.setattr(confine, "_run", run)
+    return seen
+
+
+def test_the_relay_port_held_on_127_0_0_1_alone_is_no_problem(monkeypatch):
+    # The relay's profile would let it bind its port on every address the Mac owns, so doctor reads
+    # the listening socket's own address. The relay's listener on 127.0.0.1, and a client connected to it, pass.
+    from knight import netrelay
+
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "Python 4242 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n")
+    seen = _relay_lsof(monkeypatch, out)
+    assert confine.relay_listener_problems() == []
+    assert seen == [[confine.LSOF, "-nP", f"-iTCP:{netrelay.RELAY_PORT}", "-sTCP:LISTEN", f"-iUDP:{netrelay.RELAY_PORT}"]]
+    assert confine.RELAY_PORT == netrelay.RELAY_PORT == 60023
+
+
+@pytest.mark.parametrize("name", ["*:60023 (LISTEN)", "0.0.0.0:60023 (LISTEN)", "192.168.1.20:60023 (LISTEN)",
+                                  "127.0.0.2:60023 (LISTEN)", "[::1]:60023 (LISTEN)", "[::]:60023 (LISTEN)"])
+def test_a_listener_on_the_relay_port_anywhere_but_127_0_0_1_is_a_problem(monkeypatch, name):
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           f"Python 4242 et 3u IPv4 0x1 0t0 TCP {name}\n")
+    _relay_lsof(monkeypatch, out)
+    problems = confine.relay_listener_problems()
+    assert len(problems) == 1 and "pid 4242" in problems[0] and "127.0.0.1 alone" in problems[0], problems
+
+
+def test_a_udp_socket_on_the_relay_port_is_a_problem_on_any_address(monkeypatch):
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "nc 77 et 3u IPv4 0x1 0t0 UDP 127.0.0.1:60023\n")
+    _relay_lsof(monkeypatch, out)
+    problems = confine.relay_listener_problems()
+    assert len(problems) == 1 and "pid 77" in problems[0] and "UDP" in problems[0], problems
+
+
+def test_an_lsof_line_on_the_relay_port_that_cannot_be_read_is_a_problem(monkeypatch):
+    out = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nsomething odd\n"
+    _relay_lsof(monkeypatch, out)
+    assert confine.relay_listener_problems() == ["an lsof line about port 60023 cannot be read: 'something odd'"]
+
+
+def test_the_relay_listener_check_fails_when_lsof_cannot_look(monkeypatch):
+    _relay_lsof(monkeypatch, "", status=2)
+    with pytest.raises(confine.ConfineError):
+        confine.relay_listener_problems()
+    _relay_lsof(monkeypatch, "", status=1)
+    assert confine.relay_listener_problems() == []
+
+
 def test_lsof_with_another_status_fails(monkeypatch):
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 2, "", "lsof: bad"))
     with pytest.raises(confine.ConfineError):
