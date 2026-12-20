@@ -285,23 +285,92 @@ def test_the_default_gateway_is_read_from_the_kernels_routing_messages_on_macos(
         _route_message(up_cloning, {0: _inet("0.0.0.0"), 1: _LINK, 2: b"", 5: _inet("100.64.0.9")}),
         # A route to one network through a router is not a default route.
         _route_message(up_gateway_static, {0: _inet("10.0.0.0"), 1: _inet("10.0.0.9"), 2: _inet("255.0.0.0")}),
-        # A message of another version is not read.
-        _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("198.51.100.1"), 2: b""}, version=4),
         # A second interface's default route names its gateway too.
         _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("192.168.1.1"), 2: b""}),
     ])
     both = frozenset({ipaddress.IPv4Address("172.20.20.1"), ipaddress.IPv4Address("192.168.1.1")})
     assert netrelay.route_dump_gateways(dump) == both
     assert netrelay.route_dump_gateways(b"") == frozenset()
-    # A cut message at the end, a message that claims no length and bytes that are no route table give what was read
-    # before them and never an error: a table that cannot be read gives no gateway.
-    cut = _route_message(up_gateway_static, {0: _inet("0.0.0.0"), 1: _inet("203.0.113.1"), 2: b""})[:-6]
-    assert netrelay.route_dump_gateways(dump + cut) == both
-    assert netrelay.route_dump_gateways(dump + bytes(92) + cut) == both
-    assert netrelay.route_dump_gateways(bytes(range(256)) * 3) == frozenset()
-    # A message whose address mask names more socket addresses than its length holds is read as far as it goes.
-    short = struct.pack("=HBBH2xii", 96, 5, 4, 0, up_gateway_static, 0x7) + bytes(76) + bytes([16, socket.AF_INET, 0, 0])
-    assert netrelay.route_dump_gateways(short) == frozenset()
+
+
+def _darwin_dump() -> bytes:
+    return _route_message(0x803, {0: _inet("0.0.0.0"), 1: _inet("172.20.20.1"), 2: b"", 5: _inet("172.20.20.20")})
+
+
+@pytest.mark.parametrize(("tail", "words"), [
+    # A message cut short at the end of the dump: the gateway it would have named is unknown.
+    (_route_message(0x803, {0: _inet("0.0.0.0"), 1: _inet("203.0.113.1"), 2: b""})[:-6], "ends early"),
+    # Bytes after the last message too few for a header.
+    (bytes(40), "ends early"),
+    # A message that claims no length, or less than its own header.
+    (bytes(92), "claims"),
+    # A message of another version, which this reader cannot lay out.
+    (_route_message(0x803, {0: _inet("0.0.0.0"), 1: _inet("198.51.100.1"), 2: b""}, version=4), "version"),
+    # A message whose address mask names more socket addresses than its length holds.
+    (struct.pack("=HBBH2xii", 96, 5, 4, 0, 0x803, 0x7) + bytes(76) + bytes([16, socket.AF_INET, 0, 0]), "ends early"),
+    # An IPv4 socket address too short to hold its address.
+    (struct.pack("=HBBH2xii", 100, 5, 4, 0, 0x803, 0x3) + bytes(76) + bytes([4, socket.AF_INET, 0, 0]) + _inet("0.0.0.0")[:4], "too short"),
+], ids=["cut_message", "short_tail", "no_length", "other_version", "mask_overrun", "short_ipv4"])
+def test_a_route_dump_that_ends_early_or_is_malformed_gives_no_verdict(tail: bytes, words: str) -> None:
+    # A gateway the relay cannot know is one it cannot refuse, so a dump it cannot read whole gives
+    # no answer at all, never the gateways read before the fault.
+    with pytest.raises(netrelay.RouteTableError, match=words):
+        netrelay.route_dump_gateways(_darwin_dump() + tail)
+    assert issubclass(netrelay.RouteTableError, netrelay.RelayError)
+
+
+def test_bytes_that_are_no_route_table_give_no_verdict() -> None:
+    with pytest.raises(netrelay.RouteTableError):
+        netrelay.route_dump_gateways(bytes(range(256)) * 3)
+
+
+def test_on_darwin_an_unreadable_route_table_refuses_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unread() -> bytes:
+        raise OSError(1, "sysctl NET_RT_DUMP: the route table's size")
+
+    monkeypatch.setattr(netrelay, "route_dump", unread)
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.default_gateways("darwin")
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset())
+    read = netrelay.default_gateways
+    monkeypatch.setattr(netrelay, "default_gateways", lambda: read("darwin"))
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.approved(GLOBAL, 443)
+
+
+def test_on_darwin_a_truncated_route_dump_refuses_every_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(netrelay, "route_dump", lambda: _darwin_dump() + _darwin_dump()[:-6])
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.default_gateways("darwin")
+    monkeypatch.setattr(netrelay, "route_dump", _darwin_dump)
+    assert netrelay.default_gateways("darwin") == frozenset({ipaddress.IPv4Address("172.20.20.1")})
+
+
+def test_on_linux_an_unreadable_route_table_refuses_every_call(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(netrelay, "ROUTE_TABLE", str(tmp_path / "gone"))
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.default_gateways("linux")
+
+
+@pytest.mark.parametrize("table", [
+    "",
+    "eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+    "Iface\tDestination\tGateway \tFlags\nfoo\n",
+    "Iface\tDestination\tGateway \tFlags\neth0\t00000000\tnothex\t0003\n",
+], ids=["empty", "no_header", "short_row", "not_hex"])
+def test_on_linux_a_route_table_that_is_malformed_gives_no_verdict(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, table: str) -> None:
+    with pytest.raises(netrelay.RouteTableError):
+        netrelay.proc_route_gateways(table)
+    route = tmp_path / "route"
+    route.write_text(table, encoding="ascii")
+    monkeypatch.setattr(netrelay, "ROUTE_TABLE", str(route))
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.default_gateways("linux")
+
+
+def test_a_host_with_no_route_table_reader_refuses_every_call() -> None:
+    with pytest.raises(netrelay.RelayError, match="cannot read this machine's default gateways"):
+        netrelay.default_gateways("freebsd")
 
 
 def _told_gateways() -> frozenset[ipaddress.IPv4Address]:

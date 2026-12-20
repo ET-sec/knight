@@ -87,7 +87,8 @@ def approved(address: object, port: object) -> tuple[str, int]:
     the never-connect list. Last, read here in the relay itself (read 9f7f7c3b, medium 1), it must not be one of this
     machine's own addresses (own_addresses) or a default gateway where one can be read (default_gateways): the relay
     dials from the Mac, outside the virtual machine, so either would carry guest traffic to the Mac's own services or
-    its router. An own address that cannot be read refuses. The run loop asks the daemon's own networks and the prefixes
+    its router. An own address that cannot be read refuses, and so does a route table that cannot be read whole (a
+    gateway the relay cannot know is one it cannot refuse). The run loop asks the daemon's own networks and the prefixes
     this machine is on before it starts the relay. The port is one whole number from 1 to 65535, never text, a bool or
     a float.
     """
@@ -163,23 +164,33 @@ def own_addresses() -> frozenset[ipaddress.IPv4Address]:
 
 
 ROUTE_TABLE = "/proc/net/route"
+ROUTE_COLUMNS = ("Iface", "Destination", "Gateway", "Flags")
 RTF_GATEWAY = 0x2
+
+
+class RouteTableError(RelayError):
+    """A route table that cannot be read whole: it gives no verdict, so the relay refuses."""
 
 
 def proc_route_gateways(text: str) -> frozenset[ipaddress.IPv4Address]:
     """The gateways of the default routes in Linux's /proc/net/route text: destination 0.0.0.0 with the gateway flag.
 
-    Each field is hexadecimal, an address in the kernel's byte order (little endian on every host Knight runs on).
+    Each field is hexadecimal, an address in the kernel's byte order (little endian on every host Knight runs on). A
+    table whose header is not the kernel's, or with a row of fewer than four fields or one that is not hexadecimal, is
+    a RouteTableError: no verdict, never the gateways of the rows read before it.
     """
+    lines = text.splitlines()
+    if not lines or tuple(lines[0].split()[:4]) != ROUTE_COLUMNS:
+        raise RouteTableError(f"{ROUTE_TABLE} does not begin with the kernel's header ({' '.join(ROUTE_COLUMNS)})")
     found: set[ipaddress.IPv4Address] = set()
-    for line in text.splitlines()[1:]:
+    for line in lines[1:]:
         fields = line.split()
         if len(fields) < 4:
-            continue
+            raise RouteTableError(f"a row of {ROUTE_TABLE} has fewer than four fields: {line!r}")
         try:
             destination, gateway, flags = int(fields[1], 16), int(fields[2], 16), int(fields[3], 16)
         except ValueError:
-            continue
+            raise RouteTableError(f"a row of {ROUTE_TABLE} is not hexadecimal: {line!r}") from None
         if destination == 0 and flags & RTF_GATEWAY and gateway:
             found.add(ipaddress.IPv4Address(gateway.to_bytes(4, "little")))
     return frozenset(found)
@@ -203,7 +214,7 @@ def _route_pair(body: bytes, mask: int) -> tuple[ipaddress.IPv4Address | None, i
 
     A socket address begins with its length and its family, one byte each; an IPv4 one carries its address after two
     port bytes. A length of zero (a default route's netmask) takes four bytes. An address the message's own length
-    cuts short ends the read.
+    cuts short, and an IPv4 one too short to hold its address, is a RouteTableError.
     """
     found: dict[int, ipaddress.IPv4Address] = {}
     at = 0
@@ -211,11 +222,13 @@ def _route_pair(body: bytes, mask: int) -> tuple[ipaddress.IPv4Address | None, i
         if not mask & bit:
             continue
         if at + 2 > len(body):
-            break
+            raise RouteTableError("a routing message ends early: its address mask names more socket addresses than it holds")
         size, family = body[at], body[at + 1]
         if at + size > len(body):
-            break
-        if family == socket.AF_INET and size >= 8:
+            raise RouteTableError("a routing message ends early: a socket address runs past the message's own length")
+        if family == socket.AF_INET and size:
+            if size < 8:
+                raise RouteTableError(f"a routing message's IPv4 socket address is too short to hold its address ({size} bytes)")
             found[bit] = ipaddress.IPv4Address(body[at + 4:at + 8])
         at += (size + 3) & ~3 if size else 4
     return found.get(ROUTE_DESTINATION), found.get(ROUTE_GATEWAY)
@@ -225,17 +238,24 @@ def route_dump_gateways(dump: bytes) -> frozenset[ipaddress.IPv4Address]:
     """The gateways of the default routes in macOS's routing messages: destination 0.0.0.0 with the gateway flag.
 
     The same rule as proc_route_gateways holds on Linux. A default route through an interface (a tunnel) names a link
-    level gateway and no gateway flag, so it names none here. A message of another version is not read. A message
-    that claims no length, or more than is left, ends the read with what was found before it: bytes that are no
-    route table give no gateway and never an error.
+    level gateway and no gateway flag, so it names none here. The dump is read whole or gives no verdict:
+    a message of another version, a message that claims less than its own header, a message or a tail of bytes
+    the dump ends inside, and a malformed socket address are each a RouteTableError, never the gateways read before
+    them. An empty dump is a table with no routes.
     """
     found: set[ipaddress.IPv4Address] = set()
     offset = 0
-    while offset + ROUTE_HEADER <= len(dump):
+    while offset < len(dump):
+        if offset + ROUTE_HEADER > len(dump):
+            raise RouteTableError(f"the route dump ends early: {len(dump) - offset} bytes are left, fewer than a message's header")
         length, version, _kind, _index, flags, mask = ROUTE_FIELDS.unpack_from(dump, offset)
-        if length < ROUTE_HEADER or offset + length > len(dump):
-            break
-        if version == ROUTE_VERSION and flags & RTF_GATEWAY:
+        if length < ROUTE_HEADER:
+            raise RouteTableError(f"a routing message claims {length} bytes, fewer than its own header")
+        if offset + length > len(dump):
+            raise RouteTableError(f"the route dump ends early: a message claims {length} bytes and {len(dump) - offset} are left")
+        if version != ROUTE_VERSION:
+            raise RouteTableError(f"a routing message is of version {version}, and this reader lays out version {ROUTE_VERSION} alone")
+        if flags & RTF_GATEWAY:
             destination, gateway = _route_pair(dump[offset + ROUTE_HEADER:offset + length], mask)
             if destination == ANY and gateway is not None and gateway != ANY:
                 found.add(gateway)
@@ -269,27 +289,26 @@ def route_dump() -> bytes:
     raise OSError(errno.ENOMEM, "sysctl NET_RT_DUMP: the route table kept growing")
 
 
-def default_gateways() -> frozenset[ipaddress.IPv4Address]:
-    """This machine's IPv4 default gateways where they can be read in this process with no command; empty otherwise.
+def default_gateways(platform: str | None = None) -> frozenset[ipaddress.IPv4Address]:
+    """This machine's IPv4 default gateways, read in this process with no command; a RelayError when they cannot be.
 
     On Linux from /proc/net/route. On macOS, where the relay runs, from the kernel's routing messages (route_dump,
     sysctl NET_RT_DUMP), so the relay refuses the Mac's router itself, beside the
     run loop, which refuses every address on a prefix this machine is on unless the scope names it
-    (authorize.own_networks). A table that cannot be read gives no gateway, never a refusal of every call: the own
-    addresses above are the check that must read.
+    (authorize.own_networks). A table that cannot be read, or cannot be read whole, gives no verdict, and approved()
+    then refuses every call until it can. So does a system with no reader here. `platform` is
+    sys.platform unless a test names another.
     """
-    if sys.platform == "darwin":
-        try:
-            return route_dump_gateways(route_dump())
-        except OSError:
-            return frozenset()
-    if sys.platform != "linux":
-        return frozenset()
+    platform = platform or sys.platform
     try:
-        with open(ROUTE_TABLE, encoding="ascii", errors="replace") as table:
-            return proc_route_gateways(table.read())
-    except OSError:
-        return frozenset()
+        if platform == "darwin":
+            return route_dump_gateways(route_dump())
+        if platform == "linux":
+            with open(ROUTE_TABLE, encoding="ascii") as table:
+                return proc_route_gateways(table.read())
+    except (OSError, UnicodeDecodeError, RouteTableError) as exc:
+        raise RelayError(f"cannot read this machine's default gateways, so the relay cannot refuse its router: {exc}") from None
+    raise RelayError(f"cannot read this machine's default gateways on {platform}: the relay reads them on macOS and Linux alone")
 
 
 def dial(address: str, port: int) -> socket.socket:
