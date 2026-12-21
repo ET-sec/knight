@@ -8762,7 +8762,7 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "sealed as evidence and never parsed", "Walls 2 and 3 wait for the relay's image and its frames",
                    "the list is built before the gate", "`run.RELAY_NAME_REFUSED`",
                    "a knight-net daemon that does not say it runs rootful with no user namespace remap",
-                   "its default once W1b lands, the launch naming no mode",
+                   "its default since W1b, the launch naming no mode",
                    # No call holds a page list until a host has
                    # the relay's image, and the reader's refusal comes before the page list's, as for a static map.
                    "Once a host has the relay's image, which only `knight tools install` builds, the list is built before the gate",

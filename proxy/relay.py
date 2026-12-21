@@ -29,24 +29,37 @@ websocket on another method) is refused with upgrade_refused, a `CONNECT` inside
 first byte that cannot start an HTTP method (an upper case ASCII letter) with not_http outside a tunnel and
 tunnel_refused inside one. Nothing is dialled upstream before one whole request head has passed every check.
 
-With --read-only (the browser map's second wall), the relay refuses with 403 and read_only_refused,
-before it dials, every request but a plain GET: one whose method is not GET (shape method), that carries a body, by
+Read-only is its default (the browser map's second wall): unless its
+command line names the other mode, --pass-credentials, the relay refuses with 403 and read_only_refused, before it
+dials, every request but a plain GET: one whose method is not GET (shape method), that carries a body, by
 a Transfer-Encoding or a Content-Length above zero (body), a Cookie header (cookie), an Authorization header
 (authorization), an upgrade of any kind, websocket included (upgrade), or the bytes of a --marker anywhere in its
 request target or its header lines (marker). A --marker is the text of a fixed fake value the browser holds, or of
-one of its parts, 8 to 512 characters of letters, digits and . _ ~ -, and is taken only with --read-only. The match is
+one of its parts, 8 to 512 characters of letters, digits and . _ ~ -, at most MAX_MARKERS of them, and is refused
+with --pass-credentials. The match is
 on the literal bytes, so a page that encodes or splits the value gets it past this check, though what leaves is then
 not the value. In this mode a marker in a request's method, target or Content-Type is written as [marker] where its
-entry is first filled, whichever check refuses it, so the capture holds no marker's bytes. Without --read-only the
-relay passes what it passed before.
+entry is first filled, whichever check refuses it, so the capture holds no marker's bytes. With --pass-credentials
+the relay passes what part B1 built it to pass.
 
-The capture is an HTTP Archive (HAR) 1.2 file written at the stop to --capture, mode 0600, never through a symbolic
-link. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
+The capture is an HTTP Archive (HAR) 1.2 document. It keeps no text of any body or frame: each request and reply body is kept as the SHA-256 digest and the
 length of the bytes of the body the proxy passed on, and each head as the digest of its header lines as written,
 with HAR's `headers` list left empty. A websocket's two streams are kept the same way, by digest and length. A request
 whose head went upstream before the browser closed its connection keeps its entry, with browser_gone. The
-`_proxy` block holds the counts, every refusal and whether the call failed. Standard output carries nothing.
-SIGTERM or SIGINT stops it; it exits 0, or 1 when the call failed.
+`_proxy` block holds the counts, every refusal and whether the call failed.
+
+Standard output carries frames alone, the egress proxy's (egress/serve.py): a four byte big-endian length, a kind byte
+and the body, read by src/knight/relaycall.py, which holds each to its own table. Once it listens, an E frame with the
+ready event, which names its mode and how many markers it took; then an E frame for each request it refused, naming
+the refusal's word and its shape; and, once its standard input closes (or on SIGTERM or SIGINT), its capture in C
+frames of at most CHUNK bytes and an E frame with its done event, which names the capture's size and its COUNTS. Every
+event is compact JSON in ASCII of at most EVENT_MAX bytes. A relay that cannot go on ends instead with an error event,
+one of ERRORS, after which it writes nothing: call_failed when it could not start, or after its capture when a
+request was framed two ways (the call failed); request_cap once MAX_REQUESTS requests were taken, forwarded or
+refused, so the events the harness reads are bounded, after which every request is refused unrecorded; thread_refused
+when a connection's thread could not start or MAX_THREADS were running, since the container's process limit is
+sized for them; capture_cap when the capture would pass CAPTURE_MAX, in place of the capture. Nothing is written to
+standard error on purpose, and the harness reads it and keeps none. It exits 0, or 1 when it ended with an error.
 """
 
 from __future__ import annotations
@@ -65,7 +78,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 
 import h11
 
@@ -86,6 +99,18 @@ HEAD_END = re.compile(rb"\n\r?\n")
 DROPPED = frozenset({b"proxy-connection", b"proxy-authorization"})
 MARKER_RE = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MARKER_SHOWN = "[marker]"
+# The mode the relay runs in: read-only unless the command line names the other; relaycall.MODE is the first.
+MODES = ("read_only", "pass_credentials")
+# The words a relay may end with in place of done: relaycall.ERRORS, held equal by tests/test_proxy.py.
+ERRORS = ("call_failed", "request_cap", "capture_cap", "thread_refused")
+MAX_MARKERS = 4  # browser/apimap.py's fixed markers: relaycall.MAX_MARKERS
+MAX_REQUESTS = 4096  # requests taken, forwarded or refused, refused connections counted too: relaycall.MAX_REQUESTS
+CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture handed on: relaycall.CAPTURE_MAX
+CHUNK = 64 * 1024  # the most bytes of capture in one C frame: relaycall.CHUNK
+EVENT_MAX = 256  # the most bytes of one event: relaycall.EVENT_MAX
+# The most connection threads at once: one for each of the browser's connections, under the container's process limit
+# (relaycall.PIDS) with room for the relay's own threads.
+MAX_THREADS = 48
 COUNTS = ("upstream_connections", "bytes_to_target", "bytes_from_target", "requests_forwarded", "requests_refused",
           "tunnels", "tunnels_refused", "socket_channels")
 
@@ -464,7 +489,7 @@ class Session:
     # One request and its reply.
 
     def begin(self, request: h11.Request) -> Exchange:
-        """The entry of one request, filled as it arrives. In --read-only mode a marker in the method, the target or
+        """The entry of one request, filled as it arrives. In read-only mode a marker in the method, the target or
         the type is written as [marker] here, where the entry is first filled, so a request refused before the mode's
         own check (another authority, a Host that does not match, HTTP 1.0, a `CONNECT` elsewhere) keeps no marker's
         bytes in the capture either."""
@@ -499,6 +524,8 @@ class Session:
         exchange = self.exchange
         assert exchange is not None
         exchange.url = (self.relay.origin.url + path.decode("latin-1"))[:URL_MAX]
+        if not self.relay.take():
+            raise Refused("request_refused", "knight", "request_cap", "browser", 502)
         up = self.dial()
         headers = [(name, value) for name, value in request.headers.raw_items() if name.lower() not in DROPPED]
         self.send_up(up, h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1"))
@@ -661,7 +688,7 @@ class Session:
         raise Refused("upgrade_refused", "knight", "upgrade", "browser", 403)
 
     def read_only(self, request: h11.Request) -> None:
-        """--read-only's check, before anything is dialled: a request that is not a plain GET is refused with 403 and
+        """Read-only mode's check, before anything is dialled: a request that is not a plain GET is refused with 403 and
         read_only_refused, its shape naming the first rule it broke. It only judges: begin has already written any
         marker in the entry's method, target and type as [marker]."""
         relay = self.relay
@@ -757,18 +784,22 @@ class Session:
 class Relay:
     """The listener, its sessions and the capture they share."""
 
-    def __init__(self, origin: Origin, address: str, capture: str, listen_port: int = DEFAULT_LISTEN_PORT,
-                 read_only: bool = False, markers: Iterable[str] = ()) -> None:
+    def __init__(self, origin: Origin, address: str, listen_port: int = DEFAULT_LISTEN_PORT, read_only: bool = True,
+                 markers: Iterable[str] = (), out: BinaryIO | None = None) -> None:
         self.origin = origin
         self.read_only = read_only
+        self.mode = MODES[0] if read_only else MODES[1]
         texts = tuple(markers)
-        if any(not MARKER_RE.fullmatch(text) for text in texts) or (texts and not read_only):
-            raise ValueError("a marker is 8 to 512 of letters, digits and . _ ~ -, and is taken only with read_only")
+        if any(not MARKER_RE.fullmatch(text) for text in texts) or (texts and not read_only) or len(texts) > MAX_MARKERS:
+            raise ValueError(f"a marker is 8 to 512 of letters, digits and . _ ~ -, at most {MAX_MARKERS}, and is taken "
+                             "only in read-only mode")
         self.markers = tuple(text.encode("ascii") for text in texts)
         ip = ipaddress.ip_address(address)
         self.address = str(ip)
         self.family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
-        self.capture = capture
+        self.out = out
+        self.said = threading.Lock()
+        self.ended = False
         self.listen_port = listen_port
         names = {origin.authority}
         if origin.scheme == "http" and origin.port == 80:
@@ -779,6 +810,7 @@ class Relay:
         self.refusals: list[dict[str, Any]] = []
         self.counts = dict.fromkeys(COUNTS, 0)
         self.failed: str | None = None
+        self.taken = 0
         self.stopping = threading.Event()
         self.sockets: set[socket.socket] = set()
         self.threads: list[threading.Thread] = []
@@ -815,8 +847,21 @@ class Relay:
             thread = threading.Thread(target=Session(self, sock).run, name="proxy-session", daemon=True)
             with self.lock:
                 self.threads = [t for t in self.threads if t.is_alive()]
-                self.threads.append(thread)
-            thread.start()
+                full = len(self.threads) >= MAX_THREADS
+                if not full:
+                    self.threads.append(thread)
+            try:
+                if full:
+                    raise RuntimeError("MAX_THREADS connection threads are running")
+                thread.start()
+            except RuntimeError:
+                # A connection with no thread is not served: the call fails, as the container's process limit says.
+                with self.lock:
+                    if thread in self.threads:
+                        self.threads.remove(thread)
+                    if self.failed is None:
+                        self.failed = "thread_refused"
+                self.release(sock)
 
     def hold(self, sock: socket.socket) -> bool:
         with self.lock:
@@ -854,18 +899,34 @@ class Relay:
         with self.lock:
             self.counts[name] += n
 
-    def record(self, exchange: Exchange) -> int:
+    def take(self) -> bool:
+        """Count one request taken, forwarded or refused: False past MAX_REQUESTS, when the relay fails with
+        request_cap, and the request is refused unrecorded, so the capture and the events stay bounded."""
+        with self.lock:
+            if self.taken >= MAX_REQUESTS:
+                if self.failed is None:
+                    self.failed = "request_cap"
+                return False
+            self.taken += 1
+            return True
+
+    def record(self, exchange: Exchange) -> int | None:
         entry = exchange.har()
         with self.lock:
+            if self.failed == "request_cap":
+                return None
             self.entries.append(entry)
             return len(self.entries) - 1
 
     def refusal(self, refused: Refused, tunnel: bool, exchange: Exchange | None) -> None:
+        if refused.direction == "browser":
+            self.count("requests_refused", 1)
+        if refused.direction == "browser" and not self.take():
+            return
         index = self.record(exchange) if exchange is not None else None
         raw = refused.raw_header if refused.direction == "target" else None
+        self.event({"refused": refused.refusal, "shape": refused.shape})
         with self.lock:
-            if refused.direction == "browser":
-                self.counts["requests_refused"] += 1
             if refused.refusal == "browser_framing_ambiguous" and self.failed is None:
                 self.failed = refused.refusal
             self.refusals.append({
@@ -894,7 +955,7 @@ class Relay:
                 pass
         for thread in threads:
             thread.join()
-        self.write()
+        self.hand_on()
 
     def har(self) -> dict[str, Any]:
         with self.lock:
@@ -905,16 +966,49 @@ class Relay:
                            "markers": len(self.markers), "counts": dict(self.counts),
                            "refusals": list(self.refusals)}}}
 
-    def write(self) -> None:
+    # Standard output: the frames relaycall reads.
+
+    def frame(self, kind: bytes, body: bytes) -> None:
+        """One frame, whole, under the output's lock; nothing once the relay ended."""
+        with self.said:
+            if self.out is None or self.ended:
+                return
+            self.out.write((1 + len(body)).to_bytes(4, "big") + kind + body)
+            self.out.flush()
+
+    def event(self, said: dict[str, Any]) -> None:
+        body = json.dumps(said, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        if len(body) > EVENT_MAX:
+            raise ValueError("an event past EVENT_MAX bytes")
+        self.frame(b"E", body)
+
+    def end(self, word: str) -> None:
+        """The error event, one of ERRORS, after which the relay writes nothing."""
+        self.event({"error": word})
+        with self.said:
+            self.ended = True
+
+    def ready(self) -> None:
+        """The first frame: the relay listens, in its mode, with its markers."""
+        self.event({"ready": True, "mode": self.mode, "markers": len(self.markers)})
+
+    def hand_on(self) -> None:
+        """At the stop: the capture in C frames and the done event, or the error that ended the relay. A capture past
+        CAPTURE_MAX is not handed on at all; a failed call's is, before its error."""
         data = json.dumps(self.har(), indent=1).encode() + b"\n"
-        fd = os.open(self.capture, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-        finally:
-            os.close(fd)
+        if len(data) > CAPTURE_MAX:
+            self.end("capture_cap")
+            return
+        for at in range(0, len(data), CHUNK):
+            self.frame(b"C", data[at:at + CHUNK])
+        with self.lock:
+            failed, counts = self.failed, dict(self.counts)
+        if failed is not None:
+            self.end("call_failed" if failed == "browser_framing_ambiguous" else failed)
+            return
+        self.event({"done": True, "capture_bytes": len(data), **counts})
+        with self.said:
+            self.ended = True
 
 
 def address_arg(value: str) -> str:
@@ -938,12 +1032,6 @@ def name_arg(value: str) -> str:
     return value
 
 
-def capture_arg(value: str) -> str:
-    if not os.path.isabs(value):
-        raise argparse.ArgumentTypeError("an absolute path")
-    return value
-
-
 def marker_arg(value: str) -> str:
     if not MARKER_RE.fullmatch(value):
         raise argparse.ArgumentTypeError("8 to 512 of letters, digits and . _ ~ -")
@@ -951,36 +1039,56 @@ def marker_arg(value: str) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="relay.py", allow_abbrev=False,
+    """The relay's words: each once. No word names read-only, the default; --pass-credentials names the other mode, and
+    a --marker is refused with it. No help is printed: standard output carries frames alone."""
+    parser = argparse.ArgumentParser(prog="relay.py", allow_abbrev=False, add_help=False,
                                      description="Knight's recording proxy for one browse call.")
     parser.add_argument("--address", required=True, type=address_arg)
     parser.add_argument("--port", required=True, type=port_arg(1))
     parser.add_argument("--name", required=True, type=name_arg)
     parser.add_argument("--scheme", required=True, choices=["http"])
-    parser.add_argument("--capture", required=True, type=capture_arg)
     parser.add_argument("--listen-port", type=port_arg(0), default=DEFAULT_LISTEN_PORT)
-    parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--pass-credentials", action="store_true")
     parser.add_argument("--marker", action="append", type=marker_arg)
     args = parser.parse_args(argv)
     # No list as the default: argparse would append to that one list on every parse.
     args.marker = args.marker or []
-    if args.marker and not args.read_only:
-        parser.error("--marker is taken only with --read-only")
+    if args.marker and args.pass_credentials:
+        parser.error("--marker is refused with --pass-credentials")
+    if len(args.marker) > MAX_MARKERS:
+        parser.error(f"at most {MAX_MARKERS} markers")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run until standard input closes, or SIGTERM or SIGINT; the frames go to standard output (see the docstring)."""
     args = parse_args(argv)
-    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.capture, args.listen_port,
-                  read_only=args.read_only, markers=args.marker)
+    out = sys.stdout.buffer
+    relay = Relay(Origin(args.scheme, args.name, args.port), args.address, args.listen_port,
+                  read_only=not args.pass_credentials, markers=args.marker, out=out)
     done = threading.Event()
 
     def stop(signum: int, frame: object) -> None:
         done.set()
 
+    def watch() -> None:
+        # The harness stops the relay by closing its standard input, as egress/serve.py is stopped.
+        try:
+            while os.read(0, 4096):
+                pass
+        except OSError:
+            pass
+        done.set()
+
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    relay.start()
+    try:
+        relay.start()
+    except OSError:
+        relay.end("call_failed")
+        return 1
+    relay.ready()
+    threading.Thread(target=watch, name="proxy-stdin", daemon=True).start()
     while not done.wait(0.5):
         pass
     relay.stop()

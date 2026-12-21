@@ -15,11 +15,11 @@ that changes a behaviour fails a test instead of opening a hole.
 from __future__ import annotations
 
 import hashlib
+import io
 import importlib.util
 import json
 import os
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -254,17 +254,23 @@ def status(answer: bytes) -> int:
 
 
 class Proxy:
-    def __init__(self, relay, capture: Path) -> None:
+    """A relay run in a thread, its frames written to `out` (W1b: the capture comes on standard output at the stop)."""
+
+    def __init__(self, relay, out: io.BytesIO) -> None:
         self.relay = relay
-        self.capture = capture
+        self.out = out
         self.port = relay.port
 
     def url(self, upstream: Upstream, path: str = "/", name: str = NAME) -> bytes:
         return f"http://{name}:{upstream.port}{path}".encode()
 
-    def har(self) -> dict:
+    def capture_text(self) -> str:
+        """The capture the relay handed on at its stop, from its C frames."""
         self.relay.stop()
-        return json.loads(self.capture.read_text())
+        return b"".join(body for kind, body in frames(self.out.getvalue()) if kind == b"C").decode()
+
+    def har(self) -> dict:
+        return json.loads(self.capture_text())
 
 
 @pytest.fixture
@@ -280,10 +286,12 @@ def upstream():
 
 
 def start(relay_mod, upstream: Upstream, tmp_path: Path) -> Proxy:
-    capture = tmp_path / "capture.har"
-    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, str(capture), listen_port=0)
+    """A relay in the mode part B1 built it in, --pass-credentials since W1b, which these tests of its framing read."""
+    out = io.BytesIO()
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, listen_port=0, read_only=False,
+                            out=out)
     relay.start()
-    return Proxy(relay, capture)
+    return Proxy(relay, out)
 
 
 @pytest.fixture
@@ -413,11 +421,10 @@ def test_the_origin_inside_a_tunnel_reaches_the_approved_address(proxy, upstream
 
 def test_the_destination_comes_from_the_arguments_alone(relay_mod):
     # The parser takes an address literal and a port; nothing in the program reads a destination from anywhere else.
-    good = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http", "--capture", "/tmp/x.har"]
+    good = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http"]
     args = relay_mod.parse_args(good)
     assert (args.address, args.port, args.name, args.listen_port) == ("192.0.2.10", 8080, NAME, 3128)
-    for flag, value in (("--address", NAME), ("--port", "0"), ("--name", "a b"), ("--scheme", "https"),
-                        ("--capture", "x.har")):
+    for flag, value in (("--address", NAME), ("--port", "0"), ("--name", "a b"), ("--scheme", "https")):
         argv = list(good)
         argv[argv.index(flag) + 1] = value
         with pytest.raises(SystemExit):
@@ -743,7 +750,7 @@ def test_a_websocket_upgrade_on_the_origin_is_honoured_and_relayed_unchanged(rel
 # The hash-only capture: every body by the hash and length of the bytes the proxy wrote, and no text of any body.
 
 
-def test_the_capture_is_a_hash_only_har_written_to_its_path_and_never_to_standard_output(relay_mod, tmp_path, capsys):
+def test_the_capture_is_a_hash_only_har_handed_on_in_its_frames_alone(relay_mod, tmp_path, capsys):
     request_marker = b"REQUESTBODYMARKER-" * 40
     chunk_marker = b"CHUNKBODYMARKER"
     response_marker = b"RESPONSEBODYMARKER" * 10
@@ -762,10 +769,10 @@ def test_the_capture_is_a_hash_only_har_written_to_its_path_and_never_to_standar
     finally:
         proxy.relay.stop()
         upstream.close()
-    text = proxy.capture.read_text()
+    text = proxy.out.getvalue()
     for marker in (b"REQUESTBODYMARKER", chunk_marker, b"RESPONSEBODYMARKER"):
-        assert marker.decode() not in text
-    assert stat.S_IMODE(os.stat(proxy.capture).st_mode) == 0o600
+        assert marker not in text
+    # Nothing goes to the test process's own standard output: the frames go to the stream the relay was handed.
     assert capsys.readouterr().out == ""
     log = har["log"]
     assert log["version"] == "1.2" and log["creator"]["name"] == "knight-proxy"
@@ -796,7 +803,7 @@ def test_there_is_no_argument_for_the_listening_address(relay_mod):
     assert relay_mod.LISTEN_HOST == "127.0.0.1"
     with pytest.raises(SystemExit):
         relay_mod.parse_args(["--address", "192.0.2.10", "--port", "80", "--name", NAME, "--scheme", "http",
-                              "--capture", "/tmp/x.har", "--listen-host", "0.0.0.0"])
+                              "--listen-host", "0.0.0.0"])
 
 
 def socket_inodes(pid: int) -> set[str]:
@@ -820,15 +827,14 @@ def table(pid: int, name: str) -> list[list[str]]:
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the process's sockets from /proc")
 def test_the_program_listens_on_loopback_alone_and_holds_no_abstract_socket(upstream, tmp_path):
-    capture = tmp_path / "capture.har"
     # The child finds h11 where this test process found it.
     h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
     env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
         [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
     proc = subprocess.Popen(
         [sys.executable, str(RELAY), "--address", LOOPBACK, "--port", str(upstream.port), "--name", NAME,
-         "--scheme", "http", "--capture", str(capture), "--listen-port", "0"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=tmp_path)
+         "--scheme", "http", "--pass-credentials", "--listen-port", "0"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=tmp_path)
     try:
         deadline = time.monotonic() + 15
         listening = []
@@ -849,11 +855,11 @@ def test_the_program_listens_on_loopback_alone_and_holds_no_abstract_socket(upst
                       + f"{NAME}:{upstream.port}".encode() + b"\r\n\r\n")
         assert status(answer) == 200
     finally:
-        proc.terminate()
+        # The relay stops once its standard input closes, and hands its capture on in its frames.
         out, err = proc.communicate(timeout=15)
     assert proc.returncode == 0, err
-    assert out == b""
-    har = json.loads(capture.read_text())
+    assert err == b""
+    har = json.loads(b"".join(body for kind, body in frames(out) if kind == b"C"))
     assert har["log"]["entries"][0]["request"]["url"].endswith("/k5")
 
 
@@ -865,11 +871,11 @@ MARKER = "eyJhbGciOiJub25lIn0.knightfake"
 
 
 def read_only(relay_mod, upstream: Upstream, tmp_path: Path, markers: tuple[str, ...] = (MARKER,)) -> Proxy:
-    capture = tmp_path / "capture.har"
-    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, str(capture), listen_port=0,
-                            read_only=True, markers=markers)
+    out = io.BytesIO()
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, listen_port=0,
+                            read_only=True, markers=markers, out=out)
     relay.start()
-    return Proxy(relay, capture)
+    return Proxy(relay, out)
 
 
 def k6_cases(port: int) -> list[tuple[str, str, bytes]]:
@@ -912,7 +918,7 @@ def test_a_read_only_relay_refuses_a_forged_or_writing_request_before_it_dials(r
         "read_only_refused", "knight", shape, "browser"), name
     assert har["log"]["_proxy"]["failed"] is None and har["log"]["_proxy"]["read_only"] is True
     # The refusal is kept by its fixed words: the marker's bytes are nowhere in the capture.
-    assert MARKER not in proxy.capture.read_text()
+    assert MARKER not in proxy.capture_text()
 
 
 def k6_early_cases(port: int) -> list[tuple[str, bytes]]:
@@ -944,7 +950,7 @@ def test_a_request_refused_before_the_read_only_check_leaves_no_marker_in_the_ca
         proxy.har()
     assert 400 <= status(answer) < 500, name
     assert len(upstream.connections) == 0, name
-    assert MARKER not in proxy.capture.read_text(), name
+    assert MARKER not in proxy.capture_text(), name
 
 
 def test_a_read_only_relay_refuses_inside_a_tunnel_too(relay_mod, upstream, tmp_path):
@@ -981,8 +987,9 @@ def test_a_plain_get_passes_a_read_only_relay_and_is_captured_as_before(relay_mo
     assert har["log"]["_proxy"]["counts"]["requests_forwarded"] == 2
 
 
-def test_k6_without_read_only_the_relay_passes_what_part_b1_passed(relay_mod, upstream, tmp_path):
-    # The mode is off unless asked for: a POST with a cookie and a body reaches the target as part B1 built it.
+def test_with_pass_credentials_the_relay_passes_what_part_b1_passed(relay_mod, upstream, tmp_path):
+    # In the other mode, which a command line names with --pass-credentials since W1b, a POST with a cookie and a body
+    # reaches the target as part B1 built it.
     proxy = start(relay_mod, upstream, tmp_path)
     host = f"{NAME}:{upstream.port}"
     data = f"POST http://{host}/api HTTP/1.1\r\nHost: {host}\r\nCookie: a=b\r\nContent-Length: 2\r\n\r\n{{}}".encode()
@@ -995,13 +1002,235 @@ def test_k6_without_read_only_the_relay_passes_what_part_b1_passed(relay_mod, up
     assert har["log"]["_proxy"]["read_only"] is False
 
 
-def test_k6_the_marker_argument_is_taken_only_with_read_only_and_in_its_shape(relay_mod):
-    good = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http", "--capture", "/tmp/x.har"]
-    args = relay_mod.parse_args(good)
-    assert (args.read_only, args.marker) == (False, [])
-    args = relay_mod.parse_args([*good, "--read-only", "--marker", MARKER, "--marker", "knightfake.part2"])
-    assert (args.read_only, args.marker) == (True, [MARKER, "knightfake.part2"])
-    for extra in (["--marker", MARKER], ["--read-only", "--marker", "short"],
-                  ["--read-only", "--marker", "a b c d e f g"], ["--read-only", "--marker", "x" * 513]):
+# W1b of the relay wiring plan: read-only is the relay's default, it says on standard
+# output, in the egress proxy's frames, that it is ready and in which mode, then each refusal, and once its standard
+# input closes its hash-only capture and a done event, or the error that ended it; and its caps are named. Each test
+# below failed before W1b: the relay ran read-only only with --read-only, wrote its capture to a --capture file, said
+# nothing on standard output, and had no cap.
+
+GOOD = ["--address", "192.0.2.10", "--port", "8080", "--name", NAME, "--scheme", "http"]
+
+
+def frames(data: bytes) -> list[tuple[bytes, bytes]]:
+    """The frames a relay wrote, each (kind, body), as relaycall's reader cuts them."""
+    found, at = [], 0
+    while at < len(data):
+        length = int.from_bytes(data[at:at + 4], "big")
+        found.append((data[at + 4:at + 5], data[at + 5:at + 4 + length]))
+        at += 4 + length
+    assert at == len(data)
+    return found
+
+
+def events(data: bytes) -> list[dict]:
+    return [json.loads(body) for kind, body in frames(data) if kind == b"E"]
+
+
+def test_read_only_is_the_default_and_pass_credentials_names_the_other_mode(relay_mod):
+    args = relay_mod.parse_args(GOOD)
+    assert (args.pass_credentials, args.marker) == (False, [])
+    args = relay_mod.parse_args([*GOOD, "--marker", MARKER, "--marker", "knightfake.part2"])
+    assert (args.pass_credentials, args.marker) == (False, [MARKER, "knightfake.part2"])
+    assert relay_mod.parse_args([*GOOD, "--pass-credentials"]).pass_credentials is True
+    for extra in (["--pass-credentials", "--marker", MARKER], ["--read-only"], ["--capture", "/tmp/x.har"],
+                  ["--marker", "short"], ["--marker", "x" * 513], ["--help"],
+                  [w for i in range(relay_mod.MAX_MARKERS + 1) for w in ("--marker", f"knightfake.part{i}")]):
         with pytest.raises(SystemExit):
-            relay_mod.parse_args([*good, *extra])
+            relay_mod.parse_args([*GOOD, *extra])
+    # A relay built with no word for its mode is read-only, as the command line's is.
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, 8080), "192.0.2.10", listen_port=0)
+    assert relay.read_only is True and relay.mode == "read_only"
+    assert relay_mod.Relay(relay_mod.Origin("http", NAME, 8080), "192.0.2.10", read_only=False).mode == "pass_credentials"
+
+
+def test_a_relay_with_no_mode_word_refuses_a_cookie_before_it_dials(relay_mod, upstream):
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, listen_port=0)
+    relay.start()
+    try:
+        host = f"{NAME}:{upstream.port}".encode()
+        answer = talk(relay.port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host + b"\r\nCookie: s=1\r\n\r\n")
+    finally:
+        relay.stop()
+    assert status(answer) == 403 and upstream.connections == []
+
+
+def test_the_relays_limits_and_words_are_the_harness_readers(relay_mod):
+    from knight import relaycall
+
+    assert relay_mod.MODES[0] == relaycall.MODE == "read_only"
+    assert relay_mod.ERRORS == relaycall.ERRORS
+    assert (relay_mod.MAX_MARKERS, relay_mod.MAX_REQUESTS, relay_mod.CAPTURE_MAX, relay_mod.CHUNK, relay_mod.EVENT_MAX) == \
+        (relaycall.MAX_MARKERS, relaycall.MAX_REQUESTS, relaycall.CAPTURE_MAX, relaycall.CHUNK, relaycall.EVENT_MAX)
+    # A thread for each of the browser's connections, and room in the container's process limit for the relay's own.
+    assert relay_mod.MAX_THREADS + 8 <= int(relaycall.PIDS)
+
+
+def child(tmp_path: Path, *words: str) -> subprocess.Popen:
+    h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
+    env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
+        [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
+    return subprocess.Popen([sys.executable, str(RELAY), *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, cwd=tmp_path, bufsize=0)
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind((LOOPBACK, 0))
+        return s.getsockname()[1]
+
+
+def harness(relay_mod, upstream: Upstream, tmp_path: Path, *extra: str):
+    """The relay as a program, read by relaycall's own reader (the frames written a third time, held to one
+    table). Returns the reader's handle and the port the relay listens on."""
+    from knight import daemons, relaycall
+
+    port = free_port()
+    proc = child(tmp_path, "--address", LOOPBACK, "--port", str(upstream.port), "--name", NAME, "--scheme", "http",
+                 "--listen-port", str(port), "--marker", MARKER, *extra)
+    spec = relaycall.Spec(address="192.0.2.10", port=upstream.port, name=NAME, markers=(MARKER,))
+    handle = relaycall.Handle(proc, "knight-test-relay", daemons.Daemon("test", "unix:///knight-test/none.sock"), spec)
+    handle._begin()
+    relaycall._await_ready(handle, "the test relay")
+    return handle, port, proc
+
+
+def test_the_relay_says_ready_each_refusal_then_its_capture_and_done_once_its_input_closes(relay_mod, tmp_path):
+    upstream = Upstream([reply(b"RESPONSEBODYMARKER")])
+    try:
+        handle, port, proc = harness(relay_mod, upstream, tmp_path)
+        host = f"{NAME}:{upstream.port}".encode()
+        assert status(talk(port, b"GET http://" + host + b"/ok HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")) == 200
+        assert status(talk(port, b"GET http://" + host + b"/c HTTP/1.1\r\nHost: " + host + b"\r\nCookie: a=b\r\n\r\n")) == 403
+        assert status(talk(port, b"POST http://" + host + b"/p HTTP/1.1\r\nHost: " + host
+                           + b"\r\nContent-Length: 1\r\n\r\nx")) == 403
+        report = handle.close()
+        assert proc.returncode == 0
+    finally:
+        upstream.close()
+    assert report.complete and not report.garbled and not report.unstopped and report.error is None
+    assert report.refused == {"read_only_refused:cookie": 1, "read_only_refused:method": 1}
+    assert report.counts["requests_forwarded"] == 1 and report.counts["requests_refused"] == 2
+    har = json.loads(report.capture)
+    # Each request keeps its entry, a refused one with its word, and only the plain GET reached the target.
+    assert [(e["request"]["url"].rsplit("/", 1)[1], e.get("_refused")) for e in har["log"]["entries"]] == \
+        [("ok", None), ("c", "read_only_refused"), ("p", "read_only_refused")]
+    assert len(upstream.requests) == 1
+    assert har["log"]["_proxy"]["read_only"] is True and har["log"]["_proxy"]["markers"] == 1
+    assert b"RESPONSEBODYMARKER" not in report.capture and MARKER.encode() not in report.capture
+
+
+def test_a_relay_whose_call_failed_hands_its_capture_on_and_ends_with_call_failed(relay_mod, tmp_path):
+    upstream = Upstream()
+    try:
+        handle, port, proc = harness(relay_mod, upstream, tmp_path)
+        host = f"{NAME}:{upstream.port}".encode()
+        # Two Content-Length values: framing two readers read differently, which fails the call.
+        talk(port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host
+             + b"\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n")
+        report = handle.close()
+        assert proc.returncode == 1
+    finally:
+        upstream.close()
+    assert report.error == "call_failed" and not report.complete and report.capture
+    assert json.loads(report.capture)["log"]["_proxy"]["failed"] == "browser_framing_ambiguous"
+
+
+def test_a_relay_named_another_mode_is_killed_before_any_tool_starts(relay_mod, tmp_path):
+    from knight import relaycall
+
+    upstream = Upstream()
+    try:
+        with pytest.raises(relaycall.RelayError):
+            harness(relay_mod, upstream, tmp_path, "--pass-credentials")
+    finally:
+        upstream.close()
+
+
+def run_frames(relay_mod, upstream: Upstream, **kwargs):
+    out = io.BytesIO()
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, upstream.port), LOOPBACK, listen_port=0, out=out, **kwargs)
+    relay.start()
+    return relay, out
+
+
+def test_the_request_cap_counts_refused_requests_and_ends_the_relay_with_request_cap(relay_mod, upstream, monkeypatch):
+    monkeypatch.setattr(relay_mod, "MAX_REQUESTS", 3)
+    relay, out = run_frames(relay_mod, upstream, markers=(MARKER,))
+    try:
+        relay.ready()
+        for _ in range(5):
+            talk(relay.port, b"GET / HTTP/1.1\r\nHost: " + NAME.encode() + b"\r\n\r\n")  # not in absolute form: refused
+    finally:
+        relay.stop()
+    said = events(out.getvalue())
+    assert said[0] == {"ready": True, "mode": "read_only", "markers": 1}
+    assert len([e for e in said if "refused" in e]) == 3 and said[-1] == {"error": "request_cap"}
+    assert relay.failed == "request_cap"
+
+
+def test_a_thread_the_relay_cannot_start_ends_it_with_thread_refused(relay_mod, upstream, monkeypatch):
+    relay, out = run_frames(relay_mod, upstream)
+    real = threading.Thread.start
+
+    def refuse(self):
+        if self.name == "proxy-session":
+            raise RuntimeError("can't start new thread")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    try:
+        relay.ready()
+        with socket.create_connection((LOOPBACK, relay.port), timeout=WAIT) as s:
+            s.settimeout(WAIT)
+            assert s.recv(1) == b""
+    finally:
+        relay.stop()
+    assert events(out.getvalue())[-1] == {"error": "thread_refused"}
+
+
+def test_a_capture_past_its_cap_is_not_handed_on_and_ends_the_relay_with_capture_cap(relay_mod, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CAPTURE_MAX", 64)
+    upstream = Upstream([reply(b"x")])
+    try:
+        relay, out = run_frames(relay_mod, upstream, read_only=False)
+        relay.ready()
+        host = f"{NAME}:{upstream.port}".encode()
+        assert status(talk(relay.port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")) == 200
+        relay.stop()
+    finally:
+        upstream.close()
+    found = frames(out.getvalue())
+    assert [kind for kind, _ in found] == [b"E", b"E"] and json.loads(found[-1][1]) == {"error": "capture_cap"}
+
+
+def test_the_capture_comes_in_chunks_after_every_refusal_and_its_done_event_names_its_size(relay_mod, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CHUNK", 100)
+    upstream = Upstream([reply(b"x")])
+    try:
+        relay, out = run_frames(relay_mod, upstream, read_only=False)
+        relay.ready()
+        host = f"{NAME}:{upstream.port}".encode()
+        talk(relay.port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+        talk(relay.port, b"GET http://" + OTHER.encode() + b"/ HTTP/1.1\r\nHost: " + OTHER.encode() + b"\r\n\r\n")
+        relay.stop()
+    finally:
+        upstream.close()
+    found = frames(out.getvalue())
+    kinds = b"".join(kind for kind, _ in found)
+    assert kinds.startswith(b"EE") and kinds.endswith(b"E") and set(kinds[2:-1]) == {ord("C")}
+    capture = b"".join(body for kind, body in found if kind == b"C")
+    assert all(len(body) <= 100 for kind, body in found if kind == b"C")
+    done = json.loads(found[-1][1])
+    assert list(done) == ["done", "capture_bytes", *relay_mod.COUNTS] and done["capture_bytes"] == len(capture)
+    assert all(len(body) <= relay_mod.EVENT_MAX for kind, body in found if kind == b"E")
+    assert json.loads(capture)["log"]["_proxy"]["counts"]["requests_forwarded"] == 1
+
+
+# Each limit proxy/relay.py and src/knight/relaycall.py both hold is written in both files, so each
+# pair is pinned equal by name here, the relay imported by its path (load_relay). A changed copy of any one, on either
+# side, fails its case.
+@pytest.mark.parametrize("name", ["MAX_REQUESTS", "CAPTURE_MAX", "CHUNK", "MAX_MARKERS", "EVENT_MAX", "ERRORS", "COUNTS"])
+def test_each_limit_the_relay_and_its_reader_both_hold_is_one_value(relay_mod, name):
+    from knight import relaycall
+
+    assert getattr(relay_mod, name) == getattr(relaycall, name), name

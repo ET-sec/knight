@@ -15,8 +15,8 @@ names any other; then a refusal event for each request it refused, naming its wo
 and, once its standard input closes, its capture in C frames and a done event with its counts. The run loop seals the
 capture as the call's evidence, named by its hash (run.relay_facts), and nothing parses it: it holds strings the
 pages chose. Standard error is read and
-dropped, and the container keeps no Docker log. The relay's own side of these frames is W1b's, which waits for the
-owner's yes on h11; until it lands no relay says ready, so every call that asks for one is refused before its tool.
+dropped, and the container keeps no Docker log. The relay's own side of these frames is W1b's (proxy/relay.py), which
+tests/test_proxy.py holds to this module's reader by running the relay under it.
 
 The container carries the call's labels and `knight.role=relay`, so a halt or a sweep by engagement or by call finds it
 beside the tool and the guard, as it finds the egress proxy's.
@@ -51,7 +51,7 @@ CHUNK = 64 * 1024  # the most bytes of capture in one C frame
 EVENT_MAX = 256  # the most bytes of one event
 READ_CHUNK = 64 * 1024
 MAX_MARKERS = 4  # browser/apimap.py's fixed markers
-MAX_REQUESTS = 4096  # the harness's own bound on the refusal events it reads, refused connections counted too; the relay's cap is W1b's
+MAX_REQUESTS = 4096  # the bound on the refusal events the harness reads, refused connections counted too: proxy/relay.py's cap
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture the harness keeps
 # proxy/relay.py NAME_RE and MARKER_RE; tests/test_relaycall.py holds them equal to the relay's own.
 NAME = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
@@ -160,10 +160,8 @@ class Report:
 
 
 def relay_args(spec: Spec) -> list[str]:
-    """The words after the image, as W1b's relay takes them: each option once, each value its own word, each marker
-    after its own --marker. No word names a mode, so the relay runs read-only, its default once W1b lands. Today's
-    proxy/relay.py runs read-only only with --read-only, needs --capture and refuses a --marker without --read-only, so
-    it refuses these words at its start, and no call reaches it before W1b (run.RELAY_NOT_INSTALLED)."""
+    """The words after the image, as proxy/relay.py takes them since W1b: each option once, each value its own word,
+    each marker after its own --marker. No word names a mode, so the relay runs read-only, its default."""
     words = ["--listen-port", str(PORT), "--address", spec.address, "--port", str(spec.port), "--name", spec.name,
              "--scheme", spec.scheme]
     for marker in spec.markers:
