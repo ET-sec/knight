@@ -233,3 +233,10 @@ install_seconds = 450.44
 # moved it here, unchanged. Replaced with the measured number after lab-5's first run with
 # this module.
 "tests/live/test_smuggle_cache_live.py" = 441.42
+# A projection, not a CI measurement (M3b part 17B's W5): the recording relay's four live tests,
+# each a guarded call with its relay and the browser image beside a stand-in origin, ran on the Linux test machine in 41.31 s for
+# the whole pytest session at a 5-minute load of about 3, with the debut tools' install already built in the cache, so
+# 41.31 s plus 10 percent is 45.4 s. lab-5 then records 1538.36 + 45.4 = 1583.76 s, under the 2160 s warning line, the
+# most room of the five, and its job already holds the browser image's live tests. Replaced with the measured number
+# after lab-5's first run with this module.
+"tests/live/test_relay_live.py" = 45.4
