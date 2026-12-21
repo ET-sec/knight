@@ -3996,7 +3996,7 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
     return None if ident.get("rootless") is False and ident.get("userns") is False else RELAY_KNIGHT_NET_UNMEASURED
 
 
-def relay_image(box: container.Backend, engagement: str) -> str:
+def relay_image(box: container.Backend, engagement: str, bound: str) -> str:
     """The recording relay's image on the call's daemon, asked where the call's other images are readied: the image
     knight tools install built from proxy/ (relaycall.FOLDER), looked up and held against the manifest as every
     third-party image is (images.ensure), never built here. Not installed, by the manifest (`_relay_row`, asked first
@@ -4004,7 +4004,10 @@ def relay_image(box: container.Backend, engagement: str) -> str:
     relay's own words (RELAY_NOT_INSTALLED) with no supply code before them, so _execute's images.NotInstalled handler
     counts it as a policy refusal, as relay_refusal does before the gate, never as a tool not
     installed (operator). A manifest Knight cannot trust (supply.UNTRUSTED) or an image id that moved (supply.ID_MOVED)
-    keeps its own words, each counted policy already. Raises images.ImageError for a backend with no daemon of its own."""
+    keeps its own words, each counted policy already. The image is held to `bound`, the build ref the call's
+    exec_sha256 names for it (binding's relay_image), so a proxy/ folder changed after the hash was
+    taken raises images.SourceMoved before any container. Raises images.ImageError for a backend with no daemon of its
+    own."""
     daemon = getattr(box, "daemon", None)
     if not isinstance(daemon, daemons.Daemon):
         raise images.ImageError("this backend has no Docker daemon to ready the recording relay's image on, so the browser "
@@ -4012,7 +4015,7 @@ def relay_image(box: container.Backend, engagement: str) -> str:
     if _relay_row() is None:
         raise images.NotInstalled(RELAY_NOT_INSTALLED)
     try:
-        return images.ensure(relaycall.FOLDER, daemon=daemon, engagement=engagement)
+        return images.ensure(relaycall.FOLDER, daemon=daemon, engagement=engagement, bound=bound)
     except images.NotInstalled as exc:
         if str(exc).startswith(f"{supply.NOT_INSTALLED}: "):
             raise images.NotInstalled(RELAY_NOT_INSTALLED) from exc
@@ -5278,7 +5281,7 @@ def _execute(
                 holder_image = box.holder_image(call["engagement"], bound=bound["holder_image"])
                 # A proxied call's egress proxy image, Knight's own folder, held to the build ref its exec_sha256 bound.
                 egress_image = proxy_image(box, call["engagement"], bound["egress_proxy"]["image"]) if prof.proxy is not None else None
-                relay_tag = relay_image(box, call["engagement"]) if maps_pages(prof) else None
+                relay_tag = relay_image(box, call["engagement"], bound["relay_image"]) if maps_pages(prof) else None
                 # The id the daemon gives each image the call readied, asked now, before any container: the record says
                 # which images the daemon held when the call was let through, None for one it has no id for (a pinned image
                 # it has not pulled). The daemon's own word, never what ran, and nothing runs by id (GA-032).

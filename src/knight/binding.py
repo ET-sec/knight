@@ -87,7 +87,14 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   exec_sha256 and no argument hash (policy/gate.rego standing_ok), so the
   step list is bound here, as the egress port is in `network_mode`. A
   profile with no steps input has no such member, so its hash is the one it
-  had before.
+  had before;
+- `relay_image`: only for a profile that maps pages (profile.maps_pages, the
+  browser API mapper), the recording relay's image,
+  `build:proxy@<hash of every file in the folder>`, read through the machine
+  lock's row as its install builds it, so an approval of a browser map
+  covers the relay it runs behind and an edit to the relay moves the hash of
+  every such call (17B). A profile that maps no pages has
+  no such member, so its hash is the one it had before.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
 to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
@@ -103,7 +110,7 @@ from typing import Any
 
 import yaml
 
-from knight import container, images, profile, supply, tools
+from knight import container, images, profile, relaycall, supply, tools
 
 FORMAT = "knight-exec/1"
 # The class a profile with no `isolation` key runs under (profile.DEFAULT_ISOLATION); a profile that names one hashes
@@ -194,6 +201,7 @@ def members(
         holder_image = _build_ref(container.HOLDER_FOLDER, root)
         brokered = None if prof.broker is None else {"image": _build_ref(BROKER_FOLDER, root), "map": prof.broker}
         seccomp = None if prof.seccomp is None else _seccomp_sha256(prof, prof.seccomp, root)
+        relay_image = _build_ref(relaycall.FOLDER, root) if profile.maps_pages(prof) else None
         proxied = None if prof.proxy is None else {
             "mode": prof.proxy["mode"],
             "image": _build_ref(EGRESS_FOLDER, root),
@@ -256,6 +264,8 @@ def members(
         bound["egress_proxy"] = proxied
     if steps:
         bound["steps_sha256"] = steps
+    if relay_image is not None:
+        bound["relay_image"] = relay_image
     return bound
 
 

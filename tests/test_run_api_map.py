@@ -593,7 +593,7 @@ def behind_relay(verified, monkeypatch, report=RELAY_REPORT, **fake_set):
     sets attributes of the fake (its daemon, rootless, userns). Returns the fake and the command's reader."""
     crawl([page("/p0"), page("/p1")])
     monkeypatch.setattr(run, "relay_installed", lambda: True)
-    monkeypatch.setattr(run, "relay_image", lambda box, engagement: RELAY_IMAGE)
+    monkeypatch.setattr(run, "relay_image", lambda box, engagement, bound: RELAY_IMAGE)
     allow(monkeypatch)
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={TARGET: "172.18.0.2"}))
     # The guard let connections out in both families and dropped one, which is no connection.

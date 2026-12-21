@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import binding, container, daemons, images, profile, tools
+from knight import binding, container, daemons, images, profile, supply, tools
 from knight.gate import repo_root
 
 ROOT = repo_root()
@@ -1130,3 +1130,24 @@ def test_the_members_of_a_browse_call_hold_no_step_text():
     # The member sits beside seccomp_sha256 and is a map of input name to a lower-case hex SHA-256.
     assert set(bound["steps_sha256"]) == {"steps"} and HEX.fullmatch(bound["steps_sha256"]["steps"])
     assert "seccomp_sha256" in bound
+
+
+# 17B's relay binding: a profile that maps pages hashes a `relay_image` member, the recording relay's
+# image named from proxy/ as its install builds it, so an approval of a browser map covers the relay it runs behind and
+# an edit to the relay moves that call's hash alone.
+def test_a_browser_map_binds_its_relays_image_and_no_other_profile_does(whole_root):
+    mapping = set()
+    for call in runnable():
+        members = binding.members(*call, inputs_for(*call), root=whole_root)
+        if profile.maps_pages(profile.load(call[0], call[1], catalog_profile=call[2])):
+            mapping.add(golden_key(*call))
+            assert members["relay_image"] == images.build_ref(
+                "proxy", images.source_sha256("proxy", whole_root, lock=supply.effective_lock("proxy", whole_root)))
+            continue
+        assert "relay_image" not in members
+    assert mapping == {"web/api-map/browser"}
+    before = every_hash(whole_root)
+    with (whole_root / "proxy" / "relay.py").open("a", encoding="utf-8") as relay:
+        relay.write("# an edit to the relay\n")
+    after = every_hash(whole_root)
+    assert {k for k in before if before[k] != after[k]} == {"web/api-map/browser"}

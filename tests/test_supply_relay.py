@@ -32,6 +32,7 @@ def repo(tmp_path):
     return copy_repo(tmp_path / "repo")
 
 
+BOUND = "build:proxy@" + "b" * 64
 SENTENCE = ("proxy, Knight's own relay, installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that "
             "release, so there is no signer to check")
 
@@ -209,7 +210,7 @@ def test_the_relays_image_is_looked_up_as_installed_and_a_tool_not_installed_kee
     asked = []
     monkeypatch.setattr(run, "_relay_row", lambda: object())
     monkeypatch.setattr(images, "ensure", lambda name, **kw: asked.append((name, kw)) or "knight-proxy:1234")
-    assert run.relay_image(Box(), "lab-001") == "knight-proxy:1234"
+    assert run.relay_image(Box(), "lab-001", BOUND) == "knight-proxy:1234"
     assert [(name, kw["engagement"], kw["daemon"].name) for name, kw in asked] == [("proxy", "lab-001", "test")]
 
     def refuse(why):
@@ -219,22 +220,32 @@ def test_the_relays_image_is_looked_up_as_installed_and_a_tool_not_installed_kee
 
     monkeypatch.setattr(images, "ensure", refuse(f"{supply.NOT_INSTALLED}: build folder proxy has no image"))
     with pytest.raises(images.NotInstalled) as raised:
-        run.relay_image(Box(), "lab-001")
+        run.relay_image(Box(), "lab-001", BOUND)
     assert str(raised.value) == run.RELAY_NOT_INSTALLED
     # A manifest Knight cannot trust, or an id that moved, stays its own refusal: each is counted policy already.
     for why in (f"{supply.UNTRUSTED}: the manifest is a link", f"{supply.ID_MOVED}: the id moved"):
         monkeypatch.setattr(images, "ensure", refuse(why))
         with pytest.raises(images.NotInstalled, match=re.escape(why)):
-            run.relay_image(Box(), "lab-001")
+            run.relay_image(Box(), "lab-001", BOUND)
     # With no row in the manifest no daemon is asked: the relay's own words, at once.
     monkeypatch.setattr(run, "_relay_row", lambda: None)
     monkeypatch.setattr(images, "ensure", lambda *a, **k: pytest.fail("the daemon was asked"))
     with pytest.raises(images.NotInstalled) as raised:
-        run.relay_image(Box(), "lab-001")
+        run.relay_image(Box(), "lab-001", BOUND)
     assert str(raised.value) == run.RELAY_NOT_INSTALLED
 
 
 def test_a_backend_with_no_daemon_of_its_own_gets_no_relay_image(monkeypatch):
     monkeypatch.setattr(run, "_relay_row", lambda: object())
     with pytest.raises(images.ImageError, match="no Docker daemon"):
-        run.relay_image(object(), "lab-001")
+        run.relay_image(object(), "lab-001", BOUND)
+
+
+def test_the_relays_image_is_held_to_the_build_ref_the_calls_exec_sha256_bound(monkeypatch):
+    """The relay's image is bound in exec_sha256 (binding's relay_image), so its lookup is held to it,
+    and a proxy/ folder that changed after the hash was taken refuses with SourceMoved before any container."""
+    asked = []
+    monkeypatch.setattr(run, "_relay_row", lambda: object())
+    monkeypatch.setattr(images, "ensure", lambda name, **kw: asked.append(kw["bound"]) or "knight-proxy:1234")
+    assert run.relay_image(Box(), "lab-001", "build:proxy@" + "a" * 64) == "knight-proxy:1234"
+    assert asked == ["build:proxy@" + "a" * 64]
