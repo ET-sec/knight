@@ -37,7 +37,9 @@ from typing import Any
 
 from knight import daemons, guard
 
-UID = "65531:65531"  # the user W1a's proxy/Dockerfile is to name, none yet: not egress's 65532, the broker's 65533 or a tool image's 65534
+UID = "65531:65531"  # the user proxy/Dockerfile names: not egress's 65532, the broker's 65533 or a tool image's 65534
+# The relay's build folder, which knight tools install builds from its consented lock (supply.IN_HOUSE).
+FOLDER = "proxy"
 PORT = 3128  # proxy/relay.py DEFAULT_LISTEN_PORT: the one port the relay listens on, on 127.0.0.1
 MEMORY = "128m"  # also its --memory-swap, so none of its memory reaches swap
 PIDS = "64"  # the relay runs a thread for each of the browser's connections to it, and a thread it cannot start fails it

@@ -119,7 +119,15 @@ NO_IDENTITY = frozenset({"registry_digest", "pypi_hash", "none"})
 # The Web Cache Vulnerability Scanner was on this set from 2026-12-10 until Knight built it from source
 # through the Go module proxy, as naabu is built: its trust row is gosumdb, and
 # it is held by go.sum, not by name.
-NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex"})
+# proxy joined on 2026-12-21 for garak's reason:
+# PyPI publishes no attestation for h11 0.16.0 and the project has no trusted publishing, checked on 2026-12-14.
+# proxy is no catalog tool but Knight's own recording relay (IN_HOUSE), and h11 is its one package. Its
+# control is the hash-locked proxy/requirements.txt, which names h11 alone by the wheel's SHA-256, installed with
+# pip --require-hashes --only-binary=:all:, so no source build ever runs. Adding it widens this exemption.
+# proxy leaves this set in the commit that
+# pins an h11 release PyPI attests, once Knight has a verifier for that attestation, as for garak and playwright.
+NO_IDENTITY_EXEMPT = frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic", "playwright", "smugglex",
+                                "proxy"})
 # What the tools chain's tool_installed entry for such a tool says, under "exempt".
 EXEMPT_BY_NAME = "no signer identity, exempt by name"
 # What the consent screen says after the tool's name of why it installs with no signer identity, as its trust row
@@ -132,9 +140,22 @@ _UNTIL_P3 = "installs without one, since nobody has yet confirmed what its upstr
 _NO_SIGNATURE = "installs by pinned hash only: its upstreams publish no signature Knight can check"
 _NO_VERIFIER = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
                 "that attestation")
+# The relay is not the package it installs, so its sentence names the package: the screen
+# shows "proxy, Knight's own relay, installs h11 0.16.0 ...". The version is held to proxy/tool.lock's by
+# tests/test_supply_relay.py.
+_RELAY_NO_ATTESTATION = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so "
+                         "there is no signer to check")
 EXEMPT_WORDS = {"zap": _UNTIL_P3, "scrapling": _UNTIL_P3, "garak": _NO_ATTESTATION, "mcp-scan": _NO_ATTESTATION,
                 "pyrit": _NO_ATTESTATION, "invoke-atomic": _NO_SIGNATURE, "playwright": _NO_VERIFIER,
-                "smugglex": _NO_SIGNATURE}
+                "smugglex": _NO_SIGNATURE, "proxy": _RELAY_NO_ATTESTATION}
+# The build folders that take a tool lock and a trust row and are no
+# catalog tool, each with what a catalog entry would carry for the consent screen: its build folder, what it is, its
+# one package, and that package's official source and licence. The screen shows each after the catalog's tools. One
+# entry, the recording relay; a test refuses any other. The gate never reads this list: no call names it as a tool.
+IN_HOUSE: dict[str, dict[str, str]] = {
+    "proxy": {"folder": "proxy", "what": "Knight's own relay", "package": "h11",
+              "upstream": "https://github.com/python-hyper/h11", "license": "MIT"},
+}
 ROW_KEYS = ("tool", "kind", "identity", "key_file", "file_sha256", "hosts", "second_source", "cooldown_days")
 # The judge's names, refused as a row however they are written.
 JUDGE = frozenset({"opa", "open-policy-agent", "openpolicyagent"})
@@ -626,17 +647,25 @@ def _image_artifact(at: str, artifact: dict[str, Any]) -> list[str]:
 
 def locked_folders(root: Path | None = None) -> dict[str, str]:
     """Each build folder that takes a tool lock, with the tool whose trust row it answers to: the catalog's wrapper
-    folder of every tool with a trust row. Raises TrustRootError when the table cannot be read, and LockError when
-    the catalog cannot."""
+    folder of every tool with a trust row, then the folder of each of Knight's own builds (IN_HOUSE) with a trust row.
+    Raises TrustRootError when the table cannot be read, and LockError when the catalog cannot, or when it names a tool
+    as one of Knight's own builds is named, which would take that build's row and exemption by name."""
     repo = _repo(root)
     rows = trust_rows(repo)
     catalog = _catalog_tools(repo)
+    taken = sorted(set(IN_HOUSE) & set(catalog)) if isinstance(catalog, dict) else []
+    if taken:
+        raise LockError(f"catalog/tools.yaml names {', '.join(taken)}, one of Knight's own builds (supply.IN_HOUSE), "
+                        "which is no catalog tool; a catalog tool takes another name")
     found: dict[str, str] = {}
     for row in rows:
         entry = catalog.get(row.tool) if isinstance(catalog, dict) else None
         wrapper = entry.get("wrapper") if isinstance(entry, dict) else None
         if isinstance(wrapper, str) and FOLDER.fullmatch(wrapper.rstrip("/")):
             found[wrapper.rstrip("/")] = row.tool
+    for row in rows:
+        if row.tool in IN_HOUSE:
+            found[IN_HOUSE[row.tool]["folder"]] = row.tool
     return found
 
 
@@ -2007,7 +2036,8 @@ def screen(root: Path | None = None) -> Screen:
         folder_of = {tool: name for name, tool in locked_folders(repo).items()}
         rows = {row.tool: row for row in trust_rows(repo)}
         catalog = _catalog_tools(repo)
-        order = [tool for tool in catalog if tool in folder_of]
+        # Knight's own builds come after the catalog's tools (D8 A), in IN_HOUSE's order.
+        order = [tool for tool in catalog if tool in folder_of] + [tool for tool in IN_HOUSE if tool in folder_of]
         entries = {tool: read_lock(folder_of[tool], repo) for tool in order}
     except (TrustRootError, LockError, AttributeError) as exc:
         raise ConsentError(f"the consent screen cannot be read from this checkout: {exc}") from exc
@@ -2016,7 +2046,7 @@ def screen(root: Path | None = None) -> Screen:
              "checks it against the trust root this checkout pins, and builds the image here. Knight never ships",
              "the tools themselves.", ""]
     for tool in order:
-        lines.extend(_block(tool, entries[tool], rows[tool], catalog[tool]))
+        lines.extend(_block(tool, entries[tool], rows[tool], IN_HOUSE[tool] if tool in IN_HOUSE else catalog[tool]))
         lines.append("")
     unbuilt = [row.tool for row in rows.values() if row.tool not in folder_of]
     if unbuilt:
@@ -2032,15 +2062,19 @@ def screen(root: Path | None = None) -> Screen:
 
 
 def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, Any]) -> list[str]:
-    """The screen's lines for one tool."""
+    """The screen's lines for one tool. `listed` is its catalog entry, or for one of Knight's own builds its IN_HOUSE
+    entry, whose first line says what it is and names its one package, since the lock's version is that package's."""
     source = str(listed.get("upstream", ""))
     license_line = f"  License: {listed.get('license', 'not named in the catalog')}"
     if tool in LICENSE_NOTED:
         host = urllib.parse.urlsplit(source).hostname or source
         license_line += (f". You install {tool} from {host} yourself: Knight fetches it from there on your yes and does "
                          "not redistribute it")
-    lines = [f"{tool} {entry['version']}, repository tier: the version Knight's CI tested",
-             f"  Official source: {source}", license_line]
+    own = tool in IN_HOUSE
+    first = (f"{tool}, {listed['what']}, with its one package, {listed['package']} {entry['version']}; repository tier: "
+             "the version Knight's CI tested" if own else f"{tool} {entry['version']}, repository tier: the version "
+             "Knight's CI tested")
+    lines = [first, f"  Official source: {source}", license_line]
     # The owner approved the license text on the screen (2026-11-04): the license line and the terms link. The catalog's
     # notes stay off the screen; they carry the counsel to-do that GA-303 tracks.
     if tool in LICENSE_NOTED and listed.get("license_terms"):
@@ -2050,8 +2084,14 @@ def _block(tool: str, entry: dict[str, Any], row: TrustRow, listed: dict[str, An
     if refusal is not None:
         lines.append(f"  Not installed yet: {refusal}")
     elif exempt(row):
-        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {tool} {EXEMPT_WORDS[tool]}; the install checks "
-                     "this lock against the pins its build folder builds from")
+        named = f"{tool}, {listed['what']}," if own else tool
+        lines.append(f"  Exempt by name: no signer identity, pinned hash only. {named} {EXEMPT_WORDS[tool]}; the install "
+                     "checks this lock against the pins its build folder builds from")
+    if own:
+        # Once the relay's image is on the export list (images.net_images), exporting
+        # knight-net's images needs it installed.
+        lines.append(f"  Exported to knight-net: knight net images export needs {tool} installed, as it needs every web "
+                     "tool")
     lines.append(f"  Build folder: {entry['folder']}/ (Knight builds the image on this machine and never ships the "
                  "tool)")
     for artifact in entry["artifacts"]:

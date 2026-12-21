@@ -1164,9 +1164,10 @@ class NetRow:
 def net_images(root: Path | None = None) -> list[tuple[str, str]]:
     """Every image a call on knight-net can run, read from the profiles: ("build", folder) for one Knight builds,
     ("image", reference) for one pinned by digest. Each web profile's, the resolver's (binding.RESOLVER) for a web
-    profile with no resolve_argv of its own, the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order."""
+    profile with no resolve_argv of its own, the recording relay's (relaycall.FOLDER) once a web profile maps pages,
+    the egress guard's, and the out-of-memory (OOM) holder's (OOM-FC), each once, in that order."""
     # Imported here: binding imports this module, and profile is read only for the export.
-    from knight import binding, profile
+    from knight import binding, profile, relaycall
 
     found: list[tuple[str, str]] = []
 
@@ -1182,6 +1183,10 @@ def net_images(root: Path | None = None) -> list[tuple[str, str]]:
         add(prof)
         if "resolve_argv" not in prof.data:
             add(profile.load(*binding.RESOLVER, root))
+        # A browser map runs on knight-net alone, behind its relay, so
+        # the export needs the relay's image installed, as it needs every web tool's.
+        if profile.maps_pages(prof) and ("build", relaycall.FOLDER) not in found:
+            found.append(("build", relaycall.FOLDER))
     if ("build", "guard") not in found:
         found.append(("build", "guard"))
     # OOM-FC: every call that carries an id runs its tool under a holder of its own, so the holder image is built and

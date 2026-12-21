@@ -1148,7 +1148,8 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     # The row names every tool the list exempts, garak with why and its PyTorch
     # wheel, so a tool added to the list without a row here fails.
     names = {"zap": "ZAP", "scrapling": "crawler", "garak": "garak", "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT",
-             "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex"}
+             "invoke-atomic": "invoke-atomic", "playwright": "Playwright", "smugglex": "smugglex",
+             "proxy": "the recording relay"}
     assert set(names) == supply.NO_IDENTITY_EXEMPT
     # smugglex joins with its own dated check, and the row that says what its exemption leaves.
     for named in ("smugglex's row pins none because its upstream publishes no signature Knight can check (checked "
@@ -1171,6 +1172,11 @@ def test_limitations_says_what_the_tool_install_leaves_open() -> None:
     version = supply.read_lock("pyrit")["version"]
     assert f"no attestation for PyRIT {version} (checked 2026-11-29)" in effect and "`pyrit/requirements.txt`" in effect
     assert "PyRIT leaves it in the commit that moves PyRIT to a release with provenance" in closed
+    # 17B's W1a: the relay joins for h11, by the wheel's hash alone, from wheels alone.
+    for named in ("no attestation on PyPI (checked 2026-12-14", "`proxy/requirements.txt`", "`supply.IN_HOUSE`",
+                  "`--require-hashes --only-binary=:all:`", "a test holds the name exactly"):
+        assert named in effect, named
+    assert "The recording relay leaves it in the commit that pins an h11 release PyPI attests" in closed
     for named in ("no attestation for garak 0.17.1 (checked 2026-11-09)", "`garak/requirements.txt`",
                   "download.pytorch.org", "on garak's trust row"):
         assert named in effect, named
@@ -1262,9 +1268,11 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
                 if "The next step has no token in its environment." in part)
     readme_names = {"zap": "ZAP", "scrapling": "Scrapling", "playwright": "Playwright", "garak": "garak",
                     "mcp-scan": "Snyk Agent Scan (mcp-scan)", "pyrit": "PyRIT (pyrit)",
-                    "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex"}
+                    "invoke-atomic": "Invoke-AtomicRedTeam (invoke-atomic)", "smugglex": "smugglex",
+                    "proxy": "the recording relay's h11 (proxy)"}
     scan_names = {"zap": "ZAP", "scrapling": "the crawler", "playwright": "Playwright", "garak": "garak",
-                  "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex"}
+                  "mcp-scan": "Snyk Agent Scan", "pyrit": "PyRIT", "invoke-atomic": "invoke-atomic", "smugglex": "smugglex",
+                  "proxy": "the recording relay (proxy)"}
     assert set(readme_names) == set(scan_names) == supply.NO_IDENTITY_EXEMPT
     exempt = install.split(" pin no signer identity yet, so they install exempt by name", 1)[0].rsplit(". ", 1)[1]
     listed = scan.split(", whose trust rows pin no identity", 1)[0].rsplit(". ", 1)[1]
@@ -1288,6 +1296,10 @@ def test_the_readme_and_the_freshness_page_name_every_tool_installed_exempt_by_n
            "is checked by the Go build against the `go.sum` in its build folder" in install
     assert "pins an identity (nmap, naabu and the Web Cache Vulnerability Scanner) is built" in scan
     assert "the file hashes invoke-atomic's and smugglex's Dockerfiles name on each `ADD --checksum` line" in scan
+    # 17B's W1a: the relay's reason names its one package, never the tool-is-the-package form.
+    assert "PyPI publishes no attestation for h11 0.16.0 (checked 2026-12-14), the one package of Knight's recording relay" \
+        in install
+    assert "the recording relay because PyPI publishes no attestation for h11 0.16.0, its one package" in scan
 
 
 def test_limitations_says_smugglex_is_a_prebuilt_binary_trusted_by_its_sha256_alone() -> None:
@@ -8658,7 +8670,7 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
                    "`proposed`",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
-                   "a host without the relay's image, which none has yet (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
+                   "a host without the relay's image, which only `knight tools install` builds, from `proxy/` and its consented lock (W1a) (`run.RELAY_NOT_INSTALLED`)", "a call runs behind its relay",
                    # The name the relay cannot serve, and the hold's own words.
                    "a target the relay cannot name (`run.RELAY_NAME_REFUSED`)",
                    "a knight-net daemon that does not say it runs rootful with no user namespace remap holds it",
@@ -8753,7 +8765,7 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "its default once W1b lands, the launch naming no mode",
                    # No call holds a page list until a host has
                    # the relay's image, and the reader's refusal comes before the page list's, as for a static map.
-                   "Once a host has the relay's image, which none has yet, the list is built before the gate",
+                   "Once a host has the relay's image, which only `knight tools install` builds, the list is built before the gate",
                    "a call handed no reader is refused as a static map is (`run.NO_MAP_READER`)"):
         assert phrase in section, phrase
     for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`"):

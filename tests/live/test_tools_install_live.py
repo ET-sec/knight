@@ -67,10 +67,12 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
-         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
+         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
+         # Knight's own recording relay, after the catalog's tools (17B's W1a): its source and licence are h11's.
+         ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 # The tools this install verifies against a pinned signer, and the ones it takes exempt by name with no identity.
 VERIFIED, EXEMPT = ("nmap", "naabu", "web-cache-vulnerability-scanner"), ("zap", "playwright", "scrapling", "garak", "mcp-scan",
-                                                                         "pyrit", "smugglex", "invoke-atomic")
+                                                                         "pyrit", "smugglex", "invoke-atomic", "proxy")
 LOCK_HASH = re.compile(r"^Lock hash: ([0-9a-f]{64})$", re.MULTILINE)
 
 

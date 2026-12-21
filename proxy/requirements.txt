@@ -1,0 +1,7 @@
+# The recording relay's one requirement, h11, the HTTP/1.1 reader proxy/relay.py imports.
+# h11 0.16.0 is a pure Python wheel with no requirements of its own, so this file pins
+# it alone, by the wheel's one hash: proxy/Dockerfile installs with --only-binary=:all:, so the source archive's hash,
+# which requirements-dev.txt carries beside it, is never needed here. Written by hand from requirements.in; a compile
+# with --generate-hashes --only-binary=:all: names the same line.
+h11==0.16.0 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86

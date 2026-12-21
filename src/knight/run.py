@@ -3913,11 +3913,27 @@ RELAY_NOT_INSTALLED = ("the recording relay's image is not installed on this hos
                        "relay; nothing of this call was started")
 
 
+def _relay_row() -> supply.ManifestRow | None:
+    """The manifest row knight tools install wrote for the recording relay (relaycall.FOLDER, Knight's own build,
+    supply.IN_HOUSE) at the hash its folder has now, under its tag: the image the install vouched for. None when there
+    is none, and when the manifest, the machine lock or the folder cannot be read or trusted: the relay is then not
+    installed, which refuses a browser map in the relay's own words (RELAY_NOT_INSTALLED), counted policy, the safe
+    side. No daemon is asked."""
+    try:
+        context = images.source_sha256(relaycall.FOLDER, lock=supply.effective_lock(relaycall.FOLDER))
+        rows = supply.manifest()
+    except (supply.LockError, images.ImageError, OSError, UnicodeDecodeError, ValueError):
+        return None
+    tag = f"knight-{relaycall.FOLDER}:{context[:16]}"
+    return next((row for row in rows.values() if row.tool == relaycall.FOLDER and row.context_sha256 == context
+                 and row.tag == tag), None)
+
+
 def relay_installed() -> bool:
-    """Whether the recording relay's image is installed on this host. No host can install it until its build folder,
-    proxy/, ships its Dockerfile, lock and trust row, so until then every browser map is refused (RELAY_NOT_INSTALLED);
-    the commit that ships them makes this the install check knight tools install answers."""
-    return False
+    """Whether the recording relay's image is installed on this host, as knight tools install answers it: the manifest
+    holds the relay's row at its folder's hash now (`_relay_row`). Read before the gate, with no daemon asked; the
+    daemon's own image is held to that row past the gate (`relay_image`)."""
+    return _relay_row() is not None
 
 
 def early_refusal(prof: profile.Profile, values: dict[str, Any], call: dict[str, Any], scope: dict[str, Any],
@@ -3948,8 +3964,9 @@ def relay_refusal(prof: profile.Profile, values: dict[str, Any], lane: str, scop
     relay's image not installed. Each counts as a policy refusal (the safe side), as the page list's
     refusal does (NO_API_MAP_PAGES, a profile error): a planner steered to send browser maps meets refusals that count
     against the run's credential, not an install problem. The reader's refusal (NO_MAP_READER), which a call handed no
-    reader meets after these once a host has the relay's image, stays infra_fatal and uncounted, as for a static map;
-    W1a, which makes it reachable for a browser map, is where its class there is decided.
+    reader meets after these once a host has the relay's image, stays infra_fatal and uncounted, as for a static map,
+    since a reader is the operator's command wiring
+    and no target or planner can cause its absence.
     Off macOS, knight-net's daemon can be judged only on its own word, which a call reads past the gate, and no browser
     map gets past the gate while the relay's image is not installed."""
     if not maps_pages(prof):
@@ -3980,13 +3997,26 @@ def relay_held(prof: profile.Profile, ident: dict[str, Any]) -> str | None:
 
 
 def relay_image(box: container.Backend, engagement: str) -> str:
-    """The recording relay's image on the call's daemon, asked where the call's other images are readied. None can
-    exist until proxy/ ships its build folder, so no call reaches this while relay_installed says no. Until the commit
-    that ships the folder makes this its image lookup, it refuses in the relay's own words (RELAY_NOT_INSTALLED) with
-    no supply code before them, so _execute's images.NotInstalled handler counts it as a policy refusal, as
-    relay_refusal does before the gate, never as a tool not installed (operator). W1a's lookup keeps
-    that class."""
-    raise images.NotInstalled(RELAY_NOT_INSTALLED)
+    """The recording relay's image on the call's daemon, asked where the call's other images are readied: the image
+    knight tools install built from proxy/ (relaycall.FOLDER), looked up and held against the manifest as every
+    third-party image is (images.ensure), never built here. Not installed, by the manifest (`_relay_row`, asked first
+    so no daemon is asked for an image no install made) or by the daemon holding none under its tag, it refuses in the
+    relay's own words (RELAY_NOT_INSTALLED) with no supply code before them, so _execute's images.NotInstalled handler
+    counts it as a policy refusal, as relay_refusal does before the gate, never as a tool not
+    installed (operator). A manifest Knight cannot trust (supply.UNTRUSTED) or an image id that moved (supply.ID_MOVED)
+    keeps its own words, each counted policy already. Raises images.ImageError for a backend with no daemon of its own."""
+    daemon = getattr(box, "daemon", None)
+    if not isinstance(daemon, daemons.Daemon):
+        raise images.ImageError("this backend has no Docker daemon to ready the recording relay's image on, so the browser "
+                                "map is refused")
+    if _relay_row() is None:
+        raise images.NotInstalled(RELAY_NOT_INSTALLED)
+    try:
+        return images.ensure(relaycall.FOLDER, daemon=daemon, engagement=engagement)
+    except images.NotInstalled as exc:
+        if str(exc).startswith(f"{supply.NOT_INSTALLED}: "):
+            raise images.NotInstalled(RELAY_NOT_INSTALLED) from exc
+        raise
 
 
 def _token_part(value: dict[str, Any] | str) -> str:

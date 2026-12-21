@@ -2147,7 +2147,8 @@ def check_trust_roots(errors: list[str]) -> None:
 
     Every key file under config/supply/keys matches its pin and is named by a row; OPA has no row;
     every third-party catalog tool Knight builds from a folder of its own has a row, and every row names a
-    third-party catalog tool.
+    third-party catalog tool or one of Knight's own builds that is no catalog tool (supply.IN_HOUSE, 17B's D8 A, the
+    recording relay alone), which the catalog may not name.
     """
     table = f"{SUPPLY_DATA}/{supply.TABLE}"
     names = tracked.files(ROOT)
@@ -2168,6 +2169,8 @@ def check_trust_roots(errors: list[str]) -> None:
         if t.get("wrapper") and name not in rows:
             errors.append(f"{table}: {name} is a third-party tool Knight builds from {t['wrapper']} and has no trust row")
     for name in rows:
+        if name in supply.IN_HOUSE and name not in tools:
+            continue
         if name not in third_party:
             errors.append(f"{table}: {name} names no third-party tool in catalog/tools.yaml")
 

@@ -48,6 +48,12 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups: { all: { patterns: ["*"] } }
+  # The recording relay's lock file, h11 alone by the wheel's hash (proxy/requirements.txt).
+  - package-ecosystem: pip
+    directory: /proxy
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups: { all: { patterns: ["*"] } }
   # naabu is built from source against this module file (naabu/Dockerfile).
   - package-ecosystem: gomod
     directory: /naabu
@@ -107,6 +113,7 @@ updates:
       - /nuclei
       - /oast
       - /osint
+      - /proxy
       - /pyrit
       - /replay
       - /signin

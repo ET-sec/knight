@@ -40,7 +40,9 @@ SHOWN = (("nmap", "nmap", "Nmap Public Source License", "https://nmap.org"),
          ("mcp-scan", "agent-scan", "Apache-2.0", "https://github.com/snyk/agent-scan"),
          ("smugglex", "smugglex", "MIT", "https://github.com/hahwul/smugglex"),
          ("web-cache-vulnerability-scanner", "wcvs", "Apache-2.0", "https://github.com/Hackmanit/Web-Cache-Vulnerability-Scanner"),
-         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"))
+         ("invoke-atomic", "invoke-atomic", "MIT", "https://github.com/redcanaryco/invoke-atomicredteam"),
+         # Knight's own relay, after the catalog's tools (17B's W1a, D8 A): its source and licence are h11's.
+         ("proxy", "proxy", "MIT", "https://github.com/python-hyper/h11"))
 ANSWER_KEYS = {"lock_sha256", "screen_sha256", "tools", "how", "pid"}
 SCOPE = {"engagement": "lab-001", "halted": False, "window": {"start": "2026-01-01T00:00:00Z", "end": "2099-01-01T00:00:00Z"}}
 
@@ -111,8 +113,9 @@ def repo(tmp_path):
 
 
 def block(text: str, tool: str) -> str:
-    """The screen's block for `tool`: the paragraph whose first line starts with the tool's name and a space."""
-    (found,) = [b for b in text.split("\n\n") if b.startswith(f"{tool} ")]
+    """The screen's block for `tool`: the paragraph whose first line starts with the tool's name and a space, or for
+    one of Knight's own builds (supply.IN_HOUSE) its name and a comma."""
+    (found,) = [b for b in text.split("\n\n") if b.startswith((f"{tool} ", f"{tool},"))]
     return found
 
 
@@ -128,13 +131,15 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     shown = supply.screen()
     text = shown.text
     # One block per tool, in catalog order, Playwright's from browser/ among them, and none for OPA, the gate's judge.
-    starts = [text.index(f"\n{tool} ") for tool, *_ in SHOWN]
+    starts = [text.index(f"\n{tool} " if tool not in supply.IN_HOUSE else f"\n{tool},") for tool, *_ in SHOWN]
     assert starts == sorted(starts)
     assert not [b for b in text.split("\n\n") if b.split(" ", 1)[0].lower() == "opa"]
     for tool, folder, license, source in SHOWN:
         entry = supply.read_lock(folder)
         found = block(text, tool)
-        assert found.startswith(f"{tool} {entry['version']}, repository tier")
+        own = supply.IN_HOUSE.get(tool)
+        assert found.startswith(f"{tool}, {own['what']}, with its one package, {own['package']} {entry['version']}; "
+                                "repository tier" if own else f"{tool} {entry['version']}, repository tier")
         assert f"Official source: {source}" in found
         assert f"License: {license}" in found
         assert f"Build folder: {folder}/" in found
@@ -166,10 +171,11 @@ def test_the_screen_lists_source_license_signer_and_folder_for_every_tool(no_ins
     # 2e's limit c: the screen says "no signer identity, pinned hash only"). Why, for each, is the test below's.
     # smugglex joined them, so no block on the screen says the install refuses its tool. The Web Cache Vulnerability
     # Scanner is none of them; its block is naabu's kind, below.
-    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright"):
+    for tool in ("zap", "scrapling", "garak", "mcp-scan", "pyrit", "smugglex", "invoke-atomic", "playwright", "proxy"):
         found = block(text, tool)
+        named = f"{tool}, {supply.IN_HOUSE[tool]['what']}," if tool in supply.IN_HOUSE else tool
         assert "Upstream signs: nothing Knight checks; Knight checks the hash in the lock" in found
-        assert f"Exempt by name: no signer identity, pinned hash only. {tool} {supply.EXEMPT_WORDS[tool]}; the install " \
+        assert f"Exempt by name: no signer identity, pinned hash only. {named} {supply.EXEMPT_WORDS[tool]}; the install " \
                "checks this lock against the pins its build folder builds from" in found
         assert "Not installed yet" not in found and "License note" not in found
     assert "Not installed yet" not in text
@@ -208,8 +214,11 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
     unsigned = "installs by pinned hash only: its upstreams publish no signature Knight can check"
     unverified = ("installs by pinned hash only: PyPI attests its wheels, but Knight has no Sigstore verifier to check "
                   "that attestation")
+    # The relay's sentence names its one package, since the relay is not the package (17B's W1a).
+    relay = ("installs h11 0.16.0 by pinned hash only: PyPI publishes no attestation for that release, so there is no "
+             "signer to check")
     assert set(supply.EXEMPT_WORDS) == supply.NO_IDENTITY_EXEMPT == {"zap", "scrapling", "garak", "mcp-scan", "pyrit",
-                                                                       "invoke-atomic", "playwright", "smugglex"}
+                                                                       "invoke-atomic", "playwright", "smugglex", "proxy"}
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE == unsigned
     for tool in sorted(supply.NO_IDENTITY_EXEMPT):
         # The comment above the tool's row in config/supply/trust.yaml, the table's own account of its row.
@@ -220,18 +229,20 @@ def test_each_tool_exempt_by_name_says_why_in_the_words_its_trust_row_gives(no_i
         comment = " ".join(line.removeprefix("  #").strip() for line in lines[start:at])
         unattested = "PyPI publishes no attestation for" in comment
         no_verifier = "no publisher identity is checked for" in comment and "Knight has no Sigstore verifier" in comment
-        assert unattested == (tool in ("garak", "mcp-scan", "pyrit")), tool
+        assert unattested == (tool in ("garak", "mcp-scan", "pyrit", "proxy")), tool
         assert no_verifier == (tool == "playwright"), tool
         assert not rows[tool].identity and (rows[tool].kind == "pypi_hash" or not (unattested or no_verifier))
         no_signature = (f"no upstream of {tool} publishes a signature Knight can check" in comment
                         or f"{tool} publishes no signature Knight can check" in comment)
         assert no_signature == (tool in ("invoke-atomic", "smugglex")), tool
-        words = pypi if unattested else unverified if no_verifier else unsigned if no_signature else p3
+        words = (relay if tool == "proxy" else pypi) if unattested else unverified if no_verifier else unsigned \
+            if no_signature else p3
         assert supply.EXEMPT_WORDS[tool] == words
         found = block(text, tool)
-        assert f"Exempt by name: no signer identity, pinned hash only. {tool} {words}; the install checks this lock " \
+        named = f"{tool}, {supply.IN_HOUSE[tool]['what']}," if tool in supply.IN_HOUSE else tool
+        assert f"Exempt by name: no signer identity, pinned hash only. {named} {words}; the install checks this lock " \
                "against the pins its build folder builds from" in found
-        for other in {pypi, p3, unsigned, unverified} - {words}:
+        for other in {pypi, p3, unsigned, unverified, relay} - {words}:
             assert other not in found
 
 

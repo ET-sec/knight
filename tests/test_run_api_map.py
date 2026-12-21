@@ -463,12 +463,15 @@ def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_coun
 
 @pytest.fixture
 def installed(monkeypatch):
-    """The relay's image as installed, which no host has until W1a ships it, so a call reaches its page list."""
+    """The relay's image as installed (knight tools install's manifest row, which no test home holds), so a call
+    reaches its page list."""
     monkeypatch.setattr(run, "relay_installed", lambda: True)
 
 
 def test_a_browser_map_call_is_refused_before_the_gate_while_the_relays_image_is_not_installed(home, verified, docker, monkeypatch):
     """Before the gate, before any sealed record is read and before any docker command."""
+    # The fake install holds every third-party folder's row, the relay's among them since W1a: this host has none.
+    fakebackend.uninstalled("proxy")
     crawl([page("/"), page("/shop")])
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     result = run.execute(dict(BROWSER, api_map_pages=["/evil"]), verified[0], verified[2], dry_run=True)
@@ -516,6 +519,8 @@ def test_a_browser_map_call_needs_the_commands_reader_as_the_static_one_does(hom
 def test_a_browser_map_meets_its_refusals_in_order_before_the_gate_with_no_docker_command(home, net_scope, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
     monkeypatch.setattr(run, "on_macos", lambda: True)
+    # The fake install holds every third-party folder's row, the relay's among them since W1a: this host has none.
+    fakebackend.uninstalled("proxy")
     scope, public = net_scope
     https = run.execute(dict(BROWSER, inputs={"scheme": "https", "port": 3000}), scope, public, dry_run=True)
     assert (https.reasons, https.failure_class) == ([run.RELAY_HTTPS], run.failure.POLICY)
@@ -666,11 +671,13 @@ def test_off_a_mac_a_knight_net_daemon_that_is_not_rootful_holds_a_browser_map_b
 
 
 def test_past_the_gate_a_relay_image_not_installed_is_refused_in_the_relays_words_and_counts_as_policy(home, verified, monkeypatch):
-    """An earlier decision's L3, past the gate: until W1a's lookup, relay_image refuses as the relay's image not installed,
+    """Past the gate: with no manifest row, relay_image refuses as the relay's image not installed,
     in the words and the class the refusal before the gate has, never as a tool not installed (operator, not counted)."""
     real = run.relay_image
     fake, reader = behind_relay(verified, monkeypatch)
     monkeypatch.setattr(run, "relay_image", real)
+    # The fake install holds every third-party folder's row, the relay's among them since W1a: this host has none.
+    fakebackend.uninstalled("proxy")
     asked, ask = [], run.gate.ask
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: asked.append(a) or ask(*a, **k))
     result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
@@ -730,6 +737,8 @@ def test_a_browser_map_of_a_target_the_relay_cannot_name_is_refused_before_the_g
     an IPv6 address or a name with another character is not. Such a call is refused before the gate, as policy, in
     fixed words, where it met the relay's refusal at its start, after the gate, as a transient one."""
     monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("the gate was asked"))
+    # The fake install holds every third-party folder's row, the relay's among them since W1a: this host has none.
+    fakebackend.uninstalled("proxy")
     browser = profile.load("web", "api-map", catalog_profile="browser")
     for target in ("2001:db8::7", "juice_shop.lab.test", "juice shop.lab.test"):
         assert run.relay_refusal(browser, {"scheme": "http"}, "web", {}, target) == (run.RELAY_NAME_REFUSED, run.failure.POLICY), target

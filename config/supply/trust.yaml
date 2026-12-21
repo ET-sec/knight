@@ -7,7 +7,8 @@
 # anchor's [toolchain], and it moves only with a Knight release.
 #
 # Each row holds every key below:
-#   tool           the tool's name in catalog/tools.yaml.
+#   tool           the tool's name in catalog/tools.yaml, or one of Knight's own builds that is no catalog
+#                    tool, as src/knight/supply.py IN_HOUSE names it (proxy, the recording relay).
 #   kind           openpgp: the upstream signs its release with an OpenPGP key; identity is the key's 40 digit
 #                    fingerprint, and key_file the armored public key under keys/ with its Secure Hash Algorithm
 #                    256 (SHA-256) in file_sha256.
@@ -210,4 +211,21 @@ rows:
       - https://files.pythonhosted.org
     second_source:
       - the Chromium revision the playwright-core package on the npm registry names for the same release
+    cooldown_days: 7
+  # Checked 2026-12-14 (a second check): PyPI publishes no attestation for h11 0.16.0 and
+  # the project has no trusted publishing, so this row pins no identity. proxy is no catalog tool: it is Knight's own
+  # recording relay (proxy/relay.py), and h11 is its one package, a pure Python wheel with no requirements of its own.
+  # proxy/requirements.txt pins h11 by the wheel's SHA-256 alone and proxy/Dockerfile installs it with
+  # --require-hashes --only-binary=:all:, so no source build ever runs. The name is held exactly by a test
+  # (tests/test_supply_relay.py), since a lookalike, h11pro, is on PyPI. The owner said yes on 2026-12-21.
+  - tool: proxy
+    kind: pypi_hash
+    identity: ""
+    key_file: ""
+    file_sha256: ""
+    hosts:
+      - https://pypi.org
+      - https://files.pythonhosted.org
+    second_source:
+      - the matching release tag in the upstream repository, github.com/python-hyper/h11
     cooldown_days: 7

@@ -157,7 +157,7 @@ A slice pull request adds its own entry to `merged_slices` at the top of `facts.
 | `catalog_grandfathered` | five | count of catalog_grandfathered |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 13 | count of catalog_origin:in_house |
-| `trust_root_tools` | 11 | count of trust_root_tools |
+| `trust_root_tools` | 12 | count of trust_root_tools |
 | `tool_profiles` | 42 | count of profiles |
 <!-- facts:index:end -->
 

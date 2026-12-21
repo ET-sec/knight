@@ -142,6 +142,7 @@ jobs:
           tests/test_status_stuck.py
           tests/test_supply_install.py
           tests/test_supply_lock.py
+          tests/test_supply_relay.py
           tests/test_supply_toolset.py
           tests/test_tokens.py
           tests/test_toolkey.py

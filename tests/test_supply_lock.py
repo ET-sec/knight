@@ -39,7 +39,8 @@ REPO = Path(__file__).resolve().parents[1]
 # Each third-party build folder and the trust row its lock answers to.
 LOCKED = {"nmap": "nmap", "naabu": "naabu", "zap": "zap", "crawler": "scrapling", "garak": "garak",
           "agent-scan": "mcp-scan", "pyrit": "pyrit", "invoke-atomic": "invoke-atomic", "browser": "playwright",
-          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner"}
+          "smugglex": "smugglex", "wcvs": "web-cache-vulnerability-scanner",
+          "proxy": "proxy"}
 
 
 def copy_repo(root: Path) -> Path:
@@ -2090,7 +2091,7 @@ def test_the_consent_screen_lists_garak_so_the_lab_job_installs_it():
     # naabu does.
     assert [t["tool"] for t in supply.screen(REPO).tools] == ["nmap", "naabu", "zap", "playwright", "scrapling", "garak", "pyrit",
                                                                   "mcp-scan", "smugglex", "web-cache-vulnerability-scanner",
-                                                                  "invoke-atomic"]
+                                                                  "invoke-atomic", "proxy"]
 
 
 def test_the_live_install_test_holds_the_screens_tools_exempt_by_name_and_verifies_the_rest():
@@ -2560,8 +2561,9 @@ def _check_released(repo: Path, monkeypatch, released: datetime.date, today: dat
 def test_check_tool_locks_reports_an_exempt_lock_released_inside_its_cooldown(repo, monkeypatch):
     today = datetime.date(2026, 12, 7)
     rows = {row.tool: row for row in supply.trust_rows(repo)}
-    # Eight: seven with smugglex, and playwright is the eighth.
-    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 8
+    # Eight: seven with smugglex, and playwright is the eighth. Nine since 17B's
+    # W1a: proxy, the recording relay's build.
+    assert len(EXEMPT_FOLDERS) == len(supply.NO_IDENTITY_EXEMPT) == 9
     want = []
     for name in EXEMPT_FOLDERS:
         tool, days = LOCKED[name], rows[LOCKED[name]].cooldown_days

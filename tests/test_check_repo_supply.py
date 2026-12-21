@@ -105,3 +105,12 @@ def test_supply_starts_no_timer_thread_or_sudo():
     names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
     assert not (attributes | names | from_signal) & {"setitimer", "alarm", "Timer", "Thread", "Popen", "fork", "daemon"}
     assert "sudo" not in source.lower()
+
+
+def test_a_row_for_one_of_knights_own_builds_passes_and_the_catalog_may_not_name_it(check):
+    """17B's W1a (D8 A): the recording relay's row, proxy, names no catalog tool and passes, since supply.IN_HOUSE names
+    it; a catalog tool of that name is refused by the lock check instead (tests/test_supply_relay.py)."""
+    assert "proxy" in {row["tool"] for row in yaml.safe_load((check.root / TABLE).read_text(encoding="utf-8"))["rows"]}
+    assert check() == []
+    rows(check.root, lambda r: r.append({**next(row for row in r if row["tool"] == "proxy"), "tool": "relay"}))
+    assert check() == [f"{TABLE}: relay names no third-party tool in catalog/tools.yaml"]

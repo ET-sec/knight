@@ -816,7 +816,7 @@ def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_sc
     # The Web Cache Vulnerability Scanner is not among them, since Knight builds it from source
     # under the Go checksum database. Playwright joined it with its hash-only row.
     assert supply.NO_IDENTITY_EXEMPT == frozenset({"zap", "scrapling", "garak", "mcp-scan", "pyrit", "invoke-atomic",
-                                                   "playwright", "smugglex"})
+                                                   "playwright", "smugglex", "proxy"})
     assert supply.EXEMPT_WORDS["smugglex"] == supply._NO_SIGNATURE
     assert "web-cache-vulnerability-scanner" not in supply.EXEMPT_WORDS
     assert not hasattr(tf, "NO_IDENTITY_EXEMPT")
@@ -825,7 +825,7 @@ def test_the_exemption_list_holds_exactly_zap_the_scrapling_crawler_garak_mcp_sc
     assert supply.NO_IDENTITY_EXEMPT <= set(rows)
     assert {folder: tool for folder, tool in supply.locked_folders(REPO).items() if tool in supply.NO_IDENTITY_EXEMPT} == \
         {"zap": "zap", "crawler": "scrapling", "garak": "garak", "agent-scan": "mcp-scan", "pyrit": "pyrit",
-         "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex"}
+         "invoke-atomic": "invoke-atomic", "browser": "playwright", "smugglex": "smugglex", "proxy": "proxy"}
 
 
 @pytest.mark.parametrize("folder", ["zap", "crawler", "garak", "agent-scan", "pyrit", "invoke-atomic", "smugglex"])
@@ -881,7 +881,7 @@ def test_a_tool_off_the_list_with_no_identity_fails_the_job(tmp_path, monkeypatc
     assert [u for h in routes["seen"] for u in h.seen] == []
     [error] = [e for e in r["errors"] if e.startswith("probe/Dockerfile: ")]
     assert "fetch refused, not built" in error and "pins no identity" in error
-    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, mcp-scan, playwright, pyrit, " \
+    assert "not one of the tools the daily scan builds without one (garak, invoke-atomic, mcp-scan, playwright, proxy, pyrit, " \
            "scrapling, smugglex, zap)" in error
     # The refused row stays loud: its own row and the list of what could not be checked both say so.
     assert r["rows"][0]["not_scanned"].startswith("fetch refused, not built: ")
