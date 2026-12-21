@@ -999,7 +999,8 @@ RELAY_CLOSE_SECONDS = 15
 TURN_SECONDS = 120
 MAX_RELAY_LINE = 4096
 WRAPPER = ("vm", "knight-net.sh")
-ROUTE_ENV_KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "PYTHONPATH", "TMPDIR")
+# No `PYTHONPATH`: the relay imports Knight from the interpreter it runs, never from a folder the caller names.
+ROUTE_ENV_KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "TMPDIR")
 
 
 class RouteError(DaemonError):

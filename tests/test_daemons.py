@@ -1778,5 +1778,6 @@ def test_the_route_hands_its_commands_no_more_of_the_environment_than_they_need(
     monkeypatch.setenv("SOME_TOKEN", "never")
     monkeypatch.setenv("HOME", "/home/x")
     env = daemons.route_env()
-    assert "SOME_TOKEN" not in env and env["HOME"] == "/home/x" and env["LIMA_HOME"] == str(confine.lima_home())
+    # No import path of the caller's: the relay imports Knight from the interpreter it runs.
+    assert "SOME_TOKEN" not in env and "PYTHONPATH" not in daemons.ROUTE_ENV_KEPT and env["HOME"] == "/home/x" and env["LIMA_HOME"] == str(confine.lima_home())
     assert set(env) <= {*daemons.ROUTE_ENV_KEPT, "LIMA_HOME"}
