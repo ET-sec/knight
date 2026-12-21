@@ -253,6 +253,55 @@ def status(answer: bytes) -> int:
     return int(answer.split(b" ", 2)[1]) if answer.startswith(b"HTTP/1.1 ") else 0
 
 
+# Every relay process a test starts (spawn), ended by its pid once the test ends, whatever it does.
+SPAWNED: list[subprocess.Popen] = []
+REAP_SECONDS = 5.0
+
+
+def spawn(tmp_path: Path, argv: list[str], bufsize: int = 0) -> subprocess.Popen:
+    """A process of the relay's program, or one standing in for it, started for this test alone and held for `reap`.
+    It finds h11 where this test process found it."""
+    h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
+    env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
+        [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                            cwd=tmp_path, bufsize=bufsize)
+    SPAWNED.append(proc)
+    return proc
+
+
+def reap(procs: list[subprocess.Popen], seconds: float = REAP_SECONDS) -> None:
+    """End each process by its pid: its standard input closed, which asks a relay to stop, then at most `seconds` for it
+    to end, then SIGKILL and a wait for that, so no relay a test started outlives it, a mutant's whose stop is broken
+    included. Every pipe is closed after."""
+    for proc in list(procs):
+        if proc.poll() is None:
+            try:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=seconds)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if proc in procs:
+            procs.remove(proc)
+
+
+@pytest.fixture(autouse=True)
+def _relay_processes_end_with_their_test():
+    yield
+    reap(SPAWNED)
+
+
 class Proxy:
     """A relay run in a thread, its frames written to `out` (W1b: the capture comes on standard output at the stop)."""
 
@@ -827,14 +876,8 @@ def table(pid: int, name: str) -> list[list[str]]:
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the process's sockets from /proc")
 def test_the_program_listens_on_loopback_alone_and_holds_no_abstract_socket(upstream, tmp_path):
-    # The child finds h11 where this test process found it.
-    h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
-    env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
-        [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
-    proc = subprocess.Popen(
-        [sys.executable, str(RELAY), "--address", LOOPBACK, "--port", str(upstream.port), "--name", NAME,
-         "--scheme", "http", "--pass-credentials", "--listen-port", "0"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=tmp_path)
+    proc = spawn(tmp_path, [sys.executable, str(RELAY), "--address", LOOPBACK, "--port", str(upstream.port), "--name",
+                            NAME, "--scheme", "http", "--pass-credentials", "--listen-port", "0"], bufsize=-1)
     try:
         deadline = time.monotonic() + 15
         listening = []
@@ -1066,11 +1109,7 @@ def test_the_relays_limits_and_words_are_the_harness_readers(relay_mod):
 
 
 def child(tmp_path: Path, *words: str) -> subprocess.Popen:
-    h11_dir = Path(importlib.util.find_spec("h11").origin).parent.parent
-    env = childenv.child_env(tmp_path / "home", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=os.pathsep.join(
-        [str(ROOT / "src"), str(childenv.NOANCHOR), str(h11_dir)]))
-    return subprocess.Popen([sys.executable, str(RELAY), *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, cwd=tmp_path, bufsize=0)
+    return spawn(tmp_path, [sys.executable, str(RELAY), *words])
 
 
 def free_port() -> int:
@@ -1634,3 +1673,25 @@ def test_a_request_taken_before_the_cap_and_ended_after_it_is_in_the_capture(rel
     assert status(answers["slow"]) == 200 and answers["slow"].endswith(b"slow")
     urls = [e["request"]["url"].rsplit("/", 1)[1] for e in har["log"]["entries"]]
     assert sorted(urls) == ["second", "slow"]
+
+
+# A mutant that broke the relay's own stop left relay processes listening after their tests, since
+# the tests ended a relay only by asking it to. Every relay process a test starts is now ended by its pid once the test
+# ends: its standard input closed, a bounded wait, then SIGKILL, whatever it does.
+STUBBORN = ("import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nsys.stdin.close()\n"
+            "sys.stdout.write('r')\nsys.stdout.flush()\nwhile True:\n    time.sleep(1)")
+
+
+def test_a_relay_process_that_ignores_its_stop_is_gone_once_its_test_ends(tmp_path):
+    import signal
+
+    stubborn = spawn(tmp_path, [sys.executable, "-c", STUBBORN])
+    assert stubborn in SPAWNED
+    assert stubborn.stdout.read(1) == b"r"  # its handler is in place
+    stubborn.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    assert stubborn.poll() is None  # it ignores its stop, as a broken relay may
+    reap([stubborn], seconds=0.5)
+    assert stubborn.returncode == -signal.SIGKILL
+    with pytest.raises(ProcessLookupError):
+        os.kill(stubborn.pid, 0)
