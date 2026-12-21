@@ -447,7 +447,7 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     # Every command vm/knight-net.sh takes, read from its own case statement, is in the section's use block.
     wrapper = (ROOT / "vm" / "knight-net.sh").read_text()
     commands = re.findall(r"(?m)^  ([a-z]+)\)", wrapper.split('case "${1:-}" in', 1)[1])
-    assert set(commands) == {"create", "build", "start", "stop", "delete", "update", "status", "probe"}, commands
+    assert set(commands) == {"create", "build", "start", "stop", "delete", "update", "status", "probe", "turn", "unturn"}, commands
     for command in commands:
         assert re.search(rf"(?m)^vm/knight-net\.sh {command}\b", section), f"the knight-net section never shows vm/knight-net.sh {command}"
     # Every probe in vm/probes by its name.

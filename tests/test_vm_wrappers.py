@@ -685,12 +685,14 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert syntax_ok(path)
     assert path.stat().st_mode & 0o111, "vm/knight-net.sh is executable, as vm/knight-re.sh is"
     assert lines[0] == "#!/bin/sh" and lines[1].startswith("# knight-net: ")
-    # The usage an unknown command prints is lines 3 to 11: one line for each command, probe among them.
-    usage = lines[3:11]
+    # The usage an unknown command prints is lines 3 to 13: one line for each command, probe, turn and unturn among
+    # them.
+    usage = lines[3:13]
     assert all(line.startswith("#   vm/knight-net.sh ") for line in usage), usage
     words = {line.split()[2] for line in usage}
-    assert words == {"create", "build", "start", "stop", "delete", "update", "status", "probe"}
+    assert words == {"create", "build", "start", "stop", "delete", "update", "status", "probe", "turn", "unturn"}
     assert any(line.startswith("#   vm/knight-net.sh probe <name> ") for line in usage)
+    assert any(line.startswith("#   vm/knight-net.sh turn <address> <port> ") for line in usage)
     rewritten = (VM / "knight-re.sh").read_text()
     for old, new in RENAME:
         rewritten = rewritten.replace(old, new)
@@ -708,12 +710,14 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
     assert t5 == "replace" and old5 == ['  if [ "$profile" = run ]; then'], hunks[2]
     assert new5 == ['  rm -f "$dir/net-run.marker"', '  (set -C; : >"$dir/net-run.marker")', '  if [ "$profile" = net-run ]; then'], hunks[2]
-    # (b) the load step and (c) the probe path, as two functions, then their places in the command case.
-    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2, hunks[3]
+    # (b) the load step, (c) the probe path and (h) the turn, as functions, then their
+    # places in the command case.
+    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2 and "guest_turn() {" in new2, hunks[3]
+    assert new2.index("probe() {") < new2.index("ipv4() {") < new2.index("tcp_port() {") < new2.index("guest_turn() {"), hunks[3]
     assert t3 == "insert" and new3 == ["    load"], hunks[4]
     # (g) start boots under knight-net's own run profile, never knight-re's.
     assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[5]
-    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', USAGE % "11"], hunks[6]
+    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[6]
 
 
 def neighbour_check(path: Path) -> tuple[list[str], int, str]:
@@ -1532,6 +1536,229 @@ NET_RUN_RULES = [
 RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT} 2>/dev/null)" ]; then die "something already '
                       f'uses port {RELAY_PORT}, the net relay\'s port, which only Knight\'s relay holds while a call runs '
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
+
+
+# The turn, one fixed root script in the guest per off-lab call. The wrapper's
+# turn and unturn hold the address and port to one IPv4 literal and one port before anything reaches limactl's command
+# line, then run vm/net-turn.sh as root through the probe's path, which checks them again and reads its chain back.
+TURN_ARMS = [
+    "  turn)",
+    '    [ $# -eq 3 ] || die "turn takes an address and a port"',
+    '    ipv4 "$2" || die "turn takes one IPv4 address literal, and $2 is not one"',
+    '    tcp_port "$3" || die "turn takes one TCP port from 1 to 65535, and $3 is not one"',
+    '    guest_turn turn "$2" "$3"',
+    "    ;;",
+    "  unturn)",
+    '    [ $# -eq 1 ] || die "unturn takes nothing"',
+    "    guest_turn unturn",
+    "    ;;",
+]
+TURN = VM / "net-turn.sh"
+CHAIN = "KNIGHT_TURN"
+TURN_RULE = f"-A {CHAIN} -d 203.0.113.7/32 -p tcp -m tcp --dport 443 -j DNAT --to-destination 192.168.5.2:{RELAY_PORT}"
+# A stand-in for iptables's nat table as net-turn.sh uses it: it keeps the table in a JSON file, logs each call, and
+# prints for -S what iptables-nft prints, so the script's read-back is held to iptables's own words. FAKE_IPT_TWIST
+# makes -S show a second rule in the chain, or a second jump from `OUTPUT`, as a guest root that raced the script would.
+FAKE_IPTABLES = r"""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.environ["FAKE_IPT_STATE"]
+with open(os.environ["FAKE_IPT_LOG"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+try:
+    with open(state_path) as f:
+        chains = json.load(f)
+except FileNotFoundError:
+    chains = {"OUTPUT": []}
+args = sys.argv[1:]
+if args[:2] != ["-t", "nat"]:
+    sys.exit("fake iptables: only the nat table")
+op, rest = args[2], args[3:]
+twist = os.environ.get("FAKE_IPT_TWIST", "")
+def missing():
+    print("iptables: No chain/target/match by that name.", file=sys.stderr)
+    sys.exit(1)
+def rule(words):
+    if words[:1] == ["-j"] and len(words) == 2:
+        return "-j " + words[1]
+    p, d, dport, j, to = (words[words.index(k) + 1] for k in ("-p", "-d", "--dport", "-j", "--to-destination"))
+    return f"-d {d}/32 -p {p} -m {p} --dport {dport} -j {j} --to-destination {to}"
+if op == "-N":
+    if rest[0] in chains:
+        print("iptables: Chain already exists.", file=sys.stderr)
+        sys.exit(1)
+    chains[rest[0]] = []
+elif op == "-X":
+    if rest[0] not in chains:
+        missing()
+    if any(r == "-j " + rest[0] for rules in chains.values() for r in rules):
+        print("iptables: Too many links.", file=sys.stderr)
+        sys.exit(1)
+    del chains[rest[0]]
+elif op == "-F":
+    if rest[0] not in chains:
+        missing()
+    chains[rest[0]] = []
+elif op == "-S":
+    name = rest[0]
+    if name not in chains:
+        missing()
+    rules = list(chains[name])
+    if twist == "extra_rule" and name != "OUTPUT":
+        rules.append("-d 198.51.100.9/32 -p tcp -m tcp --dport 22 -j DNAT --to-destination 192.168.5.2:60023")
+    if twist == "double_jump" and name == "OUTPUT":
+        rules += [r for r in rules if r.startswith("-j ")]
+    head = ["-P OUTPUT ACCEPT"] if name == "OUTPUT" else [f"-N {name}"]
+    print("\n".join(head + [f"-A {name} {r}" for r in rules]))
+elif op in ("-C", "-D"):
+    chain, r = rest[0], rule(rest[1:])
+    if chain not in chains or r not in chains[chain]:
+        missing()
+    if op == "-D":
+        chains[chain].remove(r)
+elif op == "-A":
+    if rest[0] not in chains:
+        missing()
+    chains[rest[0]].append(rule(rest[1:]))
+elif op == "-I":
+    if rest[0] not in chains:
+        missing()
+    chains[rest[0]].insert(int(rest[1]) - 1, rule(rest[2:]))
+else:
+    sys.exit(f"fake iptables: {op} is not stood in")
+with open(state_path, "w") as f:
+    json.dump(chains, f)
+"""
+
+
+@pytest.fixture
+def guest(tmp_path):
+    """Run vm/net-turn.sh as the guest's root would, with the stand-in iptables first on PATH; returns a runner, the
+    table's state and the log of iptables calls."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    fake = bin_ / "iptables"
+    fake.write_text(FAKE_IPTABLES)
+    fake.chmod(0o755)
+    state, log = tmp_path / "nat.json", tmp_path / "iptables.log"
+    log.write_text("")
+
+    def run(*argv, twist="", path=f"{bin_}:/usr/bin:/bin"):
+        env = {"PATH": path, "FAKE_IPT_STATE": str(state), "FAKE_IPT_LOG": str(log), "FAKE_IPT_TWIST": twist}
+        return subprocess.run(["/bin/sh", "-s", "--", *argv], stdin=TURN.open(), capture_output=True, text=True,
+                              env=env, timeout=30, check=False)
+
+    def table():
+        import json
+
+        return json.loads(state.read_text()) if state.exists() else {"OUTPUT": []}
+
+    return SimpleNamespace(run=run, table=table, log=log)
+
+
+def test_the_turn_script_is_one_fixed_root_script_that_names_one_chain_the_relay_port_and_limas_alias():
+    from knight import netrelay
+
+    assert TURN.read_text().startswith("#!/bin/sh\n") and syntax_ok(TURN)
+    lines = code(TURN)
+    assert f"CHAIN={CHAIN}" in lines and "ALIAS=192.168.5.2" in lines and f"RELAY_PORT={netrelay.RELAY_PORT}" in lines
+    assert ipaddress_in("192.168.5.2", netrelay.LIMA_NETWORK)
+    # The nat table's `OUTPUT`, one chain, one `DNAT` rule; nothing of guard/, no other table, no fetch or install.
+    joined = "\n".join(lines)
+    assert "guard" not in joined and not re.search(r"\b(curl|wget|apt|apt-get|docker|pip|python3)\b", joined)
+    tables = re.findall(r"iptables -t (\S+)", joined)
+    assert tables and set(tables) == {"nat"}
+    assert '  iptables -t nat -A "$CHAIN" -p tcp -d "$address" --dport "$to" -j DNAT --to-destination "$ALIAS:$RELAY_PORT"' in lines
+    assert '  iptables -t nat -I OUTPUT 1 -j "$CHAIN"' in lines
+    # The comment names the rootless network process the turn rewrites by its measured driver.
+    text = TURN.read_text()
+    assert "gvisor-tap-vsock" in text and "slirp4netns" not in text and "pasta" not in text
+
+
+def ipaddress_in(address, network):
+    import ipaddress
+
+    return ipaddress.ip_address(address) in network
+
+
+def test_a_turn_sends_one_address_and_port_to_the_relay_and_reads_its_one_rule_back(guest):
+    done = guest.run("turn", "203.0.113.7", "443")
+    assert done.returncode == 0, done.stderr
+    assert guest.table() == {"OUTPUT": [f"-j {CHAIN}"], CHAIN: [TURN_RULE.split(" ", 2)[2]]}
+    calls = guest.log.read_text().splitlines()
+    # Removed first (nothing there), then the chain, its one rule, the jump, and the read-back of both.
+    assert calls[-3:] == [f"-t nat -I OUTPUT 1 -j {CHAIN}", f"-t nat -S {CHAIN}", "-t nat -S OUTPUT"], calls
+
+
+def test_a_second_turn_replaces_the_first_so_the_chain_never_holds_two(guest):
+    assert guest.run("turn", "203.0.113.7", "443").returncode == 0
+    done = guest.run("turn", "198.51.100.20", "8443")
+    assert done.returncode == 0, done.stderr
+    table = guest.table()
+    assert table["OUTPUT"] == [f"-j {CHAIN}"]
+    assert table[CHAIN] == [f"-d 198.51.100.20/32 -p tcp -m tcp --dport 8443 -j DNAT --to-destination 192.168.5.2:{RELAY_PORT}"]
+
+
+def test_unturn_removes_the_turn_reads_back_empty_and_is_idempotent(guest):
+    # With nothing ever turned it reads back empty and passes.
+    assert guest.run("unturn").returncode == 0 and guest.table() == {"OUTPUT": []}
+    assert guest.run("turn", "203.0.113.7", "443").returncode == 0
+    for _ in range(2):
+        done = guest.run("unturn")
+        assert done.returncode == 0, done.stderr
+        assert guest.table() == {"OUTPUT": []}
+
+
+@pytest.mark.parametrize("address", ["example.com", "203.0.113.7/32", "203.0.113.07", "203.0.113.256", "203.0.113", "203.0.113.7.5",
+                                     "::1", "", "1..2.3", " 203.0.113.7", "203.0.113.7;id", "203.0.113.7 ", "0x1.2.3.4",
+                                     "1234.1.1.1"])
+def test_the_turn_refuses_anything_but_one_ipv4_literal_before_it_touches_the_table(guest, address):
+    done = guest.run("turn", address, "443")
+    assert done.returncode != 0 and "one IPv4 address literal" in done.stderr, done
+    assert guest.log.read_text() == ""
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "080", "abc", "", "443 ", "-1", "99999999999999999999"])
+def test_the_turn_refuses_anything_but_one_tcp_port_before_it_touches_the_table(guest, port):
+    done = guest.run("turn", "203.0.113.7", port)
+    assert done.returncode != 0 and "one TCP port" in done.stderr, done
+    assert guest.log.read_text() == ""
+
+
+@pytest.mark.parametrize(("twist", "said"), [("extra_rule", "does not read back as the one rule"),
+                                             ("double_jump", "not once")])
+def test_a_turn_that_does_not_read_back_as_given_fails_and_leaves_no_turn(guest, twist, said):
+    done = guest.run("turn", "203.0.113.7", "443", twist=twist)
+    assert done.returncode != 0 and said in done.stderr, done
+    assert guest.table() == {"OUTPUT": []}
+
+
+def test_the_turn_fails_without_iptables_and_takes_nothing_but_its_two_commands(guest):
+    done = guest.run("turn", "203.0.113.7", "443", path="/nonexistent")
+    assert done.returncode != 0 and "iptables is not on PATH" in done.stderr
+    for argv in (("turn", "203.0.113.7"), ("turn", "203.0.113.7", "443", "x"), ("unturn", "x"), ("flush",), ()):
+        assert guest.run(*argv).returncode != 0, argv
+    assert guest.log.read_text() == ""
+
+
+def test_the_wrapper_turns_through_the_probes_path_after_holding_the_address_and_port_itself():
+    path = VM / "knight-net.sh"
+    assert syntax_ok(path)
+    assert case_arm(path, "turn") == TURN_ARMS[:6] and case_arm(path, "unturn") == TURN_ARMS[6:]
+    # The wrapper's two checks are the script's own, word for word.
+    for name in ("ipv4", "tcp_port"):
+        assert function(path, name) == function(TURN, name), name
+    body = commands(function(path, "guest_turn"))
+    run = next(i for i, line in enumerate(body) if " sandbox-exec " in line)
+    before = "\n".join(body[:run])
+    # Only an instance start booted, as the probe asks.
+    for check in ('[ "$(state)" = Running ] || die ', '[ -e "$(stamp)" ] || die ', '[ -n "$(agents)" ] || die '):
+        assert check in before, check
+    probe = next(line for line in commands(function(path, "probe")) if " sandbox-exec " in line)
+    assert sandboxed(body[run]) == sandboxed(probe)
+    assert '-f "$HERE/sandbox-run.sb"' in body[run]
+    assert body[run].endswith('"$limactl_path" shell "$NAME" -- sudo sh -s -- "$@" <"$HERE/net-turn.sh" >/dev/null 2>&1; then')
+    said = [line.strip() for line in body if re.match(r"\s*(echo|printf)\b", line)]
+    assert said == ['echo "$1: pass"', 'echo "$1: fail"']
 
 
 def test_the_relay_port_the_profile_and_the_wrapper_name_is_the_relays_own():

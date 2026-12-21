@@ -9,6 +9,8 @@
 #   vm/knight-net.sh update          copy vm/knight-net.yaml over the stopped instance's config
 #   vm/knight-net.sh status          instance state and the host agent's pid (knight doctor --role net reads the loaded profile)
 #   vm/knight-net.sh probe <name>    run vm/probes/<name>.sh as root in the guest, under sandbox-run.sb
+#   vm/knight-net.sh turn <address> <port>  run vm/net-turn.sh as root in the guest: one off-lab call to the net relay
+#   vm/knight-net.sh unturn          run vm/net-turn.sh unturn as root in the guest: no turn left
 #
 # This is vm/knight-re.sh with knight-net's name, template and build script, and blocks of
 # its own: boot refuses while knight-re runs, build loads the images knight net images
@@ -17,7 +19,8 @@
 # of its own, sandbox-net-run.sb: knight-re's run profile imported whole, plus one allow
 # for the net relay's loopback port. So start boots under it, boot
 # refuses anything on that port, and boot makes that profile's twin marker. The probe
-# path stays under sandbox-run.sb, which allows no relay port.
+# path stays under sandbox-run.sb, which allows no relay port. turn and unturn run
+# vm/net-turn.sh, the turn of one off-lab call, through the probe's path.
 #
 # The whole limactl process tree, host agent included, runs inside a macOS sandbox
 # profile. Lima's user-mode network dials out from the host agent on the guest's
@@ -273,6 +276,50 @@ probe() {
   fi
 }
 
+# One IPv4 literal in its one spelling, and one TCP port: vm/net-turn.sh's own two checks, word for word, so only
+# digits and dots reach limactl's command line, which a shell in the guest reads.
+ipv4() {
+  case "$1" in ''|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+  old=$IFS; IFS=.
+  # shellcheck disable=SC2086 # split on dots alone; the case above let through digits and dots only
+  set -- $1
+  IFS=$old
+  [ $# -eq 4 ] || return 1
+  for octet do
+    case "$octet" in 0) ;; 0*) return 1 ;; esac
+    [ "${#octet}" -le 3 ] && [ "$octet" -le 255 ] || return 1
+  done
+}
+
+tcp_port() {
+  case "$1" in ''|*[!0-9]*|0*) return 1 ;; esac
+  [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+
+# The turn of one off-lab call: vm/net-turn.sh runs as root in the guest through the probe's
+# path, limactl shell inside sandbox-run.sb with the scrubbed environment and boot's parameters. The script checks
+# the address and port again as root and reads its chain back. Its output is discarded; only its exit code is printed.
+guest_turn() {
+  [ "$(state)" = Running ] || die "instance is $(state); vm/knight-net.sh start first"
+  [ -e "$(stamp)" ] || die "knight-net was not started by vm/knight-net.sh start; stop it, then start"
+  [ -n "$(agents)" ] || die "no host agent of this instance runs; vm/knight-net.sh stop, then start"
+  dir=$(instance_dir)
+  [ -d "$dir/tmp" ] || die "$dir/tmp is missing; vm/knight-net.sh stop, then start"
+  lima_home=$(cd "$LIMA_HOME" && pwd -P)
+  home=$(cd "$HOME" && pwd -P)
+  limactl_path=$(realpath "$(command -v limactl)")
+  cd /
+  if env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LIMA_HOME="$lima_home" TMPDIR="$dir/tmp" \
+    sandbox-exec -D "INSTANCE_DIR=$dir" -D "VM_DIR=$HERE" -D "HOME=$home" \
+      -D "LIMA_HOME=$lima_home" -D "LIMACTL=$limactl_path" -f "$HERE/sandbox-run.sb" \
+      "$limactl_path" shell "$NAME" -- sudo sh -s -- "$@" <"$HERE/net-turn.sh" >/dev/null 2>&1; then
+    echo "$1: pass"
+  else
+    echo "$1: fail"
+    exit 1
+  fi
+}
+
 case "${1:-}" in
   create)
     [ "$(state)" = Missing ] || die "instance already exists ($(state))"
@@ -307,5 +354,15 @@ case "${1:-}" in
     if [ "$(state)" = Running ]; then echo "host agent pid: $(cat "$(instance_dir)/ha.pid")"; fi
     ;;
   probe) probe "${2:-}" ;;
-  *) sed -n '3,11p' "$0" | sed 's/^# //'; exit 2 ;;
+  turn)
+    [ $# -eq 3 ] || die "turn takes an address and a port"
+    ipv4 "$2" || die "turn takes one IPv4 address literal, and $2 is not one"
+    tcp_port "$3" || die "turn takes one TCP port from 1 to 65535, and $3 is not one"
+    guest_turn turn "$2" "$3"
+    ;;
+  unturn)
+    [ $# -eq 1 ] || die "unturn takes nothing"
+    guest_turn unturn
+    ;;
+  *) sed -n '3,13p' "$0" | sed 's/^# //'; exit 2 ;;
 esac
