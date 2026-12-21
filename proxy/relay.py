@@ -48,6 +48,16 @@ with HAR's `headers` list left empty. A websocket's two streams are kept the sam
 whose head went upstream before the browser closed its connection keeps its entry, with browser_gone. The
 `_proxy` block holds the counts, every refusal and whether the call failed.
 
+A timeout reading the target is a refusal of its own, upstream_failed
+with shape timeout, on the cut path, never an end of the reply. After any answer to a refused request the close is
+staged: the write side is shut and what the browser still sends is read and dropped within DRAIN_SECONDS and
+DRAIN_BYTES, so it reads the answer and not a reset. Hop-by-hop headers (HOP_BY_HOP, and every name a Connection
+header lists) are removed in both directions. A target's 407 reaches the browser as a 502, upstream_failed with shape
+proxy_challenge, so Chromium never reads a target's challenge as the relay's. In read-only mode each request takes an
+upstream connection of its own, sent with Connection: close and closed after its reply, so a reply can answer its own
+request alone. The relay adds no Via header, on purpose: it would name the relay to the target, a fingerprint for no
+gain, since the relay dials one fixed address and has no loop to detect.
+
 Standard output carries frames alone, the egress proxy's (egress/serve.py): a four byte big-endian length, a kind byte
 and the body, read by src/knight/relaycall.py, which holds each to its own table. Once it listens, an E frame with the
 ready event, which names its mode and how many markers it took; then an E frame for each request it refused, naming
@@ -96,7 +106,15 @@ NAME_RE = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a
 LENGTH_VALUE = re.compile(rb" ?[0-9]+")
 CHUNK_LINE = re.compile(rb"(?:\r\n)?[0-9A-Fa-f]+\r\n")
 HEAD_END = re.compile(rb"\n\r?\n")
-DROPPED = frozenset({b"proxy-connection", b"proxy-authorization"})
+# The hop-by-hop headers, removed in both directions with every name a Connection header lists (RFC 9110 section 7.6.1).
+# h11 writes the framing headers itself. Upgrade and Connection stay on a websocket upgrade the relay
+# honours, and on its 101, which need them.
+HOP_BY_HOP = frozenset({b"connection", b"keep-alive", b"te", b"trailer", b"upgrade", b"proxy-authenticate",
+                        b"proxy-authentication-info", b"proxy-connection", b"proxy-authorization"})
+# The staged close after a refusal: what the browser still sends is read and dropped for at most
+# this long and this many bytes, after the answer and the write side's shutdown, so it reads the answer, not a reset.
+DRAIN_SECONDS = 1.0
+DRAIN_BYTES = 1024 * 1024
 MARKER_RE = re.compile(r"[A-Za-z0-9._~-]{8,512}")
 MARKER_SHOWN = "[marker]"
 # The mode the relay runs in: read-only unless the command line names the other; relaycall.MODE is the first.
@@ -340,6 +358,16 @@ def header_lines(head: bytes) -> str:
     return hashlib.sha256(head[head.index(b"\r\n") + 2:]).hexdigest()
 
 
+def end_to_end(headers: Iterable[tuple[bytes, bytes]], keep_upgrade: bool = False) -> list[tuple[bytes, bytes]]:
+    """`headers` with every hop-by-hop header removed, and every name a Connection header lists, as written. With
+    `keep_upgrade`, for a websocket upgrade the relay honours and its 101, Upgrade and Connection stay."""
+    items = list(headers)
+    listed = {part.strip().lower() for name, value in items if name.lower() == b"connection" for part in value.split(b",")}
+    kept = {b"upgrade", b"connection"} if keep_upgrade else set()
+    return [(name, value) for name, value in items
+            if name.lower() in kept or (name.lower() not in HOP_BY_HOP and name.lower() not in listed)]
+
+
 def upgrade_asked(request: h11.Request) -> bool:
     """Whether the request asks for an upgrade: an Upgrade header, an upgrade token in Connection, or HTTP2-Settings."""
     tokens = {token.strip().lower() for name, value in request.headers if name == b"connection"
@@ -390,8 +418,15 @@ class Session:
     # Reading.
 
     def recv(self, sock: socket.socket) -> bytes:
+        """The bytes here now; b"" at the end of the stream. A timeout reading the target is a refusal of its own,
+        upstream_failed with shape timeout: read as an end, it would end a reply framed until close
+        as if whole, and the browser would get its end marker. Any other error is an end."""
         try:
             return sock.recv(RECV)
+        except TimeoutError:
+            if self.up is not None and sock is self.up.sock:
+                raise Refused("upstream_failed", "knight", "timeout", "target", 502) from None
+            return b""
         except OSError:
             return b""
 
@@ -520,14 +555,18 @@ class Session:
             return True
         path = self.path(request)
         self.read_only(request)
-        self.upgrade(request)
+        upgrading = self.upgrade(request)
         exchange = self.exchange
         assert exchange is not None
         exchange.url = (self.relay.origin.url + path.decode("latin-1"))[:URL_MAX]
         if not self.relay.take():
             raise Refused("request_refused", "knight", "request_cap", "browser", 502)
         up = self.dial()
-        headers = [(name, value) for name, value in request.headers.raw_items() if name.lower() not in DROPPED]
+        headers = end_to_end(request.headers.raw_items(), keep_upgrade=upgrading)
+        if self.relay.read_only:
+            # One request per upstream connection: a reply can answer its own request alone, and the
+            # guard's count of connections let out equals the requests forwarded.
+            headers.append((b"Connection", b"close"))
         self.send_up(up, h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1"))
         self.relay.count("requests_forwarded", 1)
         while True:
@@ -551,7 +590,9 @@ class Session:
             return False
         self.relay.record(exchange)
         self.exchange = None
-        if up.conn.our_state is h11.DONE and up.conn.their_state is h11.DONE:
+        if self.relay.read_only:
+            self.close_up()
+        elif up.conn.our_state is h11.DONE and up.conn.their_state is h11.DONE:
             up.conn.start_next_cycle()
         else:
             self.close_up()
@@ -566,6 +607,9 @@ class Session:
         self.response_raw = None
         while True:
             batch = self.target_batch(up)
+            if any(isinstance(event, h11.Response) and event.status_code == 407 for event, _ in batch):
+                # A target's proxy challenge would be read by Chromium as the relay's.
+                raise Refused("upstream_failed", "knight", "proxy_challenge", "target", 502)
             try:
                 out = self.pass_on(batch, exchange)
             except h11.LocalProtocolError:
@@ -590,7 +634,8 @@ class Session:
         for event, _ in batch:
             if isinstance(event, h11.InformationalResponse):
                 head = written(self.browser.conn, h11.InformationalResponse(
-                    status_code=event.status_code, headers=event.headers.raw_items(), reason=event.reason))
+                    status_code=event.status_code, reason=event.reason,
+                    headers=end_to_end(event.headers.raw_items(), keep_upgrade=event.status_code == 101)))
                 out += head
                 if event.status_code == 101:
                     exchange.status = 101
@@ -598,7 +643,7 @@ class Session:
                     exchange.response_headers = header_lines(head)
             elif isinstance(event, h11.Response):
                 head = written(self.browser.conn, h11.Response(
-                    status_code=event.status_code, headers=event.headers.raw_items(), reason=event.reason))
+                    status_code=event.status_code, headers=end_to_end(event.headers.raw_items()), reason=event.reason))
                 out += head
                 exchange.status = event.status_code
                 exchange.head_at = time.monotonic()
@@ -778,7 +823,32 @@ class Session:
             try:
                 self.browser.sock.sendall(ANSWERS[refused.status])
             except OSError:
-                pass
+                return
+            self.drain()
+
+    def drain(self) -> None:
+        """The staged close after an answer: the write side is shut, so the browser reads the whole
+        answer and an end of stream, and what it still sends is read and dropped, at most DRAIN_BYTES for at most
+        DRAIN_SECONDS, so closing with its bytes unread never resets the connection under the answer."""
+        sock = self.browser.sock
+        end = time.monotonic() + DRAIN_SECONDS
+        taken = 0
+        try:
+            sock.shutdown(socket.SHUT_WR)
+            while taken < DRAIN_BYTES and not self.relay.stopping.is_set():
+                left = end - time.monotonic()
+                if left <= 0:
+                    return
+                sock.settimeout(min(left, TICK))
+                try:
+                    data = sock.recv(RECV)
+                except TimeoutError:
+                    continue
+                if not data:
+                    return
+                taken += len(data)
+        except OSError:
+            return
 
 
 class Relay:

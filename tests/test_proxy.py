@@ -1234,3 +1234,115 @@ def test_each_limit_the_relay_and_its_reader_both_hold_is_one_value(relay_mod, n
     from knight import relaycall
 
     assert getattr(relay_mod, name) == getattr(relaycall, name), name
+
+
+# The relay as it is wired. Each test below failed before W1c.
+
+
+def test_w1c_a_reply_cut_by_a_timeout_is_refused_as_timeout_and_never_ended_for_the_browser(relay_mod, tmp_path,
+                                                                                           monkeypatch):
+    # Session.recv read every OSError as an empty read, so a timeout in a reply framed until close ended it as if
+    # whole, and the browser got the end marker. A timeout is its own refusal now, on the cut path.
+    monkeypatch.setattr(relay_mod, "IO_TIMEOUT", 0.5)
+    staged = Staged(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhalf", b"rest")
+    upstream = Upstream([staged])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        with connect(proxy.port) as s:
+            s.sendall(get(proxy, upstream, "/slow"))
+            answer = read_all(s)
+        staged.go.set()
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert answer.startswith(b"HTTP/1.1 200 ") and b"half" in answer
+    assert not answer.endswith(b"0\r\n\r\n"), answer
+    assert [(r["refusal"], r["shape"], r["direction"]) for r in refusals(har)] == [("upstream_failed", "timeout", "target")]
+
+
+def test_w1c_a_request_refused_on_its_head_while_its_body_still_comes_gets_its_whole_403(relay_mod, upstream, tmp_path):
+    # The relay closed at once after a refusal, so a request whose body was still arriving got a reset in place of
+    # the 403, and Chromium may send it again. The close is staged now: the answer, the write side shut, what is left
+    # read and dropped within a bound of time and bytes, then the close. The browser reads the whole 403 and an end of
+    # stream, and the rest of its body is taken, not reset.
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(b"POST " + proxy.url(upstream, "/up") + b" HTTP/1.1\r\nHost: " + host
+                      + b"\r\nContent-Length: %d\r\n\r\n" % (8 * 1024 * 1024) + b"x" * 65536)
+            answer = b""
+            while len(answer) < len(relay_mod.ANSWERS[403]):
+                chunk = s.recv(65536)
+                assert chunk, answer
+                answer += chunk
+            assert s.recv(1) == b""  # the relay's write side is shut: an end of stream, never a reset
+            time.sleep(0.2)
+            for _ in range(4):
+                s.sendall(b"x" * 65536)  # still taken and dropped, within the bound
+            s.shutdown(socket.SHUT_WR)
+    finally:
+        proxy.relay.stop()
+    assert answer == relay_mod.ANSWERS[403] and upstream.connections == []
+
+
+HOP = (b"Keep-Alive: timeout=5\r\nTE: trailers\r\nTrailer: X-Sum\r\nProxy-Authenticate: Basic\r\n"
+       b"Proxy-Authentication-Info: x\r\nX-Hop: 1\r\nConnection: x-hop, keep-alive\r\n")
+
+
+def test_w1c_hop_by_hop_headers_are_removed_in_both_directions(relay_mod, tmp_path):
+    # The relay passed every hop-by-hop header on, both ways, and every name a Connection header lists.
+    origin_hop = HOP.replace(b"Connection: x-hop, keep-alive\r\n", b"")
+    upstream = Upstream([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" + origin_hop + b"Connection: close, x-hop\r\n\r\nok"])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        answer = talk(proxy.port, get(proxy, upstream, "/h", extra=HOP))
+        proxy.relay.stop()
+    finally:
+        upstream.close()
+    sent = upstream.requests[0][0].lower()
+    told = answer.split(b"\r\n\r\n", 1)[0].lower()
+    for name in (b"keep-alive:", b"te:", b"trailer:", b"proxy-authenticate:", b"proxy-authentication-info:", b"x-hop:"):
+        assert name not in sent, name
+        assert name not in told, name
+    assert b"\r\nconnection: x-hop" not in sent and b"connection: close, x-hop" not in told
+    assert status(answer) == 200 and answer.endswith(b"ok")
+
+
+def test_w1c_an_origins_407_reaches_the_browser_as_a_502_with_its_own_shape(relay_mod, tmp_path):
+    # Chromium must never read a target's proxy challenge as the relay's.
+    upstream = Upstream([reply(b"", b"407 Proxy Authentication Required", b"Proxy-Authenticate: Basic realm=x\r\n")])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        answer = talk(proxy.port, get(proxy, upstream, "/p"))
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert answer == relay_mod.ANSWERS[502]
+    assert [(r["refusal"], r["shape"], r["direction"]) for r in refusals(har)] == \
+        [("upstream_failed", "proxy_challenge", "target")]
+
+
+def test_w1c_in_read_only_mode_each_request_takes_its_own_upstream_connection(relay_mod, tmp_path):
+    # Bytes an origin sends after a reply were read as the reply to the next request on the same connection, so
+    # the capture could pair a reply with the wrong request. In read-only mode a request says Connection: close and
+    # the relay closes after its reply, so a reply can answer its own request alone.
+    ahead = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none" + b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged"
+    upstream = Upstream([ahead, reply(b"two")])
+    try:
+        proxy = read_only(relay_mod, upstream, tmp_path)
+        host = f"{NAME}:{upstream.port}".encode()
+        with connect(proxy.port) as s:
+            for path in (b"/1", b"/2"):
+                s.sendall(b"GET " + proxy.url(upstream, path.decode()) + b" HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+                time.sleep(0.3)
+            s.shutdown(socket.SHUT_WR)
+            answer = read_all(s)
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert b"forged" not in answer and answer.endswith(b"two")
+    assert len(upstream.connections) == 2
+    assert all(b"\r\nconnection: close\r\n" in head.lower() for head, _ in upstream.requests)
+    assert [e["response"]["content"]["_size"] for e in har["log"]["entries"]] == [3, 3]
+    assert har["log"]["_proxy"]["counts"]["upstream_connections"] == 2
