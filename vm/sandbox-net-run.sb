@@ -1,0 +1,18 @@
+(version 1)
+; knight-net run phase: knight-re's run profile, imported
+; whole, then one allow, TCP to the net relay's one loopback port. knight-re's own profile does not change.
+; For an off-lab call Knight runs one net relay on the Mac (src/knight/netrelay.py), listening on 127.0.0.1:60023 and
+; dialling only the call's approved address and port. Inside the guest the call's turn rewrites that address and port
+; to Lima's host alias at this port; the connection the turn rewrites is made by the guest's rootless network process
+; (rootlesskit with gvisor-tap-vsock, measured on the Mac on 2026-12-21). The host agent dials the alias on the guest's
+; behalf, to the Mac's loopback, which this allow lets through and nothing else.
+(import (string-append (param "VM_DIR") "/sandbox-run.sb"))
+; After the import, never before: the last rule that matches wins, so this allow overrides sandbox-run.sb's deny of
+; every outbound IP for this one port. Placed before the import it was denied (the Mac's check 2, 2026-12-21).
+; "localhost" in a sandbox filter matches every address the Mac owns, as for port 60022, so the wrapper refuses to
+; boot while anything uses this port, and the relay listens on 127.0.0.1 alone by its own code. With no call open
+; nothing listens here, and the alias port reaches nothing.
+(allow network-outbound (remote tcp "localhost:60023"))
+; Marker, the twin of sandbox-run.sb's: vm/knight-net.sh creates net-run.marker beside run.marker and build.marker;
+; this profile alone denies reading it, so sandbox_check on the host agent tells this profile from knight-re's.
+(deny file-read* (literal (string-append (param "INSTANCE_DIR") "/net-run.marker")))

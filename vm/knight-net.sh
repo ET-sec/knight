@@ -3,17 +3,21 @@
 #
 #   vm/knight-net.sh create          create the instance from vm/knight-net.yaml
 #   vm/knight-net.sh build           start under sandbox-build.sb, run vm/provision-net.sh, load the exported images
-#   vm/knight-net.sh start           start under sandbox-run.sb (no IP route at all)
+#   vm/knight-net.sh start           start under sandbox-net-run.sb (sandbox-run.sb plus the net relay's one loopback port)
 #   vm/knight-net.sh stop            graceful stop, then force after 60 s
 #   vm/knight-net.sh delete          stop and delete the instance and its disk
 #   vm/knight-net.sh update          copy vm/knight-net.yaml over the stopped instance's config
 #   vm/knight-net.sh status          instance state and the host agent's pid (knight doctor --role net reads the loaded profile)
 #   vm/knight-net.sh probe <name>    run vm/probes/<name>.sh as root in the guest, under sandbox-run.sb
 #
-# This is vm/knight-re.sh with knight-net's name, template and build script, and three
-# blocks of its own: boot refuses while knight-re runs, build loads the images knight net
-# images export wrote, and probe runs one of the fixed root probes (decision 0020, as
-# amended). knight-net uses knight-re's sandbox profiles unchanged.
+# This is vm/knight-re.sh with knight-net's name, template and build script, and blocks of
+# its own: boot refuses while knight-re runs, build loads the images knight net images
+# export wrote, and probe runs one of the fixed root probes (decision 0020, as amended).
+# knight-net builds under knight-re's build profile unchanged and runs under a run profile
+# of its own, sandbox-net-run.sb: knight-re's run profile imported whole, plus one allow
+# for the net relay's loopback port. So start boots under it, boot
+# refuses anything on that port, and boot makes that profile's twin marker. The probe
+# path stays under sandbox-run.sb, which allows no relay port.
 #
 # The whole limactl process tree, host agent included, runs inside a macOS sandbox
 # profile. Lima's user-mode network dials out from the host agent on the guest's
@@ -76,6 +80,9 @@ boot() {
   # everywhere, TCP and UDP, before Lima's forwarder takes 127.0.0.1:60022.
   # lsof's exit status says whether every selector matched, so read its output instead.
   if [ -n "$(lsof -nP -t -iTCP:60022 -iUDP:60022 2>/dev/null)" ]; then die "something already uses port 60022 (lsof -nP -iTCP:60022 -iUDP:60022)"; fi
+  # knight-net's run profile allows the net relay's port, 60023, on every address the Mac owns too. Only Knight's
+  # relay may hold it, on 127.0.0.1 alone and only while a call runs, so nothing may when the VM boots.
+  if [ -n "$(lsof -nP -t -iTCP:60023 -iUDP:60023 2>/dev/null)" ]; then die "something already uses port 60023, the net relay's port, which only Knight's relay holds while a call runs (lsof -nP -iTCP:60023 -iUDP:60023)"; fi
   if desktop_running; then die "Docker Desktop is running; quit it first (both VMs do not fit in memory)"; fi
   # knight-re does not fit beside knight-net either (decision 0020, as amended): any Lima host agent whose pidfile is
   # knight-re's, under any Lima home, matched by fields as agents matches this instance's.
@@ -102,7 +109,10 @@ boot() {
   # Removed first and created with noclobber, so a planted symlink is never followed.
   rm -f "$dir/run.marker" "$dir/build.marker"
   (set -C; : >"$dir/run.marker"; : >"$dir/build.marker")
-  if [ "$profile" = run ]; then
+  # The twin for knight-net's own run profile, which imports sandbox-run.sb and so denies run.marker too.
+  rm -f "$dir/net-run.marker"
+  (set -C; : >"$dir/net-run.marker")
+  if [ "$profile" = net-run ]; then
     mkdir -p "$STATE"
     : >"$(stamp)"
   fi
@@ -282,7 +292,7 @@ case "${1:-}" in
     # Before the trap stops the VM: the build profile is the only phase that loads images.
     load
     ;;
-  start) boot run ;;
+  start) boot net-run ;;
   stop) stop ;;
   delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;
   update)

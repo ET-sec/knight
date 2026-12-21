@@ -679,7 +679,7 @@ def test_provision_net_pulls_only_pinned_images_and_the_lab_digest_is_the_compos
 USAGE = """  *) sed -n '3,%sp' "$0" | sed 's/^# //'; exit 2 ;;"""
 
 
-def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_three_blocks():
+def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_own_blocks():
     path = VM / "knight-net.sh"
     lines = path.read_text().splitlines()
     assert syntax_ok(path)
@@ -698,14 +698,22 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     hunks = [(tag, base[i1:i2], net[j1:j2])
              for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base, net, autojunk=False).get_opcodes()
              if tag != "equal"]
-    assert len(hunks) == 4, hunks
-    (t1, old1, new1), (t2, _, new2), (t3, _, new3), (t4, old4, new4) = hunks
+    assert len(hunks) == 7, hunks
+    (t0, _, new0), (t1, old1, new1), (t5, old5, new5), (t2, _, new2), (t3, _, new3), (t6, old6, new6), (t4, old4, new4) = hunks
+    # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
+    # since knight-net's run profile allows that port on every address the Mac owns.
+    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL], hunks[0]
     # (a) boot refuses beside knight-re where knight-re's boot refuses beside knight-net: one check, the other name.
-    assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[0]
+    assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[1]
+    # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
+    assert t5 == "replace" and old5 == ['  if [ "$profile" = run ]; then'], hunks[2]
+    assert new5 == ['  rm -f "$dir/net-run.marker"', '  (set -C; : >"$dir/net-run.marker")', '  if [ "$profile" = net-run ]; then'], hunks[2]
     # (b) the load step and (c) the probe path, as two functions, then their places in the command case.
-    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2, hunks[1]
-    assert t3 == "insert" and new3 == ["    load"], hunks[2]
-    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', USAGE % "11"], hunks[3]
+    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2, hunks[3]
+    assert t3 == "insert" and new3 == ["    load"], hunks[4]
+    # (g) start boots under knight-net's own run profile, never knight-re's.
+    assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[5]
+    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', USAGE % "11"], hunks[6]
 
 
 def neighbour_check(path: Path) -> tuple[list[str], int, str]:
@@ -1508,6 +1516,87 @@ def test_a_probe_name_comes_from_the_probes_folder_and_runs_under_the_run_profil
     said = [line.strip() for line in body if re.match(r"\s*(echo|printf)\b", line)]
     assert said == ['echo "probe $name: pass"', 'echo "probe $name: fail"']
     assert case_arm(path, "probe") == ['  probe) probe "${2:-}" ;;']
+
+
+# knight-net's run profile of its own. It imports
+# knight-re's run profile whole and then adds one allow, TCP to the net relay's one loopback port (form B, measured on
+# the Mac on 2026-12-21: the last rule that matches wins, so the allow must come after the import's deny of every
+# outbound IP, and an allow placed before the import was denied). knight-re's profile does not change.
+RELAY_PORT = 60023
+NET_RUN_RULES = [
+    "(version 1)",
+    '(import (string-append (param "VM_DIR") "/sandbox-run.sb"))',
+    f'(allow network-outbound (remote tcp "localhost:{RELAY_PORT}"))',
+    '(deny file-read* (literal (string-append (param "INSTANCE_DIR") "/net-run.marker")))',
+]
+RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT} 2>/dev/null)" ]; then die "something already '
+                      f'uses port {RELAY_PORT}, the net relay\'s port, which only Knight\'s relay holds while a call runs '
+                      f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
+
+
+def profile_rules(text: str) -> list[str]:
+    """A sandbox profile's rules: its lines with comments and blank lines left out."""
+    return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(";")]
+
+
+def allow_follows_import(rules: list[str]) -> bool:
+    """Whether the relay port's one allow comes after the import of sandbox-run.sb, whose deny it must override."""
+    allow = f'(allow network-outbound (remote tcp "localhost:{RELAY_PORT}"))'
+    imported = '(import (string-append (param "VM_DIR") "/sandbox-run.sb"))'
+    return rules.count(allow) == 1 and rules.count(imported) == 1 and rules.index(imported) < rules.index(allow)
+
+
+def test_knight_nets_run_profile_is_knight_res_run_profile_then_one_allow_for_the_relay_port():
+    rules = profile_rules((VM / "sandbox-net-run.sb").read_text())
+    # sandbox-run.sb's rules, imported whole, plus exactly one allow, and the twin of the run
+    # profile's marker so doctor can name this profile.
+    assert rules == NET_RUN_RULES
+    assert [r for r in rules if r.startswith("(allow ")] == [NET_RUN_RULES[2]]
+    # The allow is TCP to localhost at the one port, never UDP, never a wider host or port.
+    assert "(remote tcp " in NET_RUN_RULES[2] and "udp" not in NET_RUN_RULES[2] and "*" not in NET_RUN_RULES[2]
+    # The allow comes after the import.
+    assert allow_follows_import(rules)
+    # knight-re's run profile is unchanged: it still allows the SSH forwarder alone and names no relay port.
+    run = (VM / "sandbox-run.sb").read_text()
+    assert [r for r in profile_rules(run) if r.startswith("(allow network")] == ['(allow network-outbound (remote tcp "localhost:60022"))']
+    assert str(RELAY_PORT) not in run and "net-run" not in run
+    assert "net-run" not in (VM / "knight-re.sh").read_text()
+
+
+def test_the_order_check_fails_a_profile_whose_allow_comes_before_the_import():
+    # The Mac's control: with the allow placed before the import the port was denied, so the
+    # order check must fail that profile, as it fails one with the allow missing or doubled.
+    rules = profile_rules((VM / "sandbox-net-run.sb").read_text())
+    reversed_ = [rules[0], rules[2], rules[1], *rules[3:]]
+    assert allow_follows_import(rules) and not allow_follows_import(reversed_)
+    assert not allow_follows_import([r for r in rules if "localhost" not in r])
+    assert not allow_follows_import([*rules, rules[2]])
+
+
+def test_knight_net_starts_under_its_own_run_profile_and_refuses_anything_on_the_relay_port():
+    path = VM / "knight-net.sh"
+    assert syntax_ok(path)
+    assert case_arm(path, "start") == ["  start) boot net-run ;;"]
+    assert "    boot build" in case_arm(path, "build")
+    boot = commands(function(path, "boot"))
+    started = next(i for i, line in enumerate(boot) if " sandbox-exec " in line)
+    assert boot[started].count('-f "$HERE/sandbox-$profile.sb"') == 1
+    # Anything on the relay's port, on any address, TCP or UDP, is refused before the markers, the stamp and the start.
+    refusal = boot.index(RELAY_PORT_REFUSAL)
+    ssh = next(i for i, line in enumerate(boot) if "-iTCP:60022 -iUDP:60022" in line)
+    markers = boot.index('  rm -f "$dir/run.marker" "$dir/build.marker"')
+    assert ssh < refusal < markers < started
+    # The twin marker is made as the other two are, removed first and created with noclobber, and only a boot under
+    # knight-net's own run profile leaves the stamp build refuses.
+    twin = boot.index('  rm -f "$dir/net-run.marker"')
+    assert boot[twin + 1] == '  (set -C; : >"$dir/net-run.marker")' and markers < twin < started
+    stamp = boot.index('  if [ "$profile" = net-run ]; then')
+    assert twin < stamp < started and '  if [ "$profile" = run ]; then' not in boot
+    # The probe path stays under knight-re's run profile, which allows no relay port.
+    assert '-f "$HERE/sandbox-run.sb"' in "\n".join(commands(function(path, "probe")))
+    # The usage says which profile start boots under.
+    usage = path.read_text().splitlines()[3:11]
+    assert next(line for line in usage if line.startswith("#   vm/knight-net.sh start ")).endswith("start under sandbox-net-run.sb (sandbox-run.sb plus the net relay's one loopback port)")
 
 
 # The tests cut a probe's Python out of its heredoc

@@ -207,7 +207,7 @@ knight tools install       # once per Knight home, typed at the operator's own t
 knight net images export   # with Docker Desktop on and knight-net stopped: the images knight-net runs, into knight-net-images beside LIMA_HOME
 vm/knight-net.sh create    # once: the instance from vm/knight-net.yaml
 vm/knight-net.sh build     # under the build profile: vm/provision-net.sh, then load the exported images; build runs once per instance: vm/knight-net.sh delete, then create
-vm/knight-net.sh start     # under the run profile: no IP route at all
+vm/knight-net.sh start     # under knight-net's own run profile: no IP route but the net relay's one loopback port
 knight doctor --role net   # knight-net, net runtimes and net images must each read ok before a knight-net call
 knight lab up --net        # Juice Shop on knight-net's lab network
 vm/knight-net.sh probe no-route   # one of the fixed root probes in vm/probes; prints pass or fail
@@ -217,7 +217,7 @@ vm/knight-net.sh update    # after editing vm/knight-net.yaml: copies it over th
 vm/knight-net.sh delete    # the instance and its disk
 ```
 
-`vm/knight-net.sh` is `vm/knight-re.sh` with knight-net's name, template and build script, and three blocks of its own. Its boot refuses while knight-re's host agent runs, as knight-re's refuses while knight-net's runs. Its `build` loads the exported images after `vm/provision-net.sh`. Its `probe` runs one of the fixed root probes. Everything section 3 says of `build` and `start` holds for it: `build` stops the VM on every exit and refuses an instance that has booted under the run profile, the record of that boot lives in `~/.knight/knight-net/`, and `start` refuses a shared Lima config or an instance config that differs from `vm/knight-net.yaml`. Only `vm/knight-net.sh` starts knight-net inside a profile, and the operator rules of section 7 apply to it word for word.
+`vm/knight-net.sh` is `vm/knight-re.sh` with knight-net's name, template and build script, and blocks of its own. Its boot refuses while knight-re's host agent runs, as knight-re's refuses while knight-net's runs. Its `start` boots under a run profile of its own, `vm/sandbox-net-run.sb`: knight-re's run profile imported whole, then one allow, TCP to `localhost:60023`, the port of the net relay ([decision 0020](decisions/0020-knight-re-confined-vm.md), point 6). Because `localhost` there matches every address the Mac owns, its boot refuses while anything uses that port, as for 60022; with no call open nothing listens there, so the port reaches nothing. Its `build` loads the exported images after `vm/provision-net.sh`. Its `probe` runs one of the fixed root probes. Everything section 3 says of `build` and `start` holds for it: `build` stops the VM on every exit and refuses an instance that has booted under the run profile, the record of that boot lives in `~/.knight/knight-net/`, and `start` refuses a shared Lima config or an instance config that differs from `vm/knight-net.yaml`. Only `vm/knight-net.sh` starts knight-net inside a profile, and the operator rules of section 7 apply to it word for word.
 
 ### Image export and load
 
@@ -274,7 +274,7 @@ A call that ends `unstopped` on knight-net's daemon prints on the terminal of `k
 
 ### Residual risks
 
-What knight-net's design leaves open. Section 10's residuals of the limactl tree apply to knight-net as written, since it runs under the same profiles.
+What knight-net's design leaves open. Section 10's residuals of the limactl tree apply to knight-net as written, since it builds under the same build profile and its run profile is knight-re's plus one loopback port.
 
 | Residual | Risk | What bounds it | What would close it |
 |---|---|---|---|
