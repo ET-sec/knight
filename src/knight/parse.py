@@ -620,17 +620,27 @@ def _api_endpoint(doc: dict[str, Any], n: int, scripts: dict[str, str | None]) -
 
 
 API_MAP_UNLISTED = "the api map output names a script the harness did not list for the call"
+API_MAP_UNLISTED_PAGE = "the api map output names a page the harness did not list for the call"
 
 
-def api_map_check(records: list[dict[str, Any]], listed: Any) -> None:
-    """Refuse (ParseError) api_map_v1's candidates when one names a script that is not on `listed`, the call's own
-    api_map_scripts, the list the harness built and handed the tool: api_map_v1 holds each candidate to a script record
-    of the same output, and this holds that script to the call, so a script the tool names on its word alone is refused
-    as the parser's, in fixed words."""
-    scripts = frozenset(listed) if isinstance(listed, (list, tuple)) else frozenset()
+def api_map_check(records: list[dict[str, Any]], listed: Any, *, pages: bool = False) -> None:
+    """Refuse (ParseError) api_map_v1's candidates when one names a source that is not on `listed`, the list the
+    harness built and handed the tool for this call: api_map_v1 holds each candidate to a record of the same output,
+    and this holds that record to the call, so a source the tool names on its word alone is refused as the parser's,
+    in fixed words.
+
+    A static map (`pages` false) lists scripts, the call's api_map_scripts: each candidate's source is one of them, with
+    the script's digest as text. A browser map (`pages` true, a profile that maps pages) lists pages, the call's
+    api_map_pages: each candidate's source is one of them, with no digest, since the browser mapper hashes no page."""
+    allowed = frozenset(item for item in listed if isinstance(item, str)) if isinstance(listed, (list, tuple)) else frozenset()
     for record in records:
         source = record.get("source")
-        if not isinstance(source, dict) or source.get("path") not in scripts:
+        path = source.get("path") if isinstance(source, dict) else None
+        digest = source.get("sha256") if isinstance(source, dict) else None
+        if pages and (not isinstance(source, dict) or not isinstance(path, str) or path not in allowed
+                      or digest is not None):
+            raise ParseError(API_MAP_UNLISTED_PAGE)
+        if not pages and (not isinstance(path, str) or path not in allowed or not isinstance(digest, str)):
             raise ParseError(API_MAP_UNLISTED)
 
 

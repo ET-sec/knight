@@ -754,3 +754,37 @@ def test_a_browser_map_held_once_its_guard_is_up_is_handed_back_before_its_relay
     result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader, held=lambda: bool(armed))
     assert result.held_back and result.reasons == [run.HELD_BEFORE_COMMIT], result.reasons
     assert armed and fake.tools == [] and not [e for e in fake.events if len(e) > 1 and str(e[1]).endswith("-relay")]
+
+
+# The re-anchor onto main 99da4d804: main held every api map candidate's source to the
+# call's api_map_scripts, and a browser map lists pages, so every browser map's output was refused as the parser's.
+# A page-mapping profile's candidate is held to the call's api_map_pages with no digest, and every other map keeps
+# main's rule with a text digest. Failed before: the browser candidate was refused, and a digestless or page-shaped
+# candidate of a static map passed.
+def test_a_browser_candidate_is_held_to_the_calls_pages_and_a_static_one_to_its_scripts_with_a_digest():
+    browser = profile.load("web", "api-map", catalog_profile="browser")
+    static = profile.load("web", "api-map", catalog_profile="static")
+
+    def candidate(path, digest):
+        return {"method": "GET", "path_template": "/api/me", "template_truncated": False,
+                "source": {"path": path, "sha256": digest}, "offset": None, "via": "browser",
+                "basis": {"path_template": "observed", "method": "observed"}}
+
+    def hold(prof, found, call):
+        run._hold_to_call("api_endpoints", found, call, prof, {}, {}, {}, {}, {})
+
+    pages = {"api_map_pages": ["/account", "/shop"]}
+    hold(browser, [candidate("/account", None), candidate("/shop", None)], pages)
+    for found, call in (([candidate("/account", None), candidate("/elsewhere", None)], pages),
+                        ([candidate("/account", None)], {}),
+                        ([candidate("/account", None)], {"api_map_scripts": ["/account"]}),
+                        ([candidate("/account", "0" * 64)], pages),
+                        ([{**candidate("/account", None), "source": "/account"}], pages)):
+        with pytest.raises(parse.ParseError, match="names a page the harness did not list for the call"):
+            hold(browser, found, call)
+    scripts = {"api_map_scripts": ["/static/app.js"]}
+    hold(static, [candidate("/static/app.js", "0" * 64)], scripts)
+    for found, call in (([candidate("/static/app.js", None)], scripts),
+                        ([candidate("/account", "0" * 64)], {"api_map_pages": ["/account"]})):
+        with pytest.raises(parse.ParseError, match="names a script the harness did not list for the call"):
+            hold(static, found, call)

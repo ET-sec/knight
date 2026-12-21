@@ -3224,9 +3224,10 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
         # The one row of the test the call named, exit code 0; any other is the image's word alone (parse.atomic_check).
         parse.atomic_check(records, {**slots, **late}.get(parse.ATOMIC_TECHNIQUE_SLOT), {**slots, **late}.get(parse.ATOMIC_GUID_SLOT))
     elif field == "api_endpoints":
-        # Each candidate's script is one the harness listed for this call; a script the tool names on its own word is
-        # refused (parse.api_map_check).
-        parse.api_map_check(records, call.get("api_map_scripts"))
+        # Each candidate's source is one the harness listed for this call, a page for a browser map and a script for
+        # any other; a source the tool names on its own word is refused (parse.api_map_check).
+        mapped = prof is not None and maps_pages(prof)
+        parse.api_map_check(records, call.get("api_map_pages" if mapped else "api_map_scripts"), pages=mapped)
 
 
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
