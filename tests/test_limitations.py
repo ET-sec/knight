@@ -8943,3 +8943,36 @@ def test_the_catalog_says_the_browser_mapper_waits_for_the_relays_image_not_its_
 
     asks = inspect.getsource(run.relay_refusal)
     assert asks.index("RELAY_KNIGHT_NET_UNMEASURED") < asks.index("RELAY_NOT_INSTALLED")
+
+
+def test_limitations_names_what_the_net_relay_route_leaves_open() -> None:
+    """Five rows say what an off-lab call on knight-net still
+    cannot do, or what it exposes, through the net relay: TCP only, IPv4 only, one call at a time, any process on the
+    Mac can use an open relay, and the target sees the Mac's own address. The glossary names the net relay and the
+    turn, the threat model gives the route a boundary row of its own, and facts.yaml lists the pull request."""
+    from knight import netrelay, run
+
+    rows = _gap_rows()
+    for gap, phrases in (
+        ("An off-lab call on knight-net carries TCP alone", ("UDP", "60023", "one TCP address and port per call")),
+        ("An off-lab call on knight-net reaches IPv4 alone", ("Lima's IPv4 host alias", "`run.NET_OFF_LAB_IPV6`", "refused for the call")),
+        ("Off-lab calls on knight-net run one at a time", ("one fixed port", "`infra_transient`", "no run credential counts", "knight reconcile", "knight halt")),
+        ("Any process on the Mac can use an open relay", ("127.0.0.1:60023", "cannot be tied to a process", f"at most {netrelay.MAX_OPEN} connections")),
+        ("The target sees the Mac's own address", ("the Mac's address as the source", "not a lab address")),
+    ):
+        found, effect, closed = _row_with(rows, gap)
+        assert found == gap, found
+        for phrase in phrases:
+            assert phrase in effect, (gap, phrase)
+        assert closed, gap
+    assert netrelay.RELAY_PORT == 60023 and isinstance(run.NET_OFF_LAB_IPV6, str)
+    glossary = (ROOT / "docs" / "glossary.md").read_text()
+    for term in ("| net relay |", "| turn (knight-net) |"):
+        assert term in glossary, term
+    threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
+    row = next(line for line in threat if line.startswith("| B11 | knight-net's guest to the net relay and off the lab |"))
+    for phrase in ("one approved IPv4 address and port", "the turn", "127.0.0.1", "one call at a time", "a halt",
+                   "the second escape hunt"):
+        assert phrase in row, phrase
+    merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
+    assert "M3b pull request 13" in merged

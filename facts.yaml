@@ -27,7 +27,7 @@ merged_slices: [
   "3.7a pull request 1", "3.7a pull request 2", "3.10 pull request 1",
   "3A pull request 1", "3A pull request 2", "3A pull request 3", "3B pull request 1",
   "4.0 pull request 1", "6.1 pull request 1", "6.2 pull request 1", "6.3 pull request 1", "6.4 pull request 1",
-  "M3b pull request 1a", "M3b pull request 1b", "M3b pull request 5", "M3b pull request 7", "M5 pull request 1b", "M5 pull request 2", "M5 pull request 5", "M5 pull request 6", "M5 pull request 8",
+  "M3b pull request 1a", "M3b pull request 1b", "M3b pull request 5", "M3b pull request 7", "M3b pull request 13", "M5 pull request 1b", "M5 pull request 2", "M5 pull request 5", "M5 pull request 6", "M5 pull request 8",
 ]
 facts:
   # Approvals and run credentials

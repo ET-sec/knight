@@ -126,3 +126,5 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | STUN | Session Traversal Utilities for network address translation: the UDP requests a WebRTC page sends to learn its public address |
 | TURN | Traversal Using Relays around network address translation: a WebRTC relay server a page can send its media through |
 | WCVS | Web Cache Vulnerability Scanner, the cache poisoning and cache deception scanner Knight runs through `wcvs/cache.py` |
+| net relay | Knight's process on the Mac (`src/knight/netrelay.py`) that carries one off-lab knight-net call: it listens on 127.0.0.1:60023 under its own sandbox profile and dials only the call's approved IPv4 address and port |
+| turn (knight-net) | One off-lab call's rewrite in knight-net's guest (`vm/net-turn.sh`): a chain on the nat table's `OUTPUT` that sends TCP to the approved address and port to Lima's host alias at the net relay's port; the inner layer, which guest root can remove and the call then fails closed |
