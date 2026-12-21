@@ -1603,3 +1603,34 @@ def test_the_relay_ends_on_sigterm_with_its_standard_input_still_open(relay_mod,
         proc.stdin.close()
         proc.stderr.close()
     assert proc.returncode == 0 and events(out)[-1]["done"] is True
+
+
+CLOSE = b"Connection: close\r\n"  # the browser's own: the relay ends its connection after the reply
+
+
+def test_a_request_taken_before_the_cap_and_ended_after_it_is_in_the_capture(relay_mod, tmp_path, monkeypatch):
+    # Every request the relay took is recorded, whatever the cap's state; the cap stops new requests
+    # alone, at take(). Failed before: record() dropped an entry once the cap was hit.
+    monkeypatch.setattr(relay_mod, "MAX_REQUESTS", 2)
+    staged = Staged(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nsl", b"ow")
+    upstream = Upstream([staged, reply(), reply()])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        answers = {}
+        slow = threading.Thread(target=lambda: answers.update(slow=talk(proxy.port, get(proxy, upstream, "/slow", extra=CLOSE))))
+        slow.start()
+        deadline = time.monotonic() + WAIT
+        while not upstream.requests and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert status(talk(proxy.port, get(proxy, upstream, "/second", extra=CLOSE))) == 200
+        assert status(talk(proxy.port, get(proxy, upstream, "/third", extra=CLOSE))) == 502  # past the cap
+        assert proxy.relay.failed == "request_cap"
+        staged.go.set()
+        slow.join(WAIT)
+        har = proxy.har()
+    finally:
+        staged.go.set()
+        upstream.close()
+    assert status(answers["slow"]) == 200 and answers["slow"].endswith(b"slow")
+    urls = [e["request"]["url"].rsplit("/", 1)[1] for e in har["log"]["entries"]]
+    assert sorted(urls) == ["second", "slow"]

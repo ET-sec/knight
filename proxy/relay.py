@@ -980,11 +980,11 @@ class Relay:
             self.taken += 1
             return True
 
-    def record(self, exchange: Exchange) -> int | None:
+    def record(self, exchange: Exchange) -> int:
+        """Keep the entry of a request the relay took, whatever the cap's state: the cap stops new requests alone, at
+        take(), so the capture stays bounded and holds every request that went out."""
         entry = exchange.har()
         with self.lock:
-            if self.failed == "request_cap":
-                return None
             self.entries.append(entry)
             return len(self.entries) - 1
 
