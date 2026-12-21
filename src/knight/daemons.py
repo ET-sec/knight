@@ -81,6 +81,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from knight import confine, parse, paths
+from knight import failure as failures
 
 KNIGHT_RE = confine.NAME
 KNIGHT_NET = confine.NET
@@ -986,3 +987,190 @@ def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
             raise DaemonError(f"knight-net is not running: its socket {knight_net_socket()} is not there; vm/knight-net.sh start")
         return found
     return lanes()
+
+
+# An off-lab knight-net call's route out, the net relay on the Mac and the turn in the guest. Both commands are built
+# here and nowhere else, and started and ended here. The relay is src/knight/netrelay.py under its own profile
+# (netrelay.sandboxed_argv); the turn is
+# vm/knight-net.sh turn and unturn, which run vm/net-turn.sh as root in the guest. Each gets only the environment it
+# needs (route_env): the operator's tokens never reach either.
+RELAY_READY_SECONDS = 15
+RELAY_CLOSE_SECONDS = 15
+TURN_SECONDS = 120
+MAX_RELAY_LINE = 4096
+WRAPPER = ("vm", "knight-net.sh")
+ROUTE_ENV_KEPT = ("HOME", "PATH", "LANG", "LC_ALL", "PYTHONPATH", "TMPDIR")
+
+
+class RouteError(DaemonError):
+    """The route could not start, so the call is refused before its claim. `failure_class` is the refusal's class;
+    `left` says a turn may still stand in the guest, which the caller records as unstopped."""
+
+    def __init__(self, message: str, failure_class: str, left: bool = False) -> None:
+        super().__init__(message)
+        self.failure_class = failure_class
+        self.left = left
+
+
+def relay_command(address: str, port: int) -> list[str]:
+    """The net relay for one approved IPv4 address and port, under its own sandbox profile (netrelay.sandboxed_argv)."""
+    from knight import netrelay
+
+    return netrelay.sandboxed_argv(address, port)
+
+
+def _wrapper() -> str:
+    from knight.gate import repo_root
+
+    return str(repo_root().joinpath(*WRAPPER))
+
+
+def turn_command(address: str, port: int) -> list[str]:
+    """vm/knight-net.sh turn: the guest sends TCP to `address` and `port` to the relay's port, read back whole."""
+    return [_wrapper(), "turn", address, str(port)]
+
+
+def unturn_command() -> list[str]:
+    """vm/knight-net.sh unturn: no turn left in the guest, whether or not one was there."""
+    return [_wrapper(), "unturn"]
+
+
+def route_env() -> dict[str, str]:
+    """The environment of the relay and the wrapper: ROUTE_ENV_KEPT from this process's, where set, and LIMA_HOME as
+    confine reads it. No token, key or Docker variable of the operator's reaches either."""
+    return {**{k: os.environ[k] for k in ROUTE_ENV_KEPT if k in os.environ}, "LIMA_HOME": str(confine.lima_home())}
+
+
+@dataclass
+class NetRoute:
+    """One call's open route: the relay's process, its start time as the system gives it, and whether the turn is in."""
+
+    proc: subprocess.Popen[bytes]
+    started: float | None
+    turned: bool = False
+
+    def record(self) -> dict[str, Any]:
+        """What the call's start names (commit.entry_data's `relay`): a halt signals this pid only while it still
+        started at this time."""
+        return {"pid": self.proc.pid, "started": self.started}
+
+
+def _relay_line(proc: subprocess.Popen[bytes], seconds: float) -> dict[str, Any] | None:
+    """The relay's next JSON line within `seconds`, or None when none came whole: it is Knight's own process, but a
+    line is still read bounded and parsed, never trusted to be there."""
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    until = time.monotonic() + seconds
+    got = b""
+    while b"\n" not in got and len(got) <= MAX_RELAY_LINE:
+        left = until - time.monotonic()
+        if left <= 0:
+            return None
+        ready, _, _ = select.select([fd], [], [], left)
+        if not ready:
+            return None
+        chunk = os.read(fd, MAX_RELAY_LINE)
+        if not chunk:
+            break
+        got += chunk
+    try:
+        event = json.loads(got.split(b"\n", 1)[0])
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def _end_relay(proc: subprocess.Popen[bytes], seconds: float) -> bool:
+    """End the relay: a close line and the end of its input, then SIGKILL past `seconds`. True once it has exited."""
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(b"close\n")
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=seconds)
+        return True
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def _wrapped(argv: list[str]) -> str | None:
+    """Run the wrapper once; None when it passed, why not otherwise. Its output is the guest's and is never quoted."""
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env=route_env(), cwd="/", timeout=TURN_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        return f"{argv[1]} did not finish within {TURN_SECONDS} s"
+    except OSError as exc:
+        return f"{argv[1]} could not start: {exc.strerror or exc}"
+    return None if done.returncode == 0 else f"{argv[1]} exited {done.returncode}"
+
+
+def open_route(address: str, port: int) -> NetRoute:
+    """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
+
+    A RouteError otherwise, with nothing left of the route but what it names: a relay that refused (its own approval,
+    exit 2, policy) or whose port is held (exit 3, infra_transient, so the call waits as a busy address does), one that
+    never said it was ready (killed, infra_fatal), and a turn that failed (the relay closed, the turn removed as far as
+    unturn can, infra_fatal, `left` when unturn could not confirm it).
+    """
+    from knight import knightd, netrelay
+
+    argv = relay_command(address, port)
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=route_env(), cwd="/")
+    except OSError as exc:
+        raise RouteError(f"the net relay could not start: {exc.strerror or exc}", failures.INFRA_FATAL) from None
+    event = _relay_line(proc, RELAY_READY_SECONDS)
+    if event is None or event.get("event") != "ready":
+        _end_relay(proc, 1)
+        code = proc.returncode
+        said = parse.clean(str(event.get("reason"))) if event is not None and event.get("event") == "refused" else None
+        if code == netrelay.EXIT_REFUSED and said:
+            raise RouteError(f"the net relay refused {address}:{port}: {said}", failures.POLICY)
+        if code == netrelay.EXIT_TAKEN:
+            raise RouteError(f"the net relay's port is held, so this off-lab call waits for it: {said or 'taken'}", failures.INFRA_TRANSIENT)
+        raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made", failures.INFRA_FATAL)
+    route = NetRoute(proc, knightd.process_started(proc.pid))
+    turned = _wrapped(turn_command(address, port))
+    if turned is not None:
+        unturned = _wrapped(unturn_command())
+        _end_relay(proc, RELAY_CLOSE_SECONDS)
+        left = f"; the turn could not be confirmed removed ({unturned})" if unturned else ""
+        raise RouteError(f"the turn for {address}:{port} did not go in ({turned}), so the call does not start{left}", failures.INFRA_FATAL,
+                         left=unturned is not None)
+    route.turned = True
+    return route
+
+
+def close_route(route: NetRoute) -> tuple[dict[str, int], list[str]]:
+    """Remove the turn, then close the relay: the relay's counts as its closed line gives them ({} when none came),
+    and why any step was not confirmed (empty when all were). A relay a halt already ended is confirmed gone."""
+    problems: list[str] = []
+    if route.turned:
+        unturned = _wrapped(unturn_command())
+        if unturned is not None:
+            problems.append(f"the turn in knight-net's guest could not be confirmed removed ({unturned})")
+        route.turned = False
+    counts: dict[str, int] = {}
+    if route.proc.poll() is None:
+        try:
+            if route.proc.stdin is not None:
+                route.proc.stdin.write(b"close\n")
+                route.proc.stdin.flush()
+        except OSError:
+            pass
+        event = _relay_line(route.proc, RELAY_CLOSE_SECONDS)
+        if event is not None and event.get("event") == "closed":
+            counts = {k: event[k] for k in ("connections", "refused", "to_target", "from_target") if type(event.get(k)) is int}
+    if not _end_relay(route.proc, RELAY_CLOSE_SECONDS):
+        problems.append(f"the net relay (pid {route.proc.pid}) did not exit")
+    return counts, problems
+

@@ -807,7 +807,7 @@ def net_confined(monkeypatch, real_net_problems):
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
     monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: NET_INST if name == doctor.confine.NET else None)
     for name in ("config_problems", "host_agent_problems", "profile_problems", "master_problems",
-                 "listener_problems", "log_problems"):
+                 "listener_problems", "relay_listener_problems", "log_problems"):
         monkeypatch.setattr(doctor.confine, name, lambda *a, **k: [])
     monkeypatch.setattr(doctor.confine, "host_agent_profile", lambda inst: "run")
     monkeypatch.setattr(doctor.confine, "guest_alive", lambda inst: True)
@@ -841,6 +841,7 @@ def test_role_net_runs_the_machine_rows_and_the_three_knight_net_rows_only(no_da
     ("profile_problems", ["it can start a shell"], "start a shell"),
     ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
     ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
+    ("relay_listener_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023"),
     ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
     ("guest_alive", False, "the guest does not answer"),
     ("docker_desktop_vm_running", True, "Docker Desktop's VM runs beside knight-net"),

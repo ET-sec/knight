@@ -38,7 +38,7 @@ import conftest
 import dockerargv
 import dockerinfo
 import fakebackend
-from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, supply, tools
+from knight import audit, cli, confine, container, daemons, doctor, failure, images, lab, osint, run, scope, supply, tools
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -1645,3 +1645,138 @@ def test_userns_from_info_reads_the_daemons_own_word_and_a_list_that_says_nothin
     assert daemons.userns_from_info({"SecurityOptions": ["name=seccomp,profile=/etc/name=userns"]}) is False
     for unsaid in ({"SecurityOptions": []}, {}, {"SecurityOptions": "name=userns"}, None, ["name=userns"]):
         assert daemons.userns_from_info(unsaid) is None, unsaid
+
+
+# An off-lab knight-net call's route out, the net relay on the Mac and the turn in the
+# guest, built and started here and nowhere else (plan r2). The relay and the wrapper are stood in by small programs
+# that speak their protocols: the relay's ready, refused and closed lines on its standard output, its close line on
+# its standard input, and the wrapper's exit code; each writes what it did to one log, in order.
+RELAY_STUB = r"""
+import json, os, sys, time
+log = open(os.environ["ROUTE_LOG"], "a", buffering=1)
+mode = os.environ.get("RELAY_MODE", "ok")
+log.write(f"relay {' '.join(sys.argv[1:])}\n")
+if mode == "refused":
+    print(json.dumps({"event": "refused", "reason": "203.0.113.7 is this machine's default gateway"}), flush=True); sys.exit(2)
+if mode == "taken":
+    print(json.dumps({"event": "refused", "reason": "127.0.0.1:60023 is taken"}), flush=True); sys.exit(3)
+if mode == "mute":
+    time.sleep(60); sys.exit(0)
+print(json.dumps({"event": "ready", "listen": "127.0.0.1:60023", "port": 60023, "to": "203.0.113.7:443"}), flush=True)
+if mode == "deaf":
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(60)
+for line in sys.stdin:
+    if line.strip() == "close":
+        break
+log.write("relay closed\n")
+print(json.dumps({"event": "closed", "connections": 2, "refused": 0, "to_target": 10, "from_target": 20}), flush=True)
+"""
+
+
+@pytest.fixture
+def route(tmp_path, monkeypatch):
+    """The route's two commands stood in: the relay by RELAY_STUB, the wrapper by a shell script whose exit code each
+    test sets, both logging to one file."""
+    stub = tmp_path / "relay.py"
+    stub.write_text(RELAY_STUB)
+    log = tmp_path / "route.log"
+    log.write_text("")
+    wrapper = tmp_path / "knight-net.sh"
+    wrapper.write_text('#!/bin/sh\necho "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("ROUTE_LOG", str(log))
+    monkeypatch.setattr(daemons, "relay_command", lambda address, port: [sys.executable, "-B", str(stub), address, str(port)])
+    monkeypatch.setattr(daemons, "turn_command", lambda address, port: [str(wrapper), "turn", address, str(port)])
+    monkeypatch.setattr(daemons, "unturn_command", lambda: [str(wrapper), "unturn"])
+    # The stand-ins read their modes from the environment the route hands them.
+    monkeypatch.setattr(daemons, "ROUTE_ENV_KEPT", (*daemons.ROUTE_ENV_KEPT, "ROUTE_LOG", "RELAY_MODE", "TURN_EXIT", "UNTURN_EXIT"))
+    return lambda: log.read_text().splitlines()
+
+
+def test_the_route_starts_the_relay_then_the_turn_and_names_the_relay_by_pid_and_start_time(route):
+    from knight import knightd
+
+    net = daemons.open_route("203.0.113.7", 443)
+    try:
+        assert route() == ["relay 203.0.113.7 443", "wrapper turn 203.0.113.7 443"]
+        assert net.record() == {"pid": net.proc.pid, "started": knightd.process_started(net.proc.pid)} and net.record()["started"] is not None
+    finally:
+        counts, problems = daemons.close_route(net)
+    # Closed in the other order: the turn goes first, then the relay, whose counts come back.
+    assert route()[2:] == ["wrapper unturn", "relay closed"]
+    assert counts == {"connections": 2, "refused": 0, "to_target": 10, "from_target": 20} and problems == []
+    assert net.proc.poll() is not None
+
+
+@pytest.mark.parametrize(("mode", "cls", "said"), [("refused", failure.POLICY, "default gateway"),
+                                                   ("taken", failure.INFRA_TRANSIENT, "is taken")])
+def test_a_relay_that_refuses_ends_the_route_before_any_turn(route, monkeypatch, mode, cls, said):
+    monkeypatch.setenv("RELAY_MODE", mode)
+    with pytest.raises(daemons.RouteError, match=said) as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == cls and caught.value.left is False
+    assert route() == ["relay 203.0.113.7 443"]
+
+
+def test_a_relay_that_never_says_ready_is_killed_and_refused(route, monkeypatch):
+    monkeypatch.setenv("RELAY_MODE", "mute")
+    monkeypatch.setattr(daemons, "RELAY_READY_SECONDS", 1)
+    started = time.monotonic()
+    with pytest.raises(daemons.RouteError, match="did not say it was ready") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert time.monotonic() - started < 15 and caught.value.failure_class == failure.INFRA_FATAL
+    assert route() == ["relay 203.0.113.7 443"]
+
+
+def test_a_turn_that_fails_closes_the_relay_and_removes_what_it_can(route, monkeypatch):
+    monkeypatch.setenv("TURN_EXIT", "1")
+    with pytest.raises(daemons.RouteError, match="turn") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and caught.value.left is False
+    assert route() == ["relay 203.0.113.7 443", "wrapper turn 203.0.113.7 443", "wrapper unturn", "relay closed"]
+
+
+def test_a_turn_that_fails_and_cannot_be_removed_says_something_may_be_left(route, monkeypatch):
+    monkeypatch.setenv("TURN_EXIT", "1")
+    monkeypatch.setenv("UNTURN_EXIT", "1")
+    with pytest.raises(daemons.RouteError) as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.left is True and "could not be confirmed removed" in str(caught.value)
+
+
+def test_a_close_that_cannot_remove_the_turn_is_not_confirmed(route, monkeypatch):
+    net = daemons.open_route("203.0.113.7", 443)
+    monkeypatch.setenv("UNTURN_EXIT", "1")
+    _, problems = daemons.close_route(net)
+    assert len(problems) == 1 and "turn" in problems[0]
+    # The relay is closed all the same.
+    assert route()[-1] == "relay closed" and net.proc.poll() is not None
+
+
+def test_a_relay_that_ignores_its_close_is_killed_and_its_end_is_confirmed(route, monkeypatch):
+    monkeypatch.setenv("RELAY_MODE", "deaf")
+    monkeypatch.setattr(daemons, "RELAY_CLOSE_SECONDS", 1)
+    net = daemons.open_route("203.0.113.7", 443)
+    counts, problems = daemons.close_route(net)
+    assert net.proc.poll() is not None and problems == [] and counts == {}
+
+
+def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):
+    from knight import gate, netrelay
+
+    assert daemons.relay_command("203.0.113.7", 443) == netrelay.sandboxed_argv("203.0.113.7", 443)
+    wrapper = str(gate.repo_root() / "vm" / "knight-net.sh")
+    assert daemons.turn_command("203.0.113.7", 443) == [wrapper, "turn", "203.0.113.7", "443"]
+    assert daemons.unturn_command() == [wrapper, "unturn"]
+
+
+def test_the_route_hands_its_commands_no_more_of_the_environment_than_they_need(monkeypatch):
+    from knight import confine
+
+    monkeypatch.setenv("SOME_TOKEN", "never")
+    monkeypatch.setenv("HOME", "/home/x")
+    env = daemons.route_env()
+    assert "SOME_TOKEN" not in env and env["HOME"] == "/home/x" and env["LIMA_HOME"] == str(confine.lima_home())
+    assert set(env) <= {*daemons.ROUTE_ENV_KEPT, "LIMA_HOME"}

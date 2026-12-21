@@ -14044,7 +14044,6 @@ ROW_FILEVAULT = "FileVault is not on; knight-net's calls need it"
 ROWS_FAILED = "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)"
 NET_DESKTOP = "Docker Desktop's daemon never runs knight-net's work (decision 0020, as amended)"
 NET_OFF_MACOS = "knight-net runs only on macOS in this version; this host has no knight-net"
-NET_OFF_LAB = "knight-net has no route off the lab before M3b pull request 13"
 
 
 def _net_rows(monkeypatch, macos=True, problems=()):
@@ -14180,15 +14179,165 @@ def test_a_docker_desktop_daemon_behind_knight_nets_socket_is_refused(net_scope,
     assert asked == [] and _failure(result) == "harness"
 
 
+def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
+    """daemons.open_route and close_route stood in: no relay starts and no wrapper runs. Each records, in order, what the
+    chain held and what knight-net had run when it was asked."""
+    seen: list[tuple] = []
+
+    class Proc:
+        pid = 4242
+
+    def open_route(address, port):
+        seen.append(("open", address, port, [e["kind"] for e in audit.read("lab-001")], len(net.tools)))
+        if fail is not None:
+            raise fail
+        return daemons.NetRoute(Proc(), 1766300000.5, turned=True)
+
+    def close_route(route):
+        seen.append(("close", [e["kind"] for e in audit.read("lab-001")], len(net.tools)))
+        return {"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, list(problems)
+
+    monkeypatch.setattr(daemons, "open_route", open_route)
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    if off_lab:
+        # ZAP's report for the off-lab target names that origin, as the scanner would.
+        net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
+    return seen
+
+
+OFF_LAB_ZAP = dict(ZAP_SCAN, target="203.0.113.7")
+def _net_off_lab_scope():
+    return {**off_lab_scope(), "web_daemon": "knight-net"}
+
+
 @needs_opa
-def test_a_knight_net_call_off_the_lab_is_refused(home, tmp_path, monkeypatch, quiet_host):
-    # A name off the lab under a scope naming knight-net: refused before its lookup, so no resolver is asked.
+def test_an_off_lab_knight_net_call_runs_through_the_relay_and_the_turn(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The refusal that stopped the run is lifted for a gate-approved IPv4 target off the
+    # lab. The route opens after every refusal and before the commit, and closes once the tool is done; the start names
+    # the relay by pid and start time, and the record carries its counts.
     lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
-    asked = _net_rows(monkeypatch)
-    world = world_of("203.0.113.7")
-    result = run.execute(dict(ZAP_SCAN, target=NAME), {**off_lab_scope(), "web_daemon": "knight-net"}, Path("unused.pub"), prover=world.prover())
-    _refused_on_net(result, [NET_OFF_LAB], failure.POLICY, net)
-    assert world.queries() == 0 and asked == []
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "done", result.reasons
+    (opened, closed) = seen
+    assert opened[:3] == ("open", "203.0.113.7", 3000) and "call_started" not in opened[3] and opened[4] == 0
+    assert closed[0] == "close" and "call_started" in closed[1] and closed[2] == 1
+    (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
+    assert start["relay"] == {"pid": 4242, "started": 1766300000.5} and start["address"] == "203.0.113.7"
+    record = json.loads(sealed.text(result.record))
+    assert record["relay"] == {"pid": 4242, "started": 1766300000.5, "connections": 1, "refused": 0, "to_target": 5, "from_target": 7, "closed": True}
+    assert record["isolation_basis"] == "confined_vm_runc" and "unstopped" not in record
+    assert _calls()[-1].get("unstopped") is not True
+
+
+@needs_opa
+def test_a_lab_call_on_knight_net_opens_no_relay_and_no_turn(net_scope, home, tmp_path, monkeypatch):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net, off_lab=False)
+    result = run.execute(dict(ZAP_SCAN), *net_scope)
+    assert result.status == "done", result.reasons
+    assert seen == []
+    assert "relay" not in json.loads(sealed.text(result.record))
+    assert all("relay" not in e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started")
+
+
+@needs_opa
+def test_an_off_lab_refusal_refuses_the_one_call_and_the_runs_next_call_runs(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # Correction 1: what stays refused off the lab refuses the one call, as policy, and the run goes on. Off macOS, on
+    # the CI stand-in, there is no relay: the call is refused for itself alone, before any route or claim.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch, macos=False)
+    (tmp_path / "ci").mkdir()
+    _ci_marker(monkeypatch, tmp_path / "ci", "root")
+    seen = _route(monkeypatch, net)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [run.NET_OFF_LAB_STAND_IN], result.reasons
+    assert result.failure_class == failure.POLICY and result.run_wide is False
+    assert seen == [] and net.runs == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    _net_rows(monkeypatch)
+    nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert nxt.status == "done", nxt.reasons
+
+
+def test_an_off_lab_call_is_refused_per_call_for_ipv6_an_oast_scan_a_profile_with_no_port_and_off_macos(monkeypatch):
+    cat = binding.read_catalog()
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    zap = {"tool": "zap", "profile": "active"}
+    assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", 443) is None
+    assert run.net_off_lab_refusal(zap, {"oast": 1}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_OAST
+    assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 6, "app.example.test", 443) == run.NET_OFF_LAB_IPV6
+    assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "2001:db8::7", 443) == run.NET_OFF_LAB_IPV6
+    for port in (None, "443", True):
+        assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", port) == run.NET_OFF_LAB_NO_PORT
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_STAND_IN
+    for words in (run.NET_OFF_LAB_IPV6, run.NET_OFF_LAB_OAST, run.NET_OFF_LAB_NO_PORT, run.NET_OFF_LAB_STAND_IN):
+        assert "off the lab" in words or "off-lab" in words
+    # The refusal that stopped the run is gone from the run loop.
+    assert not hasattr(run, "NET_OFF_LAB")
+
+
+@needs_opa
+@pytest.mark.parametrize(("fail", "cls"), [
+    (daemons.RouteError("the net relay's port is held, so this off-lab call waits for it: taken", failure.INFRA_TRANSIENT), failure.INFRA_TRANSIENT),
+    (daemons.RouteError("the net relay refused 203.0.113.7:3000: this machine's default gateway", failure.POLICY), failure.POLICY),
+    (daemons.RouteError("the turn for 203.0.113.7:3000 did not go in (turn exited 1), so the call does not start", failure.INFRA_FATAL), failure.INFRA_FATAL),
+])
+def test_a_route_that_cannot_open_refuses_the_call_before_its_claim(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range, fail, cls):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net, fail=fail)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [str(fail)] and result.failure_class == cls
+    assert result.run_wide is False and [s[0] for s in seen] == ["open"]
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and net.tools == []
+    assert "unstopped" not in json.loads(sealed.text(result.record))
+
+
+@needs_opa
+def test_a_turn_that_cannot_be_confirmed_removed_before_the_claim_marks_the_call_unstopped(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net, fail=daemons.RouteError("the turn did not go in; the turn could not be confirmed removed", failure.INFRA_FATAL, left=True))
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and json.loads(sealed.text(result.record))["unstopped"] is True
+    assert _calls()[-1]["unstopped"] is True
+
+
+@needs_opa
+def test_a_route_whose_close_is_not_confirmed_marks_the_call_unstopped_and_spends_the_daemon(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net, problems=["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"])
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    record = json.loads(sealed.text(result.record))
+    assert record["unstopped"] is True and record["relay"]["closed"] is False
+    assert record["relay"]["unconfirmed"] == ["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"]
+    assert _calls()[-1]["unstopped"] is True
+    # The daemon is spent through the chain: the engagement's next call on it is refused, for the whole run.
+    nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert nxt.status == "refused" and nxt.run_wide is True, nxt.reasons
+
+
+@needs_opa
+def test_a_second_off_lab_call_waits_while_a_relay_start_is_open_uncounted(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # Correction 2: one off-lab knight-net call at a time. An open start that names a relay holds the slot, so the next
+    # off-lab call is refused infra_transient before its route opens, and no run credential counts it.
+    from knight import commit
+
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    seen = _route(monkeypatch, net)
+    held = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "a" * 32, "run_id": "z0", "lane": "web", "tool": "zap", "plan": None,
+                                                         "daemon": {"name": "knight-net", "host": f"unix://{sock}", "id": "net-1"},
+                                                         "target": "203.0.113.8", "address": "203.0.113.8", "relay": {"pid": 1, "started": 1.0}})
+    monkeypatch.setattr(run, "net_chain_refusal", lambda daemon_id, engagement: None)
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [commit.relay_busy([held["seq"]])]
+    assert result.failure_class == failure.INFRA_TRANSIENT and result.run_wide is False and seen == []
+    assert not failure.counted({"status": "refused", "failure_class": result.failure_class})
 
 
 EXPLOIT_PROFILE = profile.Profile(dict(profile.load("scout", "nmap").data, **{"class": "exploit"}))
@@ -24170,3 +24319,70 @@ def test_a_records_cleanup_and_reasons_hold_fixed_words_and_the_terminal_keeps_t
     assert record["reasons"] == entry["reasons"] == [f"cannot read {paths.KNIGHT_HOME_WORDS}/knight.toml"]
     assert record["cleanup"] == entry["cleanup"] == f"the guard's removal under {paths.KNIGHT_HOME_WORDS}/guards was not confirmed"
     assert result.reasons == [f"cannot read {where}/knight.toml"] and str(where) in result.cleanup
+
+
+def test_every_web_profile_names_its_egress_port_so_an_off_lab_call_is_one_address_and_one_port():
+    # A knight-net web call reaches the relay as one address and one
+    # port, and a profile with no egress_port is refused off the lab (net_off_lab_refusal). Every web profile today names
+    # one, so the refusal guards the next profile, not one of these.
+    names = sorted(p.stem for p in (ROOT / "profiles" / "web").glob("*.yaml"))
+    assert names
+    for name in names:
+        data = yaml.safe_load((ROOT / "profiles" / "web" / f"{name}.yaml").read_text())
+        assert data.get("egress_port") is not None, name
+
+
+def _routed(monkeypatch, problems=()):
+    class Proc:
+        pid = 4242
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "close_route", lambda route: ({"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}, list(problems)))
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+
+
+def test_an_exploit_class_call_off_the_lab_marks_knight_net_spent_so_it_is_recreated(monkeypatch):
+    # Decision 0020 point 6's recreate rule: knight-net is recreated when an exploit class call reached an address off
+    # the lab. An older Knight let no call do it; now the route's end marks the daemon spent.
+    _routed(monkeypatch)
+    marked = []
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: marked.append((daemon_id, engagement, why)) or None)
+    extra: dict = {}
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True) == "ran"
+    assert marked == [("net-1", "lab-001", run.SPENT_OFF_LAB.format(engagement="lab-001"))]
+    assert extra["relay"]["spent"] is True and "unstopped" not in extra
+    # A scan class call off the lab, and every call on the lab, leave the daemon as it was.
+    marked.clear()
+    run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False)
+    run.through_route(False, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=True)
+    assert marked == []
+
+
+def test_an_exploit_class_call_whose_spent_mark_cannot_be_written_is_marked_unstopped(monkeypatch):
+    # The chain is the second means, as for a failed row: an unstopped call entry refuses the engagement's next call on
+    # the daemon (net_chain_refusal), so the daemon is not used again unrecreated.
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: "the stamp folder cannot be written")
+    extra: dict = {}
+    run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True)
+    assert extra["unstopped"] is True and extra["relay"]["spent"] is False
+    assert extra["relay"]["unmarked"] == "the stamp folder cannot be written"
+
+
+@needs_opa
+def test_an_off_lab_exploit_call_whose_spent_mark_fails_still_spends_knight_net_through_the_chain(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # The recreate rule holds by one wall or the other. The spent mark cannot be written, so the call
+    # is recorded unstopped, and the engagement's next call on the daemon is refused by the chain (net_chain_refusal).
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net)
+    real_class = run.call_class
+    monkeypatch.setattr(run, "call_class", lambda call, prof, catalog_raw: "exploit" if call.get("tool") == "zap" else real_class(call, prof, catalog_raw))
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: "the stamp folder cannot be written")
+    first = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    record = json.loads(sealed.text(first.record))
+    assert record["relay"]["spent"] is False and record["relay"]["unmarked"] == "the stamp folder cannot be written"
+    assert record["unstopped"] is True and _calls()[-1]["unstopped"] is True
+    nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
+    assert nxt.status == "refused" and nxt.run_wide is True, nxt.reasons
+    assert net.tools and len(net.tools) == 1

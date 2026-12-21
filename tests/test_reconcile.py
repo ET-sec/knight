@@ -333,6 +333,75 @@ def test_an_unreachable_daemon_gives_abandoned_unstopped_and_a_slot_that_stays_h
     assert code == 1 and _entries() == entries
 
 
+# An off-lab knight-net call holds the net
+# relay's one port, so its start names the relay (commit.entry_data's `relay`), and a second such call asks one more
+# slot in commit.check, as though per_target were 1, over every open start that names a relay.
+RELAY = {"pid": 4242, "started": 1766300000.123456}
+OFF_LAB = "203.0.113.7"
+
+
+def _relay_start(call_id, address=OFF_LAB):
+    data = commit.entry_data(dict(SCAN, lane="web", tool="zap"), daemon=dict(DAEMON), plan=None, address=address, call_id=call_id,
+                             deadline=datetime.now(UTC) + timedelta(minutes=4), relay=dict(RELAY))
+    return audit.append(ENGAGEMENT, audit.CALL_STARTED, data)
+
+
+def _relay_verdict(verified, address="198.51.100.20", relay=True):
+    return commit.check(_entries(), dict(SCAN, lane="web", tool="zap", target=address), nonce=None, ref=None, verified_scope=verified[0],
+                        expect_entry=None, address=address, per_target=4, relay=relay)
+
+
+def test_a_start_names_its_relay_only_when_it_has_one():
+    with_relay = commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB, relay=dict(RELAY))
+    assert with_relay["relay"] == RELAY
+    # A call with no relay keeps the start's older shape, so every lab call's entry is byte for byte as before.
+    assert "relay" not in commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=ADDRESS)
+
+
+def test_a_second_off_lab_knight_net_call_waits_for_the_relay_slot_uncounted(verified, fake, capsys):
+    first = _relay_start(secrets.token_hex(16))
+    assert commit.relay_holders(_entries()) == [first["seq"]]
+    # Another address, and per_target 4: the relay's one port still holds the second call back, as infra_transient,
+    # which no run credential counts.
+    verdict = _relay_verdict(verified)
+    assert verdict.reason == commit.relay_busy([first["seq"]]) and verdict.failure_class == failure.INFRA_TRANSIENT
+    assert f"audit chain entry {first['seq']}" in verdict.reason and "net relay" in verdict.reason
+    assert not failure.counted({"status": "refused", "failure_class": verdict.failure_class})
+    # A call that opens no relay (a lab call) never asks the slot.
+    assert _relay_verdict(verified, relay=False).reason is None
+    # Once the first call's outcome names its start, the slot is free and the second runs.
+    _outcome(first, status="done")
+    assert commit.relay_holders(_entries()) == [] and _relay_verdict(verified).reason is None
+
+
+def test_a_relay_start_of_a_call_that_died_holds_the_slot_until_reconcile_abandons_it(verified, fake, capsys):
+    # The call's process died after its commit, so its start has no outcome and holds the slot; the
+    # next off-lab call is refused infra_transient. knight reconcile takes the free lease and abandons the start, which
+    # frees the relay slot with its address slot.
+    call_id = secrets.token_hex(16)
+    start = _relay_start(call_id)
+    fake.place(ENGAGEMENT, "web", role="guard", call_id=call_id)
+    assert _relay_verdict(verified).failure_class == failure.INFRA_TRANSIENT
+    code, out, _ = _reconcile(capsys)
+    assert code == 0, out
+    last = _entries()[-1]
+    assert last["kind"] == "call" and last["data"]["status"] == "abandoned" and last["data"]["start_entry"] == start["seq"]
+    assert commit.relay_holders(_entries()) == [] and _relay_verdict(verified).reason is None
+
+
+def test_a_relay_start_reconcile_cannot_confirm_stays_unstopped_and_keeps_the_slot(verified, fake, capsys):
+    # When the daemon does not confirm the call's containers are gone, the abandon is unstopped and the slot stays
+    # held, so the next off-lab call is still refused: fail closed.
+    start = _relay_start(secrets.token_hex(16))
+    fake.down = "Cannot connect to the Docker daemon"
+    code, _, _ = _reconcile(capsys)
+    assert code == 1
+    last = _entries()[-1]
+    assert last["kind"] == "call" and last["data"]["status"] == "abandoned" and last["data"]["unstopped"] is True
+    assert commit.relay_holders(_entries()) == [start["seq"]]
+    assert _relay_verdict(verified).failure_class == failure.INFRA_TRANSIENT
+
+
 def test_a_slot_release_closes_an_unstopped_start_and_its_claim():
     # open_starts and open_claims read no `slot_release`, so a call whose kill was not confirmed held its address and
     # its claim for good.

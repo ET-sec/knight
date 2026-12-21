@@ -248,6 +248,26 @@ def burst_busy(address: str, target: Any, held_by: list[int]) -> str:
     )
 
 
+def relay_holders(entries: list[dict[str, Any]]) -> list[int]:
+    """The chain entries of the open starts (audit.open_starts) that name a net relay, oldest first.
+
+    An off-lab knight-net call holds the relay's one fixed port for as long as its start is open (correction
+    2): its start names the relay (`entry_data`'s `relay`), and it frees as an address slot does,
+    when the call's outcome names the start, when knight reconcile abandons it, or when a halt reaches its daemon.
+    """
+    return [e["seq"] for e in audit.open_starts(entries) if isinstance(e.get("data"), dict) and isinstance(e["data"].get("relay"), dict)]
+
+
+def relay_busy(held_by: list[int]) -> str:
+    """Why an off-lab knight-net call is refused while `held_by`, the open starts that name a net relay, are open."""
+    calls = (f"the call at audit chain entry {held_by[0]} holds" if len(held_by) == 1 else
+             "the calls at audit chain entries " + ", ".join(str(seq) for seq in held_by[:-1]) + f" and {held_by[-1]} hold")
+    return (
+        f"{calls} the net relay's one port, and off-lab knight-net calls run one at a time; this call may start once that"
+        " call's outcome says its containers are gone, or knight reconcile or knight halt releases it"
+    )
+
+
 def busy(address: str, held_by: list[int], per_target: int) -> str:
     """Why a call is refused while `held_by`, the commits at its address, fill its `per_target` slots."""
     if len(held_by) == 1:
@@ -325,6 +345,7 @@ def check(
     per_target: int = 1,
     budget: Deadline | None = None,
     burst: bool = False,
+    relay: bool = False,
 ) -> Verdict:
     """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
@@ -335,7 +356,9 @@ def check(
     opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted. A race call's burst
     (`burst`, run.bursts) asks the slot as though `per_target` were 1, and its target name too (`burst_holders`), so it
     starts only while no other call of the engagement is open at its address or at its target name, in any run of this
-    Knight home and under any `per_target`. `budget` is the call's
+    Knight home and under any `per_target`. An off-lab knight-net call
+    (`relay`) asks one more slot, as though per_target were 1, over every open start that names a net relay
+    (`relay_holders`), since the relay has one fixed port. `budget` is the call's
     budget before its commit (`Deadline`), read last; one with nothing left refuses, as `infra_transient`.
     """
     late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
@@ -359,6 +382,10 @@ def check(
         held_by = holders(entries, address)
         if len(held_by) >= per_target:
             return Verdict(busy(address, held_by, per_target), failure_class=failure.INFRA_TRANSIENT)
+    if relay:
+        held_by = relay_holders(entries)
+        if held_by:
+            return Verdict(relay_busy(held_by), failure_class=failure.INFRA_TRANSIENT)
     if budget is not None and budget.left() <= 0:
         # Read last and under the lock, so a commit that waited on the lock past the budget's end is refused too, and
         # the commit is never later than the moment the hard deadline counts from.
@@ -380,6 +407,7 @@ def entry_data(
     anchor_sha256: str | None = None,
     source: dict[str, str | None] | None = None,
     change: dict[str, Any] | None = None,
+    relay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -393,7 +421,9 @@ def entry_data(
     recorded as `{address, reason}`: the address the call's guard gives the tool as its daemon reports it, or null and
     the fixed words that say why there is none (container.Commit); a call handed none keeps the entry's older shape.
     `change` is the change log object of a call that can change data on its target (changelog.change), written only
-    when given, so every other entry keeps its bytes.
+    when given, so every other entry keeps its bytes. `relay` is an off-lab knight-net call's net relay, its `pid` and
+    the time it `started`, by which a halt tells the relay from a later process given the same pid; written only when
+    given, so a lab call's entry keeps its bytes.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -418,4 +448,6 @@ def entry_data(
         data["source"] = {"address": source.get("address"), "reason": source.get("reason")}
     if change is not None:
         data["change"] = change
+    if relay is not None:
+        data["relay"] = {"pid": relay.get("pid"), "started": relay.get("started")}
     return data

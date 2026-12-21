@@ -2703,6 +2703,10 @@ def test_limitations_says_knight_net_runs_only_on_the_mac() -> None:
                    "root owned marker", "rootful override", "refused", "test evidence", "no knight-net VM",
                    "`isolation_basis`", "M3b pull request 13"):
         assert phrase in effect, phrase
+    # Off the lab a knight-net call goes out through the net relay, on
+    # macOS alone, and no longer reads as refused for having no route.
+    assert "has no route off the lab" not in effect
+    assert "off the lab a knight-net call goes out only through the net relay of M3b pull request 13, which runs on macOS alone" in effect
     assert "decision 0020" in closed and "Editions" in closed, closed
     assert run.CONFINED_VM_RUNC == "confined_vm_runc" and run.CI_STAND_IN == "ci_stand_in"
     assert run.NET_OFF_MACOS.startswith("knight-net runs only on macOS")

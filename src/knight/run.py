@@ -2408,7 +2408,84 @@ CI_STAND_IN = "ci_stand_in"
 NET_ROWS_FAILED = "knight-net's confinement rows failed inside this call, so no call runs on it (decision 0020, as amended)"
 NET_DESKTOP = "Docker Desktop's daemon never runs knight-net's work (decision 0020, as amended)"
 NET_OFF_MACOS = "knight-net runs only on macOS in this version; this host has no knight-net"
-NET_OFF_LAB = "knight-net has no route off the lab before M3b pull request 13"
+# An off-lab call on knight-net goes out through the net relay and the
+# turn (daemons.open_route); what still may not is refused for the one call, as policy, and the run goes on.
+NET_OFF_LAB_IPV6 = ("an off-lab call on knight-net connects over IPv4 alone, since the turn sends the approved address to Lima's IPv4 "
+                    "host alias, so an IPv6 target is refused off the lab")
+NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (owner decision D5), so an OAST scan is refused off the "
+                    "lab; the same scan with its oast input 0 runs, its callback inert")
+NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
+                       "profile names no egress_port, so it is refused off the lab")
+NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
+
+
+def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
+    """Why an off-lab call on knight-net may not go out through the net relay, or None.
+
+    Off macOS there is no relay; an IPv6 call, by its family or its literal, cannot be turned to Lima's IPv4 alias; an
+    OAST scan (is_oast_call) would need a callback off the lab, which there is none of (D5); and a profile with no
+    `egress_port` is not one address and one port. Each refuses the one call, as policy: the run goes on.
+    """
+    if not on_macos():
+        return NET_OFF_LAB_STAND_IN
+    if family == 6 or (gate.is_ip_literal(target) and ipaddress.ip_address(target).version == 6):
+        return NET_OFF_LAB_IPV6
+    if is_oast_call(call, values, catalog_raw):
+        return NET_OFF_LAB_OAST
+    if type(egress_port) is not int:
+        return NET_OFF_LAB_NO_PORT
+    return None
+
+
+def routes_off_lab(ident: dict[str, Any], network: str) -> bool:
+    """Whether a call on the daemon `ident` names, on `network`, goes out through the net relay and the turn: an off-lab
+    call on knight-net's daemon."""
+    return network != lab.NETWORK and daemons.Daemon(ident["name"], ident["host"]).on_knight_net
+
+
+def through_route(routed: bool, engagement: str, address: str, port: object, extra: dict[str, Any], run_tool: Callable[[], container.Outcome], *,
+                  daemon_id: str = "", spend: bool = False) -> container.Outcome:
+    """box.run for an off-lab call on knight-net, `routed`, inside its route; for any other call, box.run alone.
+
+    After every refusal before it and just before box.run, so before the claim:
+    the relay slot is asked of the chain (correction 2; commit.check asks it again under the chain's lock), then the
+    relay opens and the turn goes in (daemons.open_route). The relay's pid and start time go in `extra` at once, so the
+    call's start names them (commit.entry_data) and a halt can close it (audit.close_relays). Whatever box.run does, the
+    turn goes, then the relay closes, before the caller records anything; the relay's counts join `extra["relay"]`. A
+    turn or relay whose end is not confirmed, here or when the route failed to open, marks the call unstopped, which
+    spends the daemon through the chain (net_chain_refusal). A route that cannot open raises daemons.RouteError, whose
+    class the caller refuses the call with. An exploit class call (`spend`) whose route opened marks knight-net's daemon
+    `daemon_id` spent once it ends (decision 0020 point 6's recreate rule: an address off the lab was reachable); a mark
+    that cannot be written marks the call unstopped, so the chain refuses the daemon's next call all the same.
+    """
+    if not routed:
+        return run_tool()
+    try:
+        held_by = commit.relay_holders(audit.entries(engagement))
+    except (audit.AuditError, UnicodeDecodeError) as exc:
+        raise daemons.RouteError(f"the audit chain cannot say whether the net relay is free: {exc}", failure.of_error(exc, failure.POLICY)) from None
+    if held_by:
+        raise daemons.RouteError(commit.relay_busy(held_by), failure.INFRA_TRANSIENT)
+    try:
+        route = daemons.open_route(address, port if type(port) is int else 0)
+    except daemons.RouteError as exc:
+        if exc.left:
+            extra["unstopped"] = True
+        raise
+    extra["relay"] = route.record()
+    try:
+        return run_tool()
+    finally:
+        counts, unconfirmed = daemons.close_route(route)
+        extra["relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {})}
+        if unconfirmed:
+            extra["unstopped"] = True
+        if spend:
+            unmarked = mark_net_spent(daemon_id, engagement, SPENT_OFF_LAB.format(engagement=engagement))
+            extra["relay"]["spent"] = unmarked is None
+            if unmarked:
+                extra["relay"]["unmarked"] = unmarked
+                extra["unstopped"] = True
 
 
 def on_macos() -> bool:
@@ -2419,7 +2496,7 @@ def on_macos() -> bool:
 def isolation_basis() -> tuple[str | None, str | None]:
     """The isolation basis of a call on knight-net's daemon, asked inside the call, and None; or None and why it is refused.
 
-    On macOS, confined_vm_runc when confine.net_problems names no problem, and a refusal naming each one otherwise; a
+    On macOS, confined_vm_runc when confine.net_problems names no problem, the net relay's port among its rows, and a refusal naming each one otherwise; a
     reader that raises refuses too, so a row that cannot be read never passes. Off macOS, ci_stand_in beside the CI
     runner's marker that anchor.root_owned_problem passes, and NET_OFF_MACOS otherwise, the rows never read.
     """
@@ -2458,6 +2535,7 @@ NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.
 NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
 SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
 SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
+SPENT_OFF_LAB = "an exploit class call of engagement {engagement} went off the lab through the net relay"
 
 
 class NetStampError(Exception):
@@ -5497,14 +5575,14 @@ def _execute(
         # A call on knight-net's daemon, by name or socket, runs only on the basis judged here, inside the call, on the
         # same reply and before the run stop, the claim and the start (decision 0020, as amended). Docker Desktop behind
         # its socket, and knight-net with no confinement under it, are Knight's own state, which no target caused, and
-        # stop the run, since every later call would meet them too. A target off the lab is the scope's, so policy.
+        # stop the run, since every later call would meet them too. Off the lab a call goes through the net relay (through_route), or is refused alone.
         if daemons.Daemon(ident["name"], ident["host"]).on_knight_net:
             # Fail closed: a reply that does not say it is not Docker Desktop is refused as Docker Desktop.
             if ident.get("desktop") is not False:
                 extra["failure"] = "harness"
                 return refuse([NET_DESKTOP], failure.INFRA_FATAL, run_wide=True)
-            if network != lab.NETWORK:
-                return refuse([NET_OFF_LAB], failure.POLICY, run_wide=True)
+            if network != lab.NETWORK and (refused_off_lab := net_off_lab_refusal(call, values, catalog_raw, family, target, egress_port)):
+                return refuse([refused_off_lab], failure.POLICY)
             # One daemon serves one engagement, and a spent one none: asked before the rows, so a daemon this
             # engagement may not use is never read. A stamp that cannot be read refuses.
             stamped = net_stamp_refusal(ident["id"], call["engagement"])
@@ -5788,7 +5866,7 @@ def _execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
-                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values),
+                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values), relay=routes_off_lab(ident, network),
                 )
                 if verdict.reason is not None:
                     if verdict.failure_class is not None:
@@ -5837,7 +5915,7 @@ def _execute(
                         signer["counter_warning"] = warning
                     spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
-                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change))
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change, relay=extra.get("relay")))
                 # Only a plant's start carries its document id, so every other start entry keeps its shape.
                 if plant_doc is not None:
                     data["plant_doc"] = plant_doc
@@ -6011,15 +6089,15 @@ def _execute(
         # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
         try:
-            outcome = taken(note, extra, lambda: box.run(
+            outcome = taken(note, extra, lambda: through_route(routes_off_lab(ident, network), call["engagement"], address, egress_port, extra, lambda: box.run(
                 prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
                 commit=commit_call, step=budget.step, **({} if capture is None else {"consume": capture}), **({"inputs": sent} if sent else {}),
                 **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
-            ))
+            ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit"))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
-            return refuse([str(exc)], failure.INFRA_TRANSIENT)
+            return refuse([str(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
         except (egress.ProxyError, relaycall.RelayError) as exc:
             # The proxy or the relay did not say it was ready, so no tool started and nothing went out through it; its
             # text holds no key and no byte it carried. One whose kill, or a guard whose removal, the daemon did not

@@ -486,6 +486,91 @@ def test_halt_overrides_the_signed_scope(home, idle_daemons):
     assert audit.read("lab-001")[-1]["kind"] == "halt"
 
 
+# A halt closes an off-lab knight-net call's net relay, but only
+# the process it can prove is the relay: the start names the relay's pid and its start time, and the halt signals that
+# pid only while both still match. A pid the system gave to another process is reported, never signalled.
+def _sleeper():
+    proc = subprocess.Popen(["/bin/sleep", "60"])
+    from knight import knightd
+
+    deadline = time.monotonic() + 5
+    started = knightd.process_started(proc.pid)
+    while started is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+        started = knightd.process_started(proc.pid)
+    return proc, started
+
+
+def _relay_start(pid, started):
+    return audit.append("lab-001", audit.CALL_STARTED, {"call_id": "c" * 32, "run_id": "r1", "lane": "web", "tool": "zap", "plan": None,
+                                                         "daemon": {"name": "knight-net", "host": "unix:///knight-test/net.sock", "id": "net-1"},
+                                                         "target": "203.0.113.7", "address": "203.0.113.7", "relay": {"pid": pid, "started": started}})
+
+
+def test_close_relays_signals_a_relay_whose_pid_and_start_time_still_match(home):
+    proc, started = _sleeper()
+    try:
+        start = _relay_start(proc.pid, started)
+        rows = audit.close_relays(audit.read("lab-001"))
+        assert rows == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}]
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+def test_close_relays_never_signals_a_pid_that_started_at_another_time(home):
+    proc, started = _sleeper()
+    try:
+        start = _relay_start(proc.pid, started - 100)
+        rows = audit.close_relays(audit.read("lab-001"))
+        assert rows[0]["start_entry"] == start["seq"] and rows[0]["closed"] is False
+        assert "started at another time" in rows[0]["reason"]
+        time.sleep(0.2)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+
+
+@pytest.mark.parametrize("relay", [{"pid": 0, "started": 1.0}, {"pid": "1", "started": 1.0}, {"pid": True, "started": 1.0},
+                                   {"pid": 1, "started": None}, {"pid": 1, "started": "x"}, {"pid": 2 ** 40, "started": 1.0}])
+def test_close_relays_signals_nothing_a_start_names_that_is_not_a_relay_it_can_prove(home, relay, monkeypatch):
+    sent = []
+    monkeypatch.setattr(audit.os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    _relay_start(relay["pid"], relay["started"])
+    rows = audit.close_relays(audit.read("lab-001"))
+    assert sent == [] and len(rows) == 1 and rows[0]["closed"] is False and rows[0]["reason"]
+
+
+def test_a_relay_that_is_gone_is_reported_closed_and_a_closed_start_is_not_read(home):
+    proc, started = _sleeper()
+    proc.kill()
+    proc.wait(timeout=10)
+    start = _relay_start(proc.pid, started)
+    rows = audit.close_relays(audit.read("lab-001"))
+    assert rows == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": "the relay had already exited"}]
+    audit.append("lab-001", "call", {"call_id": "c" * 32, "status": "done", "start_entry": start["seq"]})
+    assert audit.close_relays(audit.read("lab-001")) == []
+
+
+def test_a_halt_closes_an_open_relay_and_says_so(home, idle_daemons):
+    proc, started = _sleeper()
+    try:
+        start = _relay_start(proc.pid, started)
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert doc["relays"] == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}]
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+        halt = next(e for e in reversed(audit.read("lab-001")) if e["kind"] == "halt")
+        assert halt["data"]["relays"] == doc["relays"]
+    finally:
+        proc.kill()
+
+
+def test_a_halt_with_no_relay_keeps_its_entrys_shape(home, idle_daemons):
+    doc = audit.halt("lab-001", "drill", "tester")
+    halt = next(e for e in reversed(audit.read("lab-001")) if e["kind"] == "halt")
+    assert "relays" not in doc and "relays" not in halt["data"]
+
+
 def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch):
     calls = []
 

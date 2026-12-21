@@ -466,7 +466,7 @@ def net_confined(monkeypatch, real_net_problems):
     monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: seen.append(("instance", name)) or (NET_INST if name == confine.NET else None))
     for reader in ("config_problems", "host_agent_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, name=confine.NAME, _r=reader: seen.append((_r, name)) or [])
-    for reader in ("profile_problems", "master_problems", "listener_problems", "log_problems"):
+    for reader in ("profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, _r=reader: seen.append((_r, inst["dir"])) or [])
     monkeypatch.setattr(confine, "host_agent_profile", lambda inst: "run")
     monkeypatch.setattr(confine, "guest_alive", lambda inst: True)
@@ -494,6 +494,10 @@ def _raises(exc):
     ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
     ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
     ("listener_problems", _raises(confine.ConfineError("could not list the host agent's sockets (lsof failed or timed out)")), "lsof failed"),
+    # The net relay's port, held on 127.0.0.1 alone, is one of knight-net's rows, so a
+    # call's basis needs it too (isolation_basis).
+    ("relay_listener_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023 on TCP 0.0.0.0"),
+    ("relay_listener_problems", _raises(confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")), "holders of port 60023"),
     ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
     ("guest_alive", False, "the guest does not answer"),
     ("filevault_on", None, "FileVault is not on"),
@@ -511,7 +515,7 @@ def test_net_problems_names_each_failed_reader_and_is_empty_only_when_every_one_
     assert ("instance", confine.NET) in seen and ("config_problems", confine.NET) in seen
     assert ("host_agent_problems", confine.NET) in seen and ("docker_info", confine.NET) in seen
     assert ("host_agent_running", confine.NAME) in seen
-    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "master_problems", "listener_problems", "log_problems"}
+    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"}
     monkeypatch.setattr(confine, reader, value if callable(value) else (lambda *a, _v=value, **k: _v))
     problems = confine.net_problems()
     assert any(phrase in p for p in problems), problems

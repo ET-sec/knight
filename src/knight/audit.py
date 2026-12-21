@@ -149,6 +149,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import stat
 import threading
 import time
@@ -1502,6 +1503,55 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
     )
 
 
+# The largest pid a relay row may name: one beyond it is no process of this machine's (Linux's limit is 2 ** 22).
+MAX_PID = 2 ** 31 - 1
+
+
+def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Signal the net relay of every open start that names one, and say what became of each.
+
+    A start of an off-lab knight-net call names its relay's `pid` and the time the system says that process `started`
+    (commit.entry_data). The relay is sent SIGTERM only while a process with that pid still started at that time, read
+    as knightd.process_started reads it, so a pid the system has since given to another process is reported and never
+    signalled. A relay that has already exited is closed. One row per such start, oldest first; never raises.
+    """
+    from knight import knightd
+
+    rows: list[dict[str, Any]] = []
+    for start in open_starts(entries):
+        data = start.get("data") if isinstance(start.get("data"), dict) else {}
+        relay = data.get("relay")
+        if not isinstance(relay, dict):
+            continue
+        pid, started = relay.get("pid"), relay.get("started")
+        row: dict[str, Any] = {"start_entry": start.get("seq"), "pid": pid, "closed": False, "reason": None}
+        rows.append(row)
+        if type(pid) is not int or not 0 < pid <= MAX_PID or type(started) not in (int, float):
+            row["reason"] = "the start does not name a relay by a pid and a start time, so nothing was signalled"
+            continue
+        try:
+            now = knightd.process_started(pid)
+        except Exception as exc:  # noqa: BLE001 - asked inside a kill switch: a read that fails signals nothing
+            row["reason"] = f"the relay's start time could not be read ({type(exc).__name__}), so it was not signalled"
+            continue
+        if now is None:
+            row.update(closed=True, reason="the relay had already exited")
+            continue
+        if now != started:
+            row["reason"] = f"pid {pid} started at another time, so it is not the relay; it was not signalled"
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            row.update(closed=True, reason="the relay had already exited")
+            continue
+        except OSError as exc:
+            row["reason"] = f"the relay could not be signalled ({exc.strerror or exc})"
+            continue
+        row["closed"] = True
+    return rows
+
+
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
 
@@ -1524,6 +1574,9 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
         unwritten = f"the halt file could not be written ({exc}); new calls are not refused"
     # Read only now: a call that writes its start after this finds the halt file before its tool starts.
     entries, broken = _sweep_entries(engagement)
+    # An off-lab knight-net call's route is cut first, before any daemon is reached: its relay, proved by pid and start
+    # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed.
+    relays = close_relays(entries)
     # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
     # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
     # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
@@ -1551,13 +1604,15 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     why: list[str] = gaps.pop("why") if gaps is not None else []
     try:
         # The only writer that goes on past a tail that does not verify: on a last line that parses, never on a torn one.
-        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows}, follow_broken_tail=True)
+        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows,
+                                            **({"relays": relays} if relays else {})}, follow_broken_tail=True)
         if gaps is not None:
             append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps}, follow_broken_tail=True)
     except Exception as exc:  # noqa: BLE001 - the kill is done and the halt file stands; a chain Knight cannot write to is said, never a traceback
         said = str(exc) if isinstance(exc, AuditError) else f"{type(exc).__name__}: {exc}"
         why.append(f"the halt could not be recorded in the audit chain: {said}" + ("; the halt file stands" if unwritten is None else ""))
-    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows, "incomplete": why, "halt_file": unwritten is None}
+    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "containers_swept": swept_ids, "containers_also_removed": also_ids, "daemons": rows,
+            **({"relays": relays} if relays else {}), "incomplete": why, "halt_file": unwritten is None}
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:

@@ -278,8 +278,9 @@ def listener_problems(inst: dict) -> list[str]:
     return problems
 
 
-def relay_listener_problems() -> list[str]:
-    """Every socket on the net relay's port that is not a TCP listener on 127.0.0.1 itself.
+def relay_listener_problems(inst: dict | None = None) -> list[str]:
+    """Every socket on the net relay's port that is not a TCP listener on 127.0.0.1 itself. `inst` is not read: it is
+    one of knight-net's rows in net_problems, which hands every reader the instance.
 
     The relay's profile, and knight-net's run profile, name its port as `localhost`, which a sandbox rule reads as
     every address the Mac owns, so the profile would let a listener there hold 0.0.0.0 or an address on the local network. The relay's
@@ -586,7 +587,9 @@ def _net_vm_problems() -> list[str]:
             why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
                    "build": f"it runs under the build profile, which allows the internet; restart it with {NET_START}"}
             problems.append(why.get(profile, "the host agent's sandbox profile cannot be identified"))
-    for reader in (profile_problems, master_problems, listener_problems, log_problems):
+    # The net relay's port is read with the listeners: the run profile allows it on every address
+    # the Mac owns, so a call's basis, and doctor's knight-net row, need it held on 127.0.0.1 alone.
+    for reader in (profile_problems, master_problems, listener_problems, relay_listener_problems, log_problems):
         try:
             problems += reader(inst)
         except ConfineError as exc:
