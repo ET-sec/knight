@@ -1346,3 +1346,260 @@ def test_w1c_in_read_only_mode_each_request_takes_its_own_upstream_connection(re
     assert all(b"\r\nconnection: close\r\n" in head.lower() for head, _ in upstream.requests)
     assert [e["response"]["content"]["_size"] for e in har["log"]["entries"]] == [3, 3]
     assert har["log"]["_proxy"]["counts"]["upstream_connections"] == 2
+
+
+# The mutation slot of W1a to W1c: each test below kills a survivor of that run, named by its line.
+
+
+def test_w1c_a_browser_that_goes_quiet_beside_an_open_upstream_ends_its_session_and_refuses_nothing(relay_mod, tmp_path,
+                                                                                                  monkeypatch):
+    # recv's timeout rule is the target's alone: the browser's side timing out, while the session still holds an
+    # upstream connection, is an end of its stream, never a refusal and never a thread that dies.
+    monkeypatch.setattr(relay_mod, "IO_TIMEOUT", 0.5)
+    died = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: died.append(args.exc_type))
+    upstream = Upstream([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"])  # keep-alive: the relay keeps it
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        with connect(proxy.port) as s:
+            s.sendall(get(proxy, upstream, "/idle"))
+            head = read_head(s)
+            assert status(head) == 200 and s.recv(2) == b"ok"
+            s.settimeout(WAIT)
+            assert s.recv(1) == b""  # the relay ends the quiet browser's session
+        har = proxy.har()
+    finally:
+        upstream.close()
+    assert refusals(har) == [] and died == []
+
+
+def test_a_request_past_the_cap_is_refused_before_it_is_forwarded(relay_mod, tmp_path, monkeypatch):
+    # The cap counts forwarded requests too: the one past it never reaches the target.
+    monkeypatch.setattr(relay_mod, "MAX_REQUESTS", 2)
+    upstream = Upstream([reply(), reply(), reply()])
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        answers = [status(talk(proxy.port, get(proxy, upstream, f"/{i}"))) for i in range(3)]
+        proxy.relay.stop()
+    finally:
+        upstream.close()
+    assert answers == [200, 200, 502] and len(upstream.requests) == 2
+    assert proxy.relay.failed == "request_cap"
+    assert events(proxy.out.getvalue())[-1] == {"error": "request_cap"}
+
+
+def test_w1c_a_websocket_upgrade_keeps_its_upgrade_and_connection_headers_both_ways(relay_mod, tmp_path):
+    # Hop-by-hop removal spares the two headers a websocket upgrade the relay honours needs, on the request and on the
+    # 101, which no browser takes as an upgrade without them.
+    upstream = Upstream([WEBSOCKET])
+    proxy = start(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(b"GET " + proxy.url(upstream, "/ws") + b" HTTP/1.1\r\nHost: " + host + b"\r\nConnection: Upgrade\r\n"
+                      b"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            raw = read_head(s)
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    head = raw.lower()
+    assert status(raw) == 101 and b"\r\nupgrade: websocket\r\n" in head and b"\r\nconnection: upgrade\r\n" in head
+    sent = upstream.requests[0][0].lower()
+    assert b"\r\nupgrade: websocket\r\n" in sent and b"\r\nconnection: upgrade\r\n" in sent
+
+
+def test_w1c_with_pass_credentials_a_closed_upstream_is_dialled_again_for_the_browsers_next_request(relay_mod, tmp_path,
+                                                                                                    monkeypatch):
+    # In the other mode an upstream connection is kept only when both its sides are done; one the target closes is
+    # closed, and the browser's next request on the same connection takes a new one, with no thread dying.
+    died = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: died.append(args.exc_type))
+    upstream = Upstream([reply(b"one"), reply(b"two")])  # each says Connection: close
+    try:
+        proxy = start(relay_mod, upstream, tmp_path)
+        with connect(proxy.port) as s:
+            s.sendall(get(proxy, upstream, "/1"))
+            first = read_head(s)
+            assert status(first) == 200 and s.recv(3) == b"one"
+            s.sendall(get(proxy, upstream, "/2"))
+            second = read_all(s)
+        proxy.relay.stop()
+    finally:
+        upstream.close()
+    assert status(second) == 200 and second.endswith(b"two")
+    assert len(upstream.connections) == 2 and died == []
+
+
+def test_w1c_the_staged_close_stops_reading_at_its_byte_bound(relay_mod, upstream, tmp_path, monkeypatch):
+    # The drain reads at most DRAIN_BYTES of what the browser still sends, then closes, well before DRAIN_SECONDS.
+    monkeypatch.setattr(relay_mod, "DRAIN_BYTES", 4096)
+    monkeypatch.setattr(relay_mod, "DRAIN_SECONDS", 20.0)
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(b"POST " + proxy.url(upstream, "/up") + b" HTTP/1.1\r\nHost: " + host
+                      + b"\r\nContent-Length: %d\r\n\r\n" % (64 * 1024 * 1024))
+            assert s.recv(len(relay_mod.ANSWERS[403])) == relay_mod.ANSWERS[403]
+            began = time.monotonic()
+            with pytest.raises(OSError):
+                while time.monotonic() - began < 10:
+                    s.sendall(b"x" * 65536)
+            assert time.monotonic() - began < 5
+    finally:
+        proxy.relay.stop()
+
+
+def refused_post(proxy: Proxy, upstream: Upstream, s: socket.socket) -> None:
+    host = f"{NAME}:{upstream.port}".encode()
+    s.sendall(b"POST " + proxy.url(upstream, "/up") + b" HTTP/1.1\r\nHost: " + host
+              + b"\r\nContent-Length: %d\r\n\r\n" % (64 * 1024 * 1024))
+    answer = b""
+    while not answer.endswith(b"\r\n\r\n"):
+        chunk = s.recv(1024)
+        assert chunk, answer
+        answer += chunk
+    assert answer.startswith(b"HTTP/1.1 403 ")
+
+
+def test_w1c_the_staged_close_ends_at_its_time_bound_with_no_thread_dying(relay_mod, upstream, tmp_path, monkeypatch):
+    # A browser that sends nothing more and keeps its connection open is closed once DRAIN_SECONDS pass, the drain's
+    # quiet reads waited out, its last one past the bound.
+    monkeypatch.setattr(relay_mod, "DRAIN_SECONDS", 0.5)
+    died = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: died.append(args.exc_type))
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        with connect(proxy.port) as s:
+            refused_post(proxy, upstream, s)
+            deadline = time.monotonic() + WAIT
+            while proxy.relay.sockets and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not proxy.relay.sockets  # the relay let the connection go
+    finally:
+        proxy.relay.stop()
+    assert died == []
+
+
+def test_w1c_the_staged_close_ends_at_once_when_the_browser_ends_its_side(relay_mod, upstream, tmp_path, monkeypatch):
+    monkeypatch.setattr(relay_mod, "DRAIN_SECONDS", 20.0)
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        with connect(proxy.port) as s:
+            refused_post(proxy, upstream, s)
+            s.shutdown(socket.SHUT_WR)
+            began = time.monotonic()
+            while proxy.relay.sockets and time.monotonic() - began < 5:
+                time.sleep(0.02)
+            assert not proxy.relay.sockets and time.monotonic() - began < 2
+    finally:
+        proxy.relay.stop()
+
+
+@pytest.mark.parametrize("read_only, markers", [
+    (False, (MARKER,)),                                           # a marker beside the other mode
+    (True, tuple(f"knightfake.part{i}" for i in range(5))),       # past MAX_MARKERS
+    (True, ("short",)),                                            # not a marker's shape
+])
+def test_a_relay_built_with_markers_it_cannot_take_refuses_to_start(relay_mod, read_only, markers):
+    # The relay holds its own markers to the rules its command line holds them to, each rule alone.
+    with pytest.raises(ValueError):
+        relay_mod.Relay(relay_mod.Origin("http", NAME, 8080), "192.0.2.10", read_only=read_only, markers=markers)
+
+
+def test_a_connection_past_max_threads_is_not_served_and_ends_the_relay_with_thread_refused(relay_mod, upstream,
+                                                                                               monkeypatch):
+    # The relay's own cap on its connection threads, under the container's process limit: one past it is closed
+    # unserved, and the call fails.
+    monkeypatch.setattr(relay_mod, "MAX_THREADS", 1)
+    relay, out = run_frames(relay_mod, upstream)
+    try:
+        relay.ready()
+        with connect(relay.port) as first:
+            time.sleep(0.3)  # its session thread runs, waiting on the browser
+            with connect(relay.port) as second:
+                assert second.recv(1) == b""
+            assert relay.failed == "thread_refused"
+            first.sendall(get(Proxy(relay, out), upstream, "/"))
+            assert status(read_all(first)) == 502  # the failed call refuses what is left
+    finally:
+        relay.stop()
+    assert events(out.getvalue())[-1] == {"error": "thread_refused"}
+
+
+def test_an_error_is_the_relays_last_frame_and_no_event_passes_its_size(relay_mod):
+    out = io.BytesIO()
+    relay = relay_mod.Relay(relay_mod.Origin("http", NAME, 8080), "192.0.2.10", out=out)
+    with pytest.raises(ValueError):
+        relay.event({"refused": "x" * relay_mod.EVENT_MAX, "shape": "body"})
+    assert out.getvalue() == b""
+    relay.ready()
+    relay.end("request_cap")
+    relay.event({"refused": "read_only_refused", "shape": "cookie"})
+    relay.frame(b"C", b"capture")
+    relay.end("call_failed")
+    assert events(out.getvalue()) == [{"ready": True, "mode": "read_only", "markers": 0}, {"error": "request_cap"}]
+
+
+def test_the_done_event_is_the_relays_last_frame_too(relay_mod, upstream):
+    relay, out = run_frames(relay_mod, upstream)
+    relay.ready()
+    relay.stop()
+    before = out.getvalue()
+    assert events(before)[-1]["done"] is True
+    relay.end("call_failed")
+    relay.frame(b"C", b"late")
+    assert out.getvalue() == before
+
+
+def test_the_relay_takes_no_abbreviation_of_its_words(relay_mod):
+    # An abbreviation would let a short word name the other mode, past a check that reads the full one.
+    for extra in (["--pass"], ["--pass-cred"], ["--mark", MARKER], ["--listen", "3128"]):
+        with pytest.raises(SystemExit):
+            relay_mod.parse_args([*GOOD, *extra])
+
+
+def test_a_relay_that_cannot_listen_ends_with_call_failed_and_exits_1_at_once(relay_mod, tmp_path):
+    # Before its ready event: the harness reads the error as the start's end and starts no tool.
+    with socket.socket() as taken:
+        taken.bind((LOOPBACK, 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        proc = child(tmp_path, *GOOD, "--listen-port", str(port))
+        killer = threading.Timer(WAIT * 2, proc.kill)  # its standard input stays open: it must end by itself
+        killer.start()
+        try:
+            out = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.wait(WAIT)
+        finally:
+            killer.cancel()
+            killer.join()
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdin.close()
+    assert proc.returncode == 1 and err == b""
+    assert frames(out) == [(b"E", b'{"error":"call_failed"}')]
+
+
+def test_the_relay_ends_on_sigterm_with_its_standard_input_still_open(relay_mod, tmp_path):
+    # Its standard input watcher never holds the process open: a signal ends it, its capture and done handed on.
+    import signal
+
+    proc = child(tmp_path, *GOOD, "--listen-port", str(free_port()))
+    killer = threading.Timer(WAIT * 2, proc.kill)
+    killer.start()
+    try:
+        length = int.from_bytes(proc.stdout.read(4), "big")
+        assert json.loads(proc.stdout.read(length)[1:])["ready"] is True
+        proc.send_signal(signal.SIGTERM)
+        out = proc.stdout.read()
+        proc.wait(WAIT)
+    finally:
+        killer.cancel()
+        killer.join()
+        if proc.poll() is None:
+            proc.kill()
+        proc.stdin.close()
+        proc.stderr.close()
+    assert proc.returncode == 0 and events(out)[-1]["done"] is True
