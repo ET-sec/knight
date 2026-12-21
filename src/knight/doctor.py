@@ -75,6 +75,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (NET, "knight-net", "net_vm"),
     (NET, "net runtimes", "net_runtimes"),
     (NET, "net images", "net_images_loaded"),
+    (NET, "net relay", "net_relay"),
     (MACHINE, "custody", "custody"),
     (MACHINE, "backups", "backups"),
     (MACHINE, "evidence", "evidence_sealed"),
@@ -772,6 +773,32 @@ def net_vm() -> Check:
     if problems:
         return Check("knight-net", FAIL, "; ".join(problems))
     return Check("knight-net", OK, NET_VM_OK)
+
+
+NET_RELAY_OK = "port 60023 free on every Mac address, no turn in knight-net's guest"
+
+
+def net_relay() -> Check:
+    """The net relay's port and the turn. The run profile allows port 60023 on every
+    address the Mac owns, so the row fails on any socket there that is not Knight's net relay listening on 127.0.0.1
+    under its own profile (confine.relay_port_problems). A relay that holds it means a call runs, and its turn is that
+    call's; otherwise a turn left in the guest fails the row (the no-turn probe), asked only while knight-net runs."""
+    if sys.platform != "darwin":
+        return Check("net relay", SKIP, "not macOS; the net relay runs beside knight-net on macOS alone")
+    try:
+        problems, relays = confine.relay_port_problems()
+    except confine.ConfineError as exc:
+        return Check("net relay", FAIL, str(exc))
+    if problems:
+        return Check("net relay", FAIL, "; ".join(problems))
+    if relays:
+        return Check("net relay", OK, f"a call's net relay is open on 127.0.0.1:60023 (pid {', '.join(str(p) for p in relays)}); the turn in the guest is that call's")
+    if _net_instance() is not None:
+        return Check("net relay", OK, "port 60023 free on every Mac address; knight-net is not running, so no turn can stand")
+    turn = confine.turn_problems()
+    if turn:
+        return Check("net relay", FAIL, "; ".join(turn))
+    return Check("net relay", OK, NET_RELAY_OK)
 
 
 def net_runtimes() -> Check:

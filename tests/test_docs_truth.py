@@ -475,7 +475,13 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
         assert f"`{probe}`" in section, f"the knight-net section does not name the probe {probe}"
     # Doctor's net role and its two rows, by the names doctor prints.
     rows = [name for group, name, _ in doctor.ROWS if group == doctor.NET]
-    assert rows == ["knight-net", "net runtimes", "net images"], rows
+    assert rows == ["knight-net", "net runtimes", "net images", "net relay"], rows
+    # The net relay row, in the section's words.
+    for phrase in ("runs the machine rows and the four net rows", "The `net relay` row", "port 60023",
+                   "not Knight's net relay listening on 127.0.0.1 under its own profile", "`no-turn`",
+                   "while no call's relay is open", "a turn left in the guest",
+                   "denied `net-run.marker`", "a knight-net booted under knight-re's plain run profile fails it"):
+        assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     assert "`knight doctor --role net`" in section
     for name in rows:
         assert f"`{name}`" in section, f"the knight-net section does not name doctor's {name} row"

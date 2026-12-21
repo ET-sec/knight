@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 import pytest
+from pathlib import Path
 
 from knight import confine
 
@@ -366,6 +367,51 @@ def test_the_relay_listener_check_fails_when_lsof_cannot_look(monkeypatch):
     assert confine.relay_listener_problems() == []
 
 
+def test_a_holder_of_the_relay_port_is_knights_relay_only_by_its_argv_and_its_sandbox(monkeypatch):
+    # Doctor's net relay row names each holder of port 60023 that is not Knight's relay,
+    # read from the kernel's argv of the pid (never ps text) and its sandbox, and lists the relays that are.
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "Python 4242 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n"
+           "nc 77 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n")
+    _relay_lsof(monkeypatch, out)
+    argv = {4242: ["/venv/bin/python", "-B", "-m", "knight.netrelay", "203.0.113.7", "443"], 77: ["nc", "-l", "60023"]}
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (argv[pid], {}))
+    monkeypatch.setattr(confine, "_sandboxed", lambda pid: True)
+    problems, relays = confine.relay_port_problems()
+    assert relays == [4242] and problems == ["nc (pid 77) holds port 60023 and is not Knight's net relay under its own profile"]
+    # The relay's argv outside its sandbox is not the relay.
+    monkeypatch.setattr(confine, "_sandboxed", lambda pid: pid != 4242)
+    problems, relays = confine.relay_port_problems()
+    assert relays == [] and any("pid 4242" in p for p in problems)
+    # A pid whose argv cannot be read is not the relay either.
+    monkeypatch.setattr(confine, "_procargs", lambda pid: _raises(confine.ConfineError(f"cannot read process {pid}"))())
+    problems, relays = confine.relay_port_problems()
+    assert relays == [] and len(problems) == 2
+
+
+def test_the_relay_port_rule_still_refuses_a_listener_on_another_address_whoever_holds_it(monkeypatch):
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "Python 4242 et 3u IPv4 0x1 0t0 TCP *:60023 (LISTEN)\n")
+    _relay_lsof(monkeypatch, out)
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (["python", "-m", "knight.netrelay"], {}))
+    monkeypatch.setattr(confine, "_sandboxed", lambda pid: True)
+    problems, relays = confine.relay_port_problems()
+    assert any("127.0.0.1 alone" in p for p in problems)
+
+
+def test_turn_problems_runs_the_no_turn_probe_through_the_wrapper(monkeypatch):
+    from knight.gate import repo_root
+
+    seen = []
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: seen.append((argv, timeout)) or subprocess.CompletedProcess(argv, 0, "probe no-turn: pass\n", ""))
+    assert confine.turn_problems() == []
+    assert seen == [([str(repo_root() / "vm" / "knight-net.sh"), "probe", "no-turn"], confine.TURN_PROBE_SECONDS)]
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "probe no-turn: fail\n", ""))
+    assert len(confine.turn_problems()) == 1 and "no-turn" in confine.turn_problems()[0]
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: None)
+    assert len(confine.turn_problems()) == 1 and "could not run" in confine.turn_problems()[0]
+
+
 def test_lsof_with_another_status_fails(monkeypatch):
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 2, "", "lsof: bad"))
     with pytest.raises(confine.ConfineError):
@@ -455,6 +501,7 @@ def test_a_docker_desktop_daemon_is_a_problem_for_knight_net(change):
     assert problems == ["the daemon is Docker Desktop's, which never runs knight-net's work (decision 0020, as amended)"]
 
 
+REAL_NET_RUN_PROFILE_PROBLEMS = getattr(confine, "net_run_profile_problems", None)
 NET_INST = {"name": "knight-net", "status": "Running", "dir": "/x/knight-net", "hostAgentPID": 4343, "config": {}}
 
 
@@ -466,7 +513,7 @@ def net_confined(monkeypatch, real_net_problems):
     monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: seen.append(("instance", name)) or (NET_INST if name == confine.NET else None))
     for reader in ("config_problems", "host_agent_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, name=confine.NAME, _r=reader: seen.append((_r, name)) or [])
-    for reader in ("profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"):
+    for reader in ("profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, _r=reader: seen.append((_r, inst["dir"])) or [])
     monkeypatch.setattr(confine, "host_agent_profile", lambda inst: "run")
     monkeypatch.setattr(confine, "guest_alive", lambda inst: True)
@@ -515,10 +562,37 @@ def test_net_problems_names_each_failed_reader_and_is_empty_only_when_every_one_
     assert ("instance", confine.NET) in seen and ("config_problems", confine.NET) in seen
     assert ("host_agent_problems", confine.NET) in seen and ("docker_info", confine.NET) in seen
     assert ("host_agent_running", confine.NAME) in seen
-    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"}
+    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"}
     monkeypatch.setattr(confine, reader, value if callable(value) else (lambda *a, _v=value, **k: _v))
     problems = confine.net_problems()
     assert any(phrase in p for p in problems), problems
+
+
+@pytest.mark.parametrize(("denied", "phrase"), [
+    ({"run.marker"}, "knight-re's run profile, not knight-net's own"),
+    (set(), "knight-re's run profile, not knight-net's own"),
+])
+def test_a_knight_net_host_agent_must_deny_its_own_profiles_marker_not_only_run_marker(net_confined, tmp_path, denied, phrase):
+    # knight-net's run profile imports sandbox-run.sb, so it denies run.marker too, and a host agent
+    # booted under knight-re's plain run profile read as "run" and passed. knight-net's row now also needs the twin,
+    # net-run.marker, denied to the host agent (sandbox_check), which only vm/sandbox-net-run.sb denies.
+    monkeypatch, _ = net_confined
+    folder = tmp_path / "knight-net"
+    folder.mkdir()
+    for name in ("run.marker", "build.marker", "net-run.marker"):
+        (folder / name).touch()
+    inst = {**NET_INST, "dir": str(folder)}
+    monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: inst if name == confine.NET else None)
+    monkeypatch.setattr(confine, "net_run_profile_problems", REAL_NET_RUN_PROFILE_PROBLEMS)
+    monkeypatch.setattr(confine, "_sandbox_denies", lambda pid, op, value, kind=0: Path(value).name in denied)
+    problems = confine.net_problems()
+    assert any(phrase in p for p in problems), problems
+    # Denied as knight-net's own profile denies it, the row passes.
+    monkeypatch.setattr(confine, "_sandbox_denies", lambda pid, op, value, kind=0: Path(value).name in {"run.marker", "net-run.marker"})
+    assert confine.net_problems() == []
+    # A missing twin marker cannot name the profile, so it fails too.
+    (folder / "net-run.marker").unlink()
+    assert any("net-run.marker" in p for p in confine.net_problems())
 
 
 def test_net_problems_off_macos_is_one_fixed_problem(net_confined):

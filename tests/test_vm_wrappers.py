@@ -57,7 +57,7 @@ PACKAGES = " ".join([*(f"{name}={DOCKER_PINS[name]}" for name in DOCKER_ORDER), 
 UNITS = "docker.service docker.socket containerd.service containerd.socket"
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 # The fixed root probes vm/knight-net.sh probe may run, one file each in vm/probes/.
-PROBES = {"no-host-folder", "no-route", "no-dns", "no-listener", "no-udp"}
+PROBES = {"no-host-folder", "no-route", "no-dns", "no-listener", "no-udp", "no-turn"}
 # What turns knight-re's wrapper into knight-net's before the line diff: the name (and with it the template), the
 # build phase's script, and the calls a run boot has served.
 RENAME = (("knight-re", "knight-net"), ("provision.sh", "provision-net.sh"), ("artifact calls", "calls"))
@@ -1642,9 +1642,9 @@ def guest(tmp_path):
     state, log = tmp_path / "nat.json", tmp_path / "iptables.log"
     log.write_text("")
 
-    def run(*argv, twist="", path=f"{bin_}:/usr/bin:/bin"):
+    def run(*argv, twist="", path=f"{bin_}:/usr/bin:/bin", script=TURN):
         env = {"PATH": path, "FAKE_IPT_STATE": str(state), "FAKE_IPT_LOG": str(log), "FAKE_IPT_TWIST": twist}
-        return subprocess.run(["/bin/sh", "-s", "--", *argv], stdin=TURN.open(), capture_output=True, text=True,
+        return subprocess.run(["/bin/sh", "-s", "--", *argv], stdin=script.open(), capture_output=True, text=True,
                               env=env, timeout=30, check=False)
 
     def table():
@@ -1761,6 +1761,32 @@ def test_the_wrapper_turns_through_the_probes_path_after_holding_the_address_and
     assert said == ['echo "$1: pass"', 'echo "$1: fail"']
 
 
+# The no-turn probe, which doctor's net relay row runs while no call's relay is open. It
+# passes only when no turn is left in the guest: no `KNIGHT_TURN` chain on the nat table and no jump to it from `OUTPUT`.
+NO_TURN = VM / "probes" / "no-turn.sh"
+
+
+def test_the_no_turn_probe_fails_while_a_turn_stands_and_passes_once_it_is_gone(guest):
+    assert syntax_ok(NO_TURN) and NO_TURN.read_text().startswith("#!/bin/sh\n")
+    assert guest.run(script=NO_TURN).returncode == 0
+    assert guest.run("turn", "203.0.113.7", "443").returncode == 0
+    assert guest.run(script=NO_TURN).returncode == 1
+    assert guest.run("unturn").returncode == 0
+    assert guest.run(script=NO_TURN).returncode == 0
+
+
+def test_the_no_turn_probe_fails_on_a_lone_jump_or_chain_and_when_iptables_cannot_answer(guest, tmp_path):
+    import json
+
+    state = tmp_path / "nat.json"
+    state.write_text(json.dumps({"OUTPUT": ["-j KNIGHT_TURN"]}))
+    assert guest.run(script=NO_TURN).returncode == 1
+    state.write_text(json.dumps({"OUTPUT": [], "KNIGHT_TURN": []}))
+    assert guest.run(script=NO_TURN).returncode == 1
+    state.write_text(json.dumps({"OUTPUT": []}))
+    assert guest.run(script=NO_TURN, path="/nonexistent").returncode == 1
+
+
 def test_the_relay_port_the_profile_and_the_wrapper_name_is_the_relays_own():
     # Named once in src/knight (netrelay.RELAY_PORT, which confine reads as doctor's) and read back here, so the
     # profile, the wrapper and the relay never name two ports.
@@ -1858,6 +1884,14 @@ SHELL_PROBES = {
         '  [ ! -e "$d" ] || exit 1',
         "done",
         "if grep -Eq '^[^ ]+ [^ ]+ (virtiofs|9p|fuse\\.sshfs) ' /proc/mounts; then exit 1; fi",
+        "exit 0",
+    ],
+    "no-turn": [
+        "set -u",
+        "command -v iptables >/dev/null 2>&1 || exit 1",
+        "iptables -t nat -S OUTPUT >/dev/null 2>&1 || exit 1",
+        "if iptables -t nat -S KNIGHT_TURN >/dev/null 2>&1; then exit 1; fi",
+        "if iptables -t nat -S OUTPUT | grep -q -- '-j KNIGHT_TURN$'; then exit 1; fi",
         "exit 0",
     ],
     "no-route": [

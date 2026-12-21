@@ -674,12 +674,12 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor")
 RE_ROWS = ("re_vm", "re_runtimes")
-NET_ROWS = ("net_vm", "net_runtimes", "net_images_loaded")
+NET_ROWS = ("net_vm", "net_runtimes", "net_images_loaded", "net_relay")
 EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed", "closed_chains", "broker_keys")
 EVENT_ROWS = ("event_log", "heartbeat", "deadman_receiver")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "net_vm": "knight-net", "net_runtimes": "net runtimes", "net_images_loaded": "net images", "net_relay": "net relay", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence", "closed_chains": "closed chains", "tools_installed": "tools", "event_log": "event log", "heartbeat": "heartbeat", "deadman_receiver": "dead man's switch", "broker_keys": "broker keys"}
 
 
 def _raise(exc):
@@ -714,13 +714,13 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     assert status_of(capsys.readouterr().out, "docker") == "fail"
     assert cli.main(["doctor", "--role", "re"]) == 0
     out = capsys.readouterr().out
-    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-net", "net runtimes", "net images"):
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-net", "net runtimes", "net images", "net relay"):
         assert status_of(out, name) == "not checked", (name, out)
     for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
-    assert "0 failed, 1 warnings, 11 not checked" in out
+    assert "0 failed, 1 warnings, 12 not checked" in out
 
 
 def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
@@ -728,14 +728,14 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("docker", "rootless runtime", "lab"):
         assert status_of(out, name) == "fail", (name, out)
-    for name in ("knight-re", "re runtimes", "knight-net", "net runtimes", "net images"):
+    for name in ("knight-re", "re runtimes", "knight-net", "net runtimes", "net images", "net relay"):
         assert status_of(out, name) == "not checked", (name, out)
     assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
     # The Joust is off by default, so a daemon that does not answer leaves the joust sensor row a warning.
     assert status_of(out, "joust sensor") == "warn"
     assert "this session runs the lanes role" in out
     assert status_of(out, "anchor") == "warn"
-    assert "3 failed, 3 warnings, 5 not checked" in out
+    assert "3 failed, 3 warnings, 6 not checked" in out
 
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
@@ -743,7 +743,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
     for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + NET_ROWS + EVIDENCE_ROWS + EVENT_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "tools_installed", "lab_health", "joust_sensor", "state_dir", "event_log", "heartbeat", "deadman_receiver", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "net_vm", "net_runtimes", "net_images_loaded", "net_relay", "custody", "backups", "evidence_sealed", "closed_chains", "broker_keys"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -806,7 +806,7 @@ def net_confined(monkeypatch, real_net_problems):
     knight-net call's own check runs (confine.net_problems)."""
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
     monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: NET_INST if name == doctor.confine.NET else None)
-    for name in ("config_problems", "host_agent_problems", "profile_problems", "master_problems",
+    for name in ("config_problems", "host_agent_problems", "profile_problems", "net_run_profile_problems", "master_problems",
                  "listener_problems", "relay_listener_problems", "log_problems"):
         monkeypatch.setattr(doctor.confine, name, lambda *a, **k: [])
     monkeypatch.setattr(doctor.confine, "host_agent_profile", lambda inst: "run")
@@ -818,14 +818,14 @@ def net_confined(monkeypatch, real_net_problems):
     return monkeypatch
 
 
-def test_role_net_runs_the_machine_rows_and_the_three_knight_net_rows_only(no_daemon, capsys):
+def test_role_net_runs_the_machine_rows_and_the_four_knight_net_rows_only(no_daemon, capsys):
     assert "net" in doctor.ROLES
-    assert [(group, name) for group, name, _ in doctor.ROWS if group == doctor.NET] == [(doctor.NET, "knight-net"), (doctor.NET, "net runtimes"), (doctor.NET, "net images")]
+    assert [(group, name) for group, name, _ in doctor.ROWS if group == doctor.NET] == [(doctor.NET, "knight-net"), (doctor.NET, "net runtimes"), (doctor.NET, "net images"), (doctor.NET, "net relay")]
     assert cli.main(["doctor", "--role", "net"]) == 0
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "tools", "lab", "joust sensor", "knight-re", "re runtimes"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-net", "net runtimes", "net images", "custody", "backups", "evidence"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-net", "net runtimes", "net images", "net relay", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the net role" in out
     assert status_of(out, "anchor") == "warn"
@@ -842,6 +842,7 @@ def test_role_net_runs_the_machine_rows_and_the_three_knight_net_rows_only(no_da
     ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
     ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
     ("relay_listener_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023"),
+    ("net_run_profile_problems", ["its host agent runs knight-re's run profile, not knight-net's own (vm/sandbox-net-run.sb)"], "not knight-net's own"),
     ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
     ("guest_alive", False, "the guest does not answer"),
     ("docker_desktop_vm_running", True, "Docker Desktop's VM runs beside knight-net"),
@@ -1972,3 +1973,57 @@ def test_gate_tests_fail_on_a_catalog_they_cannot_read(monkeypatch):
     monkeypatch.setattr(gate, "read_catalog", unread)
     monkeypatch.setattr(doctor, "_run", lambda *a, **k: pytest.fail("opa test ran"))
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.FAIL, gate.CATALOG_UNREAD)
+
+
+# The net relay row. The relay's port is allowed on every address the Mac owns, so the
+# row fails on any socket there that is not Knight's net relay listening on 127.0.0.1 under its own profile, and, while
+# no call's relay is open, on a turn left in the guest (the no-turn probe).
+@pytest.fixture
+def relay_row(monkeypatch):
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.confine, "relay_port_problems", lambda: ([], []))
+    monkeypatch.setattr(doctor.confine, "turn_problems", lambda: [])
+    monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: NET_INST if name == doctor.confine.NET else None)
+    monkeypatch.setattr(doctor.confine, "config_problems", lambda *a, **k: [])
+    return monkeypatch
+
+
+def test_the_net_relay_row_is_ok_with_the_port_free_and_no_turn(relay_row):
+    assert doctor.net_relay() == doctor.Check("net relay", doctor.OK, doctor.NET_RELAY_OK)
+
+
+def test_the_net_relay_row_fails_on_anything_on_the_port_but_knights_relay(relay_row):
+    said = "nc (pid 77) holds port 60023 and is not Knight's net relay under its own profile"
+    relay_row.setattr(doctor.confine, "relay_port_problems", lambda: ([said], []))
+    check = doctor.net_relay()
+    assert check.status == doctor.FAIL and said in check.detail
+
+
+def test_the_net_relay_row_fails_on_a_turn_left_while_no_relay_is_open(relay_row):
+    left = "a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed"
+    relay_row.setattr(doctor.confine, "turn_problems", lambda: [left])
+    check = doctor.net_relay()
+    assert check.status == doctor.FAIL and left in check.detail
+
+
+def test_the_net_relay_row_reads_no_turn_while_a_calls_relay_is_open(relay_row):
+    asked = []
+    relay_row.setattr(doctor.confine, "relay_port_problems", lambda: ([], [4242]))
+    relay_row.setattr(doctor.confine, "turn_problems", lambda: asked.append(True) or ["never asked"])
+    check = doctor.net_relay()
+    assert check.status == doctor.OK and "pid 4242" in check.detail and asked == []
+
+
+def test_the_net_relay_row_fails_when_the_port_cannot_be_read_and_skips_off_macos(relay_row):
+    relay_row.setattr(doctor.confine, "relay_port_problems", lambda: _raise(doctor.confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")))
+    assert doctor.net_relay().status == doctor.FAIL
+    relay_row.setattr(doctor.sys, "platform", "linux")
+    assert doctor.net_relay().status == doctor.SKIP
+
+
+def test_the_net_relay_row_reads_no_turn_when_knight_net_is_not_running(relay_row):
+    asked = []
+    relay_row.setattr(doctor.confine, "turn_problems", lambda: asked.append(True) or ["never asked"])
+    relay_row.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**NET_INST, "status": "Stopped"} if name == doctor.confine.NET else None)
+    check = doctor.net_relay()
+    assert check.status == doctor.OK and "not running" in check.detail and asked == []

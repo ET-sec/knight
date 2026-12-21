@@ -291,7 +291,19 @@ def relay_listener_problems(inst: dict | None = None) -> list[str]:
     """
     from knight import netrelay
 
-    problems = []
+    rows, problems = _relay_port_rows()
+    for command, pid, node, host in rows:
+        refused = netrelay.listen_refusal(host) if node == "TCP" else f"UDP on port {RELAY_PORT} is no relay's, which listens on TCP at 127.0.0.1 alone"
+        if refused:
+            problems.append(f"{command} (pid {pid}) holds port {RELAY_PORT} on {node} {host}: {refused}")
+    return problems
+
+
+def _relay_port_rows() -> tuple[list[tuple[str, int, str, str]], list[str]]:
+    """Every socket lsof lists on the relay's port, as (command, pid, TCP or UDP, local host), and a problem for each
+    line about the port it cannot read. A client connected to the port holds a port of its own and is not listed."""
+    rows: list[tuple[str, int, str, str]] = []
+    problems: list[str] = []
     for line in _lsof(["-nP", f"-iTCP:{RELAY_PORT}", "-sTCP:LISTEN", f"-iUDP:{RELAY_PORT}"], f"the holders of port {RELAY_PORT}")[1:]:
         fields = line.split()
         if len(fields) < 9 or not fields[1].isdigit() or fields[7] not in ("TCP", "UDP"):
@@ -299,12 +311,54 @@ def relay_listener_problems(inst: dict | None = None) -> list[str]:
             continue
         local = " ".join(fields[8:]).split("->")[0].split(" ")[0]
         host, _, port = local.rpartition(":")
-        if port != str(RELAY_PORT):
-            continue
-        refused = netrelay.listen_refusal(host) if fields[7] == "TCP" else f"UDP on port {RELAY_PORT} is no relay's, which listens on TCP at 127.0.0.1 alone"
-        if refused:
-            problems.append(f"{fields[0]} (pid {fields[1]}) holds port {RELAY_PORT} on {fields[7]} {host}: {refused}")
-    return problems
+        if port == str(RELAY_PORT):
+            rows.append((fields[0], int(fields[1]), fields[7], host))
+    return rows, problems
+
+
+# How doctor tells Knight's net relay from another holder of its port: the kernel's argv of the pid runs this module, and
+# the process is sandboxed (its own profile, vm/sandbox-netrelay.sb).
+RELAY_MODULE = ["-m", "knight.netrelay"]
+TURN_PROBE_SECONDS = 90
+
+
+def _is_relay(pid: int) -> bool:
+    try:
+        argv, _ = _procargs(pid)
+    except ConfineError:
+        return False
+    runs = any(argv[i:i + 2] == RELAY_MODULE for i in range(len(argv)))
+    return runs and _sandboxed(pid)
+
+
+def relay_port_problems() -> tuple[list[str], list[int]]:
+    """Doctor's net relay row: every problem with port 60023, and the pids of Knight's
+    relays that hold it. The port held on anything but TCP 127.0.0.1 is one (relay_listener_problems), and so is any
+    holder that is not Knight's net relay under its own profile, read from the kernel's argv and the sandbox, never ps
+    text. A relay that holds it means a call runs: it exits when its call's pipe closes."""
+    problems = relay_listener_problems()
+    relays: list[int] = []
+    rows, _ = _relay_port_rows()
+    for command, pid, _node, _host in rows:
+        if _is_relay(pid):
+            relays.append(pid)
+        else:
+            problems.append(f"{command} (pid {pid}) holds port {RELAY_PORT} and is not Knight's net relay under its own profile")
+    return problems, sorted(set(relays))
+
+
+def turn_problems() -> list[str]:
+    """Whether a turn is left in knight-net's guest, asked through vm/knight-net.sh probe no-turn (vm/probes/no-turn.sh),
+    the fixed root probe path; empty when the probe passes. Asked only while no call's relay is open."""
+    from knight.gate import repo_root
+
+    proc = _run([str(repo_root() / "vm" / "knight-net.sh"), "probe", "no-turn"], timeout=TURN_PROBE_SECONDS)
+    if proc is None:
+        return ["the no-turn probe could not run: vm/knight-net.sh probe no-turn did not start or finish"]
+    if proc.returncode != 0:
+        return ["a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed, so a connection to the "
+                "turned address reaches a closed port; vm/knight-net.sh unturn removes it"]
+    return []
 
 
 def profile_problems(inst: dict, pid: int | None = None) -> list[str]:
@@ -388,6 +442,24 @@ def host_agent_profile(inst: dict) -> str:
         return "unknown"
     denied = {name for name, p in markers.items() if _sandbox_denies(pid, "file-read-data", str(p))}
     return denied.pop() if len(denied) == 1 else "unknown"
+
+
+def net_run_profile_problems(inst: dict) -> list[str]:
+    """Whether knight-net's host agent runs knight-net's own run profile, vm/sandbox-net-run.sb.
+
+    That profile imports sandbox-run.sb, so it denies run.marker as knight-re's does, and host_agent_profile reads it
+    as "run": a host agent booted under knight-re's plain run profile read the same. Only knight-net's own profile
+    denies the twin, net-run.marker, which vm/knight-net.sh creates beside the other two, so sandbox_check on it names
+    the profile the net relay's route needs. A twin that is not there cannot name it, and is a problem too.
+    """
+    folder = Path(inst["dir"]).resolve()
+    pid = int(inst.get("hostAgentPID") or 0)
+    marker = folder / "net-run.marker"
+    if not marker.is_file():
+        return [f"knight-net's net-run.marker is not in its instance folder, so its run profile cannot be named; restart it with {NET_START}"]
+    if not _sandbox_denies(pid, "file-read-data", str(marker)):
+        return [f"its host agent runs knight-re's run profile, not knight-net's own (vm/sandbox-net-run.sb), so the net relay's port is shut to it; restart it with {NET_START}"]
+    return []
 
 
 def guest_alive(inst: dict, timeout: float = 5.0) -> bool:
@@ -589,7 +661,7 @@ def _net_vm_problems() -> list[str]:
             problems.append(why.get(profile, "the host agent's sandbox profile cannot be identified"))
     # The net relay's port is read with the listeners: the run profile allows it on every address
     # the Mac owns, so a call's basis, and doctor's knight-net row, need it held on 127.0.0.1 alone.
-    for reader in (profile_problems, master_problems, listener_problems, relay_listener_problems, log_problems):
+    for reader in (profile_problems, net_run_profile_problems, master_problems, listener_problems, relay_listener_problems, log_problems):
         try:
             problems += reader(inst)
         except ConfineError as exc:
