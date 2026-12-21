@@ -344,10 +344,21 @@ def sandboxed_argv(address: str, port: int, *, python: str | None = None) -> lis
             given, "-B", "-m", "knight.netrelay", address, str(port)]
 
 
+def no_delay(sock: socket.socket) -> None:
+    """TCP_NODELAY on one of the relay's sockets, so the relay adds no Nagle hold of its own to what it carries.
+
+    A race burst relies on HTTP/1.1 last-byte sync, and the relay is one more
+    TCP leg between the guest and the target. The option changes timing only, never what is carried or to whom.
+    """
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 def dial(address: str, port: int) -> socket.socket:
-    """One TCP connection to `address`, an IPv4 literal, at `port`, with no name lookup; OSError when it fails."""
+    """One TCP connection to `address`, an IPv4 literal, at `port`, with no name lookup and TCP_NODELAY; OSError when
+    it fails."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        no_delay(sock)
         sock.settimeout(CONNECT_SECONDS)
         sock.connect((address, port))
         sock.settimeout(None)
@@ -449,6 +460,7 @@ class Relay:
         upstream: socket.socket | None = None
         try:
             client.settimeout(None)
+            no_delay(client)
             try:
                 upstream = self._dial(self.address, self.to)
             except OSError:

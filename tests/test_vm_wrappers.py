@@ -1534,6 +1534,15 @@ RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
 
 
+def test_the_relay_port_the_profile_and_the_wrapper_name_is_the_relays_own():
+    # Named once in src/knight (netrelay.RELAY_PORT, which confine reads as doctor's) and read back here, so the
+    # profile, the wrapper and the relay never name two ports.
+    from knight import confine, netrelay
+
+    assert RELAY_PORT == netrelay.RELAY_PORT == confine.RELAY_PORT
+    assert f'"localhost:{RELAY_PORT}"' in (VM / "sandbox-netrelay.sb").read_text()
+
+
 def profile_rules(text: str) -> list[str]:
     """A sandbox profile's rules: its lines with comments and blank lines left out."""
     return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith(";")]

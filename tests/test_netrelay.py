@@ -519,6 +519,67 @@ def test_the_relay_dials_only_the_approved_address_whatever_a_client_sends(runni
     assert len(seen) == 3
 
 
+def _nodelay(sock: socket.socket) -> bool:
+    return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+
+
+def test_the_relays_own_dial_sets_tcp_nodelay() -> None:
+    # Decision 2 A: the relay adds no Nagle hold of its own to a race burst, so the socket it
+    # dials carries TCP_NODELAY, read back here.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    try:
+        sock = netrelay.dial("127.0.0.1", srv.getsockname()[1])
+        try:
+            assert _nodelay(sock)
+        finally:
+            sock.close()
+    finally:
+        srv.close()
+
+
+def test_the_relay_sets_tcp_nodelay_on_the_socket_it_accepts_and_the_one_it_dials() -> None:
+    # Both of the relay's sockets for one connection, read back while the connection is open: the client's, which the
+    # relay accepted, and the target's, which it dialled. A target that holds the connection keeps both live.
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    release = threading.Event()
+
+    def hold() -> None:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            release.wait(10)
+
+    threading.Thread(target=hold, daemon=True).start()
+    box = netrelay.Relay("127.0.0.1", srv.getsockname()[1], listen_port=0)
+    box.open()
+    serving = threading.Thread(target=box.serve, daemon=True)
+    serving.start()
+    client = socket.create_connection(("127.0.0.1", box.port), timeout=5)
+    try:
+        deadline = time.monotonic() + 5
+        live: list[socket.socket] = []
+        while time.monotonic() < deadline:
+            with box._lock:
+                live = list(box._live)
+            if len(live) == 2:
+                break
+            time.sleep(0.02)
+        assert len(live) == 2, live
+        assert all(_nodelay(sock) for sock in live)
+    finally:
+        release.set()
+        client.close()
+        box.close()
+        serving.join(timeout=5)
+        srv.close()
+
+
 def test_the_relay_never_shares_its_port_with_another_listener() -> None:
     # Taken by another socket first: the relay refuses, never moves to another port, and sets no option that would let
     # two listeners share it (SO_REUSEADDR, SO_REUSEPORT), which on macOS lets a bind to 127.0.0.1 sit beside a
