@@ -1228,16 +1228,20 @@ def test_a_thread_the_relay_cannot_start_ends_it_with_thread_refused(relay_mod, 
 
 
 def test_a_capture_past_its_cap_is_not_handed_on_and_ends_the_relay_with_capture_cap(relay_mod, monkeypatch):
+    # A request is taken only while the capture has room for it, so under a 64 byte cap the
+    # first request is refused before it is dialled; the capture, its envelope alone, still passes the cap, so it is
+    # not handed on and the relay ends with capture_cap.
     monkeypatch.setattr(relay_mod, "CAPTURE_MAX", 64)
     upstream = Upstream([reply(b"x")])
     try:
         relay, out = run_frames(relay_mod, upstream, read_only=False)
         relay.ready()
         host = f"{NAME}:{upstream.port}".encode()
-        assert status(talk(relay.port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")) == 200
+        assert status(talk(relay.port, b"GET http://" + host + b"/ HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")) == 502
         relay.stop()
     finally:
         upstream.close()
+    assert upstream.requests == []
     found = frames(out.getvalue())
     assert [kind for kind, _ in found] == [b"E", b"E"] and json.loads(found[-1][1]) == {"error": "capture_cap"}
 
@@ -1695,3 +1699,145 @@ def test_a_relay_process_that_ignores_its_stop_is_gone_once_its_test_ends(tmp_pa
     assert stubborn.returncode == -signal.SIGKILL
     with pytest.raises(ProcessLookupError):
         os.kill(stubborn.pid, 0)
+
+
+# Four small faults of the relay, each mended.
+
+# A 205 (Reset Content) has no body, so a browser reads whatever follows its head as the next reply on a reused
+# connection; h11 frames a 205 that names a body as any reply, so a target could smuggle a whole reply as its "body".
+@pytest.mark.parametrize("framing", ["length", "chunked"])
+def test_a_205_reply_that_names_a_body_is_refused_and_its_body_never_reaches_the_browser(relay_mod, tmp_path,
+                                                                                            framing):
+    smuggled = reply(b"SMUGGLED")
+    if framing == "length":
+        head = b"HTTP/1.1 205 Reset Content\r\nContent-Length: %d\r\n\r\n" % len(smuggled)
+        body = smuggled
+    else:
+        head = b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n"
+        body = b"%x\r\n" % len(smuggled) + smuggled + b"\r\n0\r\n\r\n"
+    upstream = Upstream([head + body])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/reset"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert status(answer) == 502 and b"SMUGGLED" not in answer, answer
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["who"], refusal["shape"]) == ("target_framing_ambiguous", "knight",
+                                                                      "reset_content_body")
+    entry, = har["log"]["entries"]
+    assert (entry["response"]["status"], entry["_refused"]) == (0, "target_framing_ambiguous")
+
+
+def test_a_205_reply_with_no_body_passes(relay_mod, tmp_path):
+    upstream = Upstream([b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/reset"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert status(answer) == 205 and refusals(har) == []
+
+
+# The method is cut as the URL is, so no entry grows past a bound.
+def test_a_long_method_is_cut_in_the_capture(relay_mod, proxy, upstream):
+    host = f"{NAME}:{upstream.port}".encode()
+    method = b"X" * 3000
+    answer = talk(proxy.port, method + b" " + proxy.url(upstream, "/m") + b" HTTP/1.1\r\nHost: " + host + b"\r\n\r\n")
+    assert status(answer) == 200
+    entry, = proxy.har()["log"]["entries"]
+    assert entry["request"]["method"] == "X" * 64
+    assert relay_mod.METHOD_MAX == 64
+
+
+# MAX_REQUESTS and CAPTURE_MAX disagreed, so past the smaller the whole capture was dropped after its requests went
+# out. The relay counts the capture's bytes as it records, stops taking requests before the capture is full, and hands
+# on what it holds before its error: every request that went out keeps its entry.
+def test_at_the_capture_cap_the_relay_stops_taking_and_hands_on_what_it_holds(relay_mod, tmp_path, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CAPTURE_MAX", 256 * 1024)
+    upstream = Upstream()
+    proxy = start(relay_mod, upstream, tmp_path)
+    answers = []
+    try:
+        for i in range(400):
+            answers.append(status(talk(proxy.port, get(proxy, upstream, f"/{i:04}/" + "a" * 1900,
+                                                       b"Connection: close\r\n"))))
+            if answers[-1] != 200:
+                break
+        proxy.relay.stop()
+        out = proxy.out.getvalue()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert answers[-1] == 502 and answers.count(200) == len(answers) - 1, answers
+    capture = b"".join(body for kind, body in frames(out) if kind == b"C")
+    assert 0 < len(capture) <= 256 * 1024
+    said = events(out)
+    assert said[-1] == {"error": "capture_cap"}, said[-3:]
+    har = json.loads(capture)
+    assert len(har["log"]["entries"]) == len(upstream.requests) == answers.count(200)
+    assert har["log"]["_proxy"]["failed"] == "capture_cap"
+
+
+# `Connection: host` names Host as hop-by-hop, so the head sent up had no Host and h11 refused to build it, outside
+# send_up's try: the thread died after the dial with no entry and no refusal while the relay said done.
+def test_a_request_whose_host_its_connection_header_drops_is_refused_and_recorded(proxy, upstream):
+    answer = talk(proxy.port, get(proxy, upstream, "/c", b"Connection: host\r\n"))
+    out_har = proxy.har()
+    assert status(answer) == 400, answer
+    refusal, = refusals(out_har)
+    assert (refusal["refusal"], refusal["shape"]) == ("request_refused", "not_sendable")
+    entry, = out_har["log"]["entries"]
+    assert entry["_refused"] == "request_refused"
+    assert upstream.requests == []
+    assert events(proxy.out.getvalue())[-1].get("done") is True
+
+
+def test_an_error_the_session_does_not_expect_is_recorded_and_fails_the_call(relay_mod, upstream, tmp_path,
+                                                                               monkeypatch):
+    def broken(headers, keep_upgrade=False):
+        raise RuntimeError("an error no check names")
+
+    monkeypatch.setattr(relay_mod, "end_to_end", broken)
+    proxy = start(relay_mod, upstream, tmp_path)
+    try:
+        talk(proxy.port, get(proxy, upstream, "/e"))
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+    entry, = har["log"]["entries"]
+    assert entry["request"]["url"].endswith("/e")
+    assert har["log"]["_proxy"]["failed"] == "call_failed"
+    assert events(proxy.out.getvalue())[-1] == {"error": "call_failed"}
+
+
+# A request refused after its head went up was taken a second time by the refusal, and at the
+# request cap that second take returned before the entry was recorded, so a POST with a Cookie reached the target and
+# the capture held nothing of it. A request is taken once, and once taken it is recorded.
+def test_a_request_refused_after_its_head_went_up_is_taken_once_and_recorded(relay_mod, upstream, tmp_path,
+                                                                                monkeypatch):
+    monkeypatch.setattr(relay_mod, "MAX_REQUESTS", 1)
+    proxy = start(relay_mod, upstream, tmp_path)
+    host = f"{NAME}:{upstream.port}".encode()
+    head = (b"POST " + proxy.url(upstream, "/p") + b" HTTP/1.1\r\nHost: " + host
+            + b"\r\nCookie: sid=1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    try:
+        with connect(proxy.port) as s:
+            s.sendall(head + b"3\r\nabc\r\n")
+            deadline = time.monotonic() + WAIT
+            while time.monotonic() < deadline and not any(b"abc" in bytes(c) for c in upstream.connections):
+                time.sleep(0.01)
+            s.sendall(b"3;x=1\r\ndef\r\n0\r\n\r\n")
+            read_all(s)
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+    assert any(b"Cookie: sid=1" in bytes(c) for c in upstream.connections)
+    entry, = har["log"]["entries"]
+    assert (entry["request"]["method"], entry["_refused"]) == ("POST", "browser_framing_ambiguous")
+    refusal, = refusals(har)
+    assert refusal["entry"] == 0

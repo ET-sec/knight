@@ -87,7 +87,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, BinaryIO, NamedTuple
 
 import h11
@@ -99,6 +99,7 @@ HEAD_MAX = 16384
 IO_TIMEOUT = 30.0
 TICK = 0.2
 URL_MAX = 2048
+METHOD_MAX = 64  # the method is cut as the URL is, so no entry grows past ENTRY_MAX
 MIME_MAX = 256
 CREATOR = {"name": "knight-proxy", "version": "1"}
 METHOD_START = frozenset(range(ord("A"), ord("Z") + 1))
@@ -126,6 +127,10 @@ MAX_REQUESTS = 4096  # requests taken, forwarded or refused, refused connections
 CAPTURE_MAX = 4 * 1024 * 1024  # the most bytes of capture handed on: relaycall.CAPTURE_MAX
 CHUNK = 64 * 1024  # the most bytes of capture in one C frame: relaycall.CHUNK
 EVENT_MAX = 256  # the most bytes of one event: relaycall.EVENT_MAX
+# The capture's own lines around its entries and refusals: the log's keys, the _proxy block and its counts. An entry or a
+# refusal is counted as recorded (sized), and a request is taken only while the capture keeps room for it and for every
+# request taken and not yet recorded, so the capture never passes CAPTURE_MAX.
+ENVELOPE = 8 * 1024
 # The most connection threads at once: one for each of the browser's connections, under the container's process limit
 # (relaycall.PIDS) with room for the relay's own threads.
 MAX_THREADS = 48
@@ -198,6 +203,45 @@ def head_shape(raw: bytes) -> str | None:
     if lengths and not LENGTH_VALUE.fullmatch(lengths[0]):
         return "length_spaces"
     return None
+
+
+def reset_shape(event: h11.InformationalResponse | h11.Response) -> str | None:
+    """A 205 (Reset Content) has no body, so a browser reads what follows its head as the next reply on the connection;
+    h11 frames one that names a body as any reply, so a target could pass a whole reply off as its body.
+    A 205 with a length above 0 or any transfer coding is refused."""
+    if event.status_code != 205:
+        return None
+    lengths = [value for name, value in event.headers if name == b"content-length"]
+    if any(name == b"transfer-encoding" for name, _ in event.headers) or any(int(value) > 0 for value in lengths):
+        return "reset_content_body"
+    return None
+
+
+def entry_max() -> int:
+    """The most bytes one entry and its refusal can take in the capture: every text at its cut, each character one
+    that JSON writes as six, and every number at its widest."""
+    exchange = Exchange(tunnel=True)
+    exchange.method = "\ufffd" * METHOD_MAX
+    exchange.url = "\xff" * URL_MAX
+    exchange.request_mime = exchange.response_mime = "\xff" * MIME_MAX
+    exchange.request_headers = exchange.response_headers = "0" * 64
+    exchange.has_body = True
+    exchange.request_size = exchange.response_size = 2**62
+    exchange.status = 999
+    exchange.raw_header = b"\xff" * HEAD_MAX
+    exchange.refused = "x" * 64
+    exchange.stream = {key: {"_sha256": "0" * 64, "_size": 2**62} for key in ("sent", "received")}
+    exchange.t0 = exchange.sent = exchange.head_at = -1e15
+    item = {"refusal": "x" * 64, "who": "knight", "shape": "x" * 64, "direction": "browser", "tunnel": True,
+            "time": now(), "entry": 2**62, "_raw_header_sha256": "0" * 64, "_raw_header_size": 2**62}
+    return sized(exchange.har()) + sized(item)
+
+
+def sized(item: dict[str, Any]) -> int:
+    """The bytes `item` takes in the capture as hand_on writes it (indent 1), at the depth of a refusal, the deeper of
+    an entry's and a refusal's, with its comma and line break."""
+    text = json.dumps(item, indent=1)
+    return len(text) + 4 * (text.count("\n") + 1) + 2
 
 
 def chunk_line_shape(line: bytes) -> str | None:
@@ -396,6 +440,7 @@ class Session:
         self.up: Side | None = None
         self.tunnel = False
         self.exchange: Exchange | None = None
+        self.took = False  # the exchange's request was taken: it is recorded whatever ends it, and never taken again
         self.response_raw: bytes | None = None
         self.answered = False
 
@@ -407,10 +452,19 @@ class Session:
             self.refuse(refused)
         except Gone:
             exchange = self.exchange
-            if exchange is not None and (exchange.status or exchange.request_headers is not None):
+            if exchange is not None and (self.took or exchange.status or exchange.request_headers is not None):
                 if not exchange.status:
                     exchange.refused = "browser_gone"
-                self.relay.record(exchange)
+                self.relay.record(exchange, self.took)
+        except Exception:  # noqa: BLE001 - the last guard: an error no check names still leaves its entry and fails the call
+            # A session that dies on an error no check names keeps the entry of the request it
+            # held, and the relay ends with call_failed, never done.
+            self.relay.fail("call_failed")
+            if self.exchange is not None:
+                self.exchange.refused = self.exchange.refused or "call_failed"
+                self.relay.record(self.exchange, self.took)
+            elif self.took:
+                self.relay.settle()
         finally:
             self.close_up()
             self.relay.release(self.browser.sock)
@@ -508,7 +562,7 @@ class Session:
             if isinstance(event, (h11.InformationalResponse, h11.Response)):
                 up.chunked = any(name == b"transfer-encoding" for name, _ in event.headers)
                 self.response_raw = raw
-                shape = head_shape(raw)
+                shape = head_shape(raw) or reset_shape(event)
             elif isinstance(event, (h11.Data, h11.EndOfMessage)):
                 shape = up.body_shape(event, raw)
             else:
@@ -531,7 +585,7 @@ class Session:
         exchange = Exchange(tunnel=self.tunnel)
         markers = self.relay.markers if self.relay.read_only else ()
         kind = next((value for name, value in request.headers if name == b"content-type"), b"")
-        exchange.method = shown(request.method.decode("ascii", "replace"), markers)
+        exchange.method = shown(request.method.decode("ascii", "replace"), markers)[:METHOD_MAX]
         exchange.url = shown(request.target.decode("latin-1"), markers)[:URL_MAX]
         exchange.request_mime = shown(kind.decode("latin-1"), markers)[:MIME_MAX]
         exchange.has_body = any(name in (b"content-length", b"transfer-encoding") for name, _ in request.headers)
@@ -539,6 +593,7 @@ class Session:
 
     def one(self) -> bool:
         self.exchange = None
+        self.took = False
         batch = self.browser_batch()
         if not batch or isinstance(batch[0][0], h11.ConnectionClosed):
             return False
@@ -560,14 +615,21 @@ class Session:
         assert exchange is not None
         exchange.url = (self.relay.origin.url + path.decode("latin-1"))[:URL_MAX]
         if not self.relay.take():
-            raise Refused("request_refused", "knight", "request_cap", "browser", 502)
+            raise Refused("request_refused", "knight", self.relay.failed or "request_cap", "browser", 502)
+        self.took = True
         up = self.dial()
-        headers = end_to_end(request.headers.raw_items(), keep_upgrade=upgrading)
-        if self.relay.read_only:
-            # One request per upstream connection: a reply can answer its own request alone, and the
-            # guard's count of connections let out equals the requests forwarded.
-            headers.append((b"Connection", b"close"))
-        self.send_up(up, h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1"))
+
+        def head() -> h11.Request:
+            headers = end_to_end(request.headers.raw_items(), keep_upgrade=upgrading)
+            if self.relay.read_only:
+                # One request per upstream connection: a reply can answer its own request alone, and
+                # the guard's count of connections let out equals the requests forwarded.
+                headers.append((b"Connection", b"close"))
+            return h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1")
+
+        # Built inside send_up's check: a head h11 will not build, such as one whose Host a
+        # `Connection: host` names hop-by-hop, is refused and recorded, not an error that ends the session unseen.
+        self.send_up(up, head)
         self.relay.count("requests_forwarded", 1)
         while True:
             for event, _ in batch:
@@ -586,9 +648,10 @@ class Session:
         switched = self.reply(up, exchange)
         if switched:
             self.splice(up, exchange)
-            self.relay.record(exchange)
+            self.relay.record(exchange, True)
+            self.exchange = None
             return False
-        self.relay.record(exchange)
+        self.relay.record(exchange, True)
         self.exchange = None
         if self.relay.read_only:
             self.close_up()
@@ -788,8 +851,10 @@ class Session:
         self.up = Side(h11.CLIENT, sock)
         return self.up
 
-    def send_up(self, up: Side, event: h11.Event) -> None:
+    def send_up(self, up: Side, event: h11.Event | Callable[[], h11.Event]) -> None:
         try:
+            if not isinstance(event, h11.Event):
+                event = event()
             data = up.conn.send(event)
         except h11.LocalProtocolError:
             raise Refused("request_refused", "h11", "not_sendable", "browser", 400) from None
@@ -818,7 +883,8 @@ class Session:
                 exchange.raw_header = refused.raw_header
         if refused.refusal == "tunnel_refused":
             self.relay.count("tunnels_refused", 1)
-        self.relay.refusal(refused, self.tunnel, exchange)
+        self.relay.refusal(refused, self.tunnel, exchange, self.took)
+        self.exchange = None
         if refused.status is not None and not self.answered:
             try:
                 self.browser.sock.sendall(ANSWERS[refused.status])
@@ -881,6 +947,9 @@ class Relay:
         self.counts = dict.fromkeys(COUNTS, 0)
         self.failed: str | None = None
         self.taken = 0
+        self.held = 0  # the capture bytes its entries and refusals take, as sized() counts them
+        self.pending = 0  # requests taken and not yet recorded, each kept room for at take()
+        self.entry_max = entry_max()
         self.stopping = threading.Event()
         self.sockets: set[socket.socket] = set()
         self.threads: list[threading.Thread] = []
@@ -971,39 +1040,69 @@ class Relay:
 
     def take(self) -> bool:
         """Count one request taken, forwarded or refused: False past MAX_REQUESTS, when the relay fails with
-        request_cap, and the request is refused unrecorded, so the capture and the events stay bounded."""
+        request_cap, and False once the capture has no room for one more entry and refusal beside every request taken
+        and not yet recorded, when it fails with capture_cap. A request not taken is refused
+        unrecorded, so the capture and the events stay bounded; one taken is always recorded."""
         with self.lock:
             if self.taken >= MAX_REQUESTS:
                 if self.failed is None:
                     self.failed = "request_cap"
                 return False
+            if ENVELOPE + self.held + (self.pending + 1) * self.entry_max > CAPTURE_MAX:
+                if self.failed is None:
+                    self.failed = "capture_cap"
+                return False
             self.taken += 1
+            self.pending += 1
             return True
 
-    def record(self, exchange: Exchange) -> int:
+    def settle(self) -> None:
+        """A request taken is done with: its room at take() is free again."""
+        with self.lock:
+            self.pending = max(0, self.pending - 1)
+
+    def fail(self, word: str) -> None:
+        with self.lock:
+            if self.failed is None:
+                self.failed = word
+
+    def record(self, exchange: Exchange, taken: bool = False) -> int:
         """Keep the entry of a request the relay took, whatever the cap's state: the cap stops new requests alone, at
-        take(), so the capture stays bounded and holds every request that went out."""
+        take(), so the capture stays bounded and holds every request that went out. `taken` says the
+        entry is the one take() kept room for, which is then free again."""
         entry = exchange.har()
+        size = sized(entry)
         with self.lock:
             self.entries.append(entry)
+            self.held += size
+            if taken:
+                self.pending = max(0, self.pending - 1)
             return len(self.entries) - 1
 
-    def refusal(self, refused: Refused, tunnel: bool, exchange: Exchange | None) -> None:
+    def refusal(self, refused: Refused, tunnel: bool, exchange: Exchange | None, taken: bool = False) -> None:
+        """A refusal's event, its record and its entry. A request already taken is never taken again:
+        its entry is recorded whatever the cap's state, so a request whose head went up keeps it."""
         if refused.direction == "browser":
             self.count("requests_refused", 1)
-        if refused.direction == "browser" and not self.take():
-            return
-        index = self.record(exchange) if exchange is not None else None
+        if not taken and refused.direction == "browser":
+            if not self.take():
+                return
+            taken = True
+        index = self.record(exchange, taken) if exchange is not None else None
+        if exchange is None and taken:
+            self.settle()
         raw = refused.raw_header if refused.direction == "target" else None
         self.event({"refused": refused.refusal, "shape": refused.shape})
+        item = {"refusal": refused.refusal, "who": refused.who, "shape": refused.shape,
+                "direction": refused.direction, "tunnel": tunnel, "time": now(), "entry": index,
+                "_raw_header_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+                "_raw_header_size": None if raw is None else len(raw)}
+        size = sized(item)
         with self.lock:
             if refused.refusal == "browser_framing_ambiguous" and self.failed is None:
                 self.failed = refused.refusal
-            self.refusals.append({
-                "refusal": refused.refusal, "who": refused.who, "shape": refused.shape,
-                "direction": refused.direction, "tunnel": tunnel, "time": now(), "entry": index,
-                "_raw_header_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
-                "_raw_header_size": None if raw is None else len(raw)})
+            self.refusals.append(item)
+            self.held += size
 
     def stop(self) -> None:
         with self.lock:
@@ -1063,8 +1162,10 @@ class Relay:
         self.event({"ready": True, "mode": self.mode, "markers": len(self.markers)})
 
     def hand_on(self) -> None:
-        """At the stop: the capture in C frames and the done event, or the error that ended the relay. A capture past
-        CAPTURE_MAX is not handed on at all; a failed call's is, before its error."""
+        """At the stop: the capture in C frames and the done event, or the error that ended the relay. A failed call's
+        capture is handed on before its error, a capture_cap's too: take() keeps the capture
+        under CAPTURE_MAX, so it holds every request that went out. Only a capture that still passed it, which take()'s
+        count rules out, is not handed on at all."""
         data = json.dumps(self.har(), indent=1).encode() + b"\n"
         if len(data) > CAPTURE_MAX:
             self.end("capture_cap")
