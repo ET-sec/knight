@@ -97,6 +97,7 @@ jobs:
           tests/live/test_relay_live.py
           tests/live/test_ipv6_live.py
           tests/live/test_m5_agents_live.py
+          tests/live/test_net_egress_live.py
           tests/live/test_net_isolation_live.py
           tests/live/test_witness_live.py
           tests/live/test_zap_api_live.py
