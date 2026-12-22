@@ -1113,6 +1113,25 @@ def _wrapped(argv: list[str]) -> str | None:
     return None if done.returncode == 0 else f"{argv[1]} exited {done.returncode}"
 
 
+def relay_port_refusal(pid: int) -> str | None:
+    """None when the relay `pid` alone holds port 60023; why the route is refused otherwise.
+
+    The relay binds 127.0.0.1:60023 with SO_REUSEADDR, so on macOS its bind can sit beside a live wildcard holder of
+    the port, which knight-net's run profile would let the guest reach. So once the relay says it is ready, and before
+    any turn, the port's holders are read as doctor's net relay row reads them (confine.relay_port_problems): any
+    problem, a relay but this one, or this one missing refuses. A read that cannot look refuses too.
+    """
+    try:
+        problems, relays = confine.relay_port_problems()
+    except confine.ConfineError as exc:
+        return f"the net relay's port could not be read, so no turn was made: {exc}"
+    if problems:
+        return f"the net relay's port 60023 is not this call's relay's alone, so no turn was made: {'; '.join(problems)}"
+    if relays != [pid]:
+        return f"the net relay's port 60023 is held by relay pids {relays}, not by this call's relay {pid} alone, so no turn was made"
+    return None
+
+
 def open_route(address: str, port: int) -> NetRoute:
     """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
 
@@ -1139,6 +1158,10 @@ def open_route(address: str, port: int) -> NetRoute:
         if code == netrelay.EXIT_TAKEN:
             raise RouteError(f"the net relay's port is held, so this off-lab call waits for it: {said or 'taken'}", failures.INFRA_TRANSIENT)
         raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made", failures.INFRA_FATAL)
+    shared = relay_port_refusal(proc.pid)
+    if shared is not None:
+        _end_relay(proc, RELAY_CLOSE_SECONDS)
+        raise RouteError(shared, failures.INFRA_FATAL)
     route = NetRoute(proc, knightd.process_started(proc.pid))
     turned = _wrapped(turn_command(address, port))
     if turned is not None:

@@ -581,9 +581,11 @@ def test_the_relay_sets_tcp_nodelay_on_the_socket_it_accepts_and_the_one_it_dial
 
 
 def test_the_relay_never_shares_its_port_with_another_listener() -> None:
-    # Taken by another socket first: the relay refuses, never moves to another port, and sets no option that would let
-    # two listeners share it (SO_REUSEADDR, SO_REUSEPORT), which on macOS lets a bind to 127.0.0.1 sit beside a
-    # wildcard listener on the same port.
+    # Taken by another socket first: the relay refuses and never moves to another port. It sets SO_REUSEADDR alone, so
+    # it can bind over its last call's TIME_WAIT, never SO_REUSEPORT, which would let two live
+    # listeners share 127.0.0.1:60023. On macOS SO_REUSEADDR lets a bind to 127.0.0.1 sit beside a wildcard listener on
+    # the same port; the run loop reads the port's holders after the relay is ready and refuses that
+    # (daemons.relay_port_refusal).
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(("127.0.0.1", 0))
     holder.listen()
@@ -595,7 +597,33 @@ def test_the_relay_never_shares_its_port_with_another_listener() -> None:
     finally:
         holder.close()
     source = (ROOT / "src" / "knight" / "netrelay.py").read_text(encoding="utf-8")
-    assert "SO_REUSEADDR" not in source and "SO_REUSEPORT" not in source
+    assert "socket.SO_REUSEPORT" not in source and source.count("socket.SO_REUSEADDR") == 1
+
+
+def test_the_relay_binds_its_port_again_while_its_last_calls_connection_is_in_time_wait() -> None:
+    # Found by the Mac's live egress run: the relay closes its side of a connection first, so its port
+    # holds a TIME_WAIT for about 30 s after a call, and without SO_REUSEADDR the next off-lab call's relay was refused.
+    srv, port, _seen, _ = _echo_server()
+    first = netrelay.Relay("127.0.0.1", port, listen_port=0)
+    first.open()
+    held = first.port
+    serving = threading.Thread(target=first.serve, daemon=True)
+    serving.start()
+    try:
+        client = socket.create_connection(("127.0.0.1", held), timeout=5)
+        client.sendall(b"one\n")
+        assert client.recv(64) == b"ONE\n"
+        # The relay ends first, as a call's close ends it, so the TIME_WAIT is on the relay's own port.
+        first.close()
+        serving.join(timeout=5)
+        client.close()
+        second = netrelay.Relay("127.0.0.1", port, listen_port=held)
+        second.open()
+        assert second.port == held
+        second.close()
+    finally:
+        first.close()
+        srv.close()
 
 
 def test_the_relay_holds_at_most_max_open_connections_and_counts_the_rest_refused(monkeypatch: pytest.MonkeyPatch) -> None:

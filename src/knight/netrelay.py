@@ -10,7 +10,8 @@ the turn, its connections meet the sandbox's IP deny. If it dials this port itse
 address.
 
 The relay reads nothing it carries, never looks up a name, and only copies bytes both ways, counting them. It binds
-127.0.0.1 alone and sets no option that would let another listener share its port. A port that is taken is a refusal,
+127.0.0.1 alone; it sets SO_REUSEADDR so it can bind over its last call's TIME_WAIT, and nothing that lets
+another live listener share its port. A port that is taken is a refusal,
 never a move to another port. It ends on a `close` line, on SIGTERM or SIGINT, and when its standard input reaches its
 end. Its input is a pipe from the run loop that started it, so a run loop that dies, even by SIGKILL, ends the relay
 too. On macOS it runs under its own sandbox profile, vm/sandbox-netrelay.sb: deny by default, outbound TCP to the
@@ -412,6 +413,12 @@ class Relay:
             raise RelayError(refused)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            # SO_REUSEADDR alone: the relay closes its side of a call's connections first, so its port
+            # holds a TIME_WAIT for about 30 s after a call, and the next call's relay must bind over it. It never lets
+            # two live listeners share 127.0.0.1 at this port, and SO_REUSEPORT, which would, is never set. On macOS it
+            # lets this bind sit beside a wildcard listener on the port; the run loop reads the port's holders once the
+            # relay says it is ready, before any turn, and refuses anything but this relay (daemons.relay_port_refusal).
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((LISTEN, self._listen_port))
         except OSError as exc:
             sock.close()

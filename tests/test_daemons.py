@@ -1690,6 +1690,8 @@ def route(tmp_path, monkeypatch):
     monkeypatch.setattr(daemons, "relay_command", lambda address, port: [sys.executable, "-B", str(stub), address, str(port)])
     monkeypatch.setattr(daemons, "turn_command", lambda address, port: [str(wrapper), "turn", address, str(port)])
     monkeypatch.setattr(daemons, "unturn_command", lambda: [str(wrapper), "unturn"])
+    # The port's holders, read after the relay is ready: this relay alone, unless a test says else.
+    monkeypatch.setattr(daemons, "relay_port_refusal", lambda pid: None)
     # The stand-ins read their modes from the environment the route hands them.
     monkeypatch.setattr(daemons, "ROUTE_ENV_KEPT", (*daemons.ROUTE_ENV_KEPT, "ROUTE_LOG", "RELAY_MODE", "TURN_EXIT", "UNTURN_EXIT"))
     return lambda: log.read_text().splitlines()
@@ -1781,3 +1783,33 @@ def test_the_route_hands_its_commands_no_more_of_the_environment_than_they_need(
     # No import path of the caller's: the relay imports Knight from the interpreter it runs.
     assert "SOME_TOKEN" not in env and "PYTHONPATH" not in daemons.ROUTE_ENV_KEPT and env["HOME"] == "/home/x" and env["LIMA_HOME"] == str(confine.lima_home())
     assert set(env) <= {*daemons.ROUTE_ENV_KEPT, "LIMA_HOME"}
+
+
+def test_a_route_whose_relay_port_has_another_holder_is_refused_before_the_turn(route, monkeypatch):
+    # With SO_REUSEADDR the relay's bind to 127.0.0.1:60023 can sit beside a live wildcard holder on
+    # macOS, so the port's holders are read once the relay is ready and before any turn, and anything but this relay
+    # refuses the call: no turn is made and the relay is closed.
+    said = "python (pid 9) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"
+    asked = []
+    monkeypatch.setattr(daemons, "relay_port_refusal", lambda pid: asked.append(pid) or said)
+    with pytest.raises(daemons.RouteError, match="0.0.0.0") as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.failure_class == failure.INFRA_FATAL and len(asked) == 1
+    assert route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
+def test_the_relay_port_refusal_needs_this_relay_alone_on_the_port(monkeypatch):
+    wildcard = "python (pid 9) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: ([], [4242]))
+    assert daemons.relay_port_refusal(4242) is None
+    # A wildcard holder beside the relay, as SO_REUSEADDR allows on macOS.
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: ([wildcard], [4242]))
+    assert wildcard in daemons.relay_port_refusal(4242)
+    # Another relay, or none at all where this one should be.
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: ([], [4242, 5151]))
+    assert "5151" in daemons.relay_port_refusal(4242)
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: ([], []))
+    assert daemons.relay_port_refusal(4242) is not None
+    # A read that cannot look refuses.
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: (_ for _ in ()).throw(confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")))
+    assert "lsof failed" in daemons.relay_port_refusal(4242)
