@@ -290,11 +290,10 @@ def test_the_browsers_user_in_a_user_namespace_mapped_to_the_relays_cannot_dial_
     said = json.loads(outcome.proc.stdout.strip().splitlines()[-1])
     assert said["plain"] in ("timeout", "refused", "PermissionError"), said
     nested = said["nested"]
-    if "unshare" in nested:
-        # The browser profile's seccomp file or the daemon refused the new user namespace outright: nothing to map.
-        print(f"user namespace refused in the browser image: {nested['unshare']}")
-    else:
-        assert nested["uid"] == int(inside) and nested["dial"] in ("timeout", "refused", "PermissionError"), nested
+    # A refused user namespace proves nothing of the owner rule, so it fails the test, as its
+    # knight-net twin does; the browser profile's seccomp file lets CLONE_NEWUSER through for Chromium's own sandbox.
+    assert "unshare" not in nested, f"the browser image refused the user namespace, so the probe proved nothing: {nested}"
+    assert nested["uid"] == int(inside) and nested["dial"] in ("timeout", "refused", "PermissionError"), nested
     assert origin.seen() == [], "a dial from the tool's container reached the origin"
 
 

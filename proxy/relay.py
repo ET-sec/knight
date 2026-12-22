@@ -68,7 +68,8 @@ one of ERRORS, after which it writes nothing: call_failed when it could not star
 request was framed two ways (the call failed); request_cap once MAX_REQUESTS requests were taken, forwarded or
 refused, so the events the harness reads are bounded, after which every request is refused unrecorded; thread_refused
 when a connection's thread could not start or MAX_THREADS were running, since the container's process limit is
-sized for them; capture_cap when the capture would pass CAPTURE_MAX, in place of the capture. Nothing is written to
+sized for them; capture_cap once the capture has no room for one more request, after the capture it holds, or in
+place of a capture that would still pass CAPTURE_MAX. Nothing is written to
 standard error on purpose, and the harness reads it and keeps none. It exits 0, or 1 when it ended with an error.
 """
 
@@ -87,7 +88,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any, BinaryIO, NamedTuple
 
 import h11
@@ -208,11 +209,12 @@ def head_shape(raw: bytes) -> str | None:
 def reset_shape(event: h11.InformationalResponse | h11.Response) -> str | None:
     """A 205 (Reset Content) has no body, so a browser reads what follows its head as the next reply on the connection;
     h11 frames one that names a body as any reply, so a target could pass a whole reply off as its body.
-    A 205 with a length above 0 or any transfer coding is refused."""
+    A 205 is passed only when it names a length of 0 and no transfer coding: one with no length is read
+    until the connection closes, so it carries a body too."""
     if event.status_code != 205:
         return None
     lengths = [value for name, value in event.headers if name == b"content-length"]
-    if any(name == b"transfer-encoding" for name, _ in event.headers) or any(int(value) > 0 for value in lengths):
+    if any(name == b"transfer-encoding" for name, _ in event.headers) or [int(value) for value in lengths] != [0]:
         return "reset_content_body"
     return None
 
@@ -389,13 +391,6 @@ class Exchange:
             entry["_webSocketMessages"] = []
             entry["_stream"] = self.stream
         return entry
-
-
-def mime(headers: Iterable[tuple[bytes, bytes]]) -> str:
-    for name, value in headers:
-        if name == b"content-type":
-            return value.decode("latin-1")[:MIME_MAX]
-    return ""
 
 
 def header_lines(head: bytes) -> str:
@@ -606,6 +601,13 @@ class Session:
         if request.method == b"CONNECT":
             if self.tunnel:
                 raise Refused("connect_in_tunnel", "knight", "connect", "browser", 403)
+            # Read-only mode's check holds a CONNECT too, before its tunnel opens, and a CONNECT it
+            # refuses is a tunnel refused.
+            try:
+                self.read_only(request)
+            except Refused:
+                self.relay.count("tunnels_refused", 1)
+                raise
             self.open_tunnel(request)
             return True
         path = self.path(request)
@@ -617,18 +619,11 @@ class Session:
         if not self.relay.take():
             raise Refused("request_refused", "knight", self.relay.failed or "request_cap", "browser", 502)
         self.took = True
+        # Built before the dial, in a check of its own: a head h11 will
+        # not build, such as one whose Host a `Connection: host` names hop-by-hop, is refused and recorded, and opens
+        # no connection to the target.
+        head = self.head(request, path, upgrading)
         up = self.dial()
-
-        def head() -> h11.Request:
-            headers = end_to_end(request.headers.raw_items(), keep_upgrade=upgrading)
-            if self.relay.read_only:
-                # One request per upstream connection: a reply can answer its own request alone, and
-                # the guard's count of connections let out equals the requests forwarded.
-                headers.append((b"Connection", b"close"))
-            return h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1")
-
-        # Built inside send_up's check: a head h11 will not build, such as one whose Host a
-        # `Connection: host` names hop-by-hop, is refused and recorded, not an error that ends the session unseen.
         self.send_up(up, head)
         self.relay.count("requests_forwarded", 1)
         while True:
@@ -664,6 +659,19 @@ class Session:
             self.answered = False
             return True
         return False
+
+    def head(self, request: h11.Request, path: bytes, upgrading: bool) -> h11.Request:
+        """The head sent up: the request's end-to-end headers, with Connection: close in read-only mode, or the refusal
+        of a head h11 will not build."""
+        headers = end_to_end(request.headers.raw_items(), keep_upgrade=upgrading)
+        if self.relay.read_only:
+            # One request per upstream connection: a reply can answer its own request alone, and the
+            # guard's count of connections let out equals the requests forwarded.
+            headers.append((b"Connection", b"close"))
+        try:
+            return h11.Request(method=request.method, target=path, headers=headers, http_version=b"1.1")
+        except h11.LocalProtocolError:
+            raise Refused("request_refused", "h11", "not_sendable", "browser", 400) from None
 
     def reply(self, up: Side, exchange: Exchange) -> bool:
         """The target's reply to the browser, each batch checked whole before any of it is passed on."""
@@ -711,7 +719,9 @@ class Session:
                 exchange.status = event.status_code
                 exchange.head_at = time.monotonic()
                 exchange.response_headers = header_lines(head)
-                exchange.response_mime = mime(event.headers)
+                # The target's text, so in read-only mode a marker in it is written as [marker].
+                kind = next((value for name, value in event.headers if name == b"content-type"), b"")
+                exchange.response_mime = shown(kind.decode("latin-1"), self.relay.markers if self.relay.read_only else ())[:MIME_MAX]
             elif isinstance(event, h11.Data):
                 exchange.response_body.update(event.data)
                 exchange.response_size += len(event.data)
@@ -806,7 +816,7 @@ class Session:
         lengths = [value for name, value in request.headers if name == b"content-length"]
         head = [request.target, *(name + b":" + value for name, value in request.headers.raw_items())]
         shape = None
-        if request.method != b"GET":
+        if request.method not in (b"GET", b"CONNECT"):  # a CONNECT is held here before its tunnel
             shape = "method"
         elif upgrade_asked(request):
             shape = "upgrade"
@@ -851,10 +861,8 @@ class Session:
         self.up = Side(h11.CLIENT, sock)
         return self.up
 
-    def send_up(self, up: Side, event: h11.Event | Callable[[], h11.Event]) -> None:
+    def send_up(self, up: Side, event: h11.Event) -> None:
         try:
-            if not isinstance(event, h11.Event):
-                event = event()
             data = up.conn.send(event)
         except h11.LocalProtocolError:
             raise Refused("request_refused", "h11", "not_sendable", "browser", 400) from None

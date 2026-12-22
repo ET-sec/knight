@@ -6146,8 +6146,9 @@ def test_the_token_slot_row_and_the_mcp_doc_state_the_partial_tail_rule() -> Non
     # Held to the code: the words are run.py's own, and no new failure word joined the lists.
     assert "ends in what may be the start of the token" in run.KEY_TAIL_IN_OUTPUT
     assert run.TOKEN_WHOLE != run.TOKEN_TAIL
-    # There is also output_held, a held pipe, which has nothing to do with a token's tail.
-    assert len(run.FAILURES) == 12 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
+    # There is also output_held, a held pipe, which has nothing to do with a token's tail, and relay_cap, a
+    # browser map's relay at its request or capture cap.
+    assert len(run.FAILURES) == 13 and "output_cap" in run.FAILURES and "key_in_output" not in graph.COUNTED_FAILURES
 
 
 def test_the_token_slot_row_says_the_stdin_token_container_runs_with_swap_and_core_dumps_off() -> None:

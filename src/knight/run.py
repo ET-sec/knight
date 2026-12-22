@@ -3228,7 +3228,14 @@ def _hold_to_call(field: str, records: list[dict[str, Any]], call: dict[str, Any
         # Each candidate's source is one the harness listed for this call, a page for a browser map and a script for
         # any other; a source the tool names on its own word is refused (parse.api_map_check).
         mapped = prof is not None and maps_pages(prof)
-        parse.api_map_check(records, call.get("api_map_pages" if mapped else "api_map_scripts"), pages=mapped)
+        listed, note = call.get("api_map_pages" if mapped else "api_map_scripts"), extra.get("api_map")
+        parse.api_map_check(records, listed, pages=mapped)
+        # Every api map parser hands its summary on (parsers.SUMMARIES), so a note with no count refuses,
+        # after the candidates' own hold to the call's list, which names the source the harness never listed.
+        if not isinstance(note, dict) or "listed" not in note:
+            raise parse.ParseError(API_MAP_NO_SUMMARY)
+        if not isinstance(listed, list) or note["listed"] != len(listed):
+            raise parse.ParseError(API_MAP_LISTED)
 
 
 def _hold_tls_to_signed_scheme(field: str, records: list[dict[str, Any]], lane: Any, mcp: dict[str, str], ai: dict[str, str]) -> None:
@@ -4037,7 +4044,14 @@ API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
 # A browser map whose relay did not say it was done, said an error, or said something it never writes: its capture
 # cannot say what the browser sent, so nothing the map printed is kept.
 # The relay's ends a target steers: its request and capture caps (relaycall.ERRORS), each filed as target_caused.
-RELAY_TARGET_ERRORS = ("request_cap", "capture_cap")
+# thread_refused joins them: a target that stalls its replies holds the relay's threads.
+RELAY_TARGET_ERRORS = ("request_cap", "capture_cap", "thread_refused")
+# Why a map whose summary counts another number of pages or scripts than the harness handed it is refused:
+# its map is of some other list than the call's.
+API_MAP_LISTED = "the mapper's summary counts another number of pages or scripts than the harness handed it"
+# Why a map whose record holds no summary of what the mapper was given is refused: every api map
+# parser hands one on, so its absence is never read as a whole map.
+API_MAP_NO_SUMMARY = "the mapper's output gave no summary of the pages or scripts it was handed, so its map cannot be held to the call's list"
 RELAY_INCOMPLETE = ("the call's recording relay did not say it was done whole, so its capture cannot say what the browser "
                     "sent; nothing from the map is used")
 
@@ -4070,9 +4084,10 @@ def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: 
 
 def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
                  extra: dict[str, Any], may_run: list[str] | None) -> Result | None:
-    """A browser map whose relay ended at its request or capture cap, failed as the target's doing, its record written;
-    None for any other end. The pages chose how many requests they made and how much came back, so such an end is
-    counted as target_caused, never filed as the harness's. Its capture still cannot say what the
+    """A browser map whose relay ended at its request or capture cap, or with thread_refused (RELAY_TARGET_ERRORS), failed
+    as the target's doing, its record written; None for any other end. The pages chose how many requests they made and
+    how much came back, and a stalling target holds the relay's threads, so such an end is counted as target_caused,
+    never filed as the harness's. Its capture still cannot say what the
     browser sent, so nothing from the map is used, as for any relay not done whole."""
     if report is None or report.error not in RELAY_TARGET_ERRORS:
         return None
@@ -5826,7 +5841,7 @@ def _execute(
         tool_name = f"knight-{call_id}-{attempt}"
         # The holder joins the list, as the lookup's does (above): a call that carries an id runs its tool under a holder
         # of its own, so an unstopped tool call may leave it standing too.
-        may_run[:] = [tool_name, f"{tool_name}-guard", f"{tool_name}-holder"]
+        may_run[:] = [tool_name, f"{tool_name}-guard", f"{tool_name}-holder", *([f"{tool_name}-relay"] if relay_tag else [])]
 
         def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None, withheld: str | None = None,
                  facts: Sequence[str] = (), detail: list[str] | None = None) -> Result:

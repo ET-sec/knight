@@ -1705,12 +1705,17 @@ def test_a_relay_process_that_ignores_its_stop_is_gone_once_its_test_ends(tmp_pa
 
 # A 205 (Reset Content) has no body, so a browser reads whatever follows its head as the next reply on a reused
 # connection; h11 frames a 205 that names a body as any reply, so a target could smuggle a whole reply as its "body".
-@pytest.mark.parametrize("framing", ["length", "chunked"])
+# A 205 that names no length is read until the connection closes, so
+# it carries a body as well; only a 205 with a length of 0 and no coding passes.
+@pytest.mark.parametrize("framing", ["length", "chunked", "no_length"])
 def test_a_205_reply_that_names_a_body_is_refused_and_its_body_never_reaches_the_browser(relay_mod, tmp_path,
                                                                                             framing):
     smuggled = reply(b"SMUGGLED")
     if framing == "length":
         head = b"HTTP/1.1 205 Reset Content\r\nContent-Length: %d\r\n\r\n" % len(smuggled)
+        body = smuggled
+    elif framing == "no_length":
+        head = b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\n"
         body = smuggled
     else:
         head = b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -1853,3 +1858,45 @@ def test_f_a_capture_past_its_cap_with_no_request_taken_fails_the_relay(relay_mo
     relay.stop()
     assert events(out.getvalue())[-1] == {"error": "capture_cap"}
     assert relay.failed == "capture_cap"
+
+
+# The reply's Content-Type is the target's text, so in
+# read-only mode a marker in it is written as [marker] in the capture, as a request's is.
+def test_a_marker_in_a_replys_content_type_never_enters_a_read_only_capture(relay_mod, tmp_path):
+    upstream = Upstream([b"HTTP/1.1 200 OK\r\nContent-Type: text/" + MARKER.encode() + b"\r\nContent-Length: 2\r\n"
+                         b"Connection: close\r\n\r\nok"])
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        assert status(talk(proxy.port, get(proxy, upstream, "/t"))) == 200
+        text = proxy.capture_text()
+    finally:
+        proxy.relay.stop()
+        upstream.close()
+    assert MARKER not in text
+    entry, = json.loads(text)["log"]["entries"]
+    assert entry["response"]["content"]["mimeType"] == "text/[marker]"
+
+
+# A CONNECT is held to the read-only check too, before its tunnel opens, so a CONNECT carrying a credential opens
+# nothing; and a request whose head h11 will not build is refused before any connection to the target is opened.
+def test_a_connect_with_a_credential_is_refused_by_a_read_only_relay_before_its_tunnel(relay_mod, upstream,
+                                                                                             tmp_path):
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    authority = f"{NAME}:{upstream.port}".encode()
+    try:
+        answer = talk(proxy.port, b"CONNECT " + authority + b" HTTP/1.1\r\nHost: " + authority + b"\r\nCookie: a=b\r\n\r\n")
+        har = proxy.har()
+    finally:
+        proxy.relay.stop()
+    assert status(answer) == 403, answer
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"]) == ("read_only_refused", "cookie")
+    assert har["log"]["_proxy"]["counts"]["tunnels"] == 0 and upstream.connections == []
+    # A CONNECT read-only mode refuses is counted as a tunnel refused.
+    assert har["log"]["_proxy"]["counts"]["tunnels_refused"] == 1
+
+
+def test_a_head_h11_will_not_build_opens_no_connection_to_the_target(proxy, upstream):
+    assert status(talk(proxy.port, get(proxy, upstream, "/c", b"Connection: host\r\n"))) == 400
+    time.sleep(0.3)
+    assert upstream.connections == [] and proxy.har()["log"]["_proxy"]["counts"]["upstream_connections"] == 0

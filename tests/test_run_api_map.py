@@ -361,7 +361,9 @@ def test_a_candidate_of_a_script_the_call_did_not_list_refuses_the_output():
                 "basis": {"path_template": "inferred", "method": "inferred"}}
 
     def hold(found, call):
-        run._hold_to_call("api_endpoints", found, call, None, {}, {}, {}, {}, {})
+        # The parser's summary, as run.note_summary joins it, counts the list the call holds.
+        noted = {"api_map": {"stopped": False, "reason": None, "done": 1, "listed": len(call.get("api_map_scripts") or [])}}
+        run._hold_to_call("api_endpoints", found, call, None, {}, {}, {}, noted, {})
 
     listed = {"api_map_scripts": ["/static/app.js", "/static/vendor.js"]}
     hold([candidate("/static/app.js"), candidate("/static/vendor.js")], listed)
@@ -585,7 +587,10 @@ RELAY_IMAGE = "knight-proxy:test"
 CAPTURE = b'{"log":{"entries":[]}}'
 RELAY_REPORT = relaycall.Report(refused={"read_only_refused:cookie": 2, "authority_refused": 1}, complete=True,
                                 unstopped=False, counts=dict.fromkeys(relaycall.COUNTS, 1), capture=CAPTURE)
-MAPPED = map_output(browser_page("/p0"), browser_request(page="/p0"), browser_summary(pages=1, opened=1, answered=1))
+# The mapper's answer as it writes one (browser/apimap.py Mapper.map): a line for each page the harness handed it, /p0
+# and /p1 of the crawl behind_relay seals, then its requests, then its summary.
+MAPPED = map_output(browser_page("/p0"), browser_page("/p1"), browser_request(page="/p0"),
+                    browser_summary(pages=2, opened=2, answered=1))
 
 
 def behind_relay(verified, monkeypatch, report=RELAY_REPORT, **fake_set):
@@ -768,8 +773,10 @@ def test_section_9_names_a_relayed_call_its_refusals_its_end_and_its_capture(hom
 # A relay that ended at its request or capture cap was filed as infra_transient and harness,
 # which nothing counts, even though the pages chose how many requests they made: a target could block its own mapping
 # for ever and it never counted. Such an end is the target's doing; any other end of the relay stays the harness's.
+# A target that stalls its replies holds the relay's threads until it ends with thread_refused,
+# so that end is the target's doing too.
 @pytest.mark.parametrize("error, cls", [("request_cap", "target_caused"), ("capture_cap", "target_caused"),
-                                        ("call_failed", "infra_transient")])
+                                        ("thread_refused", "target_caused"), ("call_failed", "infra_transient")])
 def test_a_relay_that_ended_at_its_cap_fails_the_map_as_the_targets_doing(home, verified, monkeypatch, error, cls):
     report = replace(RELAY_REPORT, complete=False, error=error, counts={})
     _, reader = behind_relay(verified, monkeypatch, report=report)
@@ -792,6 +799,53 @@ def test_a_browser_map_that_stopped_early_keeps_its_endpoints_and_notes_the_stop
     record = reader.read_record(call_entry())
     assert record.get("api_endpoints")
     assert record["api_map"] == {"found": 2, "cut": False, "stopped": True, "reason": "cap", "done": 1, "listed": 2}
+
+
+# A mapper whose summary counts another number of pages than the harness handed it is refused as
+# the parser's, so a map that wrote one page line of the call's two never reads as the map of what it was given.
+def test_a_browser_map_whose_summary_counts_other_pages_than_the_call_listed_is_refused(home, verified, monkeypatch):
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.answers["api-map.browser"] = lambda r: map_output(
+        browser_page("/p0"), browser_request(page="/p0"), browser_summary(pages=1, opened=1, answered=1))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    # The parser's words go to the detail; the reason is the fixed "parser refused the output" (run.PARSER_REFUSED).
+    assert result.status == "failed" and result.reason_code == run.PARSER_REFUSED, result.reasons
+    assert result.detail == [f"parser refused the output: {run.API_MAP_LISTED}"], result.detail
+    assert not reader.read_record(call_entry()).get("api_endpoints")
+
+
+# Every api map parser hands a summary on (parsers.SUMMARIES), so a call whose record holds none, or
+# a note with no count of what the mapper was given, is refused as the parser's, never held to the call's list unseen.
+def test_an_api_map_call_with_no_summary_is_refused():
+    static = profile.load("web", "api-map", catalog_profile="static")
+    found = [{"method": "GET", "path_template": "/api/me", "template_truncated": False,
+              "source": {"path": "/static/app.js", "sha256": "0" * 64}, "offset": 6, "via": "static",
+              "basis": {"path_template": "inferred", "method": "inferred"}}]
+    call = {"api_map_scripts": ["/static/app.js"]}
+    for extra in ({}, {"api_map": {"found": 1, "cut": False}}, {"api_map": "no note"}):
+        with pytest.raises(parse.ParseError, match=run.API_MAP_NO_SUMMARY):
+            run._hold_to_call("api_endpoints", found, call, static, {}, {}, {}, extra, {})
+    run._hold_to_call("api_endpoints", found, call, static, {}, {}, {}, {"api_map": {"found": 1, "cut": False, "listed": 1}}, {})
+
+
+# The containers a relayed call may leave standing name its relay's too, so an unrecorded call's
+# words say every container to stop.
+def test_the_containers_a_browser_map_may_leave_name_its_relay(home, verified, monkeypatch):
+    # A finished call writes through write_kept with no names, so the failed way is the one that hands them on: a
+    # relay that did not end whole.
+    _, reader = behind_relay(verified, monkeypatch, report=replace(RELAY_REPORT, complete=False, error="call_failed", counts={}))
+    named: list[list[str]] = []
+    real = run.write_record
+
+    def spy(result, extra, may_run=None):
+        named.append(list(may_run or []))
+        return real(result, extra, may_run)
+
+    monkeypatch.setattr(run, "write_record", spy)
+    assert run.execute(dict(BROWSER), verified[0], verified[2], reader=reader).status == "failed"
+    last = named[-1]
+    tool = next(n for n in last if n.endswith("-guard")).removesuffix("-guard")
+    assert f"{tool}-relay" in last, last
 
 
 def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
@@ -848,7 +902,10 @@ def test_a_browser_candidate_is_held_to_the_calls_pages_and_a_static_one_to_its_
                 "basis": {"path_template": "observed", "method": "observed"}}
 
     def hold(prof, found, call):
-        run._hold_to_call("api_endpoints", found, call, prof, {}, {}, {}, {}, {})
+        # The parser's summary, as run.note_summary joins it, counts the list the call holds.
+        key = "api_map_pages" if run.maps_pages(prof) else "api_map_scripts"
+        noted = {"api_map": {"stopped": False, "reason": None, "done": 1, "listed": len(call.get(key) or [])}}
+        run._hold_to_call("api_endpoints", found, call, prof, {}, {}, {}, noted, {})
 
     pages = {"api_map_pages": ["/account", "/shop"]}
     hold(browser, [candidate("/account", None), candidate("/shop", None)], pages)

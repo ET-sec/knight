@@ -4649,8 +4649,9 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
     count was not recorded. A stop: the mapper stopped early, which its parser's summary says
     (run.note_summary), with why and how many of its pages it opened, or scripts it read, of those it was given; one
     whose counts are not of that shape still gets a line that says they were not recorded.
-    A map of the first paths, or one a stop left partial, then never reads as a map of the origin. A record
-    with neither note gets no line."""
+    A short map: fewer pages opened, or scripts read, than it was given with no stop,
+    with how many of how many. A map of the first paths, or one a stop or a short count left partial, then never reads
+    as a map of the origin. A record with none of the three gets no line."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
     for c in calls:
         d, body = c[1], c[2]
@@ -4670,6 +4671,14 @@ def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
                 said = ("the record says the cap cut the mapper's list, but the call holds no list of what it was handed, so "
                         "the map is not whole and its count is not recorded.")
             groups.setdefault((*place, said), []).append(c)
+        if note.get("stopped") is False and kind and type(note.get("done")) is int and type(note.get("listed")) is int \
+                and note["done"] < note["listed"]:
+            # Fewer done than given with no stop: pages that did not open, or scripts that did
+            # not answer, so a map that opened 1 of 16 pages never reads as whole.
+            did = (f"opened {note['done']} of the {note['listed']} pages it was given, so an endpoint only an unopened "
+                   "page reaches" if kind == "page" else f"read {note['done']} of the {note['listed']} scripts it was "
+                   "given, so an endpoint only an unread script names")
+            groups.setdefault((*place, f"the mapper {did} is not in the map."), []).append(c)
         if note.get("stopped") is True:
             done, given = note.get("done"), note.get("listed")
             if kind and note.get("reason") in parse.API_STOPPED and type(done) is int and type(given) is int:

@@ -10368,6 +10368,24 @@ def test_section_7_names_a_map_whose_mapper_stopped_early(home, signed):
         assert seven.count("Not mapped whole: ") == 2, seven
 
 
+# A map that did fewer pages or scripts than it was given, with no stop, is named not mapped whole
+# too, so a map that opened 1 of 16 pages never reads as whole.
+def test_section_7_names_a_map_that_did_fewer_than_it_was_given(home, signed):
+    sealed.key(ENGAGEMENT)
+    call = {"engagement": ENGAGEMENT, "run_id": "f1", "lane": "web", "tool": "api-map", "profile": "browser",
+            "target": SCAN["target"], "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED,
+            "api_map_pages": [f"/p{i}" for i in range(16)]}
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(ENGAGEMENT, b"f1"), api_endpoints=[]),
+                     {"api_map": {"found": 16, "cut": False, "stopped": False, "reason": None, "done": 1, "listed": 16}})
+    full, clean = both_tiers(signed)
+    said = ("the mapper opened 1 of the 16 pages it was given, so an endpoint only an unopened page reaches is not in "
+            "the map.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        assert f", lane web, tool api-map, profile browser, 1 call: {said}" in seven, seven
+        assert seven.count("Not mapped whole: ") == 1, seven
+
+
 # --- A fixed finding in the report ----------------------------------------------------
 # The report's signed statement listed verified, dropped and candidates, so a finding a
 # retest showed fixed, a weakness that was verified, was in no signed list; section 6 printed it as "Not verified" with a
