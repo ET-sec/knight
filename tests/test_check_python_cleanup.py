@@ -210,7 +210,7 @@ def test_the_repository_passes(check_repo, monkeypatch):
 PYTHON_IMAGES = ("agent-probe", "agent-scan", "api-map", "broker", "browser", "canary", "confirm", "crawler", "egress", "garak", "lab/accounts", "lab/agents",
                  "lab/apishop", "lab/assistant", "lab/counter", "lab/ledgerapi", "lab/ledgerline", "lab/lure", "lab/oast", "lab/staging",
                  "mcp-call",
-                 "mcpfuzz", "oast", "osint", "pyrit", "replay", "signin", "smugglex", "wcvs")
+                 "mcpfuzz", "oast", "osint", "proxy", "pyrit", "replay", "signin", "smugglex", "wcvs")
 
 
 def test_the_python_images_the_tests_cover_are_the_ones_the_check_finds(check_repo, monkeypatch):
@@ -255,6 +255,8 @@ BEFORE = {
     # The browser image is built on Playwright's Ubuntu image, whose own pip installs.
     "browser": "python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "crawler": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
+    # The recording relay installs its one pinned wheel, h11, in its cleanup's RUN, as the crawler does.
+    "proxy": "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt && ",
     "garak": BUNDLE_CHECK + GROUP_CONF_CHECK + "pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/build-requirements.txt && "
              "pip install --no-cache-dir --require-hashes --only-binary=:all: --no-binary=langdetect,ecoji "
              "--no-build-isolation -r /opt/knight/requirements.txt && ",
@@ -293,7 +295,7 @@ BETWEEN = {
              f'&& {GCG_CHECK} && python -c "{GARAK_PLUGIN_CACHE}" && rm /opt/knight/knight_leak.py && rm /opt/knight/knight_suffix.py '
              '&& rm /opt/knight/knight_brief.py && ',
 }
-COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "pyrit",
+COMPILED = {"agent-probe", "agent-scan", "api-map", "broker", "canary", "confirm", "crawler", "egress", "garak", "mcp-call", "mcpfuzz", "oast", "osint", "proxy", "pyrit",
             "replay", "signin", "smugglex", "wcvs"}
 # The flags each image's cleanup RUN carries before its command: smugglex and wcvs are held to supply kind none, whose every RUN
 # runs with --network=none (supply._sealed_runs), its cleanup's included.
