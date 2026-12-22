@@ -700,24 +700,30 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     hunks = [(tag, base[i1:i2], net[j1:j2])
              for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, base, net, autojunk=False).get_opcodes()
              if tag != "equal"]
-    assert len(hunks) == 7, hunks
-    (t0, _, new0), (t1, old1, new1), (t5, old5, new5), (t2, _, new2), (t3, _, new3), (t6, old6, new6), (t4, old4, new4) = hunks
+    assert len(hunks) == 10, hunks
+    (tg, _, newg), (t0, _, new0), (t1, old1, new1), (t5, old5, new5), (t2, _, new2), (tc, _, newc), (t3, _, new3), \
+        (t6, old6, new6), (td, oldd, newd), (t4, old4, new4) = hunks
+    # The instance's Mac-side generation, written by create and removed
+    # by delete (test_create_writes_a_mac_side_generation_and_delete_removes_it holds the lines).
+    assert tg == "insert" and len(newg) == 1 and newg[0].startswith("generation() { "), hunks[0]
+    assert tc == "insert" and newc[0] == '    mkdir -p "$STATE"' and len(newc) == 3, hunks[5]
+    assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[8]
     # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
     # since knight-net's run profile allows that port on every address the Mac owns.
-    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL], hunks[0]
+    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL], hunks[1]
     # (a) boot refuses beside knight-re where knight-re's boot refuses beside knight-net: one check, the other name.
-    assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[1]
+    assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[2]
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
-    assert t5 == "replace" and old5 == ['  if [ "$profile" = run ]; then'], hunks[2]
-    assert new5 == ['  rm -f "$dir/net-run.marker"', '  (set -C; : >"$dir/net-run.marker")', '  if [ "$profile" = net-run ]; then'], hunks[2]
+    assert t5 == "replace" and old5 == ['  if [ "$profile" = run ]; then'], hunks[3]
+    assert new5 == ['  rm -f "$dir/net-run.marker"', '  (set -C; : >"$dir/net-run.marker")', '  if [ "$profile" = net-run ]; then'], hunks[3]
     # (b) the load step, (c) the probe path and (h) the turn, as functions, then their
     # places in the command case.
-    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2 and "guest_turn() {" in new2, hunks[3]
-    assert new2.index("probe() {") < new2.index("ipv4() {") < new2.index("tcp_port() {") < new2.index("guest_turn() {"), hunks[3]
-    assert t3 == "insert" and new3 == ["    load"], hunks[4]
+    assert t2 == "insert" and new2[0] == "load() (" and "probe() {" in new2 and "guest_turn() {" in new2, hunks[4]
+    assert new2.index("probe() {") < new2.index("ipv4() {") < new2.index("tcp_port() {") < new2.index("guest_turn() {"), hunks[4]
+    assert t3 == "insert" and new3 == ["    load"], hunks[6]
     # (g) start boots under knight-net's own run profile, never knight-re's.
-    assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[5]
-    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[6]
+    assert t6 == "replace" and old6 == ["  start) boot run ;;"] and new6 == ["  start) boot net-run ;;"], hunks[7]
+    assert t4 == "replace" and old4 == [USAGE % "10"] and new4 == ['  probe) probe "${2:-}" ;;', *TURN_ARMS, USAGE % "13"], hunks[9]
 
 
 def neighbour_check(path: Path) -> tuple[list[str], int, str]:
@@ -1785,6 +1791,23 @@ def test_the_no_turn_probe_fails_on_a_lone_jump_or_chain_and_when_iptables_canno
     assert guest.run(script=NO_TURN).returncode == 1
     state.write_text(json.dumps({"OUTPUT": []}))
     assert guest.run(script=NO_TURN, path="/nonexistent").returncode == 1
+
+
+def test_create_writes_a_mac_side_generation_and_delete_removes_it():
+    # The off-lab spend is keyed on a generation the guest cannot reach, written at create under
+    # the operator's home beside the run stamp, keyed on the instance's resolved path as the stamp is.
+    path = VM / "knight-net.sh"
+    assert syntax_ok(path)
+    lines = code(path)
+    assert ('generation() { printf \'%s/generation.%s\' "$STATE" "$(printf %s "$LIMA_HOME/$NAME" | shasum -a 256 | cut -c1-16)"; }' in lines)
+    assert case_arm(path, "create")[-5:] == [
+        '    rm -f "$(stamp)"',
+        '    mkdir -p "$STATE"',
+        '    rm -f "$(generation)"',
+        """    (umask 077; set -C; od -An -N16 -tx1 /dev/urandom | tr -d ' \\n' >"$(generation)")""",
+        "    ;;",
+    ]
+    assert case_arm(path, "delete") == ['  delete) s=$(stamp); g=$(generation); stop; limactl delete -f "$NAME"; rm -f "$s" "$g" ;;']
 
 
 def test_the_relay_port_the_profile_and_the_wrapper_name_is_the_relays_own():

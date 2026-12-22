@@ -14179,6 +14179,9 @@ def test_a_docker_desktop_daemon_behind_knight_nets_socket_is_refused(net_scope,
     assert asked == [] and _failure(result) == "harness"
 
 
+GENERATION = "0123456789abcdef0123456789abcdef"
+
+
 def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     """daemons.open_route and close_route stood in: no relay starts and no wrapper runs. Each records, in order, what the
     chain held and what knight-net had run when it was asked."""
@@ -14199,6 +14202,8 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
 
     monkeypatch.setattr(daemons, "open_route", open_route)
     monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
     if off_lab:
         # ZAP's report for the off-lab target names that origin, as the scanner would.
         net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
@@ -14226,9 +14231,11 @@ def test_an_off_lab_knight_net_call_runs_through_the_relay_and_the_turn(home, tm
     # The relay closes under the call's hard deadline.
     assert closed[3] is not None and closed[3].tzinfo is not None
     (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
-    assert start["relay"] == {"pid": 4242, "started": 1766300000.5} and start["address"] == "203.0.113.7"
+    assert start["net_relay"] == {"pid": 4242, "started": 1766300000.5} and start["address"] == "203.0.113.7"
+    assert "relay" not in start  # 17B's recording relay names `relay`
     record = json.loads(sealed.text(result.record))
-    assert record["relay"] == {"pid": 4242, "started": 1766300000.5, "connections": 1, "refused": 0, "to_target": 5, "from_target": 7, "closed": True}
+    assert record["net_relay"] == {"pid": 4242, "started": 1766300000.5, "connections": 1, "refused": 0, "to_target": 5, "from_target": 7, "closed": True}
+    assert "relay" not in record
     assert record["isolation_basis"] == "confined_vm_runc" and "unstopped" not in record
     assert _calls()[-1].get("unstopped") is not True
 
@@ -14266,6 +14273,7 @@ def test_an_off_lab_refusal_refuses_the_one_call_and_the_runs_next_call_runs(hom
 def test_an_off_lab_call_is_refused_per_call_for_ipv6_an_oast_scan_a_profile_with_no_port_and_off_macos(monkeypatch):
     cat = binding.read_catalog()
     monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     zap = {"tool": "zap", "profile": "active"}
     assert run.net_off_lab_refusal(zap, {"oast": 0}, cat, 4, "203.0.113.7", 443) is None
     assert run.net_off_lab_refusal(zap, {"oast": 1}, cat, 4, "203.0.113.7", 443) == run.NET_OFF_LAB_OAST
@@ -14315,8 +14323,8 @@ def test_a_route_whose_close_is_not_confirmed_marks_the_call_unstopped_and_spend
     _route(monkeypatch, net, problems=["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"])
     result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
     record = json.loads(sealed.text(result.record))
-    assert record["unstopped"] is True and record["relay"]["closed"] is False
-    assert record["relay"]["unconfirmed"] == ["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"]
+    assert record["unstopped"] is True and record["net_relay"]["closed"] is False
+    assert record["net_relay"]["unconfirmed"] == ["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"]
     assert _calls()[-1]["unstopped"] is True
     # The daemon is spent through the chain: the engagement's next call on it is refused, for the whole run.
     nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
@@ -14334,7 +14342,7 @@ def test_a_second_off_lab_call_waits_while_a_relay_start_is_open_uncounted(home,
     seen = _route(monkeypatch, net)
     held = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "a" * 32, "run_id": "z0", "lane": "web", "tool": "zap", "plan": None,
                                                          "daemon": {"name": "knight-net", "host": f"unix://{sock}", "id": "net-1"},
-                                                         "target": "203.0.113.8", "address": "203.0.113.8", "relay": {"pid": 1, "started": 1.0}})
+                                                         "target": "203.0.113.8", "address": "203.0.113.8", "net_relay": {"pid": 1, "started": 1.0}})
     monkeypatch.setattr(run, "net_chain_refusal", lambda daemon_id, engagement: None)
     result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [commit.relay_busy([held["seq"]])]
@@ -24341,6 +24349,9 @@ def _routed(monkeypatch, problems=()):
     monkeypatch.setattr(daemons, "open_route", lambda address, port: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}, list(problems)))
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    # The Mac-side generation vm/knight-net.sh create writes, and its spent mark written.
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
 
 
 def test_an_exploit_class_call_off_the_lab_marks_knight_net_spent_so_it_is_recreated(monkeypatch):
@@ -24352,7 +24363,7 @@ def test_an_exploit_class_call_off_the_lab_marks_knight_net_spent_so_it_is_recre
     extra: dict = {}
     assert run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True) == "ran"
     assert marked == [("net-1", "lab-001", run.SPENT_OFF_LAB.format(engagement="lab-001"))]
-    assert extra["relay"]["spent"] is True and "unstopped" not in extra
+    assert extra["net_relay"]["spent"] is True and "unstopped" not in extra
     # A scan class call off the lab, and every call on the lab, leave the daemon as it was.
     marked.clear()
     run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran", daemon_id="net-1", spend=False)
@@ -24367,8 +24378,8 @@ def test_an_exploit_class_call_whose_spent_mark_cannot_be_written_is_marked_unst
     monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: "the stamp folder cannot be written")
     extra: dict = {}
     run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True)
-    assert extra["unstopped"] is True and extra["relay"]["spent"] is False
-    assert extra["relay"]["unmarked"] == "the stamp folder cannot be written"
+    assert extra["unstopped"] is True and extra["net_relay"]["spent"] is False
+    assert extra["net_relay"]["unmarked"] == "the stamp folder cannot be written"
 
 
 @needs_opa
@@ -24383,8 +24394,88 @@ def test_an_off_lab_exploit_call_whose_spent_mark_fails_still_spends_knight_net_
     monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: "the stamp folder cannot be written")
     first = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
     record = json.loads(sealed.text(first.record))
-    assert record["relay"]["spent"] is False and record["relay"]["unmarked"] == "the stamp folder cannot be written"
+    assert record["net_relay"]["spent"] is False and record["net_relay"]["unmarked"] == "the stamp folder cannot be written"
     assert record["unstopped"] is True and _calls()[-1]["unstopped"] is True
     nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
     assert nxt.status == "refused" and nxt.run_wide is True, nxt.reasons
     assert net.tools and len(net.tools) == 1
+
+
+# The off-lab spend was keyed on the daemon id the guest reports, so guest root that changed its
+# id got a fresh stamp and escaped the recreate rule. It is keyed on a Mac-side generation, a random value
+# vm/knight-net.sh create writes under the operator's home and delete removes, which the guest cannot reach.
+def test_knight_nets_generation_is_the_wrappers_file_for_this_lima_home(tmp_path, monkeypatch, real_net_generation):
+    import hashlib
+
+    lima = tmp_path / "vms"
+    lima.mkdir()
+    monkeypatch.setenv("LIMA_HOME", str(lima))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    key = hashlib.sha256(f"{os.path.realpath(lima)}/knight-net".encode()).hexdigest()[:16]
+    path = run.net_generation_path()
+    assert path == tmp_path / "home" / ".knight" / "knight-net" / f"generation.{key}"
+    assert run.net_generation() is None
+    path.parent.mkdir(parents=True)
+    path.write_text(GENERATION)
+    assert run.net_generation() == GENERATION
+    for bad in ("", "xyz", GENERATION + "0", GENERATION.upper()):
+        path.write_text(bad)
+        assert run.net_generation() is None, bad
+    path.write_text(GENERATION)
+    monkeypatch.setattr(run, "on_macos", lambda: False)
+    assert run.net_generation() is None
+
+
+def test_an_off_lab_call_is_refused_while_knight_net_has_no_generation(monkeypatch):
+    monkeypatch.setattr(run, "on_macos", lambda: True)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    refused = run.net_off_lab_refusal({"tool": "zap", "profile": "baseline"}, {}, binding.read_catalog(), 4, "203.0.113.7", 443)
+    assert refused == run.NET_OFF_LAB_NO_GENERATION and "vm/knight-net.sh delete" in refused
+
+
+def test_a_spent_generation_refuses_every_call_whatever_id_the_guest_now_reports(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    assert run.net_stamp_refusal("net-1", "lab-001") is None
+    assert run.mark_generation_spent(GENERATION, run.SPENT_OFF_LAB.format(engagement="lab-001")) is None
+    for daemon_id in ("net-1", "a-brand-new-id"):
+        refused = run.net_stamp_refusal(daemon_id, "lab-001")
+        assert refused is not None and GENERATION in refused and "recreate" in refused, refused
+    # Another generation, a recreated knight-net, is not refused.
+    monkeypatch.setattr(run, "net_generation", lambda: "f" * 32)
+    assert run.net_stamp_refusal("a-brand-new-id", "lab-001") is None
+
+
+def test_an_exploit_class_call_off_the_lab_marks_the_generation_spent(monkeypatch):
+    _routed(monkeypatch)
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: None)
+    marked = []
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: marked.append((generation, why)) or None)
+    extra: dict = {}
+    run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True)
+    assert marked == [(GENERATION, run.SPENT_OFF_LAB.format(engagement="lab-001"))] and extra["net_relay"]["spent"] is True
+    # A generation mark that cannot be written marks the call unstopped, so the chain refuses the next call.
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: "the generation mark cannot be written")
+    extra = {}
+    run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1", spend=True)
+    assert extra["unstopped"] is True and extra["net_relay"]["spent"] is False and "generation" in extra["net_relay"]["unmarked"]
+
+
+def test_a_relay_that_ended_before_the_call_did_fails_the_call(monkeypatch):
+    # The tool saw a dead target where the relay had ended, so its output is not the target's; the
+    # call fails (container.RunError, which the run loop records failed, infra_transient), and the record says why.
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.ended = "its listener failed (EINVAL)"
+        return {"connections": 1, "refused": 0, "to_target": 3, "from_target": 0}, []
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    extra: dict = {}
+    with pytest.raises(container.RunError, match="net relay ended before the call did") as caught:
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1")
+    assert "its listener failed (EINVAL)" in str(caught.value)
+    assert extra["net_relay"]["ended"] == "its listener failed (EINVAL)" and extra["net_relay"]["closed"] is True

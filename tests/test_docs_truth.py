@@ -285,8 +285,11 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "an OAST scan", "a profile that names no `egress_port`", "as `infra_transient`, which no run credential counts",
                    "run one at a time", "listening on `127.0.0.1:60023`", "dialling only the call's approved address and port",
                    "names the relay's pid and start time", "the relay closes first, under the call's hard deadline, and then the turn is removed, before the call is recorded",
+                   "A relay that ended before the call did fails the call, `infra_transient`", "the record's `net_relay`",
                    "marks the call `unstopped`", "refuses the call before its claim", "never signals a pid",
-                   "An exploit class call off the lab marks the daemon spent"):
+                   "An exploit class call off the lab marks the daemon spent",
+                   "also signals every relay the port's holders prove", "the Mac-side generation `vm/knight-net.sh create` writes",
+                   "whatever id the guest's daemon reports", "a knight-net with no generation runs no call off the lab", "a knight-net created before its generation was written (M3b pull request 13's fix for an earlier decision) must be deleted and created again before its next call off the lab"):
         assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"
     r3 = next(line for line in (ROOT / "docs" / "runtime.md").read_text().splitlines() if line.startswith("| R3 |"))
     assert "before it, no route off the lab" not in r3 and "plans" not in r3
@@ -480,7 +483,8 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     for phrase in ("runs the machine rows and the four net rows", "The `net relay` row", "port 60023",
                    "not Knight's net relay listening on 127.0.0.1 under its own profile", "`no-turn`",
                    "while no call's relay is open", "a turn left in the guest",
-                   "denied `net-run.marker`", "a knight-net booted under knight-re's plain run profile fails it"):
+                   "denied `net-run.marker`", "a knight-net booted under knight-re's plain run profile fails it",
+                   "held on 127.0.0.1 alone and by Knight's net relay alone"):
         assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     assert "`knight doctor --role net`" in section
     for name in rows:

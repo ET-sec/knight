@@ -8972,7 +8972,8 @@ def test_limitations_names_what_the_net_relay_route_leaves_open() -> None:
     threat = (ROOT / "docs" / "threat-model.md").read_text().splitlines()
     row = next(line for line in threat if line.startswith("| B11 | knight-net's guest to the net relay and off the lab |"))
     for phrase in ("one approved IPv4 address and port", "the turn", "127.0.0.1", "one call at a time", "a halt",
-                   "the second escape hunt", "the relay closes first under the call's hard deadline, then the turn goes"):
+                   "the second escape hunt", "the relay closes first under the call's hard deadline, then the turn goes",
+                   "or that the port's holders prove"):
         assert phrase in row, phrase
     merged = yaml.safe_load((ROOT / "facts.yaml").read_text())["merged_slices"]
     assert "M3b pull request 13" in merged

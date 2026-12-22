@@ -502,6 +502,7 @@ def test_a_docker_desktop_daemon_is_a_problem_for_knight_net(change):
 
 
 REAL_NET_RUN_PROFILE_PROBLEMS = getattr(confine, "net_run_profile_problems", None)
+REAL_RELAY_HOLDER_PROBLEMS = getattr(confine, "relay_holder_problems", None)
 NET_INST = {"name": "knight-net", "status": "Running", "dir": "/x/knight-net", "hostAgentPID": 4343, "config": {}}
 
 
@@ -513,7 +514,7 @@ def net_confined(monkeypatch, real_net_problems):
     monkeypatch.setattr(confine, "instance", lambda name=confine.NAME: seen.append(("instance", name)) or (NET_INST if name == confine.NET else None))
     for reader in ("config_problems", "host_agent_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, name=confine.NAME, _r=reader: seen.append((_r, name)) or [])
-    for reader in ("profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"):
+    for reader in ("profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_holder_problems", "log_problems"):
         monkeypatch.setattr(confine, reader, lambda inst, _r=reader: seen.append((_r, inst["dir"])) or [])
     monkeypatch.setattr(confine, "host_agent_profile", lambda inst: "run")
     monkeypatch.setattr(confine, "guest_alive", lambda inst: True)
@@ -543,8 +544,9 @@ def _raises(exc):
     ("listener_problems", _raises(confine.ConfineError("could not list the host agent's sockets (lsof failed or timed out)")), "lsof failed"),
     # The net relay's port, held on 127.0.0.1 alone, is one of knight-net's rows, so a
     # call's basis needs it too (isolation_basis).
-    ("relay_listener_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023 on TCP 0.0.0.0"),
-    ("relay_listener_problems", _raises(confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")), "holders of port 60023"),
+    ("relay_holder_problems", ["nc (pid 77) holds port 60023 on TCP 0.0.0.0: the relay listens on 127.0.0.1 alone"], "port 60023 on TCP 0.0.0.0"),
+    ("relay_holder_problems", ["nc (pid 78) holds port 60023 and is not Knight's net relay under its own profile"], "not Knight's net relay"),
+    ("relay_holder_problems", _raises(confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")), "holders of port 60023"),
     ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
     ("guest_alive", False, "the guest does not answer"),
     ("filevault_on", None, "FileVault is not on"),
@@ -562,7 +564,7 @@ def test_net_problems_names_each_failed_reader_and_is_empty_only_when_every_one_
     assert ("instance", confine.NET) in seen and ("config_problems", confine.NET) in seen
     assert ("host_agent_problems", confine.NET) in seen and ("docker_info", confine.NET) in seen
     assert ("host_agent_running", confine.NAME) in seen
-    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_listener_problems", "log_problems"}
+    assert {r for r, arg in seen if arg == NET_INST["dir"]} == {"profile_problems", "net_run_profile_problems", "master_problems", "listener_problems", "relay_holder_problems", "log_problems"}
     monkeypatch.setattr(confine, reader, value if callable(value) else (lambda *a, _v=value, **k: _v))
     problems = confine.net_problems()
     assert any(phrase in p for p in problems), problems
@@ -593,6 +595,23 @@ def test_a_knight_net_host_agent_must_deny_its_own_profiles_marker_not_only_run_
     # A missing twin marker cannot name the profile, so it fails too.
     (folder / "net-run.marker").unlink()
     assert any("net-run.marker" in p for p in confine.net_problems())
+
+
+def test_a_calls_basis_fails_a_loopback_holder_of_the_relay_port_that_is_not_knights_relay(net_confined):
+    # The basis read only the holder's address, so any program listening on TCP 127.0.0.1:60023
+    # passed and a lab call recorded confined_vm_runc while guest root could reach that program through the run
+    # profile's one allow. knight-net's row now fails every holder confine._is_relay rejects; Knight's own relay passes.
+    monkeypatch, _ = net_confined
+    monkeypatch.setattr(confine, "relay_holder_problems", REAL_RELAY_HOLDER_PROBLEMS)
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "nc 77 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n")
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 0, out, ""))
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (["nc", "-l", "127.0.0.1", "60023"], {}))
+    monkeypatch.setattr(confine, "_sandboxed", lambda pid: False)
+    assert any("pid 77" in p and "not Knight's net relay" in p for p in confine.net_problems()), confine.net_problems()
+    monkeypatch.setattr(confine, "_procargs", lambda pid: (["/venv/bin/python", "-B", "-m", "knight.netrelay", "203.0.113.7", "443"], {}))
+    monkeypatch.setattr(confine, "_sandboxed", lambda pid: True)
+    assert confine.net_problems() == []
 
 
 def test_net_problems_off_macos_is_one_fixed_problem(net_confined):

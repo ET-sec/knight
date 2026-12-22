@@ -334,7 +334,7 @@ def test_an_unreachable_daemon_gives_abandoned_unstopped_and_a_slot_that_stays_h
 
 
 # An off-lab knight-net call holds the net
-# relay's one port, so its start names the relay (commit.entry_data's `relay`), and a second such call asks one more
+# relay's one port, so its start names the relay (commit.entry_data's `net_relay`), and a second such call asks one more
 # slot in commit.check, as though per_target were 1, over every open start that names a relay.
 RELAY = {"pid": 4242, "started": 1766300000.123456}
 OFF_LAB = "203.0.113.7"
@@ -342,20 +342,21 @@ OFF_LAB = "203.0.113.7"
 
 def _relay_start(call_id, address=OFF_LAB):
     data = commit.entry_data(dict(SCAN, lane="web", tool="zap"), daemon=dict(DAEMON), plan=None, address=address, call_id=call_id,
-                             deadline=datetime.now(UTC) + timedelta(minutes=4), relay=dict(RELAY))
+                             deadline=datetime.now(UTC) + timedelta(minutes=4), net_relay=dict(RELAY))
     return audit.append(ENGAGEMENT, audit.CALL_STARTED, data)
 
 
 def _relay_verdict(verified, address="198.51.100.20", relay=True):
     return commit.check(_entries(), dict(SCAN, lane="web", tool="zap", target=address), nonce=None, ref=None, verified_scope=verified[0],
-                        expect_entry=None, address=address, per_target=4, relay=relay)
+                        expect_entry=None, address=address, per_target=4, net_relay=relay)
 
 
 def test_a_start_names_its_relay_only_when_it_has_one():
-    with_relay = commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB, relay=dict(RELAY))
-    assert with_relay["relay"] == RELAY
+    with_relay = commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=OFF_LAB, net_relay=dict(RELAY))
+    # `net_relay`, never `relay`, which the recording relay's entry names.
+    assert with_relay["net_relay"] == RELAY and "relay" not in with_relay
     # A call with no relay keeps the start's older shape, so every lab call's entry is byte for byte as before.
-    assert "relay" not in commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=ADDRESS)
+    assert not {"relay", "net_relay"} & set(commit.entry_data(dict(SCAN), daemon=dict(DAEMON), plan=None, address=ADDRESS))
 
 
 def test_a_second_off_lab_knight_net_call_waits_for_the_relay_slot_uncounted(verified, fake, capsys):

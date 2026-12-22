@@ -34,7 +34,9 @@ knight-net are absent. `confine.net_problems`, the check a knight-net call
 makes before it runs, fails the test unless the test stands it in. A test of
 how the daemons are named asks for `real_lanes`, `real_knight_re` or
 `real_knight_net`, and a test of the check itself asks for
-`real_net_problems` and stands in every reader under it. Every call asks its daemon who it is (container.Docker's
+`real_net_problems` and stands in every reader under it. knight-net has no
+Mac-side generation (run.net_generation, which reads the operator's home); a
+test of where it is read asks for `real_net_generation`. Every call asks its daemon who it is (container.Docker's
 `identity`, a `docker info`); the test daemon answers with TEST_IDENTITY, a
 rootful Docker Engine 28 daemon with the id `test-daemon`, without a docker
 command, so a fake docker command line never sees the question. A test of
@@ -192,6 +194,7 @@ import inprocess_sandbox  # noqa: E402
 import livelab  # noqa: E402
 import realknight  # noqa: E402
 import shardcount  # noqa: E402
+from knight import run  # noqa: E402
 
 from knight import sandbox  # noqa: E402
 
@@ -206,6 +209,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_KNIGHT_NET = daemons.knight_net
 REAL_NET_PROBLEMS = confine.net_problems
+REAL_NET_GENERATION = run.net_generation
 REAL_RUN_BUILD = images._run_build
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
@@ -354,6 +358,7 @@ def _test_daemon(request, monkeypatch):
     monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
     monkeypatch.setattr(daemons, "knight_net", lambda: None)
+    monkeypatch.setattr(run, "net_generation", lambda: None)
     # A knight-net call's own check reads limactl, lsof, pgrep and the guest's docker info; a test names its rows.
     monkeypatch.setattr(confine, "net_problems", _unstubbed("confine", "net_problems", what="knight-net's VM and its daemon",
                                                             hint="stand it in, or ask for real_{name} and stand in every reader under it"))
@@ -600,6 +605,12 @@ def real_knight_re(monkeypatch):
 def real_knight_net(monkeypatch):
     """The real daemons.knight_net, for a test of where knight-net's socket is found, under a LIMA_HOME of its own."""
     monkeypatch.setattr(daemons, "knight_net", REAL_KNIGHT_NET)
+
+
+@pytest.fixture
+def real_net_generation(monkeypatch):
+    """The real run.net_generation, for a test of where knight-net's generation is read, under a HOME of its own."""
+    monkeypatch.setattr(run, "net_generation", REAL_NET_GENERATION)
 
 
 @pytest.fixture

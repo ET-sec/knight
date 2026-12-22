@@ -836,14 +836,18 @@ ROWS: tuple[Row, ...] = (
     Row(
         id='knight-net-stamps',
         cls='D',
-        where='H/knight-net/daemon-<daemon id>.json, one per knight-net daemon a call has used',
-        holds="the engagement knight-net's daemon serves, and whether it is spent and the first reason it was spent for",
+        where=('H/knight-net/daemon-<daemon id>.json, one per knight-net daemon a call has used, and '
+               'H/knight-net/generation-<generation>.spent, one per knight-net generation an exploit class call spent off the lab'),
+        holds=("the engagement knight-net's daemon serves, and whether it is spent and the first reason it was spent for; "
+               "for a generation, the reason alone"),
         cap='run.NET_STAMP_MAX',
-        lifetime='kept: a recreate of knight-net gives a new daemon id and a new stamp, and nothing removes the old one',
+        lifetime=('kept: a recreate of knight-net gives a new daemon id, a new generation and a new stamp, and nothing '
+                  'removes the old one'),
         gap='method 1',
         sites=(
             ('src/knight/run.py', 'bind_net_stamp'),
             ('src/knight/run.py', 'mark_net_spent'),
+            ('src/knight/run.py', 'mark_generation_spent'),
         ),
     ),
     Row(

@@ -2417,6 +2417,8 @@ NET_OFF_LAB_OAST = ("an off-lab call on knight-net has no out-of-band callback (
 NET_OFF_LAB_NO_PORT = ("an off-lab call on knight-net reaches its target through the net relay as one address and one port, and this "
                        "profile names no egress_port, so it is refused off the lab")
 NET_OFF_LAB_STAND_IN = "the net relay runs only beside knight-net on macOS, so off macOS a call on knight-net is refused off the lab"
+NET_OFF_LAB_NO_GENERATION = ("knight-net has no generation, so an off-lab call's spend could not be kept where the guest cannot reach it; "
+                             "vm/knight-net.sh delete, then create, build and start, before any call off the lab")
 
 
 def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_raw: bytes, family: int, target: str, egress_port: object) -> str | None:
@@ -2428,6 +2430,8 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
+    if net_generation() is None:
+        return NET_OFF_LAB_NO_GENERATION
     if family == 6 or (gate.is_ip_literal(target) and ipaddress.ip_address(target).version == 6):
         return NET_OFF_LAB_IPV6
     if is_oast_call(call, values, catalog_raw):
@@ -2452,12 +2456,14 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     relay opens and the turn goes in (daemons.open_route). The relay's pid and start time go in `extra` at once, so the
     call's start names them (commit.entry_data) and a halt can close it (audit.close_relays). Whatever box.run does, the
     relay closes, under the call's hard deadline `deadline`, then the turn goes, before the caller
-    records anything; the relay's counts join `extra["relay"]`. A
+    records anything; the relay's counts join `extra["net_relay"]`. A
     turn or relay whose end is not confirmed, here or when the route failed to open, marks the call unstopped, which
     spends the daemon through the chain (net_chain_refusal). A route that cannot open raises daemons.RouteError, whose
     class the caller refuses the call with. An exploit class call (`spend`) whose route opened marks knight-net's daemon
     `daemon_id` spent once it ends (decision 0020 point 6's recreate rule: an address off the lab was reachable); a mark
-    that cannot be written marks the call unstopped, so the chain refuses the daemon's next call all the same.
+    that cannot be written marks the call unstopped, so the chain refuses the daemon's next call all the same. A relay
+    that ended before the call did fails the call, container.RunError, as Knight's own fault:
+    the tool met a closed port where the target stood, so what it saw is not the target's.
     """
     if not routed:
         return run_tool()
@@ -2473,20 +2479,27 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         if exc.left:
             extra["unstopped"] = True
         raise
-    extra["relay"] = route.record()
+    extra["net_relay"] = route.record()
     try:
-        return run_tool()
+        outcome = run_tool()
     finally:
         counts, unconfirmed = daemons.close_route(route, deadline=deadline)
-        extra["relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {})}
+        extra["net_relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {}),
+                              **({"ended": route.ended} if route.ended else {})}
         if unconfirmed:
             extra["unstopped"] = True
         if spend:
-            unmarked = mark_net_spent(daemon_id, engagement, SPENT_OFF_LAB.format(engagement=engagement))
-            extra["relay"]["spent"] = unmarked is None
+            why = SPENT_OFF_LAB.format(engagement=engagement)
+            generation = net_generation()
+            unmarked = [u for u in (mark_net_spent(daemon_id, engagement, why),
+                                    mark_generation_spent(generation, why) if generation else "knight-net has no generation to mark spent") if u]
+            extra["net_relay"]["spent"] = not unmarked
             if unmarked:
-                extra["relay"]["unmarked"] = unmarked
+                extra["net_relay"]["unmarked"] = "; ".join(unmarked)
                 extra["unstopped"] = True
+    if route.ended:
+        raise container.RunError(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood")
+    return outcome
 
 
 def on_macos() -> bool:
@@ -2537,6 +2550,62 @@ NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and star
 SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
 SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
 SPENT_OFF_LAB = "an exploit class call of engagement {engagement} went off the lab through the net relay"
+GENERATION = re.compile(r"[0-9a-f]{32}")
+
+
+def net_generation_path() -> Path:
+    """Where vm/knight-net.sh create writes knight-net's generation: under the operator's home,
+    beside the wrapper's run stamp, keyed on the resolved instance path as the stamp is. The guest cannot reach it."""
+    lima = os.path.realpath(str(confine.lima_home()))
+    key = hashlib.sha256(f"{lima}/{confine.NET}".encode()).hexdigest()[:16]
+    return Path(os.path.expanduser("~")) / ".knight" / "knight-net" / f"generation.{key}"
+
+
+def net_generation() -> str | None:
+    """knight-net's generation as create wrote it, 32 lowercase hexadecimal digits, or None when it is not there or not
+    that: a knight-net created by an older wrapper has none, and no off-lab call runs on it (NET_OFF_LAB_NO_GENERATION).
+    None off macOS, where the wrapper never runs and knight-net is a stand-in."""
+    if not on_macos():
+        return None
+    try:
+        text = net_generation_path().read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text if GENERATION.fullmatch(text) else None
+
+
+def net_generation_spent_path(generation: str) -> Path:
+    return paths.home() / NET_STAMPS / f"generation-{generation}.spent"
+
+
+def mark_generation_spent(generation: str, why: str) -> str | None:
+    """Mark knight-net's generation spent for `why`, so every later call on this knight-net is refused until it is
+    recreated, whatever id its daemon reports; None, or why the mark could not be written."""
+    try:
+        path = net_generation_spent_path(generation)
+        paths.private_dir(path.parent)
+        paths.write_private(path, why.encode("utf-8"))
+    except FileExistsError:
+        return None
+    except OSError as exc:
+        return f"knight-net's generation {generation} could not be marked spent ({exc.strerror or exc}); {NET_RECREATE} before its next call"
+    return None
+
+
+def net_generation_refusal() -> str | None:
+    """Why no call may run on this knight-net by its generation's spent mark, or None."""
+    generation = net_generation()
+    if generation is None:
+        return None
+    path = net_generation_spent_path(generation)
+    try:
+        if not path.exists():
+            return None
+        with path.open("rb") as fh:
+            why = fh.read(NET_STAMP_MAX).decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        return f"cannot read knight-net's generation mark {path} ({exc.strerror or exc}), so no call runs on it"
+    return f"knight-net's generation {generation} is marked for recreate: {why}; {NET_RECREATE} before its next call"
 
 
 class NetStampError(Exception):
@@ -2591,7 +2660,12 @@ def net_stamp_refusal(daemon_id: str, engagement: str) -> str | None:
 
     A spent daemon refuses every call; a daemon that served another engagement refuses this one; a stamp that cannot
     be read refuses (read_net_stamp). A daemon with no stamp, or one that serves this engagement, refuses nothing.
+    First, a knight-net whose Mac-side generation is marked spent refuses every call, whatever id its daemon now reports
+    (net_generation_refusal).
     """
+    spent = net_generation_refusal()
+    if spent:
+        return spent
     try:
         found = read_net_stamp(daemon_id)
     except NetStampError as exc:
@@ -5867,7 +5941,7 @@ def _execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
-                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values), relay=routes_off_lab(ident, network),
+                    address=address, per_target=per_target, budget=budget, burst=bursts(prof, values), net_relay=routes_off_lab(ident, network),
                 )
                 if verdict.reason is not None:
                     if verdict.failure_class is not None:
@@ -5916,7 +5990,7 @@ def _execute(
                         signer["counter_warning"] = warning
                     spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
                 data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin,
-                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change, relay=extra.get("relay")))
+                                                anchor_sha256=pinned.sha256 if pinned is not None else None, source=source, change=change, net_relay=extra.get("net_relay")))
                 # Only a plant's start carries its document id, so every other start entry keeps its shape.
                 if plant_doc is not None:
                     data["plant_doc"] = plant_doc

@@ -347,6 +347,14 @@ def relay_port_problems() -> tuple[list[str], list[int]]:
     return problems, sorted(set(relays))
 
 
+def relay_holder_problems(inst: dict | None = None) -> list[str]:
+    """knight-net's row for the net relay's port: every problem relay_port_problems names, so
+    the port is held on TCP 127.0.0.1 alone and only by Knight's net relay under its own profile. A program of any
+    other kind listening there would take the guest's dials through the run profile's one allow, so a call's basis
+    fails on it. `inst` is not read: net_problems hands every reader the instance."""
+    return relay_port_problems()[0]
+
+
 def turn_problems() -> list[str]:
     """Whether a turn is left in knight-net's guest, asked through vm/knight-net.sh probe no-turn (vm/probes/no-turn.sh),
     the fixed root probe path; empty when the probe passes. Asked only while no call's relay is open."""
@@ -661,7 +669,7 @@ def _net_vm_problems() -> list[str]:
             problems.append(why.get(profile, "the host agent's sandbox profile cannot be identified"))
     # The net relay's port is read with the listeners: the run profile allows it on every address
     # the Mac owns, so a call's basis, and doctor's knight-net row, need it held on 127.0.0.1 alone.
-    for reader in (profile_problems, net_run_profile_problems, master_problems, listener_problems, relay_listener_problems, log_problems):
+    for reader in (profile_problems, net_run_profile_problems, master_problems, listener_problems, relay_holder_problems, log_problems):
         try:
             problems += reader(inst)
         except ConfineError as exc:

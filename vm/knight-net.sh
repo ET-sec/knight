@@ -54,6 +54,10 @@ instance_dir() { (cd "$LIMA_HOME/$NAME" && pwd -P); }
 # calls until delete and create make a fresh one.
 STATE="$HOME/.knight/knight-net"
 stamp() { printf '%s/run-booted.%s' "$STATE" "$(printf %s "$LIMA_HOME/$NAME" | shasum -a 256 | cut -c1-16)"; }
+# The instance's generation: a random value create writes beside the stamp
+# and delete removes, which the guest cannot reach, so an off-lab call's spend is keyed on it and never on the id the
+# guest's daemon reports (src/knight/run.py net_generation reads the same path).
+generation() { printf '%s/generation.%s' "$STATE" "$(printf %s "$LIMA_HOME/$NAME" | shasum -a 256 | cut -c1-16)"; }
 
 # Missing only when the instance folder is gone; a limactl that cannot answer is not "Missing".
 state() {
@@ -325,6 +329,9 @@ case "${1:-}" in
     [ "$(state)" = Missing ] || die "instance already exists ($(state))"
     limactl create --tty=false --name "$NAME" "$HERE/knight-net.yaml"
     rm -f "$(stamp)"
+    mkdir -p "$STATE"
+    rm -f "$(generation)"
+    (umask 077; set -C; od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$(generation)")
     ;;
   build)
     # The build profile allows the internet, so it never boots a disk that has run calls.
@@ -341,7 +348,7 @@ case "${1:-}" in
     ;;
   start) boot net-run ;;
   stop) stop ;;
-  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;
+  delete) s=$(stamp); g=$(generation); stop; limactl delete -f "$NAME"; rm -f "$s" "$g" ;;
   update)
     [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
     # Removed first, so a symlink planted in its place is never written through.

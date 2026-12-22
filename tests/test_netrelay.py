@@ -9,6 +9,7 @@ loopback, and the relay is given a loopback target only in-process, past the app
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -742,6 +743,49 @@ def test_a_signal_landing_while_serve_holds_its_lock_ends_the_relay_and_never_ha
     assert box._stop.is_set() and box._listener is None
     source = (ROOT / "src" / "knight" / "netrelay.py").read_text(encoding="utf-8")
     assert "signal.signal(signal.SIGTERM, on_signal(box))" in source and "signal.signal(signal.SIGINT, on_signal(box))" in source
+
+
+class _Accepts:
+    """A listener whose accept() raises each error it is given in turn, then says the relay was closed."""
+
+    def __init__(self, box: netrelay.Relay, errors: list[OSError]) -> None:
+        self.box, self.errors, self.calls = box, errors, 0
+
+    def accept(self) -> tuple[socket.socket, object]:
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        self.box._stop.set()
+        raise OSError(9, "Bad file descriptor")
+
+
+def _serving(errors: list[OSError]) -> tuple[netrelay.Relay, _Accepts]:
+    box = netrelay.Relay("203.0.113.7", 443)
+    accepts = _Accepts(box, errors)
+    box._listener = accepts  # type: ignore[assignment]
+    done = threading.Thread(target=box.serve, daemon=True)
+    done.start()
+    done.join(10)
+    assert not done.is_alive()
+    return box, accepts
+
+
+def test_an_aborted_connection_does_not_end_the_relay() -> None:
+    # serve() broke on any OSError from accept(), so one connection a client
+    # aborted (ECONNABORTED, which macOS's accept(2) gives) ended the route for the whole call, unsaid. An error that
+    # concerns one connection, or a brief lack of descriptors or buffers, is waited out and the relay goes on.
+    box, accepts = _serving([ConnectionAbortedError(errno.ECONNABORTED, "Software caused connection abort"),
+                             OSError(errno.EMFILE, "Too many open files"), InterruptedError(errno.EINTR, "Interrupted system call")])
+    assert accepts.calls == 4 and box.ended is None
+
+
+def test_a_listener_that_fails_otherwise_ends_the_relay_and_says_why() -> None:
+    box, accepts = _serving([OSError(errno.EINVAL, "Invalid argument")])
+    assert accepts.calls == 1 and box.ended is not None and "EINVAL" in box.ended
+    assert netrelay.closed_line(box) == {"event": "closed", **box.counts(), "ended": box.ended}
+    # A relay that ended because it was told to says nothing more than its counts.
+    told, _ = _serving([])
+    assert told.ended is None and netrelay.closed_line(told) == {"event": "closed", **told.counts()}
 
 
 def test_the_command_line_closes_on_sigterm(home: Path) -> None:

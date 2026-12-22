@@ -151,6 +151,7 @@ import json
 import os
 import signal
 import stat
+import sys
 import threading
 import time
 from collections.abc import Callable, Collection
@@ -1520,7 +1521,7 @@ def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for start in open_starts(entries):
         data = start.get("data") if isinstance(start.get("data"), dict) else {}
-        relay = data.get("relay")
+        relay = data.get("net_relay")
         if not isinstance(relay, dict):
             continue
         pid, started = relay.get("pid"), relay.get("started")
@@ -1552,6 +1553,52 @@ def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def port_relays() -> tuple[list[int], str | None]:
+    """The pids of Knight's net relays that hold the relay's port, as doctor's row proves them (confine.relay_port_problems:
+    the kernel's argv of the pid and its sandbox), and why they could not be read, or None. macOS alone, where the
+    relay runs; elsewhere nothing. Never raises."""
+    if sys.platform != "darwin":
+        return [], None
+    try:
+        from knight import confine
+
+        return confine.relay_port_problems()[1], None
+    except Exception as exc:  # noqa: BLE001 - asked inside a kill switch: a read that fails is said, never raised
+        return [], str(exc) or type(exc).__name__
+
+
+def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
+    """Signal each relay the port's holders prove that `done` (the pids close_relays already read) does not name:
+    a relay opens before its call's guard starts and only the call's commit names it, so a halt in
+    that window finds no start to read. Each is read for its start time just before the signal, so a pid given to
+    another process meanwhile is not signalled. One row per relay, with start_entry None; never raises."""
+    from knight import knightd
+
+    pids, unread = port_relays()
+    rows: list[dict[str, Any]] = []
+    if unread is not None:
+        rows.append({"start_entry": None, "pid": None, "closed": False, "reason": f"the relay port's holders could not be read: {unread}",
+                     "proven_by": "the relay port's holders"})
+    for pid in pids:
+        if pid in done:
+            continue
+        row: dict[str, Any] = {"start_entry": None, "pid": pid, "closed": False, "reason": None, "proven_by": "the relay port's holders"}
+        rows.append(row)
+        try:
+            if knightd.process_started(pid) is None:
+                row.update(closed=True, reason="the relay had already exited")
+                continue
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            row.update(closed=True, reason="the relay had already exited")
+            continue
+        except Exception as exc:  # noqa: BLE001 - inside a kill switch: said, never raised
+            row["reason"] = f"the relay could not be signalled ({type(exc).__name__}: {exc})"
+            continue
+        row["closed"] = True
+    return rows
+
+
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
 
@@ -1577,6 +1624,7 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # An off-lab knight-net call's route is cut first, before any daemon is reached: its relay, proved by pid and start
     # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed.
     relays = close_relays(entries)
+    relays += close_port_relays({row["pid"] for row in relays})
     # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
     # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
     # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.

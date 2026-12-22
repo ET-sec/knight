@@ -1663,6 +1663,12 @@ if mode == "taken":
 if mode == "mute":
     time.sleep(60); sys.exit(0)
 print(json.dumps({"event": "ready", "listen": "127.0.0.1:60023", "port": 60023, "to": "203.0.113.7:443"}), flush=True)
+if mode == "ended":
+    log.write("relay ended\n")
+    print(json.dumps({"event": "closed", "connections": 1, "refused": 0, "to_target": 3, "from_target": 0, "ended": "its listener failed (EINVAL)"}), flush=True)
+    sys.exit(0)
+if mode == "dies":
+    os._exit(1)
 if mode == "deaf":
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1763,6 +1769,31 @@ def test_a_relay_that_ignores_its_close_is_killed_and_its_end_is_confirmed(route
     net = daemons.open_route("203.0.113.7", 443)
     counts, problems = daemons.close_route(net)
     assert net.proc.poll() is not None and problems == [] and counts == {}
+
+
+# A relay that ended before it was told to close, whether it said why or was killed with no word,
+# is said on the route, so the run loop fails the call (run.through_route) rather than record a dead target.
+@pytest.mark.parametrize(("mode", "said"), [("ended", "its listener failed (EINVAL)"), ("dies", "exited with 1 before it was told to close")])
+def test_a_relay_that_ended_before_its_close_is_said_on_the_route(route, monkeypatch, mode, said):
+    monkeypatch.setenv("RELAY_MODE", mode)
+    net = daemons.open_route("203.0.113.7", 443)
+    net.proc.wait(10)
+    counts, problems = daemons.close_route(net)
+    assert net.ended is not None and said in net.ended, net.ended
+    assert problems == [] and route()[-1] == "wrapper unturn"
+    assert counts == ({"connections": 1, "refused": 0, "to_target": 3, "from_target": 0} if mode == "ended" else {})
+
+
+def test_a_relay_told_to_close_or_closed_by_a_halt_has_not_ended_early(route):
+    net = daemons.open_route("203.0.113.7", 443)
+    daemons.close_route(net)
+    assert net.ended is None
+    halted = daemons.open_route("203.0.113.7", 443)
+    halted.proc.stdin.write(b"close\n")  # as SIGTERM from a halt does: the relay closes and says its counts
+    halted.proc.stdin.flush()
+    halted.proc.wait(10)
+    counts, _ = daemons.close_route(halted)
+    assert halted.ended is None and counts["connections"] == 2
 
 
 def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):

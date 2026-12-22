@@ -369,6 +369,12 @@ def dial(address: str, port: int) -> socket.socket:
     return sock
 
 
+# The accept() errors that concern one connection, or a brief lack of descriptors or buffers: waited out, never the
+# end of the relay. Any other ends it, and its closed line says why (Relay.ended).
+ACCEPT_GOES_ON = frozenset({errno.ECONNABORTED, errno.EINTR, errno.EAGAIN, errno.EPROTO, errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+ACCEPT_WAIT_SECONDS = 0.05
+
+
 class Relay:
     """One call's relay: a listener on LISTEN and one port, and a dial to one address and port for each connection.
 
@@ -389,6 +395,8 @@ class Relay:
         self._carrying = 0
         self._threads: list[threading.Thread] = []
         self._counts = {"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}
+        # Why the relay ended before it was told to (its listener failed), or None.
+        self.ended: str | None = None
 
     @property
     def port(self) -> int:
@@ -446,7 +454,13 @@ class Relay:
                 client, _ = listener.accept()
             except TimeoutError:
                 continue
-            except OSError:
+            except OSError as exc:
+                if self._stop.is_set():
+                    break
+                if exc.errno in ACCEPT_GOES_ON:
+                    self._stop.wait(ACCEPT_WAIT_SECONDS)
+                    continue
+                self.ended = f"its listener failed ({errno.errorcode.get(exc.errno or 0, exc.errno)}: {exc.strerror or exc})"
                 break
             with self._lock:
                 full = self._carrying >= MAX_OPEN or self._stop.is_set()
@@ -561,6 +575,11 @@ def on_signal(box: Relay) -> Callable[[int, FrameType | None], None]:
     return stop
 
 
+def closed_line(box: Relay) -> dict[str, object]:
+    """The relay's last line: its counts, and why it ended before it was told to when it did."""
+    return {"event": "closed", **box.counts(), **({"ended": box.ended} if box.ended else {})}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m knight.netrelay", description="one off-lab knight-net call's relay")
     parser.add_argument("address")
@@ -586,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     _say({"event": "ready", "listen": f"{LISTEN}:{box.port}", "port": box.port, "to": f"{address}:{to}"})
     box.serve()
     box.close()
-    _say({"event": "closed", **box.counts()})
+    _say(closed_line(box))
     return 0
 
 

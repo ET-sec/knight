@@ -997,6 +997,7 @@ def for_call(lane: str, scope: dict[str, Any]) -> Daemon:
 # needs (route_env): the operator's tokens never reach either.
 RELAY_READY_SECONDS = 15
 RELAY_CLOSE_SECONDS = 15
+RELAY_EXITED_READ_SECONDS = 1  # an exited relay's last line is already in its pipe
 TURN_SECONDS = 120
 MAX_RELAY_LINE = 4096
 WRAPPER = ("vm", "knight-net.sh")
@@ -1050,9 +1051,11 @@ class NetRoute:
     proc: subprocess.Popen[bytes]
     started: float | None
     turned: bool = False
+    # Why the relay ended before it was told to close, set by close_route, or None.
+    ended: str | None = None
 
     def record(self) -> dict[str, Any]:
-        """What the call's start names (commit.entry_data's `relay`): a halt signals this pid only while it still
+        """What the call's start names (commit.entry_data's `net_relay`): a halt signals this pid only while it still
         started at this time."""
         return {"pid": self.proc.pid, "started": self.started}
 
@@ -1071,7 +1074,8 @@ def _relay_line(proc: subprocess.Popen[bytes], seconds: float) -> dict[str, Any]
         ready, _, _ = select.select([fd], [], [], left)
         if not ready:
             return None
-        chunk = os.read(fd, MAX_RELAY_LINE)
+        # One byte at a time, so a line the relay wrote right behind this one stays in the pipe for the next read.
+        chunk = os.read(fd, 1)
         if not chunk:
             break
         got += chunk
@@ -1192,19 +1196,30 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     before the deadline, then killed, so nothing is carried to the approved address past it, however long guest root
     makes the unturn take; a turn with no relay behind it reaches a closed port. A relay a halt already ended is
     confirmed gone.
+
+    A relay that ended before it was told to is said in `route.ended`: by the reason its closed
+    line gives, or, when it had exited with no closed line, by its exit. A relay a halt signalled says its closed line
+    with no reason, so it has not ended early.
     """
     problems: list[str] = []
     counts: dict[str, int] = {}
-    if route.proc.poll() is None:
+    early = route.proc.poll()
+    if early is None:
         try:
             if route.proc.stdin is not None:
                 route.proc.stdin.write(b"close\n")
                 route.proc.stdin.flush()
         except OSError:
             pass
-        event = _relay_line(route.proc, _close_seconds(deadline))
-        if event is not None and event.get("event") == "closed":
-            counts = {k: event[k] for k in ("connections", "refused", "to_target", "from_target") if type(event.get(k)) is int}
+    # An exited relay's last line is already in its pipe, read at once.
+    event = _relay_line(route.proc, _close_seconds(deadline) if early is None else RELAY_EXITED_READ_SECONDS)
+    closed = event is not None and event.get("event") == "closed"
+    if closed and event is not None:
+        counts = {k: event[k] for k in ("connections", "refused", "to_target", "from_target") if type(event.get(k)) is int}
+        if isinstance(event.get("ended"), str) and event["ended"]:
+            route.ended = event["ended"][:MAX_RELAY_LINE]
+    elif early is not None:
+        route.ended = f"the net relay (pid {route.proc.pid}) exited with {early} before it was told to close, and said nothing"
     if not _end_relay(route.proc, _close_seconds(deadline)):
         problems.append(f"the net relay (pid {route.proc.pid}) did not exit")
     if route.turned:

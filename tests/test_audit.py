@@ -504,7 +504,7 @@ def _sleeper():
 def _relay_start(pid, started):
     return audit.append("lab-001", audit.CALL_STARTED, {"call_id": "c" * 32, "run_id": "r1", "lane": "web", "tool": "zap", "plan": None,
                                                          "daemon": {"name": "knight-net", "host": "unix:///knight-test/net.sock", "id": "net-1"},
-                                                         "target": "203.0.113.7", "address": "203.0.113.7", "relay": {"pid": pid, "started": started}})
+                                                         "target": "203.0.113.7", "address": "203.0.113.7", "net_relay": {"pid": pid, "started": started}})
 
 
 def test_close_relays_signals_a_relay_whose_pid_and_start_time_still_match(home):
@@ -563,6 +563,45 @@ def test_a_halt_closes_an_open_relay_and_says_so(home, idle_daemons):
         assert halt["data"]["relays"] == doc["relays"]
     finally:
         proc.kill()
+
+
+def test_a_halt_also_signals_a_relay_the_port_proves_that_no_start_names_yet(home, idle_daemons, monkeypatch):
+    # The relay opens before the guard starts and only the call's commit names it, so a halt in
+    # that window found no relay in the chain while guest root stalled the guard's docker commands. The halt also
+    # signals every relay the port's holders prove (confine.relay_port_problems, on macOS), once.
+    proc, started = _sleeper()
+    try:
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+        (row,) = doc["relays"]
+        assert row["start_entry"] is None and row["pid"] == proc.pid and row["closed"] is True
+        assert "the relay port's holders" in row["proven_by"]
+    finally:
+        proc.kill()
+
+
+def test_a_relay_both_a_start_and_the_port_name_is_signalled_once(home, idle_daemons, monkeypatch):
+    proc, started = _sleeper()
+    try:
+        start = _relay_start(proc.pid, started)
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert [r["start_entry"] for r in doc["relays"]] == [start["seq"]]
+    finally:
+        proc.kill()
+
+
+def test_a_port_that_cannot_be_read_is_said_in_the_halt_and_signals_nothing(home, idle_daemons, monkeypatch):
+    monkeypatch.setattr(audit, "port_relays", lambda: ([], "could not list the holders of port 60023 (lsof failed or timed out)"))
+    doc = audit.halt("lab-001", "drill", "tester")
+    (row,) = doc["relays"]
+    assert row["pid"] is None and row["closed"] is False and "lsof failed" in row["reason"]
+
+
+def test_port_relays_reads_nothing_off_macos(monkeypatch):
+    monkeypatch.setattr(audit.sys, "platform", "linux")
+    assert audit.port_relays() == ([], None)
 
 
 def test_a_halt_with_no_relay_keeps_its_entrys_shape(home, idle_daemons):
