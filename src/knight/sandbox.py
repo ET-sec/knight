@@ -80,6 +80,8 @@ CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 BOOT = ("import sys,json;sys.dont_write_bytecode=True;sys.path[:]=json.loads(sys.argv[1]);"
         "from knight import parserchild;parserchild.main(sys.argv[2])")
 _SHAPES = {"ok": {"kind", "records"}, "parse": {"kind", "message"}}
+# An ok answer may carry a summary too; Session.finish takes one only from a parser that declares it (parsers.SUMMARIES).
+_SUMMARIZED = {"kind", "records", "summary"}
 
 # The profile: deny by default, then allow only what a `python -I` child needs to start, read its parser and answer on
 # the pipe it was handed. The last rule that matches wins. Every path is a -D parameter, resolved with os.path.realpath,
@@ -155,7 +157,7 @@ def spec(entry: parsers.Parser, extra_roots: Sequence[str | os.PathLike[str]] = 
     The module must be Knight's own. `extra_roots` is for tests: a module whose file sits under one of them may be
     named too. Nothing in src/ passes it.
     """
-    function = entry.function
+    function = entry.summarized or entry.function
     module_name, qualname = getattr(function, "__module__", None), getattr(function, "__qualname__", None)
     if not isinstance(module_name, str) or not isinstance(qualname, str):
         raise SandboxError(f"the {entry.name} parser has no module and name the child can import")
@@ -169,13 +171,19 @@ def spec(entry: parsers.Parser, extra_roots: Sequence[str | os.PathLike[str]] = 
     return f"{module_name}:{qualname}"
 
 
-def parse(entry: parsers.Parser, data: bytes, *, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> list[dict[str, Any]]:
-    """The records `entry`'s parser reads from `data`, read in the sandbox and checked here against its fields."""
+def parse(entry: parsers.Parser, data: bytes, *, extra_roots: Sequence[str | os.PathLike[str]] = (),
+          summary: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The records `entry`'s parser reads from `data`, read in the sandbox and checked here against its fields. For a
+    parser that declares a summary (parsers.SUMMARIES), `summary`, when given, is filled with it, checked here against
+    its declaration and the records; it stays empty for any other parser."""
     session = Session.open(entry, extra_roots=extra_roots)
     try:
         for start in range(0, min(len(data), textparse.MAX_INPUT + 1), CHUNK):
             session.feed(data[start:start + CHUNK])
-        return session.finish()
+        records = session.finish()
+        if summary is not None and session.summary is not None:
+            summary.update(session.summary)
+        return records
     finally:
         session.close()
 
@@ -192,7 +200,7 @@ def decode(raw: bytes) -> dict[str, Any]:
         raise SandboxError("the parser child's answer is not strict JSON") from exc
     if type(doc) is not dict or doc.get("kind") not in parserchild.KINDS:
         raise SandboxError("the parser child's answer is not an object of a known kind")
-    if set(doc) != _SHAPES.get(doc["kind"], {"kind"}):
+    if set(doc) != _SHAPES.get(doc["kind"], {"kind"}) and not (doc["kind"] == "ok" and set(doc) == _SUMMARIZED):
         raise SandboxError(f"the parser child's {doc['kind']} answer has the wrong keys")
     if doc["kind"] == "ok" and type(doc["records"]) is not list:
         raise SandboxError("the parser child's records are not a list")
@@ -217,6 +225,8 @@ class Session:
         self.entry = entry
         self._child = child
         self._held = bytearray()
+        # The summary a parser that declares one handed on beside its records, once finish has checked it.
+        self.summary: dict[str, Any] | None = None
 
     @classmethod
     def open(cls, entry: parsers.Parser, *, extra_roots: Sequence[str | os.PathLike[str]] = ()) -> Session:
@@ -241,14 +251,23 @@ class Session:
 
     def finish(self) -> list[dict[str, Any]]:
         if self._child is None:
-            return parsers.parse(self.entry.name, bytes(self._held))
+            if self.entry.summarized is None:
+                return parsers.parse(self.entry.name, bytes(self._held))
+            held, self.summary = parsers.parse_summarized(self.entry.name, bytes(self._held))
+            return held
         name = self.entry.name
         answer = decode(self._child.answer())
         kind = answer["kind"]
         if kind == "ok":
             records: list[dict[str, Any]] = answer["records"]
-            # The child's word is never taken: the parent checks every record against the entry's declaration.
+            # The child's word is never taken: the parent checks every record against the entry's declaration, and a
+            # summary only from a parser that declares one, against that declaration and the records.
+            if ("summary" in answer) is not bool(self.entry.summary):
+                raise SandboxError(f"the parser child's ok answer for {name} has the wrong keys")
             parsers.check_records(name, records)
+            if self.entry.summary:
+                parsers.check_summary(name, answer["summary"], records)
+                self.summary = answer["summary"]
             return records
         if kind == "parse":
             raise textparse.ParseError(textparse.CONTROL.sub("", answer["message"]).strip()[:parserchild.MESSAGE_MAX])

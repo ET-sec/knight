@@ -171,7 +171,9 @@ def test_the_spec_is_built_from_the_registry_entry_and_refuses_a_local_function(
     # (OSINT) parsers in Knight's own process.
     for name, entry in parsers.REGISTRY.items():
         if entry.kind in ("tool", "sensor"):
-            assert sandbox.spec(entry) == f"knight.parse:{name}"
+            # A parser that declares a summary is read through its summarized function (parsers.SUMMARIES).
+            function = entry.summarized.__name__ if entry.summarized is not None else name
+            assert sandbox.spec(entry) == f"knight.parse:{function}"
         else:
             # A new kind, or an OSINT parser moved out of osint_parse, fails here instead of passing unseen.
             assert entry.kind == "osint"
@@ -1807,3 +1809,39 @@ def test_both_replay_parsers_may_read_the_criteria_table_in_the_child(sandbox, m
         sandbox.Session.open(parsers.REGISTRY[name])
     assert opened == {"knight.parse:replay_v1": True, "knight.parse:replay_burst_v1": True,
                       "knight.parse:nmap_xml_v1": False, "knight.parse:zap_json_v1": False}
+
+
+# The child's ok answer carries a summary for a parser that declares one, and the
+# parent takes it only as declared: a summary for a parser that declares none, none for one that does, or one that
+# disagrees with its records refuses the parse. Each is judged by Session.finish, as a child's answer is.
+class _Answered:
+    def __init__(self, line: bytes) -> None:
+        self.line = line
+
+    def answer(self) -> bytes:
+        return self.line
+
+    def kill(self) -> None:
+        pass
+
+
+def _finish(sandbox, name: str, answer: dict):
+    session = sandbox.Session(parsers.get(name), _Answered((json.dumps(answer) + "\n").encode()))
+    records = session.finish()
+    return records, session.summary
+
+
+def test_a_childs_summary_is_taken_only_as_its_parser_declares_it(sandbox):
+    record = {"method": "GET", "path_template": "/api/a", "template_truncated": False, "source": {"path": "/a", "sha256": None},
+              "via": "browser", "header_names": [], "header_names_dropped": 0, "body": {"kind": "none", "bytes": 0, "keys": None},
+              "basis": {"path_template": "observed", "method": "observed"}}
+    said = {"stopped": True, "reason": "cap", "done": 1, "listed": 3}
+    assert sandbox.decode((json.dumps({"kind": "ok", "records": [], "summary": said}) + "\n").encode())["summary"] == said
+    assert _finish(sandbox, "api_map_v1", {"kind": "ok", "records": [record], "summary": said}) == ([record], said)
+    with pytest.raises(sandbox.SandboxError):
+        _finish(sandbox, "api_map_v1", {"kind": "ok", "records": [record]})
+    with pytest.raises(sandbox.SandboxError):
+        _finish(sandbox, "nmap_xml_v1", {"kind": "ok", "records": [], "summary": said})
+    with pytest.raises(parse.ParseError):
+        _finish(sandbox, "api_map_v1", {"kind": "ok", "records": [record], "summary": {**said, "done": 0}})
+    assert _finish(sandbox, "nmap_xml_v1", {"kind": "ok", "records": []}) == ([], None)

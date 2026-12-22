@@ -4057,6 +4057,17 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> d
             "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said}
 
 
+def note_summary(extra: dict[str, Any], records: list[dict[str, Any]], summary: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """`records`, after the summary a parser declares beside them (parsers.SUMMARIES), checked by the sandbox's parent,
+    joins the record's `api_map` note: whether the mapper stopped early, why, and how many of its pages or scripts it
+    did of those it was given. The map stays done and keeps every record; the
+    report names it not mapped whole (report._map_cut). Nothing changes for a parser with no summary."""
+    if summary is not None:
+        noted = extra.get("api_map")
+        extra["api_map"] = {**(noted if isinstance(noted, dict) else {}), **summary}
+    return records
+
+
 def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
                  extra: dict[str, Any], may_run: list[str] | None) -> Result | None:
     """A browser map whose relay ended at its request or capture cap, failed as the target's doing, its record written;
@@ -6308,7 +6319,8 @@ def _execute(
             extra["parser_sandbox"] = sandbox.backend()
             # Through the sandbox, whose parent checks every record against its parser's declared fields before anything reads it.
             with observe.stage("collect"):
-                records = sandbox.parse(entry, output)
+                said: dict[str, Any] = {}
+                records = note_summary(extra, sandbox.parse(entry, output, summary=said), said or None)
             _hold_to_call(entry.record_field, records, call, prof, values, slots, late, extra, signed_scope)
             _hold_tls_to_signed_scheme(entry.record_field, records, call.get("lane"), mcp, ai)
             # The route is decided here, from _BRANCHED and never ROUTED_FIELDS, before the scrub, so a call refused as

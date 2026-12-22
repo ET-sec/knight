@@ -421,14 +421,39 @@ def api_map_v1(data: bytes) -> list[dict[str, Any]]:
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
+    return _api_read(_api_docs(data))[0]
+
+
+def api_map_summarized_v1(data: bytes) -> dict[str, Any]:
+    """api_map_v1's records and the map's summary, read once: `stopped`, whether
+    the mapper stopped early; `reason`, its word of API_STOPPED, or None when it did not stop; `done`, the pages it
+    opened or the scripts that answered; `listed`, the pages or scripts it was given. A map that stopped early keeps
+    every record it made, and its summary says it is not whole. The parser sandbox hands the summary on beside the
+    records (parsers.SUMMARIES), and the parent checks it against its declaration and the records."""
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"api map output is larger than {MAX_INPUT} bytes")
+    docs = _api_docs(data)
+    records, said = _api_read(docs)
+    return {"records": records, "summary": said}
+
+
+def _api_docs(data: bytes) -> list[tuple[int, Any]]:
     docs: list[tuple[int, Any]] = []
     for n, raw in enumerate(utf8(data, "api map output").splitlines(), 1):
         if raw.strip():
             docs.append((n, loads(raw, f"api map line {n}", unique_keys=True)))
+    return docs
+
+
+def _api_read(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     first = docs[0][1] if docs else None
     if isinstance(first, dict) and (_api_kind(first) in ("page", "request") or tuple(first) == _BROWSER_KEYS["summary"]):
         return _api_browser(docs)
     return _api_static(docs)
+
+
+def _api_summary(stopped: str | None, done: int, listed: int) -> dict[str, Any]:
+    return {"stopped": stopped is not None, "reason": stopped, "done": done, "listed": listed}
 
 
 # A path segment that is a value by its shape, which a browser candidate's path holds as {}: a
@@ -461,7 +486,7 @@ def api_folded(path: str) -> str:
     return "/".join("{}" if segment and value(segment) else segment for segment in head.split("/"))
 
 
-def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
+def _api_static(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The static mapper's lines, as api_map_v1 says."""
     scripts: dict[str, str | None] = {}
     answered = lines_seen = 0
@@ -491,10 +516,10 @@ def _api_static(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
     if (not listed or summary["answered"] != answered or summary["endpoints"] != lines_seen
             or summary["reached"] is not (answered > 0) or summary["stopped"] not in (None, *API_STOPPED)):
         raise ParseError("api map output has no summary, or its summary does not count the lines before it")
-    return records
+    return records, _api_summary(summary["stopped"], answered, asked)
 
 
-def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
+def _api_browser(docs: list[tuple[int, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The browser mapper's lines: pages first, each a path of the origin the harness listed, once, with the status it
     loaded with or None and its count of https and wss URLs that never left (https_unsent); then one request line for
     each request the app tried that the mapper answered itself, naming a page listed before it that opened; then the
@@ -528,7 +553,7 @@ def _api_browser(docs: list[tuple[int, Any]]) -> list[dict[str, Any]]:
             or summary["pages"] != len(pages) or summary["opened"] != sum(pages.values())
             or summary["answered"] != lines_seen or summary["stopped"] not in (None, *API_STOPPED)):
         raise ParseError("api map output has no summary, or its summary does not count the lines before it")
-    return records
+    return records, _api_summary(summary["stopped"], summary["opened"], summary["pages"])
 
 
 def _api_page(doc: dict[str, Any], n: int, pages: dict[str, bool]) -> None:

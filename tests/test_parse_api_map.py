@@ -529,3 +529,43 @@ def test_a_kind_that_is_not_text_refuses_the_output_as_the_targets(kind, first):
     lines = [odd, browser_summary(pages=0, opened=0, answered=0)] if first else [script(), odd, summary(1, 1, 0)]
     with pytest.raises(parse.ParseError):
         parse.api_map_v1(output(*lines))
+
+
+# A map that stopped early read as done, since the parser dropped its summary's
+# stopped, opened and pages, and nothing downstream read them. The summarized read hands on whether the mapper stopped
+# early, why (a word of parse.API_STOPPED), how many of its pages or scripts it did and how many it was given, beside
+# the same records, so the partial map is kept and the report can say it is not whole.
+def test_the_summarized_read_says_whether_a_browser_map_stopped_and_how_far_it_got():
+    pages = [browser_page("/a"), browser_page("/b", status=None), browser_page("/c", status=None)]
+    data = output(*pages, browser_request(page="/a"), browser_summary(pages=3, opened=1, answered=1, stopped="cap"))
+    assert parse.api_map_summarized_v1(data) == {
+        "records": parse.api_map_v1(data), "summary": {"stopped": True, "reason": "cap", "done": 1, "listed": 3}}
+    whole = output(browser_page("/a"), browser_request(page="/a"), browser_summary())
+    assert parse.api_map_summarized_v1(whole)["summary"] == {"stopped": False, "reason": None, "done": 1, "listed": 1}
+
+
+def test_the_summarized_read_says_whether_a_static_map_stopped_and_how_far_it_got():
+    data = output(script(), endpoint(), summary(scripts=2, answered=1, endpoints=1, stopped="deadline"))
+    assert parse.api_map_summarized_v1(data) == {
+        "records": parse.api_map_v1(data), "summary": {"stopped": True, "reason": "deadline", "done": 1, "listed": 2}}
+
+
+def test_the_registry_hands_on_the_summary_and_refuses_one_that_disagrees_with_its_records():
+    data = output(browser_page("/a"), browser_page("/b"), browser_request(page="/a"), browser_request(page="/b"),
+                  browser_summary(pages=2, opened=2, answered=2, stopped="deadline"))
+    records, said = parsers.parse_summarized("api_map_v1", data)
+    assert records == parse.api_map_v1(data) and said == {"stopped": True, "reason": "deadline", "done": 2, "listed": 2}
+    # A parser that declares no summary hands on none.
+    assert parsers.parse_summarized("api_map_v1", data)[1] is not None
+    assert parsers.get("nmap_xml_v1").summary == {}
+    # The parent checks the summary against its declaration and against the records: more pages named by the records
+    # than the summary says it opened, a reason with no stop, a stop with no reason, more done than given, or a key or
+    # a type it does not declare, refuses the parse.
+    good = {"stopped": True, "reason": "deadline", "done": 2, "listed": 2}
+    for bad, error in (({**good, "done": 1}, parse.ParseError), ({**good, "stopped": False}, parse.ParseError),
+                       ({**good, "reason": None}, parse.ParseError), ({**good, "listed": 1}, parse.ParseError),
+                       ({**good, "reason": "bored"}, parsers.FieldError), ({**good, "done": "2"}, parsers.FieldError),
+                       ({**good, "extra": 1}, parsers.FieldError), ([], parsers.FieldError)):
+        with pytest.raises(error):
+            parsers.check_summary("api_map_v1", bad, records)
+    parsers.check_summary("api_map_v1", good, records)

@@ -98,6 +98,8 @@ from knight.parse import (
     AGENT_VERSION,
     API_BODY_WORDS,
     API_METHODS,
+    API_STOPPED,
+    api_map_summarized_v1,
     CALLBACK_METHODS,
     CALLBACK_PROTOS,
     CALLBACK_TOKEN_CHARS,
@@ -1045,6 +1047,10 @@ class Parser:
     # An OSINT parser's fact kinds with their keys, and its count keys; empty for a tool parser.
     facts: Mapping[str, Mapping[str, Field]] = dataclass_field(default_factory=dict)
     counts: Mapping[str, Field] = dataclass_field(default_factory=dict)
+    # A tool parser whose output says how far the tool got: the function that returns its records and that summary
+    # together, and the summary's declared keys (SUMMARIES). Empty for every other parser.
+    summarized: Callable[..., Any] | None = None
+    summary: Mapping[str, Field] = dataclass_field(default_factory=dict)
 
 
 # The injection corpus family under tests/injection/corpus/ for each parser; scripts/check_repo.py fails one with none.
@@ -1103,8 +1109,19 @@ SENSORS = ("falco_json_v1", "callback_v1")
 # They quote nothing from the profile.
 SENSOR_REFUSAL = "its parser is a sensor parser, which reads a sensor's output, and no tool profile may name one"
 
+# The tool parsers that hand on a summary beside their records: the function that
+# returns both, and the summary's declared keys. An api map's says whether the mapper stopped early, why (a word of
+# parse.API_STOPPED), and how many of its pages or scripts it did of those it was given, so a partial map is kept and
+# read as partial. check_summary holds a summary to these keys and to the records it came with.
+SUMMARIES: dict[str, tuple[Callable[[bytes], dict[str, Any]], dict[str, Field]]] = {
+    "api_map_v1": (api_map_summarized_v1,
+                   {"stopped": BOOL, "reason": _words(API_STOPPED), "done": INT, "listed": INT}),
+}
+
 REGISTRY: dict[str, Parser] = {
-    name: Parser(name, "sensor" if name in SENSORS else "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name])
+    name: Parser(name, "sensor" if name in SENSORS else "tool", function, RECORD_FIELD[name], _FAMILIES.get(name), FIELDS[name],
+                 summarized=SUMMARIES[name][0] if name in SUMMARIES else None,
+                 summary=SUMMARIES[name][1] if name in SUMMARIES else {})
     for name, function in PARSERS.items()
 }
 for _osint in _OSINT:
@@ -1137,6 +1154,40 @@ def parse(name: str, data: bytes) -> list[dict[str, Any]]:
     records = run_parser(name, data)
     check_records(name, records)
     return records
+
+
+def parse_summarized(name: str, data: bytes) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """parse's records and, for a parser that declares a summary (SUMMARIES), that summary, each checked: the records
+    against their fields, the summary against its keys and the records (check_summary). None for any other parser."""
+    entry = _tool(name)
+    if entry.summarized is None:
+        return parse(name, data), None
+    both = entry.summarized(data)
+    if type(both) is not dict or set(both) != {"records", "summary"}:
+        raise FieldError(f"{name} did not return exactly its records and its summary")
+    check_records(name, both["records"])
+    check_summary(name, both["summary"], both["records"])
+    return both["records"], both["summary"]
+
+
+def check_summary(name: str, summary: object, records: list[dict[str, Any]]) -> None:
+    """Refuse a summary its parser's declaration does not allow (FieldError), or one that disagrees with the records it
+    came with (ParseError): a stop with no reason or a reason with no stop, more done than given, or fewer pages or
+    scripts done than the records name as their sources."""
+    entry = get(name)
+    if not entry.summary:
+        raise FieldError(f"{name} declares no summary")
+    _check(summary, entry.summary, f"{name} summary")
+    assert isinstance(summary, dict)
+    if summary["reason"] not in (None, *API_STOPPED):
+        raise FieldError(f"{name} summary field 'reason' is no word the mapper writes")
+    if summary["stopped"] is not (summary["reason"] is not None):
+        raise ParseError(f"{name} summary names a reason for a stop it does not say, or a stop with no reason")
+    if summary["done"] < 0 or summary["done"] > summary["listed"]:
+        raise ParseError(f"{name} summary says more done than it was given")
+    sources = {r["source"]["path"] for r in records if isinstance(r.get("source"), dict)}
+    if len(sources) > summary["done"]:
+        raise ParseError(f"{name} summary says fewer done than its records name as their sources")
 
 
 def run_parser(name: str, data: bytes) -> list[dict[str, Any]]:

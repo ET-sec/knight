@@ -779,6 +779,21 @@ def test_a_relay_that_ended_at_its_cap_fails_the_map_as_the_targets_doing(home, 
     assert reader.read_record(call_entry())["failure"] == ("relay_cap" if cls == "target_caused" else "harness")
 
 
+# A browser map that stopped early is kept, its endpoints with it, and its record's
+# api_map note says it stopped, why, and how many of its pages it opened of those it was given, so the report can say the
+# map is not whole. Failed before: the note held found and cut alone, and the stop was nowhere.
+def test_a_browser_map_that_stopped_early_keeps_its_endpoints_and_notes_the_stop(home, verified, monkeypatch):
+    fake, reader = behind_relay(verified, monkeypatch)
+    fake.answers["api-map.browser"] = lambda r: map_output(
+        browser_page("/p0"), browser_page("/p1", status=None), browser_request(page="/p0"),
+        browser_summary(pages=2, opened=1, answered=1, stopped="cap"))
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "done", result.reasons
+    record = reader.read_record(call_entry())
+    assert record.get("api_endpoints")
+    assert record["api_map"] == {"found": 2, "cut": False, "stopped": True, "reason": "cap", "done": 1, "listed": 2}
+
+
 def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
     """The relay serves the name the gate approved as the browser sends it in a Host header."""
     launch = run.relay_for(RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")

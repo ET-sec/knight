@@ -4641,39 +4641,47 @@ def _no_whole_list(chain: _Chain, calls: list[Ran]) -> list[Line]:
 
 
 def _map_cut(chain: _Chain, calls: list[Ran]) -> list[Line]:
-    """Section 7's line for each done API map call whose record says the cap cut its list (`api_map`, which
-    run.api_map_slots notes), one per place and pair of counts: how many paths the crawl records named, from the
-    record's `found`, and how many the mapper was handed, the length of the list in the record's call. The list is the
-    page list (api_map_pages) of a browser map and the script list (api_map_scripts) of a static one, each worded as
-    its paths. A map of the first paths then never reads as a map of the origin. A cut note whose call holds neither
-    list, or whose `found` is no whole number, still gets a line, one that says the count was not recorded,
-    never nothing. A record with no cut note gets no line."""
+    """Section 7's lines for each done API map call whose record says its map is not whole (`api_map`), one per place
+    and saying. A cut: the cap cut its list (run.api_map_slots notes it), with how many paths the crawl records named,
+    the record's `found`, and how many the mapper was handed, the length of the list in the record's call: the page
+    list (api_map_pages) of a browser map, the script list (api_map_scripts) of a static one, each worded as its paths.
+    A cut note whose call holds neither list, or whose `found` is no whole number, still gets a line that says the
+    count was not recorded. A stop: the mapper stopped early, which its parser's summary says
+    (run.note_summary), with why and how many of its pages it opened, or scripts it read, of those it was given; one
+    whose counts are not of that shape still gets a line that says they were not recorded.
+    A map of the first paths, or one a stop left partial, then never reads as a map of the origin. A record
+    with neither note gets no line."""
     groups: dict[tuple[str, ...], list[Ran]] = {}
     for c in calls:
         d, body = c[1], c[2]
         note, call = body.get("api_map"), body.get("call")
-        if not isinstance(note, dict) or note.get("cut") is not True:
+        if not isinstance(note, dict):
             continue
         pages = call.get("api_map_pages") if isinstance(call, dict) else None
         scripts = call.get("api_map_scripts") if isinstance(call, dict) else None
         kind, listed = ("page", pages) if isinstance(pages, list) else ("script", scripts) if isinstance(scripts, list) else ("", None)
-        counted = type(note.get("found")) is int and listed is not None
-        key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), kind if counted else "",
-               str(note["found"]) if counted else "", str(len(listed)) if counted and listed is not None else "")
-        groups.setdefault(key, []).append(c)
-    lines: list[Line] = []
-    for place, group in groups.items():
-        calls_said = _plural(len(group), "call", "calls")
-        if place[4]:
-            later = "a later page reaches" if place[4] == "page" else "a later script names"
-            said = (f"the crawl records named {place[5]} {place[4]} paths and the mapper was handed the first {place[6]}, so an "
-                    f"endpoint only {later} is not in the map.")
-        else:
-            said = ("the record says the cap cut the mapper's list, but the call holds no list of what it was handed, so "
-                    "the map is not whole and its count is not recorded.")
-        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not mapped whole: ", *_where(group[0][1]),
-                           f", {calls_said}: {said}"))
-    return lines
+        later = "a later page reaches" if kind == "page" else "a later script names"
+        place = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")))
+        if note.get("cut") is True:
+            if type(note.get("found")) is int and listed is not None:
+                said = (f"the crawl records named {note['found']} {kind} paths and the mapper was handed the first {len(listed)}, "
+                        f"so an endpoint only {later} is not in the map.")
+            else:
+                said = ("the record says the cap cut the mapper's list, but the call holds no list of what it was handed, so "
+                        "the map is not whole and its count is not recorded.")
+            groups.setdefault((*place, said), []).append(c)
+        if note.get("stopped") is True:
+            done, given = note.get("done"), note.get("listed")
+            if kind and note.get("reason") in parse.API_STOPPED and type(done) is int and type(given) is int:
+                did = f"opening {done} of {given} pages" if kind == "page" else f"reading {done} of {given} scripts"
+                said = f"the mapper stopped at its {note['reason']} after {did}, so an endpoint only {later} is not in the map."
+            else:
+                said = ("the record says the mapper stopped early, but how far it got is not recorded, so the map is not "
+                        "whole.")
+            groups.setdefault((*place, said), []).append(c)
+    return [_fact(chain.claim("call", _done(group), _call_hashes(group)), "Not mapped whole: ", *_where(group[0][1]),
+                  f", {_plural(len(group), 'call', 'calls')}: {key[4]}")
+            for key, group in groups.items()]
 
 
 def _by_place(entries: list[dict[str, Any]], profile: bool = True) -> dict[tuple[str, ...], list[dict[str, Any]]]:

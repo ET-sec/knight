@@ -3,7 +3,8 @@
 sandbox.py starts this module as `python -I -c BOOT` under its macOS profile, with `/` as the working folder, an
 environment it builds and its standard error dropped. Before it reads its input the child closes every descriptor
 above 2 and lowers its CPU, open file and core dump limits. It then calls the parser the spec names and writes one
-JavaScript Object Notation (JSON) line with a fixed kind: `ok` with the records, `parse` with the parser's own
+JavaScript Object Notation (JSON) line with a fixed kind: `ok` with the records (and, for a parser that declares one,
+its summary: the spec then names the parser's summarized function, which returns both), `parse` with the parser's own
 refusal cleaned and capped, or `field`, `denied` or `crash` alone. It never writes an exception's text otherwise,
 since that can quote the target. The parent decodes the line strictly, checks the records against their declared
 fields itself and trusts nothing else this module says.
@@ -117,6 +118,12 @@ def _answer(spec: str) -> bytes:
     except BaseException as exc:
         return _line({"kind": "denied" if _denied(exc) else "crash"})
     try:
+        if type(records) is dict and set(records) == {"records", "summary"}:
+            # A summarized parser's records and its summary (parsers.SUMMARIES), each plain JSON; the parent checks the
+            # summary against its declaration and the records, and takes it only from a parser that declares one.
+            _json_only(records["records"])
+            _json_only([records["summary"]])
+            return _line({"kind": "ok", "records": records["records"], "summary": records["summary"]})
         _json_only(records)
         return _line({"kind": "ok", "records": records})
     except (_NotJSON, ValueError, RecursionError):

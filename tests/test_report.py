@@ -10343,6 +10343,31 @@ def test_section_7_names_a_browser_map_cut_at_the_page_cap_and_a_cut_with_no_lis
     assert SCAN["target"] not in text_of(section(clean, 7).encode())
 
 
+# A map whose record says its mapper stopped early is named not mapped whole, with
+# why and how far it got, in both tiers; a map that did not stop gets no such line.
+def test_section_7_names_a_map_whose_mapper_stopped_early(home, signed):
+    sealed.key(ENGAGEMENT)
+    for run_id, prof, listed, note in (
+            ("s1", "browser", {"api_map_pages": ["/a", "/b", "/c"]}, {"stopped": True, "reason": "cap", "done": 1, "listed": 3}),
+            ("s2", "static", {"api_map_scripts": ["/a.js", "/b.js"]}, {"stopped": True, "reason": "deadline", "done": 1, "listed": 2}),
+            ("s3", "browser", {"api_map_pages": ["/a"]}, {"stopped": False, "reason": None, "done": 1, "listed": 1})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": prof,
+                "target": SCAN["target"], "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, **listed}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]),
+                         {"api_map": {"found": note["listed"], "cut": False, **note}})
+    full, clean = both_tiers(signed)
+    pages = ("the mapper stopped at its cap after opening 1 of 3 pages, so an endpoint only a later page reaches is "
+             "not in the map.")
+    scripts = ("the mapper stopped at its deadline after reading 1 of 2 scripts, so an endpoint only a later script "
+               "names is not in the map.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        assert f", lane web, tool api-map, profile browser, 1 call: {pages}" in seven, seven
+        assert f", lane web, tool api-map, profile static, 1 call: {scripts}" in seven, seven
+        assert seven.count("Not mapped whole: ") == 2, seven
+
+
 # --- A fixed finding in the report ----------------------------------------------------
 # The report's signed statement listed verified, dropped and candidates, so a finding a
 # retest showed fixed, a weakness that was verified, was in no signed list; section 6 printed it as "Not verified" with a
