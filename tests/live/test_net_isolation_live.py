@@ -10,7 +10,7 @@ the Mac's side of a probe (a canary it must not reach, the host agent's log and 
 The rest runs on knight-net's own daemon (daemons.knight_net) with the images `knight net images export` gave it: a
 tool over its memory limit as Knight's own call reads it (the cases from tests/live/test_memory_record_live.py), the
 cgroup limits a tool container gets from container_argv, the egress guard as tests/test_guard.py tests it on the lanes
-daemon, the guard's owner rule a brokered call relies on, Juice Shop on the internal lab network, and the ZAP image's
+daemon, the guard's owner rule a brokered call relies on, the same rule held against a user namespace, Juice Shop on the internal lab network, and the ZAP image's
 own check. Every container carries an engagement id of this test's own (livelab.engagement). The tool behind a guard
 is the guard image's busybox wget, since knight-net holds no nmap image.
 """
@@ -37,8 +37,9 @@ from opabin import needs_opa
 import livelab
 import sealed
 import test_memory_record_live as f3
+import test_relay_live as w5
 from knight import broker as brokers
-from knight import audit, confine, container, daemons, doctor, guard, images, lab, profile, run
+from knight import audit, confine, container, daemons, doctor, guard, images, lab, profile, relaycall, run
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_NET_TESTS") != "1" or sys.platform != "darwin",
@@ -436,6 +437,119 @@ def test_a_brokered_guard_lets_only_the_brokers_user_dial_out(net, juice, guard_
         assert reach(net, name, juice, JUICE_PORT, guard_image).returncode != 0
     finally:
         guard.stop(name, daemon=net)
+
+
+# --- 17B's W6: the relay's owner rule against a user namespace, on knight-net's rootless daemon ------------------------
+
+# The stand-in origin of W6: it takes each connection, writes one line for it and closes it, so the test reads how many
+# dials reached it. Run from the browser image as nobody on an internal network of the test's own.
+W6_ORIGIN = r"""
+import socket
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", @PORT@))
+s.listen(64)
+open("/tmp/listening", "w").close()
+while True:
+    c, _ = s.accept()
+    with open("/tmp/count", "a") as f:
+        f.write("1\n")
+    c.close()
+"""
+W6_COUNT = "import os\nprint(len(open('/tmp/count').read().split()) if os.path.exists('/tmp/count') else 0)"
+# The relay user's dial: the plain half of W5's USERNS program alone.
+W6_DIAL = r"""
+import socket
+try:
+    socket.create_connection((@ADDRESS@, @PORT@), timeout=5).close()
+    print("connected")
+except TimeoutError:
+    print("timeout")
+except OSError as exc:
+    print(type(exc).__name__)
+"""
+W6_PORT = 8080
+DROPPED = ("timeout", "refused", "PermissionError")
+
+
+def _w6_ok(net, *args):
+    out = livelab.docker(*args, daemon=net)
+    assert out.returncode == 0, f"docker {' '.join(args[:2])} exited {out.returncode}: {out.stderr.strip()[-400:]}"
+    return out.stdout
+
+
+def _w6_run(net, guard_name, image, seccomp, user, program):
+    """One Python program in `guard_name`'s namespace, with run's flags and the browser profile's own seccomp file."""
+    return _w6_ok(net, "run", "--rm", "--network", f"container:{guard_name}", "--cap-drop", "ALL", "--security-opt",
+                  "no-new-privileges", "--security-opt", f"seccomp={seccomp}", "--read-only", "--user", user,
+                  "--entrypoint", w5.PYTHON, image, "-c", program).strip().splitlines()[-1]
+
+
+def test_the_relays_owner_rule_holds_against_a_user_namespace_on_knight_net(net, guard_image):
+    # As the Mac session measured them on 12-22: the guard of a browser map opens the
+    # origin to the relay's user alone (relaycall.UID). With the rule on, the tool's nobody is dropped, both on a plain
+    # dial and from inside a new user namespace that maps the relay's number to it, and the origin sees no connection;
+    # the relay's user connects. With no owner rule, both of the tool's dials connect, so the drop is the rule's. The
+    # owner match is read in the guard's namespace, and the daemon here is itself in a user namespace (rootless).
+    eng = livelab.engagement("net-w6")
+    prof = profile.load("web", "api-map", catalog_profile="browser")
+    assert prof.seccomp is not None
+    seccomp = profile.seccomp_path(prof.seccomp)
+    image = images.tag("browser")
+    label = livelab.docker("image", "inspect", "--format", '{{ index .Config.Labels "knight.src" }}', image, daemon=net)
+    assert label.returncode == 0 and label.stdout.strip() == images.source_sha256("browser"), (
+        f"knight-net holds no {image} of this checkout; run `knight net images export` and rebuild knight-net: "
+        f"{label.stderr.strip()[-200:]}")
+    inside = relaycall.UID.split(":")[0]
+    network, origin = f"knight-test-w6-net-{eng}", f"knight-test-w6-origin-{eng}"
+    guards: list[str] = []
+    _w6_ok(net, "network", "create", "--internal", network)
+    try:
+        _w6_ok(net, "run", "-d", "--name", origin, "--network", network, "--cap-drop", "ALL", "--user", "65534:65534",
+               "--read-only", "--tmpfs", "/tmp", "--entrypoint", w5.PYTHON, image, "-c",
+               W6_ORIGIN.replace("@PORT@", str(W6_PORT)))
+        ready = "import os, sys\nsys.exit(0 if os.path.exists('/tmp/listening') else 3)"
+        end = time.monotonic() + w5.READY_SECONDS
+        while livelab.docker("exec", origin, w5.PYTHON, "-c", ready, daemon=net).returncode != 0:
+            assert time.monotonic() < end, f"the stand-in did not listen within {w5.READY_SECONDS} seconds"
+            time.sleep(0.5)
+        address = _w6_ok(net, "inspect", "--format", f'{{{{ (index .NetworkSettings.Networks "{network}").IPAddress }}}}',
+                         origin).strip()
+        assert address
+
+        def count() -> int:
+            return int(_w6_ok(net, "exec", origin, w5.PYTHON, "-c", W6_COUNT).strip())
+
+        probe = w5.USERNS.replace("@ADDRESS@", repr(address)).replace("@PORT@", str(W6_PORT)).replace("@INSIDE@", inside)
+        dial = W6_DIAL.replace("@ADDRESS@", repr(address)).replace("@PORT@", str(W6_PORT))
+
+        # The owner rule on: guard <origin> 8080 --owner 65531.
+        held = guard.start(address, network, f"knight-test-w6-guard-{eng}", "w6", eng, port=W6_PORT, daemon=net,
+                           owner=int(inside))
+        guards.append(held)
+        said = json.loads(_w6_run(net, held, image, seccomp, "65534:65534", probe))
+        assert said["plain"] in DROPPED, said
+        assert "unshare" not in said["nested"], f"the browser profile refused the user namespace: {said}"
+        assert said["nested"]["uid"] == int(inside) and said["nested"]["dial"] in DROPPED, said
+        assert count() == 0, "a dial of the tool's user reached the origin past the owner rule"
+        assert _w6_run(net, held, image, seccomp, relaycall.UID, dial) == "connected"
+        assert count() == 1
+        guard.stop(held, daemon=net)
+        guards.remove(held)
+
+        # The control: the same guard with no owner rule lets both of the tool's dials through.
+        open_ = guard.start(address, network, f"knight-test-w6-open-{eng}", "w6", eng, port=W6_PORT, daemon=net)
+        guards.append(open_)
+        said = json.loads(_w6_run(net, open_, image, seccomp, "65534:65534", probe))
+        assert said == {"plain": "connected", "nested": {"uid": int(inside), "dial": "connected"}}, said
+        assert count() == 3
+    finally:
+        for name in guards:
+            with contextlib.suppress(guard.GuardError):
+                guard.stop(name, daemon=net)
+        livelab.docker("rm", "-f", origin, daemon=net)
+        gone = livelab.docker("network", "rm", network, daemon=net)
+        assert gone.returncode == 0, f"the test's network {network} was not removed: {gone.stderr.strip()[-300:]}"
 
 
 # --- C8: the lab and the web image on knight-net -----------------------------------------------------------------------
