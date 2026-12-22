@@ -489,8 +489,11 @@ def test_every_added_name_is_a_namespace_call_the_sandbox_needs(tree):
     assert tree() == [f"seccomp/browser.json: is not what scripts/make_seccomp.py writes from seccomp/docker-default.json and {at}; run it",
                       "seccomp/browser.json: drops or changes a rule or key of seccomp/docker-default.json; an add list only appends rules after the default's"]
     path.unlink()
-    # The browse profile names the browser profile, so it is named too.
+    # The browse profile and the browser API map (17B) name the browser profile, so each is named too:
+    # both run Chromium with its sandbox on (browser/apimap.py launch, chromium_sandbox=True), which makes the clone,
+    # unshare and chroot calls Docker's default refuses a container with no capability.
     assert tree() == [f"{at}: has no seccomp/browser.json beside it; run scripts/make_seccomp.py",
+                      "profiles/web/api-map.browser.yaml: seccomp 'browser' names no seccomp/browser.json",
                       "profiles/web/playwright.browse.yaml: seccomp 'browser' names no seccomp/browser.json"]
 
 
