@@ -489,7 +489,7 @@ from typing import Any
 
 import yaml
 
-from knight import audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, run, schema, toolkey, tools
+from knight import audit, brief, changelog, credential, decision, egress, failure, findings, joust, loot, modelpipe, osint, parse, parsers, passkey, paths, profile, records, relaycall, run, schema, toolkey, tools
 from knight.gate import repo_root
 from knight.scope import public_pair
 from knight.scope import verify as verify_scope
@@ -2169,6 +2169,7 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
     lines += _plants(chain, failures, renderer)
     lines += _authorities(chain)
     lines += _proxied(chain)
+    lines += _relayed(chain)
     obtained = _obtained(chain, calls, renderer, confirm_records or {})
     unsettled = [] if renderer in NO_OPEN_STARTS else _sealed_no_outcome(chain)
     if unsettled and not obtained:
@@ -2538,6 +2539,50 @@ def _proxied(chain: _Chain) -> list[Line]:
             f"refusals by code: {', '.join(codes) or 'none'}; {_proxy_end(said)}; ",
             *log, ", authority certificate SHA-256 ", _hash(said.get("authority_sha256")), ", leaf certificate SHA-256 ",
             _hash(said.get("leaf_sha256")), "."))
+    return lines
+
+
+def _relay_end(said: dict[str, Any]) -> str:
+    """How a call's relay ended, in fixed words: the relay's own error word only when it is one the harness reads."""
+    if said.get("garbled") is True:
+        return "its relay said what the relay never writes, so neither its refusals nor its counts were believed"
+    if said.get("error") in relaycall.ERRORS:
+        return f"its relay ended with {said['error']}"
+    return "its relay ended whole" if said.get("complete") is True else "its relay did not end whole"
+
+
+def _relayed(chain: _Chain) -> list[Line]:
+    """Section 9's line for each call entry up to the head that carries its recording relay's `relay` object
+    (run.relay_facts), whatever the call's status: its mode and markers, its refusals by word (a
+    read-only one by word and shape), its requests forwarded and upstream connections, how it ended, what its guard let
+    out, and the SHA-256 of its sealed capture. Only Knight's own words and whole numbers are printed: a refusal word or
+    shape the harness does not read is left out, and no byte the pages chose is in the object to print."""
+    lines: list[Line] = []
+    for entry in chain.entries:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or not isinstance(data.get("relay"), dict):
+            continue
+        said: dict[str, Any] = data["relay"]
+        refused: dict[Any, Any] = said["refused"] if isinstance(said.get("refused"), dict) else {}
+        counts: dict[Any, Any] = said["counts"] if isinstance(said.get("counts"), dict) else {}
+        words = [f"{k} {n}" for k, n in sorted(refused.items()) if isinstance(k, str) and _whole(n) is not None
+                 and (k in relaycall.REFUSALS or (k.partition(":")[0] == "read_only_refused"
+                                                  and k.partition(":")[2] in relaycall.READ_ONLY_SHAPES))]
+        guard_said = said.get("guard")
+        let_out = _whole(guard_said.get("connections")) if isinstance(guard_said, dict) else None
+        guard_words = ("its guard's count was not read" if let_out is None
+                       else f"its guard let out {_plural(let_out, 'connection', 'connections')}")
+        mode = "a read-only relay" if said.get("read_only") is True else "a relay that passed credentials"
+        capture: list[Part] = (["no capture was kept"] if said.get("capture_sha256") is None
+                               else ["capture SHA-256 ", _hash(said.get("capture_sha256"))])
+        lines.append(_fact(
+            chain.claim("call", [entry["seq"]], [data.get("record_sha256"), data.get("evidence_sha256")]),
+            f"Relayed call at audit chain entry {entry['seq']}, run ", _v(data.get("run_id"), "id"), ", tool ",
+            _v(data.get("tool"), "name"), ", profile ", _v(_profile(data), "name"),
+            f": {mode} with {_counted_as(said.get('markers'), 'marker', 'markers')}; refusals: {', '.join(words) or 'none'}; "
+            f"{_counted_as(counts.get('requests_forwarded'), 'request', 'requests')} forwarded over "
+            f"{_counted_as(counts.get('upstream_connections'), 'upstream connection', 'upstream connections')}; "
+            f"{_relay_end(said)}; {guard_words}; ", *capture, "."))
     return lines
 
 
@@ -6670,6 +6715,10 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
             # The proxy's sealed exchange log is re-read and its plaintext hash checked too, so report lint fails when
             # the log is lost or altered, not only when a finding's evidence is.
             reader.evidence_digest({"evidence_sha256": egress["log_sha256"]}, f"{name} (egress exchange log)")
+        relay = data.get("relay")
+        if isinstance(relay, dict) and isinstance(relay.get("capture_sha256"), str):
+            # A browser map's relay capture, what its pages sent, is re-read the same way.
+            reader.evidence_digest({"evidence_sha256": relay["capture_sha256"]}, f"{name} (relay capture)")
     except records.RecordError as exc:
         return str(exc)
     return None

@@ -1841,3 +1841,15 @@ def test_a_request_refused_after_its_head_went_up_is_taken_once_and_recorded(rel
     assert (entry["request"]["method"], entry["_refused"]) == ("POST", "browser_framing_ambiguous")
     refusal, = refusals(har)
     assert refusal["entry"] == 0
+
+
+# The relay's docstring says it exits 1 when it ended with an error, but a capture that passed
+# its cap with no request refused left `failed` unset, so main returned 0 after the capture_cap error. Its error and its
+# exit now agree.
+def test_f_a_capture_past_its_cap_with_no_request_taken_fails_the_relay(relay_mod, upstream, monkeypatch):
+    monkeypatch.setattr(relay_mod, "CAPTURE_MAX", 64)
+    relay, out = run_frames(relay_mod, upstream, read_only=False)
+    relay.ready()
+    relay.stop()
+    assert events(out.getvalue())[-1] == {"error": "capture_cap"}
+    assert relay.failed == "capture_cap"

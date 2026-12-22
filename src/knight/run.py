@@ -4035,6 +4035,8 @@ _TOKEN_PARTS = (_token_part({"alg": "none", "typ": "JWT"}), _token_part({"sub": 
 API_MAP_MARKERS = (".".join(_TOKEN_PARTS), *_TOKEN_PARTS)
 # A browser map whose relay did not say it was done, said an error, or said something it never writes: its capture
 # cannot say what the browser sent, so nothing the map printed is kept.
+# The relay's ends a target steers: its request and capture caps (relaycall.ERRORS), each filed as target_caused.
+RELAY_TARGET_ERRORS = ("request_cap", "capture_cap")
 RELAY_INCOMPLETE = ("the call's recording relay did not say it was done whole, so its capture cannot say what the browser "
                     "sent; nothing from the map is used")
 
@@ -4052,6 +4054,21 @@ def relay_facts(engagement: str, report: relaycall.Report, counted: object) -> d
     return {"read_only": True, "markers": len(API_MAP_MARKERS), "refused": None if report.garbled else dict(report.refused),
             "counts": None if report.garbled else dict(report.counts), "error": report.error, "complete": report.complete,
             "garbled": report.garbled, "unstopped": report.unstopped, "capture_sha256": sealed, "guard": guard_said}
+
+
+def relay_capped(call: dict[str, Any], report: relaycall.Report | None, argv: list[str], exit_code: int,
+                 extra: dict[str, Any], may_run: list[str] | None) -> Result | None:
+    """A browser map whose relay ended at its request or capture cap, failed as the target's doing, its record written;
+    None for any other end. The pages chose how many requests they made and how much came back, so such an end is
+    counted as target_caused, never filed as the harness's. Its capture still cannot say what the
+    browser sent, so nothing from the map is used, as for any relay not done whole."""
+    if report is None or report.error not in RELAY_TARGET_ERRORS:
+        return None
+    result = Result("failed", call, reasons=[f"{RELAY_INCOMPLETE}: the relay ended at its {report.error}"], argv=argv,
+                    exit_code=exit_code, failure_class=failure.TARGET_CAUSED)
+    extra["failure"] = "relay_cap"
+    result.record = write_record(result, extra, may_run)
+    return result
 
 
 def relay_record(engagement: str, report: relaycall.Report | None, counted: object) -> dict[str, Any]:
@@ -6054,7 +6071,7 @@ def _execute(
         # is weighed on the done path below (there is no token scan to weigh it before).
         return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
     if relay_tag is not None and proc is not None and not (outcome.relay is not None and outcome.relay.complete):
-        return failed_run(RunError(RELAY_INCOMPLETE), argv)  # its capture cannot say what the browser sent
+        return relay_capped(call, outcome.relay, argv, proc.returncode, extra, may_run) or failed_run(RunError(RELAY_INCOMPLETE), argv)
     if watch is not None:
         # A token call the run did not stop goes through the key route's exits in order: the
         # whole token, then the cap exit with the tail words and the verdict's facts, then the tail block. A token call

@@ -35,7 +35,7 @@ cap, the watchdog and a fresh context that keeps nothing. It adds three things:
 What wall 1 cannot see, and what holds it: DevTools pauses a request before the network stack adds the cookie jar's
 cookies, so a cookie in the jar is not in the paused headers; the clear before each continue is what keeps the jar
 empty, and a cookie written between the clear and the send is the race it leaves. The relay in front
-of the browser (proxy/relay.py --read-only, given this file's markers) refuses any request with a Cookie or an
+of the browser (proxy/relay.py in its read-only mode, its default, given this file's markers) refuses any request with a Cookie or an
 Authorization header, a body, a method but GET or a fake token's bytes, before it dials. The relay's record is what
 shows that nothing forged left.
 
@@ -182,7 +182,7 @@ COOKIE_NAMES = ("token", "access_token", "session")
 
 
 def markers() -> tuple[str, ...]:
-    """The texts the relay's --read-only mode refuses on sight: the whole fake token and each of its three parts."""
+    """The texts the relay's read-only mode refuses on sight: the whole fake token and each of its three parts."""
     return (FAKE_TOKEN, *TOKEN_PARTS)
 
 

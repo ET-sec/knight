@@ -1168,6 +1168,7 @@ class Relay:
         count rules out, is not handed on at all."""
         data = json.dumps(self.har(), indent=1).encode() + b"\n"
         if len(data) > CAPTURE_MAX:
+            self.fail("capture_cap")  # so main exits 1, as for every error it ends with
             self.end("capture_cap")
             return
         for at in range(0, len(data), CHUNK):

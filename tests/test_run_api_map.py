@@ -726,6 +726,59 @@ def test_a_browser_map_whose_tool_ran_out_of_time_keeps_what_its_relay_said(home
     assert sealed.evidence_bytes(ENGAGEMENT, said["capture_sha256"]) == CAPTURE and reader.read_record(call_entry())["relay"] == said
 
 
+# Report lint re-read the egress proxy's sealed log but never a
+# relay's capture, so a browser map's record of what its pages sent could be lost or changed and the report still
+# linted; and section 9 had a line for a proxied call and none for a relayed one, so the relay's refusals showed nowhere.
+def test_report_lint_rehashes_a_relays_sealed_capture(home, verified, monkeypatch):
+    from knight import report
+
+    _, reader = behind_relay(verified, monkeypatch)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "done", result.reasons
+    (entry,) = [e for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == BROWSER["run_id"]
+                and e["data"].get("relay")][-1:]
+    capture = entry["data"]["relay"]["capture_sha256"]
+    assert report._rehash(ENGAGEMENT, entry, entry["seq"], []) is None
+    sealed.write_evidence(ENGAGEMENT, capture, b"other bytes under the capture's keyed name")
+    altered = report._rehash(ENGAGEMENT, entry, entry["seq"], [])
+    assert altered is not None and "relay capture" in altered and "no longer matches" in altered, altered
+    sealed.evidence_file(ENGAGEMENT, capture).unlink()
+    gone = report._rehash(ENGAGEMENT, entry, entry["seq"], [])
+    assert gone is not None and "relay capture" in gone and "is missing" in gone, gone
+
+
+def test_section_9_names_a_relayed_call_its_refusals_its_end_and_its_capture(home, verified, monkeypatch):
+    import test_report as tr
+
+    _, reader = behind_relay(verified, monkeypatch)
+    assert run.execute(dict(BROWSER), verified[0], verified[2], reader=reader).status == "done"
+    (entry,) = [e for e in audit.read(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("run_id") == BROWSER["run_id"]
+                and e["data"].get("relay")][-1:]
+    capture = entry["data"]["relay"]["capture_sha256"]
+    full, clean = tr.mcp_both_tiers(verified)
+    (row,) = tr.rows_with(full, 9, "Relayed call")
+    assert row[0] == (
+        f"Relayed call at audit chain entry {entry['seq']}, run m2, tool api-map, profile browser: a read-only relay with "
+        f"4 markers; refusals: authority_refused 1, read_only_refused:cookie 2; 1 request forwarded over 1 upstream "
+        f"connection; its relay ended whole; its guard let out 5 connections; capture SHA-256 {capture}.")
+    assert tr.seqs_of(full, row[1]) == {entry["seq"]}
+    assert len(tr.rows_with(clean, 9, "Relayed call")) == 1 and capture in tr.text_of(tr.section(clean, 9).encode())
+
+
+# A relay that ended at its request or capture cap was filed as infra_transient and harness,
+# which nothing counts, even though the pages chose how many requests they made: a target could block its own mapping
+# for ever and it never counted. Such an end is the target's doing; any other end of the relay stays the harness's.
+@pytest.mark.parametrize("error, cls", [("request_cap", "target_caused"), ("capture_cap", "target_caused"),
+                                        ("call_failed", "infra_transient")])
+def test_a_relay_that_ended_at_its_cap_fails_the_map_as_the_targets_doing(home, verified, monkeypatch, error, cls):
+    report = replace(RELAY_REPORT, complete=False, error=error, counts={})
+    _, reader = behind_relay(verified, monkeypatch, report=report)
+    result = run.execute(dict(BROWSER), verified[0], verified[2], reader=reader)
+    assert result.status == "failed" and result.reasons[0].startswith(run.RELAY_INCOMPLETE), result.reasons
+    assert result.failure_class == cls
+    assert reader.read_record(call_entry())["failure"] == ("relay_cap" if cls == "target_caused" else "harness")
+
+
 def test_relay_for_names_the_target_in_lower_case_with_no_trailing_dot():
     """The relay serves the name the gate approved as the browser sends it in a Host header."""
     launch = run.relay_for(RELAY_IMAGE, "172.18.0.2", 3000, "Juice-Shop.Lab.Test.")

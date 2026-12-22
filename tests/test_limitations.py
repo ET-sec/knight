@@ -8666,7 +8666,7 @@ def test_limitations_says_the_browser_api_mapper_is_refused_until_the_relays_ima
     from knight import run
 
     effect, closed = _api_map_row("The browser API mapper refuses every call until the relay's image is installed")
-    for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`proxy/relay.py --read-only`",
+    for phrase in ("`api-map/browser`", "before the gate", "nothing of the call is started", "`proxy/relay.py` with no mode word, since read-only is its default",
                    "`proposed`",
                    # 17B's relay wiring, W3a: the refusals before the page list, in their order; W3b: past them, the relay.
                    "an https map (`run.RELAY_HTTPS`)", "on a Mac, a call bound for knight-net", "`run.RELAY_KNIGHT_NET_UNMEASURED`",
@@ -8756,7 +8756,8 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "[browser/apimap.py](../../browser/apimap.py)", "only on `knight-net` and only in the web lane",
                    "`run.RELAY_NOT_INSTALLED`", "`run.RELAY_INCOMPLETE`", "`run.api_map_pages`", "at most 16", "Wall 1", "Wall 2", "Wall 3",
                    "`alg` `none`", "No cookie is put in the browser's cookie jar", "a page load of an API path",
-                   "no image build and no live run",
+                   # The browser half has a live test behind its relay, so the doc says so.
+                   "its live test (`tests/live/test_relay_live.py`) runs it in the browser image behind its relay",
                    # Wall 3 as built, the list built before the gate, the name refusal, the hold's own words, and the mode
                    # the launch leaves to the relay.
                    "sealed as evidence and never parsed", "Walls 2 and 3 wait for the relay's image and its frames",
@@ -8768,7 +8769,8 @@ def test_web_md_says_what_the_browser_half_reads_never_sends_its_class_and_its_l
                    "Once a host has the relay's image, which only `knight tools install` builds, the list is built before the gate",
                    "a call handed no reader is refused as a static map is (`run.NO_MAP_READER`)"):
         assert phrase in section, phrase
-    for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`"):
+    for stale in ("which is not built", "checked after the run", "built before the refusal", "relay.py) `--read-only`",
+                  "no image build and no live run", "refuses every call of this profile"):
         assert stale not in section, stale
 
 
