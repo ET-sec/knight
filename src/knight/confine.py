@@ -355,9 +355,10 @@ PROBE_SECONDS = 0.5
 def relay_port_answers(skip_loopback: bool, port: int = RELAY_PORT) -> list[str]:
     """Why anything answers a connect to `port` on one of this machine's IPv4 addresses, one line each.
     lsof run by the operator lists only the operator's own sockets, so another user's listener there is in
-    none of its rows; a connect finds it. 127.0.0.1 is skipped when `skip_loopback`, since lsof then named who holds
-    the port there, and a connect to Knight's own relay would make it dial the call's target. Addresses that cannot be
-    read are one line."""
+    none of its rows; a connect finds it. 127.0.0.1, where Knight's own relay listens, is tested with a bind and never a
+    connect, so a relay that binds between lsof's read and the probe is never made to dial the
+    call's target; it is skipped when `skip_loopback`, since lsof then named who holds the port there. Addresses that
+    cannot be read are one line."""
     from knight import netrelay
 
     try:
@@ -366,7 +367,9 @@ def relay_port_answers(skip_loopback: bool, port: int = RELAY_PORT) -> list[str]
         return [f"this machine's addresses could not be read, so port {port} was not probed for listeners lsof cannot see: {exc}"]
     problems: list[str] = []
     for address in sorted(mine):
-        if skip_loopback and str(address) == "127.0.0.1":
+        if str(address) == "127.0.0.1":
+            if not skip_loopback and _held_on_loopback(port):
+                problems.append(f"something holds 127.0.0.1:{port}, the net relay's port, which lsof did not list (another user's socket?)")
             continue
         try:
             with socket.create_connection((str(address), port), timeout=PROBE_SECONDS):
@@ -375,6 +378,21 @@ def relay_port_answers(skip_loopback: bool, port: int = RELAY_PORT) -> list[str]
             continue
         problems.append(f"something answers on {address}:{port}, the net relay's port, which lsof did not list (another user's socket?)")
     return problems
+
+
+def _held_on_loopback(port: int) -> bool:
+    """Whether a bind to 127.0.0.1:`port` is refused as in use: a listener holds it. SO_REUSEADDR, so a connection of
+    an earlier call still in TIME_WAIT does not count; nothing connects, so no relay there dials."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+        probe.listen(1)
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return False
 
 
 def parent_pid(pid: int) -> int | None:

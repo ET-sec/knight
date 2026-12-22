@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 import ipaddress
+import time
 import pytest
 from pathlib import Path
 
@@ -384,6 +385,32 @@ def test_a_listener_lsof_did_not_list_is_found_by_a_connect_probe(real_relay_por
     finally:
         listener.close()
     assert confine.relay_port_answers(skip_loopback=False, port=port) == []
+
+
+def test_the_probe_tests_127_0_0_1_by_binding_and_never_makes_a_relay_dial(real_relay_port_answers, monkeypatch):
+    # A relay that bound 127.0.0.1 between the lsof read and the probe's
+    # connect was made to dial the call's target. 127.0.0.1 is now tested with a bind, never a connect.
+    from knight import netrelay
+
+    dialled = []
+
+    def fake_dial(address, port):
+        dialled.append((address, port))
+        raise OSError("no network in this test")
+
+    box = netrelay.Relay("203.0.113.7", 443, listen_port=0, dial=fake_dial)
+    box.open()
+    serving = threading.Thread(target=box.serve, daemon=True)
+    serving.start()
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset({ipaddress.IPv4Address("127.0.0.1")}))
+    try:
+        problems = confine.relay_port_answers(skip_loopback=False, port=box.port)
+        time.sleep(0.3)
+        assert len(problems) == 1 and f"127.0.0.1:{box.port}" in problems[0], problems
+        assert dialled == [] and box.counts()["connections"] == 0
+    finally:
+        box.close()
+        serving.join(5)
 
 
 def test_addresses_that_cannot_be_read_are_a_problem_of_the_probe(real_relay_port_answers, monkeypatch):

@@ -1728,6 +1728,15 @@ def test_a_relay_that_refuses_ends_the_route_before_any_turn(route, monkeypatch,
     assert route() == ["relay 203.0.113.7 443"]
 
 
+def test_a_halt_found_once_the_relay_is_ready_ends_it_before_any_turn(route):
+    # The engagement's halt is asked again after the relay's ready line; halted, the relay ends
+    # and no turn is made.
+    with pytest.raises(daemons.RouteError, match="halted") as caught:
+        daemons.open_route("203.0.113.7", 443, halted=lambda: True)
+    assert caught.value.failure_class == failure.POLICY and caught.value.left is False
+    assert route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
 def test_a_relay_that_never_says_ready_is_killed_and_refused(route, monkeypatch):
     monkeypatch.setenv("RELAY_MODE", "mute")
     monkeypatch.setattr(daemons, "RELAY_READY_SECONDS", 1)

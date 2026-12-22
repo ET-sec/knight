@@ -710,7 +710,7 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[8]
     # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
     # since knight-net's run profile allows that port on every address the Mac owns.
-    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL, RELAY_PORT_PROBE], hunks[1]
+    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL, *RELAY_PORT_PROBE], hunks[1]
     # (a) boot refuses beside knight-re where knight-re's boot refuses beside knight-net: one check, the other name.
     assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[2]
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
@@ -1544,8 +1544,14 @@ RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
 # lsof lists only the operator's own sockets, so boot also asks each of the Mac's IPv4 addresses
 # whether anything answers on the port.
-RELAY_PORT_PROBE = (f'  for a in $(/sbin/ifconfig | awk \'$1 == "inet" {{print $2}}\'); do if nc -z -G 1 "$a" {RELAY_PORT} 2>/dev/null; then '
-                    f'die "something answers on $a:{RELAY_PORT}, the net relay\'s port, which lsof did not list (another user\'s socket?)"; fi; done')
+# Absolute tool paths, and a probe that cannot run, or lists no address, refuses the boot.
+RELAY_PORT_PROBE = [
+    f'  [ -x /usr/bin/nc ] || die "/usr/bin/nc is missing, so port {RELAY_PORT} cannot be probed for listeners lsof cannot list"',
+    '  addrs=$(/sbin/ifconfig | /usr/bin/awk \'$1 == "inet" {print $2}\') || die "ifconfig failed, so this Mac\'s addresses cannot be probed"',
+    '  [ -n "$addrs" ] || die "ifconfig listed no IPv4 address, so this Mac\'s addresses cannot be probed"',
+    f'  for a in $addrs; do if /usr/bin/nc -z -G 1 "$a" {RELAY_PORT} 2>/dev/null; then '
+    f'die "something answers on $a:{RELAY_PORT}, the net relay\'s port, which lsof did not list (another user\'s socket?)"; fi; done',
+]
 
 
 # The turn, one fixed root script in the guest per off-lab call. The wrapper's

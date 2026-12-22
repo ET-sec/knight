@@ -1564,9 +1564,11 @@ def port_relays() -> tuple[list[int], str | None]:
     try:
         from knight import confine
 
-        return confine.relay_port_problems()[1], None
+        problems, relays = confine.relay_port_problems()
     except Exception as exc:  # noqa: BLE001 - asked inside a kill switch: a read that fails is said, never raised
-        return [], str(exc) or type(exc).__name__
+        return [], f"the relay port's holders could not be read: {str(exc) or type(exc).__name__}"
+    # What the read found that is not Knight's relay is said in the halt, never dropped.
+    return relays, (f"the relay port holds what is not Knight's relay: {'; '.join(problems)}" if problems else None)
 
 
 def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
@@ -1579,8 +1581,7 @@ def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
     pids, unread = port_relays()
     rows: list[dict[str, Any]] = []
     if unread is not None:
-        rows.append({"start_entry": None, "pid": None, "closed": False, "reason": f"the relay port's holders could not be read: {unread}",
-                     "proven_by": "the relay port's holders"})
+        rows.append({"start_entry": None, "pid": None, "closed": False, "reason": unread, "proven_by": "the relay port's holders"})
     for pid in pids:
         if pid in done:
             continue
@@ -1695,6 +1696,12 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # names it, and that daemon is swept too.
     entries, broken_again = _sweep_entries(engagement)
     rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
+    # A call preparing as the halt landed may have started its relay after the first read; the
+    # chain as it stands now and the port are read again, and only a relay not yet read is signalled.
+    seen = {row["pid"] for row in relays if row["pid"] is not None}
+    late = [row for row in close_relays(entries) if row["pid"] not in seen]
+    seen |= {row["pid"] for row in late}
+    relays += late + [row for row in close_port_relays(seen) if row["pid"] is not None or not any(r["pid"] is None for r in relays)]
     # Only now, with every kill pass finished or at its time limit on every daemon, the catch-up one too, the stopped leftovers: no kill waits on
     # a cleanup. The removal happens only once the halt file is written, so a halt whose file
     # could not be written only reports leftovers (it does not refuse new calls, so it must not hold a dead call's lease

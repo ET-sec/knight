@@ -645,6 +645,35 @@ def test_a_port_that_cannot_be_read_is_said_in_the_halt_and_signals_nothing(home
     assert row["pid"] is None and row["closed"] is False and "lsof failed" in row["reason"]
 
 
+def test_a_halt_reads_the_relay_port_again_after_its_second_sweep(home, idle_daemons, monkeypatch):
+    # A call preparing while the halt landed could start its relay after the halt's first read
+    # of the port. The halt reads the holders again once its second sweep is done and signals any new relay.
+    proc, started = _sleeper()
+    reads = []
+
+    def port_relays():
+        reads.append(1)
+        return ([proc.pid] if len(reads) > 1 else []), None
+
+    try:
+        monkeypatch.setattr(audit, "port_relays", port_relays)
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert len(reads) == 2 and [r["pid"] for r in doc["relays"]] == [proc.pid] and doc["relays"][0]["closed"] is True
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+def test_a_halt_records_the_relay_ports_problems(home, idle_daemons, monkeypatch):
+    # What the port's read found that is not Knight's relay is said in the halt, never dropped.
+    monkeypatch.setattr(audit.sys, "platform", "darwin")
+    from knight import confine
+
+    monkeypatch.setattr(confine, "relay_port_problems", lambda: (["nc (pid 77) holds port 60023 and is not Knight's net relay under its own profile"], []))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("nc (pid 77)" in r["reason"] for r in doc["relays"]) and any("nc (pid 77)" in line for line in doc["incomplete"])
+
+
 def test_port_relays_reads_nothing_off_macos(monkeypatch):
     monkeypatch.setattr(audit.sys, "platform", "linux")
     assert audit.port_relays() == ([], None)

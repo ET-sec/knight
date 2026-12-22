@@ -373,6 +373,8 @@ def dial(address: str, port: int) -> socket.socket:
 # end of the relay. Any other ends it, and its closed line says why (Relay.ended).
 ACCEPT_GOES_ON = frozenset({errno.ECONNABORTED, errno.EINTR, errno.EAGAIN, errno.EPROTO, errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 ACCEPT_WAIT_SECONDS = 0.05
+# What the closed line says when a signal, never the run loop's close line, ended the relay.
+SIGNALLED = "signalled"
 
 
 class Relay:
@@ -397,6 +399,8 @@ class Relay:
         self._counts = {"connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}
         # Why the relay ended before it was told to (its listener failed), or None.
         self.ended: str | None = None
+        # Set by the signal handler alone (on_signal): a plain attribute, so the handler takes no lock.
+        self._signalled = False
 
     @property
     def port(self) -> int:
@@ -450,13 +454,13 @@ class Relay:
         listener = self._listener
         if listener is None:
             raise RelayError("the relay is not listening")
-        while not self._stop.is_set():
+        while not (self._stop.is_set() or self._signalled):
             try:
                 client, _ = listener.accept()
             except TimeoutError:
                 continue
             except OSError as exc:
-                if self._stop.is_set():
+                if self._stop.is_set() or self._signalled:
                     break
                 if exc.errno in ACCEPT_GOES_ON:
                     self._stop.wait(ACCEPT_WAIT_SECONDS)
@@ -566,22 +570,25 @@ def _watch(box: Relay) -> None:
 
 
 def on_signal(box: Relay) -> Callable[[int, FrameType | None], None]:
-    """The relay's SIGTERM and SIGINT handler: it marks the relay stopped and does nothing else.
+    """The relay's SIGTERM and SIGINT handler: it marks the relay signalled and does nothing else.
 
-    A handler that closed the relay took the lock serve() holds, so a signal landing inside that block hung the relay
-    with its listener open. serve() sees the mark within POLL_SECONDS and returns, and main() closes the relay outside
-    the signal.
+    A handler that closed the relay took the lock serve() holds, and one that set the stop Event took the Event's own
+    lock, which serve() holds while it waits; a signal landing inside either hung the relay with its listener open. The
+    mark is a plain attribute: serve() sees it within POLL_SECONDS and returns, main() closes the relay outside the
+    signal, and the closed line says `ended: signalled`.
     """
 
     def stop(signum: int, frame: FrameType | None) -> None:
-        box._stop.set()
+        box._signalled = True
 
     return stop
 
 
 def closed_line(box: Relay) -> dict[str, object]:
-    """The relay's last line: its counts, and why it ended before it was told to when it did."""
-    return {"event": "closed", **box.counts(), **({"ended": box.ended} if box.ended else {})}
+    """The relay's last line: its counts, and why it ended before it was told to when it did:
+    its listener failed, or a signal ended it (SIGNALLED)."""
+    ended = box.ended or (SIGNALLED if box._signalled else None)
+    return {"event": "closed", **box.counts(), **({"ended": ended} if ended else {})}
 
 
 def main(argv: list[str] | None = None) -> int:

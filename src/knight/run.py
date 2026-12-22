@@ -2324,10 +2324,18 @@ def pin_net_lab_subnets(box: container.Backend) -> None:
         return
     path = net_lab_pin_path(generation)
     paths.private_dir(path.parent)
-    body = json.dumps(sorted(str(net) for net in box.lab_subnets())).encode("utf-8")
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    paths.write_private(tmp, body)
-    os.replace(tmp, path)
+    now = sorted(str(net) for net in box.lab_subnets())
+    try:
+        # Written once per generation, created new; never rewritten to follow the guest.
+        paths.write_private(path, json.dumps(now).encode("utf-8"))
+        return
+    except FileExistsError:
+        pass
+    with path.open("rb") as fh:
+        pinned = json.loads(fh.read(NET_STAMP_MAX))
+    if pinned != now:
+        raise NetStampError(f"knight-net's daemon reports the lab subnets {now}, not {pinned} as first pinned for this knight-net; "
+                            f"a lab network changed in the guest is never pinned again: {NET_RECREATE}")
 
 
 def pinned_lab_subnets(box: container.Backend) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -2336,7 +2344,10 @@ def pinned_lab_subnets(box: container.Backend) -> list[ipaddress.IPv4Network | i
     the call is refused before its claim. Any other daemon's subnets are read as before."""
     found = box.lab_subnets()
     daemon = getattr(box, "daemon", None)
-    generation = net_generation() if daemon is not None and daemon.on_knight_net else None
+    try:
+        generation = net_generation() if daemon is not None and daemon.on_knight_net else None
+    except NetStampError as exc:
+        raise daemons.DaemonError(str(exc)) from None
     if generation is None:
         return found
     path = net_lab_pin_path(generation)
@@ -2350,7 +2361,7 @@ def pinned_lab_subnets(box: container.Backend) -> list[ipaddress.IPv4Network | i
     now = sorted(str(net) for net in found)
     if pinned != now:
         raise daemons.DaemonError(f"knight-net's daemon reports the lab subnets {now}, not {pinned} as knight lab up --net pinned them; "
-                                  "a lab network changed in the guest is not trusted: knight lab down --net, then knight lab up --net")
+                                  f"a lab network changed in the guest is not trusted: {NET_RECREATE}")
     return found
 
 
@@ -2473,8 +2484,11 @@ def net_off_lab_refusal(call: dict[str, Any], values: dict[str, Any], catalog_ra
     """
     if not on_macos():
         return NET_OFF_LAB_STAND_IN
-    if net_generation() is None:
-        return NET_OFF_LAB_NO_GENERATION
+    try:
+        if net_generation() is None:
+            return NET_OFF_LAB_NO_GENERATION
+    except NetStampError as exc:
+        return str(exc)
     if family == 6 or (gate.is_ip_literal(target) and ipaddress.ip_address(target).version == 6):
         return NET_OFF_LAB_IPV6
     if is_oast_call(call, values, catalog_raw):
@@ -2516,19 +2530,35 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         raise daemons.RouteError(f"the audit chain cannot say whether the net relay is free: {exc}", failure.of_error(exc, failure.POLICY)) from None
     if held_by:
         raise daemons.RouteError(commit.relay_busy(held_by), failure.INFRA_TRANSIENT)
+    # A halt that landed while this call prepared stops it before any relay or turn, and the
+    # route asks again once its relay is ready.
+    if audit.halted(engagement):
+        raise daemons.RouteError(f"engagement {engagement} is halted, so no route off the lab opens for this call", failure.POLICY)
     try:
-        route = daemons.open_route(address, port if type(port) is int else 0)
+        route = daemons.open_route(address, port if type(port) is int else 0, halted=lambda: audit.halted(engagement))
     except daemons.RouteError as exc:
         if exc.left:
             extra["unstopped"] = True
         raise
     extra["net_relay"] = route.record()
+    spent: dict[str, Any] = {}
     try:
+        if spend:
+            # Marked right after the route opens and before any tool runs, so a run loop killed
+            # mid-call (SIGKILL, power loss) leaves knight-net spent all the same; a mark that fails runs nothing.
+            unmarked = mark_off_lab_spent(daemon_id, engagement)
+            spent = {"spent": unmarked is None, **({"unmarked": unmarked} if unmarked else {})}
+            if unmarked:
+                raise daemons.RouteError(f"knight-net could not be marked spent before this exploit class call off the lab ({unmarked}), so it does not run",
+                                         failure.INFRA_FATAL)
+        # The relay ends at the hard deadline, whatever the run loop is doing then.
+        route.arm(deadline)
         outcome = run_tool()
     finally:
+        route.disarm()
         counts, unconfirmed = daemons.close_route(route, deadline=deadline)
         extra["net_relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {}),
-                              **({"ended": route.ended} if route.ended else {})}
+                              **({"ended": route.ended} if route.ended else {}), **({"expired": True} if route.expired else {}), **spent}
         dropped = [f"{n} {what}" for n, what in ((counts.get("refused", 0), "connections over the relay's cap were refused"),
                                                  (counts.get("failed", 0), f"dial to {address}:{port} failed")) if n]
         if dropped:
@@ -2536,18 +2566,26 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
             extra["net_relay"]["dropped"] = "; ".join(dropped) + "; the tool saw each as a closed connection"
         if unconfirmed:
             extra["unstopped"] = True
-        if spend:
-            why = SPENT_OFF_LAB.format(engagement=engagement)
-            generation = net_generation()
-            unmarked = [u for u in (mark_net_spent(daemon_id, engagement, why),
-                                    mark_generation_spent(generation, why) if generation else "knight-net has no generation to mark spent") if u]
-            extra["net_relay"]["spent"] = not unmarked
-            if unmarked:
-                extra["net_relay"]["unmarked"] = "; ".join(unmarked)
-                extra["unstopped"] = True
-    if route.ended:
+    # A relay a halt signalled fails the call unless the halt is this call's own engagement's,
+    # which the run loop's own stop answers.
+    from knight import netrelay
+
+    if route.ended and not (route.ended == netrelay.SIGNALLED and audit.halted(engagement)):
         raise container.RunError(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood")
     return outcome
+
+
+def mark_off_lab_spent(daemon_id: str, engagement: str) -> str | None:
+    """Mark knight-net spent by an exploit class call off the lab, its daemon's stamp and its Mac-side generation both;
+    None, or why either mark could not be written."""
+    why = SPENT_OFF_LAB.format(engagement=engagement)
+    try:
+        generation = net_generation()
+    except NetStampError as exc:
+        return str(exc)
+    unmarked = [u for u in (mark_net_spent(daemon_id, engagement, why),
+                            mark_generation_spent(generation, why) if generation else "knight-net has no generation to mark spent") if u]
+    return "; ".join(unmarked) or None
 
 
 def on_macos() -> bool:
@@ -2615,11 +2653,17 @@ def net_generation() -> str | None:
     None off macOS, where the wrapper never runs and knight-net is a stand-in."""
     if not on_macos():
         return None
+    path = net_generation_path()
     try:
-        text = net_generation_path().read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
+        text = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
         return None
-    return text if GENERATION.fullmatch(text) else None
+    except (OSError, UnicodeDecodeError) as exc:
+        # Only a missing file is none; one there that cannot be read refuses.
+        raise NetStampError(f"knight-net's generation {path} cannot be read ({exc}), so no call runs on it") from None
+    if not GENERATION.fullmatch(text):
+        raise NetStampError(f"knight-net's generation {path} is not 32 lowercase hexadecimal digits, so no call runs on it; {NET_RECREATE}")
+    return text
 
 
 def net_generation_spent_path(generation: str) -> Path:
@@ -2642,7 +2686,10 @@ def mark_generation_spent(generation: str, why: str) -> str | None:
 
 def net_generation_refusal() -> str | None:
     """Why no call may run on this knight-net by its generation's spent mark, or None."""
-    generation = net_generation()
+    try:
+        generation = net_generation()
+    except NetStampError as exc:
+        return str(exc)
     if generation is None:
         return None
     path = net_generation_spent_path(generation)

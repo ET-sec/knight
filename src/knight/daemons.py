@@ -77,7 +77,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -1054,6 +1054,30 @@ class NetRoute:
     turned: bool = False
     # Why the relay ended before it was told to close, set by close_route, or None.
     ended: str | None = None
+    # Whether the timer `arm` set killed the relay at the call's hard deadline.
+    expired: bool = False
+    timer: threading.Timer | None = field(default=None, repr=False, compare=False)
+
+    def arm(self, deadline: datetime | None) -> None:
+        """Kill the relay at `deadline`, whatever the run loop is doing then; disarm stops it."""
+        if deadline is None:
+            return
+        self.timer = threading.Timer(max(0.0, (deadline - datetime.now(UTC)).total_seconds()), self._expire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _expire(self) -> None:
+        if self.proc.poll() is None:
+            self.expired = True
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+    def disarm(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
     def record(self) -> dict[str, Any]:
         """What the call's start names (commit.entry_data's `net_relay`): a halt signals this pid only while it still
@@ -1151,8 +1175,11 @@ def relay_port_refusal(pid: int) -> str | None:
     return None
 
 
-def open_route(address: str, port: int) -> NetRoute:
+def open_route(address: str, port: int, halted: Callable[[], bool] | None = None) -> NetRoute:
     """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
+
+    `halted`, the call's engagement's halt question, is asked once the relay is ready and before the turn:
+    halted, the relay ends and no turn is made (policy).
 
     A RouteError otherwise, with nothing left of the route but what it names: a relay that refused (its own approval,
     exit 2, policy) or whose port is held (exit 3, infra_transient, so the call waits as a busy address does), one that
@@ -1181,6 +1208,10 @@ def open_route(address: str, port: int) -> NetRoute:
     if shared is not None:
         _end_relay(proc, RELAY_CLOSE_SECONDS)
         raise RouteError(shared, failures.INFRA_FATAL)
+    if halted is not None and halted():
+        _end_relay(proc, RELAY_CLOSE_SECONDS)
+        raise RouteError(f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made",
+                         failures.POLICY)
     route = NetRoute(proc, knightd.process_started(proc.pid))
     turned = _wrapped(turn_command(address, port))
     if turned is not None:
@@ -1234,7 +1265,7 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
         counts = {k: event[k] for k in ("connections", "refused", "failed", "to_target", "from_target") if type(event.get(k)) is int}
         if isinstance(event.get("ended"), str) and event["ended"]:
             route.ended = event["ended"][:MAX_RELAY_LINE]
-    elif early is not None:
+    elif early is not None and not route.expired:
         route.ended = f"the net relay (pid {route.proc.pid}) exited with {early} before it was told to close, and said nothing"
     if not _end_relay(route.proc, _close_seconds(deadline)):
         problems.append(f"the net relay (pid {route.proc.pid}) did not exit")

@@ -764,9 +764,54 @@ def test_a_signal_landing_while_serve_holds_its_lock_ends_the_relay_and_never_ha
     # The handler marks the relay stopped and does nothing else: it takes no lock and closes nothing.
     box = netrelay.Relay("192.0.2.1", 9)
     netrelay.on_signal(box)(signal.SIGTERM, None)
-    assert box._stop.is_set() and box._listener is None
+    # A plain attribute, never the Event, whose own lock serve() may hold.
+    assert box._signalled is True and not box._stop.is_set() and box._listener is None
     source = (ROOT / "src" / "knight" / "netrelay.py").read_text(encoding="utf-8")
     assert "signal.signal(signal.SIGTERM, on_signal(box))" in source and "signal.signal(signal.SIGINT, on_signal(box))" in source
+
+
+SIGNAL_IN_THE_EVENTS_LOCK = r"""
+import errno, faulthandler, os, signal
+from knight import netrelay
+
+
+class Listener:
+    def accept(self):
+        raise ConnectionAbortedError(errno.ECONNABORTED, "Software caused connection abort")
+    def close(self): pass
+    def getsockname(self): return ("127.0.0.1", 1)
+
+
+box = netrelay.Relay("192.0.2.1", 9)
+box._listener = Listener()
+signal.signal(signal.SIGTERM, netrelay.on_signal(box))
+cond = box._stop._cond
+real_wait = cond.wait
+fired = []
+
+
+def wait(timeout=None):
+    if not fired:
+        fired.append(1)
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real_wait(timeout)
+
+
+cond.wait = wait
+faulthandler.dump_traceback_later(6, exit=True)
+box.serve()
+box.close()
+print(netrelay.closed_line(box).get("ended"), flush=True)
+"""
+
+
+def test_a_signal_landing_while_serve_waits_on_its_stop_event_ends_the_relay(home: Path) -> None:
+    # Event.set in the handler takes the Event's lock, which serve() holds
+    # while it waits out an aborted connection, so a signal landing there hung the relay. The handler now sets a plain
+    # attribute serve() polls, and the relay's closed line says it was signalled.
+    proc = subprocess.run([sys.executable, "-B", "-c", SIGNAL_IN_THE_EVENTS_LOCK], capture_output=True, text=True, timeout=60,
+                          env=childenv.child_env(home), cwd=ROOT, check=False)
+    assert proc.returncode == 0 and proc.stdout.strip() == "signalled", (proc.returncode, proc.stdout, proc.stderr[-2000:])
 
 
 class _Accepts:
