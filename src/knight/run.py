@@ -2306,9 +2306,52 @@ def network_for(target: str, box: container.Backend) -> str:
     name = gate_canonical(target)
     if name.endswith(".lab.test"):
         return lab.NETWORK
-    if gate.is_ip_literal(name) and any(ipaddress.ip_address(name) in net for net in box.lab_subnets()):
+    if gate.is_ip_literal(name) and any(ipaddress.ip_address(name) in net for net in pinned_lab_subnets(box)):
         return lab.NETWORK
     return guard.EGRESS_NETWORK
+
+
+def net_lab_pin_path(generation: str) -> Path:
+    return paths.home() / NET_STAMPS / f"lab-subnets-{generation}.json"
+
+
+def pin_net_lab_subnets(box: container.Backend) -> None:
+    """Pin the lab subnets knight-net's daemon reports, as `knight lab up --net` leaves them, beside its generation,
+    so a call reads the lab as it was made, not as guest root later says it is. Written again
+    by each knight lab up --net; nothing on a knight-net with no generation. Raises OSError when it cannot be written."""
+    generation = net_generation()
+    if generation is None:
+        return
+    path = net_lab_pin_path(generation)
+    paths.private_dir(path.parent)
+    body = json.dumps(sorted(str(net) for net in box.lab_subnets())).encode("utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    paths.write_private(tmp, body)
+    os.replace(tmp, path)
+
+
+def pinned_lab_subnets(box: container.Backend) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The lab subnets `box` reports, held to the pin `knight lab up --net` wrote when `box` is knight-net's daemon with
+    a generation: no pin, or a pin the daemon no longer matches, raises daemons.DaemonError, so
+    the call is refused before its claim. Any other daemon's subnets are read as before."""
+    found = box.lab_subnets()
+    daemon = getattr(box, "daemon", None)
+    generation = net_generation() if daemon is not None and daemon.on_knight_net else None
+    if generation is None:
+        return found
+    path = net_lab_pin_path(generation)
+    try:
+        with path.open("rb") as fh:
+            pinned = json.loads(fh.read(NET_STAMP_MAX))
+    except FileNotFoundError:
+        raise daemons.DaemonError("knight-net's lab subnets were never pinned; run knight lab up --net, then the call again") from None
+    except (OSError, ValueError) as exc:
+        raise daemons.DaemonError(f"knight-net's lab subnet pin {path} cannot be read ({exc}), so no call runs on it") from None
+    now = sorted(str(net) for net in found)
+    if pinned != now:
+        raise daemons.DaemonError(f"knight-net's daemon reports the lab subnets {now}, not {pinned} as knight lab up --net pinned them; "
+                                  "a lab network changed in the guest is not trusted: knight lab down --net, then knight lab up --net")
+    return found
 
 
 def gate_canonical(t: str) -> str:
@@ -2486,6 +2529,11 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         counts, unconfirmed = daemons.close_route(route, deadline=deadline)
         extra["net_relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {}),
                               **({"ended": route.ended} if route.ended else {})}
+        dropped = [f"{n} {what}" for n, what in ((counts.get("refused", 0), "connections over the relay's cap were refused"),
+                                                 (counts.get("failed", 0), f"dial to {address}:{port} failed")) if n]
+        if dropped:
+            # These reached no target, so the tool's view of them is the relay's doing, not the target's.
+            extra["net_relay"]["dropped"] = "; ".join(dropped) + "; the tool saw each as a closed connection"
         if unconfirmed:
             extra["unstopped"] = True
         if spend:
@@ -3022,7 +3070,7 @@ def ipv6_path_refusal(network: str, ident: dict[str, Any], box: container.Backen
         return f"{NO_IPV6_PATH}: the call's daemon is knight-re, which carries no egress"
     try:
         if network == lab.NETWORK:
-            if not any(n.version == 6 for n in box.lab_subnets()):
+            if not any(n.version == 6 for n in pinned_lab_subnets(box)):
                 return f"{NO_IPV6_PATH}: {lab.NETWORK} on the Docker daemon {ident['name']} carries IPv4 only"
             return None
         if not any(n.version == 6 for n in box.egress_subnets()):
@@ -3212,7 +3260,7 @@ def resolve(
         raise RunError(f"{verdict.reason}; no address is taken from the name lookup" + (f" ({'; '.join(detail)})" if detail else ""))
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if family == 6 and found:
-        found = lab_ipv6(found, box.lab_subnets())
+        found = lab_ipv6(found, pinned_lab_subnets(box))
     if proc.returncode != 0 or not found:
         raise NotResolvedError(f"cannot resolve {target!r} on the {network} network")
     return found[0]
@@ -6242,9 +6290,9 @@ def _execute(
         return halt(f"{said}: {outcome.stopped}" if outcome.unstopped else said, failure.POLICY, None)
     if outcome.stopped and held_said:
         # The caller's hold said stop before the commit, which wrote nothing: the call is handed back, once its guard is
-        # confirmed gone. A guard whose removal was not confirmed may still stand under the name the call's next attempt
+        # confirmed gone. A guard or route not confirmed removed may still stand under the name the call's next attempt
         # would use, so that call is refused and recorded, as the name lookup's path records it.
-        return refuse([outcome.stopped], failure.INFRA_TRANSIENT) if outcome.unstopped else held_back()
+        return refuse([outcome.stopped], failure.INFRA_TRANSIENT) if extra.get("unstopped") else held_back()
     if outcome.stopped:
         # A refusal the commit returned is the commit's, with its own class; any other is a stop.
         return refuse([outcome.stopped], commit_refused[0] if commit_refused else stop_class())

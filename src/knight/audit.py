@@ -153,6 +153,7 @@ import signal
 import stat
 import sys
 import threading
+import subprocess
 import time
 from collections.abc import Callable, Collection
 from datetime import UTC, datetime
@@ -1549,7 +1550,8 @@ def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         except OSError as exc:
             row["reason"] = f"the relay could not be signalled ({exc.strerror or exc})"
             continue
-        row["closed"] = True
+        # Signalled is not closed: confirm_relays reads the exit.
+        row.update(signalled=True, _started=started)
     return rows
 
 
@@ -1585,7 +1587,8 @@ def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
         row: dict[str, Any] = {"start_entry": None, "pid": pid, "closed": False, "reason": None, "proven_by": "the relay port's holders"}
         rows.append(row)
         try:
-            if knightd.process_started(pid) is None:
+            started = knightd.process_started(pid)
+            if started is None:
                 row.update(closed=True, reason="the relay had already exited")
                 continue
             os.kill(pid, signal.SIGTERM)
@@ -1595,8 +1598,67 @@ def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001 - inside a kill switch: said, never raised
             row["reason"] = f"the relay could not be signalled ({type(exc).__name__}: {exc})"
             continue
-        row["closed"] = True
+        row.update(signalled=True, _started=started)
     return rows
+
+
+# How long a halt waits, after its sweeps, for each relay it signalled to exit.
+RELAY_EXIT_SECONDS = 5
+
+
+def _relay_gone(pid: int, started: float) -> bool:
+    """Whether the relay `pid`, started at `started`, has exited: no such process, another process given its pid, or a
+    zombie its parent has not reaped yet, which holds no socket. Never raises; a read that fails says not gone."""
+    from knight import knightd
+
+    try:
+        now = knightd.process_started(pid)
+    except Exception:  # noqa: BLE001 - asked inside a kill switch
+        return False
+    if now is None or now != started:
+        return True
+    try:
+        if sys.platform == "darwin":
+            done = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False)
+            state = done.stdout.strip()
+        else:
+            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
+                state = fh.read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return False
+    return state.startswith("Z")
+
+
+def confirm_relays(rows: list[dict[str, Any]], seconds: float | None = None) -> list[dict[str, Any]]:
+    """Each row a halt signalled, closed only once its relay is confirmed gone within `seconds` (RELAY_EXIT_SECONDS):
+    a relay that lives on is not closed and says so, and joins the halt's `incomplete` (relay_gaps). The rows keep the
+    shape close_relays gives them, without its private marks."""
+    until = time.monotonic() + (RELAY_EXIT_SECONDS if seconds is None else seconds)
+    for row in rows:
+        started = row.pop("_started", None)
+        if not row.pop("signalled", False):
+            continue
+        while not (gone := _relay_gone(row["pid"], started)) and time.monotonic() < until:
+            time.sleep(0.1)
+        if gone:
+            row["closed"] = True
+        else:
+            row["reason"] = f"the relay was signalled and had not exited {RELAY_EXIT_SECONDS if seconds is None else seconds} s later"
+    return rows
+
+
+def relay_gaps(rows: list[dict[str, Any]]) -> list[str]:
+    """One line of the halt's `incomplete` for each relay row not closed."""
+    lines = []
+    for row in rows:
+        if row["closed"]:
+            continue
+        if row["pid"] is None:
+            lines.append(f"a net relay may still run: {row['reason']}")
+            continue
+        named = f"named by audit chain entry {row['start_entry']}" if row["start_entry"] is not None else "named by the port's holders"
+        lines.append(f"the net relay (pid {row['pid']}) {named} may still run: {row['reason']}")
+    return lines
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
@@ -1643,6 +1705,11 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     swept_ids = [cid for row in rows for cid in row.get("swept", [])]
     also_ids = [cid for row in rows for cid in row.get("also_removed", [])]
     gaps = _gaps(entries, rows, broken or broken_again)
+    relay_lines = relay_gaps(confirm_relays(relays))
+    if relay_lines:
+        # A relay not confirmed gone may still carry the guest to its target: the halt is not complete.
+        base = gaps or {"reason": "", "why": [], "daemons": [], "none_reached": False, "chain_verified": (broken or broken_again) is None}
+        gaps = {**base, "why": [*base["why"], *relay_lines], "reason": "; ".join(filter(None, [base["reason"], "halt could not confirm every net relay ended: " + "; ".join(relay_lines)]))}
     if unwritten is not None:
         # Said first and recorded with the rest: the chain must not read as a halt that refuses new calls.
         if gaps is None:

@@ -90,6 +90,7 @@ boot() {
   # knight-net's run profile allows the net relay's port, 60023, on every address the Mac owns too. Only Knight's
   # relay may hold it, on 127.0.0.1 alone and only while a call runs, so nothing may when the VM boots.
   if [ -n "$(lsof -nP -t -iTCP:60023 -iUDP:60023 2>/dev/null)" ]; then die "something already uses port 60023, the net relay's port, which only Knight's relay holds while a call runs (lsof -nP -iTCP:60023 -iUDP:60023)"; fi
+  for a in $(/sbin/ifconfig | awk '$1 == "inet" {print $2}'); do if nc -z -G 1 "$a" 60023 2>/dev/null; then die "something answers on $a:60023, the net relay's port, which lsof did not list (another user's socket?)"; fi; done
   if desktop_running; then die "Docker Desktop is running; quit it first (both VMs do not fit in memory)"; fi
   # knight-re does not fit beside knight-net either (decision 0020, as amended): any Lima host agent whose pidfile is
   # knight-re's, under any Lima home, matched by fields as agents matches this instance's.

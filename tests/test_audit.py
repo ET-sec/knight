@@ -512,10 +512,56 @@ def test_close_relays_signals_a_relay_whose_pid_and_start_time_still_match(home)
     try:
         start = _relay_start(proc.pid, started)
         rows = audit.close_relays(audit.read("lab-001"))
-        assert rows == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}]
+        # Signalled is not closed; the exit is confirmed (confirm_relays).
+        assert rows == [{"start_entry": start["seq"], "pid": proc.pid, "closed": False, "reason": None, "signalled": True, "_started": started}]
+        assert audit.confirm_relays(rows) == [{"start_entry": start["seq"], "pid": proc.pid, "closed": True, "reason": None}]
         assert proc.wait(timeout=10) == -signal.SIGTERM
     finally:
         proc.kill()
+
+
+def test_a_signalled_relay_that_does_not_exit_is_not_closed_and_makes_the_halt_incomplete(home, idle_daemons, monkeypatch):
+    # A halt recorded closed true once SIGTERM was sent, and _gaps never read the
+    # relay rows, so a relay that lived on left a clean halt. Its exit is now confirmed, and each row not closed joins
+    # `incomplete` and the halt_incomplete entry.
+    proc = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"],
+                            stdout=subprocess.PIPE, env=childenv.child_env(os.environ["KNIGHT_HOME"]))
+    try:
+        proc.stdout.readline()
+        from knight import knightd
+
+        _relay_start(proc.pid, knightd.process_started(proc.pid))
+        monkeypatch.setattr(audit, "RELAY_EXIT_SECONDS", 1)
+        doc = audit.halt("lab-001", "drill", "tester")
+        (row,) = doc["relays"]
+        assert row["closed"] is False and "had not exited" in row["reason"]
+        assert any(f"net relay (pid {proc.pid})" in line for line in doc["incomplete"]), doc["incomplete"]
+        assert audit.read("lab-001")[-1]["kind"] == "halt_incomplete"
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_every_relay_row_not_closed_joins_the_halts_incomplete(home, idle_daemons, monkeypatch):
+    monkeypatch.setattr(audit, "port_relays", lambda: ([], "could not list the holders of port 60023 (lsof failed or timed out)"))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("lsof failed" in line for line in doc["incomplete"]), doc["incomplete"]
+
+
+def test_a_zombie_relay_has_exited(monkeypatch):
+    from knight import knightd
+
+    proc, started = _sleeper()
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    assert knightd.process_started(proc.pid) == started  # not reaped yet: the kernel keeps its entry
+    assert audit._relay_gone(proc.pid, started) is True
+    proc.wait(timeout=10)
+    alive, alive_started = _sleeper()
+    try:
+        assert audit._relay_gone(alive.pid, alive_started) is False
+    finally:
+        alive.kill()
 
 
 def test_close_relays_never_signals_a_pid_that_started_at_another_time(home):

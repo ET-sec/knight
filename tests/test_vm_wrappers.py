@@ -710,7 +710,7 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[8]
     # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
     # since knight-net's run profile allows that port on every address the Mac owns.
-    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL], hunks[1]
+    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL, RELAY_PORT_PROBE], hunks[1]
     # (a) boot refuses beside knight-re where knight-re's boot refuses beside knight-net: one check, the other name.
     assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[2]
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
@@ -1542,6 +1542,10 @@ NET_RUN_RULES = [
 RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT} 2>/dev/null)" ]; then die "something already '
                       f'uses port {RELAY_PORT}, the net relay\'s port, which only Knight\'s relay holds while a call runs '
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
+# lsof lists only the operator's own sockets, so boot also asks each of the Mac's IPv4 addresses
+# whether anything answers on the port.
+RELAY_PORT_PROBE = (f'  for a in $(/sbin/ifconfig | awk \'$1 == "inet" {{print $2}}\'); do if nc -z -G 1 "$a" {RELAY_PORT} 2>/dev/null; then '
+                    f'die "something answers on $a:{RELAY_PORT}, the net relay\'s port, which lsof did not list (another user\'s socket?)"; fi; done')
 
 
 # The turn, one fixed root script in the guest per off-lab call. The wrapper's

@@ -253,8 +253,10 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
     assert point.count(start) == 1, "point 6 does not record knight-net's route off the lab once"
     route = point.split(start, 1)[1]
     assert "not yet built" not in route and "has no route off the lab" not in route
-    for phrase in ("Built in M3b pull request 13: the relay and its profile, knight-net's run profile, the turn, and the run loop's use of them",
-                   "doctor's relay row and the live test on the Mac are that pull request's later commits",
+    # Doctor's relay row and the live test are in the same pull request, not later commits.
+    assert "later commits" not in route
+    for phrase in ("Built in M3b pull request 13: the relay and its profile, knight-net's run profile, the turn, the run loop's use of them, "
+                   "doctor's relay row and the live test on the Mac",
                    "macOS 27.0.1", "refuses a literal address in a network rule", "only `*` or `localhost` may stand as the host",
                    "the sandbox can never name a target", "outside the VM and its sandbox", "the net relay",
                    "as the operator's user", "listens on `127.0.0.1` at one fixed port, 60023",
@@ -286,6 +288,11 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "run one at a time", "listening on `127.0.0.1:60023`", "dialling only the call's approved address and port",
                    "names the relay's pid and start time", "the relay closes first, under the call's hard deadline, and then the turn is removed, before the call is recorded",
                    "A relay that ended before the call did fails the call, `infra_transient`", "the record's `net_relay`",
+                   "connections the relay refused over its cap and dials that failed are counted apart and said in `dropped`",
+                   "waits for each relay it signalled to exit, and one that has not is in the halt's `incomplete`",
+                   "A hold that lands once the route is open hands the call back only when its route was confirmed closed",
+                   "pins the lab subnets knight-net's daemon reports", "a call on knight-net whose daemon reports others is refused",
+                   "A turn past its time is killed with every process it started and counted as possibly left",
                    "marks the call `unstopped`", "refuses the call before its claim", "never signals a pid",
                    "An exploit class call off the lab marks the daemon spent",
                    "also signals every relay the port's holders prove", "the Mac-side generation `vm/knight-net.sh create` writes",
@@ -452,6 +459,13 @@ def test_runtime_md_says_the_load_needs_free_space_for_the_largest_tar_as_the_lo
     assert '  work=$(mktemp -d "${TMPDIR:-/tmp}/knight-net-load.XXXXXXXX")\n' in script, "the load's template moved"
 
 
+def test_runtime_md_no_longer_says_the_turn_is_unused():
+    # The run loop runs `turn`.
+    runtime = re.sub(r"\s+", " ", (ROOT / "docs" / "runtime.md").read_text())
+    assert "Nothing in Knight runs `turn` yet" not in runtime
+    assert "The run loop runs `turn` and `unturn` for each off-lab call (daemons.open_route and close_route)." in runtime
+
+
 def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
     """docs/runtime.md describes knight-net beside knight-re: doctor's net role and its
     two rows, every command vm/knight-net.sh takes and every probe it runs, the image export and load, the knight-net
@@ -484,7 +498,9 @@ def test_runtime_md_names_the_net_doctor_role_and_every_wrapper_command():
                    "not Knight's net relay listening on 127.0.0.1 under its own profile", "`no-turn`",
                    "while no call's relay is open", "a turn left in the guest",
                    "denied `net-run.marker`", "a knight-net booted under knight-re's plain run profile fails it",
-                   "held on 127.0.0.1 alone and by Knight's net relay alone"):
+                   "held on 127.0.0.1 alone and by Knight's net relay alone",
+                   "a connect to port 60023 on each of the Mac's addresses finds a listener lsof cannot see",
+                   "an orphan relay, whose run loop is gone, warns", "decided on knight-net's status alone"):
         assert phrase in flat, f"the knight-net section does not say {phrase!r}"
     assert "`knight doctor --role net`" in section
     for name in rows:

@@ -1796,6 +1796,29 @@ def test_a_relay_told_to_close_or_closed_by_a_halt_has_not_ended_early(route):
     assert halted.ended is None and counts["connections"] == 2
 
 
+# A turn past TURN_SECONDS killed only its wrapper, so the wrapper's child went on and could
+# still land the turn after the unturn passed. The wrapper now runs in its own session and its whole group is killed,
+# and a turn that timed out is treated as possibly left.
+def test_a_wrapper_past_its_time_is_killed_with_every_process_it_started(tmp_path, monkeypatch):
+    marker = tmp_path / "landed"
+    wrapper = tmp_path / "slow.sh"
+    wrapper.write_text(f'#!/bin/sh\n(sleep 3; touch {marker}) &\nwait\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setattr(daemons, "TURN_SECONDS", 1)
+    said = daemons._wrapped([str(wrapper), "turn"])
+    assert said is not None and daemons.TIMED_OUT in said
+    time.sleep(4)
+    assert not marker.exists(), "the wrapper's child went on after its time"
+
+
+def test_a_turn_that_timed_out_is_said_left_even_when_the_unturn_passes(route, monkeypatch):
+    real = daemons._wrapped
+    monkeypatch.setattr(daemons, "_wrapped", lambda argv: f"turn {daemons.TIMED_OUT} 120 s" if argv[1] == "turn" else real(argv))
+    with pytest.raises(daemons.RouteError) as caught:
+        daemons.open_route("203.0.113.7", 443)
+    assert caught.value.left is True and "may still land" in str(caught.value)
+
+
 def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):
     from knight import gate, netrelay
 

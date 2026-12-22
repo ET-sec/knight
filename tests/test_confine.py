@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 
+import ipaddress
 import pytest
 from pathlib import Path
 
@@ -365,6 +366,46 @@ def test_the_relay_listener_check_fails_when_lsof_cannot_look(monkeypatch):
         confine.relay_listener_problems()
     _relay_lsof(monkeypatch, "", status=1)
     assert confine.relay_listener_problems() == []
+
+
+# lsof run by the operator lists only the operator's own sockets, so a listener another user
+# holds on the relay's port is not in its rows. A connect probe to the port on each of this machine's addresses finds
+# it; 127.0.0.1 is skipped only when lsof already named who holds the port there.
+def test_a_listener_lsof_did_not_list_is_found_by_a_connect_probe(real_relay_port_answers, monkeypatch):
+    from knight import netrelay
+
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset({ipaddress.IPv4Address("127.0.0.1")}))
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    try:
+        problems = confine.relay_port_answers(skip_loopback=False, port=port)
+        assert len(problems) == 1 and f"127.0.0.1:{port}" in problems[0] and "lsof did not list" in problems[0], problems
+        assert confine.relay_port_answers(skip_loopback=True, port=port) == []
+    finally:
+        listener.close()
+    assert confine.relay_port_answers(skip_loopback=False, port=port) == []
+
+
+def test_addresses_that_cannot_be_read_are_a_problem_of_the_probe(real_relay_port_answers, monkeypatch):
+    from knight import netrelay
+
+    monkeypatch.setattr(netrelay, "own_addresses", _raises(netrelay.RelayError("getifaddrs failed")))
+    (problem,) = confine.relay_port_answers(skip_loopback=False)
+    assert "getifaddrs failed" in problem
+
+
+def test_the_port_reader_adds_the_probes_problems_and_skips_loopback_only_when_lsof_named_a_holder(monkeypatch):
+    asked = []
+    monkeypatch.setattr(confine, "relay_port_answers", lambda skip_loopback, port=confine.RELAY_PORT: asked.append(skip_loopback) or ["something answers"])
+    _relay_lsof(monkeypatch, "", status=1)
+    problems, relays = confine.relay_port_problems()
+    assert problems == ["something answers"] and relays == [] and asked == [False]
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "Python 4242 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60023 (LISTEN)\n")
+    _relay_lsof(monkeypatch, out)
+    monkeypatch.setattr(confine, "_is_relay", lambda pid: True)
+    confine.relay_port_problems()
+    assert asked == [False, True]
 
 
 def test_a_holder_of_the_relay_port_is_knights_relay_only_by_its_argv_and_its_sandbox(monkeypatch):

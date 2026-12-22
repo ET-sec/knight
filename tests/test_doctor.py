@@ -1985,6 +1985,7 @@ def relay_row(monkeypatch):
     monkeypatch.setattr(doctor.confine, "turn_problems", lambda: [])
     monkeypatch.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: NET_INST if name == doctor.confine.NET else None)
     monkeypatch.setattr(doctor.confine, "config_problems", lambda *a, **k: [])
+    monkeypatch.setattr(doctor.confine, "parent_pid", lambda pid: 9000)
     return monkeypatch
 
 
@@ -2027,3 +2028,37 @@ def test_the_net_relay_row_reads_no_turn_when_knight_net_is_not_running(relay_ro
     relay_row.setattr(doctor.confine, "instance", lambda name=doctor.confine.NAME: {**NET_INST, "status": "Stopped"} if name == doctor.confine.NET else None)
     check = doctor.net_relay()
     assert check.status == doctor.OK and "not running" in check.detail and asked == []
+
+
+# The row read "not running" on any answer _net_instance gave, a config problem or an unreadable
+# instance included, and read any relay on the port as a running call's. It now decides on knight-net's status alone,
+# and warns on anything else; a relay whose run loop is gone (its parent is pid 1 or unreadable) is an orphan.
+@pytest.mark.parametrize("found", [lambda name=None: _raise(doctor.confine.ConfineError("limactl list failed")),
+                                   lambda name=None: {**NET_INST, "status": "Broken"}])
+def test_the_net_relay_row_warns_when_knight_nets_status_says_neither_running_nor_stopped(relay_row, found):
+    asked = []
+    relay_row.setattr(doctor.confine, "turn_problems", lambda: asked.append(True) or [])
+    relay_row.setattr(doctor.confine, "instance", found)
+    check = doctor.net_relay()
+    assert check.status == doctor.WARN and "not running" not in check.detail and asked == [], check
+
+
+def test_the_net_relay_row_reads_the_turn_of_a_running_knight_net_whose_config_fails(relay_row):
+    left = "a turn may be left in knight-net's guest: vm/knight-net.sh probe no-turn failed"
+    relay_row.setattr(doctor.confine, "config_problems", lambda *a, **k: ["vmType is qemu"])
+    relay_row.setattr(doctor.confine, "turn_problems", lambda: [left])
+    check = doctor.net_relay()
+    assert check.status == doctor.FAIL and left in check.detail
+
+
+def test_the_net_relay_row_is_ok_when_knight_net_is_not_created(relay_row):
+    relay_row.setattr(doctor.confine, "instance", lambda name=None: None)
+    assert doctor.net_relay().status == doctor.OK
+
+
+@pytest.mark.parametrize("parent", [1, None])
+def test_the_net_relay_row_warns_on_a_relay_whose_run_loop_is_gone(relay_row, parent):
+    relay_row.setattr(doctor.confine, "relay_port_problems", lambda: ([], [4242]))
+    relay_row.setattr(doctor.confine, "parent_pid", lambda pid: parent)
+    check = doctor.net_relay()
+    assert check.status == doctor.WARN and "orphan" in check.detail and "4242" in check.detail, check

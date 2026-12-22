@@ -394,7 +394,7 @@ class Relay:
         self._live: set[socket.socket] = set()
         self._carrying = 0
         self._threads: list[threading.Thread] = []
-        self._counts = {"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}
+        self._counts = {"connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}
         # Why the relay ended before it was told to (its listener failed), or None.
         self.ended: str | None = None
 
@@ -406,7 +406,8 @@ class Relay:
         return int(self._listener.getsockname()[1])
 
     def counts(self) -> dict[str, int]:
-        """Connections carried, connections refused for MAX_OPEN, and bytes each way, so far."""
+        """Connections carried, connections refused for MAX_OPEN, dials that failed (never in `connections`),
+        and bytes each way, so far."""
         with self._lock:
             return dict(self._counts)
 
@@ -485,6 +486,9 @@ class Relay:
             try:
                 upstream = self._dial(self.address, self.to)
             except OSError:
+                with self._lock:
+                    self._counts["connections"] -= 1
+                    self._counts["failed"] += 1
                 return
             with self._lock:
                 if self._stop.is_set():

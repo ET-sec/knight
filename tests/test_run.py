@@ -14204,6 +14204,8 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     monkeypatch.setattr(daemons, "close_route", close_route)
     monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
     monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: None)
+    # knight lab up --net pinned the lab subnets the stand-in daemon reports (tested on its own).
+    monkeypatch.setattr(run, "pinned_lab_subnets", lambda box: box.lab_subnets())
     if off_lab:
         # ZAP's report for the off-lab target names that origin, as the scanner would.
         net.answers["zap.baseline"] = lambda r: ZAP_JUICE_SHOP.read_bytes().replace(b"juice-shop.lab.test", b"203.0.113.7")
@@ -14329,6 +14331,24 @@ def test_a_route_whose_close_is_not_confirmed_marks_the_call_unstopped_and_spend
     # The daemon is spent through the chain: the engagement's next call on it is refused, for the whole run.
     nxt = run.execute(dict(OFF_LAB_ZAP, run_id="z2"), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover())
     assert nxt.status == "refused" and nxt.run_wide is True, nxt.reasons
+
+
+@needs_opa
+def test_a_held_off_lab_call_whose_route_close_is_not_confirmed_is_recorded_unstopped(home, tmp_path, monkeypatch, quiet_host, listed_documentation_range):
+    # A hold that lands once the route is open hands the call back only when nothing may be left.
+    # The held check read outcome.unstopped alone, so a route whose close was not confirmed (extra['unstopped']) was
+    # handed back with no record, and the daemon was never spent through the chain.
+    lanes, net, sock = _two_daemons(monkeypatch, tmp_path)
+    _net_rows(monkeypatch)
+    _route(monkeypatch, net, problems=["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"])
+    hold = Hold()
+    opened = daemons.open_route
+    monkeypatch.setattr(daemons, "open_route", lambda address, port: [opened(address, port), hold.arm()][0])
+    result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover(), held=hold)
+    assert not result.held_back, "handed back with no record while its turn may still stand"
+    assert result.record is not None and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
+    record = json.loads(sealed.text(result.record))
+    assert record["unstopped"] is True and record["net_relay"]["closed"] is False and net.tools == []
 
 
 @needs_opa
@@ -24479,3 +24499,58 @@ def test_a_relay_that_ended_before_the_call_did_fails_the_call(monkeypatch):
         run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1")
     assert "its listener failed (EINVAL)" in str(caught.value)
     assert extra["net_relay"]["ended"] == "its listener failed (EINVAL)" and extra["net_relay"]["closed"] is True
+
+
+# Whether a knight-net call's target is on the lab rested on the lab subnets the guest's daemon
+# reports, which guest root controls. `knight lab up --net` pins them Mac-side, beside the generation, and a call on
+# knight-net whose daemon now reports others is refused.
+class _NetBox:
+    def __init__(self, subnets, on_net=True):
+        self.daemon = daemons.Daemon("knight-net" if on_net else "lanes", "unix:///knight-test/net.sock")
+        self.subnets = [run.ipaddress.ip_network(s) for s in subnets]
+
+    def lab_subnets(self):
+        return list(self.subnets)
+
+
+def test_lab_up_net_pins_the_lab_subnets_and_a_call_refuses_a_change(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    box = _NetBox(["172.18.0.0/16", "fd00:4b4e::/64"])
+    run.pin_net_lab_subnets(box)
+    assert run.network_for("172.18.0.5", box) == run.lab.NETWORK
+    assert run.network_for("203.0.113.7", box) == run.guard.EGRESS_NETWORK
+    moved = _NetBox(["203.0.113.0/24"])
+    with pytest.raises(daemons.DaemonError, match="pinned"):
+        run.network_for("203.0.113.7", moved)
+    # Pinned again by the next knight lab up --net, the new subnets are the lab's.
+    run.pin_net_lab_subnets(moved)
+    assert run.network_for("203.0.113.7", moved) == run.lab.NETWORK
+
+
+def test_a_knight_net_with_no_pin_refuses_until_lab_up_net(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    with pytest.raises(daemons.DaemonError, match="knight lab up --net"):
+        run.network_for("203.0.113.7", _NetBox(["172.18.0.0/16"]))
+    # Another daemon, and knight-net with no generation (off macOS), read the daemon's subnets as before.
+    assert run.network_for("172.18.0.5", _NetBox(["172.18.0.0/16"], on_net=False)) == run.lab.NETWORK
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    assert run.network_for("172.18.0.5", _NetBox(["172.18.0.0/16"])) == run.lab.NETWORK
+
+
+def test_a_call_whose_relay_refused_or_failed_a_connection_says_so(monkeypatch):
+    # Connections over the cap or whose dial failed reached no target; the record says how many,
+    # so a scan that met them is not read as the target's answer alone.
+    class Proc:
+        pid = 4242
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 3, "refused": 2, "failed": 1, "to_target": 1, "from_target": 1}, []))
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    extra: dict = {}
+    run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1")
+    assert "2 connections over the relay's cap were refused" in extra["net_relay"]["dropped"]
+    assert "1 dial to 203.0.113.7:443 failed" in extra["net_relay"]["dropped"]
+    monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 3, "refused": 0, "failed": 0, "to_target": 1, "from_target": 1}, []))
+    extra = {}
+    run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: "ran", daemon_id="net-1")
+    assert "dropped" not in extra["net_relay"]

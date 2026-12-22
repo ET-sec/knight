@@ -791,14 +791,32 @@ def net_relay() -> Check:
         return Check("net relay", FAIL, str(exc))
     if problems:
         return Check("net relay", FAIL, "; ".join(problems))
+    orphans = [pid for pid in relays if parent_gone(pid)]
+    if orphans:
+        return Check("net relay", WARN, f"an orphan net relay holds 127.0.0.1:60023 (pid {', '.join(str(p) for p in orphans)}): its run loop is gone, "
+                                        "so no call is carrying it; knight halt ends it, or kill it by its pid")
     if relays:
         return Check("net relay", OK, f"a call's net relay is open on 127.0.0.1:60023 (pid {', '.join(str(p) for p in relays)}); the turn in the guest is that call's")
-    if _net_instance() is not None:
-        return Check("net relay", OK, "port 60023 free on every Mac address; knight-net is not running, so no turn can stand")
+    # Decided on knight-net's status alone: stopped or not created, no turn can stand; running,
+    # the no-turn probe asks; anything else, the row cannot tell.
+    try:
+        inst = confine.instance(confine.NET)
+    except confine.ConfineError as exc:
+        return Check("net relay", WARN, f"port 60023 free on every Mac address; knight-net's status cannot be read ({exc}), so a turn left in its guest was not looked for")
+    status = None if inst is None else inst.get("status")
+    if inst is None or status == "Stopped":
+        return Check("net relay", OK, f"port 60023 free on every Mac address; knight-net is not running ({'not created' if inst is None else 'stopped'}), so no turn can stand")
+    if status != "Running":
+        return Check("net relay", WARN, f"port 60023 free on every Mac address; knight-net is {str(status).lower()}, so a turn left in its guest was not looked for")
     turn = confine.turn_problems()
     if turn:
         return Check("net relay", FAIL, "; ".join(turn))
     return Check("net relay", OK, NET_RELAY_OK)
+
+
+def parent_gone(pid: int) -> bool:
+    """Whether the relay `pid` lost its run loop: its parent is pid 1, or cannot be read."""
+    return confine.parent_pid(pid) in (1, None)
 
 
 def net_runtimes() -> Check:

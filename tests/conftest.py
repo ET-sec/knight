@@ -36,7 +36,9 @@ how the daemons are named asks for `real_lanes`, `real_knight_re` or
 `real_knight_net`, and a test of the check itself asks for
 `real_net_problems` and stands in every reader under it. knight-net has no
 Mac-side generation (run.net_generation, which reads the operator's home); a
-test of where it is read asks for `real_net_generation`. Every call asks its daemon who it is (container.Docker's
+test of where it is read asks for `real_net_generation`. Nothing answers the
+connect probe of the relay's port (confine.relay_port_answers); a test of the
+probe asks for `real_relay_port_answers`. Every call asks its daemon who it is (container.Docker's
 `identity`, a `docker info`); the test daemon answers with TEST_IDENTITY, a
 rootful Docker Engine 28 daemon with the id `test-daemon`, without a docker
 command, so a fake docker command line never sees the question. A test of
@@ -209,6 +211,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_KNIGHT_NET = daemons.knight_net
 REAL_NET_PROBLEMS = confine.net_problems
+REAL_RELAY_PORT_ANSWERS = confine.relay_port_answers if hasattr(confine, "relay_port_answers") else None
 REAL_NET_GENERATION = run.net_generation
 REAL_RUN_BUILD = images._run_build
 REAL_IDENTITY = container.Docker.identity
@@ -359,6 +362,8 @@ def _test_daemon(request, monkeypatch):
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
     monkeypatch.setattr(daemons, "knight_net", lambda: None)
     monkeypatch.setattr(run, "net_generation", lambda: None)
+    # The connect probe of the relay's port on this machine's addresses: nothing answers.
+    monkeypatch.setattr(confine, "relay_port_answers", lambda skip_loopback, port=confine.RELAY_PORT: [], raising=False)
     # A knight-net call's own check reads limactl, lsof, pgrep and the guest's docker info; a test names its rows.
     monkeypatch.setattr(confine, "net_problems", _unstubbed("confine", "net_problems", what="knight-net's VM and its daemon",
                                                             hint="stand it in, or ask for real_{name} and stand in every reader under it"))
@@ -611,6 +616,12 @@ def real_knight_net(monkeypatch):
 def real_net_generation(monkeypatch):
     """The real run.net_generation, for a test of where knight-net's generation is read, under a HOME of its own."""
     monkeypatch.setattr(run, "net_generation", REAL_NET_GENERATION)
+
+
+@pytest.fixture
+def real_relay_port_answers(monkeypatch):
+    """The real confine.relay_port_answers, for a test of the connect probe, which stands in this machine's addresses."""
+    monkeypatch.setattr(confine, "relay_port_answers", REAL_RELAY_PORT_ANSWERS)
 
 
 @pytest.fixture

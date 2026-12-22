@@ -71,6 +71,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -1106,16 +1107,29 @@ def _end_relay(proc: subprocess.Popen[bytes], seconds: float) -> bool:
         return False
 
 
+TIMED_OUT = "did not finish within"
+
+
 def _wrapped(argv: list[str]) -> str | None:
-    """Run the wrapper once; None when it passed, why not otherwise. Its output is the guest's and is never quoted."""
+    """Run the wrapper once; None when it passed, why not otherwise. Its output is the guest's and is never quoted.
+
+    In its own session, so one past TURN_SECONDS is killed with every process it started, its `limactl shell` child
+    included, and not the wrapper alone; the answer then holds TIMED_OUT."""
     try:
-        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              env=route_env(), cwd="/", timeout=TURN_SECONDS, check=False)
-    except subprocess.TimeoutExpired:
-        return f"{argv[1]} did not finish within {TURN_SECONDS} s"
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=route_env(), cwd="/", start_new_session=True)
     except OSError as exc:
         return f"{argv[1]} could not start: {exc.strerror or exc}"
-    return None if done.returncode == 0 else f"{argv[1]} exited {done.returncode}"
+    try:
+        code = proc.wait(timeout=TURN_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait()
+        return f"{argv[1]} {TIMED_OUT} {TURN_SECONDS} s; it was killed with every process it started"
+    return None if code == 0 else f"{argv[1]} exited {code}"
 
 
 def relay_port_refusal(pid: int) -> str | None:
@@ -1173,9 +1187,11 @@ def open_route(address: str, port: int) -> NetRoute:
         # The relay first, then the turn, as close_route does.
         _end_relay(proc, RELAY_CLOSE_SECONDS)
         unturned = _wrapped(unturn_command())
-        left = f"; the turn could not be confirmed removed ({unturned})" if unturned else ""
+        # A turn that timed out may still land after the unturn passed: said left all the same.
+        late = TIMED_OUT in turned
+        left = f"; the turn could not be confirmed removed ({unturned})" if unturned else "; it may still land in the guest" if late else ""
         raise RouteError(f"the turn for {address}:{port} did not go in ({turned}), so the call does not start{left}", failures.INFRA_FATAL,
-                         left=unturned is not None)
+                         left=unturned is not None or late)
     route.turned = True
     return route
 
@@ -1215,7 +1231,7 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     event = _relay_line(route.proc, _close_seconds(deadline) if early is None else RELAY_EXITED_READ_SECONDS)
     closed = event is not None and event.get("event") == "closed"
     if closed and event is not None:
-        counts = {k: event[k] for k in ("connections", "refused", "to_target", "from_target") if type(event.get(k)) is int}
+        counts = {k: event[k] for k in ("connections", "refused", "failed", "to_target", "from_target") if type(event.get(k)) is int}
         if isinstance(event.get("ended"), str) and event["ended"]:
             route.ended = event["ended"][:MAX_RELAY_LINE]
     elif early is not None:

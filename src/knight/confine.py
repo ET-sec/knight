@@ -344,7 +344,46 @@ def relay_port_problems() -> tuple[list[str], list[int]]:
             relays.append(pid)
         else:
             problems.append(f"{command} (pid {pid}) holds port {RELAY_PORT} and is not Knight's net relay under its own profile")
+    problems += relay_port_answers(skip_loopback=bool(rows))
     return problems, sorted(set(relays))
+
+
+# How long the connect probe waits on each of this machine's addresses (relay_port_answers).
+PROBE_SECONDS = 0.5
+
+
+def relay_port_answers(skip_loopback: bool, port: int = RELAY_PORT) -> list[str]:
+    """Why anything answers a connect to `port` on one of this machine's IPv4 addresses, one line each.
+    lsof run by the operator lists only the operator's own sockets, so another user's listener there is in
+    none of its rows; a connect finds it. 127.0.0.1 is skipped when `skip_loopback`, since lsof then named who holds
+    the port there, and a connect to Knight's own relay would make it dial the call's target. Addresses that cannot be
+    read are one line."""
+    from knight import netrelay
+
+    try:
+        mine = netrelay.own_addresses()
+    except netrelay.RelayError as exc:
+        return [f"this machine's addresses could not be read, so port {port} was not probed for listeners lsof cannot see: {exc}"]
+    problems: list[str] = []
+    for address in sorted(mine):
+        if skip_loopback and str(address) == "127.0.0.1":
+            continue
+        try:
+            with socket.create_connection((str(address), port), timeout=PROBE_SECONDS):
+                pass
+        except OSError:
+            continue
+        problems.append(f"something answers on {address}:{port}, the net relay's port, which lsof did not list (another user's socket?)")
+    return problems
+
+
+def parent_pid(pid: int) -> int | None:
+    """The parent of process `pid` as ps reports it, or None when it cannot be read: a relay
+    whose parent is pid 1 lost its run loop."""
+    done = _run(["/bin/ps", "-o", "ppid=", "-p", str(pid)], timeout=5)
+    if done is None or done.returncode != 0 or not done.stdout.strip().isdigit():
+        return None
+    return int(done.stdout.strip())
 
 
 def relay_holder_problems(inst: dict | None = None) -> list[str]:

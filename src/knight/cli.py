@@ -4474,7 +4474,10 @@ def _lab_up(args: argparse.Namespace) -> int:
                                        ("staging", args.staging)) if on]
         if asked:
             raise lab.LabError(f"knight lab up --net starts Juice Shop alone; the {' and '.join(asked)} services are built by compose, and no image is built on knight-net")
-        ipv4_only = lab.up_net(lab.net_daemon())
+        net = lab.net_daemon()
+        ipv4_only = lab.up_net(net)
+        # The subnets as the lab was made, which a knight-net call holds its daemon to.
+        run.pin_net_lab_subnets(run.container.backend(net))
         print(f"lab is up on knight-net: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
         if ipv4_only is not None:
             print(f"the lab carries IPv4 only: {t(ipv4_only)}")

@@ -505,7 +505,7 @@ def test_a_client_reaches_the_approved_address_through_the_relay_and_the_bytes_a
     deadline = time.monotonic() + 5
     while (box.counts()["from_target"] < 6 or box.counts()["to_target"] < 6) and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert box.counts() == {"connections": 1, "refused": 0, "to_target": 6, "from_target": 6}
+    assert box.counts() == {"connections": 1, "refused": 0, "failed": 0, "to_target": 6, "from_target": 6}
 
 
 def test_the_relay_dials_only_the_approved_address_whatever_a_client_sends(running: tuple[netrelay.Relay, list[tuple[str, int]], list[bytes]]) -> None:
@@ -665,6 +665,30 @@ def test_the_relay_holds_at_most_max_open_connections_and_counts_the_rest_refuse
         srv.close()
 
 
+def test_a_dial_that_fails_is_counted_apart_from_the_connections_carried() -> None:
+    # A failed dial closed the client with no count of its own and stayed in `connections`, which
+    # the docs call connections carried, so the tool saw a dead target as the target's doing and nothing said so.
+    def refused(address: str, port: int) -> socket.socket:
+        raise ConnectionRefusedError(61, "Connection refused")
+
+    box = netrelay.Relay("127.0.0.1", 9, listen_port=0, dial=refused)
+    box.open()
+    t = threading.Thread(target=box.serve, daemon=True)
+    t.start()
+    try:
+        client = socket.create_connection(("127.0.0.1", box.port), timeout=5)
+        client.settimeout(5)
+        assert client.recv(1) == b""
+        deadline = time.monotonic() + 5
+        while box.counts()["failed"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert box.counts() == {"connections": 0, "refused": 0, "failed": 1, "to_target": 0, "from_target": 0}
+        client.close()
+    finally:
+        box.close()
+        t.join(timeout=5)
+
+
 def test_the_command_line_refuses_before_any_listener_and_says_why(home: Path) -> None:
     proc = _start(home, "127.0.0.1", "443", "--listen-port", "0")
     out, _ = proc.communicate(timeout=60)
@@ -680,7 +704,7 @@ def test_the_command_line_closes_on_its_close_line_and_frees_its_port(home: Path
     out, _ = proc.communicate("close\n", timeout=60)
     assert proc.returncode == 0
     closed = json.loads(out.splitlines()[-1])
-    assert closed == {"event": "closed", "connections": 0, "refused": 0, "to_target": 0, "from_target": 0}
+    assert closed == {"event": "closed", "connections": 0, "refused": 0, "failed": 0, "to_target": 0, "from_target": 0}
     assert _free(port)
 
 
