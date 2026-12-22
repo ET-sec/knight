@@ -428,17 +428,19 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     # for the verified fetch a locked folder is staged through, Knight's own); the image architecture workflow's
     # scripts; the workflow guard's; the browser; the crawler; the dev requirements in each of the milestone Windows workflow's
     # two jobs, x64 and arm64; garak's two, its build backend and then its requirements; Snyk
-    # Agent Scan's one; and PyRIT's two, its build backend and then its requirements.
+    # Agent Scan's one; and PyRIT's two, its build backend and then its requirements;
+    # and the recording relay's one, h11 alone.
     assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/image-arch.yml",
                                                   ".github/workflows/milestone-windows.yml",
                                                   ".github/workflows/tool-freshness.yml",
                                                   ".github/workflows/workflow-guard.yml", "agent-scan/Dockerfile",
                                                   "browser/Dockerfile", "crawler/Dockerfile", "garak/Dockerfile",
-                                                  "pyrit/Dockerfile"]
+                                                  "proxy/Dockerfile", "pyrit/Dockerfile"]
     # Twenty-seven: the fourth unit shard brought two, and PyRIT two. Thirty since
     # the fourth lab job, lab-4, brought one, thirty-one with the browser's one,
-    # and thirty-two since the fifth lab job, lab-5, brought one.
-    assert len(installs) == 32
+    # and thirty-two since the fifth lab job, lab-5, brought one,
+    # and thirty-three with the recording relay's one.
+    assert len(installs) == 33
 
 
 def apk(root, rel, text):

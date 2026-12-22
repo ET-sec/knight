@@ -3292,6 +3292,8 @@ osint_checks if {
 # an osint call scans no API.
 # api_map_scripts joins them: the harness sets it on an api-map call alone, the script paths it
 # listed from crawl records the chain vouches for, and an osint call fetches no script of a target.
+# api_map_pages joins them: the harness sets it on a browser api-map call alone, the
+# page list it built from vouched crawl records, and an osint call opens no page of a target.
 osint_no_listener_fields if {
 	not "callback_address" in object.keys(input)
 	not "callback_port" in object.keys(input)
@@ -3306,6 +3308,7 @@ osint_no_listener_fields if {
 	not "api_sha256" in object.keys(input)
 	not "api_scheme" in object.keys(input)
 	not "api_map_scripts" in object.keys(input)
+	not "api_map_pages" in object.keys(input)
 }
 
 # A lookup whose source the catalog tags with a never-auto effect does not run

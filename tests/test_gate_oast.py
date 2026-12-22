@@ -14,6 +14,7 @@ no callback opens, a profile the catalog does not list under oast opens none,
 and the listener is never itself a target.
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -292,3 +293,18 @@ def test_no_main_path_only_harness_field_rides_an_osint_call():
             continue
         call = {**OSINT_CALL, field: HARNESS_VALUE.get(field, "10.20.1.9")}
         assert not ask(call, OSINT_SCOPE).allow, field
+
+
+def test_the_osint_rule_names_every_main_path_only_harness_field_and_no_other():
+    # api_map_pages joined run.HARNESS_ONLY (60f4ac1cd) without joining the gate's osint rule, so an
+    # osint call could carry it. The rule's own field list must be the main-path-only harness fields exactly, so a field
+    # added to either list without the other fails here, read from the policy text without needing OPA.
+    text = (REPO / "policy" / "gate.rego").read_text(encoding="utf-8")
+    body = re.search(r"^osint_no_listener_fields if \{\n(.*?)^\}", text, re.M | re.S)
+    assert body, "gate.rego has no osint_no_listener_fields rule"
+    lines = [line.strip() for line in body.group(1).splitlines() if line.strip()]
+    named = [re.fullmatch(r'not "([a-z0-9_]+)" in object\.keys\(input\)', line) for line in lines]
+    assert all(named), [line for line, m in zip(lines, named, strict=True) if not m]
+    fields = [m.group(1) for m in named if m]
+    assert len(fields) == len(set(fields)), fields
+    assert sorted(fields) == sorted(f for f in run.HARNESS_ONLY if f not in OSINT_MAY_HOLD)

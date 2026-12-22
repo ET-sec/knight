@@ -836,3 +836,13 @@ test_an_osint_call_carrying_api_map_scripts_is_refused if {
 	not A(i)
 	A(ct)
 }
+
+# api_map_pages, the browser API mapper's harness field, likewise: the run loop sets it
+# on a browser api-map call alone, and an osint call opens no page of a target.
+test_an_osint_call_carrying_api_map_pages_is_refused if {
+	i := object.union(ct, {"api_map_pages": ["/index.html"]})
+	not gate.osint_no_listener_fields with input as i with data.scope as scope with time.now_ns as g.noon
+	gate.osint_no_listener_fields with input as ct with data.scope as scope with time.now_ns as g.noon
+	not A(i)
+	A(ct)
+}
