@@ -4421,6 +4421,7 @@ INSPECT_FAILED = {
     "key_in_output": "its output held the token it was handed",
     "egress_proxy": "its egress proxy stopped it at a per-call cap or sent none of its requests on",
     "output_held": "its output pipe stayed open after it exited, so its output was read in part",
+    "relay_cap": "its recording relay ended at its request or capture cap",
 }
 INSPECT_FAILED_UNNAMED = "the inspect call failed, and its record names no failure Knight knows"
 

@@ -310,7 +310,8 @@ GATED_CLASSES = {"exploit", "capture"}
 # a process the docker command line left, or whose output's reader ran past its time: class
 # infra_transient, the exit code kept, what was read kept unparsed and marked incomplete, and never counted.
 OUTPUT_HELD = "output_held"
-FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD)
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness", "output_manifest", "sandbox_violation", "secrets_capped", "key_in_output", "egress_proxy", OUTPUT_HELD,
+            "relay_cap")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
 # Why a call fails when the in-image wrapper refused an input member: its tool never started (joust.WRAPPER_REFUSED).
