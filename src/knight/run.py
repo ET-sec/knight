@@ -1584,7 +1584,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     unmarked = None
     if extra.get("unstopped") and isinstance(daemon, dict) and isinstance(daemon.get("name"), str) and isinstance(daemon.get("host"), str) \
             and daemons.Daemon(daemon["name"], daemon["host"]).on_knight_net:
-        unmarked = mark_net_spent(str(daemon.get("id")), result.call["engagement"], SPENT_UNSTOPPED.format(engagement=result.call["engagement"]))
+        unmarked = mark_knight_net_spent(str(daemon.get("id")), result.call["engagement"], SPENT_UNSTOPPED.format(engagement=result.call["engagement"]))
         if unmarked:
             result.reasons = [*result.reasons, unmarked]
         # The record's cleanup text is printed just above these lines by the terminal's own cleanup lines
@@ -2331,6 +2331,10 @@ def pin_net_lab_subnets(box: container.Backend) -> None:
         return
     except FileExistsError:
         pass
+    except OSError:
+        # A first write that failed part way leaves no pin behind to refuse every call.
+        path.unlink(missing_ok=True)
+        raise
     with path.open("rb") as fh:
         pinned = json.loads(fh.read(NET_STAMP_MAX))
     if pinned != now:
@@ -2532,10 +2536,16 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         raise daemons.RouteError(commit.relay_busy(held_by), failure.INFRA_TRANSIENT)
     # A halt that landed while this call prepared stops it before any relay or turn, and the
     # route asks again once its relay is ready.
-    if audit.halted(engagement):
+    try:
+        halted_now = audit.halted(engagement)
+    except Exception as exc:  # noqa: BLE001 - a halt that cannot be read opens no route
+        raise daemons.RouteError(f"engagement {engagement}'s halt could not be read ({type(exc).__name__}: {exc}), so no route off the lab opens",
+                                 failure.INFRA_TRANSIENT) from None
+    if halted_now:
         raise daemons.RouteError(f"engagement {engagement} is halted, so no route off the lab opens for this call", failure.POLICY)
     try:
-        route = daemons.open_route(address, port if type(port) is int else 0, halted=lambda: audit.halted(engagement))
+        # The route arms the relay's timer at its ready line, with the call's hard deadline.
+        route = daemons.open_route(address, port if type(port) is int else 0, halted=lambda: audit.halted(engagement), deadline=deadline)
     except daemons.RouteError as exc:
         if exc.left:
             extra["unstopped"] = True
@@ -2546,13 +2556,14 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         if spend:
             # Marked right after the route opens and before any tool runs, so a run loop killed
             # mid-call (SIGKILL, power loss) leaves knight-net spent all the same; a mark that fails runs nothing.
-            unmarked = mark_off_lab_spent(daemon_id, engagement)
+            unmarked = mark_knight_net_spent(daemon_id, engagement, SPENT_OFF_LAB.format(engagement=engagement))
             spent = {"spent": unmarked is None, **({"unmarked": unmarked} if unmarked else {})}
             if unmarked:
                 raise daemons.RouteError(f"knight-net could not be marked spent before this exploit class call off the lab ({unmarked}), so it does not run",
                                          failure.INFRA_FATAL)
-        # The relay ends at the hard deadline, whatever the run loop is doing then.
-        route.arm(deadline)
+        if route.timer is None:
+            # Armed here too when the route came back unarmed, so no route outlives its deadline.
+            route.arm(deadline)
         outcome = run_tool()
     finally:
         route.disarm()
@@ -2567,25 +2578,40 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         if unconfirmed:
             extra["unstopped"] = True
     # A relay a halt signalled fails the call unless the halt is this call's own engagement's,
-    # which the run loop's own stop answers.
+    # which the run loop's own stop answers. The outcome's unstopped mark is kept, and an
+    # outcome that is already a stop stands.
     from knight import netrelay
 
-    if route.ended and not (route.ended == netrelay.SIGNALLED and audit.halted(engagement)):
+    if getattr(outcome, "unstopped", False):
+        extra["unstopped"] = True
+    if route.ended and not getattr(outcome, "stopped", None) and not (route.ended == netrelay.SIGNALLED and _halted_or_not(engagement)):
         raise container.RunError(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood")
     return outcome
 
 
-def mark_off_lab_spent(daemon_id: str, engagement: str) -> str | None:
-    """Mark knight-net spent by an exploit class call off the lab, its daemon's stamp and its Mac-side generation both;
-    None, or why either mark could not be written."""
-    why = SPENT_OFF_LAB.format(engagement=engagement)
+def _halted_or_not(engagement: str) -> bool:
+    """audit.halted, False when it cannot be read: the call then fails, which is the safe side here."""
+    try:
+        return bool(audit.halted(engagement))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def mark_knight_net_spent(daemon_id: str, engagement: str, why: str) -> str | None:
+    """Mark knight-net spent for `why`, its daemon's stamp and its Mac-side generation both, so the mark holds
+    whatever id the guest's daemon later reports: every knight-net spend
+    goes through here. None, or why either mark could not be written."""
+    unmarked = [mark_net_spent(daemon_id, engagement, why)]
     try:
         generation = net_generation()
     except NetStampError as exc:
-        return str(exc)
-    unmarked = [u for u in (mark_net_spent(daemon_id, engagement, why),
-                            mark_generation_spent(generation, why) if generation else "knight-net has no generation to mark spent") if u]
-    return "; ".join(unmarked) or None
+        unmarked.append(str(exc))
+    else:
+        # None off macOS, or on a knight-net older than its generation, where no off-lab call runs
+        # (NET_OFF_LAB_NO_GENERATION): the stamp alone, as before.
+        if generation is not None:
+            unmarked.append(mark_generation_spent(generation, why))
+    return "; ".join(u for u in unmarked if u) or None
 
 
 def on_macos() -> bool:
@@ -2635,7 +2661,7 @@ NET_STAMP_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.
 NET_RECREATE = "recreate it with vm/knight-net.sh delete, create, build and start"
 SPENT_UNSTOPPED = "a call of engagement {engagement} may still run on it"
 SPENT_ROWS = "its confinement rows failed inside a call of engagement {engagement}"
-SPENT_OFF_LAB = "an exploit class call of engagement {engagement} went off the lab through the net relay"
+SPENT_OFF_LAB = "an off-lab route was opened through the net relay for an exploit class call of engagement {engagement}"
 GENERATION = re.compile(r"[0-9a-f]{32}")
 
 
@@ -5765,7 +5791,7 @@ def _execute(
             chained = net_chain_refusal(ident["id"], call["engagement"])
             if chained:
                 reason, cls, mark = chained
-                unmarked = mark_net_spent(ident["id"], call["engagement"], mark) if mark else None
+                unmarked = mark_knight_net_spent(ident["id"], call["engagement"], mark) if mark else None
                 return refuse([reason, *([unmarked] if unmarked else [])], cls, run_wide=True)
             # net_chain_refusal has read and verified the chain and found no entry to refuse on, so it is absent or holds
             # no entries. If state it sealed is on disk the call is refused here, non-recorded: recording it would append
@@ -5785,7 +5811,7 @@ def _execute(
                     # daemon even once its rows pass, and that call retries the mark. It covers this engagement only:
                     # this call bound no stamp, so on a daemon no stamp names yet, another engagement's call is not
                     # refused once its rows pass (LIMITATIONS.md).
-                    unmarked = mark_net_spent(ident["id"], call["engagement"], SPENT_ROWS.format(engagement=call["engagement"]))
+                    unmarked = mark_knight_net_spent(ident["id"], call["engagement"], SPENT_ROWS.format(engagement=call["engagement"]))
                     reasons += [unmarked] if unmarked else []
                 return refuse(reasons, failure.INFRA_FATAL, run_wide=True)
             bound = bind_net_stamp(ident["id"], call["engagement"])

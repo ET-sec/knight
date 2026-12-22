@@ -674,6 +674,81 @@ def test_a_halt_records_the_relay_ports_problems(home, idle_daemons, monkeypatch
     assert any("nc (pid 77)" in r["reason"] for r in doc["relays"]) and any("nc (pid 77)" in line for line in doc["incomplete"])
 
 
+def test_a_start_whose_relay_pid_is_not_a_number_never_stops_the_halt(home, idle_daemons):
+    # A pid that is a list made the halt raise TypeError before any sweep.
+    _relay_start([1], 1.0)
+    doc = audit.halt("lab-001", "drill", "tester")
+    (row,) = doc["relays"]
+    assert row["pid"] is None and row["closed"] is False and audit.halted("lab-001")
+
+
+def test_a_halt_signals_a_relay_whose_start_was_written_during_its_sweep(home, idle_daemons, monkeypatch):
+    # The chain is read again after the second sweep.
+    proc, started = _sleeper()
+    real = audit.sweep
+    calls = []
+
+    def sweep(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            _relay_start(proc.pid, started)
+        return real(*a, **k)
+
+    try:
+        monkeypatch.setattr(audit, "sweep", sweep)
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert [r["pid"] for r in doc["relays"]] == [proc.pid] and doc["relays"][0]["closed"] is True
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+def test_a_relay_whose_start_time_cannot_be_read_is_never_read_as_gone(home, monkeypatch):
+    # process_started gives None for "no such process" and for "could not read"; a live
+    # relay was recorded closed. None now asks the kernel whether the pid is there.
+    from knight import knightd
+
+    proc, started = _sleeper()
+    try:
+        _relay_start(proc.pid, started)
+        monkeypatch.setattr(knightd, "process_started", lambda pid: None)
+        (row,) = audit.close_relays(audit.read("lab-001"))
+        assert row["closed"] is False and "could not be read" in row["reason"] and proc.poll() is None
+        assert audit._relay_gone(proc.pid, started) is False
+    finally:
+        proc.kill()
+
+
+def test_a_relay_a_start_names_without_a_start_time_is_signalled_once_the_port_proves_it(home, idle_daemons, monkeypatch):
+    # A pid the chain could not prove was counted as handled, so the port check skipped it
+    # too and the halt left it running. Only a pid signalled or gone is handled; the port's proof covers the rest.
+    proc, started = _sleeper()
+    try:
+        _relay_start(proc.pid, None)
+        monkeypatch.setattr(audit, "port_relays", lambda: ([proc.pid], None))
+        doc = audit.halt("lab-001", "drill", "tester")
+        assert proc.wait(timeout=10) == -signal.SIGTERM
+        assert all(r["closed"] for r in doc["relays"]) and not any("may still run" in line for line in doc["incomplete"]), doc
+    finally:
+        proc.kill()
+
+
+def test_a_pid_given_to_another_process_is_a_relay_gone(home):
+    # The 5.6 read's mutants.
+    proc, started = _sleeper()
+    try:
+        assert audit._relay_gone(proc.pid, started - 100) is True and audit._relay_gone(proc.pid, started) is False
+    finally:
+        proc.kill()
+
+
+def test_a_relay_line_joins_the_halts_other_lines_and_never_replaces_them(home, real_stop_containers, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(audit, "port_relays", lambda: ([], "the relay port's holders could not be read: lsof failed"))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("reached no Docker daemon" in line for line in doc["incomplete"]) and any("lsof failed" in line for line in doc["incomplete"])
+
+
 def test_port_relays_reads_nothing_off_macos(monkeypatch):
     monkeypatch.setattr(audit.sys, "platform", "linux")
     assert audit.port_relays() == ([], None)

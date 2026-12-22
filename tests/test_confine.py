@@ -413,6 +413,29 @@ def test_the_probe_tests_127_0_0_1_by_binding_and_never_makes_a_relay_dial(real_
         serving.join(5)
 
 
+def test_two_of_knights_own_probes_at_once_never_read_a_free_port_as_held(real_relay_port_answers, monkeypatch):
+    # Two bind probes of a free port meet, and one reads it held, which
+    # in a call's basis marks knight-net spent. A port read held is waited out and read again before it is a problem.
+    from knight import netrelay
+
+    monkeypatch.setattr(netrelay, "own_addresses", lambda: frozenset({ipaddress.IPv4Address("127.0.0.1")}))
+    monkeypatch.setattr(confine, "_relay_port_rows", lambda: ([], None))
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    said: list[list[str]] = []
+
+    def worker() -> None:
+        for _ in range(150):
+            said.append(confine.relay_port_answers(skip_loopback=False, port=port))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert all(s == [] for s in said), [s for s in said if s][:2]
+
+
 def test_addresses_that_cannot_be_read_are_a_problem_of_the_probe(real_relay_port_answers, monkeypatch):
     from knight import netrelay
 

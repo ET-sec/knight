@@ -814,6 +814,45 @@ def test_a_signal_landing_while_serve_waits_on_its_stop_event_ends_the_relay(hom
     assert proc.returncode == 0 and proc.stdout.strip() == "signalled", (proc.returncode, proc.stdout, proc.stderr[-2000:])
 
 
+def test_no_connection_is_dialled_once_the_relay_is_signalled() -> None:
+    # Serve's `full` ignored the signal mark, so one more connection
+    # accepted after it was dialled.
+    dialled = []
+
+    def fake_dial(address: str, port: int) -> socket.socket:
+        dialled.append((address, port))
+        raise OSError("no network in this test")
+
+    box = netrelay.Relay("203.0.113.7", 443, listen_port=0, dial=fake_dial)
+    box.open()
+    t = threading.Thread(target=box.serve, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    netrelay.on_signal(box)(signal.SIGTERM, None)
+    client = socket.create_connection(("127.0.0.1", box.port), timeout=2)
+    t.join(3)
+    box.close()
+    time.sleep(0.2)
+    client.close()
+    assert dialled == []
+
+
+def test_the_relay_ends_itself_at_its_wall_clock_deadline() -> None:
+    # A timer counts monotonic time, which stops while a Mac sleeps; the relay's own poll loop
+    # also compares the wall clock to the call's deadline, and its closed line says why it ended.
+    box = netrelay.Relay("203.0.113.7", 443, listen_port=0, deadline=time.time() + 0.5)
+    box.open()
+    t = threading.Thread(target=box.serve, daemon=True)
+    t.start()
+    t.join(5)
+    try:
+        assert not t.is_alive() and netrelay.closed_line(box).get("ended") == netrelay.DEADLINE
+    finally:
+        box.close()
+    argv = netrelay.sandboxed_argv("203.0.113.7", 443, deadline=1766300000.5)
+    assert argv[-2:] == ["--deadline", "1766300000.5"] and "--deadline" not in netrelay.sandboxed_argv("203.0.113.7", 443)
+
+
 class _Accepts:
     """A listener whose accept() raises each error it is given in turn, then says the relay was closed."""
 

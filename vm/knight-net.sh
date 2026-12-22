@@ -89,9 +89,13 @@ boot() {
   if [ -n "$(lsof -nP -t -iTCP:60022 -iUDP:60022 2>/dev/null)" ]; then die "something already uses port 60022 (lsof -nP -iTCP:60022 -iUDP:60022)"; fi
   # knight-net's run profile allows the net relay's port, 60023, on every address the Mac owns too. Only Knight's
   # relay may hold it, on 127.0.0.1 alone and only while a call runs, so nothing may when the VM boots.
-  if [ -n "$(lsof -nP -t -iTCP:60023 -iUDP:60023 2>/dev/null)" ]; then die "something already uses port 60023, the net relay's port, which only Knight's relay holds while a call runs (lsof -nP -iTCP:60023 -iUDP:60023)"; fi
+  [ -x /usr/sbin/lsof ] || die "/usr/sbin/lsof is missing, so port 60023 cannot be read"
+  rc=0; held=$(/usr/sbin/lsof -nP -t -iTCP:60023 -iUDP:60023) || rc=$?
+  [ "$rc" -le 1 ] || die "lsof could not read port 60023 (exit $rc)"
+  if [ -n "$held" ]; then die "something already uses port 60023, the net relay's port, which only Knight's relay holds while a call runs (lsof -nP -iTCP:60023 -iUDP:60023)"; fi
   [ -x /usr/bin/nc ] || die "/usr/bin/nc is missing, so port 60023 cannot be probed for listeners lsof cannot list"
-  addrs=$(/sbin/ifconfig | /usr/bin/awk '$1 == "inet" {print $2}') || die "ifconfig failed, so this Mac's addresses cannot be probed"
+  ifc=$(/sbin/ifconfig) || die "ifconfig failed, so this Mac's addresses cannot be probed"
+  addrs=$(printf '%s\n' "$ifc" | /usr/bin/awk '$1 == "inet" {print $2}')
   [ -n "$addrs" ] || die "ifconfig listed no IPv4 address, so this Mac's addresses cannot be probed"
   for a in $addrs; do if /usr/bin/nc -z -G 1 "$a" 60023 2>/dev/null; then die "something answers on $a:60023, the net relay's port, which lsof did not list (another user's socket?)"; fi; done
   if desktop_running; then die "Docker Desktop is running; quit it first (both VMs do not fit in memory)"; fi

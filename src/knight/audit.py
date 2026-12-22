@@ -1509,8 +1509,21 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
 MAX_PID = 2 ** 31 - 1
 
 
-def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Signal the net relay of every open start that names one, and say what became of each.
+def _pid_there(pid: int) -> bool:
+    """Whether a process `pid` exists, asked of the kernel with signal 0: the answer when a start time cannot be read,
+    since knightd.process_started gives None for no such process and for a read that failed."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def close_relays(entries: list[dict[str, Any]], skip: Collection[object] = ()) -> list[dict[str, Any]]:
+    """Signal the net relay of every open start that names one, and say what became of each;
+    starts whose seq is in `skip` were read already.
 
     A start of an off-lab knight-net call names its relay's `pid` and the time the system says that process `started`
     (commit.entry_data). The relay is sent SIGTERM only while a process with that pid still started at that time, read
@@ -1525,10 +1538,14 @@ def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         relay = data.get("net_relay")
         if not isinstance(relay, dict):
             continue
-        pid, started = relay.get("pid"), relay.get("started")
+        # The pid only when it is a whole number: any other value never reaches a set or a signal.
+        pid = relay.get("pid") if type(relay.get("pid")) is int else None
+        started = relay.get("started")
+        if start.get("seq") in skip:
+            continue
         row: dict[str, Any] = {"start_entry": start.get("seq"), "pid": pid, "closed": False, "reason": None}
         rows.append(row)
-        if type(pid) is not int or not 0 < pid <= MAX_PID or type(started) not in (int, float):
+        if pid is None or not 0 < pid <= MAX_PID or type(started) not in (int, float):
             row["reason"] = "the start does not name a relay by a pid and a start time, so nothing was signalled"
             continue
         try:
@@ -1537,7 +1554,10 @@ def close_relays(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
             row["reason"] = f"the relay's start time could not be read ({type(exc).__name__}), so it was not signalled"
             continue
         if now is None:
-            row.update(closed=True, reason="the relay had already exited")
+            if _pid_there(pid):
+                row["reason"] = "the relay's start time could not be read, so it was not signalled"
+            else:
+                row.update(closed=True, reason="the relay had already exited")
             continue
         if now != started:
             row["reason"] = f"pid {pid} started at another time, so it is not the relay; it was not signalled"
@@ -1590,7 +1610,10 @@ def close_port_relays(done: Collection[object]) -> list[dict[str, Any]]:
         try:
             started = knightd.process_started(pid)
             if started is None:
-                row.update(closed=True, reason="the relay had already exited")
+                if _pid_there(pid):
+                    row["reason"] = "the relay's start time could not be read, so it was not signalled"
+                else:
+                    row.update(closed=True, reason="the relay had already exited")
                 continue
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -1616,7 +1639,9 @@ def _relay_gone(pid: int, started: float) -> bool:
         now = knightd.process_started(pid)
     except Exception:  # noqa: BLE001 - asked inside a kill switch
         return False
-    if now is None or now != started:
+    if now is None:
+        return not _pid_there(pid)
+    if now != started:
         return True
     try:
         if sys.platform == "darwin":
@@ -1645,7 +1670,18 @@ def confirm_relays(rows: list[dict[str, Any]], seconds: float | None = None) -> 
             row["closed"] = True
         else:
             row["reason"] = f"the relay was signalled and had not exited {RELAY_EXIT_SECONDS if seconds is None else seconds} s later"
+    # A pid a start named but could not prove, which the port's proof then signalled and saw go, is closed too.
+    closed = {row["pid"] for row in rows if row["closed"] and row["pid"] is not None}
+    for row in rows:
+        if not row["closed"] and row["pid"] in closed:
+            row.update(closed=True, reason=f"{row['reason']}; the port's holders proved it Knight's relay, and it was signalled and exited")
     return rows
+
+
+def _handled(rows: list[dict[str, Any]]) -> set[object]:
+    """The pids a halt's relay rows signalled or found gone: a pid a start named but could
+    not prove is not handled, so the port's own proof still signals it."""
+    return {row["pid"] for row in rows if row["pid"] is not None and (row.get("signalled") or row["closed"])}
 
 
 def relay_gaps(rows: list[dict[str, Any]]) -> list[str]:
@@ -1687,7 +1723,7 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # An off-lab knight-net call's route is cut first, before any daemon is reached: its relay, proved by pid and start
     # time (close_relays). A turn it leaves in the guest points at a closed port, so it fails closed.
     relays = close_relays(entries)
-    relays += close_port_relays({row["pid"] for row in relays})
+    relays += close_port_relays(_handled(relays))
     # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
     # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
     # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
@@ -1698,10 +1734,9 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
     # A call preparing as the halt landed may have started its relay after the first read; the
     # chain as it stands now and the port are read again, and only a relay not yet read is signalled.
-    seen = {row["pid"] for row in relays if row["pid"] is not None}
-    late = [row for row in close_relays(entries) if row["pid"] not in seen]
-    seen |= {row["pid"] for row in late}
-    relays += late + [row for row in close_port_relays(seen) if row["pid"] is not None or not any(r["pid"] is None for r in relays)]
+    late = close_relays(entries, skip={row["start_entry"] for row in relays if row["start_entry"] is not None})
+    relays += late
+    relays += [row for row in close_port_relays(_handled(relays)) if row["pid"] is not None or not any(r["pid"] is None for r in relays)]
     # Only now, with every kill pass finished or at its time limit on every daemon, the catch-up one too, the stopped leftovers: no kill waits on
     # a cleanup. The removal happens only once the halt file is written, so a halt whose file
     # could not be written only reports leftovers (it does not refuse new calls, so it must not hold a dead call's lease

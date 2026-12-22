@@ -1016,11 +1016,12 @@ class RouteError(DaemonError):
         self.left = left
 
 
-def relay_command(address: str, port: int) -> list[str]:
-    """The net relay for one approved IPv4 address and port, under its own sandbox profile (netrelay.sandboxed_argv)."""
+def relay_command(address: str, port: int, deadline: datetime | None = None) -> list[str]:
+    """The net relay for one approved IPv4 address and port, under its own sandbox profile (netrelay.sandboxed_argv),
+    given the call's hard deadline, which it holds on the wall clock itself."""
     from knight import netrelay
 
-    return netrelay.sandboxed_argv(address, port)
+    return netrelay.sandboxed_argv(address, port, **({"deadline": deadline.timestamp()} if deadline is not None else {}))
 
 
 def _wrapper() -> str:
@@ -1134,6 +1135,14 @@ def _end_relay(proc: subprocess.Popen[bytes], seconds: float) -> bool:
 TIMED_OUT = "did not finish within"
 
 
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    proc.wait()
+
+
 def _wrapped(argv: list[str]) -> str | None:
     """Run the wrapper once; None when it passed, why not otherwise. Its output is the guest's and is never quoted.
 
@@ -1147,12 +1156,13 @@ def _wrapped(argv: list[str]) -> str | None:
     try:
         code = proc.wait(timeout=TURN_SECONDS)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            proc.kill()
-        proc.wait()
+        _kill_group(proc)
         return f"{argv[1]} {TIMED_OUT} {TURN_SECONDS} s; it was killed with every process it started"
+    except BaseException:
+        # In its own session the wrapper no longer gets the terminal's Ctrl-C: any
+        # exception here kills its group before it is raised again.
+        _kill_group(proc)
+        raise
     return None if code == 0 else f"{argv[1]} exited {code}"
 
 
@@ -1175,11 +1185,13 @@ def relay_port_refusal(pid: int) -> str | None:
     return None
 
 
-def open_route(address: str, port: int, halted: Callable[[], bool] | None = None) -> NetRoute:
+def open_route(address: str, port: int, halted: Callable[[], bool] | None = None, deadline: datetime | None = None) -> NetRoute:
     """Start the net relay for `address` and `port`, wait for its ready line, then put the turn in the guest.
 
     `halted`, the call's engagement's halt question, is asked once the relay is ready and before the turn:
-    halted, the relay ends and no turn is made (policy).
+    halted, the relay ends and no turn is made (policy); a question that fails ends it too. The
+    call's hard deadline arms the relay's timer right at its ready line, so a deadline that falls while
+    guest root stalls the turn ends the relay, and a route whose deadline passed while it opened is refused.
 
     A RouteError otherwise, with nothing left of the route but what it names: a relay that refused (its own approval,
     exit 2, policy) or whose port is held (exit 3, infra_transient, so the call waits as a busy address does), one that
@@ -1188,7 +1200,7 @@ def open_route(address: str, port: int, halted: Callable[[], bool] | None = None
     """
     from knight import knightd, netrelay
 
-    argv = relay_command(address, port)
+    argv = relay_command(address, port, deadline)
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=route_env(), cwd="/")
@@ -1204,17 +1216,30 @@ def open_route(address: str, port: int, halted: Callable[[], bool] | None = None
         if code == netrelay.EXIT_TAKEN:
             raise RouteError(f"the net relay's port is held, so this off-lab call waits for it: {said or 'taken'}", failures.INFRA_TRANSIENT)
         raise RouteError(f"the net relay did not say it was ready within {RELAY_READY_SECONDS} s, so no turn was made", failures.INFRA_FATAL)
+    route = NetRoute(proc, knightd.process_started(proc.pid))
+    route.arm(deadline)
     shared = relay_port_refusal(proc.pid)
     if shared is not None:
+        route.disarm()
         _end_relay(proc, RELAY_CLOSE_SECONDS)
         raise RouteError(shared, failures.INFRA_FATAL)
-    if halted is not None and halted():
+    try:
+        stop = halted is not None and halted()
+    except Exception as exc:  # noqa: BLE001 - a halt question that cannot be answered ends the relay, never leaves it up
+        route.disarm()
+        _end_relay(proc, RELAY_CLOSE_SECONDS)
+        raise RouteError(f"the engagement's halt could not be read while the route to {address}:{port} opened ({type(exc).__name__}: {exc}), "
+                         "so its relay was ended and no turn was made", failures.INFRA_TRANSIENT) from None
+    if stop:
+        route.disarm()
         _end_relay(proc, RELAY_CLOSE_SECONDS)
         raise RouteError(f"the engagement was halted while the route to {address}:{port} opened, so its relay was ended and no turn was made",
                          failures.POLICY)
-    route = NetRoute(proc, knightd.process_started(proc.pid))
     turned = _wrapped(turn_command(address, port))
+    if turned is None and route.expired:
+        turned = "the call's hard deadline passed while the turn went in, and the relay was ended there"
     if turned is not None:
+        route.disarm()
         # The relay first, then the turn, as close_route does.
         _end_relay(proc, RELAY_CLOSE_SECONDS)
         unturned = _wrapped(unturn_command())
@@ -1248,6 +1273,8 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     line gives, or, when it had exited with no closed line, by its exit. A relay a halt signalled says its closed line
     with no reason, so it has not ended early.
     """
+    from knight import netrelay
+
     problems: list[str] = []
     counts: dict[str, int] = {}
     early = route.proc.poll()
@@ -1263,7 +1290,9 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     closed = event is not None and event.get("event") == "closed"
     if closed and event is not None:
         counts = {k: event[k] for k in ("connections", "refused", "failed", "to_target", "from_target") if type(event.get(k)) is int}
-        if isinstance(event.get("ended"), str) and event["ended"]:
+        if event.get("ended") == netrelay.DEADLINE:
+            route.expired = True  # the relay held the call's deadline itself
+        elif isinstance(event.get("ended"), str) and event["ended"]:
             route.ended = event["ended"][:MAX_RELAY_LINE]
     elif early is not None and not route.expired:
         route.ended = f"the net relay (pid {route.proc.pid}) exited with {early} before it was told to close, and said nothing"

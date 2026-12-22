@@ -29,10 +29,12 @@ import os
 import platform
 import shutil
 import re
+import secrets
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -368,7 +370,7 @@ def relay_port_answers(skip_loopback: bool, port: int = RELAY_PORT) -> list[str]
     problems: list[str] = []
     for address in sorted(mine):
         if str(address) == "127.0.0.1":
-            if not skip_loopback and _held_on_loopback(port):
+            if not skip_loopback and _held_on_loopback(port) and _still_held(port):
                 problems.append(f"something holds 127.0.0.1:{port}, the net relay's port, which lsof did not list (another user's socket?)")
             continue
         try:
@@ -393,6 +395,27 @@ def _held_on_loopback(port: int) -> bool:
     finally:
         probe.close()
     return False
+
+
+# How long a port read held waits before it is read again.
+PROBE_RETRY_SECONDS = 0.25
+
+
+def _still_held(port: int) -> bool:
+    """A port the bind probe read held, read again: two of Knight's own probes at once (a doctor beside a call's basis)
+    meet in the bind, and one reads a free port held, which in a call's basis marks knight-net spent. So it is waited
+    out, lsof is read again, and only a port held with no holder lsof names, twice, is a problem."""
+    for _ in range(2):
+        time.sleep(PROBE_RETRY_SECONDS * (1 + secrets.randbelow(1000) / 1000))
+        try:
+            rows, _ = _relay_port_rows()
+        except ConfineError:
+            rows = []
+        if rows:
+            return False
+        if not _held_on_loopback(port):
+            return False
+    return True
 
 
 def parent_pid(pid: int) -> int | None:

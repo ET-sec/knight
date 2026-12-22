@@ -1693,7 +1693,7 @@ def route(tmp_path, monkeypatch):
     wrapper.write_text('#!/bin/sh\necho "wrapper $*" >>"$ROUTE_LOG"\ncase "$1" in\n  turn) exit "${TURN_EXIT:-0}" ;;\n  unturn) exit "${UNTURN_EXIT:-0}" ;;\nesac\nexit 9\n')
     wrapper.chmod(0o755)
     monkeypatch.setenv("ROUTE_LOG", str(log))
-    monkeypatch.setattr(daemons, "relay_command", lambda address, port: [sys.executable, "-B", str(stub), address, str(port)])
+    monkeypatch.setattr(daemons, "relay_command", lambda address, port, deadline=None: [sys.executable, "-B", str(stub), address, str(port)])
     monkeypatch.setattr(daemons, "turn_command", lambda address, port: [str(wrapper), "turn", address, str(port)])
     monkeypatch.setattr(daemons, "unturn_command", lambda: [str(wrapper), "unturn"])
     # The port's holders, read after the relay is ready: this relay alone, unless a test says else.
@@ -1735,6 +1735,46 @@ def test_a_halt_found_once_the_relay_is_ready_ends_it_before_any_turn(route):
         daemons.open_route("203.0.113.7", 443, halted=lambda: True)
     assert caught.value.failure_class == failure.POLICY and caught.value.left is False
     assert route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
+def test_a_halt_question_that_fails_closes_the_relay(route):
+    # An error asking the halt left the relay up; it is refused and the relay ends.
+    def broken():
+        raise OSError(5, "Input/output error")
+
+    with pytest.raises(daemons.RouteError, match="halt") as caught:
+        daemons.open_route("203.0.113.7", 443, halted=broken)
+    assert caught.value.left is False and route() == ["relay 203.0.113.7 443", "relay closed"]
+
+
+def test_the_relay_is_armed_at_its_ready_line_so_a_deadline_inside_the_turn_ends_it(route, monkeypatch):
+    # The timer was armed only once open_route returned, so a deadline
+    # that fell while guest root stalled the turn left the relay carrying. It is armed right after the ready line, and
+    # a route whose deadline passed while it opened is refused.
+    from datetime import UTC, datetime, timedelta
+
+    seen = {}
+    real = daemons._wrapped
+
+    def wrapped(argv):
+        if argv[1] == "turn":
+            time.sleep(2.5)
+            seen["alive"] = seen["proc"].poll() is None
+            return None
+        return real(argv)
+
+    popen = subprocess.Popen
+
+    def recording(*a, **k):
+        proc = popen(*a, **k)
+        seen.setdefault("proc", proc)
+        return proc
+
+    monkeypatch.setattr(daemons, "_wrapped", wrapped)
+    monkeypatch.setattr(daemons.subprocess, "Popen", recording)
+    with pytest.raises(daemons.RouteError, match="deadline"):
+        daemons.open_route("203.0.113.7", 443, deadline=datetime.now(UTC) + timedelta(seconds=1))
+    assert seen["alive"] is False
 
 
 def test_a_relay_that_never_says_ready_is_killed_and_refused(route, monkeypatch):
@@ -1797,12 +1837,13 @@ def test_a_relay_told_to_close_or_closed_by_a_halt_has_not_ended_early(route):
     net = daemons.open_route("203.0.113.7", 443)
     daemons.close_route(net)
     assert net.ended is None
+    # A relay a halt signalled before its call closed it has ended early, said on the
+    # route, so the run loop fails the call unless its own engagement was halted (run.through_route).
     halted = daemons.open_route("203.0.113.7", 443)
-    halted.proc.stdin.write(b"close\n")  # as SIGTERM from a halt does: the relay closes and says its counts
-    halted.proc.stdin.flush()
+    halted.proc.send_signal(signal.SIGTERM)
     halted.proc.wait(10)
-    counts, _ = daemons.close_route(halted)
-    assert halted.ended is None and counts["connections"] == 2
+    daemons.close_route(halted)
+    assert halted.ended is not None
 
 
 # A turn past TURN_SECONDS killed only its wrapper, so the wrapper's child went on and could
@@ -1826,6 +1867,30 @@ def test_a_turn_that_timed_out_is_said_left_even_when_the_unturn_passes(route, m
     with pytest.raises(daemons.RouteError) as caught:
         daemons.open_route("203.0.113.7", 443)
     assert caught.value.left is True and "may still land" in str(caught.value)
+
+
+def test_an_interrupted_wrapper_is_killed_with_every_process_it_started(tmp_path, monkeypatch):
+    # In its own session the wrapper no longer gets the terminal's Ctrl-C, so any exception
+    # while it runs now kills its group before it is raised again.
+    marker = tmp_path / "landed"
+    wrapper = tmp_path / "slow.sh"
+    wrapper.write_text(f'#!/bin/sh\n(sleep 2; touch {marker}) &\nwait\n')
+    wrapper.chmod(0o755)
+    real_wait = subprocess.Popen.wait
+    fired = []
+
+    def wait(self, timeout=None):
+        if timeout is not None and not fired:
+            fired.append(1)
+            time.sleep(0.3)
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    with pytest.raises(KeyboardInterrupt):
+        daemons._wrapped([str(wrapper), "turn"])
+    time.sleep(3)
+    assert not marker.exists(), "the wrapper's child went on after the interrupt"
 
 
 def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):

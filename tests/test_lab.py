@@ -2006,6 +2006,16 @@ def test_lab_up_net_names_knight_nets_socket_and_the_placeholder_environment(net
     assert all(host == ["--host", f"unix://{sock}"] for host in fake.hosts)
 
 
+def test_lab_up_net_pins_the_lab_subnets_it_made(net, capsys, monkeypatch):
+    # The 5.6 read's mutants: no test held that knight lab up --net saves the pin.
+    sock, install = net
+    install()
+    pinned = []
+    monkeypatch.setattr(run, "pin_net_lab_subnets", lambda box: pinned.append(box.daemon.name))
+    assert cli.main(["lab", "up", "--net"]) == 0
+    assert pinned == ["knight-net"]
+
+
 def test_lab_up_net_with_no_knight_net_socket_is_refused(net, capsys):
     sock, install = net
     fake = install()

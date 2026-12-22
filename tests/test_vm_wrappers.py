@@ -710,7 +710,7 @@ def test_the_knight_net_wrapper_differs_from_knight_re_only_in_its_name_and_its_
     assert td == "replace" and oldd == ['  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;'], hunks[8]
     # Boot refuses anything on the net relay's port, as it refuses anything on 60022,
     # since knight-net's run profile allows that port on every address the Mac owns.
-    assert t0 == "insert" and new0 == [RELAY_PORT_REFUSAL, *RELAY_PORT_PROBE], hunks[1]
+    assert t0 == "insert" and new0 == [*RELAY_PORT_LSOF, RELAY_PORT_REFUSAL, *RELAY_PORT_PROBE], hunks[1]
     # (a) boot refuses beside knight-re where knight-re's boot refuses beside knight-net: one check, the other name.
     assert t1 == "replace" and old1 and new1 == [line.replace("knight-net", "knight-re") for line in old1], hunks[2]
     # (f) the twin marker for knight-net's own run profile, and the stamp only a boot under that profile leaves.
@@ -1539,19 +1539,57 @@ NET_RUN_RULES = [
     f'(allow network-outbound (remote tcp "localhost:{RELAY_PORT}"))',
     '(deny file-read* (literal (string-append (param "INSTANCE_DIR") "/net-run.marker")))',
 ]
-RELAY_PORT_REFUSAL = (f'  if [ -n "$(lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT} 2>/dev/null)" ]; then die "something already '
+# lsof by its absolute path, its failure said rather than read as a free port.
+RELAY_PORT_LSOF = [
+    f'  [ -x /usr/sbin/lsof ] || die "/usr/sbin/lsof is missing, so port {RELAY_PORT} cannot be read"',
+    f'  rc=0; held=$(/usr/sbin/lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT}) || rc=$?',
+    f'  [ "$rc" -le 1 ] || die "lsof could not read port {RELAY_PORT} (exit $rc)"',
+]
+RELAY_PORT_REFUSAL = (f'  if [ -n "$held" ]; then die "something already '
                       f'uses port {RELAY_PORT}, the net relay\'s port, which only Knight\'s relay holds while a call runs '
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')
 # lsof lists only the operator's own sockets, so boot also asks each of the Mac's IPv4 addresses
-# whether anything answers on the port.
-# Absolute tool paths, and a probe that cannot run, or lists no address, refuses the boot.
+# whether anything answers on the port. Absolute tool paths, ifconfig's own exit
+# status, and a probe that cannot run, or lists no address, refuses the boot.
 RELAY_PORT_PROBE = [
     f'  [ -x /usr/bin/nc ] || die "/usr/bin/nc is missing, so port {RELAY_PORT} cannot be probed for listeners lsof cannot list"',
-    '  addrs=$(/sbin/ifconfig | /usr/bin/awk \'$1 == "inet" {print $2}\') || die "ifconfig failed, so this Mac\'s addresses cannot be probed"',
+    '  ifc=$(/sbin/ifconfig) || die "ifconfig failed, so this Mac\'s addresses cannot be probed"',
+    '  addrs=$(printf \'%s\\n\' "$ifc" | /usr/bin/awk \'$1 == "inet" {print $2}\')',
     '  [ -n "$addrs" ] || die "ifconfig listed no IPv4 address, so this Mac\'s addresses cannot be probed"',
     f'  for a in $addrs; do if /usr/bin/nc -z -G 1 "$a" {RELAY_PORT} 2>/dev/null; then '
     f'die "something answers on $a:{RELAY_PORT}, the net relay\'s port, which lsof did not list (another user\'s socket?)"; fi; done',
 ]
+
+
+def _probe_run(tmp_path, ifconfig: str | None, nc: str | None) -> subprocess.CompletedProcess[str]:
+    """The boot's probe lines run alone, with ifconfig and nc stood in by scripts (or missing when None)."""
+    lines = []
+    for line in RELAY_PORT_PROBE:
+        for real, name, body in (("/sbin/ifconfig", "ifconfig", ifconfig), ("/usr/bin/nc", "nc", nc)):
+            fake = tmp_path / name
+            if body is not None:
+                fake.write_text(body)
+                fake.chmod(0o755)
+            line = line.replace(real, str(fake))
+        lines.append(line)
+    script = "set -eu\ndie() { echo \"knight-net: $*\" >&2; exit 1; }\n" + "\n".join(lines) + "\n"
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30, check=False)
+
+
+def test_the_boot_probe_refuses_without_nc_without_ifconfig_and_without_an_address(tmp_path):
+    listed = "#!/bin/sh\necho 'lo0: flags=8049'\necho '\tinet 127.0.0.1 netmask 0xff000000'\n"
+    quiet = "#!/bin/sh\nexit 1\n"
+    assert _probe_run(tmp_path, listed, quiet).returncode == 0
+    (tmp_path / "nc").unlink()
+    missing = _probe_run(tmp_path, listed, None)
+    assert missing.returncode == 1 and "nc is missing" in missing.stderr
+    failed = _probe_run(tmp_path, "#!/bin/sh\nexit 3\n", quiet)
+    assert failed.returncode == 1 and "ifconfig failed" in failed.stderr
+    empty = _probe_run(tmp_path, "#!/bin/sh\necho 'lo0: flags=8049'\n", quiet)
+    assert empty.returncode == 1 and "no IPv4 address" in empty.stderr
+    answered = _probe_run(tmp_path, listed, "#!/bin/sh\nexit 0\n")
+    assert answered.returncode == 1 and "something answers on 127.0.0.1" in answered.stderr
+
 
 
 # The turn, one fixed root script in the guest per off-lab call. The wrapper's

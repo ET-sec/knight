@@ -14190,7 +14190,7 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
     class Proc:
         pid = 4242
 
-    def open_route(address, port, halted=None):
+    def open_route(address, port, halted=None, deadline=None):
         seen.append(("open", address, port, [e["kind"] for e in audit.read("lab-001")], len(net.tools)))
         if fail is not None:
             raise fail
@@ -14343,7 +14343,7 @@ def test_a_held_off_lab_call_whose_route_close_is_not_confirmed_is_recorded_unst
     _route(monkeypatch, net, problems=["the turn in knight-net's guest could not be confirmed removed (unturn exited 1)"])
     hold = Hold()
     opened = daemons.open_route
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: [opened(address, port), hold.arm()][0])
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: [opened(address, port), hold.arm()][0])
     result = run.execute(dict(OFF_LAB_ZAP), _net_off_lab_scope(), Path("unused.pub"), prover=World().prover(), held=hold)
     assert not result.held_back, "handed back with no record while its turn may still stand"
     assert result.record is not None and result.failure_class == failure.INFRA_TRANSIENT, result.reasons
@@ -24366,7 +24366,7 @@ def _routed(monkeypatch, problems=()):
     class Proc:
         pid = 4242
 
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}, list(problems)))
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     # The Mac-side generation vm/knight-net.sh create writes, and its spent mark written.
@@ -24510,7 +24510,7 @@ def test_a_relay_that_ended_before_the_call_did_fails_the_call(monkeypatch):
         route.ended = "its listener failed (EINVAL)"
         return {"connections": 1, "refused": 0, "to_target": 3, "from_target": 0}, []
 
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
     monkeypatch.setattr(daemons, "close_route", close_route)
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     extra: dict = {}
@@ -24567,7 +24567,7 @@ def test_a_call_whose_relay_refused_or_failed_a_connection_says_so(monkeypatch):
     class Proc:
         pid = 4242
 
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
     monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 3, "refused": 2, "failed": 1, "to_target": 1, "from_target": 1}, []))
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     extra: dict = {}
@@ -24585,7 +24585,7 @@ def test_a_halted_engagement_opens_no_route(monkeypatch):
     opened = []
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
     monkeypatch.setattr(audit, "halted", lambda engagement, *a, **k: True)
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: opened.append(1))
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: opened.append(1))
     with pytest.raises(daemons.RouteError, match="halted") as caught:
         run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: "ran")
     assert opened == [] and caught.value.failure_class == failure.POLICY
@@ -24599,7 +24599,7 @@ def test_the_route_is_handed_the_engagements_halt_question(monkeypatch):
     class Proc:
         pid = 4242
 
-    def open_route(address, port, halted=None):
+    def open_route(address, port, halted=None, deadline=None):
         assert halted is not None and halted() is False
         return daemons.NetRoute(Proc(), 1.0, turned=True)
 
@@ -24625,7 +24625,7 @@ def _live_relay():
 
 def _live(monkeypatch, route):
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
-    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None: route)
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: route)
     monkeypatch.setattr(daemons, "_wrapped", lambda argv: None)
 
 
@@ -24678,3 +24678,104 @@ def test_a_relay_signalled_mid_call_fails_the_call_unless_its_own_engagement_is_
     finally:
         route.proc.kill()
     assert extra["net_relay"]["ended"] == "signalled"
+
+
+# A first pin whose write failed left an empty pin, and every later call
+# on that knight-net was refused; it is removed, and the next knight lab up --net pins it.
+def test_a_pin_whose_first_write_fails_leaves_nothing_behind(home, monkeypatch):
+    import errno
+
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    box = _NetBox(["172.18.0.0/16"])
+    real = paths._write_all
+    monkeypatch.setattr(paths, "_write_all", lambda fd, data: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+    with pytest.raises(OSError):
+        run.pin_net_lab_subnets(box)
+    assert not run.net_lab_pin_path(GENERATION).exists()
+    monkeypatch.setattr(paths, "_write_all", real)
+    run.pin_net_lab_subnets(box)
+    assert run.network_for("172.18.0.5", box) == run.lab.NETWORK
+    assert run.NetStampError in cli.REFUSALS
+
+
+def test_the_spend_mark_says_a_route_was_opened_not_that_a_call_went_off_the_lab():
+    # The mark is written once the route opens, before any tool runs or the commit decides.
+    said = run.SPENT_OFF_LAB.format(engagement="lab-001")
+    assert "an off-lab route was opened" in said and "went off the lab" not in said
+
+
+def test_every_knight_net_spend_marks_the_generation_too(monkeypatch):
+    # The marks for "a call may still run" and "confinement rows failed" went by the guest's
+    # daemon id alone. Every knight-net spend now goes through mark_knight_net_spent, which marks both.
+    marked = []
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: marked.append(("stamp", daemon_id)) or None)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: marked.append(("generation", generation)) or None)
+    assert run.mark_knight_net_spent("net-1", "lab-001", "why") is None
+    assert marked == [("stamp", "net-1"), ("generation", GENERATION)]
+    source = Path(run.__file__).read_text(encoding="utf-8")
+    assert source.count("mark_net_spent(") == 2  # its definition and mark_knight_net_spent's one call
+
+
+# The raise for an early end threw the tool step's outcome away, its unstopped mark too.
+def test_a_relay_that_ended_early_keeps_the_outcomes_unstopped_and_a_stop_stands(monkeypatch):
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.ended = "its listener failed (EINVAL)"
+        return {}, []
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1.0, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    extra: dict = {}
+    with pytest.raises(container.RunError):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True, cleanup="the guard may still stand"))
+    assert extra["unstopped"] is True
+    stopped = container.Outcome(stopped="engagement halted by kill switch")
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped) is stopped
+
+
+# The 5.6 read's surviving mutants: each fail-closed read and each count it named, held by a test.
+def test_a_pin_that_cannot_be_read_refuses_the_call(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_lab_pin_path(GENERATION)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json")
+    with pytest.raises(daemons.DaemonError, match="cannot be read"):
+        run.network_for("172.18.0.5", _NetBox(["172.18.0.0/16"]))
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(daemons.DaemonError, match="cannot be read"):
+        run.network_for("172.18.0.5", _NetBox(["172.18.0.0/16"]))
+
+
+def test_a_spent_mark_that_cannot_be_read_refuses_the_call(home, monkeypatch):
+    monkeypatch.setattr(run, "net_generation", lambda: GENERATION)
+    path = run.net_generation_spent_path(GENERATION)
+    path.mkdir(parents=True)
+    refused = run.net_stamp_refusal("net-1", "lab-001")
+    assert refused is not None and "cannot read" in refused
+
+
+def test_a_generation_marked_twice_is_marked_and_no_generation_marks_the_stamp_alone(home, monkeypatch):
+    assert run.mark_generation_spent(GENERATION, "first") is None and run.mark_generation_spent(GENERATION, "again") is None
+    marked = []
+    monkeypatch.setattr(run, "net_generation", lambda: None)
+    monkeypatch.setattr(run, "mark_net_spent", lambda daemon_id, engagement, why: marked.append(daemon_id) or None)
+    monkeypatch.setattr(run, "mark_generation_spent", lambda generation, why: pytest.fail("no generation to mark"))
+    assert run.mark_knight_net_spent("net-1", "lab-001", "why") is None and marked == ["net-1"]
+
+
+def test_the_lab_subnets_every_call_reads_are_the_pinned_ones():
+    source = Path(run.__file__).read_text(encoding="utf-8")
+    # network_for, the IPv6 path check and the IPv6 name lookup; box.lab_subnets() is read only by the pin's own two.
+    assert source.count("pinned_lab_subnets(box)") == 3 and source.count("box.lab_subnets()") == 2
+
+
+def test_a_close_with_time_left_before_the_deadline_gets_only_that_time():
+    from datetime import UTC, datetime
+
+    left = daemons._close_seconds(datetime.now(UTC) + timedelta(seconds=3))
+    assert 2 < left <= 3 and daemons._close_seconds(None) == daemons.RELAY_CLOSE_SECONDS

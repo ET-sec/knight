@@ -40,6 +40,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 from collections.abc import Callable
 from types import FrameType
 
@@ -314,7 +315,7 @@ def default_gateways(platform: str | None = None) -> frozenset[ipaddress.IPv4Add
     raise RelayError(f"cannot read this machine's default gateways on {platform}: the relay reads them on macOS and Linux alone")
 
 
-def sandboxed_argv(address: str, port: int, *, python: str | None = None) -> list[str]:
+def sandboxed_argv(address: str, port: int, *, python: str | None = None, deadline: float | None = None) -> list[str]:
     """The command that starts one call's relay under its own profile, vm/sandbox-netrelay.sb, on macOS.
 
     The profile's two parameters come first. `PYTHON` is the one program the profile lets sandbox-exec start, as a
@@ -342,7 +343,7 @@ def sandboxed_argv(address: str, port: int, *, python: str | None = None) -> lis
     if not profile.is_file():
         raise RelayError(f"the relay's sandbox profile {profile} is not there, and the relay never runs without it")
     return [SANDBOX_EXEC, "-D", f"PYTHON={real}", "-D", f"PORT={port}", "-f", str(profile),
-            given, "-B", "-m", "knight.netrelay", address, str(port)]
+            given, "-B", "-m", "knight.netrelay", address, str(port), *(["--deadline", repr(float(deadline))] if deadline is not None else [])]
 
 
 def no_delay(sock: socket.socket) -> None:
@@ -375,6 +376,8 @@ ACCEPT_GOES_ON = frozenset({errno.ECONNABORTED, errno.EINTR, errno.EAGAIN, errno
 ACCEPT_WAIT_SECONDS = 0.05
 # What the closed line says when a signal, never the run loop's close line, ended the relay.
 SIGNALLED = "signalled"
+# What it says when the call's hard deadline, read on the wall clock, ended it.
+DEADLINE = "deadline"
 
 
 class Relay:
@@ -385,8 +388,11 @@ class Relay:
     """
 
     def __init__(self, address: str, port: int, *, listen_port: int = RELAY_PORT,
-                 dial: Callable[[str, int], socket.socket] = dial) -> None:
+                 dial: Callable[[str, int], socket.socket] = dial, deadline: float | None = None) -> None:
         self.address = address
+        # The call's hard deadline, seconds since the epoch on the wall clock, which serve() reads on every poll, so a
+        # sleep of the Mac that stops the run loop's monotonic timer does not keep the relay carrying.
+        self.deadline = deadline
         self.to = port
         self._listen_port = listen_port
         self._dial = dial
@@ -455,6 +461,9 @@ class Relay:
         if listener is None:
             raise RelayError("the relay is not listening")
         while not (self._stop.is_set() or self._signalled):
+            if self.deadline is not None and time.time() >= self.deadline:
+                self.ended = DEADLINE
+                break
             try:
                 client, _ = listener.accept()
             except TimeoutError:
@@ -468,7 +477,7 @@ class Relay:
                 self.ended = f"its listener failed ({errno.errorcode.get(exc.errno or 0, exc.errno)}: {exc.strerror or exc})"
                 break
             with self._lock:
-                full = self._carrying >= MAX_OPEN or self._stop.is_set()
+                full = self._carrying >= MAX_OPEN or self._stop.is_set() or self._signalled
                 if full:
                     self._counts["refused"] += 1
                 else:
@@ -596,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("address")
     parser.add_argument("port")
     parser.add_argument("--listen-port", type=int, default=RELAY_PORT)
+    parser.add_argument("--deadline", type=float, default=None, help="the call's hard deadline, seconds since the epoch")
     args = parser.parse_args(argv)
     port: object = int(args.port) if args.port.isascii() and args.port.isdigit() else args.port
     try:
@@ -603,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     except RelayError as exc:
         _say({"event": "refused", "reason": str(exc)})
         return EXIT_REFUSED
-    box = Relay(address, to, listen_port=args.listen_port)
+    box = Relay(address, to, listen_port=args.listen_port, deadline=args.deadline)
     try:
         box.open()
     except RelayError as exc:
