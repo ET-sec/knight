@@ -10313,6 +10313,34 @@ def test_section_7_names_an_api_map_whose_script_list_the_cap_cut_in_both_tiers(
     assert SCAN["target"] not in clean_seven
 
 
+# A browser map (profile browser) notes its cut on the page list (api_map_pages), and section 7 read
+# only api_map_scripts, so a browser map cut at the page cap printed no line and a map of the first pages read as a map
+# of the origin. Section 7 now reads the page list of such a call, worded as page paths, and a cut note whose call holds
+# neither list prints a line that says the count was not recorded, never nothing. Failed before: no line for either.
+def test_section_7_names_a_browser_map_cut_at_the_page_cap_and_a_cut_with_no_list(home, signed):
+    sealed.key(ENGAGEMENT)
+    cap = parse.MAX_API_PAGES
+    paths = [f"/p{i:03}" for i in range(cap)]
+    for run_id, found, listed in (("b1", cap + 5, {"api_map_pages": paths}), ("b2", 2, {"api_map_pages": paths[:2]}),
+                                  ("b3", cap + 1, {})):
+        call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "api-map", "profile": "browser",
+                "target": SCAN["target"], "inputs": {"scheme": "http", "port": 3000}, "resolved_address": APPROVED, **listed}
+        ev = run.store_evidence(ENGAGEMENT, run_id.encode())
+        run.write_record(run.Result("done", call, evidence_sha256=ev, api_endpoints=[]),
+                         {"api_map": {"found": found, "cut": found > cap}})
+    full, clean = both_tiers(signed)
+    pages = (f"the crawl records named {cap + 5} page paths and the mapper was handed the first {cap}, so an endpoint "
+             "only a later page reaches is not in the map.")
+    unknown = ("the record says the cap cut the mapper's list, but the call holds no list of what it was handed, so "
+               "the map is not whole and its count is not recorded.")
+    for tier in (full, clean):
+        seven = text_of(section(tier, 7).encode())
+        assert f", lane web, tool api-map, profile browser, 1 call: {pages}" in seven, seven
+        assert f", lane web, tool api-map, profile browser, 1 call: {unknown}" in seven, seven
+        assert seven.count("Not mapped whole: ") == 2, seven
+    assert SCAN["target"] not in text_of(section(clean, 7).encode())
+
+
 # --- A fixed finding in the report ----------------------------------------------------
 # The report's signed statement listed verified, dropped and candidates, so a finding a
 # retest showed fixed, a weakness that was verified, was in no signed list; section 6 printed it as "Not verified" with a
