@@ -284,7 +284,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "refused for the one call, as policy, and the run goes on", "any call off macOS", "an IPv6 target",
                    "an OAST scan", "a profile that names no `egress_port`", "as `infra_transient`, which no run credential counts",
                    "run one at a time", "listening on `127.0.0.1:60023`", "dialling only the call's approved address and port",
-                   "names the relay's pid and start time", "the turn is removed and then the relay closes before the call is recorded",
+                   "names the relay's pid and start time", "the relay closes first, under the call's hard deadline, and then the turn is removed, before the call is recorded",
                    "marks the call `unstopped`", "refuses the call before its claim", "never signals a pid",
                    "An exploit class call off the lab marks the daemon spent"):
         assert phrase in checks, f"runtime.md's knight-net checks do not say {phrase!r}"

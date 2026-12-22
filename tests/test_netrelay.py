@@ -683,6 +683,67 @@ def test_the_command_line_closes_on_its_close_line_and_frees_its_port(home: Path
     assert _free(port)
 
 
+# The handler main() installs for SIGTERM and SIGINT called close(), which takes the lock serve()
+# holds, so a signal landing inside that block hung the relay with its listener open (the reader forced it, and
+# measured 402 of 42,282 signals landing there under an accept flood). The handler only marks the relay stopped; the
+# accept loop sees it within POLL_SECONDS and main() closes the relay outside the signal. The child below raises the
+# signal at the one moment that hung it, while serve() holds the lock, with stand-in sockets and no network.
+SIGNAL_IN_THE_LOCK = r"""
+import faulthandler, os, signal, sys
+from knight import netrelay
+
+class Sock:
+    def settimeout(self, t): pass
+    def setsockopt(self, *a): pass
+    def shutdown(self, how): pass
+    def close(self): pass
+
+class Listener:
+    def __init__(self): self.n = 3
+    def accept(self):
+        if self.n <= 0:
+            raise TimeoutError()
+        self.n -= 1
+        return Sock(), None
+    def close(self): self.n = 0
+    def getsockname(self): return ("127.0.0.1", 1)
+
+def no_dial(address, port):
+    raise OSError("no network here")
+
+box = netrelay.Relay("192.0.2.1", 9, dial=no_dial)
+box._listener = Listener()
+handler = netrelay.on_signal(box)
+signal.signal(signal.SIGTERM, handler)
+real = box._stop
+
+class Stop:
+    def is_set(self):
+        if box._lock.locked():
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real.is_set()
+    def set(self): real.set()
+
+box._stop = Stop()
+faulthandler.dump_traceback_later(8, exit=True)
+box.serve()
+box.close()
+print("closed cleanly", flush=True)
+"""
+
+
+def test_a_signal_landing_while_serve_holds_its_lock_ends_the_relay_and_never_hangs_it(home: Path) -> None:
+    proc = subprocess.run([sys.executable, "-B", "-c", SIGNAL_IN_THE_LOCK], capture_output=True, text=True, timeout=60,
+                          env=childenv.child_env(home), cwd=ROOT, check=False)
+    assert proc.returncode == 0 and proc.stdout.strip() == "closed cleanly", (proc.returncode, proc.stdout, proc.stderr[-2000:])
+    # The handler marks the relay stopped and does nothing else: it takes no lock and closes nothing.
+    box = netrelay.Relay("192.0.2.1", 9)
+    netrelay.on_signal(box)(signal.SIGTERM, None)
+    assert box._stop.is_set() and box._listener is None
+    source = (ROOT / "src" / "knight" / "netrelay.py").read_text(encoding="utf-8")
+    assert "signal.signal(signal.SIGTERM, on_signal(box))" in source and "signal.signal(signal.SIGINT, on_signal(box))" in source
+
+
 def test_the_command_line_closes_on_sigterm(home: Path) -> None:
     proc = _start(home, GLOBAL, "443", "--listen-port", "0")
     port = int(_ready(proc)["port"])  # type: ignore[call-overload]

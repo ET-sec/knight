@@ -77,6 +77,7 @@ import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
@@ -1165,8 +1166,9 @@ def open_route(address: str, port: int) -> NetRoute:
     route = NetRoute(proc, knightd.process_started(proc.pid))
     turned = _wrapped(turn_command(address, port))
     if turned is not None:
-        unturned = _wrapped(unturn_command())
+        # The relay first, then the turn, as close_route does.
         _end_relay(proc, RELAY_CLOSE_SECONDS)
+        unturned = _wrapped(unturn_command())
         left = f"; the turn could not be confirmed removed ({unturned})" if unturned else ""
         raise RouteError(f"the turn for {address}:{port} did not go in ({turned}), so the call does not start{left}", failures.INFRA_FATAL,
                          left=unturned is not None)
@@ -1174,15 +1176,24 @@ def open_route(address: str, port: int) -> NetRoute:
     return route
 
 
-def close_route(route: NetRoute) -> tuple[dict[str, int], list[str]]:
-    """Remove the turn, then close the relay: the relay's counts as its closed line gives them ({} when none came),
-    and why any step was not confirmed (empty when all were). A relay a halt already ended is confirmed gone."""
+def _close_seconds(deadline: datetime | None) -> float:
+    """How long the relay may take to close: RELAY_CLOSE_SECONDS, cut to what is left before the call's hard deadline,
+    and none once it has passed, when the relay is killed at once."""
+    if deadline is None:
+        return RELAY_CLOSE_SECONDS
+    return max(0.0, min(RELAY_CLOSE_SECONDS, (deadline - datetime.now(UTC)).total_seconds()))
+
+
+def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict[str, int], list[str]]:
+    """Close the relay, then remove the turn (amending plan r2's order): the relay's counts as its
+    closed line gives them ({} when none came), and why any step was not confirmed (empty when all were).
+
+    The relay goes first and under the call's hard deadline (`deadline`): it is told to close and given what is left
+    before the deadline, then killed, so nothing is carried to the approved address past it, however long guest root
+    makes the unturn take; a turn with no relay behind it reaches a closed port. A relay a halt already ended is
+    confirmed gone.
+    """
     problems: list[str] = []
-    if route.turned:
-        unturned = _wrapped(unturn_command())
-        if unturned is not None:
-            problems.append(f"the turn in knight-net's guest could not be confirmed removed ({unturned})")
-        route.turned = False
     counts: dict[str, int] = {}
     if route.proc.poll() is None:
         try:
@@ -1191,10 +1202,15 @@ def close_route(route: NetRoute) -> tuple[dict[str, int], list[str]]:
                 route.proc.stdin.flush()
         except OSError:
             pass
-        event = _relay_line(route.proc, RELAY_CLOSE_SECONDS)
+        event = _relay_line(route.proc, _close_seconds(deadline))
         if event is not None and event.get("event") == "closed":
             counts = {k: event[k] for k in ("connections", "refused", "to_target", "from_target") if type(event.get(k)) is int}
-    if not _end_relay(route.proc, RELAY_CLOSE_SECONDS):
+    if not _end_relay(route.proc, _close_seconds(deadline)):
         problems.append(f"the net relay (pid {route.proc.pid}) did not exit")
+    if route.turned:
+        unturned = _wrapped(unturn_command())
+        if unturned is not None:
+            problems.append(f"the turn in knight-net's guest could not be confirmed removed ({unturned})")
+        route.turned = False
     return counts, problems
 

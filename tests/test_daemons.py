@@ -1706,8 +1706,8 @@ def test_the_route_starts_the_relay_then_the_turn_and_names_the_relay_by_pid_and
         assert net.record() == {"pid": net.proc.pid, "started": knightd.process_started(net.proc.pid)} and net.record()["started"] is not None
     finally:
         counts, problems = daemons.close_route(net)
-    # Closed in the other order: the turn goes first, then the relay, whose counts come back.
-    assert route()[2:] == ["wrapper unturn", "relay closed"]
+    # The relay closes first, so nothing is carried while the turn is removed, then the turn goes.
+    assert route()[2:] == ["relay closed", "wrapper unturn"]
     assert counts == {"connections": 2, "refused": 0, "to_target": 10, "from_target": 20} and problems == []
     assert net.proc.poll() is not None
 
@@ -1737,7 +1737,7 @@ def test_a_turn_that_fails_closes_the_relay_and_removes_what_it_can(route, monke
     with pytest.raises(daemons.RouteError, match="turn") as caught:
         daemons.open_route("203.0.113.7", 443)
     assert caught.value.failure_class == failure.INFRA_FATAL and caught.value.left is False
-    assert route() == ["relay 203.0.113.7 443", "wrapper turn 203.0.113.7 443", "wrapper unturn", "relay closed"]
+    assert route() == ["relay 203.0.113.7 443", "wrapper turn 203.0.113.7 443", "relay closed", "wrapper unturn"]
 
 
 def test_a_turn_that_fails_and_cannot_be_removed_says_something_may_be_left(route, monkeypatch):
@@ -1754,7 +1754,7 @@ def test_a_close_that_cannot_remove_the_turn_is_not_confirmed(route, monkeypatch
     _, problems = daemons.close_route(net)
     assert len(problems) == 1 and "turn" in problems[0]
     # The relay is closed all the same.
-    assert route()[-1] == "relay closed" and net.proc.poll() is not None
+    assert route()[-2:] == ["relay closed", "wrapper unturn"] and net.proc.poll() is not None
 
 
 def test_a_relay_that_ignores_its_close_is_killed_and_its_end_is_confirmed(route, monkeypatch):
@@ -1813,3 +1813,19 @@ def test_the_relay_port_refusal_needs_this_relay_alone_on_the_port(monkeypatch):
     # A read that cannot look refuses.
     monkeypatch.setattr(confine, "relay_port_problems", lambda: (_ for _ in ()).throw(confine.ConfineError("could not list the holders of port 60023 (lsof failed or timed out)")))
     assert "lsof failed" in daemons.relay_port_refusal(4242)
+
+
+def test_a_route_past_its_hard_deadline_ends_its_relay_at_once_before_the_turn(route, monkeypatch):
+    # The relay is closed first and under the call's hard deadline, so guest root cannot reach
+    # the approved address past it while the turn is removed: a deadline already passed kills a relay that ignores its
+    # close at once, never after RELAY_CLOSE_SECONDS, and only then does the unturn run.
+    from datetime import UTC, datetime, timedelta
+
+    monkeypatch.setenv("RELAY_MODE", "deaf")
+    monkeypatch.setattr(daemons, "RELAY_CLOSE_SECONDS", 30)
+    net = daemons.open_route("203.0.113.7", 443)
+    started = time.monotonic()
+    counts, problems = daemons.close_route(net, deadline=datetime.now(UTC) - timedelta(seconds=1))
+    assert time.monotonic() - started < 10 and net.proc.poll() is not None
+    assert counts == {} and problems == []
+    assert route()[-1] == "wrapper unturn"

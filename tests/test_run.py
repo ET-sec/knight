@@ -14193,8 +14193,8 @@ def _route(monkeypatch, net, *, fail=None, problems=(), off_lab=True):
             raise fail
         return daemons.NetRoute(Proc(), 1766300000.5, turned=True)
 
-    def close_route(route):
-        seen.append(("close", [e["kind"] for e in audit.read("lab-001")], len(net.tools)))
+    def close_route(route, deadline=None):
+        seen.append(("close", [e["kind"] for e in audit.read("lab-001")], len(net.tools), deadline))
         return {"connections": 1, "refused": 0, "to_target": 5, "from_target": 7}, list(problems)
 
     monkeypatch.setattr(daemons, "open_route", open_route)
@@ -14223,6 +14223,8 @@ def test_an_off_lab_knight_net_call_runs_through_the_relay_and_the_turn(home, tm
     (opened, closed) = seen
     assert opened[:3] == ("open", "203.0.113.7", 3000) and "call_started" not in opened[3] and opened[4] == 0
     assert closed[0] == "close" and "call_started" in closed[1] and closed[2] == 1
+    # The relay closes under the call's hard deadline.
+    assert closed[3] is not None and closed[3].tzinfo is not None
     (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call_started"]
     assert start["relay"] == {"pid": 4242, "started": 1766300000.5} and start["address"] == "203.0.113.7"
     record = json.loads(sealed.text(result.record))
@@ -24337,7 +24339,7 @@ def _routed(monkeypatch, problems=()):
         pid = 4242
 
     monkeypatch.setattr(daemons, "open_route", lambda address, port: daemons.NetRoute(Proc(), 1766300000.5, turned=True))
-    monkeypatch.setattr(daemons, "close_route", lambda route: ({"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}, list(problems)))
+    monkeypatch.setattr(daemons, "close_route", lambda route, deadline=None: ({"connections": 0, "refused": 0, "to_target": 0, "from_target": 0}, list(problems)))
     monkeypatch.setattr(audit, "entries", lambda engagement: [])
 
 

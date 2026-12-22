@@ -2444,14 +2444,15 @@ def routes_off_lab(ident: dict[str, Any], network: str) -> bool:
 
 
 def through_route(routed: bool, engagement: str, address: str, port: object, extra: dict[str, Any], run_tool: Callable[[], container.Outcome], *,
-                  daemon_id: str = "", spend: bool = False) -> container.Outcome:
+                  daemon_id: str = "", spend: bool = False, deadline: datetime | None = None) -> container.Outcome:
     """box.run for an off-lab call on knight-net, `routed`, inside its route; for any other call, box.run alone.
 
     After every refusal before it and just before box.run, so before the claim:
     the relay slot is asked of the chain (correction 2; commit.check asks it again under the chain's lock), then the
     relay opens and the turn goes in (daemons.open_route). The relay's pid and start time go in `extra` at once, so the
     call's start names them (commit.entry_data) and a halt can close it (audit.close_relays). Whatever box.run does, the
-    turn goes, then the relay closes, before the caller records anything; the relay's counts join `extra["relay"]`. A
+    relay closes, under the call's hard deadline `deadline`, then the turn goes, before the caller
+    records anything; the relay's counts join `extra["relay"]`. A
     turn or relay whose end is not confirmed, here or when the route failed to open, marks the call unstopped, which
     spends the daemon through the chain (net_chain_refusal). A route that cannot open raises daemons.RouteError, whose
     class the caller refuses the call with. An exploit class call (`spend`) whose route opened marks knight-net's daemon
@@ -2476,7 +2477,7 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
     try:
         return run_tool()
     finally:
-        counts, unconfirmed = daemons.close_route(route)
+        counts, unconfirmed = daemons.close_route(route, deadline=deadline)
         extra["relay"] = {**route.record(), **counts, "closed": not unconfirmed, **({"unconfirmed": unconfirmed} if unconfirmed else {})}
         if unconfirmed:
             extra["unstopped"] = True
@@ -6095,7 +6096,7 @@ def _execute(
                 **({} if token is None and password is None else {"credential": token if token is not None else (owner_password, password) if owner_password is not None else password}),
                 **({} if launch is None else {"egress": launch}), **_lab_bundle(prof, network, extra, inputs.get("scheme") if account else _signed_scheme(call.get("lane"), mcp, ai)),
                 **({} if model_pipe is None else {"consume": model_pipe.consume, "pipe": model_pipe.feed}), **({} if relay_tag is None else {"relay": relay_for(relay_tag, address, egress_port, target)}),
-            ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit"))
+            ), daemon_id=ident["id"], spend=call_class(call, prof, catalog_raw) == "exploit", deadline=hard))
         except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], getattr(exc, "failure_class", failure.INFRA_TRANSIENT))
         except (egress.ProxyError, relaycall.RelayError) as exc:

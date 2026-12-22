@@ -509,7 +509,8 @@ class Relay:
                 pass
 
     def close(self) -> None:
-        """Stop accepting, close the listener and every connection; safe to call twice and from a signal handler."""
+        """Stop accepting, close the listener and every connection; safe to call twice. Never from a signal handler: it
+        takes the lock serve() holds (on_signal)."""
         self._stop.set()
         with self._lock:
             live = list(self._live)
@@ -546,6 +547,20 @@ def _watch(box: Relay) -> None:
     box.close()
 
 
+def on_signal(box: Relay) -> Callable[[int, FrameType | None], None]:
+    """The relay's SIGTERM and SIGINT handler: it marks the relay stopped and does nothing else.
+
+    A handler that closed the relay took the lock serve() holds, so a signal landing inside that block hung the relay
+    with its listener open. serve() sees the mark within POLL_SECONDS and returns, and main() closes the relay outside
+    the signal.
+    """
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        box._stop.set()
+
+    return stop
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m knight.netrelay", description="one off-lab knight-net call's relay")
     parser.add_argument("address")
@@ -565,11 +580,8 @@ def main(argv: list[str] | None = None) -> int:
         _say({"event": "refused", "reason": str(exc)})
         return EXIT_TAKEN
 
-    def stop(signum: int, frame: FrameType | None) -> None:
-        box.close()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, on_signal(box))
+    signal.signal(signal.SIGINT, on_signal(box))
     threading.Thread(target=_watch, args=(box,), daemon=True).start()
     _say({"event": "ready", "listen": f"{LISTEN}:{box.port}", "port": box.port, "to": f"{address}:{to}"})
     box.serve()
