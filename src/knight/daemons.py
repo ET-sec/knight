@@ -1270,8 +1270,9 @@ def close_route(route: NetRoute, deadline: datetime | None = None) -> tuple[dict
     confirmed gone.
 
     A relay that ended before it was told to is said in `route.ended`: by the reason its closed
-    line gives, or, when it had exited with no closed line, by its exit. A relay a halt signalled says its closed line
-    with no reason, so it has not ended early.
+    line gives, or, when it had exited with no closed line, by its exit. A relay a halt signalled says
+    `ended: signalled`, which is an early end too (run.through_route fails the call unless its own engagement is halted).
+    A relay that ended at its own wall-clock deadline says `ended: deadline`, read as `route.expired`.
     """
     from knight import netrelay
 

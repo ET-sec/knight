@@ -749,6 +749,16 @@ def test_a_relay_line_joins_the_halts_other_lines_and_never_replaces_them(home, 
     assert any("reached no Docker daemon" in line for line in doc["incomplete"]) and any("lsof failed" in line for line in doc["incomplete"])
 
 
+def test_a_failed_second_read_of_the_port_is_said_beside_a_start_with_no_pid(home, idle_daemons, monkeypatch):
+    # The 5.6 follow-up's C: a pid-less row from a malformed start hid the second port read's
+    # failure. Rows are compared by their reasons, never by the missing pid.
+    _relay_start([1], 1.0)
+    reads = iter([([], None), ([], "the relay port's holders could not be read: lsof failed")])
+    monkeypatch.setattr(audit, "port_relays", lambda: next(reads))
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert any("lsof failed" in line for line in doc["incomplete"]), doc["incomplete"]
+
+
 def test_port_relays_reads_nothing_off_macos(monkeypatch):
     monkeypatch.setattr(audit.sys, "platform", "linux")
     assert audit.port_relays() == ([], None)

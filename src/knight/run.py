@@ -2586,6 +2586,11 @@ def through_route(routed: bool, engagement: str, address: str, port: object, ext
         extra["unstopped"] = True
     if route.ended and not getattr(outcome, "stopped", None) and not (route.ended == netrelay.SIGNALLED and _halted_or_not(engagement)):
         raise container.RunError(f"the net relay ended before the call did ({route.ended}), so the tool met a closed port where the target stood")
+    if route.expired and not getattr(outcome, "stopped", None):
+        # The relay ended at the deadline (its timer, or its own wall clock after a sleep of the
+        # Mac), so whatever the tool met after it was a closed port, never the target's answer.
+        raise container.RunError("the call's hard deadline passed while it ran, and the net relay ended there, so the tool met a closed port "
+                                 "where the target stood")
     return outcome
 
 

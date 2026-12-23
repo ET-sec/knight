@@ -1893,6 +1893,12 @@ def test_an_interrupted_wrapper_is_killed_with_every_process_it_started(tmp_path
     assert not marker.exists(), "the wrapper's child went on after the interrupt"
 
 
+def test_close_routes_doc_says_a_signalled_relay_has_ended_early():
+    # The 5.6 follow-up's G: the docstring said a relay a halt signalled has not ended early.
+    doc = " ".join(daemons.close_route.__doc__.split())
+    assert "so it has not ended early" not in doc and "`ended: signalled`" in doc
+
+
 def test_the_routes_commands_are_the_relays_sandboxed_one_and_the_wrappers_turn(monkeypatch):
     from knight import gate, netrelay
 

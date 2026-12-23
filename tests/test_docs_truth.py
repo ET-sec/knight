@@ -295,6 +295,7 @@ def test_decision_0020_records_knight_nets_route_off_the_lab_through_the_net_rel
                    "A halt that lands while an off-lab call prepares stops it before any relay or turn",
                    "A timer armed at the relay's ready line kills the relay at the call's hard deadline",
                    "the relay also holds the deadline itself on the wall clock",
+                   "a call whose route expired fails, since what its tool met after the deadline was a closed port",
                    "a relay whose start time cannot be read is asked of the kernel, never read as gone",
                    "an interrupted wrapper is killed with every process it started",
                    "Every knight-net spend marks its generation too",

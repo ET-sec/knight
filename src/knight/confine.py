@@ -404,7 +404,9 @@ PROBE_RETRY_SECONDS = 0.25
 def _still_held(port: int) -> bool:
     """A port the bind probe read held, read again: two of Knight's own probes at once (a doctor beside a call's basis)
     meet in the bind, and one reads a free port held, which in a call's basis marks knight-net spent. So it is waited
-    out, lsof is read again, and only a port held with no holder lsof names, twice, is a problem."""
+    out, lsof is read again, and only a port held with no holder lsof names, twice, is a problem. A holder lsof now
+    names is judged as relay_port_problems judges it: Knight's relay is no problem, anything
+    else is."""
     for _ in range(2):
         time.sleep(PROBE_RETRY_SECONDS * (1 + secrets.randbelow(1000) / 1000))
         try:
@@ -412,7 +414,7 @@ def _still_held(port: int) -> bool:
         except ConfineError:
             rows = []
         if rows:
-            return False
+            return not all(_is_relay(pid) for _command, pid, _node, _host in rows)
         if not _held_on_loopback(port):
             return False
     return True

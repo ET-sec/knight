@@ -1540,11 +1540,33 @@ NET_RUN_RULES = [
     '(deny file-read* (literal (string-append (param "INSTANCE_DIR") "/net-run.marker")))',
 ]
 # lsof by its absolute path, its failure said rather than read as a free port.
+# lsof's exit 1 is "nothing found" only with nothing said; exit 1 with
+# error text refuses.
 RELAY_PORT_LSOF = [
     f'  [ -x /usr/sbin/lsof ] || die "/usr/sbin/lsof is missing, so port {RELAY_PORT} cannot be read"',
-    f'  rc=0; held=$(/usr/sbin/lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT}) || rc=$?',
-    f'  [ "$rc" -le 1 ] || die "lsof could not read port {RELAY_PORT} (exit $rc)"',
+    f'  rc=0; held=$(/usr/sbin/lsof -nP -t -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT} 2>&1) || rc=$?',
+    f'  {{ [ "$rc" -eq 0 ] || {{ [ "$rc" -eq 1 ] && [ -z "$held" ]; }}; }} || die "lsof could not read port {RELAY_PORT} (exit $rc): $held"',
 ]
+
+
+def _lsof_run(tmp_path, body: str) -> subprocess.CompletedProcess[str]:
+    """The boot's lsof lines and refusal run alone, with lsof stood in by a script."""
+    fake = tmp_path / "lsof"
+    fake.write_text(body)
+    fake.chmod(0o755)
+    lines = [line.replace("/usr/sbin/lsof", str(fake)) for line in (*RELAY_PORT_LSOF, RELAY_PORT_REFUSAL)]
+    script = "set -eu\ndie() { echo \"knight-net: $*\" >&2; exit 1; }\n" + "\n".join(lines) + "\n"
+    return subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30, check=False)
+
+
+def test_the_boot_reads_lsofs_exit_1_as_free_only_when_it_says_nothing(tmp_path):
+    assert _lsof_run(tmp_path, "#!/bin/sh\nexit 1\n").returncode == 0
+    said = _lsof_run(tmp_path, "#!/bin/sh\necho 'lsof: WARNING: can't stat() nfs file system' >&2\nexit 1\n")
+    assert said.returncode == 1 and "lsof could not read" in said.stderr
+    held = _lsof_run(tmp_path, "#!/bin/sh\necho 4242\nexit 0\n")
+    assert held.returncode == 1 and "something already uses port" in held.stderr
+    broken = _lsof_run(tmp_path, "#!/bin/sh\nexit 2\n")
+    assert broken.returncode == 1 and "exit 2" in broken.stderr
 RELAY_PORT_REFUSAL = (f'  if [ -n "$held" ]; then die "something already '
                       f'uses port {RELAY_PORT}, the net relay\'s port, which only Knight\'s relay holds while a call runs '
                       f'(lsof -nP -iTCP:{RELAY_PORT} -iUDP:{RELAY_PORT})"; fi')

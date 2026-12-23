@@ -24646,7 +24646,10 @@ def test_the_relay_is_killed_at_the_hard_deadline_while_the_tool_still_returns(h
 
     extra: dict = {}
     try:
-        assert run.through_route(True, "lab-001", "203.0.113.7", 443, extra, tool, deadline=hard) == "ran"
+        # A route that expired fails the call, so a tool that met the closed port and exited 0 is
+        # never recorded as the target's answer.
+        with pytest.raises(container.RunError, match="hard deadline passed while it ran"):
+            run.through_route(True, "lab-001", "203.0.113.7", 443, extra, tool, deadline=hard)
     finally:
         route.proc.kill()
     assert seen["alive"] is False and extra["net_relay"]["expired"] is True and "ended" not in extra["net_relay"]
@@ -24779,3 +24782,24 @@ def test_a_close_with_time_left_before_the_deadline_gets_only_that_time():
 
     left = daemons._close_seconds(datetime.now(UTC) + timedelta(seconds=3))
     assert 2 < left <= 3 and daemons._close_seconds(None) == daemons.RELAY_CLOSE_SECONDS
+
+
+def test_an_expired_route_fails_the_call_unless_its_outcome_is_already_a_stop(monkeypatch):
+    # The 5.6 follow-up's A: after a Mac sleep the relay ends at its wall-clock deadline (P9),
+    # sets route.expired, and nothing read it.
+    class Proc:
+        pid = 4242
+
+    def close_route(route, deadline=None):
+        route.expired = True
+        return {}, []
+
+    monkeypatch.setattr(daemons, "open_route", lambda address, port, halted=None, deadline=None: daemons.NetRoute(Proc(), 1.0, turned=True))
+    monkeypatch.setattr(daemons, "close_route", close_route)
+    monkeypatch.setattr(audit, "entries", lambda engagement: [])
+    extra: dict = {}
+    with pytest.raises(container.RunError, match="the call's hard deadline passed while it ran"):
+        run.through_route(True, "lab-001", "203.0.113.7", 443, extra, lambda: container.Outcome(unstopped=True))
+    assert extra["net_relay"]["expired"] is True and extra["unstopped"] is True
+    stopped = container.Outcome(stopped="the hard deadline passed")
+    assert run.through_route(True, "lab-001", "203.0.113.7", 443, {}, lambda: stopped) is stopped

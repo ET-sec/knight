@@ -1736,7 +1736,9 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     # chain as it stands now and the port are read again, and only a relay not yet read is signalled.
     late = close_relays(entries, skip={row["start_entry"] for row in relays if row["start_entry"] is not None})
     relays += late
-    relays += [row for row in close_port_relays(_handled(relays)) if row["pid"] is not None or not any(r["pid"] is None for r in relays)]
+    # A pid-less row the second read gives is kept unless one with its reason is there already.
+    said = {r["reason"] for r in relays if r["pid"] is None}
+    relays += [row for row in close_port_relays(_handled(relays)) if row["pid"] is not None or row["reason"] not in said]
     # Only now, with every kill pass finished or at its time limit on every daemon, the catch-up one too, the stopped leftovers: no kill waits on
     # a cleanup. The removal happens only once the halt file is written, so a halt whose file
     # could not be written only reports leftovers (it does not refuse new calls, so it must not hold a dead call's lease

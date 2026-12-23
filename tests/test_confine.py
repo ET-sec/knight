@@ -436,6 +436,17 @@ def test_two_of_knights_own_probes_at_once_never_read_a_free_port_as_held(real_r
     assert all(s == [] for s in said), [s for s in said if s][:2]
 
 
+def test_a_holder_that_appears_between_the_two_reads_is_judged_not_dropped(monkeypatch):
+    # The second read once took any holder lsof named as "not held".
+    monkeypatch.setattr(confine, "PROBE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(confine, "_held_on_loopback", lambda port: True)
+    monkeypatch.setattr(confine, "_relay_port_rows", lambda: ([("evil", 77, "TCP", "127.0.0.1")], []))
+    monkeypatch.setattr(confine, "_is_relay", lambda pid: False)
+    assert confine._still_held(60023) is True
+    monkeypatch.setattr(confine, "_is_relay", lambda pid: True)
+    assert confine._still_held(60023) is False
+
+
 def test_addresses_that_cannot_be_read_are_a_problem_of_the_probe(real_relay_port_answers, monkeypatch):
     from knight import netrelay
 
