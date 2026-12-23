@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import childenv
@@ -1216,7 +1217,7 @@ def test_the_request_cap_counts_refused_requests_and_ends_the_relay_with_request
     finally:
         relay.stop()
     said = events(out.getvalue())
-    assert said[0] == {"ready": True, "mode": "read_only", "markers": 1}
+    assert said[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 3}
     assert len([e for e in said if "refused" in e]) == 3 and said[-1] == {"error": "request_cap"}
     assert relay.failed == "request_cap"
 
@@ -1660,7 +1661,8 @@ def test_an_error_is_the_relays_last_frame_and_no_event_passes_its_size(relay_mo
     relay.event({"refused": "read_only_refused", "shape": "cookie"})
     relay.frame(b"C", b"capture")
     relay.end("call_failed")
-    assert events(out.getvalue()) == [{"ready": True, "mode": "read_only", "markers": 0}, {"error": "request_cap"}]
+    assert events(out.getvalue()) == [{"ready": True, "mode": "read_only", "markers": 0, "max_requests": relay_mod.MAX_REQUESTS},
+                                      {"error": "request_cap"}]
 
 
 def test_the_done_event_is_the_relays_last_frame_too(relay_mod, upstream):
@@ -2042,8 +2044,9 @@ def test_a_targets_101_is_refused_by_a_read_only_relay_itself(relay_mod, upstrea
         har = proxy.har()
     assert status(answer) == 502 and b"Switching" not in answer
     refusal, = refusals(har)
+    # Filed as upstream_failed, so a map it thins says so.
     assert (refusal["refusal"], refusal["who"], refusal["shape"], refusal["direction"]) == (
-        "upgrade_refused", "knight", "target_switch", "target")
+        "upstream_failed", "knight", "target_switch", "target")
 
 
 def test_read_only_an_informational_reply_before_the_final_one_passes_and_the_entry_keeps_the_final(relay_mod, tmp_path):
@@ -2188,3 +2191,51 @@ def test_u1_an_error_after_a_request_was_recorded_settles_nothing_a_second_time(
         har = proxy.har()
     assert len(har["log"]["entries"]) == 1 and settled == []
     assert har["log"]["_proxy"]["failed"] == "call_failed"
+
+
+# The last cut before 17B's slot.
+
+
+def test_an_error_while_a_reply_is_read_cuts_it_and_one_outside_a_reply_ends_the_stream(relay_mod):
+    # A reset was refused, and any other error while the reply was read (an unreachable host or network)
+    # was still taken for its end, so a reply with no length ended as if whole. Failed before: no refusal.
+    import errno
+
+    session = relay_mod.Session.__new__(relay_mod.Session)
+    session.up = None
+
+    class Broken:
+        def recv(self, size):
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+
+    with pytest.raises(relay_mod.Refused) as raised:
+        session.recv(Broken(), reply=True)
+    assert (raised.value.refusal, raised.value.shape, raised.value.direction) == ("upstream_failed", "error", "target")
+    assert session.recv(Broken()) == b""
+
+
+def test_a_dial_that_fails_is_counted_as_one_attempt(relay_mod, tmp_path):
+    # The guard counts each connection it lets out, a refused dial's too; the relay counted only the dials that
+    # connected, so one honest refused dial set guard_disagrees. It counts each attempt now. Failed before: 0.
+    closed = Upstream()
+    port = closed.port
+    closed.close()
+    upstream = types.SimpleNamespace(port=port)
+    proxy = read_only(relay_mod, upstream, tmp_path)
+    try:
+        answer = talk(proxy.port, get(proxy, upstream, "/gone"))
+    finally:
+        har = proxy.har()
+    assert status(answer) == 502
+    refusal, = refusals(har)
+    assert (refusal["refusal"], refusal["shape"]) == ("upstream_failed", "dial")
+    assert har["log"]["_proxy"]["counts"]["upstream_connections"] == 1
+
+
+def test_the_ready_event_names_the_request_cap(relay_mod, upstream):
+    relay, out = run_frames(relay_mod, upstream, markers=(MARKER,), max_requests=576)
+    try:
+        relay.ready()
+    finally:
+        relay.stop()
+    assert events(out.getvalue())[0] == {"ready": True, "mode": "read_only", "markers": 1, "max_requests": 576}

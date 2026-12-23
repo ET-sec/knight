@@ -314,6 +314,8 @@ def test_a_keepalive_fetch_as_a_page_closes_reaches_the_origin_only_when_the_rel
     assert summary["kind"] == "summary" and report is not None and report.complete, (summary, report)
     past = report.counts["requests_forwarded"] - summary["passed"]
     seen = any(item["path"] == "/img/unload.png" for item in origin.seen())
+    # The answer is printed on a pass too, and the run sheet keeps this line.
+    print(f"UNLOAD-FETCH: {'reached the origin' if seen else 'never left'}; relay forwarded {past} past the mapper")
     assert seen == (past >= 1), ("the unload fetch reached the origin" if seen else "the unload fetch never left", past,
                                  summary, report.counts)
 

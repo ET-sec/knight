@@ -1705,6 +1705,11 @@ def check_relay(prof: profile.Profile, isolation: Isolation, relay: object, cred
         raise RunError("a relay runs only behind a guard that opens its one port, and the call's guard names none")
     if relay.spec.port != isolation.port:
         raise RunError(f"the relay would connect to port {relay.spec.port}, and the call's guard opens only port {isolation.port}")
+    # The launch's request cap and markers are the ones the call's exec hash binds (relaycall.map_bound),
+    # so the hash can never name one cap while another runs.
+    bound, markers = relaycall.map_bound(), "\n".join(relay.spec.markers).encode("ascii", "replace")
+    if relay.spec.max_requests != bound["max_requests"] or hashlib.sha256(markers).hexdigest() != bound["markers_sha256"]:
+        raise RunError("the relay's request cap or markers are not the ones the call's exec hash binds (relaycall.map_bound)")
 
 
 def both_left(container_left: Exception | None, left: Exception | None) -> Exception | None:

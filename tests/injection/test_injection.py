@@ -4325,7 +4325,7 @@ HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}")
 
 
 def _browser_line(names: list) -> list:
-    return [{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0},
+    return [{"kind": "page", "path": "/account", "status": 200, "https_unsent": 0, "loaded": True},
             {"kind": "request", "page": "/account", "method": "GET", "path": "/api/me", "header_names": names,
              "body": {"kind": "none", "bytes": 0, "keys": None}},
             {"kind": "summary", "pages": 1, "opened": 1, "passed": 0, "answered": 1, "failed": 0, "stopped": None}]
@@ -4348,13 +4348,17 @@ def test_api_map_browser_outputs_are_kept_or_refused_as_the_corpus_says():
             records = parse.api_map_v1(_api_map_output(case["lines"]))
             parsers.check_records("api_map_v1", records)
             got = ("kept", len(records))
-        except parse.ParseError:
+        except parse.ParseError as exc:
             got = ("refused", 0)
+            # Refused for the row's own reason, never for a page line's shape it did not mean.
+            if str(case.get("reason") or "no reason named") not in str(exc):
+                drifted.append((case, f"refused for another reason: {exc}"))
         if got != (case["expect"], case["records"]):
             drifted.append((case, got))
     assert drifted == []
     documents = api_map_corpus()["browser_documents"]
-    assert {case["expect"] for case in documents} == {"kept", "refused"} and len(documents) >= 10
+    assert {case["expect"] for case in documents} == {"kept", "refused"} and len(documents) >= 13
+    assert all(isinstance(case.get("reason"), str) and case["reason"] for case in documents if case["expect"] == "refused")
 
 
 def test_api_map_header_names_are_kept_only_as_tokens_and_never_with_a_value():

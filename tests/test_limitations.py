@@ -8842,7 +8842,9 @@ def test_limitations_names_every_way_an_http_page_turns_into_https_behind_the_re
 def test_limitations_says_what_passes_the_mappers_wall_who_can_run_a_browser_map_and_what_a_killed_relay_leaves():
     effect, _closed = _api_map_row("The browser API mapper still sends a credential-free GET, a page load of an API path included")
     for phrase in ("that the mapper's handler sees is answered by the mapper itself", "`keepalive` fetch", "one the browser makes on its own",
-                   "passes its read-only mode and reaches the target", "(`past_wall`, a floor)", "section 7", "has no live test yet"):
+                   "passes its read-only mode and reaches the target", "(`past_wall`, a floor)", "section 7",
+                   # The live case prints its answer on a pass; the row waits for it.
+                   "prints its answer on a pass, and that answer is not yet recorded here"):
         assert phrase in effect, phrase
     effect, _closed = _api_map_row("The relay's count of requests for another origin names no cause")
     assert "may never pass the mapper's handler" in effect and "never pass the mapper's handler" not in effect.replace("may never", "")
@@ -8858,7 +8860,10 @@ def test_limitations_says_what_passes_the_mappers_wall_who_can_run_a_browser_map
     web = (ROOT / "docs" / "tools" / "web.md").read_text()
     assert "So no operator's host can run a browser map today" in web and "(`past_wall`)" in web
     assert "the comma, which only the script list's joining keeps out" in web and "(`dropped`:" in web
-    assert "cut at its query or fragment, since a crawled link's query can hold a one time token" in web and "(`queries_cut`)" in web
+    assert "cut at its query or fragment, and at a `;`" in web and "(`queries_cut`)" in web and "(`params_cut`)" in web
+    # A token in a path segment is not cut, and a map at the relay's cap is thrown away whole.
+    assert "A token in a path segment, as in `/reset/<id>/<token>`, is not cut" in web
+    assert "throw the whole map away" in (ROOT / "LIMITATIONS.md").read_text()
     note = (ROOT / "catalog" / "tools.yaml").read_text()
     assert "so the app's attempts become candidates and none of them is sent" not in note and "(past_wall)" in note
 

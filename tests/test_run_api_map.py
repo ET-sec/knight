@@ -447,7 +447,7 @@ def test_the_page_list_is_the_page_paths_of_vouched_crawls_sorted_once_each(home
 
 
 @pytest.mark.parametrize("path", [
-    "//cdn.example.test/x", "http://juice-shop.lab.test:3000/", "/a b", "/café", "/x\\y", "/app;jsessionid={loot:url_secret}",
+    "//cdn.example.test/x", "http://juice-shop.lab.test:3000/", "/a b", "/café", "/x\\y", "/a b;jsessionid={loot:url_secret}",
     "{loot:secret}/", "/" + "a" * 256, "", "?v=1", "#top", None, 7,
 ])
 def test_a_page_that_is_not_a_plain_path_of_the_origin_is_never_listed(home, path):
@@ -460,8 +460,8 @@ def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_coun
     crawl([page("/other-port")], run_id="c2", egress_port=8080)
     assert pages() == []
     crawl([page(f"/p{i:02}") for i in range(20)], run_id="c3")
-    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
-    assert listed == [f"/p{i:02}" for i in range(16)] and found == 20 and dropped == 0 and queries == 0
+    listed, found, dropped, queries, params = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == [f"/p{i:02}" for i in range(16)] and found == 20 and dropped == queries == params == 0
 
 
 # A crawled page whose path held a comma was dropped, since the comma joins the script list,
@@ -472,7 +472,7 @@ def test_a_crawl_of_another_origin_gives_no_page_and_the_list_is_capped_and_coun
 def test_a_page_path_may_hold_a_comma_and_the_pages_dropped_for_their_shape_are_counted(home):
     crawl([page("/news/1,2.html"), page("/list[1]"), page("/{loot:url_secret}"), page("/ok")])
     crawl([page("/list[1]")], run_id="c2")
-    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
+    listed, found, dropped, queries, _params = run.api_map_pages(BROWSER, "http", 3000)
     assert listed == ["/news/1,2.html", "/ok"] and found == 2 and queries == 0
     assert dropped == 2, "the bracketed and the scrubbed path, each once"
     noted: dict = {}
@@ -493,7 +493,7 @@ def test_a_crawled_reset_link_is_handed_on_without_its_query_and_the_cut_is_coun
     crawl([page(f"/reset-password?token={token}"), page("/reset-password"), page("/invite?code=1,2#top"), page("/map?bbox=1,2"),
            page("/list?f[]=1"), page("/ok")])
     crawl([page(f"/reset-password?token={token}")], run_id="c2")
-    listed, found, dropped, queries = run.api_map_pages(BROWSER, "http", 3000)
+    listed, found, dropped, queries, _params = run.api_map_pages(BROWSER, "http", 3000)
     assert listed == ["/invite", "/list", "/map", "/ok", "/reset-password"] and found == 5 and dropped == 0
     assert queries == 4, "each crawled path that held a query, once"
     call = dict(BROWSER)
@@ -502,6 +502,30 @@ def test_a_crawled_reset_link_is_handed_on_without_its_query_and_the_cut_is_coun
                               3000, None, noted)
     assert token not in json.dumps(slots) and token not in json.dumps(call) and all("?" not in p for p in call["api_map_pages"])
     assert noted == {"api_map": {"found": 5, "cut": False, "queries_cut": 4}}
+
+
+# A page path is cut at a ';' too, whose parameters (a jsessionid) can hold a session as a query can,
+# and the cut is counted beside queries_cut (params_cut). Failed before: /app;jsessionid=... was dropped or listed whole,
+# and api_map_pages gave four values.
+def test_a_crawled_path_is_handed_on_without_its_semicolon_parameters_and_the_cut_is_counted(home):
+    session = "-".join(("not", "a", "real", "session"))  # built, so no file holds a session literal
+    crawl([page(f"/app;jsessionid={session}"), page(f"/cart;jsessionid={session}?step=2"), page("/ok")])
+    listed, found, dropped, queries, params = run.api_map_pages(BROWSER, "http", 3000)
+    assert listed == ["/app", "/cart", "/ok"] and found == 3 and dropped == 0 and queries == 1 and params == 2
+    call, noted = dict(BROWSER), {}
+    run.api_map_slots(profile.load("web", "api-map", catalog_profile="browser"), call, {"scheme": "http", "port": 3000},
+                      3000, None, noted)
+    assert session not in json.dumps(call) and noted == {"api_map": {"found": 3, "cut": False, "queries_cut": 1, "params_cut": 2}}
+
+
+# A's run-loop reds went red at b393e6e94 on S1's `loaded` key, before A was reached.
+# This one asks A's wiring alone: note_summary writes past_wall beside the summary when the relay forwarded more than
+# the mapper let through. Failed before: no past_wall (KeyError).
+def test_note_summary_writes_past_wall_beside_the_summary():
+    extra = {"api_map": {"found": 2, "cut": False}, "relay": {"counts": {"requests_forwarded": 4}}}
+    summary = {"stopped": False, "reason": None, "done": 2, "listed": 2, "passed": 1}
+    assert run.note_summary(extra, [], summary) == []
+    assert extra["api_map"]["past_wall"] == 3 and extra["api_map"]["passed"] == 1
 
 
 @pytest.fixture
@@ -817,7 +841,8 @@ def test_section_9_names_a_relayed_call_its_refusals_its_end_and_its_capture(hom
     assert row[0] == (
         f"Relayed call at audit chain entry {entry['seq']}, run m2, tool api-map, profile browser: a read-only relay with "
         f"4 markers; refusals: authority_refused 1, read_only_refused:cookie 2; 1 request forwarded over 1 upstream "
-        f"connection; its relay ended whole; its guard let out 5 connections; capture SHA-256 {capture}.")
+        f"connection; its relay ended whole; its guard let out 5 connections; its guard and its relay counted the "
+        f"connections differently; capture SHA-256 {capture}.")
     assert tr.seqs_of(full, row[1]) == {entry["seq"]}
     assert len(tr.rows_with(clean, 9, "Relayed call")) == 1 and capture in tr.text_of(tr.section(clean, 9).encode())
 

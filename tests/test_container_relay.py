@@ -57,7 +57,9 @@ PAGES = profile.Profile({**UNWRAPPED.data, "argv_by_profile": {
     name: [*words, "--pages", "{" + profile.API_MAP_PAGES_SLOT + "}"] for name, words in UNWRAPPED.data["argv_by_profile"].items()}})
 # A relay call's spec: the guarded spec of tests/test_container.py with the one port the relay dials.
 RELAYED = replace(GUARDED, port=3000)
-SPEC = relaycall.Spec(address="172.18.0.2", port=3000, name="juice-shop.lab.test", markers=("knight-canary-a1",))
+# The markers and the request cap the exec hash binds (relaycall.map_bound), which check_relay holds a launch to.
+SPEC = relaycall.Spec(address="172.18.0.2", port=3000, name="juice-shop.lab.test", markers=relaycall.API_MAP_MARKERS,
+                      max_requests=relaycall.MAP_MAX_REQUESTS)
 COUNTS = dict.fromkeys(relaycall.COUNTS, 0)
 REPORT = relaycall.Report(refused={"read_only_refused:cookie": 1}, complete=True, unstopped=False, counts=COUNTS, capture=b"{}")
 LEFT = "docker kill exited with 1, and docker ps still lists it"
@@ -511,3 +513,14 @@ def test_a_relay_calls_guard_counts_that_cannot_be_read_say_why_and_never_read_a
     outcome = box.run(PAGES, ARGV, "knight-nmap:test", RELAYED, name=NAME, relay=a_relay())
     assert outcome.relay_guard == why and not outcome.unstopped
     assert log[-3:] == [("close", RELAY_NAME), ("counts", GUARD_NAME), ("remove", GUARD_NAME)]
+
+
+
+# The backend holds a launch's request cap and markers to the ones the exec hash binds
+# (relaycall.map_bound), so the hash can never say 576 while 4,096 runs. Failed before: both were taken.
+@pytest.mark.parametrize("change", [{"max_requests": relaycall.MAX_REQUESTS}, {"markers": ("knight-canary-a1",)},
+                                    {"markers": relaycall.API_MAP_MARKERS[:3]}])
+def test_check_relay_refuses_a_launch_whose_cap_or_markers_the_hash_does_not_bind(change):
+    with pytest.raises(container.RunError, match="exec hash binds"):
+        container.check_relay(PAGES, RELAYED, a_relay(**change))
+    container.check_relay(PAGES, RELAYED, a_relay())

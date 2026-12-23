@@ -401,8 +401,11 @@ class Handle:
         if not self._ready:
             # The first event is ready, and it names the mode and the markers of this module's own launch: a relay that
             # names any other runs as no call asked, and is killed before the tool starts.
-            if keys == ["ready", "mode", "markers"] and said["ready"] is True and said["mode"] == MODE \
-                    and _whole(said["markers"], len(self._spec.markers), len(self._spec.markers)):
+            # The ready event names the relay's request cap too, held to the spec's: the exec hash
+            # binds the cap, so the relay that runs takes the bound one.
+            if keys == ["ready", "mode", "markers", "max_requests"] and said["ready"] is True and said["mode"] == MODE \
+                    and _whole(said["markers"], len(self._spec.markers), len(self._spec.markers)) \
+                    and _whole(said["max_requests"], self._spec.max_requests, self._spec.max_requests):
                 self._ready = True
                 return True
             return False

@@ -64,7 +64,8 @@ if flag("before_ready.bin"):
     sys.exit(0)
 if not flag("no_ready"):
     markers = args.count("--marker") + (1 if flag("markers_off") else 0)
-    event(ready=True, mode=said("mode").decode() if flag("mode") else "read_only", markers=markers)
+    cap = int(args[args.index("--max-requests") + 1]) + (1 if flag("cap_off") else 0)
+    event(ready=True, mode=said("mode").decode() if flag("mode") else "read_only", markers=markers, max_requests=cap)
     while flag("after_ready.bin") and not flag("go"):
         time.sleep(0.01)
     if flag("after_ready.bin"):
@@ -367,7 +368,7 @@ def test_a_relay_that_garbles_errs_or_ends_after_its_ready_is_not_ready(cli, aft
     """Ready holds only while the relay has said nothing since that ended it, so a start
     that wakes after a garble, an error or the end of the output refuses the relay instead of starting the tool."""
     handle = relaycall.Handle(Unstarted(), "knight-abc-relay", conftest.TEST_DAEMON, SPEC)
-    handle._take(b"E", said(ready=True, mode="read_only", markers=2)[5:])
+    handle._take(b"E", said(ready=True, mode="read_only", markers=2, max_requests=SPEC.max_requests)[5:])
     assert handle.ready
     if after is None:
         with handle._lock:
@@ -423,3 +424,32 @@ def test_a_failed_kill_names_what_failed_in_fixed_words_never_the_daemons_own(mo
     left = relaycall._kill(conftest.TEST_DAEMON, "knight-abc-relay")
     assert left == "docker kill could not run (OSError), and docker ps could not say whether it still runs"
     assert said not in left
+
+
+
+# The relay's ready event names its request cap, held to the spec's, so a relay that runs another
+# cap than the one the exec hash binds is refused before the tool. Failed before: a ready event naming no cap was
+# taken, and one naming another cap was taken too.
+def test_a_relay_whose_ready_names_another_request_cap_is_refused_before_the_tool(cli):
+    cli.set("cap_off")
+    with pytest.raises(relaycall.RelayError):
+        start()
+    assert "kill" in cli.names()
+
+
+# Handle._begin's branch for a host that gives no reader thread: the relay is killed, a reader that
+# started is told to stop, and the start is refused in fixed words. Failed before: no test reached the branch.
+def test_a_relay_whose_reader_thread_cannot_start_is_killed_and_refused(cli, monkeypatch):
+    import threading
+
+    real = threading.Thread.start
+
+    def start_thread(self):
+        if self.name == "knight-relay-err":
+            raise RuntimeError("can't start new thread")
+        real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start_thread)
+    with pytest.raises(relaycall.RelayError, match="could not start a reader thread") as raised:
+        start()
+    assert "kill" in cli.names() and raised.value.left is None

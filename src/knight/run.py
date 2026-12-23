@@ -4193,7 +4193,7 @@ def _vouched_crawl_pages(call: dict[str, Any], scheme: Any, port: Any, reader: r
         raise profile.ProfileError(f"the crawl records the list is read from cannot be vouched for: {exc}") from exc
 
 
-def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int, int, int]:
+def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int, int, int, int]:
     """The page paths the browser API mapper is handed for `call`, how many were found, how many it may not take, and
     how many lost their query: the path part of every page of every vouched crawl (_vouched_crawl_pages), cut at its
     query or fragment, that the mapper may take (_api_map_page), each once, sorted, at most parse.MAX_API_PAGES (the
@@ -4202,23 +4202,29 @@ def api_map_pages(call: dict[str, Any], scheme: Any, port: Any, reader: records.
     never reads as whole; and the count of the crawled paths, each once, that were listed
     without the query they held. A crawled link's query can hold a one time token (a password reset, an invite, a
     session link), which the browser would spend by opening it again with scripts running and which the call, its
-    command line and the relay's capture would copy, so no query is ever handed on.
-    No path comes from the call: the profile has no input for one."""
+    command line and the relay's capture would copy, so no query is ever handed on;
+    and, fifth, the count of the crawled paths, each once, cut at a ';' too, whose parameters can hold a
+    session as a query can. No path comes from the call: the profile has no input for one."""
     found: set[str] = set()
     dropped: set[str] = set()
     cut: set[str] = set()
+    params: set[str] = set()
     for page in _vouched_crawl_pages(call, scheme, port, reader):
         path = page.get("path")
         if not isinstance(path, str):
             continue
-        part = re.split(r"[?#]", path, maxsplit=1)[0]
+        head = re.split(r"[?#]", path, maxsplit=1)[0]
+        # Cut at a ';' too, whose parameters (a jsessionid) can hold a session as a query can.
+        part = head.split(";", 1)[0]
         if _api_map_page(part) is None:
             dropped.add(path)
             continue
         found.add(part)
-        if part != path:
+        if head != path:
             cut.add(path)
-    return sorted(found)[:parse.MAX_API_PAGES], len(found), len(dropped), len(cut)
+        if part != head:
+            params.add(path)
+    return sorted(found)[:parse.MAX_API_PAGES], len(found), len(dropped), len(cut), len(params)
 
 
 def api_map_scripts(call: dict[str, Any], scheme: Any, port: Any, reader: records.Reader | None = None) -> tuple[list[str], int]:
@@ -4263,12 +4269,12 @@ def api_map_slots(prof: profile.Profile, call: dict[str, Any], values: dict[str,
     backend)."""
     if maps_pages(prof):
         # The browser mapper's page list, built and noted as the script list is.
-        pages, found, dropped, queries = api_map_pages(call, values.get("scheme"), port, reader)
+        pages, found, dropped, queries, params = api_map_pages(call, values.get("scheme"), port, reader)
         if not pages:
             raise profile.ProfileError(NO_API_MAP_PAGES)
         call["api_map_pages"] = pages
         noted["api_map"] = {"found": found, "cut": found > len(pages), **({"dropped": dropped} if dropped else {}),
-                            **({"queries_cut": queries} if queries else {})}
+                            **({"queries_cut": queries} if queries else {}), **({"params_cut": params} if params else {})}
         return {profile.API_MAP_PAGES_SLOT: json.dumps(pages, separators=(",", ":"))}
     if not maps_scripts(prof):
         return {}

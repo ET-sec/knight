@@ -2582,7 +2582,10 @@ def _relayed(chain: _Chain) -> list[Line]:
             f": {mode} with {_counted_as(said.get('markers'), 'marker', 'markers')}; refusals: {', '.join(words) or 'none'}; "
             f"{_counted_as(counts.get('requests_forwarded'), 'request', 'requests')} forwarded over "
             f"{_counted_as(counts.get('upstream_connections'), 'upstream connection', 'upstream connections')}; "
-            f"{_relay_end(said)}; {guard_words}; ", *capture, "."))
+            f"{_relay_end(said)}; {guard_words}; "
+            # The record's flag that the guard's count and the relay's dials differ (run.relay_facts).
+            f"{'its guard and its relay counted the connections differently; ' if said.get('guard_disagrees') is True else ''}",
+            *capture, "."))
     return lines
 
 

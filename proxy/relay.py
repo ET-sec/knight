@@ -491,8 +491,9 @@ class Session:
         upstream_failed with shape timeout: read as an end, it would end a reply framed until close
         as if whole, and the browser would get its end marker. A reset while reading the target's reply (`reply`) is
         one too, upstream_failed with shape reset, for the same reason: a reply with no
-        length that the target resets is cut, never whole. Any other error is an end, and so is a reset of a websocket's
-        stream, whose end is the reset."""
+        length that the target resets is cut, never whole, and any other error while the reply is read is upstream_failed
+        with shape error. Outside a reply an error is an end, and so is a reset of a websocket's stream,
+        whose end is the reset."""
         try:
             return sock.recv(RECV)
         except TimeoutError:
@@ -504,6 +505,9 @@ class Session:
                 raise Refused("upstream_failed", "knight", "reset", "target", 502) from None
             return b""
         except OSError:
+            # Any other error while the reply is read, an unreachable host or network, cuts it too.
+            if reply:
+                raise Refused("upstream_failed", "knight", "error", "target", 502) from None
             return b""
 
     def browser_batch(self) -> list[tuple[h11.Event, bytes]]:
@@ -710,7 +714,9 @@ class Session:
                                             for event, _ in batch):
                 # Read-only mode sends no upgrade, so a target that switches protocols is refused here, whatever h11
                 # would let through, and nothing of its bytes is passed on.
-                raise Refused("upgrade_refused", "knight", "target_switch", "target", 502)
+                # Filed as upstream_failed, so a map it thins says so: upgrade_refused also counts a page's
+                # own sockets.
+                raise Refused("upstream_failed", "knight", "target_switch", "target", 502)
             if any(isinstance(event, h11.Response) and event.status_code == 407 for event, _ in batch):
                 # A target's proxy challenge would be read by Chromium as the relay's.
                 raise Refused("upstream_failed", "knight", "proxy_challenge", "target", 502)
@@ -1072,12 +1078,14 @@ class Relay:
         if not self.hold(sock):
             raise OSError("stopping")
         sock.settimeout(IO_TIMEOUT)
+        # Each dial ATTEMPT is counted, one that fails included, as the guard counts each connection it lets out, so the
+        # two counts agree on an honest refused dial (run.relay_facts' guard_disagrees).
+        self.count("upstream_connections", 1)
         try:
             sock.connect((self.address, self.origin.port))
         except OSError:
             self.release(sock)
             raise
-        self.count("upstream_connections", 1)
         return sock
 
     def count(self, name: str, n: int) -> None:
@@ -1204,8 +1212,8 @@ class Relay:
             self.ended = True
 
     def ready(self) -> None:
-        """The first frame: the relay listens, in its mode, with its markers."""
-        self.event({"ready": True, "mode": self.mode, "markers": len(self.markers)})
+        """The first frame: the relay listens, in its mode, with its markers and its request cap."""
+        self.event({"ready": True, "mode": self.mode, "markers": len(self.markers), "max_requests": self.max_requests})
 
     def hand_on(self) -> None:
         """At the stop: the capture in C frames and the done event, or the error that ended the relay. A failed call's
